@@ -58,7 +58,8 @@ pub(in crate::plugin_bridge) struct Builds {
     handoffs: HashMap<u64, (PluginId, PathBuf)>,
     deferred: HashMap<PluginId, Vec<ClientId>>,
     pub(in crate::plugin_bridge) errors: HashMap<PluginId, String>,
-    attach_errors: HashSet<PluginId>,
+    pub(in crate::plugin_bridge) attach_errors: HashSet<PluginId>,
+    pub(in crate::plugin_bridge) reload_paths: HashMap<PluginId, RunPlugin>,
 }
 
 impl Builds {
@@ -333,6 +334,16 @@ impl PluginBridge {
             .context("missing build selection")?
             .root
             .clone();
+        if let Purpose::Attach(client) = attempt.purpose {
+            self.next_load_id += 1;
+            self.attaching.insert(
+                (attempt.id, client),
+                AttachmentCache {
+                    ticket: self.next_load_id,
+                    messages: Vec::new(),
+                },
+            );
+        }
         self.builds.pending.insert(
             ticket,
             Pending {
@@ -416,6 +427,9 @@ impl PluginBridge {
         };
         if a.cancel.load(Ordering::Acquire) || self.load_ids.get(&id).copied() != a.load || !current
         {
+            if let Purpose::Attach(client) = a.purpose {
+                self.discard_attachment(id, client, "Attachment cancelled before pipe delivery");
+            }
             self.advance(id, pending.path);
             return Ok(());
         }
@@ -450,6 +464,10 @@ impl PluginBridge {
 
     pub(crate) fn manifest_released(&mut self, ticket: u64) {
         if let Some((id, path)) = self.builds.handoffs.remove(&ticket) {
+            if self.run_plugin_of_loading_plugin_id(id).is_none() {
+                let run = self.builds.reload_paths.remove(&id);
+                self.resume_deferred_reload(id, run);
+            }
             self.advance(id, Some(path));
         }
     }
@@ -493,27 +511,26 @@ impl PluginBridge {
                 .map_or_else(|| format!("{error:#}"), ToString::to_string)
                 .escape_debug()
                 .to_string();
-            let reason = &reason[..reason.floor_char_boundary(2048.min(reason.len()))];
-            let target = target.replace('\'', "'\\''");
-            let diagnostic = format!(
-                "Build {path:?} failed: {reason}. See yinz plugins log '{target}' (add --configuration-json if ambiguous)"
-            );
+            let diagnostic = background_plugins::build_diagnostic(&path, &target, &reason);
             let marker = selection.marker.as_deref().unwrap_or_default();
             log::error!("{marker} {diagnostic}");
-            if matches!(purpose, Purpose::Reload(_) | Purpose::Attach(_))
+            if let Purpose::Attach(client) = purpose {
+                self.discard_attachment(id, client, &diagnostic);
+                // Preserve a failed reload while its live generation still serves.
+                if self.builds.errors.contains_key(&id)
+                    && !self.builds.attach_errors.contains(&id)
+                    && self.plugin_map.lock().unwrap().has_available_instance(id)
+                {
+                    return Ok(());
+                }
+                self.builds.attach_errors.insert(id);
+                self.builds.errors.insert(id, diagnostic);
+                return Ok(());
+            }
+            if matches!(purpose, Purpose::Reload(_))
                 && self.plugin_map.lock().unwrap().has_available_instance(id)
             {
-                if matches!(purpose, Purpose::Attach(_)) {
-                    // A later attach must not obscure an earlier failed reload.
-                    if self.builds.errors.contains_key(&id)
-                        && !self.builds.attach_errors.contains(&id)
-                    {
-                        return Ok(());
-                    }
-                    self.builds.attach_errors.insert(id);
-                } else {
-                    self.builds.attach_errors.remove(&id);
-                }
+                self.builds.attach_errors.remove(&id);
                 self.builds.errors.insert(id, diagnostic);
                 return Ok(());
             }
@@ -529,7 +546,11 @@ impl PluginBridge {
                 }
                 self.replace_prepared(id, selection)?;
             },
-            Purpose::Attach(client) => self.dispatch_attachment(id, client, selection),
+            Purpose::Attach(client) => {
+                self.dispatch_attachment(id, client, selection);
+                // Dispatch consumes the cache unless the client or plugin vanished.
+                self.discard_attachment(id, client, "Attachment unavailable before pipe delivery");
+            },
         }
         Ok(())
     }

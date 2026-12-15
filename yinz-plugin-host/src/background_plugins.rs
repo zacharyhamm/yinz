@@ -19,6 +19,40 @@ fn status_identity(value: &str) -> String {
     format!("{}{ELISION}{}", &value[..head], &value[tail..])
 }
 
+// Reserve the entire shell argument before adding the redundant source display.
+// Generic status clipping would otherwise elide the middle of a valid URL.
+pub(super) fn build_diagnostic(path: &std::path::Path, target: &str, reason: &str) -> String {
+    const LIMIT: usize = MAX_STATUS_ERROR_BYTES;
+    const NOTE: &str = " (add --configuration-json if ambiguous)";
+    let command = |arg: &str| format!("yinz plugins log '{}'", arg.replace('\'', "'\\''"));
+    let mut hint = command(target);
+    if hint.len() > LIMIT
+        && let Some(raw) = path.to_str().filter(|s| !s.contains(char::is_control))
+    {
+        hint = command(raw);
+    }
+    if hint.len() > LIMIT {
+        hint = "Run yinz plugins log with the absolute path to the attempted plugin.kdl".into();
+    }
+    let prefix = "Build failed: ";
+    let separator = ". See ";
+    let Some(budget) = LIMIT.checked_sub(prefix.len() + hint.len() + separator.len()) else {
+        return hint;
+    };
+    let reason = &reason[..reason.floor_char_boundary(budget.min(2048).min(reason.len()))];
+    let source = format!("Build {path:?} failed: ");
+    let prefix = if source.len() - prefix.len() + reason.len() <= budget {
+        &source
+    } else {
+        prefix
+    };
+    let mut diagnostic = format!("{prefix}{reason}{separator}{hint}");
+    if diagnostic.len() + NOTE.len() <= LIMIT {
+        diagnostic.push_str(NOTE);
+    }
+    diagnostic
+}
+
 fn status_error(error: &str) -> String {
     const ELISION: &str = " … [elided] … ";
     if error.len() <= MAX_STATUS_ERROR_BYTES {
@@ -444,7 +478,11 @@ impl PluginBridge {
                 status_error(error)
             }
         });
-        let state = if latest_error.is_some() {
+        // Attachment errors are recoverable only while another instance serves.
+        let state = if latest_error.is_some()
+            || (self.builds.attach_errors.contains(&id)
+                && !self.plugin_map.lock().unwrap().has_available_instance(id))
+        {
             PluginState::Failed
         } else if self.plugin_ids_waiting_for_permission_request.contains(&id) {
             PluginState::AwaitingPermission

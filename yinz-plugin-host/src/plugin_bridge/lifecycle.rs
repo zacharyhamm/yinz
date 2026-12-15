@@ -801,6 +801,10 @@ impl PluginBridge {
         pid: PluginId,
         plugin_map_deadline: Option<Instant>,
     ) -> Result<()> {
+        if let Some(run) = self.builds.reload_paths.remove(&pid) {
+            self.pending_plugin_reloads.remove(&run);
+        }
+        self.attaching.retain(|(id, _), _| *id != pid);
         self.builds.cancel(pid);
         self.web.retire_plugin(pid);
         self.pane_hooks.retain(|_, plugin_id| *plugin_id != pid);
@@ -1136,18 +1140,7 @@ impl PluginBridge {
             self.loading_plugins.retain(|(id, _)| *id != plugin_id);
             self.plugin_ids_waiting_for_permission_request
                 .remove(&plugin_id);
-            if self.pending_plugin_id_reloads.remove(&plugin_id) {
-                self.reload_plugin_with_id(plugin_id)
-                    .with_context(|| format!("run deferred reload of plugin {plugin_id}"))
-                    .non_fatal();
-            }
-            if let Some(run_plugin) = run_plugin
-                && self.pending_plugin_reloads.remove(&run_plugin)
-            {
-                self.reload_plugin(&run_plugin)
-                    .with_context(|| format!("run deferred reload of {}", run_plugin.location))
-                    .non_fatal();
-            }
+            self.resume_deferred_reload(plugin_id, run_plugin);
         }
         Ok(())
     }
@@ -1615,6 +1608,14 @@ impl PluginBridge {
         Ok(())
     }
 
+    fn discard_attachment(&mut self, id: PluginId, client: ClientId, reason: &str) {
+        if let Some(cache) = self.attaching.remove(&(id, client)) {
+            self.pending_pipes
+                .reject_cached(id, Some(cache.ticket), reason);
+            self.finish_pipe_requests();
+        }
+    }
+
     fn prepare_attachment(&mut self, plugin_id: PluginId, client_id: ClientId) {
         if !self.client_is_connected(&client_id)
             || self
@@ -1671,9 +1672,13 @@ impl PluginBridge {
         // owed to it, and a client attaching in that window used to wipe them, so a
         // lazily-loaded hook lost the very firing that loaded it. The cache now holds until
         // the plugin is ready, and is then applied to every client's instance.
-        self.cached_events_for_pending_plugins
+        let cache = self
+            .cached_events_for_pending_plugins
             .entry(plugin_id)
             .or_default();
+        if let Some(attachment) = self.attaching.remove(&(plugin_id, client_id)) {
+            cache.extend(attachment.messages);
+        }
         self.cached_resizes_for_pending_plugins
             .insert(plugin_id, (rows, columns));
 
@@ -1799,6 +1804,14 @@ impl PluginBridge {
 
     pub fn remove_client(&mut self, client_id: ClientId) {
         let released = self.builds.disconnect(client_id);
+        let pending: Vec<_> = self
+            .attaching
+            .keys()
+            .filter_map(|&(id, client)| (client == client_id).then_some(id))
+            .collect();
+        for id in pending {
+            self.discard_attachment(id, client_id, "Client disconnected before pipe delivery");
+        }
         self.cancel_client_picks(client_id);
         // Remove the client before its token; loaders with an older snapshot skip missing tokens.
         let was_connected = {

@@ -79,6 +79,12 @@ pub enum EventOrPipeMessage {
     ),
 }
 
+struct AttachmentCache {
+    // A separate pending-pipe recipient for each joining client.
+    ticket: u64,
+    messages: Vec<EventOrPipeMessage>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CachedPipeRoute {
     load: u64,
@@ -165,6 +171,7 @@ pub struct PluginBridge {
     /// streamable one. Kept here rather than on the screen because this thread is the one place
     /// every event passes through, whichever thread produced it.
     cli_event_subscribers: HashMap<ClientId, HashSet<EventType>>,
+    attaching: HashMap<(PluginId, ClientId), AttachmentCache>,
     cached_events_for_pending_plugins: HashMap<PluginId, Vec<EventOrPipeMessage>>,
     cached_resizes_for_pending_plugins: HashMap<PluginId, (usize, usize)>, // (rows, columns)
     cached_worker_messages: HashMap<PluginId, Vec<(ClientId, String, String, String)>>, // Vec<clientid,
@@ -390,6 +397,7 @@ impl PluginBridge {
             load_ids: HashMap::new(),
             manifest_attempts: HashMap::new(),
             shared_plugin_ids: HashSet::new(),
+            attaching: HashMap::new(),
             cached_events_for_pending_plugins: HashMap::new(),
             plugin_ids_waiting_for_permission_request: HashSet::new(),
             cached_resizes_for_pending_plugins: HashMap::new(),
@@ -1044,6 +1052,13 @@ impl PluginBridge {
         // loop once more to update the cached events for the pending plugins (probably currently
         // being loaded, we'll send them these events when they load)
         for (pid, cid, event) in updates.drain(..) {
+            for (&(id, owner), cache) in &mut self.attaching {
+                if Self::message_is_directed_at_plugin(pid, cid, &id, &owner, false) {
+                    cache
+                        .messages
+                        .push(EventOrPipeMessage::Event(Some(owner), event.clone()));
+                }
+            }
             for (plugin_id, cached_events) in self.cached_events_for_pending_plugins.iter_mut() {
                 if pid.is_none() || pid.as_ref() == Some(plugin_id) {
                     cached_events.push(EventOrPipeMessage::Event(cid, event.clone()));
@@ -1282,6 +1297,24 @@ impl PluginBridge {
                 request,
             });
         }
+        for (&(id, owner), cache) in &mut self.attaching {
+            if !Self::message_is_directed_at_plugin(plugin, client, &id, &owner, false) {
+                continue;
+            }
+            admitted = true;
+            if let Some(request) = request {
+                self.pending_pipes.cache(request, id, cache.ticket);
+            }
+            cache.messages.push(EventOrPipeMessage::PipeMessage(
+                Some(owner),
+                message.clone(),
+                request,
+                CachedPipeRoute {
+                    load: cache.ticket,
+                    directed,
+                },
+            ));
+        }
         for (id, cache) in &mut self.cached_events_for_pending_plugins {
             if plugin.is_some_and(|plugin| plugin != *id) {
                 continue;
@@ -1430,7 +1463,7 @@ impl PluginBridge {
                 false
             });
         }
-        let mut applied_plugin_paths = HashSet::new();
+        let mut applied_plugin_paths = HashMap::new();
         for plugin_id in plugin_ids.iter().copied() {
             if !done_receiving_permissions
                 && let Some(attempt) = self.manifest_attempts.get(&plugin_id)
@@ -1455,7 +1488,7 @@ impl PluginBridge {
             // The loader has returned, even if a live instance still needs permission.
             // Keeping it marked as loading would admit pipes after that instance fails.
             if let Some(run_plugin) = self.run_plugin_of_loading_plugin_id(plugin_id) {
-                applied_plugin_paths.insert(run_plugin.clone());
+                applied_plugin_paths.insert(plugin_id, run_plugin.clone());
                 self.refresh_loaded_plugin_location(plugin_id);
             }
             self.loading_plugins
@@ -1487,20 +1520,32 @@ impl PluginBridge {
                 .non_fatal();
         }
         for plugin_id in plugin_ids {
-            if self.pending_plugin_id_reloads.remove(&plugin_id) {
-                self.reload_plugin_with_id(plugin_id)
-                    .with_context(|| format!("run deferred reload of plugin {plugin_id}"))
-                    .non_fatal();
-            }
-        }
-        for run_plugin in applied_plugin_paths.drain() {
-            if self.pending_plugin_reloads.remove(&run_plugin) {
-                self.reload_plugin(&run_plugin)
-                    .with_context(|| format!("run deferred reload of {}", run_plugin.location))
-                    .non_fatal();
-            }
+            self.resume_deferred_reload(plugin_id, applied_plugin_paths.remove(&plugin_id));
         }
         Ok(())
+    }
+
+    fn resume_deferred_reload(&mut self, id: PluginId, run: Option<RunPlugin>) {
+        // Both load failure and replay can arrive before the executor drops
+        // the manifest reservation. Keep the original loading identity for URL requests.
+        if self.check_build(id).is_err() {
+            if let Some(run) = run.filter(|run| self.pending_plugin_reloads.contains(run)) {
+                self.builds.reload_paths.insert(id, run);
+            }
+            return;
+        }
+        if self.pending_plugin_id_reloads.remove(&id) {
+            self.reload_plugin_with_id(id)
+                .with_context(|| format!("run deferred reload of plugin {id}"))
+                .non_fatal();
+        }
+        if let Some(run) = run
+            && self.pending_plugin_reloads.remove(&run)
+        {
+            self.reload_plugin(&run)
+                .with_context(|| format!("run deferred reload of {}", run.location))
+                .non_fatal();
+        }
     }
     /// A shared plugin's single instance is keyed in the PluginMap under the client that loaded
     /// it. If that client is gone, hand the instance over to `new_owner` so that it keeps

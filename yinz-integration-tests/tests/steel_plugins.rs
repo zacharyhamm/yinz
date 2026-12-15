@@ -2031,6 +2031,16 @@ fn manifest_build_session_retarget_log_and_recovery() {
     let root = dir.path().canonicalize().unwrap();
     let current = root.join("active");
     let first = root.join("first");
+    // On Linux, the path and its escaped URL together exceed the status budget.
+    // Keep the full CLI round trip on platforms with shorter filesystem limits.
+    #[cfg(target_os = "linux")]
+    let second = {
+        let component = format!("{}{}", "x".repeat(100), " ".repeat(149));
+        let parent = (0..12).fold(root.clone(), |path, _| path.join(&component));
+        fs::create_dir_all(&parent).unwrap();
+        parent.join("second")
+    };
+    #[cfg(not(target_os = "linux"))]
     let second = root.join("second");
     for (plugin, label) in [(&first, "FIRST"), (&second, "SECOND")] {
         fs::create_dir(plugin).unwrap();

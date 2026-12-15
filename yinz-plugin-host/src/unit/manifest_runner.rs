@@ -3062,13 +3062,25 @@ fn manifest_build_stop_and_shutdown_cancel_and_ignore_completion() {
     }
 }
 
-#[test]
-fn manifest_build_selected_git_admission_differs_from_invalid_sibling() {
+const GIT_BASE: &str = "runner \"example\"\nentrypoint \"entry.data\"\npane\n";
+const BUILD_REPO: &str = "https://example.invalid/fixture.git";
+
+fn git(path: &str) -> RunPlugin {
+    RunPlugin {
+        location: RunPluginLocation::Git(yinz_types::input::git_plugin::GitPlugin {
+            repo: BUILD_REPO.into(),
+            entrypoint: path.into(),
+            revision: None,
+        }),
+        ..Default::default()
+    }
+}
+
+fn installed_build() -> (TestBridge, PathBuf, PathBuf, String) {
     use sha2::{Digest, Sha256};
-    use yinz_types::input::git_plugin::GitPlugin;
     let mut test = TestBridge::new();
     // Seed the installed selector directly. No Git command or network is required.
-    let repo = "https://example.invalid/fixture.git";
+    let repo = BUILD_REPO;
     let key = Sha256::digest(format!("{repo}\0None"))
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -3102,18 +3114,17 @@ fn manifest_build_selected_git_admission_differs_from_invalid_sibling() {
         table,
         std::env::vars_os,
     ));
-    let git = |path: &str| RunPlugin {
-        location: RunPluginLocation::Git(GitPlugin {
-            repo: repo.into(),
-            entrypoint: path.into(),
-            revision: None,
-        }),
-        ..Default::default()
-    };
     let manifest = root.join("plugin.kdl");
-    let base = "runner \"example\"\nentrypoint \"entry.data\"\npane\n";
-    fs::write(&manifest, format!("{base}build \"./make\"\n")).unwrap();
+    fs::write(&manifest, format!("{GIT_BASE}build \"./make\"\n")).unwrap();
     yinz_test_support::write_warm_script(&root.join("make"), "pwd -P > entry.data");
+    (test, root, installation, revision)
+}
+
+#[test]
+fn manifest_build_selected_git_admission_differs_from_invalid_sibling() {
+    let (mut test, root, installation, revision) = installed_build();
+    let selected = PathBuf::from("revisions").join(&revision);
+    let manifest = root.join("plugin.kdl");
     let id = start(&mut test, git("tools/plugin.kdl"));
     pump_build(&mut test, true);
     assert_eq!(
@@ -3132,7 +3143,7 @@ fn manifest_build_selected_git_admission_differs_from_invalid_sibling() {
         message.contains("git://") && message.contains("./make"),
         "{message}"
     );
-    fs::write(&manifest, base).unwrap();
+    fs::write(&manifest, GIT_BASE).unwrap();
     fs::write(
         root.parent().unwrap().join("plugin.kdl"),
         "runner \"exec\"\ncommand \"./out\"\nbuild \"./missing\"\n",
@@ -3195,8 +3206,10 @@ fn manifest_build_attach_disconnect_and_rejection_release_queue() {
         .bridge
         .cached_events_for_pending_plugins
         .contains_key(&id));
+    joining_pipe(&mut test, id);
     test.bridge.remove_client(ClientId::new(2));
     pump_build(&mut test, false);
+    assert_eq!(test.pipe_failures(), ["joining"]);
     assert_eq!(test.instance_id(id, ClientId::new(1)), original);
     fs::write(root.join("source"), "fresh").unwrap();
     compiler(&root, COMPILE);
@@ -3208,4 +3221,264 @@ fn manifest_build_attach_disconnect_and_rejection_release_queue() {
     test.bridge.plugin_executor.register_plugin(id);
     test.finish_reload(id);
     assert!(!calls(&root).contains("init fresh"));
+}
+
+fn joining_pipe(test: &mut TestBridge, id: PluginId) {
+    test.bridge
+        .pipe_messages(
+            vec![(
+                Some(id),
+                Some(ClientId::new(2)),
+                PipeMessage::new(
+                    PipeSource::Cli("joining".into()),
+                    "joining",
+                    &None,
+                    &None,
+                    true,
+                ),
+            )],
+            tokio::sync::mpsc::channel(1).0,
+            None,
+        )
+        .unwrap();
+    assert!(test.bridge.pending_pipes.has_recipient(id));
+}
+
+#[test]
+fn manifest_build_attachment_replays_only_joining_client_in_order() {
+    use yinz_types::keys::{BareKey, KeyWithModifier};
+    let (_dir, root) = fixture("pane", "pane\npermissions \"ReadApplicationState\"");
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let events = FileEvents::new(&root);
+    fs::write(root.join("source"), "joining").unwrap();
+    compiler(
+        &root,
+        &format!(
+            "touch entered\nwhile [ ! -f release ]; do :; done\n{}",
+            COMPILE.replace("manifest-pane", "manifest-pipe")
+        ),
+    );
+    test.bridge.add_client(ClientId::new(2)).unwrap();
+    events.wait("attach started", || root.join("entered").exists());
+    let key = |test: &mut TestBridge, client, ch| {
+        test.bridge
+            .update_plugins(
+                vec![(
+                    Some(id),
+                    Some(ClientId::new(client)),
+                    Event::Key(KeyWithModifier::new(BareKey::Char(ch))),
+                )],
+                tokio::sync::mpsc::channel(1).0,
+            )
+            .unwrap();
+    };
+    key(&mut test, 1, 'a');
+    key(&mut test, 2, 'b');
+    joining_pipe(&mut test, id);
+    key(&mut test, 2, 'c');
+    test.settle(id);
+    assert!(frames_by_client(&mut test, id)
+        .contains(&(ClientId::new(1), "size one argument edited".into())));
+    assert_eq!(calls(&root).matches("update ").count(), 1);
+    fs::write(root.join("release"), "").unwrap();
+    pump_build(&mut test, true);
+    test.finish_reload(id);
+    assert_eq!(test.pipe_acknowledgements(), ["joining"]);
+    assert!(
+        frames_by_client(&mut test, id).contains(&(ClientId::new(2), "size joining edited".into()))
+    );
+    let log = calls(&root);
+    let delivered: Vec<_> = log
+        .lines()
+        .filter(|l| l.starts_with("update ") || *l == "pipe")
+        .collect();
+    assert_eq!(delivered.len(), 4, "{log}");
+    assert!(
+        delivered[0].contains("\"a\"")
+            && delivered[1].contains("\"b\"")
+            && delivered[2] == "pipe"
+            && delivered[3].contains("\"c\""),
+        "{log}"
+    );
+}
+
+#[test]
+fn manifest_build_returning_client_failure_and_retry() {
+    use yinz_types::cli::{PluginOperation as Op, PluginState};
+    let (_dir, root) = fixture("pane", "pane");
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    test.bridge.remove_client(ClientId::new(1));
+    test.settle(id);
+    assert!(!test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .has_available_instance(id));
+    compiler(&root, "exit 37");
+    test.bridge.add_client(ClientId::new(2)).unwrap();
+    joining_pipe(&mut test, id);
+    pump_build(&mut test, true);
+    assert_eq!(test.pipe_failures(), ["joining"]);
+    let status = |test: &mut TestBridge| {
+        test.bridge
+            .plugin_request(
+                lifecycle_request(Op::Inspect, &run(&root)),
+                ClientId::new(2),
+            )
+            .unwrap()
+            .plugins
+            .remove(0)
+    };
+    let failed = status(&mut test);
+    assert_eq!(failed.state, PluginState::Failed);
+    let error = failed.latest_error.unwrap();
+    assert!(
+        error.contains("37") && error.contains(&root.display().to_string()),
+        "{error}"
+    );
+    test.bridge.remove_client(ClientId::new(2));
+    compiler(&root, "exit 41");
+    test.bridge.add_client(ClientId::new(4)).unwrap();
+    pump_build(&mut test, true);
+    assert!(status(&mut test).latest_error.unwrap().contains("41"));
+    test.bridge.remove_client(ClientId::new(4));
+    fs::write(root.join("source"), "retry").unwrap();
+    compiler(&root, COMPILE);
+    test.bridge.add_client(ClientId::new(3)).unwrap();
+    pump_build(&mut test, true);
+    test.finish_reload(id);
+    let running = status(&mut test);
+    assert_eq!(running.state, PluginState::Running);
+    assert!(running.latest_error.is_none());
+    assert!(calls(&root).contains("init retry"));
+}
+
+#[test]
+fn manifest_build_git_deferred_reload_survives_success_and_failure() {
+    use yinz_types::cli::PluginOperation;
+    for (fail, by_id) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut test, root, _, _) = installed_build();
+        let run = git("tools/plugin.kdl");
+        let first = if fail {
+            "if [ ! -f tried ]; then touch tried; exit 33; fi"
+        } else {
+            ""
+        };
+        yinz_test_support::write_warm_script(
+            &root.join("make"),
+            &format!("echo built >> builds\n{first}\npwd -P > entry.data"),
+        );
+        let client = ClientId::new(1);
+        test.connect(&[client]);
+        let id = queue_build(&mut test, run.clone());
+        let mut request = lifecycle_request(PluginOperation::Reload, &run);
+        request.target = Some(format!("plugin_{id}"));
+        if by_id {
+            test.bridge.plugin_request(request.clone(), client).unwrap();
+        } else {
+            test.bridge.reload_plugin(&run).unwrap();
+        }
+        let pending = |test: &TestBridge| {
+            if by_id {
+                test.bridge.pending_plugin_id_reloads.contains(&id)
+            } else {
+                test.bridge.pending_plugin_reloads.contains(&run)
+            }
+        };
+        assert!(pending(&test));
+        pump_build(&mut test, false);
+        assert!(test
+            .bridge
+            .plugin_request(request, client)
+            .unwrap_err()
+            .to_string()
+            .contains("build already in progress"));
+        let bus = test.receiver::<PluginInstruction>();
+        let deadline = Instant::now() + rv::default_timeout();
+        let mut releases = 0;
+        let mut failures = 0;
+        while releases < 2 {
+            match bus
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .0
+            {
+                PluginInstruction::ManifestPrepared(ticket) => {
+                    test.bridge.manifest_prepared(ticket).unwrap()
+                },
+                PluginInstruction::ApplyCachedEvents {
+                    load_id,
+                    plugin_ids,
+                    done_receiving_permissions,
+                } => {
+                    test.bridge
+                        .apply_cached_events_for_load(
+                            load_id,
+                            plugin_ids,
+                            done_receiving_permissions,
+                            tokio::sync::mpsc::channel(1).0,
+                        )
+                        .unwrap();
+                },
+                PluginInstruction::PluginFailed {
+                    plugin_id,
+                    load_id,
+                    generation,
+                    instance_id,
+                    error,
+                    failed_to_load,
+                    ..
+                } => {
+                    assert!(fail && error.contains("33"), "{error}");
+                    failures += 1;
+                    test.bridge
+                        .plugin_failed(
+                            plugin_id,
+                            load_id,
+                            generation,
+                            instance_id,
+                            error,
+                            failed_to_load,
+                        )
+                        .unwrap();
+                },
+                PluginInstruction::ManifestReleased(ticket) => {
+                    if releases == 0 {
+                        assert!(pending(&test));
+                    }
+                    test.bridge.manifest_released(ticket);
+                    releases += 1;
+                },
+                _ => {},
+            }
+        }
+        assert_eq!(failures, usize::from(fail));
+        assert!(!pending(&test));
+        assert_eq!(
+            fs::read_to_string(root.join("builds")).unwrap(),
+            "built\nbuilt\n"
+        );
+        assert_eq!(
+            calls(&root).matches("init git").count(),
+            if fail { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn manifest_build_log_hint_falls_back_to_quoted_absolute_path() {
+    let path = PathBuf::from(format!(
+        "/tmp/it's/{}plugin.kdl",
+        format!("{}/", " ".repeat(240)).repeat(12)
+    ));
+    let target = Url::from_file_path(&path).unwrap();
+    assert!(target.as_str().len() > 8192);
+    let diagnostic =
+        background_plugins::build_diagnostic(&path, target.as_str(), &"é".repeat(2000));
+    assert!(diagnostic.len() <= 8192);
+    let quoted = path.to_str().unwrap().replace('\'', "'\\''");
+    assert!(diagnostic.contains(&format!("yinz plugins log '{quoted}'")));
 }
