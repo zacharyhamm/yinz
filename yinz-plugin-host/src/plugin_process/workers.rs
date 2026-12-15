@@ -4,6 +4,16 @@ use crate::background_worker::tests::{observe, Step};
 use crate::background_worker::Message;
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
+
+fn check_running(plugin: &PluginProcess) -> Result<()> {
+    RUNTIMES.with_borrow(|runtimes| {
+        runtimes
+            .get(&plugin.generation())
+            .context("missing worker runtime")?
+            .check_running()
+    })
+}
+
 pub(crate) fn run(
     name: &str,
     spec: RunnerSpec,
@@ -11,11 +21,14 @@ pub(crate) fn run(
     cancel: Arc<AtomicBool>,
     generation: u64,
     receiver: Receiver<Message>,
+    startup: &mut crate::background_worker::Startup,
     source_guard: Option<Arc<std::fs::File>>,
 ) -> Result<()> {
     #[cfg(test)]
     let path = &spec.path.clone();
-    let mut plugin = PluginProcess::with_generation(spec, env, cancel, generation, Some(name))?;
+    let manifest = startup.is_some();
+    let mut plugin =
+        PluginProcess::start_generation(spec, env, cancel, generation, Some(name), startup)?;
     // Finished(Eval) confirms graph loading and the worker now retains its own root.
     drop(source_guard);
     #[cfg(test)]
@@ -38,7 +51,27 @@ pub(crate) fn run(
     let mut jobs = VecDeque::new();
     let mut active_reservation = None;
     let mut pause = None;
-    while let Ok(message) = receiver.recv() {
+    let mut next_probe = Instant::now();
+    loop {
+        let message = if manifest {
+            if plugin.is_disposed() || plugin.env().cancel.load(Ordering::Acquire) {
+                break;
+            }
+            // Check elapsed time even on a continuously readable inbox.
+            if Instant::now() >= next_probe {
+                check_running(&plugin)?;
+                next_probe = Instant::now() + Duration::from_millis(100);
+            }
+            match receiver.recv_timeout(next_probe.saturating_duration_since(Instant::now())) {
+                Ok(message) => message,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if let Ok(message) = receiver.recv() {
+            message
+        } else {
+            break;
+        };
         if plugin.is_disposed() || plugin.env().cancel.load(Ordering::Acquire) {
             break;
         }
@@ -111,6 +144,8 @@ pub(crate) fn run(
             let Some((client, name, payload, reservation)) = jobs.pop_front() else {
                 if let Some((gate, reply)) = pause.take() {
                     gate.arrive(reply);
+                    // A resumed worker may have exited while parked.
+                    next_probe = Instant::now();
                     if gate.retired() {
                         plugin.dispose_with_cleanup(false);
                         return Ok(());

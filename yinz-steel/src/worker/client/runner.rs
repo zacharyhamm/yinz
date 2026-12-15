@@ -186,6 +186,24 @@ pub struct Payload {
 }
 
 impl Client {
+    /// Observe an ordinary worker between callbacks without entering guest code.
+    pub fn check_running(&self) -> Result<()> {
+        ensure!(
+            self.0.ordinary && !self.0.failed,
+            "expected a live ordinary runner"
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.0
+                .process
+                .0
+                .status()
+                .map_err(|error| anyhow!("runner status: {error:?}"))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        bail!("runner supervision unavailable")
+    }
+
     pub fn steel(runtime: WorkerRuntime) -> Self {
         Self(runtime)
     }
@@ -278,6 +296,29 @@ impl<'a> Group<'a> {
             runner: payload.runner,
         };
         runtime.initialize_staged(state, init, deadline)
+    }
+
+    /// Actorless roster confirmation is independent of pane discovery.
+    pub fn describe_names(&mut self) -> Result<Outcome<Vec<String>>> {
+        let deadline = self.0.now() + DEADLINE;
+        ensure!(self.0.ordinary, "expected an ordinary runner");
+        self.0
+            .ready()
+            .context("missing runner handshake")?
+            .require("describe-names")?;
+        Ok(self
+            .ordinary_call(
+                None,
+                v::Operation::DescribeNames,
+                deadline,
+                ResultKind::Value,
+            )?
+            .map_result(|r| match r? {
+                Output::Value(value) => {
+                    serde_json::from_value(value).context("decoding worker names")
+                },
+                _ => bail!("expected worker names"),
+            }))
     }
 
     /// Optional, actorless manifest discovery. Never grant callback authority.
@@ -397,10 +438,24 @@ impl Charges {
         let result = match f.value {
             Ok(value) => {
                 if kind == ResultKind::Value {
-                    let v::Value::Pane(value @ Value::Bool(_)) = value else {
-                        bail!("expected boolean pane declaration")
-                    };
-                    Ok(Output::Value(value))
+                    // Session matches the variant to the pending discovery operation.
+                    match value {
+                        v::Value::Pane(value @ Value::Bool(_)) => Ok(Output::Value(value)),
+                        v::Value::Names(value) => {
+                            let names = value.as_array().context("expected worker names array")?;
+                            ensure!(names.len() <= 16, "more than 16 worker names");
+                            for (i, item) in names.iter().enumerate() {
+                                let name = item.as_str().context("expected worker name string")?;
+                                ensure!(
+                                    (1..=128).contains(&name.len()),
+                                    "worker name must be 1–128 UTF-8 bytes"
+                                );
+                                ensure!(!names[..i].contains(item), "duplicate worker name");
+                            }
+                            Ok(Output::Value(value))
+                        },
+                        _ => bail!("expected boolean pane declaration"),
+                    }
                 } else {
                     match value {
                         v::Value::Unit | v::Value::Unchanged => {},

@@ -35,6 +35,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if mode.starts_with("manifest-") {
         ready.capabilities.clear();
+        if mode.contains("-names") {
+            ready.capabilities.push("describe-names".into());
+        }
+        if mode.contains("-workers") || mode == "manifest-configured" {
+            ready.capabilities.push("workers".into());
+        }
+        if mode.starts_with("manifest-workers-ready")
+            && std::path::Path::new("calls").exists()
+            && std::fs::File::create_new("selected").is_ok()
+        {
+            match gate("child")? {
+                b'r' => ready.capabilities.retain(|c| c != "workers"),
+                b'x' => return Ok(()),
+                b'y' => {},
+                _ => panic!(),
+            }
+        }
         if mode != "manifest-no-render" {
             ready.capabilities.push("render".into());
         }
@@ -542,6 +559,16 @@ mod registry {
     }
 }
 
+// A test controls exactly when the peer may proceed or exit, independently of stdin.
+fn gate(label: &str) -> io::Result<u8> {
+    let socket = std::os::unix::net::UnixDatagram::bind(label)?;
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(40)))?;
+    socket.send_to(label.as_bytes(), "control")?;
+    let mut byte = [0];
+    socket.recv(&mut byte)?;
+    Ok(byte[0])
+}
+
 fn manifest(
     mode: &str,
     init: Initialize,
@@ -550,7 +577,10 @@ fn manifest(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::current_dir()?;
     assert_eq!(root, init.root);
-    assert_eq!(init.role, Role::Parent);
+    let worker = match &init.role {
+        Role::Parent => None,
+        Role::Worker(worker) => Some(worker.name.as_str()),
+    };
     assert_ne!(init.plugin.generation, 0);
     assert!(!init.server.binary.is_empty());
     assert_eq!(init.runner, Json::Null);
@@ -569,10 +599,28 @@ fn manifest(
         );
     }
     assert!(args.next().is_none());
+    if mode.contains("-workers") || mode == "manifest-configured" {
+        assert_eq!(std::env::var("YINZ_PLUGIN_ID")?, init.plugin.id.to_string());
+        assert_eq!(
+            std::env::var("YINZ_PLUGIN_RUNNER")?,
+            if init.entry.is_some() {
+                "example"
+            } else {
+                "exec"
+            }
+        );
+    }
+    let path = worker.map_or_else(
+        || "calls".to_owned(),
+        |_| format!("worker-{}", init.plugin.generation),
+    );
     let mut log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("calls")?;
+        .open(path)?;
+    if let Some(name) = worker {
+        writeln!(log, "worker {name} {}", std::process::id())?;
+    }
     writeln!(
         log,
         "init {label} {} {}",
@@ -592,10 +640,23 @@ fn manifest(
         let _: HostMessage = CODEC.read_json(input)?;
         return Ok(());
     }
-    CODEC.write_json(
-        output,
-        &RunnerMessage::Finished(Finished::success(id, Value::Unit)),
-    )?;
+    let mut initial = Finished::success(id, Value::Unit);
+    if worker.is_some() {
+        initial.busy = Some(mode == "manifest-workers-busy");
+        initial.worker_init = Some(WorkerInit {
+            phase: Phase::Bind,
+            eval: Capture {
+                output: "worker module".to_string().into(),
+                diagnostics: Port::default(),
+            },
+        });
+        initial.output = "worker bind".to_string().into();
+        if mode == "manifest-workers-init-error" {
+            initial.value = Err("worker initialization refused".into());
+        }
+    }
+    CODEC.write_json(output, &RunnerMessage::Finished(initial))?;
+    let mut count = 0;
     let mut changed = false;
     let mut last_payload = String::new();
     let mut loaded = false;
@@ -625,7 +686,81 @@ fn manifest(
             assert_eq!(id, r.next_id);
             Ok(r.reply)
         };
+        let mut busy = false;
+        let mut rejection = false;
+        let mut failure = false;
+        let mut exit = false;
+        if worker.is_some() {
+            assert!(matches!(
+                call.operation,
+                Operation::Message(_)
+                    | Operation::Event(_)
+                    | Operation::Tick
+                    | Operation::PermissionResult(_)
+            ));
+        }
         match call.operation {
+            Operation::Message(message) => {
+                let name = worker.unwrap();
+                count += 1;
+                writeln!(
+                    log,
+                    "job {count} {} {} {}",
+                    message.name,
+                    message.payload,
+                    call.actor.as_ref().unwrap().id
+                )?;
+                match message.name.as_str() {
+                    "crash" => return Ok(()),
+                    "fail" => failure = true,
+                    "reject" => rejection = true,
+                    "hold" => busy = true,
+                    "exit" | "busy-exit" => {
+                        busy = message.name == "busy-exit";
+                        exit = true;
+                    },
+                    "clients" => {
+                        callback(json!("ListClients"), None)??;
+                        busy = true;
+                    },
+                    "timer" => {
+                        callback(json!({"SetTimeout":0.001}), None)??;
+                    },
+                    "reply" => {
+                        callback(
+                            json!({"PostMessageToPlugin":{"name":name,"payload":message.payload}}),
+                            None,
+                        )??;
+                    },
+                    "permissions" => {
+                        let allowed = callback(json!("GetLayoutDir"), None)?.is_ok();
+                        writeln!(log, "read {allowed}")?;
+                        for (key, list) in [
+                            ("read", json!(["ReadApplicationState"])),
+                            ("empty", json!([])),
+                        ] {
+                            callback(json!({"RequestPluginPermissions":list}), Some(key.into()))??;
+                        }
+                        busy = true;
+                    },
+                    _ => {},
+                }
+            },
+            Operation::Event(e) => writeln!(log, "event {} {}", e.event, call.actor.unwrap().id)?,
+            Operation::DescribeNames => {
+                assert!(!loaded && call.actor.is_none() && worker.is_none());
+                writeln!(log, "names")?;
+                if mode == "manifest-names-host" {
+                    CODEC.write_json(output, &forbidden(id))?;
+                    let _: HostMessage = CODEC.read_json(input)?;
+                    return Ok(());
+                }
+                value = match mode {
+                    "manifest-names-pane" => Value::Pane(json!(true)),
+                    "manifest-names" | "manifest-describe-names" => Value::Names(json!([])),
+                    _ => Value::Names(serde_json::from_slice(&std::fs::read("names.json")?)?),
+                };
+            },
             Operation::Describe(d) => {
                 assert!(!loaded && call.actor.is_none() && mode.starts_with("manifest-describe"));
                 described = true;
@@ -642,6 +777,7 @@ fn manifest(
                     return Ok(());
                 }
                 value = Value::Pane(match mode {
+                    "manifest-describe-object" => json!({"pane":true,"workers":[]}),
                     "manifest-describe-bad" => json!("true"),
                     "manifest-describe-false" => json!(false),
                     _ => json!(d.configuration["view"] != "off"),
@@ -687,6 +823,16 @@ fn manifest(
                             Err(reason) => writeln!(log, "{label} denied: {reason}")?,
                         }
                     }
+                }
+                if mode == "manifest-workers-load-crash" {
+                    return Ok(());
+                }
+                if mode == "manifest-workers-jobs" {
+                    callback(json!({"Subscribe":["CustomMessage"]}), None)??;
+                    callback(
+                        json!({"RequestPluginPermissions":["ReadApplicationState"]}),
+                        Some("parent".into()),
+                    )??;
                 }
                 if mode == "manifest-key-crash" {
                     callback(json!({"Subscribe":["InterceptedKeyPress"]}), None)??;
@@ -754,6 +900,15 @@ fn manifest(
             },
             Operation::Update(e) => {
                 writeln!(log, "update {}", e.event)?;
+                if mode == "manifest-workers-jobs" {
+                    writeln!(log, "actor {}", call.actor.as_ref().unwrap().id)?;
+                    if e.event == "ConfigWasWrittenToDisk" {
+                        callback(
+                            json!({"PostMessageTo":{"worker_name":"first","name":"reply","payload":"echo"}}),
+                            None,
+                        )??;
+                    }
+                }
                 if e.event.get("Hook").is_some() {
                     writeln!(log, "hook {}", call.actor.as_ref().unwrap().id)?;
                 }
@@ -803,7 +958,20 @@ fn manifest(
         let mut finished = Finished::success(id, value);
         finished.render_requested = redraw;
         finished.loaded = loaded;
+        finished.busy = worker.map(|_| busy);
+        if rejection {
+            finished.diagnostics = "rejected fixture job".to_string().into();
+        }
+        if failure {
+            finished.value = Err("terminal fixture failure".into());
+        }
         CODEC.write_json(output, &RunnerMessage::Finished(finished))?;
+        if exit {
+            output.flush()?;
+            if gate(&format!("exit-{}", init.plugin.generation))? == b'x' {
+                return Ok(());
+            }
+        }
     }
     Ok(())
 }

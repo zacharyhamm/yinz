@@ -357,21 +357,7 @@ impl PluginLoader {
                     #[cfg(test)]
                     crate::plugin_process::preparation_observation::capability(&process, "workers");
                 }
-                let mut seen = std::collections::HashSet::new();
-                for name in names {
-                    if !seen.insert(name.clone()) {
-                        continue;
-                    }
-                    if let Some(workers) = &process.env().workers {
-                        workers.spawn(
-                            name,
-                            self.runner.spec(prepared, &self.registry)?,
-                            self.worker_env(process.env()),
-                            prepared.guard.clone(),
-                        )?;
-                    }
-                }
-                Ok(())
+                self.start_workers(process.env(), prepared, names)
             })();
             if let Err(error) = workers_started {
                 process.dispose_with_cleanup(false);
@@ -560,6 +546,74 @@ impl PluginLoader {
         parent.resolved_source_path = Some(parent.plugin_config.path.clone());
         let worker = self.worker_env(&parent);
         [parent, worker]
+    }
+
+    fn start_workers(
+        &self,
+        parent: &PluginEnv,
+        prepared: &PreparedEntry,
+        names: Vec<String>,
+    ) -> Result<()> {
+        use std::{
+            sync::mpsc::{self, RecvTimeoutError},
+            time::{Duration, Instant},
+        };
+
+        if names.is_empty() {
+            return Ok(());
+        }
+        let workers = parent
+            .workers
+            .as_ref()
+            .context("missing parent worker registry")?;
+        // Only manifest launches need admission. Give the whole roster one
+        // 30-second handshake budget plus dispatch margin, including spawning.
+        let admission = parent.fixed_grants.then(|| {
+            let (sender, receiver) = mpsc::channel();
+            (sender, receiver, Instant::now() + Duration::from_secs(35))
+        });
+        let mut seen = HashSet::new();
+        for name in names {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let spec = self.runner.spec(prepared, &self.registry)?;
+            let env = self.worker_env(parent);
+            if let Some((sender, _, _)) = &admission {
+                workers.spawn_with_startup(
+                    name,
+                    spec,
+                    env,
+                    prepared.guard.clone(),
+                    Some(sender.clone()),
+                )?;
+            } else {
+                workers.spawn(name, spec, env, prepared.guard.clone())?;
+            }
+        }
+        let Some((sender, receiver, deadline)) = admission else {
+            return Ok(());
+        };
+        drop(sender);
+        // No registry or map lock is held while the children negotiate.
+        let mut remaining = seen.len();
+        while remaining > 0 {
+            anyhow::ensure!(
+                !self.cancel.load(Ordering::Acquire) && !self.script_client_disconnected(),
+                CANCELLED_BY_HOST
+            );
+            let wait = deadline.saturating_duration_since(Instant::now());
+            anyhow::ensure!(!wait.is_zero(), "manifest worker Ready deadline exceeded");
+            match receiver.recv_timeout(wait.min(Duration::from_millis(50))) {
+                Ok(result) => {
+                    result?;
+                    remaining -= 1;
+                },
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => bail!("manifest worker exited before Ready"),
+            }
+        }
+        Ok(())
     }
 
     fn worker_env(&self, parent: &PluginEnv) -> PluginEnv {

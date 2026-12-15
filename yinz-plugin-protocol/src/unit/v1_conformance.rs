@@ -312,6 +312,25 @@ fn v1_lifecycle_one_host_call() -> Result<()> {
     Ok(())
 }
 #[test]
+fn v1_manifest_discovery() {
+    for pane in [false, true] {
+        for names in [false, true] {
+            let mut ready = Ready::steel(false);
+            assert!(!ready.supports("describe") && !ready.supports("describe-names"));
+            if pane {
+                ready.capabilities.push("describe".into());
+            }
+            if names {
+                ready.capabilities.push("describe-names".into());
+            }
+            let session = Session::negotiate(&Hello::new(false), ready).unwrap();
+            assert_eq!(session.ready().supports("describe"), pane);
+            assert_eq!(session.ready().supports("describe-names"), names);
+        }
+    }
+}
+
+#[test]
 fn v1_worker_role() -> Result<()> {
     let mut p = Peer::new("worker");
     let init = p.start(true)?;
@@ -407,6 +426,31 @@ fn v1_bounded_stderr() {
     assert_eq!(&p.hooks.stderr, b"short fi");
     p.retire()
 }
+#[test]
+fn manifest_worker_status_observes_exit() -> Result<()> {
+    let mut peer = Peer::new("exit");
+    peer.start(true)?;
+    peer.owner.status().unwrap();
+    peer.begin(
+        Operation::Tick,
+        Some(Actor {
+            id: 1,
+            generation: None,
+        }),
+        Entry::Enter,
+        Group::Start,
+    )?;
+    // The peer exits normally on the first call. No further I/O drives retirement.
+    while peer.owner.status().is_ok() {
+        ensure!(Instant::now() < peer.deadline, "worker did not exit");
+        std::thread::yield_now();
+    }
+    assert!(peer.owner.stopped());
+    assert!(peer.owner.reaped_status().unwrap().success());
+    peer.retire();
+    Ok(())
+}
+
 #[test]
 fn v1_mid_call_exit() {
     fault("exit", &["Exited", "Eof"])

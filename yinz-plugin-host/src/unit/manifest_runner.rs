@@ -1,3 +1,8 @@
+use crate::background_worker::{Message, Workers, POST_OVERHEAD};
+use crate::plugin_process::preparation_observation as prep;
+use std::os::unix::net::UnixDatagram;
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::plugin_process::{describe_observation as discovery, source_observation as source};
 use std::{
@@ -491,7 +496,7 @@ fn manifest_runner_configured_and_git() {
     fs::write(root.join("entry.data"), "input").unwrap();
     fs::write(
         root.join("plugin.kdl"),
-        "runner \"example\"\nentrypoint \"entry.data\"\npane\n",
+        "runner \"example\"\nentrypoint \"entry.data\"\npane\nworkers \"first\"\n",
     )
     .unwrap();
     let config = format!(
@@ -514,6 +519,10 @@ fn manifest_runner_configured_and_git() {
         ..Default::default()
     };
     let id = start(&mut test, git);
+    let workers = registry(&test);
+    let (g, _, _) = workers.worker_state("first");
+    workers.barrier(g);
+    assert!(worker_log(&root, g).contains("init configured label"));
     assert!(frames(&mut test, id).contains(&"size configured label".into()));
     let map = test.bridge.plugin_map.lock().unwrap();
     let metadata = map.reload_metadata(id).unwrap();
@@ -1179,5 +1188,804 @@ fn manifest_runner_provider_registration_and_disposal() {
         }
         assert!(provider("peer-agent").is_none());
         assert!(project().is_none());
+    }
+}
+
+const TWO: &str = "workers \"first\" \"second\"";
+
+fn registry(test: &TestBridge) -> Arc<Workers> {
+    let mut all = test.bridge.plugin_map.lock().unwrap().all_workers();
+    assert_eq!(all.len(), 1);
+    all.pop().unwrap()
+}
+
+fn worker_log(root: &Path, generation: u64) -> String {
+    fs::read_to_string(root.join(format!("worker-{generation}"))).unwrap()
+}
+
+fn post(workers: &Workers, name: &str, job: &str) {
+    workers
+        .post(name, ClientId::new(1), job.into(), "body".into())
+        .unwrap();
+}
+
+fn control(root: &Path) -> UnixDatagram {
+    let socket = UnixDatagram::bind(root.join("control")).unwrap();
+    socket
+        .set_read_timeout(Some(rv::default_timeout()))
+        .unwrap();
+    socket
+}
+
+fn receive(socket: &UnixDatagram) -> String {
+    let mut bytes = [0; 64];
+    let len = socket.recv(&mut bytes).unwrap();
+    String::from_utf8(bytes[..len].into()).unwrap()
+}
+
+fn failure(test: &TestBridge, id: PluginId, name: &str) {
+    let screen = test.receiver::<ScreenInstruction>();
+    let end = Instant::now() + rv::default_timeout();
+    loop {
+        if let ScreenInstruction::PluginNotify {
+            plugin_id, text, ..
+        } = screen
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .0
+        {
+            assert_eq!(plugin_id, id);
+            assert!(
+                text.contains(name) && text.contains(&format!("yinz plugins log plugin_{id}")),
+                "{text}"
+            );
+            break;
+        }
+    }
+}
+
+#[test]
+fn manifest_worker_discovery_and_launch_order() {
+    for mode in [
+        "workers",
+        "names-workers",
+        "describe-names-workers",
+        "describe-workers",
+    ] {
+        let pane = if mode.starts_with("describe") {
+            "pane"
+        } else {
+            ""
+        };
+        let (_dir, root) = fixture(mode, &format!("{pane}\n{TWO}"));
+        fs::write(root.join("names.json"), r#"["second","first"]"#).unwrap();
+        let trace = prep::Trace::default();
+        let _guard = prep::observe(&root.join("plugin.kdl"), trace.clone());
+        let mut test = TestBridge::new();
+        let id = start(&mut test, run(&root));
+        let workers = registry(&test);
+        let log = calls(&root);
+        assert_eq!(
+            log.matches("names").count(),
+            usize::from(mode.contains("names"))
+        );
+        assert_eq!(
+            log.matches("describe").count(),
+            usize::from(mode.contains("describe"))
+        );
+        let mut pids = HashSet::new();
+        let mut generations = HashSet::from([workers.parent_generation]);
+        let mut order = vec![];
+        for name in ["first", "second"] {
+            let (g, _, _) = workers.worker_state(name);
+            order.push((g, name.to_owned()));
+            workers.barrier(g);
+            let log = worker_log(&root, g);
+            assert!(
+                log.contains(&format!("init one argument {id} {g}")),
+                "{log}"
+            );
+            assert!(generations.insert(g));
+            assert!(pids.insert(
+                log.lines()
+                    .next()
+                    .unwrap()
+                    .strip_prefix(&format!("worker {name} "))
+                    .unwrap()
+                    .to_owned()
+            ));
+        }
+        assert_eq!(
+            trace
+                .lock()
+                .iter()
+                .filter_map(|event| match event {
+                    prep::Event::Spawn(_, g, name, ..) => Some((*g, name.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            order
+        );
+    }
+    let (_dir, root) = fixture("names", "");
+    let mut test = TestBridge::new();
+    start(&mut test, run(&root));
+    assert_eq!(calls(&root).matches("names").count(), 1);
+}
+
+#[test]
+fn manifest_worker_invalid_rosters_prevent_spawn() {
+    use serde_json::json;
+    for (mode, declaration, names, reason) in [
+        ("pane", TWO, json!([]), "lacks capability workers"),
+        ("describe-names-workers", TWO, json!([]), "pane declaration"),
+        ("names-workers", "", json!(["first"]), "disagrees"),
+        ("names-workers", TWO, json!(["first"]), "disagrees"),
+        (
+            "names-workers",
+            TWO,
+            json!(["first", "second", "extra"]),
+            "disagrees",
+        ),
+        (
+            "names-workers",
+            TWO,
+            json!(["first", "Second"]),
+            "disagrees",
+        ),
+        ("names-workers", TWO, json!(["first", "first"]), "duplicate"),
+        ("names-workers", TWO, json!([1]), "string"),
+        ("names-workers", TWO, json!({}), "array"),
+        ("names-workers", TWO, json!([""]), "UTF-8"),
+        ("names-workers", TWO, json!(["é".repeat(65)]), "UTF-8"),
+        ("names-workers", TWO, json!(["é".repeat(64)]), "disagrees"),
+        ("names-workers", TWO, json!(vec!["name"; 17]), "16 worker"),
+    ] {
+        let (_dir, root) = fixture(mode, declaration);
+        fs::write(root.join("names.json"), names.to_string()).unwrap();
+        let mut test = TestBridge::new();
+        let mut context = test.context(1, 1, "");
+        context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let trace = prep::Trace::default();
+        let _guard = prep::observe(&root.join("plugin.kdl"), trace.clone());
+        let err = format!("{:#}", test.load(context).unwrap_err());
+        assert!(
+            err.contains(reason) && err.contains("exec") && err.contains("plugin"),
+            "{err}"
+        );
+        assert!(!trace
+            .lock()
+            .iter()
+            .any(|e| matches!(e, prep::Event::Spawn(..))));
+        assert!(!calls(&root).contains("load"));
+        if mode.starts_with("describe") {
+            assert!(!calls(&root).contains("names"));
+        }
+    }
+}
+
+#[test]
+fn manifest_worker_child_ready_admission() {
+    for action in [b'r', b'x', b'c', b'y'] {
+        let (_dir, root) = fixture("workers-ready", TWO);
+        let socket = control(&root);
+        let mut test = TestBridge::new();
+        let mut context = test.context(1, 1, "");
+        context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let cancel = context.cancel.clone();
+        let trace = prep::Trace::default();
+        let _guard = prep::observe(&root.join("plugin.kdl"), trace.clone());
+        let (done, result) = mpsc::channel();
+        test.bridge.plugin_executor.execute_for_plugin(
+            context.plugin_id,
+            move |senders, map, clients| {
+                let result = PluginLoader::new(context, senders, map, clients)
+                    .without_connected_clients()
+                    .start_plugin();
+                done.send(result).unwrap();
+            },
+        );
+        assert_eq!(receive(&socket), "child");
+        trace.wait_until(
+            "sibling bound before gated Ready",
+            rv::default_timeout(),
+            |trace| {
+                trace
+                    .iter()
+                    .any(|e| matches!(e, prep::Event::Bound(..)))
+                    .then_some(())
+            },
+        );
+        assert!(!calls(&root).contains("load"));
+        if action == b'c' {
+            cancel.store(true, Ordering::Release);
+        } else {
+            socket.send_to(&[action], root.join("child")).unwrap();
+        }
+        let result = result.recv_timeout(rv::default_timeout()).unwrap();
+        if action == b'y' {
+            result.unwrap();
+            assert!(calls(&root).contains("load"));
+        } else {
+            let error = format!("{:#}", result.unwrap_err());
+            if action == b'r' {
+                assert!(
+                    error.contains("plugin")
+                        && error.contains("script")
+                        && error.contains("lacks capability workers"),
+                    "{error}"
+                );
+            }
+            assert!(!calls(&root).contains("load"));
+            let report = test.owner().wait(|r| {
+                r.events
+                    .iter()
+                    .filter(|e| matches!(e, rv::Event::Joined(..)))
+                    .count()
+                    >= 2
+            });
+            for name in ["first", "second"] {
+                assert_eq!(
+                    report.joined(report.id(&format!("worker:{name}"))),
+                    Some(true)
+                );
+            }
+            assert_eq!(
+                trace
+                    .lock()
+                    .iter()
+                    .filter(|e| matches!(
+                        e,
+                        prep::Event::Consume(_, yinz_plugin_protocol::v1::Role::Worker(_), ..)
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn manifest_worker_initial_busy_fifo_and_rejection() {
+    let logs = description::capture();
+    let (_dir, root) = fixture("workers-busy", TWO);
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let workers = registry(&test);
+    let (first, bytes, _) = workers.worker_state("first");
+    let (second, _, _) = workers.worker_state("second");
+    for name in ["hold", "reject", "next"] {
+        post(&workers, "first", name);
+    }
+    post(&workers, "second", "other");
+    workers.barrier(second);
+    workers.barrier(first);
+    assert!(!worker_log(&root, first).contains("job"));
+    let charged = bytes.load(Ordering::Relaxed);
+    assert_eq!(charged, 3 * POST_OVERHEAD + 26);
+    let tick = |generation| {
+        test.bridge
+            .plugin_tick(id, generation, tokio::sync::mpsc::channel(1).0);
+        test.settle(id);
+        workers.barrier(generation);
+    };
+    tick(first);
+    assert_eq!(charged, bytes.load(Ordering::Relaxed));
+    assert!(worker_log(&root, first).ends_with("job 1 hold body 1\n"));
+    assert!(!worker_log(&root, second).contains("tick"));
+    tick(first);
+    assert_eq!(0, bytes.load(Ordering::Relaxed));
+    assert!(worker_log(&root, first).ends_with("job 2 reject body 1\njob 3 next body 1\n"));
+    assert!(logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("rejected fixture job")));
+    tick(second);
+    assert!(worker_log(&root, second).ends_with("job 1 other body 1\n"));
+    assert!(!test
+        .receiver::<ScreenInstruction>()
+        .try_iter()
+        .any(|(i, _)| matches!(i, ScreenInstruction::PluginNotify { .. })));
+}
+
+#[test]
+fn manifest_worker_messages_permissions_and_timer() {
+    for granted in [false, true] {
+        let grants = if granted {
+            "permissions \"ReadApplicationState\""
+        } else {
+            ""
+        };
+        let (_dir, root) = fixture("workers-jobs", &format!("{TWO}\n{grants}"));
+        let mut test = TestBridge::new();
+        let cache = test.bridge.permission_cache_path(None).unwrap();
+        let before = fs::read(&cache).ok();
+        let id = start(&mut test, run(&root));
+        let workers = registry(&test);
+        let (first, _, _) = workers.worker_state("first");
+        let (second, _, _) = workers.worker_state("second");
+        let instructions = test.receiver::<PluginInstruction>();
+        update(&mut test, id);
+        let next_reply = || {
+            let deadline = Instant::now() + rv::default_timeout();
+            loop {
+                if let PluginInstruction::PluginReply(pid, client, g, event, reply) = instructions
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                    .0
+                {
+                    assert_eq!(pid, id);
+                    return (client, g, event, reply);
+                }
+            }
+        };
+        let (client, g, event, reply) = next_reply();
+        assert_eq!(client, ClientId::new(1));
+        assert_eq!(g, workers.parent_generation);
+        assert_eq!(event, Event::CustomMessage("first".into(), "echo".into()));
+        test.bridge
+            .plugin_replies(
+                id,
+                g,
+                vec![(client, event, Some(reply))],
+                tokio::sync::mpsc::channel(1).0,
+            )
+            .unwrap();
+        test.settle(id);
+        assert!(reply.claim().is_none());
+        assert!(calls(&root).contains("CustomMessage"));
+        let actor = ClientId::new(2);
+        test.connect(&[client, actor]);
+        workers
+            .post("first", actor, "permissions".into(), "check".into())
+            .unwrap();
+        // The first barrier follows the job, the second follows its two private answers.
+        workers.barrier(first);
+        workers.barrier(first);
+        let PluginInstruction::PluginReply(_, _, _, input, claim) =
+            crate::test_env::notification(first, actor, Event::InputReceived)
+        else {
+            panic!()
+        };
+        workers.send(first, Message::Event(actor, input, Some(claim)));
+        workers.barrier(first);
+        assert!(claim.claim().is_none());
+        if granted {
+            workers
+                .post("first", actor, "clients".into(), String::new())
+                .unwrap();
+            workers.barrier(first);
+            let screen = test.receiver::<ScreenInstruction>();
+            let (pid, client, generation) = screen
+                .try_iter()
+                .find_map(|(instruction, _)| match instruction {
+                    ScreenInstruction::ListClientsToPlugin(pid, client, generation) => {
+                        Some((pid, client, generation))
+                    },
+                    ScreenInstruction::RequestPluginPermissions(..) => {
+                        panic!("fixed grants prompted")
+                    },
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!((pid, client, generation), (id, actor, Some(first)));
+            // Complete the screen request through the same mailbox as the plugin thread.
+            test.bridge
+                .senders
+                .send_plugin_event(pid, client, generation, Event::ListClients(vec![]))
+                .unwrap();
+            let (target, g, event, reply) = next_reply();
+            assert_eq!((target, g), (actor, first));
+            test.bridge
+                .plugin_replies(
+                    id,
+                    g,
+                    vec![(actor, event, Some(reply))],
+                    tokio::sync::mpsc::channel(1).0,
+                )
+                .unwrap();
+            test.settle(id);
+            workers.barrier(first);
+            assert!(reply.claim().is_none());
+            assert!(worker_log(&root, first).contains("ListClients"));
+            assert!(!calls(&root).contains("ListClients"));
+        }
+        workers
+            .post("first", actor, "timer".into(), "tick".into())
+            .unwrap();
+        let (target, g, event, reply) = next_reply();
+        assert_eq!((target, g), (actor, first));
+        assert!(matches!(event, Event::Timer(_)));
+        test.bridge
+            .plugin_replies(
+                id,
+                g,
+                vec![(actor, event, Some(reply))],
+                tokio::sync::mpsc::channel(1).0,
+            )
+            .unwrap();
+        test.settle(id);
+        workers.barrier(first);
+        workers.barrier(second);
+        assert!(reply.claim().is_none());
+        let log = worker_log(&root, first);
+        let answer = if granted { "Granted" } else { "Denied" };
+        assert!(
+            log.contains("job 1 reply echo 1") && log.contains("job 2 permissions check 2"),
+            "{log}"
+        );
+        assert!(log.contains(&format!("read {granted}")), "{log}");
+        assert_eq!(
+            log.matches(&format!("answer read {answer} 2\nanswer empty Granted 2"))
+                .count(),
+            1,
+            "{log}"
+        );
+        assert_eq!(log.matches("answer ").count(), 2);
+        assert_eq!(
+            calls(&root)
+                .matches(&format!("answer parent {answer} 1"))
+                .count(),
+            1
+        );
+        assert_eq!(log.contains("InputReceived"), granted);
+        assert!(log.contains("Timer") && log.ends_with(" 2\n"), "{log}");
+        assert!(!worker_log(&root, second).contains("event") && !calls(&root).contains("Timer"));
+        assert_eq!(fs::read(cache).ok(), before);
+        assert!(test.bridge.permission_requests.is_empty());
+        assert!(!test
+            .receiver::<ScreenInstruction>()
+            .try_iter()
+            .any(|(i, _)| matches!(i, ScreenInstruction::RequestPluginPermissions(..))));
+    }
+}
+
+#[test]
+fn manifest_worker_terminal_failures_are_local() {
+    let logs = description::capture();
+    for job in ["init", "crash", "fail", "exit", "busy-exit", "traffic"] {
+        logs.lock().unwrap().clear();
+        let (mode, roster) = if job == "init" {
+            ("workers-init-error", "workers \"first\"")
+        } else {
+            ("workers", TWO)
+        };
+        let (_dir, root) = fixture(mode, roster);
+        let socket = control(&root);
+        let mut test = TestBridge::new();
+        let id = start(&mut test, run(&root));
+        let workers = registry(&test);
+        let (g, bytes, _) = workers.worker_state("first");
+        if job != "init" {
+            let traffic = job == "traffic";
+            let job = if traffic { "busy-exit" } else { job };
+            post(&workers, "first", job);
+            if job.ends_with("exit") {
+                let path = receive(&socket);
+                if job == "busy-exit" {
+                    post(&workers, "first", "waiting");
+                }
+                workers.barrier(g);
+                assert_eq!(
+                    bytes.load(Ordering::Relaxed) > POST_OVERHEAD * 2,
+                    job == "busy-exit"
+                );
+                if traffic {
+                    // Always enqueue the next probe before the receive loop can block.
+                    // A timeout-only exit detector would never run here.
+                    fn enqueue(workers: Arc<Workers>, g: u64, deadline: Instant) {
+                        let next = workers.clone();
+                        workers.send(
+                            g,
+                            Message::Probe(Box::new(move || {
+                                if Instant::now() < deadline {
+                                    enqueue(next, g, deadline);
+                                }
+                            })),
+                        );
+                    }
+                    enqueue(workers.clone(), g, Instant::now() + rv::default_timeout());
+                    workers.barrier(g);
+                }
+                socket.send_to(b"x", root.join(path)).unwrap();
+            }
+        }
+        failure(&test, id, "first");
+        assert_eq!(
+            logs.lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains("Plugin worker first failed"))
+                .count(),
+            1
+        );
+        assert!(!workers.contains(g));
+        assert_eq!(bytes.load(Ordering::Relaxed), 0);
+        assert!(workers
+            .post("first", ClientId::new(1), "late".into(), String::new())
+            .is_err());
+        assert!(!worker_log(&root, g).contains("waiting"));
+        if job != "init" {
+            post(&workers, "second", "alive");
+            let other = workers.worker_state("second").0;
+            workers.barrier(other);
+            assert!(worker_log(&root, other).contains("job 1 alive"));
+        }
+        update(&mut test, id);
+        assert!(calls(&root).contains("ConfigWasWrittenToDisk"));
+        test.bridge.unload_plugin(id).unwrap();
+        test.settle(id);
+        assert!(!test
+            .receiver::<ScreenInstruction>()
+            .try_iter()
+            .any(|(i, _)| matches!(i, ScreenInstruction::PluginNotify { .. })));
+    }
+}
+
+fn pause(
+    test: &TestBridge,
+) -> (
+    crate::update_quiescence::Quiescence,
+    crate::update_quiescence::PauseGate,
+    Receiver<Result<(), String>>,
+) {
+    use crate::update_quiescence::{NativeTasks, Quiescence};
+    let (tx, rx) = channels::unbounded();
+    let pause = Quiescence::begin(
+        "test".into(),
+        &test.bridge,
+        &SenderWithContext::new(tx),
+        &NativeTasks::default(),
+    )
+    .unwrap();
+    let crate::clipboard_history::Message::Pause(gate, ack) =
+        rx.recv_timeout(rv::default_timeout()).unwrap().0
+    else {
+        panic!()
+    };
+    let (send, receive) = mpsc::channel();
+    pause.reply_when_ready(send);
+    ack.send(()).unwrap();
+    (pause, gate, receive)
+}
+
+#[test]
+fn manifest_worker_pause_later_disconnect_and_retry() {
+    let (_dir, root) = fixture("workers", TWO);
+    let socket = control(&root);
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let workers = registry(&test);
+    for name in ["first", "second"] {
+        post(&workers, name, "busy-exit");
+        post(&workers, name, "waiting");
+        let g = workers.worker_state(name).0;
+        assert_eq!(receive(&socket), format!("exit-{g}"));
+        workers.barrier(g);
+    }
+    let (_attempt, gate, result) = pause(&test);
+    let (first, second) =
+        workers
+            .pause_order
+            .wait_until("both pause requests", rv::default_timeout(), |order| {
+                (order.len() == 2).then(|| (order[0], order[1]))
+            });
+    // These probes follow Pause in each inbox and cannot run if either arrived early.
+    workers.barrier(first);
+    workers.barrier(second);
+    let (healthy, failed) = if workers.worker_state("first").0 == first {
+        ("first", "second")
+    } else {
+        ("second", "first")
+    };
+    let (_, bytes, _) = workers.worker_state(failed);
+    socket
+        .send_to(b"x", root.join(format!("exit-{second}")))
+        .unwrap();
+    failure(&test, id, failed);
+    assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(workers.generations().unwrap(), [first]);
+    assert!(result.try_recv().is_err() && !gate.resumed());
+    socket
+        .send_to(b"y", root.join(format!("exit-{first}")))
+        .unwrap();
+    test.bridge
+        .plugin_tick(id, first, tokio::sync::mpsc::channel(1).0);
+    let error = result
+        .recv_timeout(rv::default_timeout())
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("did not reach"), "{error}");
+    assert!(gate.resumed());
+    post(&workers, healthy, "after");
+    workers.barrier(first);
+    assert!(worker_log(&root, first).contains("job 2 waiting body 1\njob 3 after body 1"));
+    let (retry, gate, result) = pause(&test);
+    result.recv_timeout(rv::default_timeout()).unwrap().unwrap();
+    post(&workers, healthy, "parked");
+    assert!(!worker_log(&root, first).contains("parked"));
+    retry.resume();
+    assert!(gate.resumed());
+    workers.barrier(first);
+    assert!(worker_log(&root, first).contains("parked"));
+    let (retire, gate, result) = pause(&test);
+    result.recv_timeout(rv::default_timeout()).unwrap().unwrap();
+    retire.retire(&test.bridge).unwrap();
+    assert!(gate.retired());
+}
+
+#[test]
+fn manifest_worker_reload_joins_before_replacement_and_drops_stale_delivery() {
+    let (_dir, root) = fixture("workers", TWO);
+    let mut test = TestBridge::new();
+    let path = root.join("plugin.kdl");
+    let processes = Arc::new(Mutex::new(HashMap::new()));
+    let observed = processes.clone();
+    let _guard = source::observe(&path, move |g, phase| {
+        if let source::Phase::Ready(runtime) = phase {
+            observed
+                .lock()
+                .unwrap()
+                .insert(g, (runtime.interruption_handle(), runtime.reaped_status()));
+        }
+    });
+    let id = start(&mut test, run(&root));
+    let old = registry(&test);
+    let (first, bytes, cancel_first) = old.worker_state("first");
+    let (second, _, cancel_second) = old.worker_state("second");
+    post(&old, "first", "timer");
+    let messages = test.receiver::<PluginInstruction>();
+    let deadline = Instant::now() + rv::default_timeout();
+    let (actor, timer, reply) = loop {
+        if let PluginInstruction::PluginReply(pid, client, g, event @ Event::Timer(_), reply) =
+            messages
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .0
+        {
+            assert_eq!((pid, g), (id, first));
+            break (client, event, reply);
+        }
+    };
+    post(&old, "first", "hold");
+    post(&old, "first", "stale");
+    old.barrier(first);
+    assert!(bytes.load(Ordering::Relaxed) > 2 * POST_OVERHEAD);
+    post(&old, "second", "crash");
+    failure(&test, id, "second");
+    drop(_guard);
+    let observed = Arc::new(OnceLock::new());
+    let check = observed.clone();
+    let previous = old.clone();
+    let _guard = source::observe(&path, move |_, phase| {
+        if matches!(phase, source::Phase::Ready(_)) {
+            // The first replacement Ready precedes Initialize and Load.
+            check.get_or_init(|| {
+                let mut joined = previous.joined.lock().clone();
+                joined.sort_unstable();
+                (
+                    joined,
+                    cancel_first.load(Ordering::Acquire),
+                    cancel_second.load(Ordering::Acquire),
+                    processes
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .all(|(_, status)| status().is_some()),
+                )
+            });
+        }
+    });
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+    assert_eq!(
+        observed.get(),
+        Some(&(vec![first, second], true, true, true))
+    );
+    assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    assert!(!worker_log(&root, first).contains("stale"));
+    assert!(reply.claim().is_none());
+    let new = registry(&test);
+    assert_ne!(old.parent_generation, new.parent_generation);
+    test.bridge
+        .plugin_replies(
+            id,
+            first,
+            vec![(actor, timer.clone(), Some(reply))],
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+    test.bridge
+        .plugin_event(
+            id,
+            first,
+            vec![(actor, timer)],
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+    test.bridge
+        .plugin_tick(id, second, tokio::sync::mpsc::channel(1).0);
+    test.settle(id);
+    for g in new.generations().unwrap() {
+        new.barrier(g);
+        assert!(![first, second].contains(&g));
+        let log = worker_log(&root, g);
+        assert!(
+            !log.contains("Timer") && !log.contains("tick") && !log.contains("job"),
+            "{log}"
+        );
+    }
+    assert_eq!(calls(&root).matches("load false").count(), 2);
+    assert!(!test
+        .receiver::<ScreenInstruction>()
+        .try_iter()
+        .any(|(i, _)| matches!(i, ScreenInstruction::PluginNotify { .. })));
+}
+
+#[test]
+fn manifest_worker_partial_spawn_and_load_failure_join_started_threads() {
+    for partial in [true, false] {
+        let (_dir, root) = fixture("workers-load-crash", TWO);
+        let mut test = TestBridge::new();
+        let mut context = test.context(1, 1, "");
+        context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let _obs = partial.then(|| {
+            let obs = crate::background_worker::tests::Observations::new(&root.join("plugin.kdl"));
+            obs.fail_spawn("second");
+            obs
+        });
+        let error = format!("{:#}", test.load(context).unwrap_err());
+        assert_eq!(error.contains("injected spawn failure"), partial, "{error}");
+        assert_eq!(calls(&root).contains("load"), !partial);
+        let started = if partial { 1 } else { 2 };
+        let report = test.owner().wait(|r| {
+            r.events
+                .iter()
+                .filter(|e| matches!(e, rv::Event::Joined(..)))
+                .count()
+                >= started
+        });
+        for name in ["first", "second"].iter().take(started) {
+            assert_eq!(
+                report.joined(report.id(&format!("worker:{name}"))),
+                Some(true)
+            );
+        }
+        assert!(test.bridge.all_plugin_ids().is_empty());
+    }
+}
+
+#[test]
+fn manifest_worker_each_peer_confirms_and_owns_its_roster() {
+    let (_dir, root) = fixture("names-workers", TWO);
+    fs::write(root.join("names.json"), r#"["first","second"]"#).unwrap();
+    let mut test = TestBridge::new();
+    test.connect(&[ClientId::new(1), ClientId::new(2)]);
+    let (id, _) = test
+        .bridge
+        .load_plugin(
+            &Some(run(&root)),
+            None,
+            Size { rows: 5, cols: 40 },
+            None,
+            false,
+            Some(ClientId::new(1)),
+            shown(),
+        )
+        .unwrap();
+    test.finish_reload(id);
+    let registries = test.bridge.plugin_map.lock().unwrap().all_workers();
+    assert_eq!(registries.len(), 2);
+    assert_eq!(calls(&root).matches("names").count(), 2);
+    let mut unique = HashSet::new();
+    for workers in registries {
+        assert!(unique.insert(workers.parent_generation));
+        for name in ["first", "second"] {
+            let g = workers.worker_state(name).0;
+            workers.barrier(g);
+            assert!(unique.insert(g));
+            assert!(worker_log(&root, g).starts_with(&format!("worker {name} ")));
+        }
     }
 }

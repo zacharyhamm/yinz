@@ -2057,7 +2057,7 @@ fn manifest_location_notification_uses_incoming_directory() {
     std::fs::write(tools.join("launch"), "").unwrap();
     std::fs::write(
         tools.join("plugin.kdl"),
-        "runner \"exec\"\ncommand \"./launch\"\nworkers \"job\"\n",
+        "runner \"absent\"\nentrypoint \"launch\"\nworkers \"job\"\n",
     )
     .unwrap();
     let (sender, screen, teardown) = owned_default(None, None);
@@ -2118,7 +2118,7 @@ fn manifest_location_notification_uses_incoming_directory() {
     let policy = list.plugins.iter().find(|plugin| plugin.id == id).unwrap();
     let error = policy.latest_error.as_deref().unwrap();
     assert!(
-        error.contains("manifest workers are unsupported"),
+        error.contains("unknown plugin runner \"absent\""),
         "{error}"
     );
     assert!(

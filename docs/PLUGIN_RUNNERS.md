@@ -1006,10 +1006,10 @@ ends the session after the terminal is flushed. A web edit carries written, keep
 (Replace or Unchanged). An Unchanged render omits only that recipient's
 asset. Frame with an empty string sends an explicit empty asset.
 
-Describe with configuration runs only for a scanned declaration. Compare
+For Steel, Describe with configuration runs only for a scanned declaration. Compare
 the evaluated pane before the separate DescribeNames. Validate the full
 raw roster before scheduling one worker per distinct exact name in first
-occurrence order. Worker startup remains asynchronous. The first targeted
+occurrence order. Steel worker startup remains asynchronous. The first targeted
 CLI stream owns a configured REPL through ordinary Pipe refusal and replay.
 Eval and Close are reserved independently of Pipe. Only the owner may close.
 
@@ -1224,6 +1224,15 @@ plugins (#420). Each manifest list has at most 16 distinct names of 1–128 UTF-
 bytes each. Names are unique by their exact decoded strings, so each name
 addresses one worker.
 
+For both configured runners and `exec`, each parent gets its own persistent
+process per declared name. The host requests launches in manifest order.
+A nonempty list requires `workers` on the parent and every child's own Ready.
+Children can reach Ready in any order. A failed handshake cancels and joins
+all started children before load failure. Once all have advertised support,
+parent Load can proceed without waiting for worker Initialize or binding.
+Workers share the parent's fixed manifest grants and permission queue, even
+when the grant set is empty.
+
 Steel plugins declare workers in source. After Eval, the host queries the
 same supervised parent in two stages with host commands disabled.
 When a scan exists, `Describe` calls `yinz-pane-declared?` to seal the declaration.
@@ -1296,6 +1305,18 @@ even if the guest already settled the job. The host reports each available
 port under the source identity, display first, before logging the failure.
 The worker releases its active and queued reservations on exit.
 
+To reject a job and continue, return success with `busy: false` and put the
+reason in diagnostics. After Ready, a failed Initialize, failed callback or
+process exit ends that manifest worker. The host checks process status even
+between calls, including while a deferred job blocks the queue. It logs the
+failure and attempts one notification. The parent and siblings continue.
+Posts to the stopped worker fail until reload.
+
+An update waits for every live worker to drain before pausing the parent.
+If a pending arrival disconnects, the attempt fails and resumes the gate.
+Arrivals share one 60-second deadline. An earlier deferred job can delay
+observation of a later disconnect. Retry skips workers that finished cleanup.
+
 Owners: #393 (Steel workers on typed operations), #420 (manifest workers), #412
 (Rust SDK workers).
 
@@ -1336,16 +1357,17 @@ deadline. Failed or interrupted instances skip guest cleanup.
 ## Capabilities
 
 **Decision**: a runner advertises capabilities in `Ready`. The initial names are
-`render`, `pipe`, `palette`, `web`, `workers` and `eval`.
+`render`, `pipe`, `palette`, `web`, `workers`, `describe`, `describe-names` and `eval`.
 
 | Capability | Enables | Host behaviour when the runner lacks it | Status |
 |---|---|---|---|
 | `render` | `render` calls | A plugin that declares a pane fails to load. | **Decision** |
 | `pipe` | `pipe` calls | A directed pipe fails with the plugin, runner and missing capability in the diagnostic. Broadcasts skip this recipient and continue, succeeding even if every recipient is skipped. Cached pipes keep their original targeting. | **Implemented** |
 | `describe` | Optional pane confirmation for manifest parents | The host uses the manifest alone. | **Implemented** |
+| `describe-names` | Optional worker roster confirmation for manifest parents | The host uses the manifest worker list alone. | **Implemented** |
 | `palette` | `palette` calls | The host never sends `palette`; the plugin offers no palette entries. | **Decision** |
 | `web` | `web` calls | The host never sends `web`; the plugin offers no web routes. | **Decision** |
-| `workers` | the `worker {name}` role | A plugin that declares workers fails to load. | **Decision** |
+| `workers` | the `worker {name}` role | A plugin that declares workers fails to load. | **Implemented** |
 | `eval` | the Steel-extension `Eval` operation | Not used by the plugin lifecycle. `yinz repl` and tooling require it and refuse a runner without it. | **Decision** |
 
 **Decision**: a load failure for a missing capability carries a diagnostic that
@@ -1483,9 +1505,17 @@ configuration. Return a boolean in `Value::Pane`. Any disagreement with the
 effective declaration, malformed result or host call fails startup. Omit the
 capability to rely on the manifest alone.
 
+Independently, a parent may advertise `describe-names`. After any pane
+confirmation and render capability check, the host sends one actorless
+`DescribeNames` without arguments, before starting children. Return
+`Value::Names` with a JSON array such as `["refresh", "index"]`. It must
+match the entire manifest roster, including an empty list, in any order.
+Invalid names, duplicates, missing or extra names and host calls fail startup.
+Omitting this capability leaves the manifest list unchanged. Each discovery
+call has its own 30-second deadline and capture limits.
+
 Launch targets must already exist or be available through PATH. Yinz does
-not run `build` yet (#408). Nonempty `workers` lists fail before launch
-until #420. Provider discovery is separate (#407).
+not run `build` yet (#408). Provider discovery is separate (#407).
 
 **Decision** (Q5): `plugin.kdl` describes non-Steel plugins only. Steel plugins
 keep their source declarations and get no manifest.
@@ -2337,7 +2367,7 @@ Project providers have no offline descriptor.
 
 This manifest requires a configured runner named `python` that speaks the runner
 protocol and a `plugin.py` file alongside `plugin.kdl`. The provider declaration
-names a companion JSON file in the same directory. Omit the workers line to run it today.
+names a companion JSON file in the same directory. The runner must support both roles and advertise `workers`.
 
 ```kdl
 runner "python"
@@ -2413,12 +2443,12 @@ owning issue.
 | `yinz-async-permission` | Steel worker | `PermissionResult` | #392 | **Implemented** |
 | `yinz-request-render` after load | Steel worker | `initial_render` arms the next poll | #392 | **Implemented** |
 | `Output::Changed` and host read of `%async-loaded` | Steel worker | `LifecycleResult` carries `render_requested` and `loaded` | #392 | **Implemented** |
-| `yinz-worker-names` | `steel/workers.rs` | `DescribeNames` for Steel and manifest `workers` for other runners | #607, #420 | **Implemented** for private Steel |
+| `yinz-worker-names` | `steel/workers.rs` | `DescribeNames` for Steel and optional `DescribeNames` confirmation for manifests | #607, #420 | **Implemented** for Steel and manifest runners |
 | `yinz-pane-declared?` | `steel/workers.rs` | `Describe` for Steel and manifest `pane` for other runners | #607, #402 | **Implemented** for private Steel |
-| `yinz-worker-bind` | Steel SDK | Worker-role Initialize | #393 | **Implemented** for private Steel |
-| `yinz-worker-event` | Steel SDK | `WorkerEvent` | #393 | **Implemented** for private Steel |
-| `yinz-worker-ready` | Steel SDK | `busy` on the callback result | #393 | **Implemented** for private Steel |
-| `yinz-worker-message` | Steel SDK | `WorkerMessage` | #393 | **Implemented** for private Steel |
+| `yinz-worker-bind` | Steel SDK | Worker-role Initialize | #393 | **Implemented** for Steel and manifest runners |
+| `yinz-worker-event` | Steel SDK | `WorkerEvent` | #393 | **Implemented** for Steel and manifest runners |
+| `yinz-worker-ready` | Steel SDK | `busy` on the callback result | #393 | **Implemented** for Steel and manifest runners |
+| `yinz-worker-message` | Steel SDK | `WorkerMessage` | #393 | **Implemented** for Steel and manifest runners |
 | `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
 | Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Only Eval remains behind `eval`. Value and Invoke are internal | #397, #401 | **Decision** |
 | Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Handled inside the worker without callback messages | #396 | **Decision** |
@@ -2433,7 +2463,7 @@ owning issue.
 | Production typed replies | `yinz-plugin-host/src/response.rs`, `yinz_exports.rs` | Check granted results and preserve the decoded Rust API and Steel wire | #516 | **Implemented** |
 | PLUGIN_PROTOCOL.md reference | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Implemented** |
 | Pre-load pane scan | `runner.rs`, `steel/preparation.rs`, `yinz-steel/src/manifest.rs` | Steel prepares the entry and declaration before enqueue and confirms the scan after Initialize. Manifest parents use the same ledger and confirm only when advertising describe. | #402, #406 | **Implemented** |
-| Worker names read after evaluation | `steel/workers.rs` | Steel `DescribeNames` after pane comparison or without a scan, manifest `workers` for other runners | #607, #420 | **Implemented** for private Steel |
+| Worker names read after evaluation | `steel/workers.rs` | Steel `DescribeNames` after pane comparison or without a scan, optional `DescribeNames` confirmation for manifests | #607, #420 | **Implemented** for Steel and manifest runners |
 | Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Decision** |
 | Extension gates: `PluginConfig::from_run_plugin`, `is_script_plugin`, `main.scm` defaults | `yinz-config`, `yinz-plugin-authoring`, `yinz-types` | Widened to accept `plugin.kdl`; the `main.scm` default stays | #405, #414 | **Decision** |
 | `yinz-tile` depends on `yinz-runtime` | `yinz-tile` | Removed before the Rust SDK shipped | #409, #206 | **Implemented** |

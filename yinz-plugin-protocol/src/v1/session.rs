@@ -76,7 +76,7 @@ impl Ready {
         }
     }
     pub fn supports(&self, cap: &str) -> bool {
-        (cap == "describe" || CAPABILITIES.contains(&cap))
+        (matches!(cap, "describe" | "describe-names") || CAPABILITIES.contains(&cap))
             && self.capabilities.iter().any(|s| s == cap)
     }
     pub fn require(&self, cap: &str) -> Result<()> {

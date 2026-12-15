@@ -418,10 +418,21 @@ impl PluginProcess {
 
     fn with_generation(
         spec: RunnerSpec,
+        env: PluginEnv,
+        client_cancel: Arc<AtomicBool>,
+        generation: u64,
+        worker: Option<&str>,
+    ) -> Result<Self> {
+        Self::start_generation(spec, env, client_cancel, generation, worker, &mut None)
+    }
+
+    fn start_generation(
+        spec: RunnerSpec,
         mut env: PluginEnv,
         client_cancel: Arc<AtomicBool>,
         generation: u64,
         worker: Option<&str>,
+        startup: &mut crate::background_worker::Startup,
     ) -> Result<Self> {
         let started = Instant::now();
         if env.cancel.load(Ordering::Acquire) || client_cancel.load(Ordering::Acquire) {
@@ -497,6 +508,14 @@ impl PluginProcess {
         }
         if worker.is_some() {
             env.require_capability("workers")?;
+            // Admission ends at Ready. Initialization and binding can proceed independently.
+            if let Some(sender) = startup.as_ref() {
+                sender
+                    .send(Ok(()))
+                    .map_err(|_| anyhow!(CANCELLED_BY_HOST))?;
+                // Keep a failed send on the startup path during partial rollback.
+                *startup = None;
+            }
         }
         #[cfg(test)]
         let mut runtime = runtime;

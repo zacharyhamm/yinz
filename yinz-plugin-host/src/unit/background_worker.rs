@@ -951,3 +951,24 @@ fn ordinary_named_worker_binding() {
     );
     trace.check(g, &["Tick", "Message", "Tick"], 3);
 }
+
+impl Workers {
+    pub(crate) fn worker_state(&self, name: &str) -> (u64, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let workers = self.workers.lock().unwrap();
+        let worker = &workers[name];
+        (
+            worker.generation,
+            worker.queued_bytes.clone(),
+            worker.cancel.clone(),
+        )
+    }
+
+    pub(crate) fn barrier(&self, generation: u64) {
+        let (send, receive) = mpsc::channel();
+        self.send(
+            generation,
+            Message::Probe(Box::new(move || send.send(()).unwrap())),
+        );
+        receive.recv_timeout(rv::default_timeout()).unwrap();
+    }
+}

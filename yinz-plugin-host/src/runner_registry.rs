@@ -109,18 +109,15 @@ impl RunnerRegistry {
                 };
                 format!("unknown plugin runner {name:?}\nconfigured runners: {configured}")
             } else {
-                if file.manifest.workers.is_empty() {
-                    // A reload can reselect a different physical parent. Keep the declaration
-                    // for the next read, but initialize this instance with the prepared identity.
-                    if matches!(config.location, RunPluginLocation::File(_)) {
-                        config.location = RunPluginLocation::File(path);
-                    }
-                    return Ok(Some(Arc::new(crate::manifest::Manifest {
-                        file,
-                        name: name.to_owned(),
-                    })));
+                // A reload can reselect a different physical parent. Keep the declaration
+                // for the next read, but initialize this instance with the prepared identity.
+                if matches!(config.location, RunPluginLocation::File(_)) {
+                    config.location = RunPluginLocation::File(path);
                 }
-                format!("manifest workers are unsupported (runner {name:?})")
+                return Ok(Some(Arc::new(crate::manifest::Manifest {
+                    file,
+                    name: name.to_owned(),
+                })));
             };
             // Keep the source prefix for log attribution and the short reason on its own line.
             bail!("{marker} {}{MANIFEST_REASON}{reason}", path.display());

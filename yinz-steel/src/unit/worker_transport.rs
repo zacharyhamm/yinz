@@ -2897,6 +2897,40 @@ mod manifest_runner_describe_tests {
     }
 
     #[test]
+    fn manifest_worker_status() {
+        let (_dir, client) = peer("manifest-names");
+        client.check_running().unwrap();
+        client.interruption_handle().interrupt();
+        assert!(client.check_running().is_err());
+    }
+
+    #[test]
+    fn manifest_runner_describe_names() {
+        for (mode, cause) in [
+            ("manifest-names-host", "forbidden HostCall"),
+            ("manifest-names-pane", "unexpected runner result"),
+        ] {
+            let (_dir, mut client) = peer(mode);
+            let pid = client.test_runtime().process_id();
+            let error = client.group().describe_names().unwrap_err();
+            assert!(format!("{error:#}").contains(cause), "{error:#}");
+            reaped(pid);
+        }
+        let (_dir, mut client) = peer("manifest-names");
+        assert!(client.group().describe(json!({})).is_err());
+        assert!(client
+            .group()
+            .describe_names()
+            .unwrap()
+            .result
+            .unwrap()
+            .is_empty());
+        let (_dir, mut client) = peer("manifest-describe");
+        assert!(client.group().describe_names().is_err());
+        assert!(client.group().describe(json!({})).unwrap().result.unwrap());
+    }
+
+    #[test]
     fn manifest_runner_describe_frame_fit_and_unsent_over() {
         let (_dir, mut client) = peer("manifest-describe");
         let call = |configuration| {
@@ -2937,6 +2971,7 @@ mod manifest_runner_describe_tests {
                 "frame payload exceeds 100663296 bytes",
             ),
             ("manifest-describe-bad", "boolean"),
+            ("manifest-describe-object", "boolean"),
             ("manifest-describe", "exited"),
         ] {
             let (_dir, mut client) = peer(mode);
@@ -2959,8 +2994,11 @@ mod manifest_runner_describe_tests {
     #[test]
     fn manifest_runner_describe_absolute_deadline() {
         use Observation::*;
-        for stage in ["encoded", "send", "receive", "inside"] {
-            let (_dir, mut client) = peer("manifest-describe");
+        for (stage, names) in ["encoded", "send", "receive", "inside"]
+            .into_iter()
+            .flat_map(|stage| [(stage, true), (stage, false)])
+        {
+            let (_dir, mut client) = peer("manifest-describe-names");
             let pid = client.test_runtime().process_id();
             let start = Instant::now();
             let deadline = start + DEADLINE;
@@ -2995,14 +3033,24 @@ mod manifest_runner_describe_tests {
                 }
                 state.0
             });
-            let result = client.group().describe(json!({}));
+            let result = if names {
+                client
+                    .group()
+                    .describe_names()
+                    .map(|outcome| outcome.result.unwrap().is_empty())
+            } else {
+                client
+                    .group()
+                    .describe(json!({}))
+                    .map(|outcome| outcome.result.unwrap())
+            };
             assert_eq!(
                 clock.lock().unwrap().1,
                 stage == "inside",
                 "{stage}: {result:?}"
             );
             if stage == "inside" {
-                assert!(result.unwrap().result.unwrap());
+                assert!(result.unwrap());
             } else {
                 assert!(format!("{:#}", result.unwrap_err()).contains("deadline"));
                 assert!(client.interruption_handle().process_stopped());

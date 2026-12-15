@@ -101,7 +101,33 @@ impl Runner for Manifest {
             "manifest pane declaration ({scanned}) disagrees with runner Describe ({evaluated})"
         )
     }
-    fn worker_names(&self, _: &PreparedEntry, _: &mut PluginProcess) -> Result<Vec<String>> {
-        Ok(Vec::new())
+    fn worker_names(&self, _: &PreparedEntry, process: &mut PluginProcess) -> Result<Vec<String>> {
+        let names = &self.file.manifest.workers;
+        if process
+            .env()
+            .runner
+            .as_ref()
+            .is_some_and(|ready| ready.supports("describe-names"))
+        {
+            process
+                .with_runtime(false, |callback| {
+                    let outcome = callback.worker.describe_names()?;
+                    let reported = callback.collect(outcome)?;
+                    anyhow::ensure!(
+                        reported.len() == names.len()
+                            && reported.iter().all(|name| names.contains(name)),
+                        "manifest worker roster disagrees with runner DescribeNames"
+                    );
+                    Ok(())
+                })
+                .with_context(|| {
+                    format!(
+                        "plugin {} runner {:?} worker discovery",
+                        process.env().plugin_id,
+                        self.name
+                    )
+                })?;
+        }
+        Ok(names.clone())
     }
 }

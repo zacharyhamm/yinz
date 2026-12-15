@@ -4144,14 +4144,14 @@ fn runner_preparation_attachment() {
     assert_eq!(test.bridge.all_plugin_ids().len(), 2);
 }
 
-const REFUSAL: &str = "manifest workers are unsupported";
+const REFUSAL: &str = "unknown plugin runner \"absent\"";
 
 fn manifest_fixture(dir: &std::path::Path) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("launch"), "").unwrap();
     std::fs::write(
         dir.join("plugin.kdl"),
-        "runner \"exec\"\ncommand \"./launch\"\nworkers \"job\"\nbuild \"never-run\"\n",
+        "runner \"absent\"\nentrypoint \"launch\"\nworkers \"job\"\nbuild \"never-run\"\n",
     )
     .unwrap();
 }
@@ -4296,18 +4296,16 @@ fn manifest_location_git_toast_shows_runner_failure() {
     let path = dir.join("plugin.kdl").canonicalize().unwrap();
     let long_name = "x".repeat(300);
     let long_manifest = format!("runner \"{long_name}\"\nentrypoint \"launch\"\n");
-    for (manifest, reason, expect_list) in [
+    for (manifest, reason) in [
         (
-            "runner \"exec\"\ncommand \"./launch\"\nworkers \"job\"\n",
-            "manifest workers are unsupported (runner \"exec\")",
-            false,
+            "runner \"absent\"\nentrypoint \"launch\"\nworkers \"job\"\n",
+            "unknown plugin runner \"absent\"",
         ),
         (
             "runner \"typo\"\nentrypoint \"launch\"\n",
             "unknown plugin runner \"typo\"",
-            true,
         ),
-        (long_manifest.as_str(), "unknown plugin runner \"xxx", true),
+        (long_manifest.as_str(), "unknown plugin runner \"xxx"),
     ] {
         std::fs::write(dir.join("plugin.kdl"), manifest).unwrap();
         logs.lock().unwrap().clear();
@@ -4322,29 +4320,28 @@ fn manifest_location_git_toast_shows_runner_failure() {
             "{visible}"
         );
         assert!(!toast.contains("[plugin-source:"), "{toast}");
-        if expect_list {
-            let configured = names.join(", ");
-            assert!(!toast.contains(&names[0]), "{toast}");
-            let mut details = vec![
-                path.to_str().unwrap(),
-                &configured,
-                r#"a\nReason: ready"#,
-                "Team A (50%)",
-            ];
-            if manifest == long_manifest {
-                assert!(!toast.contains(&long_name), "{toast}");
-                assert!(visible.contains('…'), "{visible}");
-                details.push(&long_name);
-            }
-            for detail in details {
-                assert!(error.contains(detail), "{error}");
-                assert!(
-                    logs.lock().unwrap().iter().any(|line| {
-                        line.starts_with("[plugin-source:") && line.contains(detail)
-                    }),
-                    "missing log detail: {detail}"
-                );
-            }
+        let configured = names.join(", ");
+        assert!(!toast.contains(&names[0]), "{toast}");
+        let mut details = vec![
+            path.to_str().unwrap(),
+            &configured,
+            r#"a\nReason: ready"#,
+            "Team A (50%)",
+        ];
+        if manifest == long_manifest {
+            assert!(!toast.contains(&long_name), "{toast}");
+            assert!(visible.contains('…'), "{visible}");
+            details.push(&long_name);
+        }
+        for detail in details {
+            assert!(error.contains(detail), "{error}");
+            assert!(
+                logs.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| { line.starts_with("[plugin-source:") && line.contains(detail) }),
+                "missing log detail: {detail}"
+            );
         }
     }
 }
@@ -4589,7 +4586,7 @@ fn manifest_location_runner_retry_and_git() {
     manifest_error(&mut test, id, "Demo, alpha");
     std::fs::write(
         &path,
-        "runner \"alpha\"\nentrypoint \"launch\"\nworkers \"job\"\n",
+        "runner \"absent\"\nentrypoint \"launch\"\nworkers \"job\"\n",
     )
     .unwrap();
     test.bridge.reload_plugin_with_id(id).unwrap();

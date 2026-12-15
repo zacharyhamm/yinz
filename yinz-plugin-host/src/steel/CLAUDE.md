@@ -23,7 +23,11 @@ prompting or updating the cache. Only an advertised describe confirms the
 effective pane. Skip unsupported broadcast pipes and diagnose directed ones.
 
 Scheme scanning, source guards, confinement, the prompt and grant cache,
-named workers, native compatibility and REPL extensions are Steel-specific.
+source-based worker discovery, native compatibility and REPL extensions are Steel-specific.
+Manifest workers use the prepared roster and share fixed grants with their parent.
+After pane confirmation, an advertised describe-names must confirm the full
+roster before launch. Require workers on the parent and every child Ready for
+a nonempty list before parent Load. Later failures retire only that worker.
 External runners are trusted programs.
 
 ## Host authority

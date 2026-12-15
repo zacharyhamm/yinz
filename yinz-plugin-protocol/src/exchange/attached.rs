@@ -51,7 +51,8 @@ impl RetirementHandle {
         owner.retire()
     }
 
-    fn status(&self) -> Result<(), AttachedError> {
+    /// Probe between exchanges using the same supervisor and terminal latch as I/O.
+    pub fn status(&self) -> Result<(), AttachedError> {
         let mut owner = self.owner.lock().map_err(|_| AttachedError::Poisoned)?;
         #[cfg(feature = "test-support")]
         if let Some(observer) = &owner.observer {

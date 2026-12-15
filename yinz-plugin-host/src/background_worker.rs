@@ -66,7 +66,10 @@ pub(crate) enum Message {
     Exit,
 }
 
+pub(crate) type Startup = Option<Sender<Result<()>>>;
+
 struct Worker {
+    finished: Arc<AtomicBool>,
     #[cfg(test)]
     life: Option<crate::reply_verifier::Life>,
     generation: u64,
@@ -76,8 +79,19 @@ struct Worker {
     thread: thread::JoinHandle<()>,
 }
 
+impl Worker {
+    // Keep the handle for disposal even after a failed manifest worker stops routing.
+    fn live(&self) -> bool {
+        !self.finished.load(Ordering::Acquire)
+    }
+}
+
 pub(crate) struct Workers {
     pub parent_generation: u64,
+    #[cfg(test)]
+    pub pause_order: yinz_test_support::Watched<Vec<u64>>,
+    #[cfg(test)]
+    pub joined: yinz_test_support::Watched<Vec<u64>>,
     workers: Mutex<HashMap<String, Worker>>,
     closed: AtomicBool,
     pub(super) permissions: Mutex<super::permissions::Permissions>,
@@ -90,6 +104,7 @@ impl Workers {
             .lock()
             .map_err(|_| anyhow!("plugin workers are poisoned"))?
             .values()
+            .filter(|worker| worker.live())
             .map(|worker| worker.generation)
             .collect();
         generations.sort_unstable();
@@ -105,13 +120,15 @@ impl Workers {
             .lock()
             .map_err(|_| anyhow!("plugin workers are poisoned"))?;
         let mut arrivals = Vec::new();
-        for worker in workers.values() {
+        for worker in workers.values().filter(|worker| worker.live()) {
             let (reply, arrival) = mpsc::channel();
             worker
                 .sender
                 .send(Message::Pause(gate.clone(), reply))
                 .map_err(|_| anyhow!("plugin worker exited before update pause"))?;
             arrivals.push(arrival);
+            #[cfg(test)]
+            self.pause_order.lock().push(worker.generation);
         }
         Ok(arrivals)
     }
@@ -119,6 +136,10 @@ impl Workers {
     pub fn new(parent_generation: u64) -> Self {
         Self {
             parent_generation,
+            #[cfg(test)]
+            pause_order: Default::default(),
+            #[cfg(test)]
+            joined: Default::default(),
             workers: Mutex::default(),
             closed: AtomicBool::new(false),
             permissions: Mutex::default(),
@@ -131,6 +152,17 @@ impl Workers {
         spec: crate::plugin_process::RunnerSpec,
         env: PluginEnv,
         source_guard: Option<Arc<std::fs::File>>,
+    ) -> Result<()> {
+        self.spawn_with_startup(name, spec, env, source_guard, None)
+    }
+
+    pub(crate) fn spawn_with_startup(
+        &self,
+        name: String,
+        spec: crate::plugin_process::RunnerSpec,
+        env: PluginEnv,
+        source_guard: Option<Arc<std::fs::File>>,
+        mut startup: Startup,
     ) -> Result<()> {
         #[cfg(test)]
         tests::observe(&spec.path, tests::Step::Spawn);
@@ -152,6 +184,11 @@ impl Workers {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
 
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = finished.clone();
+        let report = startup
+            .as_ref()
+            .map(|_| (env.senders.clone(), env.plugin_id, env.cancel.clone()));
         let worker_name = name.clone();
         let identity = env.log_identity();
         #[cfg(test)]
@@ -176,22 +213,51 @@ impl Workers {
                 #[cfg(test)]
                 let _scope =
                     crate::reply_verifier::enter(producer, format!("worker:{worker_name}"));
-                let run = || -> Result<()> {
-                    crate::plugin_process::workers::run(
-                        &worker_name,
-                        spec,
-                        env,
-                        worker_cancel,
-                        generation,
-                        receiver,
-                        source_guard,
-                    )
-                };
-                if let Err(error) =
-                    run().with_context(|| format!("Plugin worker {worker_name} failed"))
-                {
+                let run = crate::plugin_process::workers::run(
+                    &worker_name,
+                    spec,
+                    env,
+                    worker_cancel.clone(),
+                    generation,
+                    receiver,
+                    &mut startup,
+                    source_guard,
+                );
+                if let Err(error) = run.with_context(|| {
+                    if report.is_some() {
+                        format!("Plugin worker {} failed", worker_name.escape_debug())
+                    } else {
+                        format!("Plugin worker {worker_name} failed")
+                    }
+                }) {
+                    if let Some(sender) = startup {
+                        let _ = sender.send(Err(error));
+                        return;
+                    }
+                    if let Some((_, _, cancel)) = &report {
+                        // run has dropped the runtime, reservations and pause receipts.
+                        done.store(true, Ordering::Release);
+                        if worker_cancel.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                    }
                     for line in format!("{error:#}").lines() {
                         log::error!("{identity} {line}");
+                    }
+                    if let Some((senders, plugin_id, _)) = report {
+                        let text = format!(
+                            "Worker {worker_name:?} failed. See yinz plugins log plugin_{plugin_id}"
+                        );
+                        senders
+                            .send_to_screen(yinz_bus::screen::ScreenInstruction::PluginNotify {
+                                plugin_id,
+                                pane_id: None,
+                                completion: None,
+                                on_click: None,
+                                text,
+                            })
+                            .context("reporting plugin worker failure")
+                            .non_fatal();
                     }
                     #[cfg(test)]
                     crate::reply_verifier::mark("worker failure logged");
@@ -209,6 +275,7 @@ impl Workers {
         }
         let thread = thread.context("starting Plugin worker thread")?;
         slot.insert(Worker {
+            finished,
             #[cfg(test)]
             life,
             generation,
@@ -231,6 +298,7 @@ impl Workers {
         let worker = workers
             .get(worker_name)
             .with_context(|| format!("Plugin worker {worker_name:?} is not registered"))?;
+        anyhow::ensure!(worker.live(), "Plugin worker {worker_name:?} has stopped");
         post_job(&worker.sender, &worker.queued_bytes, client, name, payload)
             .with_context(|| format!("posting to Plugin worker {worker_name:?}"))
     }
@@ -240,6 +308,7 @@ impl Workers {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
+            .filter(|worker| worker.live())
             .any(|worker| worker.generation == generation)
     }
 
@@ -249,6 +318,7 @@ impl Workers {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
+            .filter(|worker| worker.live())
             .find(|worker| worker.generation == generation)
         {
             // A failed or cancelled worker may already have closed its inbox.
@@ -262,6 +332,7 @@ impl Workers {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
+            .filter(|worker| worker.live())
         {
             let _ = worker
                 .sender
@@ -296,6 +367,7 @@ impl Workers {
                 let result = worker.thread.join();
                 let failed = result.is_err();
                 l.joined(id, result);
+                self.joined.lock().push(worker.generation);
                 if failed {
                     Err::<(), _>(anyhow!("Plugin worker thread panicked")).non_fatal();
                 }
@@ -306,6 +378,8 @@ impl Workers {
                 .join()
                 .map_err(|_| anyhow!("Plugin worker thread panicked"))
                 .non_fatal();
+            #[cfg(test)]
+            self.joined.lock().push(worker.generation);
         }
     }
 }
