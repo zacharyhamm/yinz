@@ -642,20 +642,26 @@ directory. Copy both files together before launching.
 
 ```sh
 stage="$PWD/target/clock-pane"
-mkdir -p "$stage"
-cargo build -p rust-clock
-cp example-plugins/rust-clock/plugin.kdl "$stage/"
-cp target/debug/rust-clock "$stage/rust-clock.new"
-mv "$stage/rust-clock.new" "$stage/rust-clock"
-yinz action launch-or-focus-plugin "file:$stage"
+cargo build -p rust-clock &&
+    mkdir -p "$stage" &&
+    cp example-plugins/rust-clock/plugin.kdl "$stage/" &&
+    cp target/debug/rust-clock "$stage/rust-clock.new" &&
+    mv "$stage/rust-clock.new" "$stage/rust-clock" &&
+    yinz action launch-or-focus-plugin "file:$stage"
 ```
 
-Press `x` in the pane to start a one-second timer. After edits, repeat the build
-and both copies and rename the new executable into place before reloading.
-Reload resets the count and starts a fresh runner. Stop it when finished.
+Press `x` in the pane to start a one-second timer. After edits, repeat the block
+above with the following command in place of the last line. Keep the `&&` after
+`mv` so the clock reloads only after the build and staging succeed. Reloading
+starts a fresh runner and resets the count.
 
 ```sh
 yinz plugins reload "file:$stage"
+```
+
+Stop the clock when finished.
+
+```sh
 yinz plugins stop "file:$stage"
 ```
 

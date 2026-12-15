@@ -86,6 +86,62 @@ fn plugins_docs_guide_bundles_rust_clock() {
     ] {
         assert!(guide.contains(usage), "{usage}");
     }
+    check_clock_launch(guide);
+}
+
+fn check_clock_launch(guide: &str) {
+    use std::fs;
+    use yinz_test_support::write_warm_script;
+
+    let (_, clock) = guide.split_once("## Rust clock\n").unwrap();
+    let (_, block) = clock.split_once("```sh\n").unwrap();
+    let (script, _) = block.split_once("```").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let stage = root.join("target/clock-pane");
+    fs::create_dir_all(root.join("example-plugins/rust-clock")).unwrap();
+    fs::write(
+        root.join("example-plugins/rust-clock/plugin.kdl"),
+        "manifest",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("target/debug")).unwrap();
+    fs::copy("/usr/bin/true", root.join("target/debug/rust-clock")).unwrap();
+    write_warm_script(&root.join("cargo"), r#"exit "$BUILD_STATUS""#);
+    write_warm_script(&root.join("yinz"), r#"echo "$*" > launch"#);
+
+    let run = |status: &str| {
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(&root)
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::join_paths([root.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .unwrap(),
+            )
+            .env("BUILD_STATUS", status)
+            .output()
+            .unwrap()
+    };
+    // Cargo can leave an executable from a previous build behind.
+    let failed = run("101");
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+    assert!(!stage.exists());
+    assert!(!root.join("launch").exists());
+
+    let built = run("0");
+    assert!(built.status.success(), "{built:?}");
+    assert_eq!(
+        fs::read_to_string(stage.join("plugin.kdl")).unwrap(),
+        "manifest"
+    );
+    assert!(stage.join("rust-clock").is_file());
+    assert_eq!(
+        fs::read_to_string(root.join("launch")).unwrap(),
+        format!("action launch-or-focus-plugin file:{}\n", stage.display())
+    );
 }
 
 #[test]
