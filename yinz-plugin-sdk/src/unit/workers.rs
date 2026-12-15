@@ -1,6 +1,6 @@
 use crate::{
     testing::{parent, Harness},
-    types::data::{EventType, PluginMessage},
+    types::data::PluginMessage,
     v1::{Finished, Operation as Op, Port, Value},
     PluginCommand as C, *,
 };
@@ -79,6 +79,7 @@ impl Worker for Handler {
                 let id = h.run_command(run(Default::default()), move |h, _| {
                     h.log("callback");
                     if fail {
+                        h.defer(|_| Err(Error::Local("nested rejection".into())))?;
                         return Err(Error::Local("deferred rejection".into()));
                     }
                     h.post_plugin("answer", "finished")
@@ -264,7 +265,6 @@ fn worker_roles_discovery_and_persistence() {
 }
 
 fn expect_run(t: &mut Test) {
-    unit(t, C::Subscribe([EventType::RunCommandResult].into()));
     unit(
         t,
         run(BTreeMap::from([(
@@ -274,7 +274,7 @@ fn expect_run(t: &mut Test) {
     );
 }
 fn completion(t: &Test) -> Op {
-    let Some(C::RunCommand(_, _, _, context, ..)) = &t.commands()[1].decoded else {
+    let Some(C::RunCommand(_, _, _, context, ..)) = &t.commands()[0].decoded else {
         panic!()
     };
     event(Event::RunCommandResult(
@@ -312,10 +312,9 @@ fn worker_fifo_uses_one_task_and_original_actor() {
     assert_eq!(pump(&mut t), 2);
     let result = completion(&t);
     unit(&mut t, answer("finished"));
-    unit(&mut t, C::Unsubscribe([EventType::RunCommandResult].into()));
     assert_eq!(turn(&mut t, result, false), "event\ncallback\n");
-    assert_eq!(t.commands()[2].call.actor, Some(Some(client(1))));
-    assert_eq!(t.commands()[2].generation, 2);
+    assert_eq!(t.commands()[1].call.actor, Some(Some(client(1))));
+    assert_eq!(t.commands()[1].generation, 2);
     unit(&mut t, answer("2:second"));
     unit(&mut t, answer("3:third"));
     assert_eq!(pump(&mut t), 0);
@@ -328,13 +327,9 @@ fn worker_rejections_do_not_skip_next_message() {
     expect_run(&mut t);
     turn(&mut t, message("fail"), true);
     let result = completion(&t);
-    t.expect_raw(
-        protocol::encode_command(C::Unsubscribe([EventType::RunCommandResult].into())).unwrap(),
-        Err("unsubscribe denied".into()),
-    );
     let log = turn(&mut t, result, false);
-    assert!(log.contains("deferred rejection") && log.contains("unsubscribe denied"));
-    unit(&mut t, C::Unsubscribe([EventType::RunCommandResult].into()));
+    assert!(log.contains("deferred rejection") && log.contains("nested rejection"));
+    assert_eq!(t.commands().len(), 1);
     assert_eq!(turn(&mut t, message("immediate"), false), "done\n");
     for (job, why) in [("reject", "rejected"), ("cancelled", "fresh worker task")] {
         assert!(turn(&mut t, message(job), false).contains(why));

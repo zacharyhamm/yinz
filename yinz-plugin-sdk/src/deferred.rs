@@ -7,7 +7,7 @@ use crate::{
         pick::{PickCommand, PickOptions},
         units::FractionalSeconds,
     },
-    v1::{Operation, Value},
+    v1::{Initialize, Operation, Role, Value},
     Actor, CommandType, Error, Event, Frame, Host, Json, Permission, PermissionStatus,
     PermissionType, PluginCommand as Command, TypedReply,
 };
@@ -62,17 +62,6 @@ enum Wait {
     Permission,
     Sleep { deadline: Instant, armed: bool },
 }
-impl Wait {
-    fn event(self) -> Option<EventType> {
-        Some(match self {
-            Self::Run => EventType::RunCommandResult,
-            Self::Web => EventType::WebRequestResult,
-            Self::Pick => EventType::PickResult,
-            Self::Sleep { .. } => EventType::Timer,
-            _ => return None,
-        })
-    }
-}
 
 struct Task {
     actor: Actor,
@@ -122,6 +111,7 @@ pub(crate) struct Tasks {
     live: BTreeMap<u64, Task>,
     ready: VecDeque<u64>,
     deadlines: BTreeSet<(Instant, u64)>,
+    parent: bool,
     interests: HashMap<EventType, Interest>,
     cancel_picks: Vec<(Actor, String)>,
     clock: Option<Instant>,
@@ -131,14 +121,15 @@ pub(crate) struct Tasks {
 }
 
 impl Tasks {
-    pub fn new(generation: u64) -> Result<Self, Error> {
+    pub fn new(init: &Initialize) -> Result<Self, Error> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let driver = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::local("driver identities exhausted"))?;
         Ok(Self {
             driver,
-            prefix: format!("{PREFIX}{generation}:"),
+            prefix: format!("{PREFIX}{}:", init.plugin.generation),
+            parent: matches!(init.role, Role::Parent),
             serial: 0,
             job: None,
             live: BTreeMap::new(),
@@ -151,6 +142,20 @@ impl Tasks {
             publishing: None,
             diagnostic: None,
         })
+    }
+    // Worker replies are routed by generation. Publishing a worker's wait
+    // interests would replace the headless parent's screen registration.
+    fn subscription(&self, wait: Wait) -> Option<EventType> {
+        if !self.parent {
+            return None;
+        }
+        match wait {
+            Wait::Run => Some(EventType::RunCommandResult),
+            Wait::Web => Some(EventType::WebRequestResult),
+            Wait::Pick => Some(EventType::PickResult),
+            Wait::Sleep { .. } => Some(EventType::Timer),
+            Wait::Defer | Wait::Permission => None,
+        }
     }
     fn reserve(&mut self) -> Result<TaskId, Error> {
         self.serial = self
@@ -190,7 +195,7 @@ impl Tasks {
         if let Wait::Sleep { deadline, .. } = task.wait {
             self.deadlines.remove(&(deadline, id));
         }
-        if let Some(event) = task.wait.event()
+        if let Some(event) = self.subscription(task.wait)
             && let Some(interest) = self.interests.get_mut(&event)
         {
             interest.count -= 1;
@@ -393,7 +398,7 @@ impl Host<'_> {
         result
     }
     fn register(&mut self, id: TaskId, wait: Wait, action: Action) -> TaskId {
-        if let Some(e) = wait.event()
+        if let Some(e) = self.tasks.subscription(wait)
             && let Some(i) = self.tasks.interests.get_mut(&e)
         {
             i.count += 1;
@@ -424,7 +429,8 @@ impl Host<'_> {
         let kind = CommandType::from(&command);
         let command = protocol::encode_command(command).map_err(Error::local)?;
         let permission = (wait == Wait::Permission).then(|| self.tasks.token(id.serial));
-        let subscribe = wait.event().is_some_and(|e| {
+        let subscription = self.tasks.subscription(wait);
+        let subscribe = subscription.is_some_and(|e| {
             self.tasks
                 .interests
                 .get(&e)
@@ -433,7 +439,7 @@ impl Host<'_> {
         let prepared = self
             .wire
             .prepare(self.actor, command, permission, subscribe)?;
-        if let Some(event) = wait.event() {
+        if let Some(event) = subscription {
             self.membership(event, self.actor, true)?;
         }
         if let Err(err) = self
@@ -754,7 +760,9 @@ impl Host<'_> {
         if armed {
             self.start(id, wait, Command::SetTimeout(delay), action)
         } else {
-            self.membership(EventType::Timer, self.actor, true)?;
+            if let Some(event) = self.tasks.subscription(wait) {
+                self.membership(event, self.actor, true)?;
+            }
             Ok(self.register(id, wait, action))
         }
     }

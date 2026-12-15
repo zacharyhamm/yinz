@@ -76,9 +76,10 @@
 //! delivery. No task runs between calls. A turn runs up to 4096 callbacks,
 //! then cancels excess ready work and records a failure.
 //!
-//! SDK waits share subscriptions with explicit typed and raw commands.
-//! Unsubscribe removes explicit interest while outstanding waits retain
-//! coverage. Reserve the context key `yinz.sdk.request` and the picker and
+//! Parent waits share subscriptions with explicit typed and raw commands.
+//! Unsubscribe removes explicit interest while outstanding parent waits
+//! retain coverage. Worker waits use generation-tagged replies without
+//! changing subscriptions. Reserve the context key `yinz.sdk.request` and the picker and
 //! permission ID prefix `yinz.sdk:` for the SDK. The ordinary event and
 //! typed results keep the echoed context. Only private permission results
 //! settle permission waits. A successful acknowledgement cannot guarantee

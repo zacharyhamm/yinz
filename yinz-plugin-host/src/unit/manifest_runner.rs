@@ -4223,7 +4223,11 @@ fn manifest_worker_sdk_round_trip() {
         root.join("peer"),
     )
     .unwrap();
-    write(&root, "sdk", r#"workers "echo""#);
+    write(
+        &root,
+        "sdk",
+        "workers \"echo\"\npermissions \"ReadApplicationState\"",
+    );
     let processes = Arc::new(Mutex::new(HashMap::new()));
     let observed = processes.clone();
     let _guard = source::observe(&root.join("plugin.kdl"), move |g, phase| {
@@ -4238,27 +4242,72 @@ fn manifest_worker_sdk_round_trip() {
     let mut test = TestBridge::new();
     let id = start(&mut test, run(&root));
     let workers = registry(&test);
-    let (child, _, cancelled) = workers.worker_state("echo");
+    let (child, queued, cancelled) = workers.worker_state("echo");
     assert_ne!(child, workers.parent_generation);
     assert!(processes.lock().unwrap()[&child].1().is_none());
     let instructions = test.receiver::<PluginInstruction>();
     update(&mut test, id);
+    let client = ClientId::new(1);
+    let screen = test.receiver::<ScreenInstruction>();
     let deadline = Instant::now() + rv::default_timeout();
-    let (client, generation, event, reply) = loop {
-        match instructions
+    let next = || {
+        instructions
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap()
             .0
-        {
-            PluginInstruction::PluginReply(pid, client, generation, event, reply) => {
-                assert_eq!(pid, id);
-                break (client, generation, event, reply);
+    };
+    // The parent adds TabUpdate immediately before posting the job. Forward
+    // its complete registration just as the plugin thread does.
+    loop {
+        match next() {
+            PluginInstruction::PluginSubscribedToEvents(pid, actor, _, Some(events), instance) => {
+                assert_eq!((pid, actor), (id, client));
+                assert!(events.contains(&EventType::TabUpdate));
+                assert!(events.contains(&EventType::CustomMessage));
+                test.bridge
+                    .forward_background_subscriptions(pid, actor, events, instance);
+                break;
+            },
+            PluginInstruction::PluginFailed { error, .. } => panic!("{error}"),
+            _ => {},
+        }
+    }
+    let next_reply = || loop {
+        match next() {
+            PluginInstruction::PluginReply(pid, actor, generation, event, reply) => {
+                assert_eq!((pid, actor), (id, client));
+                break (generation, event, reply);
+            },
+            PluginInstruction::PluginSubscribedToEvents(..) => {
+                panic!("worker changed subscriptions")
             },
             PluginInstruction::PluginFailed { error, .. } => panic!("{error}"),
             _ => {},
         }
     };
-    assert_eq!(client, ClientId::new(1));
+    let (generation, timer, claim) = next_reply();
+    assert_eq!(generation, child);
+    assert!(matches!(timer, Event::Timer(_)));
+    workers.barrier(child);
+    assert!(queued.load(Ordering::Acquire) > 0);
+    test.bridge
+        .plugin_replies(
+            id,
+            child,
+            vec![(client, timer, Some(claim))],
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+    test.settle(id);
+    workers.barrier(child);
+    assert!(claim.claim().is_none());
+    assert_eq!(queued.load(Ordering::Acquire), 0);
+    let (generation, event, reply) = next_reply();
+    // A release can follow the callback's post. The barrier above covers
+    // the entire worker turn, including reconciliation.
+    assert!(!instructions
+        .try_iter()
+        .any(|(i, _)| matches!(i, PluginInstruction::PluginSubscribedToEvents(..))));
     assert_eq!(generation, workers.parent_generation);
     assert_eq!(event, Event::CustomMessage("answer".into(), "tsur".into()));
     let marker = format!("SDK parent received tsur for client 1 generation {generation}");
@@ -4280,6 +4329,33 @@ fn manifest_worker_sdk_round_trip() {
     test.settle(id);
     assert!(reply.claim().is_none());
     assert!(received());
+
+    // Only send the follow-up to a registered screen recipient.
+    let registration = screen
+        .try_iter()
+        .filter_map(|(i, _)| match i {
+            ScreenInstruction::UpdateBackgroundPluginSubscriptions(pid, actor, events)
+                if (pid, actor) == (id, client) =>
+            {
+                Some(events)
+            },
+            _ => None,
+        })
+        .last()
+        .unwrap();
+    assert!(registration.contains(&EventType::TabUpdate));
+    test.bridge
+        .update_plugins(
+            vec![(Some(id), Some(client), Event::TabUpdate(vec![]))],
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+    test.settle(id);
+    assert!(logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("SDK parent received tabs for client 1")));
     test.bridge.unload_plugin(id).unwrap();
     workers
         .joined

@@ -46,7 +46,7 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
         P::register_workers(&mut workers)?;
         let names = workers.names();
         let (mut wire, init) = Wire::open::<P>(io, !names.is_empty())?;
-        let tasks = Tasks::new(init.plugin.generation)?;
+        let tasks = Tasks::new(&init)?;
         let mut terminal = Finished::success(init.exchange_id, Value::Unit);
         let worker = match &init.role {
             Role::Parent => None,

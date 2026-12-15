@@ -37,7 +37,15 @@ mod native {
         }
         fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
             match event {
-                Event::ConfigWasWrittenToDisk => h.post_worker("echo", "reverse", "rust").unwrap(),
+                Event::ConfigWasWrittenToDisk => {
+                    h.command(C::Subscribe([EventType::TabUpdate].into()))
+                        .unwrap();
+                    h.post_worker("echo", "reverse", "rust").unwrap();
+                },
+                Event::TabUpdate(_) => h.log(&format!(
+                    "SDK parent received tabs for client {}",
+                    h.actor().id
+                )),
                 Event::CustomMessage(name, payload) if name == "answer" && payload == "tsur" => h
                     .log(&format!(
                         "SDK parent received tsur for client {} generation {}",
@@ -52,8 +60,9 @@ mod native {
     impl Worker for Echo {
         fn message(&mut self, name: &str, payload: &str, h: &mut Host<'_>) -> Result<Job, Error> {
             assert_eq!(name, "reverse");
-            h.post_plugin("answer", &payload.chars().rev().collect::<String>())?;
-            Ok(Job::Complete)
+            let answer = payload.chars().rev().collect::<String>();
+            h.sleep(Duration::ZERO, move |h| h.post_plugin("answer", &answer))
+                .map(Job::Pending)
         }
     }
 
