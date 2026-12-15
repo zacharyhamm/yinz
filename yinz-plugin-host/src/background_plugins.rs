@@ -479,7 +479,8 @@ impl PluginBridge {
                 .filter(|pending| pending.contains_plugin(id))
                 .flat_map(|pending| pending.permissions.iter().copied())
                 .collect(),
-            latest_error,
+            latest_error: latest_error
+                .or_else(|| self.builds.errors.get(&id).map(|e| status_error(e))),
             pane,
         }
     }
@@ -543,6 +544,12 @@ impl PluginBridge {
             && let Some(run) = &fallback
         {
             self.remember_plugin_location(run);
+        }
+        if request.operation == PluginOperation::Reload
+            && by_id.is_none()
+            && let Some(target) = &fallback
+        {
+            self.check_build_target(target, request.configuration.as_ref())?;
         }
         let matches: Vec<_> = existing
             .iter()
@@ -628,6 +635,11 @@ impl PluginBridge {
             fallback
         };
         let ids: Vec<_> = matches.iter().map(|(id, _)| **id).collect();
+        if request.operation == PluginOperation::Reload {
+            for &id in &ids {
+                self.check_build(id)?;
+            }
+        }
         let mut statuses = vec![];
         if request.operation == PluginOperation::Start {
             if let Some(target) = self.web.target()
@@ -654,17 +666,15 @@ impl PluginBridge {
             statuses.push(self.plugin_status(id, &run));
         } else {
             for id in ids {
-                if request.operation == PluginOperation::Reload
-                    && let Some(caller) = request.caller
-                {
-                    self.plugin_callers.insert(id, caller);
-                }
                 match request.operation {
                     PluginOperation::Reload => {
                         if self.loading_plugins.iter().any(|(p, _)| *p == id) {
+                            if let Some(caller) = request.caller {
+                                self.plugin_callers.insert(id, caller);
+                            }
                             self.pending_plugin_id_reloads.insert(id);
                         } else {
-                            self.reload_plugin_with_id(id)?;
+                            self.reload_for_caller(id, request.caller)?;
                         }
                     },
                     PluginOperation::Stop => {

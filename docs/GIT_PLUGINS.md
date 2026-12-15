@@ -81,11 +81,14 @@ The SDK is available without an import. Network imports and external packages ar
 The declared source identifies permissions and private data. Selecting another installed commit does not change that identity.
 Saved layouts preserve repository declarations with an encoded `git://plugin?repo=…&entrypoint=…` descriptor.
 
-Managed revisions remain immutable. Edit a local repository to develop a plugin, or use the existing commands for authored plugin files.
+Yinz keeps the selected revision pinned. Edit a local repository to develop a plugin, or use the existing commands for authored plugin files.
 Yinz reads explicitly selected manifests and validates their declarations on Linux and macOS.
 The host checks runner names against the session configuration and launches
 the selected [runner](PLUGIN_RUNNERS.md#runners) in the
 manifest directory. Relative launch paths may reach siblings inside the pinned
-repository. Prepare any build output before launch. Yinz skips the build step.
+repository. Trusted build commands run in the selected manifest directory
+inside the installed revision, including a nested plugin directory. They
+can write artifacts there. Building does not update the selected commit or
+repoint `current`.
 There is no automatic reload, revision cleanup, or rollback command.
 Builtin Scheme sources must be installed in `<data-dir>/plugins/builtins/` with `cargo x install`.

@@ -79,7 +79,12 @@ manifest. For example, if the list includes `python`, change `runner "Python"`
 to `runner "python"`. Yinz starts the runner in the manifest directory.
 Only run trusted plugins. External programs run with the server user's access.
 The manifest grants exactly the listed host permissions without a prompt.
-Cached grants cannot change that set. Prepare any build output yourself.
+Cached grants cannot change that set.
+Supply a prebuilt executable or declare a trusted [build command](PLUGIN_RUNNERS.md#exec-with-build-example)
+such as `build "cargo" "build" "--release"`. Yinz runs it from the manifest
+directory before each fresh launch, later client instance and reload.
+The timeout is 600 seconds. Reload is asynchronous and a second reload
+during a build is refused. Stop cancels the build.
 
 If your plugin uses [named workers](PLUGIN_RUNNERS.md#named-workers), list
 them in the manifest, for example `workers "refresh" "index"`. The parent
@@ -429,6 +434,10 @@ yinz plugins log my-tools --configuration-json '{"shared":"true"}'
 yinz plugins log plugin_10
 ```
 
+Check `yinz plugins list --running --json` for `latest_error`. A failed
+build keeps the old instance serving on reload. If the selection moved
+from A to B, the plugin ID still shows A's log. Follow the command in the
+error to see B's bounded compiler output, fix the problem and retry by ID.
 Use the configuration that matches your instance if the name is ambiguous.
 A session returns the selected instance's recorded location. Use its ID
 after an alias or symlink moves. An ID without session metadata returns no

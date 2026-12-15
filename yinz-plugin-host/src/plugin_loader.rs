@@ -270,6 +270,10 @@ impl PluginLoader {
             && self.runner.grants().is_none()
             && let Some(runner) = self.registry.manifest(&mut self.plugin_config, None)?
         {
+            anyhow::ensure!(
+                runner.build().is_none(),
+                "manifest requires build preparation"
+            );
             self.runner = runner;
         }
         {

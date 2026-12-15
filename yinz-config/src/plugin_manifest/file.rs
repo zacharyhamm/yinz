@@ -37,10 +37,14 @@ enum Cause {
     Invalid(&'static str),
     Binding(Box<Pass>, Option<Box<Pass>>),
     Read(Box<reader::ManifestReadError>),
-    Declaration(String),
+    Declaration(Field, String),
 }
 
 impl ManifestFileError {
+    pub fn is_build_program(&self) -> bool {
+        matches!(self.cause, Cause::Declaration(Field::Build, _))
+    }
+
     /// Borrow a parse or validation failure. Its diagnostic is already in Display,
     /// so only underlying native file errors appear in the source chain.
     pub fn text_error(&self) -> Option<&ManifestTextError> {
@@ -76,7 +80,7 @@ impl fmt::Display for ManifestFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.cause {
             Cause::Read(error) => return write!(f, "{error}"),
-            Cause::Declaration(message) => return f.write_str(message),
+            Cause::Declaration(_, message) => return f.write_str(message),
             _ => {},
         }
         write!(f, "{}: ", Excerpt::path(&self.selected))?;
@@ -436,7 +440,7 @@ fn validate(
     has_build: bool,
 ) -> Result<Validated, Cause> {
     let result = validate_manifest_path(declaration, binding.parent(), binding.root())
-        .map_err(|e| Cause::Declaration(e.to_string()))?;
+        .map_err(|e| Cause::Declaration(declaration.field(), e.to_string()))?;
     let lookup = matches!(declaration.field(), Field::Command | Field::Build)
         && !declaration.spelling().contains('/');
     let provisional =
@@ -459,10 +463,10 @@ fn validate(
                 Outcome::Outside { .. } => "outside the containment root, ",
                 _ => "",
             };
-            Err(Cause::Declaration(format!(
-                "{declaration}: {reason}{rule} ({})",
-                result.details()
-            )))
+            Err(Cause::Declaration(
+                declaration.field(),
+                format!("{declaration}: {reason}{rule} ({})", result.details()),
+            ))
         },
     }
 }

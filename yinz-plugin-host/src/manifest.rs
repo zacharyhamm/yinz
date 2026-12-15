@@ -19,6 +19,10 @@ pub(crate) struct Manifest {
 }
 
 impl Runner for Manifest {
+    fn build(&self) -> Option<&yinz_config::plugin_manifest::ManifestCommand> {
+        self.file.manifest.build.as_ref()
+    }
+
     fn grants(&self) -> Option<&[PermissionType]> {
         Some(&self.file.manifest.permissions)
     }

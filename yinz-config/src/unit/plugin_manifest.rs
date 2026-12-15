@@ -942,3 +942,19 @@ fn incomplete_keycaps_and_unrelated_selectors_stay_escaped() {
         }
     }
 }
+
+#[test]
+fn validates_workspace_member_build_example() {
+    let manifest = valid(documentation_example("Workspace member example"));
+    assert_eq!(
+        manifest.build.unwrap().program,
+        ManifestProgram::RelativePath("./build.sh".into())
+    );
+    let ManifestLaunch::Exec(command) = manifest.launch else {
+        panic!()
+    };
+    assert_eq!(
+        command.program,
+        ManifestProgram::RelativePath("./bin/my-plugin".into())
+    );
+}

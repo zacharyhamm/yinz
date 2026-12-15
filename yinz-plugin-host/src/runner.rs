@@ -34,6 +34,9 @@ pub(crate) struct PreparedEntry {
 }
 
 pub(crate) trait Runner: Debug + Send + Sync {
+    fn build(&self) -> Option<&yinz_config::plugin_manifest::ManifestCommand> {
+        None
+    }
     fn grants(&self) -> Option<&[yinz_types::data::PermissionType]> {
         None
     }

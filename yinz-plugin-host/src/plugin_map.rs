@@ -695,6 +695,17 @@ impl PluginMap {
             *id == plugin_id && self.contains(*id, *client) && !unavailable.load(Ordering::Acquire)
         })
     }
+    pub(crate) fn active_generations(&self, plugin_id: PluginId) -> Vec<u64> {
+        self.client_cancellations
+            .iter()
+            .filter_map(|((id, _), (generation, cancel))| {
+                (*id == plugin_id && !cancel.load(Ordering::Acquire))
+                    .then_some(*generation)
+                    .flatten()
+            })
+            .collect()
+    }
+
     /// Validate failure identity without locking an isolate that may be executing guest code.
     pub fn contains_generation(&self, plugin_id: PluginId, generation: u64) -> bool {
         self.client_cancellations

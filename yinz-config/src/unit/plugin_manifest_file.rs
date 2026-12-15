@@ -194,6 +194,7 @@ fn all_declarations_precede_completion() {
         ("agent-provider provider", "provider"),
     ] {
         let err = read_with(&path, None, || calls += 1).unwrap_err();
+        assert_eq!(err.is_build_program(), file == "make");
         let message = diagnostic_body(&path, None, &err);
         assert!(
             message.starts_with(&format!("{declaration}: expected an existing regular file"))

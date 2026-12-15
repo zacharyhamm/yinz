@@ -2021,3 +2021,136 @@ permissions "ReadApplicationState"
     }
     session.quit();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manifest_build_session_retarget_log_and_recovery() {
+    use std::{os::unix::fs::symlink, process::Command};
+    use yinz_types::cli::{PluginOperation, PluginResponse, PluginState};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let current = root.join("active");
+    let first = root.join("first");
+    let second = root.join("second");
+    for (plugin, label) in [(&first, "FIRST"), (&second, "SECOND")] {
+        fs::create_dir(plugin).unwrap();
+        fs::copy(
+            std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+            plugin.join("peer"),
+        )
+        .unwrap();
+        write_manifest_pane(plugin, label);
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(plugin.join("plugin.kdl"))
+                .unwrap(),
+            "build \"./make\""
+        )
+        .unwrap();
+    }
+    yinz_test_support::write_warm_script(
+        &first.join("make"),
+        "echo original-build >> count; echo original-output",
+    );
+    yinz_test_support::write_warm_script(
+        &second.join("make"),
+        "echo attempted-output >&2; exit 23",
+    );
+    symlink(&first, &current).unwrap();
+    let url = format!("file:{}", current.display());
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified(format!(
+            r#"layout {{ pane focus=true {{plugin location="{url}";}}; }}"#
+        )))
+        .start();
+    session.wait_until("original built pane", |s| s.contains("size FIRST;"));
+    let id = wait_for_plugin_state(&session, &first, PluginState::Running).id;
+    let target = format!("plugin_{id}");
+    let (code, output) = session.run_cli_action_reporting(CliAction::LaunchOrFocusPlugin {
+        floating: false,
+        in_place: false,
+        close_replaced_pane: false,
+        move_to_focused_tab: false,
+        url: format!("{url}/plugin.kdl"),
+        configuration: None,
+        configuration_json: None,
+        skip_plugin_cache: false,
+        tab_id: None,
+    });
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(output.trim(), target);
+    assert_eq!(
+        fs::read_to_string(first.join("count")).unwrap(),
+        "original-build\n"
+    );
+    fs::remove_file(&current).unwrap();
+    symlink(&second, &current).unwrap();
+    manifest_cli(&session, "reload", &target, id);
+    wait_for_status(PluginState::Running, || {
+        let mut response = lifecycle(&session, PluginOperation::Inspect, &first, None);
+        response.plugins.retain(|p| p.latest_error.is_some());
+        response
+    });
+    let cli = |args: &[&str]| {
+        let output = Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
+            .args(["--session", session.session_name(), "plugins"])
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let status: PluginResponse = serde_json::from_value(cli(&["list", "--running"])).unwrap();
+    let live = status.plugins.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(live.state, PluginState::Running);
+    assert!(live.location.contains("first/plugin.kdl"));
+    let error = live.latest_error.as_ref().unwrap();
+    assert!(
+        error.contains("second/plugin.kdl") && error.contains("23"),
+        "{error}"
+    );
+    let hint = error
+        .split_once("yinz plugins log '")
+        .unwrap()
+        .1
+        .split_once('\'')
+        .unwrap()
+        .0;
+    let attempted = cli(&["log", hint]);
+    let original = cli(&["log", &target]);
+    assert!(
+        attempted["output"]
+            .as_str()
+            .unwrap()
+            .contains("attempted-output"),
+        "{attempted}"
+    );
+    assert!(!attempted["output"]
+        .as_str()
+        .unwrap()
+        .contains("original-output"));
+    assert!(original["output"]
+        .as_str()
+        .unwrap()
+        .contains("original-output"));
+    assert!(!original["output"]
+        .as_str()
+        .unwrap()
+        .contains("attempted-output"));
+    session.send_stdin(b"x");
+    session.wait_until("old plugin still reacts", |s| {
+        s.contains("size FIRST edited;")
+    });
+    yinz_test_support::write_warm_script(&second.join("make"), "exit 0");
+    manifest_cli(&session, "reload", &target, id);
+    session.wait_until("successful retry", |s| s.contains("size SECOND;"));
+    assert!(
+        wait_for_plugin_state(&session, &second, PluginState::Running)
+            .latest_error
+            .is_none()
+    );
+    session.quit();
+}

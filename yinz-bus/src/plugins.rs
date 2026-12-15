@@ -90,6 +90,8 @@ pub struct ClipboardHistoryEntry {
 
 #[derive(Clone, Debug, strum_macros::IntoStaticStr)]
 pub enum PluginInstruction {
+    ManifestPrepared(u64),
+    ManifestReleased(u64),
     RecordClipboard(ClipboardHistoryEntry),
     PluginRequest {
         request: yinz_types::cli::PluginRequest,

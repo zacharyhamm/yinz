@@ -4171,6 +4171,10 @@ fn manifest_failure(
         let (instruction, _) = instructions
             .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             .unwrap();
+        if let PluginInstruction::ManifestPrepared(ticket) = instruction {
+            test.bridge.manifest_prepared(ticket).unwrap();
+            continue;
+        }
         if let PluginInstruction::PluginFailed {
             plugin_id,
             load_id,
@@ -4573,7 +4577,8 @@ fn manifest_location_runner_retry_and_git() {
         std::env::vars_os,
     ));
     assert!(context
-        .declare_pane(&test.bridge.senders)
+        .registry
+        .manifest(&mut context.plugin_config, None)
         .unwrap_err()
         .to_string()
         .contains("(none)"));

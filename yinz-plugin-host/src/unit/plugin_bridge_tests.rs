@@ -3206,6 +3206,10 @@ impl TestBridge {
             let (instruction, _) = instructions
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .unwrap();
+            if let PluginInstruction::ManifestPrepared(ticket) = instruction {
+                self.bridge.manifest_prepared(ticket).unwrap();
+                continue;
+            }
             if let PluginInstruction::PluginFailed {
                 plugin_id,
                 load_id,
@@ -4280,11 +4284,16 @@ fn failed_reload_preparation_cleans_up_instances_and_workers_before_recovery() {
             "(yinz-declare-pane) (define (render rows cols) \"recovered\")",
         )
         .unwrap();
+        let failed_load = test.bridge.load_ids[&plugin];
         test.bridge.reload_plugin_with_id(plugin).unwrap();
         // Repository preparation runs outside the executor, so wait for its completion message.
         loop {
             let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
-            if matches!(instruction, PluginInstruction::ApplyCachedEvents { load_id, .. } if test.bridge.load_is_current(plugin, load_id))
+            if let PluginInstruction::ManifestPrepared(ticket) = instruction {
+                test.bridge.manifest_prepared(ticket).unwrap();
+                continue;
+            }
+            if matches!(instruction, PluginInstruction::ApplyCachedEvents { load_id, .. } if load_id != failed_load && test.bridge.load_is_current(plugin, load_id))
             {
                 break;
             }

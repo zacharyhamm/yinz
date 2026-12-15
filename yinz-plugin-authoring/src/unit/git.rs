@@ -532,6 +532,33 @@ fn manifest_location_local_selectors_and_siblings() {
                 .contains("Scheme"));
         }
     }
+    fs::write(
+        root.join(&nested.entrypoint),
+        r#"runner "exec"
+command "./out"
+build "./missing"
+"#,
+    )
+    .unwrap();
+    for requested in [&main, &nested] {
+        let err = resolve(
+            data.path(),
+            requested,
+            std::slice::from_ref(&nested),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err.downcast_ref::<ManifestEntry>().unwrap().0, nested);
+        assert!(err
+            .downcast_ref::<yinz_config::plugin_manifest::ManifestFileError>()
+            .unwrap()
+            .is_build_program());
+    }
+    fs::write(
+        root.join(&nested.entrypoint),
+        "runner \"demo\"\nentrypoint \"../main.scm\"\n",
+    )
+    .unwrap();
     fs::remove_file(root.join("main.scm")).unwrap();
     let error = format!("{:#}", install_local(&main, &[]).unwrap_err());
     assert!(error.contains("resolve repository entrypoint") && error.contains("main.scm"));

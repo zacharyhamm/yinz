@@ -1,5 +1,8 @@
 //! Plugin preparation, instance replacement, client attachment, and teardown.
 use super::*;
+mod builds;
+pub(super) use builds::Builds;
+use builds::{Purpose, Selection};
 
 fn clear_default_bindings(senders: &ThreadSenders, pid: PluginId) {
     let _ = senders.send_to_server(ServerInstruction::RebindKeys {
@@ -145,14 +148,12 @@ impl LoadFailure {
 }
 
 impl LoadingContext {
-    /// Git runs outside both the executor and plugin map. The queued context pins the revision.
-    /// Every failure to queue the load is reported as `failure` says.
     fn execute_prepared<F>(
         mut self,
         executor: Arc<PinnedExecutor>,
         senders: ThreadSenders,
         load_id: u64,
-        register: bool,
+        selection: Selection,
         failure: LoadFailure,
         job: F,
     ) -> bool
@@ -162,133 +163,48 @@ impl LoadingContext {
             + 'static,
     {
         let plugin_id = self.plugin_id;
-        if register {
-            executor.register_plugin(plugin_id);
-        }
-        let needs_repository = matches!(self.plugin_config.location, RunPluginLocation::Git(_))
-            && self.plugin_config.repository_root.is_none();
-        // The declaration waits for the repository, which can take a while: the screen learns of
-        // the load now, so that a second launch finds it, and the launch is answered with the
-        // plugin's id now rather than after the clone.
-        if needs_repository
-            && let Some(PaneTicket {
-                load_id: ticket,
-                reload: false,
-            }) = self.pane_ticket
+        self.plugin_config = selection.config;
+        self.registry = selection.registry;
+        if let Some(slot) = self.pane_ticket.and(self.manifest_attempt.as_ref())
+            && let Some(marker) = selection.marker
         {
-            let mut panes = self.panes.lock().unwrap();
-            let effects = panes.resolving(plugin_id, ticket);
-            send_effects(&senders, effects);
+            let _ = slot.marker.set(marker);
         }
-        let spawn_senders = senders.clone();
-        let enqueue = move || {
-            let prepared = (|| {
-                if let RunPluginLocation::Git(source) = &self.plugin_config.location
-                    && self.plugin_config.repository_root.is_none()
-                {
-                    let entries = self
-                        .plugin_aliases
-                        .lock()
-                        .unwrap()
-                        .aliases
-                        .values()
-                        .filter_map(|plugin| match &plugin.location {
-                            RunPluginLocation::Git(other)
-                                if other.repo == source.repo
-                                    && other.revision == source.revision =>
-                            {
-                                Some(other.clone())
-                            },
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    match yinz_plugin_authoring::git::resolve(
-                        &self.yinz_data_dir,
-                        source,
-                        &entries,
-                        &self.cancel,
-                    ) {
-                        Ok(installed) => {
-                            self.plugin_config.path = installed.entrypoint;
-                            self.plugin_config.repository_root = Some(installed.root);
-                            self.plugin_config.installed_commit = installed.commit;
-                        },
-                        Err(error) => {
-                            return Err(error.context(
-                                crate::plugin_authoring::LogIdentity::repository(source).marker(),
-                            ))
-                        },
-                    }
-                }
-                self.declare_pane(&senders)
-            })();
-            match prepared {
-                Ok(false) => return true,
-                Err(error) if !self.pane_ticket.is_some_and(|ticket| ticket.reload) => {
-                    failure.report(&senders, load_id, plugin_id, error, Some(self.client_id));
-                    return true;
-                },
-                _ => {},
+        let prepared = selection.runner.and_then(|runner| {
+            if let Some(runner) = runner {
+                self.runner = runner;
             }
-            // A failed preparation still owes the old instance its executor-bound cleanup.
-            let context = prepared.map(|_| self);
-            let work = move |senders, map, clients| job(context, senders, map, clients);
-            let accepted = executor.execute_for_plugin_tagged(plugin_id, "load", false, work);
-            if !accepted {
-                failure.report(
-                    &senders,
-                    load_id,
-                    plugin_id,
-                    "Plugin executor rejected loading",
-                    None,
-                );
-            }
-            accepted
+            self.declare_pane(&senders)
+        });
+        match prepared {
+            Ok(false) => return true,
+            Err(error) if !self.pane_ticket.is_some_and(|ticket| ticket.reload) => {
+                failure.report(&senders, load_id, plugin_id, error, Some(self.client_id));
+                return true;
+            },
+            _ => {},
+        }
+        let context = prepared.map(|_| self);
+        let work = move |senders, map, clients| {
+            // Keep the output reserved through cleanup, primary and every staged peer.
+            let _reservation = selection.reservation;
+            job(context, senders, map, clients);
         };
-        if needs_repository {
-            let spawned = std::thread::Builder::new()
-                .name(format!("plugin-repository-{plugin_id}"))
-                .spawn(enqueue);
-            if let Err(error) = &spawned {
-                failure.report(
-                    &spawn_senders,
-                    load_id,
-                    plugin_id,
-                    format!("Could not start plugin repository thread: {error}"),
-                    None,
-                );
-            }
-            spawned.is_ok()
-        } else {
-            enqueue()
+        let accepted = executor.execute_for_plugin_tagged(plugin_id, "load", false, work);
+        if !accepted {
+            failure.report(
+                &senders,
+                load_id,
+                plugin_id,
+                "Plugin executor rejected loading",
+                None,
+            );
         }
+        accepted
     }
 
-    /// Read the entry's pane declaration and tell the ledger, before the load is queued: the
-    /// plugin's pane, if it gets one, then reaches the screen ahead of anything `load` sends,
-    /// and the decision never waits on the executor (a guest blocked opening another plugin's
-    /// pane must not wait for that plugin's load to be scheduled behind it).
-    ///
-    /// Answers whether to queue the load; the caller reports preparation failures.
+    /// Publish through the ledger before the guest can run.
     pub(super) fn declare_pane(&mut self, senders: &ThreadSenders) -> Result<bool> {
-        if self.pane_ticket.is_some_and(|ticket| ticket.reload) {
-            self.plugin_config.reselect_manifest(
-                [
-                    self.user_plugin_dir.as_deref(),
-                    self.site_plugin_dir.as_deref(),
-                ]
-                .into_iter()
-                .flatten(),
-            )?;
-        }
-        if let Some(runner) = self.registry.manifest(
-            &mut self.plugin_config,
-            self.pane_ticket
-                .and(self.manifest_attempt.as_deref())
-                .map(|a| &a.marker),
-        )? {
-            self.runner = runner;
-        }
         let Some(ticket) = self.pane_ticket else {
             return Ok(true);
         };
@@ -736,12 +652,7 @@ impl PluginBridge {
                     .insert(plugin_id, (size.rows, size.cols));
                 self.cancel_token(plugin_id);
 
-                // Clone for threaded contexts
-                let plugin_executor = self.plugin_executor.clone();
-                let senders = self.senders.clone();
                 let yinz_cwd = cwd.unwrap_or_else(|| self.yinz_cwd.clone());
-                let unloaded_while_loading = self.unloaded_while_loading.clone();
-
                 self.reserve_configured_web(plugin_id, &run);
                 let load_id = self.begin_plugin_load(plugin_id);
                 // Recorded before the load is prepared, which is where the ledger learns the
@@ -780,68 +691,12 @@ impl PluginBridge {
                     reload: false,
                 });
 
-                let accepted = loading_context.execute_prepared(
-                    self.plugin_executor.clone(),
-                    senders.clone(),
-                    load_id,
-                    true,
-                    LoadFailure::Plugin,
-                    move |loading_context, senders, plugin_map, connected_clients| {
-                        if load_was_cancelled(
-                            &unloaded_while_loading,
-                            plugin_id,
-                            &senders,
-                            &plugin_executor,
-                        ) {
-                            return;
-                        }
-                        let loaded = loading_context.and_then(|loading_context| {
-                            PluginLoader::new(
-                                loading_context,
-                                senders.clone(),
-                                plugin_map.clone(),
-                                connected_clients.clone(),
-                            )
-                            .start_plugin()
-                        });
-                        if load_was_cancelled(
-                            &unloaded_while_loading,
-                            plugin_id,
-                            &senders,
-                            &plugin_executor,
-                        ) {
-                            return;
-                        }
-                        match loaded {
-                            Ok(_) => {
-                                let plugin_list = plugin_map.lock().unwrap().list_plugins();
-                                handle_plugin_successful_loading(&senders, plugin_id, plugin_list);
-                            },
-                            Err(e) => handle_plugin_loading_failure(
-                                &senders,
-                                Some(load_id),
-                                plugin_id,
-                                e,
-                                Some(client_id),
-                            ),
-                        }
-
-                        let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
-                            load_id,
-                            plugin_ids: vec![plugin_id],
-                            done_receiving_permissions: false,
-                        });
-                    },
-                );
-                if !accepted {
-                    handle_plugin_loading_failure(
-                        &self.senders,
-                        Some(load_id),
-                        plugin_id,
-                        "Plugin executor rejected loading",
-                        None,
-                    );
-                }
+                self.plugin_executor.register_plugin(plugin_id);
+                self.prepare_manifest(
+                    plugin_id,
+                    loading_context.plugin_config.clone(),
+                    Purpose::Initial(Box::new(loading_context)),
+                )?;
             },
             None => {
                 self.panes
@@ -858,6 +713,67 @@ impl PluginBridge {
             },
         }
         Ok((plugin_id, client_id))
+    }
+    fn dispatch_initial(&mut self, loading_context: LoadingContext, selection: Selection) {
+        let plugin_id = loading_context.plugin_id;
+        let client_id = loading_context.client_id;
+        let load_id = self.load_ids[&plugin_id];
+        let plugin_executor = self.plugin_executor.clone();
+        let senders = self.senders.clone();
+        let unloaded_while_loading = self.unloaded_while_loading.clone();
+        loading_context.execute_prepared(
+            self.plugin_executor.clone(),
+            senders.clone(),
+            load_id,
+            selection,
+            LoadFailure::Plugin,
+            move |loading_context, senders, plugin_map, connected_clients| {
+                if load_was_cancelled(
+                    &unloaded_while_loading,
+                    plugin_id,
+                    &senders,
+                    &plugin_executor,
+                ) {
+                    return;
+                }
+                let loaded = loading_context.and_then(|loading_context| {
+                    PluginLoader::new(
+                        loading_context,
+                        senders.clone(),
+                        plugin_map.clone(),
+                        connected_clients.clone(),
+                    )
+                    .start_plugin()
+                });
+                if load_was_cancelled(
+                    &unloaded_while_loading,
+                    plugin_id,
+                    &senders,
+                    &plugin_executor,
+                ) {
+                    return;
+                }
+                match loaded {
+                    Ok(_) => {
+                        let plugin_list = plugin_map.lock().unwrap().list_plugins();
+                        handle_plugin_successful_loading(&senders, plugin_id, plugin_list);
+                    },
+                    Err(e) => handle_plugin_loading_failure(
+                        &senders,
+                        Some(load_id),
+                        plugin_id,
+                        e,
+                        Some(client_id),
+                    ),
+                }
+
+                let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
+                    load_id,
+                    plugin_ids: vec![plugin_id],
+                    done_receiving_permissions: false,
+                });
+            },
+        );
     }
     pub fn unload_plugin(&mut self, pid: PluginId) -> Result<()> {
         self.web.stop(pid);
@@ -885,6 +801,7 @@ impl PluginBridge {
         pid: PluginId,
         plugin_map_deadline: Option<Instant>,
     ) -> Result<()> {
+        self.builds.cancel(pid);
         self.web.retire_plugin(pid);
         self.pane_hooks.retain(|_, plugin_id| *plugin_id != pid);
         if let Some(active) = self.repl_active.remove(&pid) {
@@ -1236,11 +1153,41 @@ impl PluginBridge {
     }
 
     pub fn reload_plugin_with_id(&mut self, plugin_id: PluginId) -> Result<()> {
+        self.reload_for_caller(plugin_id, None)
+    }
+
+    pub(super) fn reload_for_caller(
+        &mut self,
+        plugin_id: PluginId,
+        caller: Option<crate::TerminalId>,
+    ) -> Result<()> {
+        self.check_build(plugin_id)?;
         let picker = self.picks.contains_key(&plugin_id);
         self.cancel_plugin_picks(plugin_id);
         if picker {
             return Ok(());
         }
+        let Some(mut plugin_config) = self.plugin_config_of_plugin_id(plugin_id) else {
+            log::error!("Could not find running plugin with id: {}", plugin_id);
+            return Ok(());
+        };
+
+        if let RunPluginLocation::Git(source) = &plugin_config.location {
+            plugin_config.path = source.entrypoint.clone();
+            plugin_config.repository_root = None;
+            plugin_config.installed_commit = None;
+            plugin_config.manifest = None;
+        }
+        self.prepare_manifest(plugin_id, plugin_config, Purpose::Reload(caller))
+    }
+
+    fn replace_prepared(&mut self, plugin_id: PluginId, selection: Selection) -> Result<()> {
+        // Keep the last published identity in retry metadata until the loader
+        // actually takes the prepared selection.
+        let Some(plugin_config) = self.plugin_config_of_plugin_id(plugin_id) else {
+            return Ok(());
+        };
+        let retiring_manifest = plugin_config.manifest.is_some();
         // Looked up before the old instances are retired or the plugin is marked as loading,
         // so a plugin that cannot be found keeps running rather than being left retired, or
         // loading with its events cached forever.
@@ -1258,17 +1205,6 @@ impl PluginBridge {
             log::error!("No instance owner, cannot reload plugin.");
             return Ok(());
         };
-        let Some(mut plugin_config) = self.plugin_config_of_plugin_id(plugin_id) else {
-            log::error!("Could not find running plugin with id: {}", plugin_id);
-            return Ok(());
-        };
-        let retiring_manifest = plugin_config.manifest.is_some();
-        if let RunPluginLocation::Git(source) = &plugin_config.location {
-            plugin_config.path = source.entrypoint.clone();
-            plugin_config.repository_root = None;
-            plugin_config.installed_commit = None;
-            plugin_config.manifest = None;
-        }
         let tab_index = self.tab_index_of_plugin_id(plugin_id);
         let Some((rows, columns)) = self.size_of_plugin_id(plugin_id) else {
             log::error!(
@@ -1540,7 +1476,7 @@ impl PluginBridge {
                     plugin_executor,
                     self.senders.clone(),
                     load_id,
-                    false,
+                    selection,
                     LoadFailure::Plugin,
                     reload,
                 )
@@ -1575,8 +1511,11 @@ impl PluginBridge {
         self.plugin_failed(plugin_id, Some(load_id), None, None, message, true)
     }
     pub fn reload_plugin(&mut self, run_plugin: &RunPlugin) -> Result<()> {
+        let wanted = run_plugin.configuration.without_caller_context();
+        self.check_build_target(run_plugin, (!wanted.is_empty()).then_some(&wanted))?;
         self.remember_plugin_location(run_plugin);
         if let Some(id) = self.plugin_id_of_loading_plugin(run_plugin) {
+            self.check_build(id)?;
             if let Some(loading) = self.run_plugin_of_loading_plugin_id(id) {
                 self.pending_plugin_reloads.insert(loading.clone());
             }
@@ -1584,6 +1523,9 @@ impl PluginBridge {
         }
 
         let plugin_ids = self.ids_for_run(run_plugin)?;
+        for &id in &plugin_ids {
+            self.check_build(id)?;
+        }
         // One instance that fails to reload must not leave the others on the old code.
         let mut result = Ok(());
         for plugin_id in &plugin_ids {
@@ -1627,7 +1569,7 @@ impl PluginBridge {
         }
 
         // Registered before the client is listed as connected; see `remove_client`.
-        let client_cancel = self.reserve_client(client_id);
+        self.reserve_client(client_id);
         // Its own keybinds and base mode from here on, starting from the session-wide ones it has
         // been running with, so that another client's reconfigure moving those leaves it alone.
         // A `Reconfigure` for it that came first has already set them.
@@ -1664,126 +1606,129 @@ impl PluginBridge {
             new_plugins.insert(plugin_id);
         }
         for plugin_id in new_plugins {
-            log::info!(
-                "attach trace: PluginBridge::add_client client_id={client_id} plugin_id={plugin_id} instance check begin"
-            );
-            // a plugin loaded before this client attached (eg. a background plugin loaded on
-            // startup, keyed under the initiating client's id) already has an instance for this
-            // client - loading another would instantiate it twice and drop the first
-            if self
+            self.prepare_attachment(plugin_id, client_id);
+        }
+        log::info!(
+            "attach trace: PluginBridge::add_client client_id={client_id} complete after {:?}",
+            started_at.elapsed()
+        );
+        Ok(())
+    }
+
+    fn prepare_attachment(&mut self, plugin_id: PluginId, client_id: ClientId) {
+        if !self.client_is_connected(&client_id)
+            || self
                 .plugin_map
                 .lock()
                 .unwrap()
                 .contains(plugin_id, client_id)
-            {
-                log::info!(
-                    "attach trace: PluginBridge::add_client client_id={client_id} plugin_id={plugin_id} already instantiated"
-                );
-                continue;
-            }
-            let Some(run_plugin) = self.run_plugin_of_plugin_id(plugin_id) else {
-                log::error!("Failed to find plugin with id: {}", plugin_id);
-                continue;
-            };
-            // A plugin whose declaration is not known yet (a git plugin still resolving its
-            // repository) has no surface for this client's instance to take. Its load has not
-            // been queued either, since the declaration is read first, so that load creates
-            // this client's instance with the others once it runs, with the pane or without
-            // it as the declaration says. One that failed before its declaration was known
-            // runs for nobody until it is reloaded, which then does the same.
-            if self.panes.lock().unwrap().pending(plugin_id) {
-                log::info!(
-                    "attach trace: PluginBridge::add_client client_id={client_id} plugin_id={plugin_id} left to its pending load"
-                );
-                continue;
-            }
+        {
+            return;
+        }
+        if self.builds.defer_attachment(plugin_id, client_id)
+            || self.panes.lock().unwrap().pending(plugin_id)
+        {
+            return;
+        }
+        if let Some(config) = self.plugin_config_of_plugin_id(plugin_id) {
+            self.prepare_manifest(plugin_id, config, Purpose::Attach(client_id))
+                .non_fatal();
+        }
+    }
 
-            // Looked up before the plugin is marked as loading, so a plugin that cannot be
-            // found is skipped without being left loading.
-            let Some(plugin_config) = self.plugin_config_of_plugin_id(plugin_id) else {
-                log::error!("Could not find running plugin with id: {}", plugin_id);
-                continue;
-            };
-            let tab_index = self.tab_index_of_plugin_id(plugin_id);
-            let Some((rows, columns)) = self.size_of_plugin_id(plugin_id) else {
-                log::error!(
-                    "Could not find size of running plugin with id: {}",
-                    plugin_id
-                );
-                continue;
-            };
-            let size = Size {
-                rows,
-                cols: columns,
-            };
-            let cwd = self.cwd_of_plugin_id(plugin_id);
+    fn dispatch_attachment(
+        &mut self,
+        plugin_id: PluginId,
+        client_id: ClientId,
+        selection: Selection,
+    ) {
+        if !self.client_is_connected(&client_id)
+            || self
+                .plugin_map
+                .lock()
+                .unwrap()
+                .contains(plugin_id, client_id)
+        {
+            return;
+        }
+        let Some(run_plugin) = self.run_plugin_of_plugin_id(plugin_id) else {
+            return;
+        };
+        let Some((rows, columns)) = self.size_of_plugin_id(plugin_id) else {
+            return;
+        };
+        let size = Size {
+            rows,
+            cols: columns,
+        };
+        let cwd = self.cwd_of_plugin_id(plugin_id);
+        let tab_index = self.tab_index_of_plugin_id(plugin_id);
+        let plugin_config = selection.config.clone();
+        let client_cancel = self.reserve_client(client_id);
+        let started_at = Instant::now();
+        // Started, not reset: a plugin that is already pending - still loading for its
+        // first client, or waiting on its permission prompt - has events cached that are
+        // owed to it, and a client attaching in that window used to wipe them, so a
+        // lazily-loaded hook lost the very firing that loaded it. The cache now holds until
+        // the plugin is ready, and is then applied to every client's instance.
+        self.cached_events_for_pending_plugins
+            .entry(plugin_id)
+            .or_default();
+        self.cached_resizes_for_pending_plugins
+            .insert(plugin_id, (rows, columns));
 
-            // Started, not reset: a plugin that is already pending - still loading for its
-            // first client, or waiting on its permission prompt - has events cached that are
-            // owed to it, and a client attaching in that window used to wipe them, so a
-            // lazily-loaded hook lost the very firing that loaded it. The cache now holds until
-            // the plugin is ready, and is then applied to every client's instance.
-            self.cached_events_for_pending_plugins
-                .entry(plugin_id)
-                .or_default();
-            self.cached_resizes_for_pending_plugins
-                .insert(plugin_id, (rows, columns));
+        // A headless plugin has no pane to show this client's instance loading in. The others
+        // show it in this client's view alone: the plugin still runs for the clients already
+        // attached, and wiping their views would leave them blank until their own instances
+        // happened to render again - a state update that changes nothing for them does not.
+        if self.panes.lock().unwrap().surface(plugin_id) != Some(Surface::Headless) {
+            let loading_indication = LoadingIndication::new(run_plugin.location.to_string());
+            self.start_client_plugin_loading_indication(plugin_id, client_id, &loading_indication);
+        }
+        self.loading_plugins.insert((plugin_id, run_plugin.clone()));
 
-            // A headless plugin has no pane to show this client's instance loading in. The others
-            // show it in this client's view alone: the plugin still runs for the clients already
-            // attached, and wiping their views would leave them blank until their own instances
-            // happened to render again - a state update that changes nothing for them does not.
-            if self.panes.lock().unwrap().surface(plugin_id) != Some(Surface::Headless) {
-                let loading_indication = LoadingIndication::new(run_plugin.location.to_string());
-                self.start_client_plugin_loading_indication(
-                    plugin_id,
-                    client_id,
-                    &loading_indication,
-                );
-            }
-            self.loading_plugins.insert((plugin_id, run_plugin.clone()));
+        let plugin_executor = self.plugin_executor.clone();
 
-            let plugin_executor = self.plugin_executor.clone();
+        // So the context below shares the plugin's token rather than getting one nobody
+        // sets; a no-op when the plugin is registered, as it normally is here.
+        self.cancel_token(plugin_id);
+        let load_id = self.join_plugin_load(plugin_id);
+        let mut loading_context = match LoadingContext::new(
+            self,
+            cwd,
+            plugin_config,
+            plugin_id,
+            client_id,
+            tab_index,
+            size,
+        ) {
+            Ok(loading_context) => loading_context,
+            Err(error) => {
+                // One plugin that cannot load for this client must not fail the attach,
+                // nor the plugin itself: it is still running for the other clients. So this
+                // ends like a load that failed on the executor for a new client, which
+                // replays the cached events to the instances that exist, rather than
+                // through `plugin_failed`, which fails the plugin session-wide.
+                Err::<(), _>(error)
+                    .with_context(|| {
+                        format!("prepare plugin {plugin_id} for new client {client_id}")
+                    })
+                    .non_fatal();
+                finish_failed_attach(&self.senders, load_id, plugin_id);
+                return;
+            },
+        };
+        // This attachment is not connected yet, but must share the token remove_client sets.
+        loading_context.client_cancel = client_cancel.clone();
 
-            // So the context below shares the plugin's token rather than getting one nobody
-            // sets; a no-op when the plugin is registered, as it normally is here.
-            self.cancel_token(plugin_id);
-            let load_id = self.join_plugin_load(plugin_id);
-            let mut loading_context = match LoadingContext::new(
-                self,
-                cwd,
-                plugin_config,
-                plugin_id,
-                client_id,
-                tab_index,
-                size,
-            ) {
-                Ok(loading_context) => loading_context,
-                Err(error) => {
-                    // One plugin that cannot load for this client must not fail the attach,
-                    // nor the plugin itself: it is still running for the other clients. So this
-                    // ends like a load that failed on the executor for a new client, which
-                    // replays the cached events to the instances that exist, rather than
-                    // through `plugin_failed`, which fails the plugin session-wide.
-                    Err::<(), _>(error)
-                        .with_context(|| {
-                            format!("prepare plugin {plugin_id} for new client {client_id}")
-                        })
-                        .non_fatal();
-                    finish_failed_attach(&self.senders, load_id, plugin_id);
-                    continue;
-                },
-            };
-            // This attachment is not connected yet, but must share the token remove_client sets.
-            loading_context.client_cancel = client_cancel.clone();
-            let attempt = loading_context.manifest_attempt.clone();
-            let cancel = loading_context.cancel.clone();
+        let attempt = loading_context.manifest_attempt.clone();
+        let cancel = loading_context.cancel.clone();
 
-            log::info!(
+        log::info!(
                 "attach trace: PluginBridge::add_client client_id={client_id} plugin_id={plugin_id} executor enqueue begin"
             );
-            let accepted = loading_context.execute_prepared(
-                plugin_executor, self.senders.clone(), load_id, false, LoadFailure::Attach,
+        let accepted = loading_context.execute_prepared(
+                plugin_executor, self.senders.clone(), load_id, selection, LoadFailure::Attach,
                 move |loading_context, senders, plugin_map, connected_clients| {
                     let load_started_at = std::time::Instant::now();
                     log::info!(
@@ -1844,21 +1789,16 @@ impl PluginBridge {
 
                 },
             );
-            // A rejection was already reported, as ending only this client's load: the plugin is
-            // still running for the other clients, so it is not failed session-wide.
-            log::info!(
+        // A rejection was already reported, as ending only this client's load: the plugin is
+        // still running for the other clients, so it is not failed session-wide.
+        log::info!(
                 "attach trace: PluginBridge::add_client client_id={client_id} plugin_id={plugin_id} executor enqueue accepted={accepted} complete after {:?}",
                 started_at.elapsed()
             );
-        }
-        log::info!(
-            "attach trace: PluginBridge::add_client client_id={client_id} complete after {:?}",
-            started_at.elapsed()
-        );
-        Ok(())
     }
 
     pub fn remove_client(&mut self, client_id: ClientId) {
+        let released = self.builds.disconnect(client_id);
         self.cancel_client_picks(client_id);
         // Remove the client before its token; loaders with an older snapshot skip missing tokens.
         let was_connected = {
@@ -1872,6 +1812,9 @@ impl PluginBridge {
         // plugins run with the session-wide keybinds and base mode.
         if let Some(cancel) = self.client_cancellations.lock().unwrap().remove(&client_id) {
             cancel.store(true, Ordering::Release);
+        }
+        for id in released {
+            self.advance(id, None);
         }
         self.base_modes.remove(&client_id);
         self.keybinds.remove(&client_id);
@@ -1948,6 +1891,7 @@ impl PluginBridge {
     /// jobs have had their grace and not finished, so that the unloads in `cleanup` find the
     /// guests already stopped rather than each waiting on them in turn.
     pub fn cancel_all_plugins(&self) {
+        self.cancel_builds();
         for cancel in self.cancel_tokens.values() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -1965,6 +1909,7 @@ impl PluginBridge {
         // guest this is the first it hears of it, and for a caller that skipped the wait
         // (a test) it is the only cancel there is.
         self.cancel_all_plugins();
+        self.builds.wait(deadline);
 
         // A plugin whose loader has not run yet is not in the plugin map, so the loop below
         // would miss it and its loader would instantiate it after this thread is gone. Unload

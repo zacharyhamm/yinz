@@ -167,6 +167,8 @@ fn plugins_docs_guide_distinguishes_manifest_and_steel() {
         "parent symlink",
         "yinz plugins list --running",
         "yinz plugins reload plugin_10",
+        "600 seconds",
+        "during a build is refused",
         "yinz plugins stop plugin_10",
     ] {
         assert!(locations.contains(phrase), "missing {phrase}");

@@ -1523,8 +1523,9 @@ Invalid names, duplicates, missing or extra names and host calls fail startup.
 Omitting this capability leaves the manifest list unchanged. Each discovery
 call has its own 30-second deadline and capture limits.
 
-Launch targets must already exist or be available through PATH. Yinz does
-not run `build` yet (#408). Provider discovery is separate (#407).
+Yinz runs an optional `build` before checking the launch target for both
+exec and configured runners. Without it, supply the file or a PATH program.
+Provider discovery is separate (#407).
 
 **Decision** (Q5): `plugin.kdl` describes non-Steel plugins only. Steel plugins
 keep their source declarations and get no manifest.
@@ -1537,7 +1538,7 @@ keep their source declarations and get no manifest.
 | `workers` | An optional list of at most 16 string names of 1–128 UTF-8 bytes each, unique by exact decoded name. See [Named workers](#named-workers). | **Decision** |
 | `permissions` | An optional list of canonical `PermissionType` names such as `"ReadFiles"` and `"PluginData"`. See [Permissions](#permissions). | **Decision** |
 | `agent-provider` | Optional `agent-provider "<relative file path>"` naming a JSON file (Q6, #407). | **Decision** |
-| `build` | Optional `build "<program>" "<arg>"...` to run before start and reload (#408). | **Decision** |
+| `build` | Optional `build "<program>" "<arg>"...` to run before start and reload. | **Decision** |
 | `name` / `version` | Optional metadata, one string per node. | **Decision** |
 
 **Decision**: the manifest is flat. Live declarations may appear in any order.
@@ -2414,6 +2415,55 @@ made `my-plugin` at `[17,26)` the gap. Moving only the release directory
 aside made `release` at `[9,16)` the gap. Cargo created
 `target/release/my-plugin` and strict validation confirmed it after each
 build. The fixture never launched the binary.
+
+For a standalone package with the usual Cargo output directory, the
+executable is `./target/release/my-plugin`. For a prebuilt binary, omit
+`build` and point `command` at the installed executable.
+
+### Workspace member example
+
+A workspace member in `plugins/my-plugin` can publish a copy of the shared
+release binary inside its own manifest directory. Keep the launch path
+inside that directory. Make `./build.sh` executable and put it beside
+`plugin.kdl`.
+
+```kdl
+runner "exec"
+command "./bin/my-plugin" "--mode" "stdio"
+build "./build.sh"
+pane
+```
+
+```sh
+#!/bin/sh
+set -eu
+cargo build --release --bin my-plugin
+mkdir -p bin
+tmp=$(mktemp ./bin/my-plugin.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cp ../../target/release/my-plugin "$tmp"
+chmod +x "$tmp"
+mv -f "$tmp" ./bin/my-plugin
+```
+
+Adjust the copy source for your workspace layout. Renaming a temporary
+sibling publishes the replacement atomically while the old executable runs.
+
+Only use trusted commands. Yinz runs the exact arguments in the physical
+manifest directory with the server's access, without shell expansion.
+A slashless program uses PATH. Each new launch, later client instance and
+reload gets a fresh build. Initial peers share one build. One server
+serializes builds for the same manifest through peer startup. Focusing an
+existing instance skips the build. The deadline is 600 seconds. Stop or
+session shutdown cancels the build and terminates its process group.
+Yinz logs bounded stdout and stderr even on success.
+
+Reload is asynchronous. The live plugin keeps serving until the command
+succeeds and Yinz validates the launch. Another reload during a build is
+refused. A build failure leaves a running plugin intact. Fix the cause
+and reload again. Files written by a build are not rolled back. Guest
+initialization can still fail after the switch. See [plugin logs](PLUGINS.md)
+for status and attempted source lookup.
 
 ## Permissions
 

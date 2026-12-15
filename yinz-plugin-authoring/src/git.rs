@@ -87,16 +87,27 @@ fn git(directory: Option<&Path>, args: &[&str], cancel: &AtomicBool) -> Result<S
         .map(|value| value.trim().to_owned())
 }
 
+/// The actual entry being validated may be a sibling of the requested plugin.
+#[derive(Debug)]
+pub struct ManifestEntry(pub GitPlugin);
+
+impl std::fmt::Display for ManifestEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "validate {}", self.0.descriptor())
+    }
+}
+
 fn entrypoint(root: &Path, plugin: &GitPlugin, commit: Option<String>) -> Result<InstalledPlugin> {
     let installed = select_entry(root, plugin, commit)?;
-    validate_selected(&installed)?;
+    validate_selected(&installed, plugin)?;
     Ok(installed)
 }
 
-fn validate_selected(installed: &InstalledPlugin) -> Result<()> {
+fn validate_selected(installed: &InstalledPlugin, plugin: &GitPlugin) -> Result<()> {
     if plugin_entry(&installed.entrypoint) == PluginEntry::Manifest {
         yinz_config::plugins::ManifestSelection::new(installed.entrypoint.clone())?
-            .read(Some(&installed.root))?;
+            .read(Some(&installed.root))
+            .context(ManifestEntry(plugin.clone()))?;
     }
     Ok(())
 }
@@ -138,8 +149,8 @@ fn select_entry(
 /// Read the selected commit without Git, locking, fetching or creating directories.
 pub fn status(data_dir: &Path, plugin: &GitPlugin) -> Result<Option<InstalledPlugin>> {
     let installed = select(data_dir, plugin)?;
-    if let Some(plugin) = &installed {
-        validate_selected(plugin)?;
+    if let Some(selected) = &installed {
+        validate_selected(selected, plugin)?;
     }
     Ok(installed)
 }

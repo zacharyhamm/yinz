@@ -1,0 +1,536 @@
+//! The plugin thread owns admission, queue order and publication. Workers
+//! return owned selections, never a reference into the live generation.
+use super::*;
+use crate::{manifest_build, runner::Runner};
+use std::sync::mpsc::{self, Receiver};
+use yinz_plugin_authoring::{git, LogIdentity};
+
+pub(super) enum Purpose {
+    Initial(Box<LoadingContext>),
+    Reload(Option<crate::TerminalId>),
+    Attach(ClientId),
+}
+
+pub(super) struct Selection {
+    pub config: PluginConfig,
+    pub registry: Arc<crate::runner_registry::RunnerRegistry>,
+    pub runner: Result<Option<Arc<dyn Runner>>>,
+    pub marker: Option<String>,
+    pub reservation: Option<Reservation>,
+}
+
+/// Moved into the executor closure. Rejection and early returns release too.
+pub(super) struct Reservation(u64, ThreadSenders);
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let _ = self
+            .1
+            .send_to_plugin(PluginInstruction::ManifestReleased(self.0));
+    }
+}
+
+struct Attempt {
+    id: PluginId,
+    purpose: Purpose,
+    load: Option<u64>,
+    generations: Vec<u64>,
+    registry: Arc<crate::runner_registry::RunnerRegistry>,
+    token: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+}
+
+enum Phase {
+    Resolving(Receiver<Result<git::InstalledPlugin>>, Box<PluginConfig>),
+    Waiting(Box<Selection>),
+    Building(Receiver<Selection>),
+}
+
+struct Pending {
+    attempt: Attempt,
+    path: Option<PathBuf>,
+    phase: Phase,
+}
+
+#[derive(Default)]
+pub(in crate::plugin_bridge) struct Builds {
+    next: u64,
+    pending: BTreeMap<u64, Pending>,
+    handoffs: HashMap<u64, (PluginId, PathBuf)>,
+    deferred: HashMap<PluginId, Vec<ClientId>>,
+    pub(in crate::plugin_bridge) errors: HashMap<PluginId, String>,
+    attach_errors: HashSet<PluginId>,
+}
+
+impl Builds {
+    fn busy(&self, id: PluginId) -> bool {
+        self.pending.values().any(|p| p.attempt.id == id)
+            || self.handoffs.values().any(|(owner, _)| *owner == id)
+    }
+
+    pub(super) fn cancel(&mut self, id: PluginId) {
+        self.deferred.remove(&id);
+        self.errors.remove(&id);
+        self.attach_errors.remove(&id);
+        self.pending
+            .retain(|_, p| p.attempt.id != id || !matches!(p.phase, Phase::Waiting(_)));
+        for p in self.pending.values().filter(|p| p.attempt.id == id) {
+            p.attempt.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn disconnect(&mut self, client: ClientId) -> Vec<PluginId> {
+        let mut released = Vec::new();
+        for clients in self.deferred.values_mut() {
+            clients.retain(|c| *c != client);
+        }
+        self.pending.retain(|_, p| {
+            if matches!(p.attempt.purpose, Purpose::Attach(c) if c == client) {
+                p.attempt.cancel.store(true, Ordering::Release);
+                if matches!(p.phase, Phase::Waiting(_)) {
+                    released.push(p.attempt.id);
+                    return false;
+                }
+            }
+            true
+        });
+        released
+    }
+
+    pub(super) fn defer_attachment(&mut self, id: PluginId, client: ClientId) -> bool {
+        if self.busy(id) {
+            self.deferred.entry(id).or_default().push(client);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn wait(&mut self, deadline: Instant) {
+        for (_, p) in std::mem::take(&mut self.pending) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match p.phase {
+                Phase::Building(rx) => {
+                    let _ = rx.recv_timeout(left);
+                },
+                Phase::Resolving(rx, _) => {
+                    let _ = rx.recv_timeout(left);
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn background<T: Send + 'static>(
+    senders: ThreadSenders,
+    ticket: u64,
+    tx: mpsc::Sender<T>,
+    work: impl FnOnce() -> T + Send + 'static,
+) {
+    yinz_bus::global_async_runtime::get_tokio_runtime().spawn_blocking(move || {
+        let _ = tx.send(work());
+        let _ = senders.send_to_plugin(PluginInstruction::ManifestPrepared(ticket));
+    });
+}
+
+impl PluginBridge {
+    pub(crate) fn cancel_builds(&self) {
+        for p in self.builds.pending.values() {
+            p.attempt.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    pub(in crate::plugin_bridge) fn check_build(&self, id: PluginId) -> Result<()> {
+        if self.builds.handoffs.values().any(|(owner, _)| *owner == id)
+            || self
+                .builds
+                .pending
+                .values()
+                .any(|p| p.attempt.id == id && !matches!(p.phase, Phase::Resolving(..)))
+        {
+            bail!("plugin_{id} build already in progress");
+        }
+        Ok(())
+    }
+
+    /// A reload by ID can be building B while the map still publishes A.
+    /// Refuse a matching URL reload before it can fall back to starting B.
+    pub(in crate::plugin_bridge) fn check_build_target(
+        &self,
+        run: &RunPlugin,
+        configuration: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
+        if self.builds.pending.is_empty() && self.builds.handoffs.is_empty() {
+            return Ok(());
+        }
+        let Ok(config) = self.select_plugin(run) else {
+            return Ok(());
+        };
+        let Some(candidate) = config.local_manifest() else {
+            return Ok(());
+        };
+        let building = self
+            .builds
+            .pending
+            .values()
+            .filter_map(|p| Some((p.attempt.id, p.path.as_ref()?)));
+        for (id, root) in
+            building.chain(self.builds.handoffs.values().map(|(id, root)| (*id, root)))
+        {
+            if *root == candidate.root
+                && let Some(live) = self.run_plugin_of_plugin_id(id)
+                && configuration
+                    .is_none_or(|wanted| *wanted == live.configuration.without_caller_context())
+            {
+                self.check_build(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_manifest(
+        &mut self,
+        id: PluginId,
+        mut config: PluginConfig,
+        purpose: Purpose,
+    ) -> Result<()> {
+        if matches!(purpose, Purpose::Reload(_)) {
+            // Direct ID reloads can supersede repository selection before
+            // admission. No supersession is allowed once a build is queued.
+            for pending in self.builds.pending.values().filter(|p| p.attempt.id == id) {
+                pending.attempt.cancel.store(true, Ordering::Release);
+            }
+        }
+        let attempt = Attempt {
+            id,
+            registry: self.registry.clone(),
+            generations: if matches!(purpose, Purpose::Initial(_)) {
+                Vec::new()
+            } else {
+                self.plugin_map.lock().unwrap().active_generations(id)
+            },
+            purpose,
+            load: self.load_ids.get(&id).copied(),
+            token: self.cancel_tokens.get(&id).cloned().unwrap_or_default(),
+            cancel: Arc::default(),
+        };
+        if let RunPluginLocation::Git(source) = config.location.clone()
+            && config.repository_root.is_none()
+        {
+            self.builds.next += 1;
+            let ticket = self.builds.next;
+            self.acknowledge(&attempt);
+            let entries = self
+                .plugin_aliases
+                .lock()
+                .unwrap()
+                .aliases
+                .values()
+                .filter_map(|plugin| match &plugin.location {
+                    RunPluginLocation::Git(other)
+                        if other.repo == source.repo && other.revision == source.revision =>
+                    {
+                        Some(other.clone())
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let data = self.yinz_data_dir.clone();
+            let cancel = attempt.cancel.clone();
+            let (tx, rx) = mpsc::channel();
+            background(self.senders.clone(), ticket, tx, move || {
+                git::resolve(&data, &source, &entries, &cancel)
+                    .context(LogIdentity::repository(&source).marker())
+            });
+            self.builds.pending.insert(
+                ticket,
+                Pending {
+                    attempt,
+                    path: None,
+                    phase: Phase::Resolving(rx, Box::new(config)),
+                },
+            );
+            return Ok(());
+        }
+        let result = if matches!(attempt.purpose, Purpose::Reload(_)) {
+            config.reselect_manifest(
+                [
+                    self.user_plugin_dir.as_deref(),
+                    self.site_plugin_dir.as_deref(),
+                ]
+                .into_iter()
+                .flatten(),
+            )
+        } else {
+            Ok(())
+        };
+        self.select_manifest(attempt, config, result)
+    }
+
+    fn acknowledge(&self, attempt: &Attempt) {
+        if let Purpose::Initial(_) = attempt.purpose
+            && let Some(load) = attempt.load
+        {
+            let mut panes = self.panes.lock().unwrap();
+            send_effects(&self.senders, panes.resolving(attempt.id, load));
+        }
+    }
+
+    fn select_manifest(
+        &mut self,
+        attempt: Attempt,
+        mut config: PluginConfig,
+        result: Result<()>,
+    ) -> Result<()> {
+        let marker = std::sync::OnceLock::new();
+        let runner = result.and_then(|()| attempt.registry.manifest(&mut config, Some(&marker)));
+        let mut selection = Selection {
+            registry: attempt.registry.clone(),
+            config,
+            runner,
+            marker: marker.into_inner(),
+            reservation: None,
+        };
+        if let Err(error) = &selection.runner
+            && let Some(file) =
+                error.downcast_ref::<yinz_config::plugin_manifest::ManifestFileError>()
+            && file.is_build_program()
+        {
+            let entry = error.downcast_ref::<git::ManifestEntry>();
+            let requested = match (&selection.config.location, entry) {
+                (RunPluginLocation::Git(source), Some(entry)) => source == &entry.0,
+                (_, None) => true,
+                _ => false,
+            };
+            if requested {
+                selection.marker.get_or_insert_with(|| {
+                    LogIdentity::manifest(&selection.config.location, &file.selected).marker()
+                });
+                return self.publish(attempt, selection, true);
+            }
+        }
+        if selection
+            .runner
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(|r| r.build())
+            .is_none()
+        {
+            return self.publish(attempt, selection, false);
+        }
+        if !matches!(selection.config.location, RunPluginLocation::Git(_)) {
+            self.acknowledge(&attempt);
+        }
+        // Order by admission, not Git request time. A late resolution must
+        // never sort ahead of an already running build or reuse its notification.
+        self.builds.next += 1;
+        let ticket = self.builds.next;
+        let path = selection
+            .config
+            .manifest
+            .as_ref()
+            .context("missing build selection")?
+            .root
+            .clone();
+        self.builds.pending.insert(
+            ticket,
+            Pending {
+                attempt,
+                path: Some(path.clone()),
+                phase: Phase::Waiting(Box::new(selection)),
+            },
+        );
+        self.start_next(&path);
+        Ok(())
+    }
+
+    fn start_next(&mut self, path: &std::path::Path) {
+        if self.builds.handoffs.values().any(|(_, root)| root == path) {
+            return;
+        }
+        let Some((&ticket, pending)) = self
+            .builds
+            .pending
+            .iter_mut()
+            .find(|(_, p)| p.path.as_deref() == Some(path))
+        else {
+            return;
+        };
+        if !matches!(pending.phase, Phase::Waiting(_)) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let Phase::Waiting(selection) = std::mem::replace(&mut pending.phase, Phase::Building(rx))
+        else {
+            unreachable!()
+        };
+        let mut selection = *selection;
+        let cancel = pending.attempt.cancel.clone();
+        let root = path.to_owned();
+        let data = self.yinz_data_dir.clone();
+        let load_cancel = pending.attempt.token.clone();
+        background(self.senders.clone(), ticket, tx, move || {
+            selection.runner = selection.runner.and_then(|runner| {
+                let runner = runner.context("missing build runner")?;
+                let search = (selection.registry.1)()
+                    .find_map(|(key, value)| (key == "PATH").then_some(value));
+                manifest_build::run(
+                    &root,
+                    runner.build().context("missing build command")?,
+                    selection
+                        .marker
+                        .as_deref()
+                        .context("missing manifest identity")?,
+                    search.as_deref(),
+                    || cancel.load(Ordering::Acquire) || load_cancel.load(Ordering::Acquire),
+                    manifest_build::TIMEOUT,
+                )?;
+                let entry = runner.read_entry(&selection.config, [None, None], &data)?;
+                let prepared = runner.prepare(entry, true)?;
+                runner
+                    .spec(&prepared, &selection.registry)
+                    .context("validate build output")?;
+                Ok(Some(runner))
+            });
+            selection
+        });
+    }
+
+    pub(crate) fn manifest_prepared(&mut self, ticket: u64) -> Result<()> {
+        let Some(pending) = self.builds.pending.remove(&ticket) else {
+            return Ok(());
+        };
+        let a = &pending.attempt;
+        let id = a.id;
+        let current = {
+            let map = self.plugin_map.lock().unwrap();
+            // All old owners can leave during preparation. A newly attached
+            // client must still be allowed to start its own first instance.
+            map.load_is_current(id, &a.token)
+                && (a.generations.is_empty()
+                    || !map.has_available_instance(id)
+                    || a.generations
+                        .iter()
+                        .any(|g| map.contains_generation(id, *g)))
+        };
+        if a.cancel.load(Ordering::Acquire) || self.load_ids.get(&id).copied() != a.load || !current
+        {
+            self.advance(id, pending.path);
+            return Ok(());
+        }
+        match pending.phase {
+            Phase::Resolving(rx, mut config) => {
+                let result = rx
+                    .try_recv()
+                    .context("receive Git selection")?
+                    .map(|installed| {
+                        config.path = installed.entrypoint;
+                        config.repository_root = Some(installed.root);
+                        config.installed_commit = installed.commit;
+                    });
+                let result = self.select_manifest(pending.attempt, *config, result);
+                self.advance(id, None);
+                result
+            },
+            Phase::Building(rx) => {
+                let mut selection = rx.try_recv().context("receive build result")?;
+                selection.reservation = Some(Reservation(ticket, self.senders.clone()));
+                self.builds
+                    .handoffs
+                    .insert(ticket, (id, pending.path.context("missing build root")?));
+                self.publish(pending.attempt, selection, true)
+            },
+            Phase::Waiting(_) => {
+                self.builds.pending.insert(ticket, pending);
+                Ok(())
+            },
+        }
+    }
+
+    pub(crate) fn manifest_released(&mut self, ticket: u64) {
+        if let Some((id, path)) = self.builds.handoffs.remove(&ticket) {
+            self.advance(id, Some(path));
+        }
+    }
+
+    pub(super) fn advance(&mut self, id: PluginId, path: Option<PathBuf>) {
+        if let Some(path) = path {
+            self.start_next(&path);
+        }
+        if !self.builds.busy(id)
+            && let Some(clients) = self.builds.deferred.remove(&id)
+        {
+            for client in clients {
+                self.prepare_attachment(id, client);
+            }
+        }
+    }
+
+    fn publish(&mut self, attempt: Attempt, mut selection: Selection, build: bool) -> Result<()> {
+        let Attempt { id, purpose, .. } = attempt;
+        if build && let Err(error) = &selection.runner {
+            let path = selection
+                .config
+                .manifest
+                .as_ref()
+                .map(|m| m.identity())
+                .or_else(|| {
+                    error
+                        .downcast_ref::<yinz_config::plugin_manifest::ManifestFileError>()
+                        .map(|e| e.selected.clone())
+                })
+                .unwrap_or_else(|| selection.config.path.clone());
+            let target = match &selection.config.location {
+                RunPluginLocation::Git(source) => source.descriptor(),
+                _ => Url::from_file_path(&path)
+                    .map(String::from)
+                    .unwrap_or_else(|_| path.display().to_string()),
+            };
+            let reason = error
+                .downcast_ref::<yinz_config::plugin_manifest::ManifestFileError>()
+                .filter(|file| file.is_build_program())
+                .map_or_else(|| format!("{error:#}"), ToString::to_string)
+                .escape_debug()
+                .to_string();
+            let reason = &reason[..reason.floor_char_boundary(2048.min(reason.len()))];
+            let target = target.replace('\'', "'\\''");
+            let diagnostic = format!(
+                "Build {path:?} failed: {reason}. See yinz plugins log '{target}' (add --configuration-json if ambiguous)"
+            );
+            let marker = selection.marker.as_deref().unwrap_or_default();
+            log::error!("{marker} {diagnostic}");
+            if matches!(purpose, Purpose::Reload(_) | Purpose::Attach(_))
+                && self.plugin_map.lock().unwrap().has_available_instance(id)
+            {
+                if matches!(purpose, Purpose::Attach(_)) {
+                    // A later attach must not obscure an earlier failed reload.
+                    if self.builds.errors.contains_key(&id)
+                        && !self.builds.attach_errors.contains(&id)
+                    {
+                        return Ok(());
+                    }
+                    self.builds.attach_errors.insert(id);
+                } else {
+                    self.builds.attach_errors.remove(&id);
+                }
+                self.builds.errors.insert(id, diagnostic);
+                return Ok(());
+            }
+            selection.runner = Err(anyhow!("{marker} {diagnostic}"));
+        } else if self.builds.attach_errors.remove(&id) || !matches!(purpose, Purpose::Attach(_)) {
+            self.builds.errors.remove(&id);
+        }
+        match purpose {
+            Purpose::Initial(context) => self.dispatch_initial(*context, selection),
+            Purpose::Reload(caller) => {
+                if let Some(caller) = caller {
+                    self.plugin_callers.insert(id, caller);
+                }
+                self.replace_prepared(id, selection)?;
+            },
+            Purpose::Attach(client) => self.dispatch_attachment(id, client, selection),
+        }
+        Ok(())
+    }
+}

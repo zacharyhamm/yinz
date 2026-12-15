@@ -14,6 +14,7 @@ mod event;
 mod host_bridge;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod manifest;
+mod manifest_build;
 mod plugin_process;
 mod runner;
 mod runner_registry;
@@ -1037,6 +1038,10 @@ pub fn plugin_thread_main(
                         ))),
                 );
             },
+            PluginInstruction::ManifestPrepared(ticket) => {
+                plugin_bridge.manifest_prepared(ticket).non_fatal()
+            },
+            PluginInstruction::ManifestReleased(ticket) => plugin_bridge.manifest_released(ticket),
             PluginInstruction::ApplyCachedEvents {
                 load_id,
                 plugin_ids,
@@ -2041,6 +2046,7 @@ pub fn plugin_thread_main(
     // same again to reach its next check of the token. Either way at least `EXIT_GRACE` of the
     // budget is left for `cleanup`.
     let deadline = Instant::now() + EXIT_TIMEOUT;
+    plugin_bridge.cancel_builds();
     drop(clipboard_writer);
     drop(shutdown_send);
     let runtime = yinz_bus::global_async_runtime::get_tokio_runtime();
