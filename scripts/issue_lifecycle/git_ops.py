@@ -82,6 +82,8 @@ def optional_lock_stage(request):
 
 _cancelled = False
 _lock_fds = []
+_scoped_check_cancelled = None
+_scoped_command = None
 CI_COMMAND = ["cargo", "x", "ci", "check"]
 # A hung plan check would otherwise hold the issue lock indefinitely.
 CHECK_TIMEOUT_SECONDS = 3600
@@ -115,6 +117,8 @@ def cancel(_signum, _frame):
 
 
 def check_cancelled():
+    if _scoped_check_cancelled is not None:
+        _scoped_check_cancelled()
     if _cancelled:
         raise Cancelled("Operation cancelled; inspect the worktree before retrying")
 
@@ -159,6 +163,8 @@ def child_environment():
 
 
 def command(args, cwd, *, check=True, capture=True, reap_group=False, timeout=None):
+    if _scoped_command is not None:
+        return _scoped_command(args, cwd, check=check, capture=capture, reap_group=reap_group, timeout=timeout)
     check_cancelled()
     # Children do not inherit stdin: every protocol request belongs to us.
     process = subprocess.Popen(
@@ -798,6 +804,11 @@ def read_owners(directory):
             for key in ("issueKey", "worktree", *(("branch",) if "branch" in owner else ()))
         ) or ("pending" in owner and (owner["pending"] is not True or "branch" in owner))
         or ("cleanupId" in owner and (not isinstance(owner["cleanupId"], str) or "branch" not in owner))
+        or ("bootstrapAttemptId" in owner and (
+            not isinstance(owner["bootstrapAttemptId"], str)
+            or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", owner["bootstrapAttemptId"])
+            or "branch" not in owner or "cleanupId" in owner
+        ))
         for owner in owners
     ):
         raise LifecycleError("Invalid worktree ownership registry")
@@ -1104,6 +1115,7 @@ def receipt_action(request):
     repo, common = canonical_repo(text_field(request, "repoPath"))
     directory = common / "yinz-lifecycle"
     directory.mkdir(exist_ok=True)
+    require_unfenced(directory, request)
     path = attempt_path(directory, request)
     if request.get("failedOnly") is True:
         # A failed receipt is terminal and replaced atomically, so it needs no
@@ -1161,6 +1173,7 @@ def integrate(request):
     if skip is not None and (not isinstance(skip, str) or not skip.strip()):
         raise LifecycleError("skipCiRequest must contain the explicit user request")
     with merge_lock(common) as directory:
+        require_unfenced(directory, request)
         path = attempt_path(directory, request)
         state = inspect(request)
         worktree = Path(state["worktree"])
@@ -1432,6 +1445,26 @@ def rebase_probe(request):
     return result
 
 
+def require_unfenced(directory, request):
+    implementation = request.get("implementation") or {}
+    for owner in read_owners(directory):
+        attempt = owner.get("bootstrapAttemptId")
+        if attempt and (
+            request.get("attemptId") == attempt
+            or request.get("issueKey") == owner["issueKey"]
+            or implementation.get("worktree") == owner["worktree"]
+            or implementation.get("branch") == owner.get("branch")
+        ):
+            raise LifecycleError(f"Guarded attempt {attempt} retains {owner['worktree']}; "
+                                 f"use pinned reconciliation or inspect {directory / 'bootstrap' / attempt}")
+
+
+def bootstrap_fence(request):
+    _, common = canonical_repo(text_field(request, "repoPath"))
+    require_unfenced(common / "yinz-lifecycle", request)
+    return {"status": "unfenced"}
+
+
 def assert_not_closing(owners, issue_key, worktree, branch=None):
     for owner in owners:
         if owner.get("cleanupId") and (owner["worktree"] == worktree or owner.get("branch") == branch):
@@ -1554,6 +1587,7 @@ def closeout_preview(request):
     busy_stage = optional_lock_stage(request)
     repo, common = canonical_repo(text_field(request, "repoPath"))
     with merge_lock(common, 60, name="worktree-ownership", label="worktree ownership", busy_stage=busy_stage) as directory:
+        require_unfenced(directory, request)
         receipt = closeout_merge(request, repo, directory)
         return closeout_target(request, repo, common, directory, receipt)
 
@@ -1580,6 +1614,7 @@ def closeout_cleanup(request):
     if str(uuid.UUID(cleanup_id)) != cleanup_id:
         raise LifecycleError("cleanupId must be a canonical UUID")
     with merge_lock(common, 60, name="worktree-ownership", label="worktree ownership", busy_stage=busy_stage) as directory:
+        require_unfenced(directory, request)
         path = directory / "closeouts" / f"{cleanup_id}.json"
         target = request.get("target")
         binding = {key: request.get(key) for key in ("issueKey", "issueDigest", "attemptId", "cleanupId")}
@@ -1691,7 +1726,8 @@ def main():
                    "receipt": receipt_action, "closeout-receipt": closeout_receipt,
                    "agenda-workspace": configured_workspace,
                    "check": run_check, "closeout-preview": closeout_preview, "closeout-cleanup": closeout_cleanup,
-                   "verification-settings": verification_settings_action, "rebase-probe": rebase_probe}
+                   "verification-settings": verification_settings_action, "rebase-probe": rebase_probe,
+                   "bootstrap-fence": bootstrap_fence}
         action = request.get("action")
         if not isinstance(action, str) or action not in actions:
             raise LifecycleError(f"Unknown action: {action}")

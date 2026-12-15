@@ -30,6 +30,7 @@ import {
   createState,
   type LifecycleState,
   type MergeFailure,
+  planningGeneration,
   readAgenda,
   recordMergeFailure,
   refreshIssue,
@@ -37,6 +38,7 @@ import {
   requireReviewAcceptance,
   StateSchema,
   transition,
+  verificationPlan,
 } from "./_lib/lifecycle.ts";
 import {
   type Context,
@@ -49,6 +51,8 @@ import {
   normalizeFailure,
   normalizeReceipt,
   reportAgendaStatus,
+  requireBootstrap,
+  requireUnfenced,
   saveState,
   withIssue,
 } from "./_lib/runtime.ts";
@@ -140,6 +144,10 @@ function recordedTransition<K extends keyof typeof ActionSchemas>(
       withIssue(context, async () => {
         const state = await mutableState(context);
         await currentIssue(state);
+        if (action === "ready") {
+          requireBootstrap(context, state.verification?.bootstrap?.pin);
+          await requireUnfenced(context, state);
+        }
         let input: unknown = args;
         if (isDecisionAction(action)) {
           // Legacy explicit inputs never parse the handoff.
@@ -446,6 +454,7 @@ export const behavior = {
       execute: (_args: Record<string, never>, context: Context) =>
         withIssue(context, async () => {
           const state = await mutableState(context);
+          await requireUnfenced(context, state);
           await currentIssue(state);
           if (!state.codeReview) {
             throw new Error("Record a code review before verifying");
@@ -493,6 +502,7 @@ export const behavior = {
       execute: (_args: Record<string, never>, context: Context) =>
         withIssue(context, async () => {
           const state = await mutableState(context);
+          await requireUnfenced(context, state);
           const issue = await readAgenda(
             state.issue.workspace,
             state.issue.itemId,
@@ -508,6 +518,7 @@ export const behavior = {
       execute: (args: z.infer<typeof ActionSchemas.repair>, context: Context) =>
         withIssue(context, async () => {
           const state = await mutableState(context);
+          await requireUnfenced(context, state);
           if (state.attempt) {
             const raw = await gitOperation(context, {
               action: "receipt",
@@ -539,6 +550,18 @@ export const behavior = {
       execute: (args: z.infer<typeof IntegrateArgs>, context: Context) =>
         withIssue(context, async () => {
           let state = await mutableState(context);
+          const scoped = state.receipt?.bootstrapPin ??
+            state.verification?.bootstrap?.pin;
+          requireBootstrap(context, scoped);
+          if (
+            scoped && !state.receipt &&
+            args.skipCiRequest !== state.verification?.bootstrap?.waiver
+          ) {
+            throw new Error(
+              "Provide the literal CI waiver recorded for this bootstrap",
+            );
+          }
+          if (!scoped) await requireUnfenced(context, state);
           if (state.phase === "merged" || state.phase === "done") {
             if (!state.receipt) throw new Error("Merged issue has no receipt");
             const raw = await gitOperation(context, {
@@ -562,11 +585,19 @@ export const behavior = {
                 id: crypto.randomUUID(),
                 originalHead: commit,
                 startedAt: new Date().toISOString(),
+                ...(scoped ? { bootstrapPin: scoped } : {}),
                 ...(args.skipCiRequest
                   ? { skipCiRequest: args.skipCiRequest }
                   : {}),
               },
             });
+            if (scoped) {
+              await gitOperation(context, {
+                action: "bootstrap-reserve",
+                ...mergeInput(state, state.attempt!),
+                ...bootstrapMergeInput(state),
+              });
+            }
             // Persist intent before invoking Git: recovery never guesses an attempt.
             await saveState(context, "begin_merge", state);
           }
@@ -581,7 +612,9 @@ export const behavior = {
             }
             return await reconcileOrIntegrate(context, state, attempt);
           } catch (error) {
-            await reportAgendaStatus(context, "waiting", "cleanup");
+            if (!scoped) {
+              await reportAgendaStatus(context, "waiting", "cleanup");
+            }
             throw error;
           }
         }),
@@ -601,11 +634,56 @@ export const behavior = {
   },
 };
 
+function mergeInput(
+  state: LifecycleState,
+  attempt: NonNullable<LifecycleState["attempt"]>,
+) {
+  const implementation = state.implementation!;
+  return {
+    worktree: implementation.worktree,
+    expectedBranch: implementation.branch,
+    expectedHead: attempt.originalHead,
+    attemptId: attempt.id,
+    issueKey: `${state.issue.workspace}/${state.issue.itemId}`,
+    issueDigest: state.issue.digest,
+    agendaWorkspace: state.issue.workspace,
+    agendaItemId: state.issue.itemId,
+    ...(attempt.skipCiRequest ? { skipCiRequest: attempt.skipCiRequest } : {}),
+  };
+}
+
+function bootstrapMergeInput(state: LifecycleState) {
+  return {
+    generation: planningGeneration(state),
+    planVersion: state.plan!.version,
+    mergeRequest: state.mergeAuthorization!.request,
+    verificationId: state.verification!.id,
+    checks: verificationPlan(state).checks,
+  };
+}
+
 async function reconcileOrIntegrate(
   context: Context,
   state: LifecycleState,
   attempt: NonNullable<LifecycleState["attempt"]>,
 ) {
+  if (attempt.bootstrapPin) {
+    requireBootstrap(context, attempt.bootstrapPin);
+    requireCurrentReviews(state, attempt.originalHead);
+    requireReviewAcceptance(state);
+    const raw = await gitOperation(context, {
+      action: "integrate",
+      ...mergeInput(state, attempt),
+      ...bootstrapMergeInput(state),
+    });
+    return saveState(
+      context,
+      "merged",
+      transition(state, "merged", {
+        receipt: normalizeReceipt(raw, state),
+      }),
+    );
+  }
   // A landed receipt remains a historical fact, even without new review fields.
   const existing = await gitOperation(context, {
     action: "receipt",
@@ -624,22 +702,11 @@ async function reconcileOrIntegrate(
   }
   requireCurrentReviews(state, attempt.originalHead);
   requireReviewAcceptance(state);
-  const implementation = state.implementation!;
   await reportAgendaStatus(context, "in-progress");
   try {
     const raw = await gitOperation(context, {
       action: "integrate",
-      worktree: implementation.worktree,
-      expectedBranch: implementation.branch,
-      expectedHead: attempt.originalHead,
-      attemptId: attempt.id,
-      issueKey: `${state.issue.workspace}/${state.issue.itemId}`,
-      issueDigest: state.issue.digest,
-      agendaWorkspace: state.issue.workspace,
-      agendaItemId: state.issue.itemId,
-      ...(attempt.skipCiRequest
-        ? { skipCiRequest: attempt.skipCiRequest }
-        : {}),
+      ...mergeInput(state, attempt),
     }, mergeLogName(attempt.id));
     const receipt = normalizeReceipt(raw, state);
     return await saveState(

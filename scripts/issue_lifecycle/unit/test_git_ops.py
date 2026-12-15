@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import fcntl
 import hashlib
+import io
 import json
 import os
+import py_compile
+import select
+import shlex
+import shutil
 from pathlib import Path
 import signal
 import subprocess
@@ -16,11 +22,15 @@ import time
 import unittest
 from unittest import mock
 import uuid
+from contextlib import contextmanager, ExitStack, redirect_stdout
 
 
 RUNNER = Path(__file__).resolve().parents[1] / "git_ops.py"
 sys.path.insert(0, str(RUNNER.parent))
 import git_ops  # noqa: E402
+from fixture_environment import fixture_environment
+import legacy_merge_bootstrap as bootstrap
+import supervision
 
 
 class GitIntegrationTests(unittest.TestCase):
@@ -41,8 +51,7 @@ class GitIntegrationTests(unittest.TestCase):
         }
         self.agenda.write_text(json.dumps({"schema_version": 1, "item": self.item}))
         self.env = {
-            **os.environ,
-            "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+            **fixture_environment(self.root, self.bin),
             "YINZ_TEST_AGENDA": str(self.agenda),
             "YINZ_TEST_EVENTS": str(self.events),
             "YINZ_TEST_CONTROL": str(self.root),
@@ -50,8 +59,6 @@ class GitIntegrationTests(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": os.devnull,
             "CARGO_HOME": str(self.root / "cargo-home"),
         }
-        self.env.pop("CARGO_TARGET_DIR", None)
-        self.env.pop("CARGO_BUILD_TARGET_DIR", None)
         self.git(self.repo, "init", "--initial-branch=main")
         self.git(self.repo, "config", "user.email", "lifecycle@example.invalid")
         self.git(self.repo, "config", "user.name", "Lifecycle Test")
@@ -1289,6 +1296,326 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         error = self.run_request({"action": "receipt", "repoPath": str(self.repo), "attemptId": request["attemptId"]}, success=False)
         self.assertIn("attempt history", error["error"])
 
+    @contextmanager
+    def bootstrap_fixture(self, argv=None):
+        supervision.subreaper()
+        worktree = self.branch("scoped")
+        self.git(self.repo, "commit", "--allow-empty", "-m", "advance main")
+        manifest = self.root / "pin" / "manifest.json"
+        (manifest.parent / "scripts/issue_lifecycle").mkdir(parents=True)
+        shutil.copytree(RUNNER.parent / "bootstrap-hooks",
+                        manifest.parent / "scripts/issue_lifecycle/bootstrap-hooks")
+        request = self.request(
+            worktree, issueKey="default/7", skipCiRequest="Approved fixture waiver",
+            generation="reviewed:0", planVersion=4, mergeRequest="Authorize the fixture",
+            verificationId=str(uuid.uuid4()),
+            checks=[{"id": "fixture", "command": argv or ["git", "rev-parse", "HEAD"]}],
+        )
+        common = self.repo / ".git"
+        directory = common / "yinz-lifecycle"
+        owners = directory / "worktree-owners.json"
+        registry = bootstrap.read(owners)
+        registry["owners"][0]["issueKey"] = request["issueKey"]
+        bootstrap.publish(owners, registry)
+        with mock.patch.dict(os.environ, self.env, clear=True), ExitStack() as locks:
+            guard = bootstrap.Guard.__new__(bootstrap.Guard)
+            guard.repo, guard.common, guard.directory = self.repo, common, directory
+            guard.key, guard.model = request["issueKey"], "fixture-model"
+            guard.manifest, guard.locks = manifest, locks
+            guard.merge_locked, guard.deadline = False, None
+            guard.pin = {"source": request["expectedHead"], "digest": "a" * 64,
+                         "workspace": "default", "item": 7, "waiver": request["skipCiRequest"],
+                         "tools": {"python3.12": {"path": sys.executable}}}
+
+            def checkpoint(records, bindings, binding, receipt):
+                # Installed smoke drives the private acknowledgement command.
+                inspection = {**bindings, "tree": receipt["tree"], "checks": receipt["checks"],
+                              "pin": guard.pin["digest"], "issueDigest": binding["issueDigest"],
+                              "worktree": binding["worktree"], "expires": time.time() + 10,
+                              "nonce": str(uuid.uuid4())}
+                for file in ("inspection.json", "inspection-response.json", "inspection-consumed.json"):
+                    bootstrap.publish(records / file, inspection, new=True)
+
+            with mock.patch.object(guard, "check_pin", side_effect=lambda: bootstrap.no_replacements(self.repo)), (
+                mock.patch.object(guard, "inspect_checkpoint", side_effect=checkpoint)
+            ):
+                yield guard, request, worktree
+
+    def test_scoped_bootstrap_exact_ref_and_existing_hooks(self):
+        with self.bootstrap_fixture() as (guard, request, worktree):
+            hooks = self.root / "effective-hooks"
+            hooks.mkdir()
+            self.git(self.repo, "config", "core.hooksPath", str(hooks))
+            events = self.root / "hook-events"
+            ref_hook = hooks / "reference-transaction"
+            ref_hook.write_text(
+                '#!/bin/sh\n'
+                f'printf "%s:%s:" "$1" "$(git config --get core.hooksPath)" >> "{events}"\n'
+                f'cat >> "{events}"\n'
+            )
+            ref_hook.chmod(0o755)
+            post = hooks / "post-merge"
+            post.write_text(f'#!/bin/sh\nprintf "post:%s\n" "$1" >> "{events}"\n')
+            post.chmod(0o755)
+            base = self.git(self.repo, "rev-parse", "HEAD")
+            guard.reserve(request)
+            receipt = guard.integrate(request)
+            candidate = self.git(worktree, "rev-parse", "HEAD")
+            self.assertNotEqual(candidate, request["expectedHead"])
+            self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), candidate)
+            self.assertEqual(receipt["checks"][0]["logDigest"],
+                             bootstrap.file_digest(Path(receipt["checks"][0]["log"])))
+            self.assertEqual(Path(receipt["checks"][0]["log"]).read_text().strip(), candidate)
+            log = events.read_text()
+            for phase in ("prepared", "committed"):
+                self.assertIn(f"{phase}:{hooks}:{base} {candidate} refs/heads/main", log)
+            self.assertTrue(log.endswith("post:0\n"), log)
+
+    def test_scoped_bootstrap_check_isolation_and_cancellation(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            path = Path(directory)
+            module = path / "cached_input.py"
+            module.write_text("value = 'stale'\n")
+            when = module.stat().st_mtime_ns
+            py_compile.compile(str(module), doraise=True)
+            module.write_text("value = 'fresh'\n")
+            os.utime(module, ns=(when, when))
+            check = ["python3.12", "-B", "-c", "import cached_input; print(cached_input.value)"]
+            supervision.subreaper()
+            with mock.patch.dict(os.environ, {**self.env, bootstrap.PIN: "private",
+                                              "SWAMP_EXTENSIONS_DIR": "/hidden"}, clear=True):
+                check[-1] += "; import os; assert not any(k.startswith(('SWAMP_', 'YINZ_LEGACY_BOOTSTRAP_')) for k in os.environ)"
+                log = path / "check.log"
+                self.assertEqual(bootstrap.run_argv(check, path, log, 10), 0)
+                self.assertEqual(log.read_text(), "fresh\n")
+                marker = path / "pid"
+                argv = [sys.executable, "-c", "import os,sys,time,pathlib; os.setsid(); "
+                        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)", str(marker)]
+
+                def cancel():
+                    if marker.exists() and marker.stat().st_size:
+                        raise git_ops.Cancelled("marker reached")
+
+                with mock.patch.object(git_ops, "check_cancelled", side_effect=cancel):
+                    with self.assertRaisesRegex(git_ops.Cancelled, "marker reached"):
+                        bootstrap.run_argv(["sh", "-c", '"$@" & wait', "sh", *argv], path, path / "cancel.log", 10)
+                self.assertFalse(Path(f"/proc/{marker.read_text()}").exists())
+
+    def test_scoped_bootstrap_entry_and_receipt_matrix(self):
+        with self.bootstrap_fixture() as (guard, request, worktree):
+            pre_bootstrap = self.root / "legacy-helper"
+            pre_bootstrap.mkdir()
+            revision = "1f188e4f0fa0c84e54bc7cfcd1c165c3c3490ebe"
+            for name in ("git_ops.py", "config.py", "workspace.py"):
+                contents = subprocess.check_output(
+                    ["git", "-C", str(RUNNER.parents[2]), "show", f"{revision}:scripts/issue_lifecycle/{name}"],
+                    env=self.env,
+                )
+                (pre_bootstrap / name).write_bytes(contents)
+            legacy_request = {**request, "attemptId": str(uuid.uuid4())}
+
+            def old_refusal(main):
+                old = subprocess.run([sys.executable, str(pre_bootstrap / "git_ops.py")],
+                                     input=json.dumps(legacy_request), capture_output=True, text=True,
+                                     env=self.env, timeout=10)
+                self.assertNotEqual(old.returncode, 0, old.stdout)
+                self.assertIn("Worktree or branch already belongs", json.loads(old.stdout)["error"])
+                self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), main)
+                self.assertFalse((guard.directory / "merges" / f"{legacy_request['attemptId']}.json").exists())
+
+            guard.reserve(request)
+            attempt = request["attemptId"]
+            base = self.git(self.repo, "rev-parse", "HEAD")
+            # The pre-feature executable's fresh alternate attempt also uses
+            # the merge lock. Probe it while the guarded attempt is idle.
+            guard.locks.close()
+            guard.merge_locked = False
+            old_refusal(base)
+            self.assertEqual(guard.receipt(attempt)["status"], "unspent")
+            merged = guard.integrate(request)
+            records = guard.attempt_directory(attempt)
+            (records / "receipt.json").unlink()
+            shutil.rmtree(records / "journal")
+            self.git(self.repo, "reset", "--hard", base)
+            guard.locks.close()
+            guard.merge_locked = False
+            old_refusal(base)
+            with self.assertRaisesRegex(git_ops.LifecycleError, "Missing receipt for spent"):
+                guard.integrate(request)
+            self.assertEqual(self.git(worktree, "rev-parse", "HEAD"), merged["rebasedCommit"])
+            self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
+
+    def test_scoped_bootstrap_failed_check_or_log_blocks_prepare(self):
+        with self.bootstrap_fixture(["sh", "-c", "echo failed; exit 7"]) as (guard, request, _):
+            guard.reserve(request)
+            base = self.git(self.repo, "rev-parse", "HEAD")
+            with self.assertRaisesRegex(git_ops.LifecycleError, "Scoped check fixture failed"):
+                guard.integrate(request)
+            records = guard.attempt_directory(request["attemptId"])
+            self.assertEqual((records / "checks/fixture.log").read_text(), "failed\n")
+            self.assertFalse((records / "journal").exists())
+            self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
+
+    def test_scoped_bootstrap_fixture_environment_is_disposable(self):
+        poisoned = {"GIT_DIR": "/poison", "GIT_CONFIG_COUNT": "42", "SWAMP_REPO_DIR": "/poison",
+                    "SWAMP_API_KEY": "poison", "AGENDA_WORKSPACE": "poison", bootstrap.PIN: "/poison"}
+        with mock.patch.dict(os.environ, poisoned):
+            environment = fixture_environment(self.root, self.bin)
+        self.assertTrue(poisoned.keys().isdisjoint(environment))
+        self.assertEqual(Path(environment["HOME"]).parent, self.root)
+        self.assertEqual(self.git(self.repo, "rev-parse", "--absolute-git-dir"), str(self.repo / ".git"))
+
+        source = RUNNER.parents[2]
+        for relative in ("scripts/issue-lifecycle", "extensions/behaviors/_lib/bootstrap_dispatch.ts",
+                         *(f"workflows/workflow-yinz-issue-{kind}.yaml" for kind in bootstrap.ROUTES)):
+            path = self.repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / relative, path)
+        shutil.copytree(RUNNER.parent, self.repo / "scripts/issue_lifecycle",
+                        ignore=shutil.ignore_patterns("unit", "__pycache__"))
+        (self.repo / ".swamp.yaml").write_text("fixture: true\n")
+        self.git(self.repo, "add", ".")
+        self.git(self.repo, "commit", "-m", "add reviewed bootstrap sources")
+        oid = self.git(self.repo, "rev-parse", "HEAD")
+        bundle = self.root / "pin"
+        home = self.root / "home/.swamp"
+        deno = home / "deno/deno"
+        deno.parent.mkdir(parents=True)
+        deno.write_text("#!/bin/sh\nexit 0\n")
+        deno.chmod(0o755)
+        package = home / "deno-cache/npm/registry.npmjs.org/zod/4.6.7"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text("{}")
+        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(io.StringIO()):
+            supervision.subreaper()
+            try:
+                bootstrap.setup_bundle(argparse.Namespace(control=self.repo, bundle=bundle,
+                                       source=oid, workspace="default", item=7, waiver="Fixture waiver"))
+                manifest = bundle / "manifest.json"
+                pin = bootstrap.verify_pin(manifest, routes=False)
+                env = {**self.env, bootstrap.PIN: str(manifest),
+                       "SWAMP_EXTENSIONS_DIR": str(bundle / "extensions"),
+                       "SWAMP_WORKFLOWS_DIR": str(bundle / "bootstrap-workflows")}
+                args = [sys.executable, "-I", "-B", str(bundle / "scripts/issue_lifecycle/legacy_merge_bootstrap.py"),
+                        "waiter", str(manifest)]
+                request = {"action": "bootstrap-bind", "repoPath": str(self.repo),
+                           "workspace": "default", "itemId": 7, "modelId": "fixture"}
+                worktree = self.root / "linked"
+                self.git(self.repo, "worktree", "add", "-b", "linked", str(worktree), oid)
+                marker = self.root / "original-check-descendant"
+                child_code = ("import os,pathlib,signal,sys,time; os.setsid(); "
+                              "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                              "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)")
+                issues = self.repo / ".git/yinz-lifecycle/issues"
+                issues.mkdir(parents=True)
+                lock = issues / (hashlib.sha256(b"default/7").hexdigest() + ".guard.lock")
+                with subprocess.Popen(args, cwd=self.repo, env=env,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as waiter:
+                    def send(data):
+                        waiter.stdin.write(json.dumps({"repoPath": str(self.repo), **data}).encode() + b"\n")
+                        waiter.stdin.flush()
+
+                    def reply():
+                        self.assertTrue(select.select([waiter.stdout], [], [], 10)[0])
+                        return json.loads(waiter.stdout.readline())["result"]
+
+                    try:
+                        send(request)
+                        self.assertEqual(reply()["pin"], pin["digest"])
+                        send({"action": "bootstrap-issue-lock"})
+                        self.assertEqual(reply()["pin"], pin["digest"])
+                        send({"action": "check", "expectedHead": oid, "worktree": str(worktree),
+                              "expectedBranch": "linked",
+                              "argv": ["sh", "-c", '"$@" & wait', "sh", sys.executable,
+                                       "-c", child_code, str(marker)]})
+                        self.wait_for("independent original-check descendant",
+                                      lambda: marker.exists() and marker.stat().st_size)
+                        with lock.open("a") as contender:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            waiter.stdin.close()
+                            waiter.stdin = None
+                            _, errors = waiter.communicate(timeout=10)
+                            self.assertIn(b"dispatcher channel closed", errors)
+                            self.assertFalse(Path(f"/proc/{marker.read_text()}").exists())
+                            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        if waiter.stdin is not None:
+                            waiter.stdin.close()
+                            waiter.stdin = None
+                            waiter.communicate(timeout=10)
+            finally:
+                for directory, _, _ in os.walk(bundle):
+                    Path(directory).chmod(0o700)
+
+    def test_scoped_bootstrap_rejects_replacement_objects(self):
+        with self.bootstrap_fixture() as (guard, request, _):
+            self.git(self.repo, "replace", request["expectedHead"], self.git(self.repo, "rev-parse", "HEAD"))
+            with self.assertRaisesRegex(git_ops.LifecycleError, "replacement refs"):
+                guard.reserve(request)
+            self.assertEqual(guard.status()["status"], "unreserved")
+
+    def test_scoped_bootstrap_requires_git_durability(self):
+        with self.bootstrap_fixture() as (guard, request, worktree):
+            guard.reserve(request)
+            with mock.patch.object(bootstrap, "sync_git", side_effect=OSError("fixture syncfs failure")):
+                with self.assertRaisesRegex(git_ops.LifecycleError, "fixture syncfs failure"):
+                    guard.integrate(request)
+            self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), self.git(worktree, "rev-parse", "HEAD"))
+            with self.assertRaises(FileNotFoundError):
+                guard.receipt(request["attemptId"], finalize=True)
+
+    def test_scoped_bootstrap_requires_exact_tracked_checkouts(self):
+        with self.bootstrap_fixture() as (guard, request, worktree):
+            for checkout in (self.repo, worktree):
+                self.git(checkout, "update-index", "--assume-unchanged", "base.txt")
+                original = (checkout / "base.txt").read_bytes()
+                (checkout / "base.txt").write_bytes(b"masked")
+                self.assertEqual(self.git(checkout, "status", "--porcelain"), "")
+                with self.assertRaisesRegex(git_ops.LifecycleError, "Masked"):
+                    guard.reserve(request)
+                (checkout / "base.txt").write_bytes(original)
+                self.git(checkout, "update-index", "--no-assume-unchanged", "base.txt")
+            self.assertEqual(guard.status()["status"], "unreserved")
+
+    def test_scoped_bootstrap_cancels_active_prepared_hook(self):
+        with self.bootstrap_fixture() as (guard, request, _):
+            hook = self.repo / ".git/hooks/reference-transaction"
+            hook.parent.mkdir(exist_ok=True)
+            marker = self.root / "nested-hook-pid"
+            script = "import os,sys,time,pathlib; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)"
+            hook.write_text('#!/bin/sh\ncase "$(cat)" in\n'
+                            f'*refs/heads/main*) setsid {sys.executable} -c {shlex.quote(script)} "{marker}" ;;\n'
+                            'esac\n')
+            hook.chmod(0o755)
+            guard.reserve(request)
+            base = self.git(self.repo, "rev-parse", "HEAD")
+            original = git_ops.check_cancelled
+
+            def cancel():
+                original()
+                if marker.exists() and marker.stat().st_size:
+                    raise git_ops.Cancelled("active prepared hook reached")
+
+            with mock.patch.object(git_ops, "check_cancelled", side_effect=cancel):
+                with self.assertRaisesRegex(git_ops.LifecycleError, "active prepared hook reached"):
+                    guard.integrate(request)
+            self.assertFalse(Path(f"/proc/{marker.read_text()}").exists())
+            self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
+            self.assertFalse((self.repo / ".git/refs/heads/main.lock").exists())
+
+    def test_scoped_bootstrap_refuses_implementation_only_closeout(self):
+        with self.bootstrap_fixture() as (guard, request, worktree):
+            guard.reserve(request)
+            merged = guard.integrate(request)
+            refused = self.run_request({
+                **request, "action": "closeout-cleanup", "attemptId": str(uuid.uuid4()),
+                "cleanupId": str(uuid.uuid4()),
+                "implementation": {"head": merged["rebasedCommit"], "worktree": str(worktree), "branch": "scoped"},
+            }, success=False)
+            self.assertIn("Guarded attempt", refused["error"])
+            self.assertTrue(worktree.exists())
+
     def test_concurrent_integrations_serialize_rebase_ci_and_merge(self):
         first_tree = self.branch("issue-a")
         second_tree = self.branch("issue-b")
@@ -1298,8 +1625,14 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         self.wait_for("first CI start", lambda: len(self.event_rows()) == 1)
         second = self.start_request(second_request, {"YINZ_TEST_WAIT": "1"})
         # Wait for an observable lock contention message, not a scheduling delay.
-        line = second.stderr.readline()
-        self.assertIn("Waiting for", line)
+        deadline = time.monotonic() + 10
+        observed = b""
+        while b"Waiting for the repository merge lock\n" not in observed:
+            self.assertTrue(select.select([second.stderr], [], [], max(0, deadline - time.monotonic()))[0],
+                            f"Lock contention marker timed out: {observed!r}")
+            block = os.read(second.stderr.fileno(), 4096)
+            self.assertTrue(block, f"Helper exited before lock contention: {observed!r}")
+            observed += block
         self.assertEqual(len(self.event_rows()), 1)
         (self.root / "issue-a.release").touch()
         first_stdout, first_stderr = first.communicate(timeout=15)

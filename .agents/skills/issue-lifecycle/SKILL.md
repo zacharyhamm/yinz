@@ -264,6 +264,8 @@ explicit waiver for that merge, recorded with scope in `skipCiRequest`; previous
 checks, time pressure and agent judgment do not suffice. The shared repository
 lock covers rebase/checks/merge; per-issue locks do not replace it, nor is it FIFO.
 
+Legacy scoped bootstrap landings use the controller-only [procedure](../../../docs/ISSUE_LIFECYCLE.md#legacy-scoped-merge-bootstrap), including the literal scoped waiver, separate merge sign-off, pinned foreground dispatch, and manual inspection of the rebased candidate. Retain the guarded worktree and its evidence for controller inspection.
+
 ## Blocker routing
 
 When the driver reports `blocked`, run `status` first. Its `taskRecovery` block

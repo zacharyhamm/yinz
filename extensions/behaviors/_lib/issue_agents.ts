@@ -63,6 +63,7 @@ import {
   loadState,
   normalizeReceipt,
   reportAgendaStatus,
+  requireUnfenced,
   saveState,
   submissionPreflight,
   unresolvedAgentTask,
@@ -1650,6 +1651,7 @@ export async function finishRecovery(
 ) {
   if (recovery.status !== "pending") return { dataHandles: [] };
   const current = await loadState(context);
+  await requireUnfenced(context, current, dependencies.gitOperation);
   if (
     JSON.stringify(current) !== JSON.stringify(recovery.before) &&
     JSON.stringify(current) !== JSON.stringify(recovery.next)
@@ -1732,6 +1734,7 @@ async function beginRecovery(
     ? undefined
     : RecoverySchema.parse(rawRecovery);
   const before = await loadState(context);
+  await requireUnfenced(context, before, dependencies.gitOperation);
   const rawTask = await context.readResource("agent-task");
   const task = rawTask == null ? undefined : AgentTaskSchema.parse(rawTask);
   if (restart && restart.taskId !== task?.id) {

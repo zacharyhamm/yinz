@@ -968,6 +968,86 @@ blocked presentation include phases, failed tests, summary, log and attempt
 history. `repair` appends summary/log to `lastFailure` for the next implementation
 worker, with or without a reason. Retrying does not overwrite evidence.
 
+### Legacy scoped merge bootstrap
+
+The controller can use the private bootstrap adapter for one reviewed legacy
+landing under a recorded scoped waiver and separate merge sign-off. The
+qualification covers Linux x86-64, Linux 5.8 or later, Git 2.43.0 with files
+refs, Python 3.12 and local ext4 storage that honors flushes. Both Git
+checkouts and the common Git directory must use the same ext4 device. The
+controller, approved check commands and hooks share the trusted OS user.
+Use the existing canonical Swamp repo and Agenda workspace.
+
+1. From the reviewed worktree, pin the reviewed full commit into a new
+   private directory outside the Git checkouts. Pass the literal waiver
+   recorded for that issue.
+2. Run guarded `verify` or `drive --no-merge` and examine the recorded
+   approved checks and omitted baseline IDs. Record `ready --no-merge`
+   with the separate sign-off for that reviewed commit.
+3. Invoke the explicit guarded merge in the foreground. It retains the
+   issue, repository merge and worktree ownership protections. The full
+   gate is recorded as waived. Review the exact rebased candidate from a
+   second pane while the merge waits at the inspection checkpoint.
+4. Read the checkpoint and its per-check logs and results. Confirm its
+   full base and candidate OIDs, requirements and pin digests, checkout,
+   and exact approved argv. Inspect the candidate by OID. Submit the
+   matching attempt UUID, nonce and full candidate via `acknowledge` within
+   15 minutes. The waiter consumes that response once and revalidates before
+   preparing the compare-and-swap ref update.
+
+```sh
+python3.12 -I -B /path/to/reviewed/scripts/issue_lifecycle/legacy_merge_bootstrap.py pin \
+  --control "$control" --bundle "$bundle" --source "$reviewed_commit" \
+  --workspace "$workspace" --item "$issue_id" --waiver "$waiver"
+
+adapter="$bundle/scripts/issue_lifecycle/legacy_merge_bootstrap.py"
+manifest="$bundle/manifest.json"
+python3.12 -I -B "$adapter" dispatch "$manifest" --item "$issue_id" verify
+python3.12 -I -B "$adapter" dispatch "$manifest" --item "$issue_id" ready \
+  --no-merge --no-drive --handoff "$authorization_handoff" --request "$merge_sign_off"
+python3.12 -I -B "$adapter" dispatch "$manifest" --item "$issue_id" merge \
+  --no-drive --skip-ci-request "$waiver"
+
+# In a second pane, after inspecting the evidence and candidate.
+python3.12 -I -B "$adapter" acknowledge "$inspection_file" "$attempt_id" "$nonce" "$candidate"
+```
+
+After direct `verify`, use guarded `drive --no-merge` to obtain the
+authorization handoff. After a witnessed merge, use guarded
+`drive --no-merge` or `summarize` to complete the issue through the same
+pinned route. The waiter retains the lock through acknowledgement of the
+guarded state write. Swamp and Agenda have separate write boundaries.
+
+Keep the pinned bundle and the guarded worktree with its native lock. In
+the common Git directory, `yinz-lifecycle/bootstrap/<attemptId>/` retains
+the first-entry proof, inspection handshake, check results and logs,
+reference-transaction journal, checkout durability witness and completion
+intent. The old receipt location identifies the guarded reservation. After
+an interruption, inspect the attempt and its observed refs and checkout in
+`diagnostics.json` when available. Missing or conflicting evidence blocks
+progress even if main contains the candidate or has returned to its old tip.
+A surviving verified receipt with matching committed and checkout witnesses
+can be finalized by explicit pinned integration without repeating Git writes.
+Use the same pin and attempt for state reconciliation.
+
+A loss before the parent Agenda launch leaves the item open. An interrupted
+Agenda writer may have applied its write. Inspect the exact item and retained
+intent through pinned replay. When the item is already done and the intent
+matches, replay completes Swamp using the recorded outcome. A stopped writer
+with an unchanged pending item requires fresh validation before retry. The
+guarded procedure retains the issue worktree for inspection through completion.
+
+Installed smoke selectors use disposable Git, Swamp and Agenda state. Use
+`YINZ_SMOKE_REQUIRE_TOOLS=1` so missing Git, Python, Swamp or Agenda fails
+qualification. An installed Swamp that requires account configuration needs
+a separately provisioned fixture configuration directory supplied as
+`YINZ_SMOKE_SWAMP_CONFIG`. Use `YINZ_SMOKE_DENO_DIR` for the offline module
+cache when it differs from the local Deno cache and `YINZ_SMOKE_DENO_BIN`
+when the installed embedded Deno executable is outside its default location.
+Fixture success establishes
+the procedure on disposable data. The actual landing requires the separate
+manual checkpoint and passing checks on the exact real rebased candidate.
+
 ## Typed evidence submissions
 
 The controller saves the exact task and opens an `issue-evidence-<task UUID>`

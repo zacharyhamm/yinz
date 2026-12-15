@@ -1,4 +1,5 @@
 /** A shared Swamp instance queues integration calls; Git also has a common OS lock. */
+import { bootstrapTarget } from "./_lib/bootstrap_dispatch.ts";
 import { z } from "npm:zod@4.6.7";
 
 const Arguments = z.object({
@@ -27,6 +28,7 @@ export const behavior = {
           arguments: { skipCiRequest: string };
         }) => Promise<{ ok: true } | { ok: false; error: { message: string } }>;
       }) => {
+        await bootstrapTarget(args.issueName);
         context.logger.info("Integrating {issue} into local main", {
           issue: args.issueName,
         });

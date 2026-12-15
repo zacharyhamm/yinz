@@ -1,10 +1,12 @@
 /** Local process and ownership boundary for the Yinz development lifecycle. */
+import { bootstrapPinPath, openBootstrap } from "./bootstrap_dispatch.ts";
 import { handoffMatchesState } from "./handoff_next.ts";
 import { join } from "node:path";
 import { z } from "npm:zod@4.6.7";
 import {
   agendaCommand,
   type AgendaWorkStatus,
+  BootstrapPin,
   type LifecycleState,
   type MergeFailure,
   MergeFailureSchema,
@@ -146,6 +148,7 @@ export const GitReceiptSchema = z.object({
   rebasedCommit: Commit,
   mergedCommit: Commit,
   mergedAt: z.string(),
+  bootstrapPin: BootstrapPin.optional(),
   ci: z.object({
     status: z.enum(["passed", "skipped"]),
     command: CiCommand,
@@ -213,6 +216,36 @@ export class GitOperationError extends Error {
   }
 }
 
+const bootstraps = new WeakMap<
+  object,
+  Awaited<ReturnType<typeof openBootstrap>>
+>();
+
+export function bootstrapSession(context: object) {
+  return bootstraps.get(context);
+}
+
+export function requireBootstrap(context: Context, pin: string | undefined) {
+  if (bootstrapSession(context)?.pin !== pin) {
+    throw new Error(
+      "Scoped verification and receipts require their matching pinned dispatch",
+    );
+  }
+}
+
+export async function requireUnfenced(
+  context: Context,
+  state: LifecycleState,
+  run = gitOperation,
+) {
+  await run(context, {
+    action: "bootstrap-fence",
+    issueKey: `${state.issue.workspace}/${state.issue.itemId}`,
+    implementation: state.implementation,
+    attemptId: state.attempt?.id ?? state.receipt?.attemptId,
+  });
+}
+
 /** Keep the Python supervisor alive until it has stopped and reaped its commands. */
 export async function gitOperation(
   context: Pick<Context, "repoDir" | "signal" | "createFileWriter">,
@@ -221,6 +254,21 @@ export async function gitOperation(
   logSpec = "command-log",
 ): Promise<unknown> {
   context.signal.throwIfAborted();
+  const bootstrap = bootstrapSession(context);
+  if (bootstrap) {
+    const result = await bootstrap.request(request);
+    const logged = z.object({ bootstrapLog: z.string() }).safeParse(result);
+    if (logName && logged.success) {
+      const file = await Deno.open(logged.data.bootstrapLog, { read: true });
+      await context.createFileWriter(logSpec, logName).writeStream(
+        file.readable,
+      );
+    }
+    return result;
+  }
+  if (bootstrapPinPath()) {
+    throw new Error("Guarded Git requires a live issue dispatch");
+  }
   const child = new Deno.Command("python3", {
     args: [join(context.repoDir, "scripts", "issue_lifecycle", "git_ops.py")],
     cwd: context.repoDir,
@@ -341,6 +389,24 @@ export async function withIssue<T>(
   context: Context,
   work: () => Promise<T>,
 ): Promise<T> {
+  const bootstrap = bootstrapPinPath()
+    ? await openBootstrap(context)
+    : undefined;
+  if (bootstrap) bootstraps.set(context, bootstrap);
+  try {
+    return await issueOperation(context, work);
+  } finally {
+    if (bootstrap) {
+      bootstraps.delete(context);
+      await bootstrap.close();
+    }
+  }
+}
+
+async function issueOperation<T>(
+  context: Context,
+  work: () => Promise<T>,
+): Promise<T> {
   const args = GlobalArgsSchema.parse(context.globalArgs);
   await gitOperation(context, {
     action: "agenda-workspace",
@@ -358,6 +424,18 @@ export async function withIssue<T>(
   const lock = await Deno.open(`${stem}.lock`, { create: true, write: true });
   try {
     await lockIssue(lock, context.signal);
+    const teardown = await Deno.open(`${stem}.guard.lock`, {
+      create: true,
+      write: true,
+    });
+    try {
+      await lockIssue(teardown, context.signal);
+    } finally {
+      teardown.close();
+    }
+    if (bootstrapSession(context)) {
+      await gitOperation(context, { action: "bootstrap-issue-lock" });
+    }
     context.signal.throwIfAborted();
     const home = Deno.env.get("HOME");
     const xdg = Deno.env.get("XDG_DATA_HOME");
@@ -401,7 +479,7 @@ export async function withIssue<T>(
     }
     const result = await work();
     try {
-      await reconcileAgendaStatus(context);
+      if (!bootstrapSession(context)) await reconcileAgendaStatus(context);
     } catch (error) {
       context.logger.info(
         "Could not derive Agenda status: {error}. The next lifecycle action will retry.",
@@ -521,6 +599,36 @@ export async function loadState(context: Context): Promise<LifecycleState> {
   return state;
 }
 
+export async function bootstrapStateDigest(state: LifecycleState) {
+  return await sha256(JSON.stringify(StateSchema.parse(state)));
+}
+
+export async function confirmBootstrapState(
+  context: Context,
+  action: string,
+  state: LifecycleState,
+) {
+  const receipt = state.receipt;
+  if (!receipt?.bootstrapPin) return;
+  requireBootstrap(context, receipt.bootstrapPin);
+  const challenge = crypto.randomUUID();
+  const result = await gitOperation(context, {
+    action: "bootstrap-confirm",
+    transition: action,
+    attemptId: receipt.attemptId,
+    candidate: receipt.mergedCommit,
+    issueDigest: state.issue.digest,
+    payload: await bootstrapStateDigest(state),
+    challenge,
+  });
+  if (
+    z.object({ challenge: z.string() }).parse(result).challenge !== challenge
+  ) {
+    throw new Error("Guarded waiter did not confirm the state write challenge");
+  }
+  context.signal.throwIfAborted();
+}
+
 export async function saveState(
   context: Context,
   action: string,
@@ -528,7 +636,15 @@ export async function saveState(
   eventName = `event-${crypto.randomUUID()}`,
 ): Promise<{ dataHandles: Handle[] }> {
   const state = StateSchema.parse(value);
-  await invalidateHandoff(context);
+  const guarded = state.receipt?.bootstrapPin &&
+    ["merged", "reconcile_merge", "done", "file_follow_up"].includes(action);
+  if (guarded && action === "reconcile_merge") action = "merged";
+  if (guarded && (action === "merged" || action === "done")) {
+    eventName = `event-bootstrap-${state.receipt!.attemptId}-${action}`;
+  }
+  const confirm = () =>
+    guarded ? confirmBootstrapState(context, action, state) : undefined;
+  await invalidateHandoff(context, confirm);
   const event = EventSchema.parse({
     action,
     at: new Date().toISOString(),
@@ -546,9 +662,11 @@ export async function saveState(
       );
     }
   }
+  await confirm();
   const eventHandle = existing == null
     ? await context.writeResource("event", eventName, event)
     : undefined;
+  await confirm();
   const stateHandle = await context.writeResource("state", "state", state);
   context.logger.info("Issue {issue} completed {action}; phase {phase}", {
     issue: context.definition.name,
@@ -561,11 +679,15 @@ export async function saveState(
 }
 
 /** Old handoffs remain evidence, but cannot authorize a superseding attempt. */
-export async function invalidateHandoff(context: Context) {
+export async function invalidateHandoff(
+  context: Context,
+  confirm?: () => Promise<void> | undefined,
+) {
   const raw = await context.readResource("handoff");
   if (raw != null) {
     const handoff = z.object({ status: z.string() }).loose().parse(raw);
     if (handoff.status === "current") {
+      if (confirm) await confirm();
       await context.writeResource("handoff", "handoff", {
         ...handoff,
         status: "invalidated",
@@ -594,6 +716,7 @@ export function normalizeReceipt(raw: unknown, state: LifecycleState) {
     ciStatus: receipt.ci.status,
     ...(receipt.ci.request ? { skipCiRequest: receipt.ci.request } : {}),
     mergedAt: new Date(receipt.mergedAt).toISOString(),
+    ...(receipt.bootstrapPin ? { bootstrapPin: receipt.bootstrapPin } : {}),
     ...(previous?.length ? { previousAttempts: previous } : {}),
   });
   if (

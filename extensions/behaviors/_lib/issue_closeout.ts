@@ -5,6 +5,7 @@ import {
   gitOperation,
   GitOperationError,
   loadState,
+  requireUnfenced,
   saveState,
 } from "./runtime.ts";
 import { yinzCommand } from "./yinz_agent.ts";
@@ -42,6 +43,7 @@ export async function closeout(
   deps = { git: gitOperation, closePane },
 ) {
   const state = await loadState(context);
+  await requireUnfenced(context, state, deps.git);
   const receipt = state.receipt;
   const worktree = receipt?.worktree ?? state.implementation?.worktree;
   const branch = receipt?.branch ?? state.implementation?.branch;

@@ -18,6 +18,7 @@ from issue_lifecycle.decisions import (
     CHAINED, InputError, auto_merge_allowed, build_inputs, check_chain_flags, continue_to_gate,
 )
 from issue_lifecycle.observations import compact_submission, diagnose, task_recovery
+from issue_lifecycle.legacy_merge_bootstrap import PIN, verify_pin, git as bootstrap_git
 
 
 METHODS = (
@@ -249,10 +250,28 @@ def main():
         parser.error("merge accepts only skipCiRequest")
     if args.command == "drive" and set(inputs) - {"agent", "control", "revisionApproval", "autoRepair"}:
         parser.error("drive accepts only agent settings, control identity, revisionApproval and autoRepair; omit them to resume")
-    workspace = agenda_workspace(control, args.workspace)
+    manifest = os.environ.get(PIN)
+    if manifest:
+        manifest = Path(manifest)
+        pin = verify_pin(manifest)
+        if (Path(__file__).resolve() != manifest.parent / "scripts/issue-lifecycle"
+                or str(control) != pin["control"] or args.item != pin["item"]
+                or args.command not in ("verify", "ready", "merge", "drive", "summarize", "status")):
+            parser.error("Bootstrap launcher, issue, control checkout or operation mismatch")
+        if args.command in ("ready", "drive") and not args.no_merge:
+            parser.error("Use --no-merge during guarded ready and drive; merge must be explicit")
+        if args.command == "merge" and inputs.get("skipCiRequest") != pin["waiver"]:
+            parser.error("The recorded literal scoped CI waiver is required")
+    else:
+        pin = None
+    workspace = agenda_workspace(control, pin["workspace"] if pin else args.workspace)
+    if args.workspace and workspace != args.workspace:
+        parser.error("Configured workspace differs from --workspace")
     name = issue_name(workspace, args.item)
     # A shell configured for a remote Swamp server must not redirect local Git.
     env = local_environment()
+    if pin:
+        env["SWAMP_WORKFLOWS_DIR"] = os.environ["SWAMP_WORKFLOWS_DIR"]
     # The shared coordinator may be occupied by a full CI gate for hours.
     env.setdefault("SWAMP_LOCK_TIMEOUT_MS", "14400000")
     tail = ["--repo-dir", str(control), "--no-telemetry"]
@@ -307,7 +326,9 @@ def main():
 
     def run_workflow(kind, payload, stdout=None):
         """Run one issue workflow, validating each workflow once per invocation."""
-        workflow = "yinz-issue-" + kind
+        if pin:
+            verify_pin(manifest)
+        workflow = pin["workflows"][kind]["id"] if pin else "yinz-issue-" + kind
         if workflow not in validated:
             validation = subprocess.run(["swamp", "workflow", "validate", workflow, "--json", *tail],
                                         cwd=control, env=env, text=True, capture_output=True)
@@ -362,7 +383,10 @@ def main():
 
     def merge_once(payload, stdout=sys.stderr):
         code = run_workflow("merge", {"issueName": name, **payload}, stdout=stdout)
-        if code:
+        if code and pin:
+            print("issue-lifecycle: guarded attempt retained; inspect the pinned waiter diagnostics "
+                  "and its bootstrap records before explicit reconciliation", file=sys.stderr)
+        if code and not pin:
             try:
                 print_merge_failure(name, query_resource(name, "state", tail, control, env))
             except (ValueError, KeyError, TypeError) as error:
@@ -446,6 +470,6 @@ if __name__ == "__main__":
         sys.exit(main())
     except WorkflowFailed as failure:
         sys.exit(failure.code)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, bootstrap_git.LifecycleError) as error:
         print(f"issue-lifecycle: {error}", file=sys.stderr)
         sys.exit(1)

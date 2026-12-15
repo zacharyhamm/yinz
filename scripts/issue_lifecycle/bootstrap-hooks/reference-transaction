@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$YINZ_LEGACY_BOOTSTRAP_PYTHON" -I -B "$YINZ_LEGACY_BOOTSTRAP_HELPER" hook "$@"

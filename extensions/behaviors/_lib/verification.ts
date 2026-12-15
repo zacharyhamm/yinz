@@ -14,6 +14,7 @@ import {
   VerificationSchema,
 } from "./lifecycle.ts";
 import {
+  bootstrapSession,
   type Context,
   type gitOperation,
   type reportAgendaStatus,
@@ -203,8 +204,16 @@ export async function runVerification(
   const settings = VerificationSettingsSchema.parse(
     await dependencies.verificationSettings(context),
   );
+  const bootstrap = bootstrapSession(context);
+  const view = {
+    action: "bootstrap-view",
+    worktree: implementation.worktree,
+    expectedBranch: implementation.branch,
+    expectedHead: review.commit,
+  };
   context.signal.throwIfAborted();
-  await dependencies.reportAgendaStatus(context, "in-progress");
+  if (bootstrap) await dependencies.gitOperation(context, view);
+  else await dependencies.reportAgendaStatus(context, "in-progress");
   const probe = settings.rebaseProbe
     ? await rebaseProbe(context, dependencies, review.commit)
     : undefined;
@@ -275,7 +284,7 @@ export async function runVerification(
     };
   }
   const baseline: NonNullable<Verification["baseline"]> = [];
-  for (const check of settings.baselineChecks) {
+  for (const check of bootstrap ? [] : settings.baselineChecks) {
     baseline.push({
       ...check,
       ...await runOne(
@@ -291,6 +300,7 @@ export async function runVerification(
       ...await runOne(check, checkLogName(id, check.id)),
     });
   }
+  if (bootstrap) await dependencies.gitOperation(context, view);
   const verification = VerificationSchema.parse({
     ...record,
     finishedAt: dependencies.now(),
@@ -300,6 +310,15 @@ export async function runVerification(
       ? "passed"
       : "failed",
     checks,
+    ...(bootstrap
+      ? {
+        bootstrap: {
+          pin: bootstrap.pin,
+          waiver: bootstrap.waiver,
+          omittedBaseline: settings.baselineChecks.map((entry) => entry.id),
+        },
+      }
+      : {}),
     ...(baseline.length ? { baseline } : {}),
     ...(probe ? { rebaseProbe: probe } : {}),
   });

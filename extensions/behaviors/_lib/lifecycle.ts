@@ -417,6 +417,12 @@ export const RebaseProbeSchema = z.object({
   "Only a conflicting rebase probe truncates paths",
 );
 export type RebaseProbe = z.infer<typeof RebaseProbeSchema>;
+export const BootstrapPin = z.string().regex(/^[0-9a-f]{64}$/);
+const ScopedVerification = z.object({
+  pin: BootstrapPin,
+  waiver: Text,
+  omittedBaseline: z.array(Text),
+}).strict();
 /** One lifecycle-run verification of the plan's checks at an exact commit. */
 export const VerificationSchema = z.object({
   id: z.uuid(),
@@ -430,6 +436,7 @@ export const VerificationSchema = z.object({
   // Absent on verifications recorded before baseline checks and the probe.
   baseline: z.array(BaselineResultSchema).min(1).optional(),
   rebaseProbe: RebaseProbeSchema.optional(),
+  bootstrap: ScopedVerification.optional(),
 }).strict();
 export type Verification = z.infer<typeof VerificationSchema>;
 type RunRecord = Pick<
@@ -560,6 +567,7 @@ export const AttemptSchema = z.object({
   id: z.uuid(),
   originalHead: Commit,
   skipCiRequest: Text.optional(),
+  bootstrapPin: BootstrapPin.optional(),
   startedAt: z.iso.datetime(),
 }).strict();
 /** One failed merge attempt, kept as a fact across repair, rollback and later merges. */
@@ -598,6 +606,7 @@ export const ReceiptSchema = z.object({
   ciStatus: z.enum(["passed", "skipped"]),
   skipCiRequest: Text.optional(),
   mergedAt: z.iso.datetime(),
+  bootstrapPin: BootstrapPin.optional(),
   previousAttempts: z.array(PreviousAttemptSchema).optional(),
 }).strict();
 export const CloseoutFenceSchema = z.object({
@@ -2477,7 +2486,10 @@ export function transition(
       const { attempt } = ActionSchemas.begin_merge.parse(args);
       if (
         !state.mergeAuthorization ||
-        attempt.originalHead !== state.mergeAuthorization.commit
+        attempt.originalHead !== state.mergeAuthorization.commit ||
+        attempt.bootstrapPin !== state.verification?.bootstrap?.pin ||
+        (attempt.bootstrapPin !== undefined &&
+          attempt.skipCiRequest !== state.verification?.bootstrap?.waiver)
       ) {
         throw new Error("Merge attempt does not match the authorized commit");
       }
@@ -2519,6 +2531,7 @@ export function transition(
         receipt.originalCommit !== state.attempt.originalHead ||
         receipt.originalCommit !== state.mergeAuthorization?.commit ||
         receipt.worktree !== state.implementation?.worktree ||
+        receipt.bootstrapPin !== state.attempt.bootstrapPin ||
         receipt.branch !== state.implementation?.branch
       ) {
         throw new Error(

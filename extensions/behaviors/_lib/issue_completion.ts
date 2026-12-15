@@ -3,6 +3,7 @@ import { z } from "npm:zod@4.6.7";
 import {
   ActionSchemas,
   activeFollowUps,
+  type AgendaCommand,
   checkCompletionIssue,
   completeAgenda,
   fileFollowUpItem,
@@ -14,10 +15,13 @@ import {
   transition,
 } from "./lifecycle.ts";
 import {
+  bootstrapStateDigest,
+  confirmBootstrapState,
   type Context,
   gitOperation,
   type Handle,
   normalizeReceipt,
+  requireBootstrap,
   saveState,
 } from "./runtime.ts";
 
@@ -53,6 +57,7 @@ export async function completeIssue(
   if (!state.receipt) {
     throw new Error("Completion requires a local merge receipt");
   }
+  requireBootstrap(context, state.receipt.bootstrapPin);
   await deps.gitOperation(context, {
     action: "receipt",
     attemptId: state.receipt.attemptId,
@@ -65,12 +70,23 @@ export async function completeIssue(
   if (followUps.length) {
     await checkCompletionIssue(state.issue, deps.readAgenda);
   }
+  const agenda: AgendaCommand | undefined = state.receipt.bootstrapPin
+    ? (args) =>
+      deps.gitOperation(context, {
+        action: "bootstrap-follow-up",
+        attemptId: state.receipt!.attemptId,
+        argv: args,
+      })
+    : undefined;
+  const validateFollowUp = () =>
+    confirmBootstrapState(context, "file_follow_up", state);
   for (const followUp of followUps) {
     const marker = followUp.agendaItem?.marker ?? followUpMarker(followUp);
     if (followUp.agendaItem?.itemId) {
       const id = followUp.agendaItem.itemId;
       try {
-        await deps.linkFollowUpItem(state.issue, id);
+        await validateFollowUp();
+        await deps.linkFollowUpItem(state.issue, id, agenda);
         continue;
       } catch (error) {
         if (!await deps.missingFollowUp(state.issue.workspace, id)) throw error;
@@ -83,15 +99,40 @@ export async function completeIssue(
         ...(await saveState(context, "file_follow_up", state)).dataHandles,
       );
     }
-    const itemId = await deps.fileFollowUpItem(state.issue, followUp, marker);
+    await validateFollowUp();
+    const itemId = await deps.fileFollowUpItem(
+      state.issue,
+      followUp,
+      marker,
+      agenda,
+    );
     followUp.agendaItem = { marker, status: "created", itemId };
     filed.push(
       ...(await saveState(context, "file_follow_up", state)).dataHandles,
     );
-    await deps.linkFollowUpItem(state.issue, itemId);
+    await validateFollowUp();
+    await deps.linkFollowUpItem(state.issue, itemId, agenda);
   }
-  const next = transition(state, "done", outcome);
-  await deps.completeAgenda(state.issue);
+  let next = transition(state, "done", outcome);
+  if (state.receipt.bootstrapPin) {
+    const replay = z.object({
+      outcome: ActionSchemas.done,
+      stateDigest: z.string(),
+    }).parse(
+      await deps.gitOperation(context, {
+        action: "bootstrap-complete",
+        attemptId: state.receipt.attemptId,
+        outcome,
+        stateDigest: await bootstrapStateDigest(next),
+      }),
+    );
+    next = transition(state, "done", replay.outcome);
+    if (replay.stateDigest !== await bootstrapStateDigest(next)) {
+      throw new Error(
+        "Saved bootstrap completion differs from the current state",
+      );
+    }
+  } else await deps.completeAgenda(state.issue);
   const saved = await saveState(context, "done", next);
   return { state: next, dataHandles: [...filed, ...saved.dataHandles] };
 }

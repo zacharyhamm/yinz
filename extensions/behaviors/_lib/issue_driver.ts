@@ -63,6 +63,8 @@ import {
   loadState,
   needsCorrectedOutcome,
   normalizeReceipt,
+  requireBootstrap,
+  requireUnfenced,
   saveState,
   uniqueHandles,
 } from "./runtime.ts";
@@ -1444,6 +1446,7 @@ async function drive(
         const unspent = !!authorization &&
           taskBeforeDigest(authorization.assignment) === stateDigest(state);
         if (impact.automatic && !unspent) {
+          await requireUnfenced(context, state, dependencies.gitOperation);
           const refreshed = refreshIssue(state, fresh);
           context.logger.info(
             "Agenda requirements changed during {phase} before any approval; refreshing to planning generation {generation}: {changes}",
@@ -1681,11 +1684,29 @@ async function drive(
           } else role = "implement";
         }
       } else if (state.phase === "ready") {
+        const pin = state.verification?.bootstrap?.pin;
+        if (pin) requireBootstrap(context, pin);
         if (state.attempt) {
-          const raw = await dependencies.gitOperation(context, {
-            action: "receipt",
-            attemptId: state.attempt.id,
-          });
+          let raw: unknown;
+          try {
+            raw = await dependencies.gitOperation(context, {
+              action: "receipt",
+              attemptId: state.attempt.id,
+            });
+          } catch (error) {
+            if (!pin) throw error;
+            const diagnostic = await dependencies.gitOperation(context, {
+              action: "bootstrap-status",
+            });
+            return await handoff(
+              "blocked",
+              `Guarded merge ${state.attempt.id} retained ${state.implementation?.worktree}. ` +
+                `${
+                  String(error)
+                }. Inspect the pinned attempt before reconciliation. ` +
+                JSON.stringify(diagnostic),
+            );
+          }
           if (z.object({ status: z.string() }).parse(raw).status === "merged") {
             handles.push(
               ...(await saveState(
@@ -1698,6 +1719,15 @@ async function drive(
             );
             continue;
           }
+          if (pin) {
+            return await handoff(
+              "blocked",
+              `Guarded merge ${state.attempt.id} retains ${state.implementation?.worktree}. ` +
+                "Inspect its records and use explicit pinned integration to reconcile.",
+            );
+          }
+        } else if (pin) {
+          await requireUnfenced(context, state, dependencies.gitOperation);
         }
         requireCurrentReviews(state, state.mergeAuthorization?.commit);
         try {
@@ -1760,7 +1790,9 @@ async function drive(
         }
         return await handoff(
           "complete",
-          "Issue complete. Run closeout from the pane you want to close to remove the merged worktree and branch.",
+          state.receipt?.bootstrapPin
+            ? `Issue complete. Guarded worktree retained at ${state.receipt.worktree} for controller inspection.`
+            : "Issue complete. Run closeout from the pane you want to close to remove the merged worktree and branch.",
         );
       }
 
