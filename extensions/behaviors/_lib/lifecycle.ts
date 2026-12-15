@@ -363,6 +363,7 @@ const RunFields = {
   durationMs: z.number().int().nonnegative(),
   // Exactly one of: the stored output, or why the check was not run.
   log: z.string().min(1).optional(),
+  bootstrapLog: Text.optional(),
   skipped: Text.optional(),
   worktreeUnchanged: z.boolean(),
   // Set when the Git helper stopped the check at its time limit.
@@ -533,9 +534,15 @@ export function verificationFailureItems(
   verification: Verification,
   logRef: (log: string) => string = (log) => log,
 ): string[] {
-  const item = (label: string, check: RunRecord & { log?: string }) =>
+  const item = (
+    label: string,
+    check: RunRecord & { log?: string; bootstrapLog?: string },
+  ) =>
     `${label} (${
-      check.skipped ?? `${checkOutcome(check)}; log: ${logRef(check.log!)}`
+      check.skipped ??
+        `${checkOutcome(check)}; log: ${
+          check.bootstrapLog ?? logRef(check.log!)
+        }`
     })`;
   const probe = verification.rebaseProbe;
   return [
@@ -1824,21 +1831,30 @@ export function verificationPlan(state: LifecycleState): Plan {
 }
 
 /** Repair checks augment the legacy reviewer gate rather than discarding failures. */
-export function implementationMergeGate(state: LifecycleState): MergeGate {
+export function implementationMergeGate(
+  state: LifecycleState,
+  dispatch?: { pin?: string },
+): MergeGate {
   if (!state.codeReview) {
     throw new Error("Record a code review before verifying");
   }
+  // State transitions can read the recorded result. Live drive requires a result
+  // from its own dispatch, including an absent pin for ordinary verification.
+  const verification =
+    !dispatch || state.verification?.bootstrap?.pin === dispatch.pin
+      ? state.verification
+      : undefined;
   const original = mergeGate(
     requirePlan(state),
     state.codeReview,
-    state.verification,
+    verification,
     state.uxReview,
   );
   if (original.kind === "legacy" && original.failedPreliminary) return original;
   return mergeGate(
     verificationPlan(state),
     state.codeReview,
-    state.verification,
+    verification,
     state.uxReview,
   );
 }

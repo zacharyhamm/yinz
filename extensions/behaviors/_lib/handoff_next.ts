@@ -5,6 +5,7 @@
 import {
   activeFollowUps,
   blockingPlanFindings,
+  displayCommand,
   effectivePlanFindings,
   type LifecycleState,
   lifecycleSummary,
@@ -39,12 +40,35 @@ export function handoffMatchesState(
     JSON.stringify(handoff.state) === JSON.stringify(state);
 }
 
-export function nextStep(h: {
-  id: string;
-  decision: string;
-  planVersion?: number;
-  commit?: string;
-}, state: LifecycleState): string {
+export function nextStep(
+  h: {
+    id: string;
+    decision: string;
+    planVersion?: number;
+    commit?: string;
+  },
+  state: LifecycleState,
+  bootstrap?: {
+    dispatch: string[];
+    waiver: string;
+  },
+): string {
+  if (bootstrap) {
+    const run = displayCommand(bootstrap.dispatch);
+    const merge = `${run} merge --no-drive --skip-ci-request ${
+      displayCommand([bootstrap.waiver])
+    }`;
+    switch (h.decision) {
+      case "authorize_merge":
+        return `Next: ${run} ready --no-merge --handoff ${h.id} --request '<the explicit user merge authorization for ${h.commit}>'`;
+      case "integrate":
+        return `Next: run ${merge} in the foreground and review the inspection checkpoint from a second pane. After a witnessed merge, run ${run} drive --no-merge`;
+      case "blocked":
+        return `Next: run ${run} status and inspect the bootstrap diagnostics and retained records`;
+      case "summarize":
+        return `Next: compare the guarded receipt with the requirements, then run ${run} summarize --input-file - with the corrected outcome JSON`;
+    }
+  }
   const run = `scripts/issue-lifecycle --item ${state.issue.itemId}`;
   const worktreeInput = `--input-file <{"worktree": "...", "branch": "..."}>`;
   switch (h.decision) {

@@ -1890,6 +1890,21 @@ if sys.argv[4:6] == ["item", "add"]:
             self.assertEqual(self.git(worktree, "rev-parse", "HEAD"), merged["rebasedCommit"])
             self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
 
+    def test_scoped_verification_timeout_retains_check_log(self):
+        check = [sys.executable, "-B", "-c",
+                 "from threading import Event; print('partial check output', flush=True); Event().wait()"]
+        with self.bootstrap_fixture(check) as (guard, request, _):
+            with mock.patch.object(git_ops, "CHECK_TIMEOUT_SECONDS", 2):
+                result = guard.operation({**request, "action": "check", "argv": check})
+            log = Path(result["bootstrapLog"])
+            self.assertEqual(log.parent.parent, guard.directory / "bootstrap-verifications")
+            self.assertEqual(log.name, "check.log")
+            self.assertEqual(log.read_text(), "partial check output\n")
+            self.assertIsNone(result["exitCode"])
+            self.assertTrue(result["timedOut"])
+            self.assertGreaterEqual(result["durationMs"], 2000)
+            self.assertTrue(result["worktreeUnchanged"])
+
     def test_scoped_bootstrap_failed_check_or_log_blocks_prepare(self):
         with self.bootstrap_fixture(["sh", "-c", "echo failed; exit 7"]) as (guard, request, _):
             guard.reserve(request)
@@ -1898,6 +1913,10 @@ if sys.argv[4:6] == ["item", "add"]:
                 guard.integrate(request)
             records = guard.attempt_directory(request["attemptId"])
             self.assertEqual((records / "checks/fixture.log").read_text(), "failed\n")
+            status = bootstrap.bootstrap_status(guard.directory, guard.key, guard.manifest)
+            self.assertEqual(status["records"], str(records))
+            self.assertEqual(status["stage"], "scoped-checks")
+            self.assertIn(str(records / "checks/fixture.log"), status["failure"])
             self.assertFalse((records / "journal").exists())
             self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
 

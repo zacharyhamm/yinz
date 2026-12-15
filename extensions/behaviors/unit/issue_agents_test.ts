@@ -51,6 +51,7 @@ import {
   transition,
 } from "../_lib/lifecycle.ts";
 import {
+  type bootstrapSession,
   GitOperationError,
   loadState,
   reconcileAgendaStatus,
@@ -309,6 +310,7 @@ function harness(
     reopened: 0,
     completed: [] as Issue[],
     filedFollowUps: [] as string[],
+    bootstrap: undefined as ReturnType<typeof bootstrapSession>,
     prepareCalls: [] as Record<string, unknown>[],
     receipt: { status: "missing" } as unknown,
     checkCalls: [] as {
@@ -799,7 +801,7 @@ function harness(
     submissions,
     submitEvidence,
     methods: createAgentMethods(dependencies),
-    drive: createDriveMethod(dependencies),
+    drive: createDriveMethod(dependencies, () => controls.bootstrap),
   };
 }
 
@@ -3666,6 +3668,120 @@ const formatBaseline = {
   id: "format",
   command: ["cargo", "x", "format", "--check"],
 };
+
+const pinnedDispatch = {
+  pin: "1".repeat(64),
+  waiver: "Use the user's scoped CI waiver.",
+  dispatch: [
+    "/usr/bin/python3.12",
+    "-I",
+    "-B",
+    "/tmp/pin dir/scripts/issue_lifecycle/legacy_merge_bootstrap.py",
+    "dispatch",
+    "/tmp/pin dir/manifest.json",
+    "--item",
+    "85",
+  ],
+  request: () => Promise.reject(new Error("Use the fixture Git operation")),
+  close: () => Promise.resolve(),
+};
+
+Deno.test("guarded drive replaces ordinary and stale verification and reuses only its own result", async () => {
+  const ordinary = verify(transition(driverImplementing(), "review_code", {
+    planVersion: 1,
+    commit: head,
+    steps: [{ id: "fix", status: "implemented" }],
+    findings: [],
+  }));
+  for (const pin of [undefined, "2".repeat(64)]) {
+    const prior = structuredClone(ordinary);
+    if (pin) {
+      prior.verification!.bootstrap = {
+        pin,
+        waiver: pinnedDispatch.waiver,
+        omittedBaseline: [formatBaseline.id],
+      };
+    }
+    const h = harness(prior);
+    h.controls.bootstrap = pinnedDispatch;
+    h.controls.verificationSettings = () =>
+      Promise.resolve({
+        baselineChecks: [formatBaseline],
+        rebaseProbe: true,
+      });
+    await h.drive.execute({}, h.context);
+    equal(result(h).decision, "authorize_merge");
+    const scoped = (await loadState(h.context)).verification!;
+    assert(scoped.id !== prior.verification!.id);
+    equal(scoped.bootstrap, {
+      pin: pinnedDispatch.pin,
+      waiver: pinnedDispatch.waiver,
+      omittedBaseline: [formatBaseline.id],
+    });
+    equal(
+      h.controls.gitActions.filter((action) =>
+        ["bootstrap-view", "rebase-probe", "check"].includes(action)
+      ),
+      ["bootstrap-view", "rebase-probe", "check", "check", "bootstrap-view"],
+    );
+    assert(lastLine(h).includes("ready --no-merge --handoff"));
+    await h.drive.execute({}, h.context);
+    equal((await loadState(h.context)).verification!.id, scoped.id);
+    equal(h.controls.checkCalls.length, 2);
+
+    h.controls.bootstrap = undefined;
+    await h.drive.execute({}, h.context);
+    equal(result(h).decision, "authorize_merge");
+    const rerun = (await loadState(h.context)).verification!;
+    equal(rerun.bootstrap, undefined);
+    equal(rerun.baseline?.map((check) => check.id), [formatBaseline.id]);
+    assert(
+      lastLine(h).startsWith("Next: scripts/issue-lifecycle --item 85 ready"),
+    );
+    equal(h.controls.checkCalls.length, 5);
+  }
+});
+
+Deno.test("scoped timeout records the failing check and presents the retained check log", async () => {
+  const h = harness(driverImplementing());
+  h.controls.evidenceForRole = driverEvidence;
+  h.controls.bootstrap = pinnedDispatch;
+  const bootstrapLog =
+    "/repo/control/.git/yinz-lifecycle/bootstrap-verifications/id/check.log";
+  h.controls.checkOutcome = (request) =>
+    (request.argv as string[]).includes("caller")
+      ? { exitCode: 0, durationMs: 50, worktreeUnchanged: true }
+      : {
+        exitCode: null,
+        durationMs: 1200,
+        worktreeUnchanged: true,
+        timedOut: true,
+        bootstrapLog,
+      };
+  await h.drive.execute({ agent: options }, h.context);
+  const verification = (await loadState(h.context)).verification!;
+  const [timedOut, later] = verification.checks;
+  equal(verification.status, "failed");
+  equal([timedOut.timedOut, timedOut.durationMs, timedOut.bootstrapLog], [
+    true,
+    1200,
+    bootstrapLog,
+  ]);
+  equal(timedOut.skipped, undefined);
+  equal(later.status, "passed");
+  const { decision, reason, presentation } = result(h);
+  equal(decision, "blocked");
+  assert(
+    reason.includes(`regression (timed out; log: ${bootstrapLog})`),
+    reason,
+  );
+  assert(
+    presentation.includes(
+      `timed out in 1.2s (covers fix). Log: ${bootstrapLog}`,
+    ),
+    presentation,
+  );
+});
 const lintBaseline = { id: "lint", command: ["cargo", "x", "lint"] };
 
 Deno.test("drive runs the rebase probe and baseline checks before plan checks", async () => {
@@ -7671,6 +7787,30 @@ Deno.test("every human handoff ends with its exact launcher command", async () =
   equal(
     lastLine(h),
     `${run} merge, in the background or with a timeout of several hours (only ready and drive run merge automatically, unless --no-merge; other chained commands stop at this handoff; an existing attempt is never re-run automatically)`,
+  );
+});
+
+Deno.test("guarded handoff Next commands use the pinned adapter and quote its arguments", () => {
+  const state = implementing();
+  const id = "a6da10b0-c980-4b82-b920-640238095f1a";
+  const run = "/usr/bin/python3.12 -I -B " +
+    "'/tmp/pin dir/scripts/issue_lifecycle/legacy_merge_bootstrap.py' " +
+    "dispatch '/tmp/pin dir/manifest.json' --item 85";
+  equal(
+    nextStep(
+      { id, commit: head, decision: "authorize_merge" },
+      state,
+      pinnedDispatch,
+    ),
+    `Next: ${run} ready --no-merge --handoff ${id} --request '<the explicit user merge authorization for ${head}>'`,
+  );
+  equal(
+    nextStep({ id, decision: "integrate" }, state, pinnedDispatch),
+    `Next: run ${run} merge --no-drive --skip-ci-request 'Use the user'"'"'s scoped CI waiver.' in the foreground and review the inspection checkpoint from a second pane. After a witnessed merge, run ${run} drive --no-merge`,
+  );
+  equal(
+    nextStep({ id, decision: "blocked" }, state, pinnedDispatch),
+    `Next: run ${run} status and inspect the bootstrap diagnostics and retained records`,
   );
 });
 

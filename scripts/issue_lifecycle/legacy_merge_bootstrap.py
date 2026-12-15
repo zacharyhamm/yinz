@@ -369,11 +369,13 @@ def sync_git(repo, device):
 
 def run_argv(argv, worktree, log, timeout):
     env = check_environment()
-    with tempfile.TemporaryDirectory(prefix="bytecode-", dir=log.parent) as cache:
-        # -B alone still consumes stale timestamp bytecode from the checkout.
-        env.update(PYTHONPYCACHEPREFIX=cache, PYTHONDONTWRITEBYTECODE="1")
-        result = supervision.run(argv, worktree, env, timeout=timeout, log=log, validate=git.check_cancelled)
-    directory_sync(log.parent)
+    try:
+        with tempfile.TemporaryDirectory(prefix="bytecode-", dir=log.parent) as cache:
+            # -B alone still consumes stale timestamp bytecode from the checkout.
+            env.update(PYTHONPYCACHEPREFIX=cache, PYTHONDONTWRITEBYTECODE="1")
+            result = supervision.run(argv, worktree, env, timeout=timeout, log=log, validate=git.check_cancelled)
+    finally:
+        directory_sync(log.parent)
     return result.returncode
 
 
@@ -513,6 +515,26 @@ def reference_hook(phase):
     return status
 
 
+def bootstrap_owners(directory, key):
+    return [owner for owner in git.read_owners(directory)
+            if owner["issueKey"] == key and "bootstrapAttemptId" in owner]
+
+
+def bootstrap_status(directory, key, manifest):
+    owners = bootstrap_owners(directory, key)
+    if not owners:
+        return {"status": "unreserved"}
+    require(len(owners) == 1, "Conflicting bootstrap reservations")
+    owner = owners[0]
+    attempt = git.attempt_path(directory, {"attemptId": owner["bootstrapAttemptId"]}, create=False)
+    records = directory / "bootstrap" / attempt.stem
+    result = {"status": "reserved", "pin": str(manifest), "records": str(records), **owner}
+    diagnostics = records / "diagnostics.json"
+    if diagnostics.is_file():
+        result.update(read(diagnostics))
+    return result
+
+
 class Guard:
     def __init__(self, manifest, request, locks):
         require(Path(__file__).resolve() == manifest.parent / "scripts/issue_lifecycle/legacy_merge_bootstrap.py",
@@ -549,8 +571,7 @@ class Guard:
             self.merge_locked = True
 
     def owner(self):
-        owners = git.read_owners(self.directory)
-        return [owner for owner in owners if owner["issueKey"] == self.key and "bootstrapAttemptId" in owner]
+        return bootstrap_owners(self.directory, self.key)
 
     def owns_entry(self, binding):
         return self.owner() == [{"issueKey": self.key, "worktree": binding["worktree"],
@@ -606,17 +627,7 @@ class Guard:
         return self.status()
 
     def status(self):
-        owners = self.owner()
-        if not owners:
-            return {"status": "unreserved"}
-        require(len(owners) == 1, "Conflicting bootstrap reservations")
-        owner = owners[0]
-        records = self.attempt_directory(owner["bootstrapAttemptId"])
-        result = {"status": "reserved", "pin": str(self.manifest), "records": str(records), **owner}
-        diagnostics = records / "diagnostics.json"
-        if diagnostics.is_file():
-            result.update(read(diagnostics))
-        return result
+        return bootstrap_status(self.directory, self.key, self.manifest)
 
     def entry(self, attempt):
         records = self.attempt_directory(attempt)
@@ -667,11 +678,17 @@ class Guard:
         mkdir(path)
         log = path / "check.log"
         started = time.monotonic()
-        code = run_argv(request["argv"], worktree, log, git.CHECK_TIMEOUT_SECONDS)
+        outcome = {}
+        try:
+            code = run_argv(request["argv"], worktree, log, git.CHECK_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            code = None
+            outcome["timedOut"] = True
+        duration = int((time.monotonic() - started) * 1000)
         self.check_pin()
         issue_view(self.repo, worktree, request["expectedBranch"], request["expectedHead"])
         exact_checkout(self.repo, direct_main(self.repo))
-        return {"exitCode": code, "durationMs": int((time.monotonic() - started) * 1000),
+        return {**outcome, "exitCode": code, "durationMs": duration,
                 "worktreeUnchanged": True, "bootstrapLog": str(log)}
 
     def integrate(self, request):

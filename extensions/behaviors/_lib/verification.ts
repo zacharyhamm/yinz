@@ -61,6 +61,7 @@ const CheckOutcome = z.object({
   durationMs: z.number().int().nonnegative(),
   worktreeUnchanged: z.boolean(),
   timedOut: z.literal(true).optional(),
+  bootstrapLog: z.string().min(1).optional(),
 }).strip();
 
 export function checkLogName(verificationId: string, checkId: string) {
@@ -108,7 +109,9 @@ function runLine(
   } -> ${checkOutcome(check)} in ${(check.durationMs / 1000).toFixed(1)}s${
     covers ? ` (covers ${covers.join(", ")})` : ""
   }. ${
-    check.log ? `Log: ${checkLogQuery(issueName, check.log)}` : check.skipped
+    check.log
+      ? `Log: ${check.bootstrapLog ?? checkLogQuery(issueName, check.log)}`
+      : check.skipped
   }`;
 }
 
@@ -163,6 +166,7 @@ export async function runVerification(
   context: Context,
   state: LifecycleState,
   dependencies: VerificationDependencies,
+  bootstrap = bootstrapSession(context),
 ) {
   const plan = verificationPlan(state);
   const review = state.codeReview;
@@ -204,7 +208,6 @@ export async function runVerification(
   const settings = VerificationSettingsSchema.parse(
     await dependencies.verificationSettings(context),
   );
-  const bootstrap = bootstrapSession(context);
   const view = {
     action: "bootstrap-view",
     worktree: implementation.worktree,

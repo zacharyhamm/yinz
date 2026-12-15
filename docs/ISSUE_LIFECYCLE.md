@@ -1013,7 +1013,10 @@ python3.12 -I -B "$adapter" acknowledge "$inspection_file" "$attempt_id" "$nonce
 ```
 
 After direct `verify`, use guarded `drive --no-merge` to obtain the
-authorization handoff. After a witnessed merge, use guarded
+authorization handoff. Follow the pinned commands in the handoffs for
+authorization and integration. If a scoped verification check times out,
+its checklist reports the elapsed time and the path to its retained log.
+After a witnessed merge, use guarded
 `drive --no-merge` or `summarize` to complete the issue through the same
 pinned route. The waiter retains the lock through acknowledgement of the
 guarded state write. Swamp and Agenda have separate write boundaries.
@@ -1024,8 +1027,10 @@ the first-entry proof, inspection handshake, check results and logs,
 reference-transaction journal, checkout durability witness and completion
 intent. The old receipt location identifies the guarded reservation. After
 an interruption, inspect the attempt and its observed refs and checkout in
-`diagnostics.json` when available. Missing or conflicting evidence blocks
-progress even if main contains the candidate or has returned to its old tip.
+`diagnostics.json` when available. Guarded `status` shows the retained
+records directory and diagnostics in its `bootstrap` field. Missing or
+conflicting evidence blocks progress even if main contains the candidate
+or has returned to its old tip.
 A surviving verified receipt with matching committed and checkout witnesses
 can be finalized by explicit pinned integration without repeating Git writes.
 Use the same pin and attempt for state reconciliation.

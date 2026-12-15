@@ -65,6 +65,7 @@ def stop(process, peers=()):
 
 
 def wait(process, deadline, validate, peers=()):
+    timeout = max(0, deadline - time.monotonic())
     fd = None
     try:
         fd = os.pidfd_open(process.pid)
@@ -72,7 +73,7 @@ def wait(process, deadline, validate, peers=()):
             validate()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise subprocess.TimeoutExpired(process.args, 0)
+                raise subprocess.TimeoutExpired(process.args, timeout)
             select.select([fd], [], [], min(0.02, remaining))
         if reap_adopted(peers):
             raise RuntimeError(f"Command left a live descendant: {process.args}")

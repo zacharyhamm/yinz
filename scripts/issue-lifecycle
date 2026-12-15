@@ -18,7 +18,7 @@ from issue_lifecycle.decisions import (
     CHAINED, InputError, auto_merge_allowed, build_inputs, check_chain_flags, continue_to_gate,
 )
 from issue_lifecycle.observations import compact_submission, diagnose, task_recovery
-from issue_lifecycle.legacy_merge_bootstrap import PIN, swamp_routes, verify_pin, git as bootstrap_git
+from issue_lifecycle.legacy_merge_bootstrap import PIN, bootstrap_status, swamp_routes, verify_pin, git as bootstrap_git
 
 
 METHODS = (
@@ -93,6 +93,7 @@ def check_line(name, label, check):
     if not check.get("skipped") and not check["worktreeUnchanged"]:
         outcome += ", changed the worktree, branch or HEAD"
     detail = check.get("skipped") or (
+        f"log: {check['bootstrapLog']}" if check.get("bootstrapLog") else
         f"log: swamp data query 'modelName == {json.dumps(name)} && name == {json.dumps(check['log'])}' --select content")
     return (f"- [{mark}] {label}: {shlex.join(check['command'])} -> {outcome} "
             f"in {check['durationMs'] / 1000:.1f}s; {detail}")
@@ -315,6 +316,10 @@ def main():
         # Advisory: every method it names re-verifies its own conditions.
         document["taskRecovery"] = task_recovery(state, task, child, submission, rollback, document["diagnostics"])
         document["workerObservation"] = child
+        if pin:
+            document["bootstrap"] = bootstrap_status(
+                Path(pin["common"]) / "yinz-lifecycle", f"{workspace}/{args.item}", manifest,
+            )
         if history_error:
             document["diagnostics"].append({"code": "workflow_history_unavailable",
                                             "message": history_error,

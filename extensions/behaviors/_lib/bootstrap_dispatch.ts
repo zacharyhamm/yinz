@@ -56,17 +56,13 @@ export async function openBootstrap(context: BootstrapContext) {
       `${context.globalArgs.workspace}/${context.globalArgs.itemId}`
   ) throw new Error("Bootstrap issue or control checkout mismatch");
   context.signal.throwIfAborted();
-  const child = new Deno.Command(target.pin.tools["python3.12"].path, {
-    args: [
-      "-I",
-      "-B",
-      join(
-        dirname(target.path),
-        "scripts/issue_lifecycle/legacy_merge_bootstrap.py",
-      ),
-      "waiter",
-      target.path,
-    ],
+  const python = target.pin.tools["python3.12"].path;
+  const adapter = join(
+    dirname(target.path),
+    "scripts/issue_lifecycle/legacy_merge_bootstrap.py",
+  );
+  const child = new Deno.Command(python, {
+    args: ["-I", "-B", adapter, "waiter", target.path],
     cwd: context.repoDir,
     stdin: "piped",
     stdout: "piped",
@@ -127,7 +123,21 @@ export async function openBootstrap(context: BootstrapContext) {
         modelId: context.modelId,
       }),
     );
-    return { ...metadata, request, close };
+    return {
+      ...metadata,
+      dispatch: [
+        python,
+        "-I",
+        "-B",
+        adapter,
+        "dispatch",
+        target.path,
+        "--item",
+        String(target.pin.item),
+      ],
+      request,
+      close,
+    };
   } catch (error) {
     await close();
     throw error;

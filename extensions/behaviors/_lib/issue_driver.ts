@@ -57,6 +57,7 @@ import {
   verificationFailureItems,
 } from "./lifecycle.ts";
 import {
+  bootstrapSession,
   type Context,
   type Handle,
   InspectionSchema,
@@ -301,6 +302,7 @@ function present(
   handoff: Omit<Handoff, "presentation">,
   state: LifecycleState,
   issueName: string,
+  bootstrap: ReturnType<typeof bootstrapSession>,
 ) {
   const lines = [
     `Issue ${state.issue.workspace}/${state.issue.itemId}: ${state.issue.text}`,
@@ -620,7 +622,7 @@ function present(
     }
     lines.push("Verification results:");
     const gate = state.plan &&
-      implementationMergeGate(state);
+      implementationMergeGate(state, { pin: bootstrap?.pin });
     if (gate?.kind === "legacy") {
       lines.push(
         `- No deterministic verification: plan version ${
@@ -645,7 +647,9 @@ function present(
         : ["- No preliminary checks recorded."]),
     );
     lines.push(
-      "The full CI gate runs during authorized integration unless the user explicitly waives it.",
+      bootstrap
+        ? "The foreground guarded merge reruns the approved checks on the exact rebased candidate under the recorded CI waiver."
+        : "The full CI gate runs during authorized integration unless the user explicitly waives it.",
     );
   }
   lines.push(...mergeAttemptLines(state, issueName));
@@ -662,7 +666,7 @@ function present(
   }
   lines.push(
     "The controlling agent must collect and present this result before ending its turn.",
-    nextStep(handoff, state),
+    nextStep(handoff, state, bootstrap),
   );
   return lines.join("\n");
 }
@@ -968,6 +972,7 @@ async function drive(
   input: z.infer<typeof DriveInputSchema>,
   context: IssueAgentContext,
   dependencies: IssueAgentDependencies,
+  bootstrap: ReturnType<typeof bootstrapSession>,
 ) {
   const handles: Handle[] = [];
   // Automatic recovery allowances last for this invocation only.
@@ -1061,7 +1066,7 @@ async function drive(
         summary: delivered.summary,
       }
       : undefined;
-    let result: Handoff;
+    let value: Omit<Handoff, "presentation">;
     if (
       reusable && cached?.status === "current" &&
       cached.decision === decision && cached.reason === reason &&
@@ -1071,9 +1076,9 @@ async function drive(
       JSON.stringify(cached.implementationRef) ===
         JSON.stringify(implementationRef)
     ) {
-      result = cached;
+      value = cached;
     } else {
-      const value = {
+      value = {
         id: ["authorize_closeout", "resume_closeout"].includes(decision) &&
             state.closeout
           ? state.closeout.offerId
@@ -1108,11 +1113,11 @@ async function drive(
         ...(state.codeReview ? { commit: state.codeReview.commit } : {}),
         ...extra,
       };
-      result = HandoffSchema.parse({
-        ...value,
-        presentation: present(value, state, context.definition.name),
-      });
     }
+    const result = HandoffSchema.parse({
+      ...value,
+      presentation: present(value, state, context.definition.name, bootstrap),
+    });
     // Publish the handle even when cached so this invocation returns a concrete result.
     handles.push(await context.writeResource("handoff", "handoff", result));
     context.logger.info("{handoff}", { handoff: result.presentation });
@@ -1549,7 +1554,7 @@ async function drive(
         }
         if (state.codeReview) {
           const atReview = repo.clean && repo.head === state.codeReview.commit;
-          const gate = implementationMergeGate(state);
+          const gate = implementationMergeGate(state, { pin: bootstrap?.pin });
           // A check that dirtied or moved the worktree makes the review look
           // stale. Its recorded failure is the actionable explanation.
           if (
@@ -1610,11 +1615,23 @@ async function drive(
                 "Resolve failed verification, then obtain fresh review evidence",
               );
             }
+            if (gate.kind === "legacy" && bootstrap) {
+              return await handoff(
+                "blocked",
+                "Guarded verification requires structured checks in the approved plan",
+              );
+            }
             if (gate.kind === "unverified") {
               // Deterministic and authorization-free. Run inline: this method
               // already holds the issue lock that a nested method would need.
+              await requireUnfenced(context, state, dependencies.gitOperation);
               handles.push(
-                ...(await runVerification(context, state, dependencies))
+                ...(await runVerification(
+                  context,
+                  state,
+                  dependencies,
+                  bootstrap,
+                ))
                   .dataHandles,
               );
               continue;
@@ -1634,7 +1651,11 @@ async function drive(
                 "blocked",
                 `Verification ${verification.id} failed at ${verification.commit}: ${
                   failures.join("; ")
-                }. Run repair (no input needed: the recorded failures become lastFailure for the implementation worker; add a reason only for context the logs lack), or rerun verify explicitly for an environment failure at this same commit${staleBase}${
+                }. ${
+                  bootstrap
+                    ? "Inspect the scoped check logs and use pinned verify to rerun after resolving an environment failure at this commit"
+                    : "Run repair (no input needed: the recorded failures become lastFailure for the implementation worker; add a reason only for context the logs lack), or rerun verify explicitly for an environment failure at this same commit"
+                }${staleBase}${
                   atReview
                     ? ""
                     : ". The worktree is no longer clean at the reviewed commit: obtain review of its new commit, or restore the reviewed commit before rerunning verify"
@@ -1685,7 +1706,7 @@ async function drive(
         }
       } else if (state.phase === "ready") {
         const pin = state.verification?.bootstrap?.pin;
-        if (pin) requireBootstrap(context, pin);
+        requireBootstrap(context, pin);
         if (state.attempt) {
           let raw: unknown;
           try {
@@ -1754,7 +1775,9 @@ async function drive(
         }
         return await handoff(
           "integrate",
-          "Merge authorization is recorded; run merge with the required CI gate (a waiver requires its own explicit user request)",
+          pin
+            ? "Merge authorization is recorded; start explicit pinned integration with the recorded scoped waiver"
+            : "Merge authorization is recorded; run merge with the required CI gate (a waiver requires its own explicit user request)",
         );
       } else if (state.phase === "merged") {
         if (await needsCorrectedOutcome(state, () => recovery)) {
@@ -1874,6 +1897,7 @@ async function drive(
 
 export function createDriveMethod(
   dependencies: IssueAgentDependencies = defaultDependencies,
+  session = bootstrapSession,
 ) {
   return {
     kind: "action" as const,
@@ -1886,7 +1910,13 @@ export function createDriveMethod(
     ) =>
       dependencies.withIssue(
         context,
-        () => drive(DriveInputSchema.parse(input), context, dependencies),
+        () =>
+          drive(
+            DriveInputSchema.parse(input),
+            context,
+            dependencies,
+            session(context),
+          ),
       ),
   };
 }
