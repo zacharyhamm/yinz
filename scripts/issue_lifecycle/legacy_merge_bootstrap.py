@@ -61,6 +61,11 @@ def record_identity(path):
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def check_record_identities(watched):
+    for path, expected in watched.items():
+        require(record_identity(path) == expected, f"Bootstrap completion evidence changed in flight: {path}")
+
+
 @lru_cache(maxsize=8192)
 def digest_identity(path, device, inode, size, modified, changed):
     with path.open("rb") as file:
@@ -292,11 +297,15 @@ def direct_main(repo, expected=None):
     return current
 
 
-def issue_view(repo, worktree, branch, expected):
+def issue_identity(repo, worktree, branch, expected):
     require(worktree != repo and git.canonical_repo(str(worktree)) == (worktree, git.canonical_repo(str(repo))[1]),
             "Bootstrap issue worktree registration changed")
     require(raw_git(worktree, "symbolic-ref", "-q", "HEAD").stdout.strip() == os.fsencode(f"refs/heads/{branch}")
             and oid(worktree, "HEAD") == expected, "Bootstrap issue branch or HEAD changed")
+
+
+def issue_view(repo, worktree, branch, expected):
+    issue_identity(repo, worktree, branch, expected)
     git.isolated_target(worktree)
     exact_checkout(worktree, expected)
 
@@ -606,7 +615,7 @@ class Guard:
     def check_issue(self, binding, *, allow_done=False):
         if not allow_done:
             git.check_issue(binding, self.repo)
-            return False
+            return
         workspace = binding["agendaWorkspace"]
         item_id = binding["agendaItemId"]
         agenda_workspace(self.repo, workspace, run=lambda args: git.command(args, self.repo)[1])
@@ -616,7 +625,7 @@ class Guard:
                 and item["discarded_at"] is None and item["status"] in ("pending", "in-progress", "waiting", "done")
                 and item["completed"] is (item["status"] == "done")
                 and git.digest_issue(workspace, item) == binding["issueDigest"], "Bootstrap Agenda item changed")
-        return item["completed"]
+        return item["status"]
 
     def check_views(self, binding, candidate, base, *, staged=False):
         no_replacements(self.repo)
@@ -849,18 +858,17 @@ class Guard:
         if not proof["spent"]:
             require(not path.exists() and not (records / "journal").exists(), "Conflicting unspent bootstrap evidence")
             return {"status": "unspent", "attemptId": attempt}, None
-        if watched is not None:
-            # Capture before validating so a replacement cannot become the writer's baseline.
-            paths = [records / name for name in (
-                "entry.json", "receipt.json", "checkout.json",
-                "inspection.json", "inspection-response.json", "inspection-consumed.json",
-                "journal/prepared.json", "journal/committed.json", "journal/aborted.json", "journal/rejected.json",
-            )]
-            paths.append(git.attempt_path(self.directory, binding, create=False))
-            paths.extend(records / "checks" / (check["id"] + suffix)
-                         for check in binding["checks"] for suffix in (".log", ".json"))
-            watched.update((path, record_identity(path)) for path in paths)
-            require(self.entry(attempt) == (records, proof), "Bootstrap completion entry changed")
+        watched = {} if watched is None else watched
+        # Capture before validating so a replacement cannot become the evidence baseline.
+        paths = [records / name for name in (
+            "entry.json", "receipt.json", "checkout.json",
+            "inspection.json", "inspection-response.json", "inspection-consumed.json",
+            "journal/prepared.json", "journal/committed.json", "journal/aborted.json", "journal/rejected.json",
+        )]
+        paths.append(git.attempt_path(self.directory, binding, create=False))
+        paths.extend(records / "checks" / (check["id"] + suffix)
+                     for check in binding["checks"] for suffix in (".log", ".json"))
+        watched.update((path, record_identity(path)) for path in paths)
         require(path.is_file(), f"Missing receipt for spent bootstrap {attempt}; retained {binding['worktree']}; records: {records}")
         receipt = read(path)
         require(receipt["status"] in ("verified", "merged") and receipt["bootstrapPin"] == self.pin["digest"]
@@ -895,36 +903,46 @@ class Guard:
         require(not (journal / "aborted.json").exists() and not (journal / "rejected.json").exists()
                 and read(journal / "prepared.json") == transaction
                 and read(journal / "committed.json") == transaction, "Missing or conflicting transaction witness")
-        device = platform(self.repo, self.common, Path(binding["worktree"]))
+        worktree = Path(binding["worktree"])
+        device = platform(self.repo, self.common, worktree)
         require(read(records / "checkout.json") == {**transaction, "tree": receipt["tree"], "filesystem": device,
                                                    "syncfs": "completed"}, "Missing or conflicting Git durability witness")
-        # A concurrent Git operation can move main during the Agenda read.
-        already_done = self.check_issue(binding, allow_done=True)
+        # The tracked scans leave time for an Agenda edit, and an Agenda read leaves time for a ref change.
+        status = self.check_issue(binding, allow_done=True)
         main = direct_main(self.repo)
-        issue_view(self.repo, Path(binding["worktree"]), binding["expectedBranch"], candidate)
+        issue_view(self.repo, worktree, binding["expectedBranch"], candidate)
         exact_checkout(self.repo, main)
+        require(self.check_issue(binding, allow_done=True) == status,
+                "Bootstrap Agenda item status changed during checkout validation")
+        self.check_pin()
+        require(git.canonical_repo(str(self.repo)) == (self.repo, self.common), "Bootstrap Git root changed")
+        direct_main(self.repo, main)
+        issue_identity(self.repo, worktree, binding["expectedBranch"], candidate)
+        require(self.entry(attempt) == (records, proof), "Bootstrap completion entry changed")
         if receipt["status"] == "verified":
             require(main == candidate, "Verified-only bootstrap requires main at the exact candidate")
         else:
             require(receipt["mergedCommit"] == candidate and raw_git(
                 self.repo, "merge-base", "--is-ancestor", candidate, main, check=False).returncode == 0,
                 "Bootstrapped candidate is no longer contained in main")
+        check_record_identities(watched)
+        git.check_cancelled()
         if receipt["status"] == "verified" and finalize:
             receipt.update(status="merged", mergedCommit=candidate, mergedAt=git.now())
             publish(path, receipt)
-        return receipt, already_done
+        return receipt, status == "done"
 
     def confirmation(self, request):
-        receipt = self.receipt(request["attemptId"])
+        receipt, already_done = self.receipt_with_issue_status(request["attemptId"])
         action = request["transition"]
         require(receipt["status"] == "merged" and receipt["mergedCommit"] == request["candidate"]
                 and receipt["issueDigest"] == request["issueDigest"] and action in ("merged", "done", "file_follow_up"),
                 "Guarded state transition differs from the witnessed merge")
-        records, proof = self.entry(receipt["attemptId"])
+        records, _ = self.entry(receipt["attemptId"])
         scope = {key: request[key] for key in ("attemptId", "candidate", "issueDigest", "transition", "payload")}
         if action == "done":
             intent = read(records / "completion.json")
-            require(intent["stateDigest"] == request["payload"] and self.check_issue(proof["binding"], allow_done=True),
+            require(intent["stateDigest"] == request["payload"] and already_done,
                     "Done state differs from the witnessed Agenda completion")
         # Each confirmation is a new live request, bound to the exact payload.
         git.check_cancelled()
@@ -935,8 +953,7 @@ class Guard:
             git.check_cancelled()
             require(verify_pin(self.manifest) == self.pin, "Bootstrap completion pin changed")
             require(self.owns_entry(binding), "Bootstrap completion worktree owner changed in flight")
-            for path, expected in watched.items():
-                require(record_identity(path) == expected, f"Bootstrap completion evidence changed in flight: {path}")
+            check_record_identities(watched)
 
         return supervision.run(["agenda", *argv], self.repo, trusted_environment(),
                                timeout=READ_SECONDS, validate=validate_writer)
