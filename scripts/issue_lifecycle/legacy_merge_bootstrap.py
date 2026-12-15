@@ -53,6 +53,14 @@ def file_digest(path):
     return digest_identity(path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def record_identity(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 @lru_cache(maxsize=8192)
 def digest_identity(path, device, inode, size, modified, changed):
     with path.open("rb") as file:
@@ -143,6 +151,14 @@ def local_config(control):
     return {name: file_digest(control / name) if (control / name).is_file() else None for name in files}
 
 
+def swamp_routes(root):
+    return {
+        "SWAMP_EXTENSIONS_DIR": str(root / "extensions"),
+        "SWAMP_BEHAVIORS_DIR": str(root / "extensions/behaviors"),
+        "SWAMP_WORKFLOWS_DIR": str(root / "bootstrap-workflows"),
+    }
+
+
 def swamp_dependency_inputs():
     # The installed Swamp executable uses its embedded Deno and local npm cache.
     home = Path(os.environ["HOME"]) / ".swamp"
@@ -181,8 +197,7 @@ def verify_pin(path, *, routes=True):
     require(swamp_dependency_inputs() == pin["swampDependencies"], "Pinned Swamp dependency inputs changed")
     require(environment_roots() == pin["environment"], "Bootstrap data or cache route changed")
     if routes:
-        require(os.environ.get("SWAMP_EXTENSIONS_DIR") == str(root / "extensions")
-                and os.environ.get("SWAMP_WORKFLOWS_DIR") == str(root / "bootstrap-workflows"),
+        require(all(os.environ.get(name) == path for name, path in swamp_routes(root).items()),
                 "Bootstrap workflow or extension route changed")
     return pin
 
@@ -420,8 +435,8 @@ def dispatch(manifest, arguments):
     pin = verify_pin(manifest, routes=False)
     env = trusted_environment()
     root = manifest.parent
-    env.update({PIN: str(manifest), "SWAMP_EXTENSIONS_DIR": str(root / "extensions"),
-                "SWAMP_WORKFLOWS_DIR": str(root / "bootstrap-workflows")})
+    env.update(swamp_routes(root))
+    env[PIN] = str(manifest)
     # Only the pinned launcher and its pinned imports may route the workflow.
     launcher = root / "scripts/issue-lifecycle"
     python = pin["tools"]["python3.12"]["path"]
@@ -493,11 +508,10 @@ class Guard:
                     "Bootstrap issue or control checkout mismatch")
         no_replacements(self.repo)
 
-    def issue_barrier(self):
+    def lock_issue(self):
         name = hashlib.sha256(self.key.encode()).hexdigest()
-        self.locks.enter_context(git.merge_lock(self.common, READ_SECONDS, name=f"issues/{name}.guard",
-                                                label="issue verification teardown"))
-        return {"pin": self.pin["digest"], "waiver": self.pin["waiver"]}
+        (self.directory / "issues").mkdir(parents=True, exist_ok=True)
+        self.locks.enter_context(git.merge_lock(self.common, name=f"issues/{name}", label="issue"))
 
     def merge_lock(self):
         if not self.merge_locked:
@@ -820,7 +834,7 @@ class Guard:
                 diagnostics.flush()
                 os.fsync(diagnostics.fileno())
 
-    def receipt(self, attempt, *, finalize=False):
+    def receipt(self, attempt, *, finalize=False, watched=None):
         self.merge_lock()
         self.check_pin()
         records, proof = self.entry(attempt)
@@ -829,6 +843,18 @@ class Guard:
         if not proof["spent"]:
             require(not path.exists() and not (records / "journal").exists(), "Conflicting unspent bootstrap evidence")
             return {"status": "unspent", "attemptId": attempt}
+        if watched is not None:
+            # Capture before validating so a replacement cannot become the writer's baseline.
+            paths = [records / name for name in (
+                "entry.json", "receipt.json", "checkout.json",
+                "inspection.json", "inspection-response.json", "inspection-consumed.json",
+                "journal/prepared.json", "journal/committed.json", "journal/aborted.json", "journal/rejected.json",
+            )]
+            paths.append(git.attempt_path(self.directory, binding, create=False))
+            paths.extend(records / "checks" / (check["id"] + suffix)
+                         for check in binding["checks"] for suffix in (".log", ".json"))
+            watched.update((path, record_identity(path)) for path in paths)
+            require(self.entry(attempt) == (records, proof), "Bootstrap completion entry changed")
         require(path.is_file(), f"Missing receipt for spent bootstrap {attempt}; retained {binding['worktree']}; records: {records}")
         receipt = read(path)
         require(receipt["status"] in ("verified", "merged") and receipt["bootstrapPin"] == self.pin["digest"]
@@ -897,25 +923,23 @@ class Guard:
         git.check_cancelled()
         return {"challenge": request["challenge"], "scope": digest(scope)}
 
-    def guarded_agenda(self, records, argv, extra=()):
-        paths = [records / name for name in ("receipt.json", "entry.json", "checkout.json",
-                 "journal/prepared.json", "journal/committed.json")]
-        paths.extend([self.manifest, *extra])
-        watched = {path: path.stat() for path in paths}
+    def guarded_agenda(self, attempt, argv, extra=()):
+        watched = {path: record_identity(path) for path in extra}
+        require(self.receipt(attempt, watched=watched)["status"] == "merged",
+                "Agenda operation requires a finalized bootstrap")
 
         def validate_writer():
             git.check_cancelled()
-            require(all(path.stat() == expected for path, expected in watched.items()),
-                    "Bootstrap completion evidence changed in flight")
             require(verify_pin(self.manifest) == self.pin, "Bootstrap completion pin changed")
+            for path, expected in watched.items():
+                require(record_identity(path) == expected, f"Bootstrap completion evidence changed in flight: {path}")
 
         return supervision.run(["agenda", *argv], self.repo, trusted_environment(),
                                timeout=READ_SECONDS, validate=validate_writer)
 
     def follow_up(self, request):
         attempt = request["attemptId"]
-        require(self.receipt(attempt)["status"] == "merged", "Follow-up requires a finalized bootstrap")
-        records, proof = self.entry(attempt)
+        _, proof = self.entry(attempt)
         binding = proof["binding"]
         args = request["argv"]
         require(args[:3] == ["--workspace", binding["agendaWorkspace"], "--json"],
@@ -932,7 +956,7 @@ class Guard:
         require(allowed, "Unexpected bootstrap follow-up operation")
         require(not self.check_issue(binding, allow_done=True) or read_only,
                 "Bootstrapped Agenda item is already done")
-        result = self.guarded_agenda(records, args)
+        result = self.guarded_agenda(attempt, args)
         require(result.returncode == 0, result.stderr.decode(errors="replace") or "Agenda follow-up failed")
         return json.loads(result.stdout)
 
@@ -958,12 +982,11 @@ class Guard:
             require(intent["status"] in ("running", "stopped", "confirmed"), "Agenda is done without an admitted writer")
         else:
             require(intent["status"] in ("pending", "stopped"), "Earlier Agenda writer may still have applied completion")
-            self.receipt(attempt)
             self.check_issue(binding)
             publish(file, {**intent, "status": "running"})
             try:
                 result = self.guarded_agenda(
-                    records, ["--workspace", binding["agendaWorkspace"], "--json", "item", "done",
+                    attempt, ["--workspace", binding["agendaWorkspace"], "--json", "item", "done",
                               str(binding["agendaItemId"])], extra=(file,),
                 )
             except BaseException:
@@ -984,8 +1007,6 @@ class Guard:
     def operation(self, request):
         action = request["action"]
         self.check_pin()
-        if action == "bootstrap-issue-lock":
-            return self.issue_barrier()
         if action == "bootstrap-reserve":
             return self.reserve(request)
         if action == "bootstrap-status":
@@ -1073,7 +1094,9 @@ def waiter(manifest):
             try:
                 if guard is None:
                     require(request["action"] == "bootstrap-bind", "First bootstrap request must bind the dispatcher")
-                    guard = Guard(manifest, request, locks)
+                    bound = Guard(manifest, request, locks)
+                    bound.lock_issue()
+                    guard = bound
                     result = {"pin": guard.pin["digest"], "waiver": guard.pin["waiver"]}
                 else:
                     require(request.get("repoPath") == str(guard.repo), "Bootstrap request switched control checkout")

@@ -18,7 +18,7 @@ from issue_lifecycle.decisions import (
     CHAINED, InputError, auto_merge_allowed, build_inputs, check_chain_flags, continue_to_gate,
 )
 from issue_lifecycle.observations import compact_submission, diagnose, task_recovery
-from issue_lifecycle.legacy_merge_bootstrap import PIN, verify_pin, git as bootstrap_git
+from issue_lifecycle.legacy_merge_bootstrap import PIN, swamp_routes, verify_pin, git as bootstrap_git
 
 
 METHODS = (
@@ -271,7 +271,7 @@ def main():
     # A shell configured for a remote Swamp server must not redirect local Git.
     env = local_environment()
     if pin:
-        env["SWAMP_WORKFLOWS_DIR"] = os.environ["SWAMP_WORKFLOWS_DIR"]
+        env.update(swamp_routes(manifest.parent))
     # The shared coordinator may be occupied by a full CI gate for hours.
     env.setdefault("SWAMP_LOCK_TIMEOUT_MS", "14400000")
     tail = ["--repo-dir", str(control), "--no-telemetry"]

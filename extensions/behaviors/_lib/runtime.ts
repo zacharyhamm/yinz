@@ -421,21 +421,13 @@ async function issueOperation<T>(
   const directory = join(repo.commonDir, "yinz-lifecycle", "issues");
   await Deno.mkdir(directory, { recursive: true });
   const stem = join(directory, await sha256(key));
-  const lock = await Deno.open(`${stem}.lock`, { create: true, write: true });
+  // The pinned waiter holds the legacy lock until its children are reaped.
+  const lock = bootstrapSession(context) ? undefined : await Deno.open(
+    `${stem}.lock`,
+    { create: true, write: true },
+  );
   try {
-    await lockIssue(lock, context.signal);
-    const teardown = await Deno.open(`${stem}.guard.lock`, {
-      create: true,
-      write: true,
-    });
-    try {
-      await lockIssue(teardown, context.signal);
-    } finally {
-      teardown.close();
-    }
-    if (bootstrapSession(context)) {
-      await gitOperation(context, { action: "bootstrap-issue-lock" });
-    }
+    if (lock) await lockIssue(lock, context.signal);
     context.signal.throwIfAborted();
     const home = Deno.env.get("HOME");
     const xdg = Deno.env.get("XDG_DATA_HOME");
@@ -488,7 +480,7 @@ async function issueOperation<T>(
     }
     return result;
   } finally {
-    lock.close();
+    lock?.close();
   }
 }
 

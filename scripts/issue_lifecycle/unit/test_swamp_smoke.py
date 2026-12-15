@@ -10,10 +10,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -49,6 +51,7 @@ class InstalledSwampSmokeTest(unittest.TestCase):
         self.repo.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
+        (self.bin / "python3").symlink_to(Path(shutil.which("python3.12")).resolve())
         if self._testMethodName == "test_direct_fixture_timeout_reaps_nested_session":
             self.env = fixture_environment(self.root, self.bin)
             return
@@ -979,15 +982,20 @@ raise SystemExit(result.returncode)
                       "--item", str(self.item_id), "--waiver", self.waiver])
         self.addCleanup(self.release_bundle)
         (self.repo / "advanced.txt").write_text("independent main content")
-        launcher = self.repo / "scripts/issue-lifecycle"
-        launcher.write_text(launcher.read_text() + "\n# Unrelated candidate launcher update.\n")
-        helper = self.repo / "scripts/issue_lifecycle/git_ops.py"
-        helper.write_text(helper.read_text() + "\n# Unrelated candidate helper update.\n")
-        workflow = self.repo / "workflows/workflow-yinz-issue-merge.yaml"
-        workflow.write_text(workflow.read_text() + "\n# Unrelated candidate workflow update.\n")
-        self.git(self.repo, "add", "advanced.txt", str(launcher), str(helper), str(workflow))
+        candidate_sources = (
+            "scripts/issue-lifecycle", "scripts/issue_lifecycle/git_ops.py",
+            "workflows/workflow-yinz-issue-merge.yaml", "extensions/behaviors/issue_lifecycle.ts",
+            "extensions/behaviors/merge_coordinator.ts",
+        )
+        for relative in candidate_sources:
+            path = self.repo / relative
+            path.write_text(path.read_text() + "\n" + ("#" if path.suffix != ".ts" else "//")
+                            + " Unrelated candidate source update.\n")
+        self.git(self.repo, "add", "advanced.txt", *candidate_sources)
         self.git(self.repo, "commit", "-m", "advance fixture main")
         base = self.git(self.repo, "rev-parse", "HEAD")
+        if verify is None:
+            return worktree, base, commit, seen
         if verify == "drive":
             self.assertEqual(json.loads(self.scoped_command("drive", "--no-merge"))["decision"], "authorize_merge")
         else:
@@ -996,7 +1004,7 @@ raise SystemExit(result.returncode)
         self.assertEqual(scoped["omittedBaseline"], ["observe-baseline"])
         self.assertFalse(baseline.exists())
         self.assertEqual(seen.read_text().splitlines(), [commit])
-        self.scoped_command("ready", "--no-merge", "--no-drive",
+        self.scoped_command("ready", "--no-merge", "--no-drive", "--input-file", "-",
                             stdin=json.dumps({"commit": commit, "mergeRequest": "Authorize disposable local landing."}))
         return worktree, base, commit, seen
 
@@ -1012,6 +1020,13 @@ raise SystemExit(result.returncode)
 
     def scoped_command(self, action, *flags, stdin=None):
         return self.command(self.scoped_argv(action, *flags), stdin=stdin)
+
+    def assert_scoped_drive_blocked(self, result, reason):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        handoff = json.loads(result.stdout)
+        self.assertEqual(handoff["decision"], "blocked", handoff)
+        self.assertIn(reason, handoff["reason"])
+        self.assertNotEqual(self.agenda_status(), "done")
 
     def scoped_merge(self, respond="accept", *, expected=True):
         def checkpoint():
@@ -1044,9 +1059,7 @@ raise SystemExit(result.returncode)
         try:
             self.direct_through_reviews("ordinary")
             ordinary_state = self.state()
-            env = {**self.env, bootstrap.PIN: str(self.manifest),
-                   "SWAMP_EXTENSIONS_DIR": str(self.bundle / "extensions"),
-                   "SWAMP_WORKFLOWS_DIR": str(self.bundle / "bootstrap-workflows")}
+            env = {**self.env, bootstrap.PIN: str(self.manifest), **bootstrap.swamp_routes(self.bundle)}
             pin = bootstrap.read(self.manifest)
             for kind in ("verify", "drive", "merge"):
                 result = self.run_command(
@@ -1087,10 +1100,11 @@ raise SystemExit(result.returncode)
         shutil.rmtree(records / "journal")
         self.git(self.repo, "reset", "--hard", base)
         blocked = self.run_command(self.scoped_argv("drive", "--no-merge"))
-        self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
-        self.assertEqual(self.state()["receipt"]["attemptId"], receipt["attemptId"])
+        self.assert_scoped_drive_blocked(blocked, f"Missing receipt for spent bootstrap {receipt['attemptId']}")
+        state = self.state()
+        self.assertEqual(state["phase"], "merged")
+        self.assertEqual(state["receipt"]["attemptId"], receipt["attemptId"])
         self.assertEqual(self.git(worktree, "rev-parse", "HEAD"), receipt["rebasedCommit"])
-        self.assertNotEqual(self.agenda_status(), "done")
 
     def test_installed_scoped_bootstrap_rebased_check_failure_keeps_issue_open(self):
         _, base, _, seen = self.scoped_fixture(fail_after_rebase=True)
@@ -1145,16 +1159,20 @@ raise SystemExit(result.returncode)
 
     def test_installed_scoped_bootstrap_revalidates_at_agenda_write(self):
         once = self.root / "agenda-refused"
-        followup = self.root / "followup-refused"
+        followup = self.root / "followup-writer"
+        agenda = shutil.which("agenda")
+        self.stub("agenda", f'''import os, pathlib, signal, sys
+marker = pathlib.Path({str(followup)!r})
+args = sys.argv[1:]
+if args[3:5] == ["item", "add"] and args[5].startswith("Follow-up from #") and not marker.exists():
+    pending = marker.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()))
+    pending.rename(marker)
+    signal.pause()
+os.execv({agenda!r}, [{agenda!r}, *args])
+''')
 
         def interrupt_completion():
-            self.adapter_path_for_fixture(
-                '        result = self.guarded_agenda(records, args)',
-                f"        if args[3:5] == ['item', 'add'] and not Path({str(followup)!r}).exists():\n"
-                f"            Path({str(followup)!r}).touch()\n"
-                '            raise git.LifecycleError("fixture lost guard before follow-up add")\n'
-                '        result = self.guarded_agenda(records, args)',
-            )
             self.adapter_path_for_fixture(
                 '            publish(file, {**intent, "status": "running"})',
                 f"            if not Path({str(once)!r}).exists():\n"
@@ -1167,15 +1185,28 @@ raise SystemExit(result.returncode)
             {"id": "fixture-follow-up", "severity": "low", "description": "Record related work"},
         ])
         self.scoped_merge()
-        result = self.run_command(self.scoped_argv("drive", "--no-merge"))
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertTrue(followup.exists())
+        log = self.records() / "checks/marker.log"
+        stashed = self.root / "stashed-check.log"
+
+        def remove_log_during_add():
+            if followup.exists() and not stashed.exists():
+                log.rename(stashed)
+
+        try:
+            result = self.run_command(self.scoped_argv("drive", "--no-merge"), validate=remove_log_during_add)
+            self.assert_scoped_drive_blocked(result, f"Bootstrap completion evidence changed in flight: {log}")
+            self.assertFalse(Path(f"/proc/{followup.read_text()}").exists())
+            self.assertNotIn("Follow-up from #", self.command(
+                ["agenda", "--workspace", "lifecycle-test", "--json", "item", "list"],
+            ))
+        finally:
+            if stashed.exists():
+                stashed.rename(log)
         self.assertFalse(once.exists())
         self.assertEqual(self.state()["phase"], "merged")
         result = self.run_command(self.scoped_argv("drive", "--no-merge"))
-        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assert_scoped_drive_blocked(result, "fixture lost guard before Agenda launch")
         self.assertTrue(once.exists())
-        self.assertNotEqual(self.agenda_status(), "done")
         self.assertEqual(json.loads(self.scoped_command("drive", "--no-merge"))["decision"], "complete")
         self.assertEqual(self.agenda_status(), "done")
 
@@ -1206,6 +1237,117 @@ raise SystemExit(result.returncode)
             self.run_command(self.scoped_argv("merge", "--no-drive", "--skip-ci-request", self.waiver),
                              validate=cancel_after_marker)
         self.assertFalse(Path(f"/proc/{marker.read_text()}").exists())
+        self.assertNotEqual(self.agenda_status(), "done")
+
+    def test_installed_scoped_bootstrap_retains_legacy_issue_lock(self):
+        descendant = self.root / "original-check"
+        waiting = self.root / "legacy-lock-waiting"
+        acquired = self.root / "legacy-lock-acquired"
+        child = self.root / "original_check.py"
+        child.write_text(
+            'import os, pathlib, signal\n'
+            'os.setsid()\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            f'marker = pathlib.Path({str(descendant)!r})\n'
+            'pending = marker.with_suffix(".tmp")\n'
+            'pending.write_text(str(os.getpid()))\n'
+            'pending.rename(marker)\n'
+            'signal.pause()\n'
+        )
+
+        worktree, _, commit, _ = self.scoped_fixture(verify=None)
+        # Exercise the lifecycle verifier available on pre-feature main, sharing the fixture's store.
+        legacy = self.root / "legacy"
+        archive = self.root / "legacy.tar"
+        self.git(SOURCE, "archive", "--output", str(archive), "1dded1954964150287677f83e10b8d6781bcb579",
+                 "extensions/behaviors")
+        with tarfile.open(archive) as source:
+            source.extractall(legacy, filter="data")
+        behaviors = legacy / "extensions/behaviors"
+        runtime = behaviors / "_lib/runtime.ts"
+        source = runtime.read_text()
+        lock_attempt = "    if (await lock.tryLock(true)) return;"
+        self.assertIn(lock_attempt, source)
+        runtime.write_text(source.replace(
+            lock_attempt,
+            '    if (await lock.tryLock(true)) {\n'
+            f'      const pid = await Deno.readTextFile({json.dumps(str(descendant))});\n'
+            '      const live = await Deno.stat(`/proc/${pid}`).then(() => true, () => false);\n'
+            f'      await Deno.writeTextFile({json.dumps(str(acquired))}, String(live));\n'
+            '      return;\n'
+            '    }\n'
+            f'    await Deno.writeTextFile({json.dumps(str(waiting))}, "waiting");',
+            1,
+        ))
+        [owner_file] = (self.repo / ".git/yinz-lifecycle/issues").glob("*.json")
+        owner = bootstrap.read(owner_file)
+        verifier = self.root / "legacy_verify.ts"
+        deno_config = self.root / "legacy-deno.json"
+        zod = self.root / "home/.swamp/deno-cache/npm/registry.npmjs.org/zod/4.6.7/index.js"
+        deno_config.write_text(json.dumps({"imports": {"npm:zod@4.6.7": zod.as_uri()}}))
+        verifier.write_text(
+            f'import {{ behavior }} from {json.dumps(str(behaviors / "issue_lifecycle.ts"))};\n'
+            'const entered = new Error("Reached the legacy verification state read");\n'
+            'try {\n'
+            '  await behavior.methods.verify.execute({}, {\n'
+            f'    repoDir: {json.dumps(str(self.repo))}, modelId: {json.dumps(owner["modelId"])},\n'
+            f'    definition: {{ name: "issue-lifecycle-test-{self.item_id}" }},\n'
+            f'    globalArgs: {{ workspace: "lifecycle-test", itemId: {self.item_id} }},\n'
+            '    signal: new AbortController().signal,\n'
+            '    readResource(name: string) { if (name === "state") throw entered; },\n'
+            '  } as never);\n'
+            '  throw new Error("Legacy verification never read its state");\n'
+            '} catch (error) { if (error !== entered) throw error; }\n',
+        )
+        env = {**self.env, bootstrap.PIN: str(self.manifest), **bootstrap.swamp_routes(self.bundle)}
+        pinned = self.bundle / "scripts/issue_lifecycle/legacy_merge_bootstrap.py"
+        argv = [sys.executable, "-I", "-B", str(pinned), "waiter", str(self.manifest)]
+        with subprocess.Popen(argv, cwd=self.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as waiter:
+            def send(**data):
+                waiter.stdin.write(json.dumps({"repoPath": str(self.repo), **data}).encode() + b"\n")
+                waiter.stdin.flush()
+
+            def disconnect():
+                if waiter.stdin is not None:
+                    waiter.stdin.close()
+                    waiter.stdin = None
+
+            def cancel_when_legacy_waits():
+                if waiting.exists() and waiter.stdin is not None:
+                    self.assertTrue(Path(f"/proc/{descendant.read_text()}").exists())
+                    disconnect()
+
+            try:
+                send(action="bootstrap-bind", workspace="lifecycle-test", itemId=self.item_id, modelId=owner["modelId"])
+                self.assertTrue(select.select([waiter.stdout], [], [], 10)[0])
+                self.assertIn("pin", json.loads(waiter.stdout.readline())["result"])
+                send(action="check", expectedHead=commit, expectedBranch="scoped-issue", worktree=str(worktree),
+                     argv=["python3.12", "-B", "-c",
+                           "import subprocess, sys; raise SystemExit(subprocess.call(sys.argv[1:]))",
+                           "python3.12", "-B", str(child)])
+                deadline = time.monotonic() + 10
+                while not descendant.exists() and time.monotonic() < deadline:
+                    self.assertFalse(select.select([waiter.stdout], [], [], 0.02)[0],
+                                     "Original verification ended before starting its descendant")
+                self.assertTrue(descendant.exists())
+                # Invoke the actual method past Swamp's model queue to contend at the OS lock.
+                result = self.run_command(
+                    [str(self.root / "home/.swamp/deno/deno"), "run", "--cached-only", "--no-lock",
+                     "--config", str(deno_config), "-A", str(verifier)],
+                    validate=cancel_when_legacy_waits, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(waiting.exists())
+                self.assertEqual(acquired.read_text(), "false")
+            finally:
+                disconnect()
+                try:
+                    _, errors = waiter.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    supervision.stop(waiter)
+                    raise
+        self.assertIn(b"dispatcher channel closed", errors)
         self.assertNotEqual(self.agenda_status(), "done")
 
     def test_direct_fixture_timeout_reaps_nested_session(self):

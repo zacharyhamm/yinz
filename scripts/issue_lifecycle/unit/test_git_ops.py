@@ -1493,9 +1493,7 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
                                        source=oid, workspace="default", item=7, waiver="Fixture waiver"))
                 manifest = bundle / "manifest.json"
                 pin = bootstrap.verify_pin(manifest, routes=False)
-                env = {**self.env, bootstrap.PIN: str(manifest),
-                       "SWAMP_EXTENSIONS_DIR": str(bundle / "extensions"),
-                       "SWAMP_WORKFLOWS_DIR": str(bundle / "bootstrap-workflows")}
+                env = {**self.env, bootstrap.PIN: str(manifest), **bootstrap.swamp_routes(bundle)}
                 args = [sys.executable, "-I", "-B", str(bundle / "scripts/issue_lifecycle/legacy_merge_bootstrap.py"),
                         "waiter", str(manifest)]
                 request = {"action": "bootstrap-bind", "repoPath": str(self.repo),
@@ -1508,7 +1506,7 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
                               "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)")
                 issues = self.repo / ".git/yinz-lifecycle/issues"
                 issues.mkdir(parents=True)
-                lock = issues / (hashlib.sha256(b"default/7").hexdigest() + ".guard.lock")
+                lock = issues / (hashlib.sha256(b"default/7").hexdigest() + ".lock")
                 with subprocess.Popen(args, cwd=self.repo, env=env,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as waiter:
                     def send(data):
@@ -1521,8 +1519,6 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
 
                     try:
                         send(request)
-                        self.assertEqual(reply()["pin"], pin["digest"])
-                        send({"action": "bootstrap-issue-lock"})
                         self.assertEqual(reply()["pin"], pin["digest"])
                         send({"action": "check", "expectedHead": oid, "worktree": str(worktree),
                               "expectedBranch": "linked",
