@@ -1556,7 +1556,14 @@ fn manifest_cli_misnamed_kdl_recovery() {
         "runner \"exec\"\ncommand \"true\"",
     )
     .unwrap();
-    for target in [&["--file", "./panel.kdl"][..], &["./panel.kdl"]] {
+    let url =
+        url::Url::from_file_path(dir.path().join("panel.kdl").canonicalize().unwrap()).unwrap();
+    for target in [
+        &["--file", "./panel.kdl"][..],
+        &["./panel.kdl"],
+        &["file:./panel.kdl"],
+        &[url.as_str()],
+    ] {
         let mut check = command(dir.path());
         check.args(["plugins", "check"]).args(target);
         let text = check.output().unwrap();
@@ -1576,6 +1583,13 @@ fn manifest_cli_misnamed_kdl_recovery() {
             assert!(message.contains(part), "{message}");
         }
         failure(text, message);
+    }
+    for target in ["file:./missing.kdl", "file:./panel.kdl/child.kdl"] {
+        let out = command(dir.path())
+            .args(["plugins", "check", target, "--json"])
+            .output()
+            .unwrap();
+        failure(out, "unsupported or missing source");
     }
 }
 

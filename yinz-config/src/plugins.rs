@@ -93,8 +93,12 @@ impl std::fmt::Display for MissingDirectoryManifest {
 /// File lookup ended without selecting a manifest or encountering a manifest error.
 /// Scheme-only commands may still have an independent managed destination.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct NonManifestFile(String);
+pub enum NonManifestFile {
+    #[error("unsupported plugin file {}", path.display())]
+    Unsupported { path: PathBuf, regular: bool },
+    #[error("{0}")]
+    Other(String),
+}
 
 pub enum FileSelection {
     Steel(Option<PathBuf>),
@@ -306,7 +310,7 @@ impl PluginConfig {
     ) -> Result<FileSelection> {
         let kind = plugin_entry(&self.path);
         if kind == PluginEntry::Lua {
-            bail!(NonManifestFile(
+            bail!(NonManifestFile::Other(
                 "Lua plugins are no longer supported; migrate to Steel Scheme".into()
             ));
         }
@@ -323,7 +327,7 @@ impl PluginConfig {
                     // This lookup precedes directory selection. Once a directory
                     // is selected below, errors belong to its manifest instead.
                     if kind != PluginEntry::Manifest {
-                        return Err(e).context(NonManifestFile(message));
+                        return Err(e).context(NonManifestFile::Other(message));
                     }
                     return Err(e).context(message);
                 },
@@ -351,10 +355,10 @@ impl PluginConfig {
                 }
                 return Ok(FileSelection::Steel(Some(path)));
             } else {
-                bail!(NonManifestFile(format!(
-                    "unsupported plugin file {}",
-                    path.display()
-                )));
+                bail!(NonManifestFile::Unsupported {
+                    path,
+                    regular: meta.is_file(),
+                });
             };
             return ManifestSelection::new(selected).map(FileSelection::Manifest);
         }
@@ -370,7 +374,7 @@ impl PluginConfig {
         if kind == PluginEntry::Manifest {
             bail!(message);
         }
-        bail!(NonManifestFile(message))
+        bail!(NonManifestFile::Other(message))
     }
 
     /// Revisit the saved declaration when retrying. Keep the published identity

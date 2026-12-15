@@ -85,10 +85,26 @@ impl Targets<'_> {
                             .into_iter()
                             .flatten(),
                     )
-                    .with_context(|| format!("unsupported or missing source for {name:?}"))?
+                    .with_context(|| format!("unsupported or missing source for {name:?}"))
                     {
-                        FileSelection::Steel(_) => return Ok(None),
-                        FileSelection::Manifest(selection) => {
+                        Err(error) => {
+                            // Only a resolved file URL can share the direct KDL
+                            // diagnostic. Keep native lookup errors on stderr.
+                            if matches!(mode, SelectionMode::Check)
+                                && alias.is_none()
+                                && let Some(NonManifestFile::Unsupported {
+                                    path,
+                                    regular: true,
+                                }) = error.downcast_ref()
+                                && path.extension().is_some_and(|ext| ext == "kdl")
+                            {
+                                path.clone()
+                            } else {
+                                return Err(error);
+                            }
+                        },
+                        Ok(FileSelection::Steel(_)) => return Ok(None),
+                        Ok(FileSelection::Manifest(selection)) => {
                             let path = selection.selected.clone();
                             selected = Some(selection);
                             path
