@@ -2785,26 +2785,51 @@ fn configuration_fields_preserve_multiline_capture_keys_and_validate_numbers() {
     assert!(!palette.frame.form().unwrap().fields[0]
         .text_value()
         .is_empty());
-    let mut field = Field::text("Opacity", "101");
-    field.input_options = Some(yinz_types::command_palette::InputOptions {
-        kind: "number".into(),
-        minimum: Some(0),
-        maximum: Some(100),
-        ..Default::default()
-    });
-    palette.open_form(Form::new(
-        "form".into(),
-        "Configuration".into(),
-        vec![field],
-        "Apply",
-        false,
-    ));
-    key(&mut palette, BareKey::Enter);
-    assert_eq!(
-        palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
-        Outcome::None
-    );
-    assert!(palette.frame.error.as_ref().unwrap().contains("Opacity"));
+    for (value, minimum, maximum, expected) in [
+        (
+            "101",
+            Some(0),
+            Some(100),
+            "Opacity: enter a whole number from 0 to 100",
+        ),
+        (
+            "-2",
+            Some(-1),
+            None,
+            "Opacity: enter a whole number of at least -1",
+        ),
+        (
+            "11",
+            None,
+            Some(10),
+            "Opacity: enter a whole number of at most 10",
+        ),
+        ("1.5", None, None, "Opacity: enter a whole number"),
+    ] {
+        let mut field = Field::text("Opacity", value);
+        field.input_options = Some(yinz_types::command_palette::InputOptions {
+            kind: "number".into(),
+            minimum,
+            maximum,
+            ..Default::default()
+        });
+        palette.open_form(Form::new(
+            "form".into(),
+            "Configuration".into(),
+            vec![field],
+            "Apply",
+            false,
+        ));
+        key(&mut palette, BareKey::Enter);
+        assert_eq!(
+            palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
+            Outcome::None
+        );
+        assert_eq!(palette.frame.error.as_deref(), Some(expected));
+        let form = palette.frame.form().unwrap();
+        assert_eq!(form.selected, 0);
+        assert_eq!(form.fields[0].text_value(), value);
+    }
 }
 
 #[test]

@@ -1559,10 +1559,13 @@ impl CommandPalette {
                                     || options.maximum.is_some_and(|max| v > max)
                             })
                         {
-                            *error = Some(format!(
-                                "{}: enter a whole number within the displayed bounds",
-                                field.label
-                            ));
+                            let bounds = match (options.minimum, options.maximum) {
+                                (Some(min), Some(max)) => format!(" from {min} to {max}"),
+                                (Some(min), None) => format!(" of at least {min}"),
+                                (None, Some(max)) => format!(" of at most {max}"),
+                                (None, None) => String::new(),
+                            };
+                            *error = Some(format!("{}: enter a whole number{bounds}", field.label));
                             form.selected = index;
                             return Outcome::None;
                         }

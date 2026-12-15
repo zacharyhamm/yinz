@@ -83,17 +83,25 @@ uses default features. Grant the parent plugin `ReadApplicationState` and
 set `palette: true` in `Plugin::CAPABILITIES`.
 
 Call `host.palette_register(id, title, registration, static_actions)` with
-your own registration token. Keep it for `host.palette_unregister(registration)`.
+your own registration token. Use `host.palette_unregister(registration)`
+to withdraw the provider while the plugin is live. By `unload`, the host
+rejects palette commands and handles provider removal itself.
 Rust providers manage their own callback handles and process release messages.
 The raw `Plugin::palette` hook still receives bare JSON. Call
 `palette::decode(message, host)` once per delivery. On malformed input it
 logs one diagnostic and returns `None`. Return from the hook in that case.
 
-Use the delivered scope for `host.palette_reply(scope, Ok(reply))` or
-`host.palette_reply(scope, Err(reason))`, `host.palette_suspend(scope, suspended)`
-and `host.palette_close(scope)`. All five calls return `Result<(), Error>`.
-Success acknowledges receipt. The host validates replies and can release
-invalid views' handles. Report failures once without resending.
+Answer `Discover` and `Execute` with `host.palette_reply(scope, Ok(reply))` or
+`host.palette_reply(scope, Err(reason))` using the delivered scope.
+Only a pending `Execute` supports `host.palette_suspend(scope, suspended)`
+and `host.palette_close(scope)`. During discovery these calls can succeed
+without affecting the palette. To close early, call `host.palette_close(scope.clone())`.
+When work finishes, send the final reply with the original scope. The host
+uses it for completion or failure feedback and ignores any returned view.
+
+All five calls return `Result<(), Error>`. Success acknowledges receipt.
+The host validates replies and can release invalid views' handles. Report
+failures once without resending.
 
 Pass an ID, label and `palette::Input` settings to `text`, `directory`,
 `multiline`, `number`, `file` or `key`. Even an empty help or error string
@@ -101,6 +109,10 @@ selects an input for text and directory. Use `choice` with a list of options
 and an optional default (otherwise the first option). Each constructor
 validates one field. The host checks the complete form for unique IDs,
 at most 16 fields and the 256 KiB reply limit.
+
+The Rust `file` and `directory` constructors provide text entry. Steel adds
+**Browse…** separately when building the form. For browsing in Rust, add
+your own form action and handle the picker request and result.
 
 Use `palette::sanitize` to expand tabs and remove terminal escapes and controls
 while preserving newlines. Apply `palette::escape_literal` to protect literal
@@ -150,7 +162,7 @@ pending work except an open picker. Save its selection for a fresh render.
 | `yinz-sleep`, `yinz-wait-for-permissions` | `Host::sleep` with a Duration, `Host::wait_for_permissions` |
 | `yinz-palette-register`, `yinz-palette-unregister` | `Host::palette_register`, `Host::palette_unregister` |
 | Steel palette callbacks | `Plugin::palette`, `palette::decode`, `Host::palette_reply`, `Host::palette_suspend`, `Host::palette_close` |
-| Steel palette form fields | `palette::{text, directory, multiline, number, file, key, choice}` |
+| Steel palette form fields | `palette::{text, directory, multiline, number, file, key, choice}`. Rust providers add **Browse…** and handle the picker separately. |
 | `yinz-markdown-escape`, `yinz-text-sanitize` | `palette::escape_literal`, `palette::sanitize` |
 | `yinz-register-workers` | `Plugin::register_workers` |
 | `yinz-post-worker`, `yinz-post-plugin` | `Host::post_worker`, `Host::post_plugin` |

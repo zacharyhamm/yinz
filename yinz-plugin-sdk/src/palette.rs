@@ -72,6 +72,7 @@ pub fn text(id: &str, label: &str, settings: Input) -> Result<Field, String> {
     input("text", id, label, settings)
 }
 
+/// Directory text entry. The provider supplies any Browse action and picker handling.
 pub fn directory(id: &str, label: &str, settings: Input) -> Result<Field, String> {
     input("directory", id, label, settings)
 }
@@ -84,6 +85,7 @@ pub fn number(id: &str, label: &str, settings: Input) -> Result<Field, String> {
     input("number", id, label, settings)
 }
 
+/// File path text entry. The provider supplies any Browse action and picker handling.
 pub fn file(id: &str, label: &str, settings: Input) -> Result<Field, String> {
     input("file", id, label, settings)
 }

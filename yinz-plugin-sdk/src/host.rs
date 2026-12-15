@@ -122,18 +122,20 @@ impl Host<'_> {
             result,
         }))
     }
-    /// Suspend or resume the scoped palette.
+    /// Suspend or resume the palette only for a pending `Execute` scope.
     pub fn palette_suspend(&mut self, scope: Scope, suspended: bool) -> Result<(), Error> {
         self.call_unit(PluginCommand::CommandPalette(Command::Suspend {
             scope,
             suspended,
         }))
     }
-    /// Close the scoped palette.
+    /// Close the palette early for a pending `Execute` scope.
+    /// Keep a copy of the scope for [Self::palette_reply] when work finishes.
+    /// The host uses that reply for feedback and ignores any returned view.
     pub fn palette_close(&mut self, scope: Scope) -> Result<(), Error> {
         self.call_unit(PluginCommand::CommandPalette(Command::Close { scope }))
     }
-    /// Remove the provider registered with this token.
+    /// Withdraw a provider while live. The host removes it automatically on disposal.
     pub fn palette_unregister(&mut self, registration: &str) -> Result<(), Error> {
         self.call_unit(PluginCommand::CommandPalette(Command::Unregister {
             registration: registration.into(),

@@ -714,7 +714,8 @@ Return a view to continue, or raise an error to keep the form open with an inlin
 Set `"confirmation"` to `#t` to put Cancel before Submit and show scrollable confirmation details.
 
 All choice fields support typing to search their options. Left and Right select adjacent options.
-A `directory` field accepts text and adds a **Browse…** action using the existing directory picker.
+Steel adds a **Browse…** action alongside text entry for `file` and `directory` fields.
+[Rust providers](PLUGIN_SDK.md#rust-command-palette) supply the action and picker handling themselves.
 Browsing requires `MessageAndLaunchOtherPlugins`. The palette releases input while the picker is open.
 A selected path updates the field. Cancellation preserves all field values.
 

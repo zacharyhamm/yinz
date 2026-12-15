@@ -61,6 +61,7 @@ impl Plugin for Greeting {
                         let name = values
                             .as_ref()
                             .and_then(|v| v.get("name"))
+                            .filter(|name| !name.trim().is_empty())
                             .map_or("friend", String::as_str);
                         Ok(Reply::View {
                             view: View::Text {
@@ -82,14 +83,12 @@ impl Plugin for Greeting {
             host.log(&error.to_string());
         }
     }
-
-    fn unload(&mut self, host: &mut Host<'_>) {
-        if let Err(error) = host.palette_unregister(TOKEN) {
-            host.log(&error.to_string());
-        }
-    }
 }
 
 fn main() -> Result<(), yinz_plugin_sdk::Error> {
     run(Greeting)
 }
+
+#[cfg(test)]
+#[path = "unit/palette.rs"]
+mod tests;

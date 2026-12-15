@@ -70,10 +70,14 @@
 //! plugin guide predates these helpers. Give the parent plugin the
 //! `ReadApplicationState` grant and advertise the palette capability.
 //! Unlike Steel, Rust plugins manage their own registration tokens and handles.
-//! Supply a token to [Host::palette_register] and reuse it for
-//! [Host::palette_unregister]. Keep the incoming scope for [Host::palette_reply],
-//! [Host::palette_suspend] and [Host::palette_close]. Each call acknowledges
-//! one command. [palette::decode] logs malformed messages once and returns None.
+//! Supply a token to [Host::palette_register]. Use [Host::palette_unregister]
+//! while live to withdraw early. The host removes providers on disposal.
+//! Reply to `Discover` and `Execute` with [Host::palette_reply] using the incoming
+//! scope. Only a pending `Execute` supports [Host::palette_suspend] and
+//! [Host::palette_close]. After closing early, send a final reply on the same
+//! scope when work finishes so the host can report success or failure.
+//! Each call acknowledges one command. [palette::decode] logs malformed
+//! messages once and returns None.
 //!
 //! ```
 //! use yinz_plugin_sdk::{palette::{decode, Message, Reply}, Capabilities, Host, Json, Plugin};
