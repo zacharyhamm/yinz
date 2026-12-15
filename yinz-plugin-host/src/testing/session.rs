@@ -247,6 +247,14 @@ fn log_files(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
+impl SessionManifest {
+    // Every session control feeds its location to the shell-expanding plugin parser.
+    // It decodes URL escapes first, so quote literal dollars for shellexpand itself.
+    fn parser_url(&self) -> String {
+        self.url.replace('$', "$$")
+    }
+}
+
 pub(super) struct Controller {
     pub(super) manifest: Option<PreparedManifest>,
     root: PathBuf,
@@ -407,7 +415,7 @@ impl Controller {
                             == selected,
                     "expected the selected regular sibling plugin.kdl without symlinks"
                 );
-                return Ok(manifest.url.clone());
+                return Ok(manifest.parser_url());
             }
         }
         if let Some(name) = path.strip_prefix("yinz:") {
@@ -516,7 +524,7 @@ impl Controller {
     }
     fn grant(&self, location: &str) -> Result<()> {
         if !self.auto_grant_permissions
-            || matches!(&self.manifest, Some(Ok(manifest)) if manifest.url == location)
+            || matches!(&self.manifest, Some(Ok(manifest)) if manifest.parser_url() == location)
         {
             return Ok(());
         }

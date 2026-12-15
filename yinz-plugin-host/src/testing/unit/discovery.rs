@@ -132,3 +132,37 @@ fn oversized_runner_diagnostic_omits_environment() {
         "plugin runner configuration exceeds test request limit"
     );
 }
+
+#[test]
+fn disposable_config_copies_only_the_selected_runner() {
+    use yinz_config::config::Config;
+
+    let config = Config::from_kdl(
+        r#"plugin_runners {
+    local "peer" "$literal *" { env { SELECTED "explicit value"; }; }
+    unrelated "other" { env { UNRELATED "private"; }; }
+}"#,
+        None,
+    )
+    .unwrap();
+    let table = &config.plugin_runners;
+    assert_eq!(table.len(), 2);
+    let runners = TestRunners {
+        table: Some(table),
+        config_error: None,
+    };
+    let prepare = |runner: &str| {
+        let info = ManifestInfo {
+            path: "/demo/plugin.kdl".into(),
+            runner: runner.into(),
+            permissions: vec![],
+        };
+        runners.prepare(info, None).unwrap().fragment
+    };
+    let selected = Config::from_kdl(&prepare("local"), None).unwrap();
+    assert_eq!(
+        selected.plugin_runners,
+        [("local".into(), table["local"].clone())].into()
+    );
+    assert!(prepare("exec").is_empty());
+}

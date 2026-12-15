@@ -426,16 +426,18 @@ fn connected_repl_cli_evaluates_with_session_host_access() {
 fn manifest_location_and_server_reread_preserve_the_ceiling() {
     let mut session = OwnedSession::new(crate::testing::fixture_data().path(), Some(&[])).unwrap();
     let root = session.root().canonicalize().unwrap();
-    let entry = root.join("case.integration.test.scm");
+    let suite = root.join("$TERM #?%23");
+    fs::create_dir(&suite).unwrap();
+    let entry = suite.join("case.integration.test.scm");
     fs::write(&entry, "").unwrap();
     let loader = super::super::steel::Sources {
         entry,
         root: root.clone(),
     };
-    let path = root.join("plugin.kdl");
+    let path = suite.join("plugin.kdl");
     fs::copy(
         std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
-        root.join("peer"),
+        suite.join("peer"),
     )
     .unwrap();
     let source = "runner \"exec\"\ncommand \"./peer\" \"manifest-pane\" \"probe\"\n";
@@ -446,7 +448,29 @@ fn manifest_location_and_server_reread_preserve_the_ceiling() {
         .unwrap()));
     let url = url::Url::from_file_path(&path).unwrap().to_string();
     for target in ["./plugin.kdl", &url] {
-        assert_eq!(controller.location(target, &loader).unwrap(), url);
+        let location = controller.location(target, &loader).unwrap();
+        controller.grant(&location).unwrap();
+        let quoted = quote(&location);
+        let doc: kdl::KdlDocument = format!("LaunchPlugin {quoted} {{}}").parse().unwrap();
+        let Action::LaunchPlugin { plugin, .. } =
+            yinz_config::kdl::action::from_kdl((&doc.nodes()[0], &Default::default())).unwrap()
+        else {
+            panic!("expected LaunchPlugin")
+        };
+        let config = yinz_config::config::Config::from_kdl(
+            &format!("load_plugins clear-defaults=true {{ {quoted} {{}}; }}"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.background_plugins.len(), 1);
+        for request in [&plugin, config.background_plugins.first().unwrap()] {
+            let run = request.get_run_plugin().unwrap();
+            assert_eq!(
+                run.location,
+                yinz_types::input::layout::RunPluginLocation::File(path.clone())
+            );
+            assert_eq!(run.declared_path.as_ref(), Some(&path));
+        }
     }
     for target in [
         "./plugin.kdl?query",
@@ -457,13 +481,12 @@ fn manifest_location_and_server_reread_preserve_the_ceiling() {
     ] {
         assert!(controller.location(target, &loader).is_err(), "{target}");
     }
-    controller.grant(&url).unwrap();
     assert!(!root
         .join("cache")
         .join(session.child.id().to_string())
         .join("cache/permissions.kdl")
         .exists());
-    fs::rename(&path, root.join("real")).unwrap();
+    fs::rename(&path, suite.join("real")).unwrap();
     std::os::unix::fs::symlink("real", &path).unwrap();
     assert!(controller.location("./plugin.kdl", &loader).is_err());
     fs::remove_file(&path).unwrap();
@@ -482,7 +505,7 @@ fn manifest_location_and_server_reread_preserve_the_ceiling() {
         controller.collect(true).unwrap();
     }
     session.shutdown().unwrap();
-    assert!(!root.join("calls").exists());
+    assert!(!suite.join("calls").exists());
 }
 
 #[test]

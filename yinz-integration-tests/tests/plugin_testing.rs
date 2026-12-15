@@ -786,6 +786,39 @@ plugin_runners {{
         }
     }
     #[test]
+    fn literal_manifest_location_survives_launch_and_status() {
+        let mut f = Fixture::new(false);
+        let parent = f.root.parent().unwrap();
+        let literal = parent.join("$TERM");
+        let expanded = parent.join("xterm-256color");
+        fs::rename(&f.root, &literal).unwrap();
+        f.root = literal;
+        fs::create_dir(&expanded).unwrap();
+        fs::copy(f.root.join("peer"), expanded.join("peer")).unwrap();
+        fs::write(
+            expanded.join("plugin.kdl"),
+            "runner \"exec\"\ncommand \"./peer\" \"manifest-pane\" \"decoy\"\npane\n",
+        )
+        .unwrap();
+        let url = url::Url::from_file_path(f.root.join("plugin.kdl")).unwrap();
+        for target in ["./plugin.kdl", url.as_str()] {
+            let suite = SUITE
+                .replace("GRANTS", "")
+                .replace("./plugin.kdl", target)
+                .replace(
+                    "FINISH",
+                    &format!(
+                        r#"(assert-equal (hash-ref (car (hash-ref (test-session "status" "{target}") "plugins")) "location") "{url}")"#
+                    ),
+                );
+            fs::write(f.root.join("smoke.integration.test.scm"), suite).unwrap();
+            f.cli(&["--file", "$TERM/plugin.kdl"], "", true);
+            assert!(!expanded.join("calls").exists());
+            f.retired();
+        }
+    }
+
+    #[test]
     fn cli_real_key_and_assertion_cleanup() {
         for custom in [false, true] {
             let f = Fixture::new(custom);
