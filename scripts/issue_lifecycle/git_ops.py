@@ -546,8 +546,9 @@ def unfinished_operation(path):
     return None
 
 
-def clean(path):
-    changes = git(path, "status", "--porcelain", "--untracked-files=all")[1]
+def clean(path, *, optional_locks=True):
+    options = () if optional_locks else ("--no-optional-locks",)
+    changes = git(path, *options, "status", "--porcelain", "--untracked-files=all")[1]
     if changes:
         raise LifecycleError(f"Worktree is not clean: {path}\n{changes}")
     operation = unfinished_operation(path)

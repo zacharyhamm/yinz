@@ -1439,14 +1439,14 @@ if sys.argv[4:6] == ["item", "add"]:
             writer = mock.Mock(side_effect=AssertionError("launched an Agenda writer"))
             completion_ready = False
 
-            def finish_at_final_receipt(path):
+            def finish_at_final_receipt(path, **kwargs):
                 nonlocal completion_ready
                 if path == file:
                     completion_ready = True
                 if (path == records / "receipt.json" and (argv is not None or completion_ready)
                         and not bootstrap.read(self.agenda)["item"]["completed"]):
                     bootstrap.publish(self.agenda, status)
-                return identity(path)
+                return identity(path, **kwargs)
 
             def supervise(argv, *args, **kwargs):
                 if argv[0] == "agenda" and argv[4:6] in (["item", "add"], ["link", "add"], ["item", "done"]):
@@ -1553,6 +1553,131 @@ if sys.argv[4:6] == ["item", "add"]:
                         self.assertEqual(bootstrap.read(self.agenda)["item"], {**self.item, **change})
                         if operation == "complete":
                             self.assertEqual(bootstrap.read(completion)["status"], "pending")
+
+    def test_scoped_checkout_identity_survives_final_agenda_read(self):
+        with self.bootstrap_completion_fixture() as (guard, records, transaction):
+            attempt = transaction["attemptId"]
+            candidate = transaction["rebasedCommit"]
+            receipt_path = records / "receipt.json"
+            merged = bootstrap.read(receipt_path)
+            verified = {key: value for key, value in merged.items() if key != "mergedCommit"}
+            verified["status"] = "verified"
+            completion = records / "completion.json"
+            check_issue = guard.check_issue
+            request = {"attemptId": attempt}
+            operations = (
+                ("finalize", lambda: guard.receipt(attempt, finalize=True)),
+                ("follow-up add", lambda: guard.follow_up({**request, "argv": [
+                    "--workspace", "default", "--json", "item", "add", "Follow-up from #7: smoke", "--note", "note",
+                ]})),
+                ("follow-up link", lambda: guard.follow_up({**request, "argv": [
+                    "--workspace", "default", "--json", "link", "add", "7", "8", "--kind", "related",
+                ]})),
+                ("complete", lambda: guard.complete({**request,
+                    "outcome": {"outcomeMet": True, "summary": "landed"}, "stateDigest": "state",
+                })),
+            )
+
+            checkouts = (self.repo, Path(merged["worktree"]))
+            for checkout in checkouts:
+                self.git(checkout, "update-index", "--split-index")
+            for checkout in checkouts:
+                tracked = checkout / "base.txt"
+                for operation, call in operations:
+                    for edit in ("tracked bytes", "index flags"):
+                        with self.subTest(checkout=checkout.name, operation=operation, edit=edit):
+                            receipt = verified if operation == "finalize" else merged
+                            bootstrap.publish(receipt_path, receipt)
+                            completion.unlink(missing_ok=True)
+                            reads = 0
+
+                            def change_checkout(binding, *, allow_done=False):
+                                nonlocal reads
+                                status = check_issue(binding, allow_done=allow_done)
+                                if allow_done and (operation != "complete" or completion.exists()):
+                                    reads += 1
+                                    if reads == 2:
+                                        if edit == "tracked bytes":
+                                            tracked.write_text("edit\n")
+                                        else:
+                                            self.git(checkout, "update-index", "--assume-unchanged", tracked.name)
+                                return status
+
+                            try:
+                                with (
+                                    mock.patch.object(guard, "check_issue", side_effect=change_checkout),
+                                    mock.patch.object(
+                                        guard, "guarded_agenda", side_effect=AssertionError("launched an Agenda writer"),
+                                    ) as writer,
+                                ):
+                                    with self.assertRaisesRegex(git_ops.LifecycleError, "checkout or index changed in flight"):
+                                        call()
+                                    writer.assert_not_called()
+                                self.assertEqual(reads, 2)
+                                for path in checkouts:
+                                    self.assertEqual(self.git(path, "rev-parse", "HEAD"), candidate)
+                                self.assertEqual(bootstrap.read(receipt_path), receipt)
+                                self.assertEqual(bootstrap.read(self.agenda)["item"], self.item)
+                                if operation == "complete":
+                                    self.assertEqual(bootstrap.read(completion)["status"], "pending")
+                            finally:
+                                if edit == "index flags":
+                                    self.git(checkout, "update-index", "--no-assume-unchanged", tracked.name)
+                                else:
+                                    tracked.write_text("base\n")
+
+    def test_scoped_agenda_writer_rechecks_checkout_at_launch(self):
+        with self.bootstrap_completion_fixture() as (guard, _, transaction):
+            tracked = guard.repo / "base.txt"
+            guarded_agenda = guard.guarded_agenda
+            launch = mock.Mock(side_effect=AssertionError("launched an Agenda writer"))
+
+            def edit_before_launch(*args):
+                tracked.write_text("edit\n")
+                with mock.patch.object(subprocess, "Popen", launch):
+                    return guarded_agenda(*args)
+
+            with mock.patch.object(guard, "guarded_agenda", side_effect=edit_before_launch):
+                with self.assertRaisesRegex(git_ops.LifecycleError, "checkout or index changed in flight"):
+                    guard.follow_up({**transaction, "argv": [
+                        "--workspace", "default", "--json", "item", "add", "Follow-up from #7: smoke", "--note", "note",
+                    ]})
+            launch.assert_not_called()
+            self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), transaction["rebasedCommit"])
+
+    def test_scoped_done_confirmation_refuses_reopen_during_intent_read(self):
+        with self.bootstrap_completion_fixture() as (guard, records, transaction):
+            receipt = bootstrap.read(records / "receipt.json")
+            scope = {"attemptId": transaction["attemptId"], "candidate": receipt["mergedCommit"],
+                     "issueDigest": receipt["issueDigest"], "transition": "done", "payload": "state"}
+            request = {**scope, "challenge": "confirm"}
+            completion = records / "completion.json"
+            intent = {"attemptId": scope["attemptId"], "candidate": scope["candidate"],
+                      "bindingDigest": receipt["bindingDigest"], "stateDigest": scope["payload"],
+                      "outcome": {"outcomeMet": True, "summary": "landed"}, "status": "confirmed"}
+            bootstrap.publish(completion, intent)
+            bootstrap.publish(self.agenda, {"schema_version": 1, "item": {
+                **self.item, "status": "done", "completed": True,
+            }})
+            self.assertEqual(guard.confirmation(request), {"scope": bootstrap.digest(scope), "challenge": "confirm"})
+            for field in ("attemptId", "bindingDigest", "candidate", "stateDigest", "status"):
+                with self.subTest(field=field):
+                    bootstrap.publish(completion, {**intent, field: "unmatched"})
+                    with self.assertRaisesRegex(git_ops.LifecycleError, "Done state differs"):
+                        guard.confirmation(request)
+            bootstrap.publish(completion, intent)
+            read = bootstrap.read
+
+            def reopen_on_intent(path):
+                if path == completion:
+                    bootstrap.publish(self.agenda, {"schema_version": 1, "item": self.item})
+                return read(path)
+
+            with mock.patch.object(bootstrap, "read", side_effect=reopen_on_intent):
+                with self.assertRaisesRegex(git_ops.LifecycleError, "Done state differs"):
+                    guard.confirmation(request)
+            self.assertEqual(bootstrap.read(self.agenda)["item"], self.item)
+            self.assertEqual(bootstrap.read(completion), intent)
 
     def test_scoped_agenda_refuses_guard_changes_during_final_status_read(self):
         with self.bootstrap_completion_fixture() as (guard, records, transaction):
