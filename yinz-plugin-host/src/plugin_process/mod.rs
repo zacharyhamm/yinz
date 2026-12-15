@@ -1232,6 +1232,18 @@ pub(crate) fn dispatch(
     result
 }
 
+fn warn_slow_host_command(env: &PluginEnv, command_type: CommandType, elapsed: Duration) {
+    if elapsed >= Duration::from_secs(1) {
+        let tag = env
+            .manifest_attempt
+            .tag
+            .get()
+            .cloned()
+            .unwrap_or_else(|| format!("{} Steel", env.log_identity()).into());
+        log::warn!("{tag} host command {command_type} took {elapsed:?}");
+    }
+}
+
 fn dispatch_command(
     env: &mut PluginEnv,
     value: Value,
@@ -1282,13 +1294,7 @@ fn dispatch_command(
     #[cfg(test)]
     let _steel = crate::reply_verifier::command(env, command_type);
     let result = run_plugin_command(env, command);
-    let elapsed = started.elapsed();
-    if elapsed >= Duration::from_secs(1) {
-        log::warn!(
-            "{} Steel host command {command_type} took {elapsed:?}",
-            env.log_identity()
-        );
-    }
+    warn_slow_host_command(env, command_type, started.elapsed());
     match result.map_err(|error| {
         if error.is::<crate::response::GuestError>() {
             error

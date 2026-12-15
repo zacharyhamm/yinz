@@ -1217,6 +1217,28 @@ pub(crate) mod registry {
     }
 }
 
+#[test]
+fn slow_host_command_preserves_steel_wording_and_manifest_tag() {
+    capture_history();
+    let env = test_env();
+    let marker = env.log_identity();
+    let command = CommandType::RestartAgentPane;
+    warn_slow_host_command(&env, command, Duration::from_millis(999));
+    warn_slow_host_command(&env, command, Duration::from_secs(1));
+
+    let tag = log_tag(&marker, "fixture", Path::new("/tools/entry.data"));
+    env.manifest_attempt.tag.set(tag.into()).unwrap();
+    warn_slow_host_command(&env, command, Duration::from_secs(2));
+    let lines = HISTORY.0.lock().unwrap().clone();
+    assert_eq!(
+        lines,
+        [
+            format!("{marker} Steel host command {command} took 1s"),
+            format!("{marker} [fixture:/tools/entry.data] host command {command} took 2s"),
+        ]
+    );
+}
+
 struct History(Mutex<Vec<String>>);
 static HISTORY: History = History(Mutex::new(Vec::new()));
 impl log::Log for History {
