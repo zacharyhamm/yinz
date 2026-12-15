@@ -307,7 +307,7 @@ fn read_selection<T>(
         pinned_root: pinned_root.map(Path::to_owned),
         cause,
     };
-    let binding = bind(selected, pinned_root).map_err(&error)?;
+    let binding = bind(selected, pinned_root).map_err(error)?;
     let operands = &binding.initial().operands;
     let disk;
     let text = if let Some(text) = source {
@@ -339,7 +339,7 @@ fn read_selection<T>(
                 .map(|path| Declaration::agent_provider(selected, path)),
         ];
         for declaration in declarations.into_iter().flatten() {
-            match validate(&binding, declaration, manifest.build.is_some()).map_err(&error)? {
+            match validate(&binding, declaration, manifest.build.is_some()).map_err(error)? {
                 Validated::Provider(expected) => {
                     validation.provider = Some((declaration, expected))
                 },
@@ -349,8 +349,8 @@ fn read_selection<T>(
         }
     }
 
-    let extra = after_validation(&binding, validation).map_err(&error)?;
-    let (manifest_dir, containment_root) = confirm(binding).map_err(&error)?;
+    let extra = after_validation(&binding, validation).map_err(error)?;
+    let (manifest_dir, containment_root) = confirm(binding).map_err(error)?;
     Ok((
         ManifestFile {
             manifest,
@@ -412,14 +412,14 @@ impl ManifestFile {
             pinned_root: self.pinned_root.clone(),
             cause,
         };
-        let binding = bind(&self.selected, self.pinned_root.as_deref()).map_err(&error)?;
+        let binding = bind(&self.selected, self.pinned_root.as_deref()).map_err(error)?;
         validate(
             &binding,
             Declaration::pre_build_launch(&self.selected, &self.manifest).existing_only(),
             false,
         )
-        .map_err(&error)?;
-        let (parent, root) = confirm(binding).map_err(&error)?;
+        .map_err(error)?;
+        let (parent, root) = confirm(binding).map_err(error)?;
         if parent != self.manifest_dir || root != self.containment_root {
             return Err(error(Cause::Invalid(
                 "manifest directories changed before launch",
