@@ -1787,6 +1787,9 @@ fn check_worker_stop(reload_git: bool) {
         });
         executor.before_load(id, move || queued.send(()).unwrap());
         test.bridge.reload_plugin_with_id(id).unwrap();
+        // The plugin loop dispatches the replacement after Git selection,
+        // even when the manifest has no build command.
+        pump_build(&mut test, false);
         ready.recv_timeout(rv::default_timeout()).unwrap();
         let replacement = test.bridge.cancel_tokens[&id].clone();
         test.bridge.unload_plugin(id).unwrap();
