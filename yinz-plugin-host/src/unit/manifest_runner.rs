@@ -1961,9 +1961,8 @@ fn check_worker_shutdown(before_entry: bool) {
 
 #[test]
 fn manifest_worker_terminal_failures_are_local() {
-    let logs = description::capture();
+    capture_history();
     for job in ["init", "crash", "fail", "exit", "busy-exit", "traffic"] {
-        logs.lock().unwrap().clear();
         let (mode, roster) = if job == "init" {
             ("workers-init-error", "workers \"first\"")
         } else {
@@ -2010,14 +2009,22 @@ fn manifest_worker_terminal_failures_are_local() {
             }
         }
         failure(&test, id, "first");
-        assert_eq!(
-            logs.lock()
-                .unwrap()
-                .iter()
-                .filter(|l| l.contains("Plugin worker first failed"))
-                .count(),
-            1
-        );
+        let path = root.join("plugin.kdl");
+        let log = history(&path);
+        let mut failures = log
+            .lines()
+            .filter(|line| line.contains("Plugin worker first failed"));
+        let failure = failures.next().unwrap_or_else(|| panic!("{log}"));
+        assert!(failures.next().is_none(), "{log}");
+        if job == "exit" {
+            assert!(
+                failure.contains(&format!(
+                    "[exec:{}] Plugin worker first failed",
+                    path.display()
+                )) && failure.contains("runner exited with exit status: 28"),
+                "{failure}"
+            );
+        }
         assert!(!workers.contains(g));
         assert_eq!(bytes.load(Ordering::Relaxed), 0);
         assert!(workers
@@ -2453,6 +2460,36 @@ fn manifest_runner_peer_rejection_preserves_primary() {
         }
         assert_eq!(failure.matches("[plugin-source:").count(), 1);
     }
+}
+
+#[test]
+fn manifest_runner_attachment_missing_render_has_one_source() {
+    capture_history();
+    let (_dir, root) = fixture("pane", "pane");
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    write(&root, "no-render", "pane");
+    test.bridge.add_client(ClientId::new(2)).unwrap();
+    test.finish_reload(id);
+
+    let current = status(&mut test, id);
+    assert_running(&current);
+    assert_eq!(current.clients, [ClientId::new(1)]);
+    let path = root.join("plugin.kdl");
+    let log = history(&path);
+    let mut failures = log.lines().filter(|line| line.contains("peer client"));
+    let failure = failures.next().unwrap_or_else(|| panic!("{log}"));
+    assert!(failures.next().is_none(), "{log}");
+    assert_eq!(failure.matches("[plugin-source:").count(), 1, "{failure}");
+    assert!(
+        failure.contains(&format!("[exec:{}] plugin {id}", path.display())),
+        "{failure}"
+    );
+    assert!(
+        failure.contains("peer client 2 failed")
+            && failure.contains("runner script 2 lacks capability render"),
+        "{failure}"
+    );
 }
 
 #[test]

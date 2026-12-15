@@ -194,11 +194,11 @@ impl Client {
         );
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            self.0
-                .process
-                .0
-                .status()
-                .map_err(|error| anyhow!("runner status: {error:?}"))
+            use yinz_plugin_protocol::exchange::AttachedError;
+            self.0.process.0.status().map_err(|error| match error {
+                AttachedError::Exited(status) => RunnerExit::Status(status).into(),
+                other => anyhow!("runner status: {other:?}"),
+            })
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         bail!("runner supervision unavailable")

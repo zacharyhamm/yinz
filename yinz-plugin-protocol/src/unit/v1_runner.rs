@@ -1122,7 +1122,7 @@ fn manifest(
         if exit {
             output.flush()?;
             if gate(&format!("exit-{}", init.plugin.generation))? == b'x' {
-                return Ok(());
+                std::process::exit(28);
             }
         }
     }

@@ -547,10 +547,10 @@ impl PluginProcess {
         let runtime = runtime?;
         env.runner = runtime.ready().cloned();
         for capability in required {
-            env.require_capability(capability)?;
+            env.require_startup_capability(capability)?;
         }
         if worker.is_some() {
-            env.require_capability("workers")?;
+            env.require_startup_capability("workers")?;
             // Admission ends at Ready. Initialization and binding can proceed independently.
             if let Some(sender) = startup.as_ref() {
                 sender

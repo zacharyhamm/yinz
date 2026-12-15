@@ -1100,6 +1100,19 @@ pub struct PluginEnv {
 }
 
 impl PluginEnv {
+    pub(crate) fn require_startup_capability(&self, cap: &str) -> Result<()> {
+        // Manifest startup failures are published with the attempt's full source tag.
+        // Runtime callers such as directed pipes still need their own source context.
+        if self.manifest_attempt.tag.get().is_some()
+            && let Some(ready) = &self.runner
+        {
+            return ready
+                .require(cap)
+                .with_context(|| format!("plugin {}", self.plugin_id));
+        }
+        self.require_capability(cap)
+    }
+
     pub(crate) fn require_capability(&self, cap: &str) -> Result<()> {
         if let Some(ready) = &self.runner {
             ready

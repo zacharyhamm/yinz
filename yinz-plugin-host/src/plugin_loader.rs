@@ -405,13 +405,13 @@ impl PluginLoader {
             }
             let workers_started = (|| -> Result<()> {
                 if process.env().surface != Surface::Headless {
-                    process.env().require_capability("render")?;
+                    process.env().require_startup_capability("render")?;
                     #[cfg(test)]
                     crate::plugin_process::preparation_observation::capability(&process, "render");
                 }
                 let names = self.runner.worker_names(prepared, &mut process)?;
                 if !names.is_empty() {
-                    process.env().require_capability("workers")?;
+                    process.env().require_startup_capability("workers")?;
                     #[cfg(test)]
                     crate::plugin_process::preparation_observation::capability(&process, "workers");
                 }
