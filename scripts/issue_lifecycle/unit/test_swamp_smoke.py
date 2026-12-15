@@ -1137,11 +1137,11 @@ raise SystemExit(result.returncode)
 
         def interrupt_finalization():
             self.adapter_path_for_fixture(
-                "                publish(path, receipt)\n",
-                f"                if not Path({str(once)!r}).exists():\n"
-                f"                    Path({str(once)!r}).touch()\n"
-                '                    raise git.LifecycleError("fixture interrupted final receipt")\n'
-                "                publish(path, receipt)\n",
+                "            publish(path, receipt)\n",
+                f"            if not Path({str(once)!r}).exists():\n"
+                f"                Path({str(once)!r}).touch()\n"
+                '                raise git.LifecycleError("fixture interrupted final receipt")\n'
+                "            publish(path, receipt)\n",
             )
 
         worktree, _, _, seen = self.scoped_fixture(instrument=interrupt_finalization)

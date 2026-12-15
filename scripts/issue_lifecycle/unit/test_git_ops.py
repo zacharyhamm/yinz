@@ -1341,6 +1341,164 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
             ):
                 yield guard, request, worktree
 
+    @contextmanager
+    def bootstrap_completion_fixture(self):
+        with self.bootstrap_fixture() as (guard, request, worktree):
+            guard.reserve(request)
+            attempt = request["attemptId"]
+            records, proof = guard.entry(attempt)
+            binding = proof["binding"]
+            base = self.git(self.repo, "rev-parse", "HEAD")
+            # Stand in for a witnessed landing without moving the main ref.
+            self.git(worktree, "reset", "--hard", base)
+            tree = self.git(self.repo, "rev-parse", "HEAD^{tree}")
+            transaction = {"attemptId": attempt, "baseCommit": base, "rebasedCommit": base,
+                           "bindingDigest": bootstrap.digest(binding)}
+            log = records / "checks/fixture.log"
+            log.parent.mkdir()
+            log.write_text(base + "\n")
+            check = {"id": "fixture", "exitCode": 0, "argv": binding["checks"][0]["command"],
+                     "cwd": str(worktree), "log": str(log), "logDigest": bootstrap.file_digest(log), **transaction}
+            bootstrap.publish(log.with_suffix(".json"), check)
+            receipt = {
+                **transaction, "tree": tree, "checks": [check], "status": "merged", "mergedCommit": base,
+                "bootstrapPin": guard.pin["digest"], "originalCommit": binding["expectedHead"],
+                "issueKey": binding["issueKey"], "issueDigest": binding["issueDigest"],
+                "worktree": str(worktree), "branch": binding["expectedBranch"],
+                "ci": {"status": "skipped", "command": git_ops.CI_COMMAND, "request": guard.pin["waiver"]},
+            }
+            bootstrap.publish(records / "entry.json", {**proof, "spent": True})
+            bootstrap.publish(records / "receipt.json", receipt)
+            guard.inspect_checkpoint(records, transaction, binding, receipt)
+            for phase in ("prepared", "committed"):
+                bootstrap.publish(records / f"journal/{phase}.json", transaction)
+            device = bootstrap.platform(self.repo, guard.common, worktree)
+            bootstrap.publish(records / "checkout.json",
+                              {**transaction, "tree": tree, "filesystem": device, "syncfs": "completed"})
+            with mock.patch.object(bootstrap, "verify_pin", return_value=guard.pin):
+                self.assertEqual(guard.receipt(attempt), receipt)
+                yield guard, records, transaction
+
+    def test_scoped_agenda_reaps_writer_on_lost_owner(self):
+        with self.bootstrap_completion_fixture() as (guard, _, transaction):
+            owners = guard.directory / "worktree-owners.json"
+            tagged = bootstrap.read(owners)["owners"]
+            unrelated = {"issueKey": "default/8", "worktree": str(self.root / "other"), "branch": "other"}
+            started = self.root / "agenda-writer"
+            applied = self.root / "agenda-applied"
+            original = (self.bin / "agenda").read_text().split("\n", 1)[1]
+            self.stub("agenda", f'''import os, signal, sys
+from pathlib import Path
+if sys.argv[4:6] == ["item", "add"]:
+    signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGUSR1}})
+    marker = Path({str(started)!r})
+    pending = marker.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()))
+    pending.rename(marker)
+    signal.sigwait({{signal.SIGUSR1}})
+    Path({str(applied)!r}).touch()
+    print("{{}}")
+    sys.exit(0)
+''' + original)
+            run = supervision.run
+            owner_removed = False
+
+            def supervise(*args, validate, **kwargs):
+                def validate_during_write():
+                    nonlocal owner_removed
+                    validate()
+                    if started.exists() and not owner_removed:
+                        bootstrap.publish(owners, {"owners": tagged + [unrelated]})
+                        validate()
+                        bootstrap.publish(owners, {"owners": [unrelated]})
+                        owner_removed = True
+                        validate()
+                        os.kill(int(started.read_text()), signal.SIGUSR1)
+
+                return run(*args, validate=validate_during_write, **{**kwargs, "timeout": 5})
+
+            with mock.patch.object(supervision, "run", side_effect=supervise):
+                with self.assertRaisesRegex(git_ops.LifecycleError, "worktree owner changed"):
+                    guard.follow_up({**transaction, "argv": [
+                        "--workspace", "default", "--json", "item", "add", "Follow-up from #7: smoke", "--note", "note",
+                    ]})
+            self.assertTrue(owner_removed)
+            self.assertFalse(Path(f"/proc/{started.read_text()}").exists())
+            self.assertFalse(applied.exists())
+            with self.assertRaisesRegex(git_ops.LifecycleError, "displaced bootstrap reservation"):
+                guard.receipt(transaction["attemptId"])
+
+    def test_scoped_agenda_uses_final_status_read(self):
+        with self.bootstrap_completion_fixture() as (guard, records, transaction):
+            status = {"schema_version": 1, "item": {**self.item, "status": "done", "completed": True}}
+            prefix = ["--workspace", "default", "--json"]
+            complete = {**transaction, "outcome": {"outcomeMet": True, "summary": "landed"}, "stateDigest": "state"}
+            file = records / "completion.json"
+            identity = bootstrap.record_identity
+            run = supervision.run
+            writer = mock.Mock(side_effect=AssertionError("launched an Agenda writer"))
+
+            def finish_at_final_receipt(path):
+                if path == records / "receipt.json" and not bootstrap.read(self.agenda)["item"]["completed"]:
+                    bootstrap.publish(self.agenda, status)
+                return identity(path)
+
+            def supervise(argv, *args, **kwargs):
+                if argv[0] == "agenda" and argv[4:6] in (["item", "add"], ["link", "add"], ["item", "done"]):
+                    return writer(argv)
+                return run(argv, *args, **kwargs)
+
+            cases = [
+                ("add", None, ["item", "add", "Follow-up from #7: smoke", "--note", "note"]),
+                ("link", None, ["link", "add", "7", "8", "--kind", "related"]),
+                ("fresh done", None, None),
+                ("replayed done", "stopped", None),
+            ]
+            for case, saved, argv in cases:
+                with self.subTest(case=case):
+                    file.unlink(missing_ok=True)
+                    bootstrap.publish(self.agenda, {"schema_version": 1, "item": self.item})
+                    if saved:
+                        bootstrap.publish(file, {"attemptId": transaction["attemptId"],
+                                                 "bindingDigest": transaction["bindingDigest"],
+                                                 "candidate": transaction["rebasedCommit"], "status": saved,
+                                                 "outcome": complete["outcome"], "stateDigest": complete["stateDigest"]})
+                    with mock.patch.object(bootstrap, "record_identity", side_effect=finish_at_final_receipt), (
+                        mock.patch.object(supervision, "run", side_effect=supervise)
+                    ):
+                        if saved:
+                            other_outcome = {"outcomeMet": True, "summary": "recomputed after replay"}
+                            self.assertEqual(guard.complete({**complete, "outcome": other_outcome, "stateDigest": "retry"}), {
+                                "outcome": complete["outcome"], "stateDigest": complete["stateDigest"],
+                            })
+                            self.assertEqual(bootstrap.read(file)["status"], "confirmed")
+                        else:
+                            with self.assertRaisesRegex(git_ops.LifecycleError, "already done|without an admitted writer"):
+                                if argv:
+                                    guard.follow_up({**transaction, "argv": prefix + argv})
+                                else:
+                                    guard.complete(complete)
+                            if argv is None:
+                                self.assertEqual(bootstrap.read(file)["status"], "pending")
+                        writer.assert_not_called()
+
+            def finish_pending_item(argv, *args, **kwargs):
+                if argv[0] != "agenda" or argv[4:6] != ["item", "done"]:
+                    return run(argv, *args, **kwargs)
+                self.assertEqual(bootstrap.read(file)["status"], "running")
+                kwargs["validate"]()
+                bootstrap.publish(self.agenda, status)
+                response = {"items": [status["item"]], "completion": {"created_items": []}}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(response).encode(), b"")
+
+            file.unlink()
+            bootstrap.publish(self.agenda, {"schema_version": 1, "item": self.item})
+            with mock.patch.object(supervision, "run", side_effect=finish_pending_item):
+                self.assertEqual(guard.complete(complete), {
+                    "outcome": complete["outcome"], "stateDigest": complete["stateDigest"],
+                })
+            self.assertEqual(bootstrap.read(file)["status"], "confirmed")
+
     def test_scoped_bootstrap_exact_ref_and_existing_hooks(self):
         with self.bootstrap_fixture() as (guard, request, worktree):
             hooks = self.root / "effective-hooks"

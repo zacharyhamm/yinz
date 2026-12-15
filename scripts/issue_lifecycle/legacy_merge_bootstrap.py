@@ -522,6 +522,10 @@ class Guard:
         owners = git.read_owners(self.directory)
         return [owner for owner in owners if owner["issueKey"] == self.key and "bootstrapAttemptId" in owner]
 
+    def owns_entry(self, binding):
+        return self.owner() == [{"issueKey": self.key, "worktree": binding["worktree"],
+                                 "branch": binding["expectedBranch"], "bootstrapAttemptId": binding["attemptId"]}]
+
     def attempt_directory(self, attempt):
         path = git.attempt_path(self.directory, {"attemptId": attempt}, create=False)
         return self.directory / "bootstrap" / path.stem
@@ -588,10 +592,8 @@ class Guard:
         records = self.attempt_directory(attempt)
         proof = read(records / "entry.json")
         binding = proof["binding"]
-        owner = {"issueKey": self.key, "worktree": binding["worktree"],
-                 "branch": binding["expectedBranch"], "bootstrapAttemptId": attempt}
         marker = git.attempt_path(self.directory, binding, create=False)
-        require(self.owner() == [owner] and binding["attemptId"] == attempt and binding["modelId"] == self.model
+        require(self.owns_entry(binding) and binding["attemptId"] == attempt and binding["modelId"] == self.model
                 and binding["pin"] == self.pin["digest"] and read(marker) ==
                 {"status": "bootstrap", "attemptId": attempt, "issueKey": self.key}
                 and type(proof["spent"]) is bool, "Incomplete or displaced bootstrap reservation")
@@ -834,7 +836,11 @@ class Guard:
                 diagnostics.flush()
                 os.fsync(diagnostics.fileno())
 
-    def receipt(self, attempt, *, finalize=False, watched=None):
+    def receipt(self, attempt, *, finalize=False):
+        receipt, _ = self.receipt_with_issue_status(attempt, finalize=finalize)
+        return receipt
+
+    def receipt_with_issue_status(self, attempt, *, finalize=False, watched=None):
         self.merge_lock()
         self.check_pin()
         records, proof = self.entry(attempt)
@@ -842,7 +848,7 @@ class Guard:
         path = records / "receipt.json"
         if not proof["spent"]:
             require(not path.exists() and not (records / "journal").exists(), "Conflicting unspent bootstrap evidence")
-            return {"status": "unspent", "attemptId": attempt}
+            return {"status": "unspent", "attemptId": attempt}, None
         if watched is not None:
             # Capture before validating so a replacement cannot become the writer's baseline.
             paths = [records / name for name in (
@@ -892,20 +898,20 @@ class Guard:
         device = platform(self.repo, self.common, Path(binding["worktree"]))
         require(read(records / "checkout.json") == {**transaction, "tree": receipt["tree"], "filesystem": device,
                                                    "syncfs": "completed"}, "Missing or conflicting Git durability witness")
-        self.check_issue(binding, allow_done=True)
         main = direct_main(self.repo)
         issue_view(self.repo, Path(binding["worktree"]), binding["expectedBranch"], candidate)
         exact_checkout(self.repo, main)
         if receipt["status"] == "verified":
             require(main == candidate, "Verified-only bootstrap requires main at the exact candidate")
-            if finalize:
-                receipt.update(status="merged", mergedCommit=candidate, mergedAt=git.now())
-                publish(path, receipt)
         else:
             require(receipt["mergedCommit"] == candidate and raw_git(
                 self.repo, "merge-base", "--is-ancestor", candidate, main, check=False).returncode == 0,
                 "Bootstrapped candidate is no longer contained in main")
-        return receipt
+        already_done = self.check_issue(binding, allow_done=True)
+        if receipt["status"] == "verified" and finalize:
+            receipt.update(status="merged", mergedCommit=candidate, mergedAt=git.now())
+            publish(path, receipt)
+        return receipt, already_done
 
     def confirmation(self, request):
         receipt = self.receipt(request["attemptId"])
@@ -923,14 +929,11 @@ class Guard:
         git.check_cancelled()
         return {"challenge": request["challenge"], "scope": digest(scope)}
 
-    def guarded_agenda(self, attempt, argv, extra=()):
-        watched = {path: record_identity(path) for path in extra}
-        require(self.receipt(attempt, watched=watched)["status"] == "merged",
-                "Agenda operation requires a finalized bootstrap")
-
+    def guarded_agenda(self, binding, argv, watched):
         def validate_writer():
             git.check_cancelled()
             require(verify_pin(self.manifest) == self.pin, "Bootstrap completion pin changed")
+            require(self.owns_entry(binding), "Bootstrap completion worktree owner changed in flight")
             for path, expected in watched.items():
                 require(record_identity(path) == expected, f"Bootstrap completion evidence changed in flight: {path}")
 
@@ -954,23 +957,26 @@ class Guard:
                 and args[-2:] == ["--kind", "related"])
         )
         require(allowed, "Unexpected bootstrap follow-up operation")
-        require(not self.check_issue(binding, allow_done=True) or read_only,
-                "Bootstrapped Agenda item is already done")
-        result = self.guarded_agenda(attempt, args)
+        watched = {}
+        receipt, already_done = self.receipt_with_issue_status(attempt, watched=watched)
+        require(receipt["status"] == "merged" and receipt["bindingDigest"] == digest(binding),
+                "Agenda operation requires a matching finalized bootstrap")
+        require(not already_done or read_only, "Bootstrapped Agenda item is already done")
+        result = self.guarded_agenda(binding, args, watched)
         require(result.returncode == 0, result.stderr.decode(errors="replace") or "Agenda follow-up failed")
         return json.loads(result.stdout)
 
     def complete(self, request):
         attempt = request["attemptId"]
-        receipt = self.receipt(attempt)
+        receipt, already_done = self.receipt_with_issue_status(attempt)
         require(receipt["status"] == "merged", "Bootstrap completion requires a finalized receipt")
         records, proof = self.entry(attempt)
         binding = proof["binding"]
+        require(receipt["bindingDigest"] == digest(binding), "Bootstrap completion entry changed")
         file = records / "completion.json"
         intent = {"attemptId": attempt, "bindingDigest": digest(binding), "candidate": receipt["mergedCommit"],
                   "outcome": request["outcome"], "stateDigest": request["stateDigest"], "status": "pending"}
         current = read(file) if file.exists() else None
-        already_done = self.check_issue(binding, allow_done=True)
         if current is None:
             require(not already_done, "Agenda is done without matching bootstrap completion intent")
             publish(file, intent, new=True)
@@ -978,16 +984,23 @@ class Guard:
             require(all(current[key] == intent[key] for key in ("attemptId", "bindingDigest", "candidate")),
                     "Bootstrap completion intent changed")
             intent = current
-        if already_done:
+        if not already_done and intent["status"] in ("pending", "stopped"):
+            self.check_issue(binding)
+        watched = {file: record_identity(file)}
+        final_receipt, done_at_write = self.receipt_with_issue_status(attempt, watched=watched)
+        require(final_receipt == receipt and read(file) == intent and record_identity(file) == watched[file],
+                "Bootstrap completion evidence changed before Agenda launch")
+        require(not already_done or done_at_write, "Agenda completion changed during validation")
+        if done_at_write:
             require(intent["status"] in ("running", "stopped", "confirmed"), "Agenda is done without an admitted writer")
         else:
             require(intent["status"] in ("pending", "stopped"), "Earlier Agenda writer may still have applied completion")
-            self.check_issue(binding)
             publish(file, {**intent, "status": "running"})
             try:
+                watched[file] = record_identity(file)
                 result = self.guarded_agenda(
-                    attempt, ["--workspace", binding["agendaWorkspace"], "--json", "item", "done",
-                              str(binding["agendaItemId"])], extra=(file,),
+                    binding, ["--workspace", binding["agendaWorkspace"], "--json", "item", "done",
+                              str(binding["agendaItemId"])], watched,
                 )
             except BaseException:
                 publish(file, {**intent, "status": "stopped"})
@@ -999,8 +1012,8 @@ class Guard:
             require(len(items) == 1 and items[0]["id"] == binding["agendaItemId"] and items[0]["status"] == "done"
                     and items[0]["completed"] is True and response["completion"]["created_items"] == []
                     and response["completion"].get("created", 0) == 0, "Invalid Agenda completion response")
-            require(self.check_issue(binding, allow_done=True), "Agenda completion readback failed")
-        self.receipt(attempt)
+            _, completed = self.receipt_with_issue_status(attempt)
+            require(completed, "Agenda completion readback failed")
         publish(file, {**intent, "status": "confirmed"})
         return {"outcome": intent["outcome"], "stateDigest": intent["stateDigest"]}
 
