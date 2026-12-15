@@ -3258,6 +3258,144 @@ fn joining_key(test: &mut TestBridge, id: PluginId, client: u32, ch: char) {
 }
 
 #[test]
+fn manifest_build_late_peer_replay_on_launch_and_replacement() {
+    for reload in [false, true] {
+        let (_dir, root) = fixture("pipe", "pane\npermissions \"ReadApplicationState\"");
+        let mut test = TestBridge::new();
+        let prior = reload.then(|| start(&mut test, run(&root)));
+        fs::write(root.join("source"), "staged").unwrap();
+        compiler(&root, &COMPILE.replace("manifest-pane", "manifest-pipe"));
+        let ready = Watched::new((0, 0));
+        let barrier = ready.clone();
+        let _probe = source::observe(&root.join("plugin.kdl"), move |_, phase| {
+            if matches!(phase, source::Phase::Ready(_)) {
+                barrier.lock().0 += 1;
+                barrier.wait_until("release peer", rv::default_timeout(), |s| {
+                    (s.1 >= s.0).then_some(())
+                });
+            }
+        });
+        let id = if let Some(id) = prior {
+            test.bridge.reload_plugin_with_id(id).unwrap();
+            id
+        } else {
+            test.connect(&[ClientId::new(1), ClientId::new(2)]);
+            queue_build(&mut test, run(&root))
+        };
+        pump_build(&mut test, false);
+        ready.wait_until("primary ready", rv::default_timeout(), |s| {
+            (s.0 == 1).then_some(())
+        });
+        test.pipe(id, "before");
+        if reload {
+            // This client will be included in the replacement's peer snapshot.
+            test.bridge.add_client(ClientId::new(2)).unwrap();
+        }
+        joining_key(&mut test, id, 2, 'b');
+        joining_pipe(&mut test, id, 2, "peer");
+        ready.lock().1 = 1;
+        ready.wait_until("second peer ready", rv::default_timeout(), |s| {
+            (s.0 == 2).then_some(())
+        });
+        test.bridge.add_client(ClientId::new(3)).unwrap();
+        joining_key(&mut test, id, 3, 'c');
+        joining_pipe(&mut test, id, 3, "late");
+        test.bridge.add_client(ClientId::new(4)).unwrap();
+        joining_pipe(&mut test, id, 4, "cancelled");
+        test.bridge.remove_client(ClientId::new(4));
+        assert_eq!(test.pipe_failures(), ["cancelled"]);
+        joining_key(&mut test, id, 1, 'a');
+        test.pipe(id, "all");
+        fs::write(root.join("source"), "fresh").unwrap();
+        ready.lock().1 = 3;
+
+        // Drive both loads in bus order. Draining the bus for acknowledgements
+        // between them could discard the fresh attachment's ManifestPrepared.
+        let bus = test.receiver::<PluginInstruction>();
+        let deadline = Instant::now() + rv::default_timeout();
+        let mut acknowledgements = vec![];
+        for first in [true, false] {
+            let mut applied = false;
+            loop {
+                match bus
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                    .0
+                {
+                    PluginInstruction::ApplyCachedEvents {
+                        load_id,
+                        plugin_ids,
+                        done_receiving_permissions,
+                    } => {
+                        assert_eq!(plugin_ids, [id]);
+                        test.bridge
+                            .apply_cached_events_for_load(
+                                load_id,
+                                plugin_ids,
+                                done_receiving_permissions,
+                                tokio::sync::mpsc::channel(1).0,
+                            )
+                            .unwrap();
+                        applied = true;
+                    },
+                    PluginInstruction::ManifestReleased(ticket) => {
+                        assert!(applied);
+                        test.bridge.manifest_released(ticket);
+                        break;
+                    },
+                    PluginInstruction::ManifestPrepared(ticket) => {
+                        test.bridge.manifest_prepared(ticket).unwrap()
+                    },
+                    PluginInstruction::PipeCompleted(completion) => {
+                        for (name, result) in test.bridge.update_cli_pipe_state(vec![completion]) {
+                            result.unwrap();
+                            acknowledgements.push(name);
+                        }
+                    },
+                    PluginInstruction::PluginFailed { error, .. } => panic!("{error}"),
+                    _ => {},
+                }
+            }
+            if first {
+                assert!(test.bridge.pending_pipes.has_recipient(id));
+                joining_key(&mut test, id, 3, 'd');
+            }
+        }
+        test.settle(id);
+        acknowledgements.extend(test.pipe_acknowledgements());
+        acknowledgements.sort();
+        assert_eq!(acknowledgements, ["all", "before", "late", "peer"]);
+        assert!(!test.bridge.pending_pipes.has_recipient(id));
+        assert!(test.bridge.attaching.is_empty());
+        let frames = frames_by_client(&mut test, id);
+        for (client, label) in [(1, "staged"), (2, "staged"), (3, "fresh")] {
+            assert!(
+                frames.contains(&(ClientId::new(client), format!("size {label} edited"))),
+                "{frames:?}"
+            );
+        }
+        let log = calls(&root);
+        let delivered: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("Key") || *l == "pipe")
+            .collect();
+        // Each client receives the broadcast once. The late client's queue
+        // spans both sides of the first release and preserves callback order.
+        assert_eq!(delivered.len(), 11, "{log}");
+        assert!(
+            delivered[7].contains("\"c\"")
+                && delivered[8..10] == ["pipe", "pipe"]
+                && delivered[10].contains("\"d\""),
+            "{log}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("builds")).unwrap(),
+            "built\nbuilt\n"
+        );
+    }
+}
+
+#[test]
 fn manifest_build_join_during_live_reload() {
     for fail in [false, true] {
         let (_dir, root) = fixture("pipe", "pane\npermissions \"ReadApplicationState\"");

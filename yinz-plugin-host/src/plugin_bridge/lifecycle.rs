@@ -1059,6 +1059,15 @@ impl PluginBridge {
                     .non_fatal();
             }
             drop(panes);
+            // A failed launch has no peer replay to consume joining clients' tickets.
+            self.attaching.retain(|&(id, _), cache| {
+                if id != plugin_id {
+                    return true;
+                }
+                self.pending_pipes
+                    .reject_cached(id, Some(cache.ticket), &error);
+                false
+            });
             self.pending_pipes.reject_cached(plugin_id, load_id, &error);
         }
         self.cancel_plugin_picks(plugin_id);
@@ -1287,26 +1296,9 @@ impl PluginBridge {
         let plugin_executor = self.plugin_executor.clone();
 
         let load_id = self.begin_plugin_load(plugin_id);
-        let cache = self
-            .cached_events_for_pending_plugins
+        self.cached_events_for_pending_plugins
             .entry(plugin_id)
             .or_default();
-        self.attaching.retain(|&(id, _), joining| {
-            if id != plugin_id {
-                return true;
-            }
-            // A failed replacement rejects requests by the new load id.
-            for mut message in joining.messages.drain(..) {
-                if let EventOrPipeMessage::PipeMessage(_, _, Some(request), route) = &mut message {
-                    self.pending_pipes.cache(*request, id, load_id);
-                    self.pending_pipes
-                        .finish_cached(*request, id, route.load, Ok(()));
-                    route.load = load_id;
-                }
-                cache.push(message);
-            }
-            false
-        });
         // Only this reload's declaration decides the plugin's pane from now on.
         self.panes.lock().unwrap().reload(plugin_id, load_id);
         let loading_context = LoadingContext::new(
@@ -1645,14 +1637,27 @@ impl PluginBridge {
     }
 
     fn prepare_attachment(&mut self, plugin_id: PluginId, client_id: ClientId) {
-        if !self.client_is_connected(&client_id)
-            || self
-                .plugin_map
-                .lock()
-                .unwrap()
-                .contains(plugin_id, client_id)
+        if !self.client_is_connected(&client_id) {
+            self.discard_attachment(
+                plugin_id,
+                client_id,
+                "Client disconnected before pipe delivery",
+            );
+            return;
+        }
+        if self
+            .plugin_map
+            .lock()
+            .unwrap()
+            .contains(plugin_id, client_id)
         {
-            self.discard_attachment(plugin_id, client_id, "Attachment no longer needed");
+            // A staged peer may still be waiting for permission-gated replay.
+            if !self
+                .cached_events_for_pending_plugins
+                .contains_key(&plugin_id)
+            {
+                self.discard_attachment(plugin_id, client_id, "Attachment no longer needed");
+            }
             return;
         }
         if self.defer_attachment(plugin_id, client_id) {

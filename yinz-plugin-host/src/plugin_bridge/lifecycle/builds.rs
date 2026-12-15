@@ -54,7 +54,6 @@ struct Pending {
 struct Handoff {
     id: PluginId,
     path: PathBuf,
-    attachment: bool,
 }
 
 #[derive(Default)]
@@ -145,6 +144,10 @@ impl PluginBridge {
             self.next_load_id += 1;
             AttachmentCache {
                 ticket: self.next_load_id,
+                global_prefix: self
+                    .cached_events_for_pending_plugins
+                    .get(&id)
+                    .map_or(0, Vec::len),
                 messages: Vec::new(),
             }
         });
@@ -154,19 +157,9 @@ impl PluginBridge {
         if !self.builds.busy(id) {
             return false;
         }
-        // Live reloads have no replacement cache until retirement. A failed
-        // build leaves the client waiting for its own attachment instead.
-        if self.builds.pending.values().any(|p| {
-            p.attempt.id == id
-                && matches!(p.attempt.purpose, Purpose::Attach(_) | Purpose::Reload(_))
-        }) || self
-            .builds
-            .handoffs
-            .values()
-            .any(|h| h.id == id && h.attachment)
-        {
-            self.track_attachment(id, client);
-        }
+        // The executor may already have taken its peer snapshot. Keep the
+        // same ticket until replay can see which clients actually started.
+        self.track_attachment(id, client);
         self.builds.deferred.entry(id).or_default().push(client);
         true
     }
@@ -512,9 +505,6 @@ impl PluginBridge {
                     Handoff {
                         id,
                         path: pending.path.context("missing build root")?,
-                        attachment: matches!(pending.attempt.purpose, Purpose::Attach(_))
-                            || (matches!(pending.attempt.purpose, Purpose::Reload(_))
-                                && selection.runner.is_err()),
                     },
                 );
                 self.publish(pending.attempt, selection, true)

@@ -82,7 +82,34 @@ pub enum EventOrPipeMessage {
 struct AttachmentCache {
     // A separate pending-pipe recipient for each joining client.
     ticket: u64,
+    // Broadcasts before this position exist only in the plugin-wide cache.
+    global_prefix: usize,
     messages: Vec<EventOrPipeMessage>,
+}
+
+impl AttachmentCache {
+    fn append_staged(&mut self, client: ClientId, messages: &mut Vec<EventOrPipeMessage>) {
+        // Only a staged peer inherits broadcasts from before it joined.
+        // Replay registers every recipient before settling the original request.
+        for index in 0..self.global_prefix.min(messages.len()) {
+            let directed = match &messages[index] {
+                EventOrPipeMessage::Event(None, event) => {
+                    EventOrPipeMessage::Event(Some(client), event.clone())
+                },
+                EventOrPipeMessage::PipeMessage(None, message, request, route) => {
+                    EventOrPipeMessage::PipeMessage(
+                        Some(client),
+                        message.clone(),
+                        *request,
+                        route.clone(),
+                    )
+                },
+                _ => continue,
+            };
+            messages.push(directed);
+        }
+        messages.append(&mut self.messages);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1253,6 +1280,11 @@ impl PluginBridge {
             if !Self::message_is_directed_at_plugin(plugin, client, &id, &owner, shared) {
                 continue;
             }
+            // A staged peer has its own ordered copy of each broadcast.
+            if replay.is_some() && client.is_none() && self.attaching.contains_key(&(id, owner)) {
+                admitted = true;
+                continue;
+            }
             available.insert(id);
             if self.cached_events_for_pending_plugins.contains_key(&id) {
                 continue;
@@ -2210,7 +2242,20 @@ impl PluginBridge {
         plugin_id: PluginId,
         shutdown_sender: Sender<()>,
     ) -> Result<()> {
-        if let Some(messages) = self.cached_events_for_pending_plugins.remove(&plugin_id) {
+        if let Some(mut messages) = self.cached_events_for_pending_plugins.remove(&plugin_id) {
+            // ApplyCachedEvents precedes ManifestReleased. Only consume queues
+            // for peers the executor actually installed. Keep their keys until
+            // replay ends so global broadcasts skip the scoped recipients.
+            let mut staged = Vec::new();
+            if !self.attaching.is_empty() {
+                let map = self.plugin_map.lock().unwrap();
+                for (&(id, client), cache) in &mut self.attaching {
+                    if id == plugin_id && map.contains(id, client) {
+                        cache.append_staged(client, &mut messages);
+                        staged.push((id, client));
+                    }
+                }
+            }
             let mut events = vec![];
             for message in messages {
                 if let EventOrPipeMessage::PipeMessage(client, message, request, route) = message {
@@ -2249,6 +2294,9 @@ impl PluginBridge {
                 }
             }
             self.replay_events(plugin_id, events, shutdown_sender.clone());
+            for key in staged {
+                self.attaching.remove(&key);
+            }
             self.finish_pipe_requests();
         }
         // A headless plugin has no pane to size.
@@ -2282,7 +2330,10 @@ impl PluginBridge {
             if id != plugin_id {
                 continue;
             }
-            let events = events.clone();
+            let mut events = events.clone();
+            if self.attaching.contains_key(&(id, owner)) {
+                events.retain(|message| !matches!(message, EventOrPipeMessage::Event(None, _)));
+            }
             let subs = subscriptions.lock().unwrap().clone();
             let clients = if shared {
                 self.connected_clients.lock().unwrap().clone()
