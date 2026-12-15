@@ -57,6 +57,9 @@ pub(crate) struct Completion {
 pub(crate) struct Permissions {
     queue: VecDeque<Request>,
     active: Option<Request>,
+    publishing_fixed: bool,
+    #[cfg(test)]
+    pub(crate) fixed_dispatch: Option<fn(&background_worker::Workers, &Request, bool)>,
     granted: Vec<PermissionType>,
     answer: Option<PermissionStatus>,
     completions: VecDeque<Completion>,
@@ -102,7 +105,7 @@ impl Permissions {
     }
 
     pub fn next(&mut self) -> Option<Request> {
-        if self.stopped || self.active.is_some() {
+        if self.stopped || self.active.is_some() || self.publishing_fixed {
             return None;
         }
         let mut request = self.queue.pop_front()?;
@@ -204,9 +207,27 @@ impl background_worker::Workers {
                 } else {
                     PermissionStatus::Denied
                 };
-                let completion = self.permissions.lock().to_anyhow()?.finish(Ok(status));
+                #[cfg(test)]
+                let observe = self.permissions.lock().unwrap().fixed_dispatch;
+                #[cfg(test)]
+                if let Some(observe) = observe {
+                    observe(self, &request, false);
+                }
+                // Keep the FIFO reserved until publication, without holding its
+                // mutex while waking the parent or acquiring the worker registry.
+                let completion = {
+                    let mut fifo = self.permissions.lock().to_anyhow()?;
+                    let completion = fifo.finish(Ok(status));
+                    fifo.publishing_fixed = completion.is_some();
+                    completion
+                };
                 if let Some(completion) = completion {
+                    #[cfg(test)]
+                    if let Some(observe) = observe {
+                        observe(self, &request, true);
+                    }
                     self.complete_permission(env, completion);
+                    self.permissions.lock().to_anyhow()?.publishing_fixed = false;
                 }
                 continue;
             }

@@ -732,6 +732,14 @@ fn manifest(
                             None,
                         )??;
                     },
+                    "read" | "empty" if mode == "manifest-workers-overlap" => {
+                        let list = if message.name == "read" {
+                            json!(["ReadApplicationState"])
+                        } else {
+                            json!([])
+                        };
+                        callback(json!({"RequestPluginPermissions":list}), Some(message.name))??;
+                    },
                     "permissions" => {
                         let allowed = callback(json!("GetLayoutDir"), None)?.is_ok();
                         writeln!(log, "read {allowed}")?;
@@ -900,6 +908,12 @@ fn manifest(
             },
             Operation::Update(e) => {
                 writeln!(log, "update {}", e.event)?;
+                if mode == "manifest-workers-overlap" && e.event == "ConfigWasWrittenToDisk" {
+                    callback(
+                        json!({"RequestPluginPermissions":[]}),
+                        Some("parent".into()),
+                    )??;
+                }
                 if mode == "manifest-workers-jobs" {
                     writeln!(log, "actor {}", call.actor.as_ref().unwrap().id)?;
                     if e.event == "ConfigWasWrittenToDisk" {
@@ -955,7 +969,13 @@ fn manifest(
             Operation::RetireClient(_) => {},
             other => panic!("unexpected {other:?}"),
         }
+        let duplicate =
+            matches!(&value, Value::Names(names) if names == &json!(["first", "first"]));
         let mut finished = Finished::success(id, value);
+        if duplicate {
+            finished.output = "roster display".to_owned().into();
+            finished.diagnostics = "roster diagnostic".to_owned().into();
+        }
         finished.render_requested = redraw;
         finished.loaded = loaded;
         finished.busy = worker.map(|_| busy);

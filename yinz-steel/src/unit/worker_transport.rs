@@ -2906,6 +2906,19 @@ mod manifest_runner_describe_tests {
 
     #[test]
     fn manifest_runner_describe_names() {
+        let (dir, mut client) = peer("manifest-names-invalid");
+        std::fs::write(dir.path().join("names.json"), r#"["first","first"]"#).unwrap();
+        let pid = client.test_runtime().process_id();
+        let outcome = client.group().describe_names().unwrap();
+        assert!(outcome
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
+        assert_eq!(outcome.output, "roster display");
+        assert_eq!(outcome.logs, "roster diagnostic");
+        reaped(pid);
+        assert!(client.group().describe_names().is_err());
         for (mode, cause) in [
             ("manifest-names-host", "forbidden HostCall"),
             ("manifest-names-pane", "unexpected runner result"),

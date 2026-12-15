@@ -314,9 +314,8 @@ impl<'a> Group<'a> {
                 ResultKind::Value,
             )?
             .map_result(|r| match r? {
-                Output::Value(value) => {
-                    serde_json::from_value(value).context("decoding worker names")
-                },
+                // Keep admitted captures in the outcome even when the roster is fatal.
+                Output::Value(value) => decode_names(value).inspect_err(|_| self.0.poison()),
                 _ => bail!("expected worker names"),
             }))
     }
@@ -411,6 +410,20 @@ impl<'a> Group<'a> {
     }
 }
 
+fn decode_names(value: Value) -> Result<Vec<String>> {
+    let names = value.as_array().context("expected worker names array")?;
+    ensure!(names.len() <= 16, "more than 16 worker names");
+    for (i, item) in names.iter().enumerate() {
+        let name = item.as_str().context("expected worker name string")?;
+        ensure!(
+            (1..=128).contains(&name.len()),
+            "worker name must be 1–128 UTF-8 bytes"
+        );
+        ensure!(!names[..i].contains(item), "duplicate worker name");
+    }
+    serde_json::from_value(value).context("decoding worker names")
+}
+
 impl Charges {
     // Session already checked grant, role, result shape and individual port bounds.
     // Account for the whole group without imposing Steel's private result grammar.
@@ -441,19 +454,7 @@ impl Charges {
                     // Session matches the variant to the pending discovery operation.
                     match value {
                         v::Value::Pane(value @ Value::Bool(_)) => Ok(Output::Value(value)),
-                        v::Value::Names(value) => {
-                            let names = value.as_array().context("expected worker names array")?;
-                            ensure!(names.len() <= 16, "more than 16 worker names");
-                            for (i, item) in names.iter().enumerate() {
-                                let name = item.as_str().context("expected worker name string")?;
-                                ensure!(
-                                    (1..=128).contains(&name.len()),
-                                    "worker name must be 1–128 UTF-8 bytes"
-                                );
-                                ensure!(!names[..i].contains(item), "duplicate worker name");
-                            }
-                            Ok(Output::Value(value))
-                        },
+                        v::Value::Names(value) => Ok(Output::Value(value)),
                         _ => bail!("expected boolean pane declaration"),
                     }
                 } else {

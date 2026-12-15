@@ -1316,6 +1316,7 @@ fn manifest_worker_discovery_and_launch_order() {
 #[test]
 fn manifest_worker_invalid_rosters_prevent_spawn() {
     use serde_json::json;
+    let logs = description::capture();
     for (mode, declaration, names, reason) in [
         ("pane", TWO, json!([]), "lacks capability workers"),
         ("describe-names-workers", TWO, json!([]), "pane declaration"),
@@ -1358,6 +1359,13 @@ fn manifest_worker_invalid_rosters_prevent_spawn() {
             .iter()
             .any(|e| matches!(e, prep::Event::Spawn(..))));
         assert!(!calls(&root).contains("load"));
+        if reason == "duplicate" {
+            let lines = logs.lock().unwrap();
+            for marker in ["roster display", "roster diagnostic"] {
+                assert!(lines.iter().any(|line| line.contains(root.to_str().unwrap())
+                    && line.ends_with(marker)), "{lines:?}");
+            }
+        }
         if mode.starts_with("describe") {
             assert!(!calls(&root).contains("names"));
         }
@@ -1487,6 +1495,37 @@ fn manifest_worker_initial_busy_fifo_and_rejection() {
         .receiver::<ScreenInstruction>()
         .try_iter()
         .any(|(i, _)| matches!(i, ScreenInstruction::PluginNotify { .. })));
+}
+
+#[test]
+fn manifest_worker_fixed_grant_completion_order() {
+    let (_dir, root) = fixture("workers-overlap", r#"workers "first""#);
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let workers = registry(&test);
+    let (first, _, _) = workers.worker_state("first");
+    // Queue "read" behind the active parent. Once the parent dispatcher
+    // finishes "read", make the worker submit "empty" before "read" reaches
+    // its inbox. Each barrier waits for the submitting job to return.
+    workers.permissions.lock().unwrap().fixed_dispatch = Some(|workers, request, finished| {
+        let job = match (request.id.as_str(), finished) {
+            ("parent", false) => "read",
+            ("read", true) => "empty",
+            _ => return,
+        };
+        post(workers, "first", job);
+        workers.barrier(workers.worker_state("first").0);
+    });
+    update(&mut test, id);
+    workers.barrier(first);
+    let log = worker_log(&root, first);
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("answer "))
+            .collect::<Vec<_>>(),
+        ["answer read Denied 1", "answer empty Granted 1"],
+        "{log}"
+    );
 }
 
 #[test]
