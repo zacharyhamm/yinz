@@ -1708,6 +1708,57 @@ fn manifest_worker_failure_shows_log_command_before_long_name() {
 }
 
 #[test]
+fn manifest_worker_stop_releases_intercept_registered_during_unload() {
+    let (_dir, root) = fixture(
+        "workers-stop",
+        "workers \"first\"\npermissions \"InterceptInput\"",
+    );
+    let socket = control(&root);
+    let mut test = TestBridge::new();
+    let id = start(
+        &mut test,
+        run(&root).with_configuration(BTreeMap::from([("shared".into(), "true".into())])),
+    );
+    let actor = ClientId::new(2);
+    test.bridge.add_client(actor).unwrap();
+    let workers = registry(&test);
+    let (generation, _, _) = workers.worker_state("first");
+    let screen = test.receiver::<ScreenInstruction>();
+    workers
+        .post("first", actor, "intercept".into(), String::new())
+        .unwrap();
+    assert_eq!(receive(&socket), "active");
+    test.bridge.unload_plugin(id).unwrap();
+    assert_eq!(receive(&socket), "closing");
+    socket.send_to(b"y", root.join("active")).unwrap();
+    let deadline = Instant::now() + rv::default_timeout();
+    loop {
+        if let ScreenInstruction::InterceptKeyPresses(plugin, client) = screen
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .0
+        {
+            assert_eq!((plugin, client), (id, actor));
+            break;
+        }
+    }
+    socket.send_to(b"y", root.join("closing")).unwrap();
+    test.owner()
+        .wait(|report| report.has("plugin unregistered"));
+    assert_eq!(*workers.joined.lock(), [generation]);
+    let releases: Vec<_> = screen
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ScreenInstruction::ClearKeyPressesIntercepts(plugin, client) if plugin == id => {
+                Some(client)
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(releases, [None]);
+}
+
+#[test]
 fn manifest_worker_shutdown_interrupt_during_parent_cleanup() {
     check_worker_shutdown(false);
 }

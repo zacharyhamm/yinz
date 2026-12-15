@@ -711,6 +711,10 @@ fn manifest(
                     call.actor.as_ref().unwrap().id
                 )?;
                 match message.name.as_str() {
+                    "intercept" => {
+                        gate("active")?;
+                        callback(json!("InterceptKeyPresses"), None)??;
+                    },
                     "interrupt" => {
                         gate("active")?;
                     },
@@ -962,6 +966,9 @@ fn manifest(
             },
             Operation::Unload => {
                 writeln!(log, "unload")?;
+                if mode == "manifest-workers-stop" {
+                    gate("closing")?;
+                }
                 if mode == "manifest-hang" {
                     input.read_exact(&mut [0])?;
                     return Ok(());

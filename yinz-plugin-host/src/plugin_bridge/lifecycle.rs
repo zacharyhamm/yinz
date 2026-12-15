@@ -936,7 +936,7 @@ impl PluginBridge {
         // Remove from plugin_map on main thread. A plugin whose loader has not run yet has
         // nothing to remove; it is marked instead, under the same lock, so the loader gives up
         // when its turn comes - see `unloaded_while_loading`.
-        let plugins_to_cleanup: Vec<_> = {
+        let (plugins_to_cleanup, retiring_manifest) = {
             let Some(mut plugin_map) = lock_with_deadline(&self.plugin_map, plugin_map_deadline)
             else {
                 log::error!(
@@ -945,6 +945,9 @@ impl PluginBridge {
                 );
                 return Ok(());
             };
+            let retiring_manifest = plugin_map
+                .cached_metadata(pid)
+                .is_some_and(|metadata| metadata.config.manifest.is_some());
             let removed: Vec<_> = plugin_map.remove_plugins(pid).into_iter().collect();
             if removed.is_empty() && still_loading {
                 self.unloaded_while_loading.lock().unwrap().insert(pid);
@@ -960,7 +963,7 @@ impl PluginBridge {
                 .collect();
             self.resolved_plugin_locations
                 .retain(|_, location| retained_locations.contains(location));
-            removed
+            (removed, retiring_manifest)
         };
         self.cached_events_for_pending_plugins.remove(&pid);
         self.cached_resizes_for_pending_plugins.remove(&pid);
@@ -970,6 +973,14 @@ impl PluginBridge {
         // in this order; only the last one may unregister the plugin, because a job
         // submitted for an unregistered plugin is dropped — see
         // `PinnedExecutor::execute_plugin_unload`.
+        // Workers can still intercept for any acting client during Unload.
+        // Only the final pinned stop has joined every instance's workers.
+        let release_intercepts = move |senders: &ThreadSenders| {
+            if retiring_manifest {
+                let _ =
+                    senders.send_to_screen(ScreenInstruction::ClearKeyPressesIntercepts(pid, None));
+            }
+        };
         let last_cleanup = plugins_to_cleanup.len().saturating_sub(1);
         if plugins_to_cleanup.is_empty() && still_loading {
             let _ = self
@@ -977,8 +988,9 @@ impl PluginBridge {
                 .send_to_background_jobs(BackgroundJob::StopPluginLoadingAnimation(pid));
             let unloaded_while_loading = self.unloaded_while_loading.clone();
             self.plugin_executor
-                .execute_plugin_unload(pid, move |_, _, _| {
+                .execute_plugin_unload(pid, move |senders, _, _| {
                     unloaded_while_loading.lock().unwrap().remove(&pid);
+                    release_intercepts(&senders);
                 });
         }
         if let (Some(cancel), false, false) =
@@ -1004,8 +1016,11 @@ impl PluginBridge {
                         client_id,
                         running_plugin,
                         subscriptions,
-                        senders,
+                        senders.clone(),
                     );
+                    if index == last_cleanup {
+                        release_intercepts(&senders);
+                    }
                 };
             let accepted = if index == last_cleanup {
                 self.plugin_executor
