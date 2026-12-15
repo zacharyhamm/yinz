@@ -224,7 +224,34 @@ struct PaletteFrame {
     picker: Option<EntryKind>,
     saved_search: Vec<(Option<EntryKind>, TextInput, Option<String>)>,
     choice_input: TextInput,
-    error: Option<String>,
+    error: Option<PaletteError>,
+}
+
+enum PaletteError {
+    Message(String),
+    Number { bounds: String, label: String },
+}
+
+impl PaletteError {
+    fn footer(&self, width: usize) -> String {
+        match self {
+            Self::Message(message) => message.clone(),
+            Self::Number { bounds, label } => {
+                // Never clip a bound into a different number when the palette shrinks.
+                if terminal_width(bounds) > width {
+                    return "Invalid number · widen to see limits".into();
+                }
+                if bounds.is_empty() {
+                    return format!("Enter a whole number · {label}");
+                }
+                let prompt = format!("{bounds} · whole number");
+                if terminal_width(&prompt) > width {
+                    return bounds.clone();
+                }
+                format!("{prompt} · {label}")
+            },
+        }
+    }
 }
 
 /// What a view shows under its input line. A view shows one mode at a time: opening text or an
@@ -1013,7 +1040,7 @@ impl CommandPalette {
             && self.frame.form().is_none()
             && let Err(error) = &agent_query
         {
-            self.frame.error = Some(error.clone());
+            self.set_error(error.clone());
         }
         let ranked_root_search = self.ranked_root_search();
         let mut buffer = Vec::new();
@@ -1240,7 +1267,7 @@ impl CommandPalette {
     }
 
     pub fn set_error(&mut self, error: String) {
-        self.frame.error = Some(error);
+        self.frame.error = Some(PaletteError::Message(error));
     }
 
     pub fn back(&mut self) -> Outcome {
@@ -1560,12 +1587,15 @@ impl CommandPalette {
                             })
                         {
                             let bounds = match (options.minimum, options.maximum) {
-                                (Some(min), Some(max)) => format!(" from {min} to {max}"),
-                                (Some(min), None) => format!(" of at least {min}"),
-                                (None, Some(max)) => format!(" of at most {max}"),
+                                (Some(min), Some(max)) => format!("{min} to {max}"),
+                                (Some(min), None) => format!("At least {min}"),
+                                (None, Some(max)) => format!("At most {max}"),
                                 (None, None) => String::new(),
                             };
-                            *error = Some(format!("{}: enter a whole number{bounds}", field.label));
+                            *error = Some(PaletteError::Number {
+                                bounds,
+                                label: field.label.clone(),
+                            });
                             form.selected = index;
                             return Outcome::None;
                         }
@@ -2272,7 +2302,10 @@ impl CommandPalette {
                 layout.rect,
                 layout.border,
                 input,
-                error.as_deref(),
+                match error {
+                    Some(PaletteError::Message(message)) => Some(message),
+                    _ => None,
+                },
                 *busy || *pending,
                 arrow_fonts,
             ));
@@ -2853,7 +2886,8 @@ impl CommandPalette {
                         (
                             self.frame
                                 .error
-                                .clone()
+                                .as_ref()
+                                .map(|error| error.footer(width))
                                 .unwrap_or_else(|| self.footer_help(layout, width)),
                             if self.frame.error.is_some() {
                                 fill.clone()

@@ -2790,21 +2790,23 @@ fn configuration_fields_preserve_multiline_capture_keys_and_validate_numbers() {
             "101",
             Some(0),
             Some(100),
-            "Opacity: enter a whole number from 0 to 100",
+            "0 to 100 · whole number · Opacity",
+        ),
+        ("-2", Some(-1), None, "At least -1 · whole number · Opacity"),
+        ("11", None, Some(10), "At most 10 · whole number · Opacity"),
+        ("1.5", None, None, "Enter a whole number · Opacity"),
+        (
+            "x",
+            Some(i64::MIN),
+            Some(-12345),
+            "-9223372036854775808 to -12345",
         ),
         (
-            "-2",
-            Some(-1),
-            None,
-            "Opacity: enter a whole number of at least -1",
+            "x",
+            Some(i64::MIN),
+            Some(i64::MAX),
+            "Invalid number · widen to see limits",
         ),
-        (
-            "11",
-            None,
-            Some(10),
-            "Opacity: enter a whole number of at most 10",
-        ),
-        ("1.5", None, None, "Opacity: enter a whole number"),
     ] {
         let mut field = Field::text("Opacity", value);
         field.input_options = Some(yinz_types::command_palette::InputOptions {
@@ -2825,7 +2827,24 @@ fn configuration_fields_preserve_multiline_capture_keys_and_validate_numbers() {
             palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
             Outcome::None
         );
-        assert_eq!(palette.frame.error.as_deref(), Some(expected));
+        let mut rendered = |cols| {
+            let layout = palette.layout(Viewport {
+                cols,
+                rows: 12,
+                ..Default::default()
+            });
+            footer(&palette, &layout)
+                .trim_matches('│')
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(rendered(44), expected);
+        if maximum == Some(100) {
+            assert_eq!(rendered(30), "0 to 100 · whole number · Op");
+            assert_eq!(rendered(10), "0 to 100");
+            assert_eq!(rendered(9), "Invalid");
+            assert_eq!(rendered(44), expected);
+        }
         let form = palette.frame.form().unwrap();
         assert_eq!(form.selected, 0);
         assert_eq!(form.fields[0].text_value(), value);

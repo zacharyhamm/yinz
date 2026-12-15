@@ -731,7 +731,7 @@ fn focused_agent_marker_and_legend_follow_visibility_independently_of_selection(
         assert!(!render(&mut palette, surface).0.contains('⌖'));
         palette.set_query("alias".into());
         palette.select_id("agent:0");
-        palette.frame.error = Some("An error".into());
+        palette.set_error("An error".into());
         assert!(render(&mut palette, surface).1.contains("An error"));
         assert!(!render(&mut palette, surface).1.contains("⌖ focused pane"));
     }
