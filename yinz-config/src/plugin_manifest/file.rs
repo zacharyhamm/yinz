@@ -287,8 +287,9 @@ impl Validation<'_> {
             return Ok(None);
         };
         let name = declaration.spelling();
-        let bytes = reader::read_provider(binding.parent(), name, expected)
-            .map_err(|error| Cause::Declaration(format!("{declaration}: {error}")))?;
+        let bytes = reader::read_provider(binding.parent(), name, expected).map_err(|error| {
+            Cause::Declaration(declaration.field(), format!("{declaration}: {error}"))
+        })?;
         Ok(Some((name.to_owned(), bytes)))
     }
 }

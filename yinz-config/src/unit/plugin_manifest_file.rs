@@ -813,9 +813,9 @@ fn provider_read_bounds_nested_links_and_rechecks_identity() {
     );
     fs::write(&target, vec![0; leaf::MAX_SOURCE_BYTES + 1]).unwrap();
     read_manifest(&manifest, None).unwrap();
-    let error = read_agent_provider(&manifest, None)
-        .unwrap_err()
-        .to_string();
+    let error = read_agent_provider(&manifest, None).unwrap_err();
+    assert!(!error.is_build_program());
+    let error = error.to_string();
     assert!(error.contains(name) && error.contains("65536"), "{error}");
 
     let parent = File::open(root).unwrap();
