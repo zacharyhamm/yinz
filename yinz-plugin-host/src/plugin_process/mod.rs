@@ -166,6 +166,16 @@ fn stderr_tag(base: &str, generation: u64, worker: Option<&str>) -> String {
     tag
 }
 
+pub(crate) fn publish_error(tag: &str, error: &str) {
+    for line in error.lines() {
+        if line.starts_with(tag) {
+            log::error!("{line}");
+        } else {
+            log::error!("{tag} {line}");
+        }
+    }
+}
+
 fn publish(tag: &str, text: &str) {
     for line in text.lines() {
         log::info!("{tag} {line}");
@@ -482,7 +492,21 @@ impl PluginProcess {
         let probe = Probe::new(&source_path, env.client_id, generation, active.clone());
         #[cfg(test)]
         let marker = probe.clone();
-        let tag = log_tag(&env.log_identity(), &label, &env.plugin_config.path);
+        let tag = match &module {
+            spec::Module::Command(payload) if worker.is_none() => env
+                .manifest_attempt
+                .tag
+                .get_or_init(|| {
+                    log_tag(
+                        &env.log_identity(),
+                        &label,
+                        payload.entry.as_deref().unwrap_or(&path),
+                    )
+                    .into()
+                })
+                .clone(),
+            _ => log_tag(&env.log_identity(), &label, &env.plugin_config.path).into(),
+        };
         let stderr = stderr_tag(&tag, generation, worker);
         let worker_started = Instant::now();
         let host_callback = move |actor, permission_id, command: Value| {
@@ -638,14 +662,16 @@ impl PluginProcess {
             );
         }
         let log_identity = plugin.env().log_identity();
+        let module_tag = plugin
+            .env()
+            .manifest_attempt
+            .tag
+            .get()
+            .cloned()
+            .unwrap_or_else(|| log_tag(&log_identity, &label, &path).into());
         let evaluation_started = Instant::now();
         let initialized = plugin.with_runtime(false, |runtime| {
-            runtime.module(
-                module,
-                initialization,
-                &path,
-                &log_tag(&log_identity, &label, &path),
-            )?;
+            runtime.module(module, initialization, &path, &module_tag)?;
             #[cfg(test)]
             source_observation::report(
                 &source_path,
@@ -700,11 +726,20 @@ impl PluginProcess {
         if self.thread != thread::current().id() {
             bail!("Steel plugin must run on its pinned executor thread");
         }
-        let log_tag = log_tag(
-            &self.env().log_identity(),
-            &self.label,
-            &self.env().plugin_config.path,
-        );
+        let log_tag = self
+            .env()
+            .manifest_attempt
+            .tag
+            .get()
+            .cloned()
+            .unwrap_or_else(|| {
+                log_tag(
+                    &self.env().log_identity(),
+                    &self.label,
+                    &self.env().plugin_config.path,
+                )
+                .into()
+            });
         let client = self.env().client_id;
         {
             let mut active = self
@@ -1030,6 +1065,12 @@ impl PluginProcess {
             let _callback = crate::reply_verifier::callback("Unload");
             #[cfg(test)]
             self.probe.record(Report::CleanupAttempt("Unload"));
+            let tag = self.env().manifest_attempt.tag.get().cloned();
+            let label = if tag.is_some() {
+                self.label.escape_debug().to_string()
+            } else {
+                "Steel".into()
+            };
             let cleanup = self.with_runtime(true, |runtime| {
                 runtime.unload()?;
                 loop {
@@ -1044,7 +1085,7 @@ impl PluginProcess {
                         .map_or(now, |p| p.after_pending(deadline, grace));
                     let remaining = deadline.saturating_duration_since(now);
                     if remaining.is_zero() {
-                        bail!("Steel unload exceeded its two-second deadline");
+                        bail!("{label} unload exceeded its two-second deadline");
                     }
                     if let Ok((client, event)) =
                         replies.recv_timeout(remaining.min(Duration::from_millis(10)))
@@ -1057,11 +1098,16 @@ impl PluginProcess {
                     }
                 }
             });
+            let cleanup = cleanup.with_context(|| format!("unloading {label} plugin"));
             #[cfg(test)]
             if let Some(p) = &probe {
                 p.outcome(&cleanup);
             }
-            cleanup.context("unloading Steel plugin").non_fatal();
+            if let (Some(tag), Err(error)) = (&tag, &cleanup) {
+                publish_error(tag, &format!("{error:#}"));
+            } else {
+                cleanup.non_fatal();
+            }
             let _ = finished.send(());
             let _joined = watchdog.join();
             #[cfg(test)]

@@ -61,6 +61,8 @@ pub struct PluginMap {
 /// here instead, the way a resize goes through the [`ResizeSlot`].
 #[derive(Clone)]
 pub(crate) struct InstanceHost {
+    runner: Option<Arc<(yinz_plugin_protocol::v1::Identity, u32)>>,
+    manifest_tag: Option<Arc<str>>,
     /// The instance's `PluginEnv::plugin_config.location`, refreshed along with it.
     pub location: RunPluginLocation,
     pub manifest_key: Option<String>,
@@ -751,6 +753,11 @@ impl PluginMap {
             self.instance_hosts.insert(
                 (plugin_id, client_id),
                 InstanceHost {
+                    runner: env
+                        .runner
+                        .as_ref()
+                        .map(|r| Arc::new((r.runner.clone(), r.version))),
+                    manifest_tag: env.manifest_attempt.tag.get().cloned(),
                     location: env.plugin_config.location.clone(),
                     manifest_key: env.plugin_config.local_manifest_key(),
                     fixed_grants: env.fixed_grants,
@@ -845,6 +852,29 @@ impl PluginMap {
             None => false,
         }
     }
+    /// Compare full identities before elision. Retry metadata may describe an old process.
+    pub(crate) fn runner_identity(
+        &self,
+        id: PluginId,
+    ) -> Option<&(yinz_plugin_protocol::v1::Identity, u32)> {
+        let mut copies = self
+            .instance_hosts
+            .iter()
+            .filter_map(|(key @ (plugin, client), host)| {
+                (*plugin == id
+                    && self.contains(id, *client)
+                    && self.client_cancellations.get(key)?.0.is_some()
+                    && !self.availability.get(key)?.load(Ordering::Acquire))
+                .then_some(host.runner.as_deref())
+            });
+        let first = copies.next()??;
+        copies.all(|copy| copy == Some(first)).then_some(first)
+    }
+
+    pub(crate) fn manifest_tag(&self, id: PluginId, client: ClientId) -> Option<Arc<str>> {
+        self.instance_hosts.get(&(id, client))?.manifest_tag.clone()
+    }
+
     pub fn owner_client_ids_of_plugin_id(&self, plugin_id: PluginId) -> Vec<ClientId> {
         self.plugin_assets
             .keys()
@@ -969,6 +999,7 @@ pub struct PluginEnv {
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
+    pub(crate) manifest_attempt: Arc<crate::plugin_loader::ManifestAttempt>,
     pub(crate) runner: Option<yinz_plugin_protocol::v1::Ready>,
     #[cfg(test)]
     pub(crate) owned_steel: bool,

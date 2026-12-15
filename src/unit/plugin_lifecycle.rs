@@ -123,6 +123,10 @@ fn file_status(
     };
     PluginResponse {
         plugins: vec![PluginStatus {
+            runner_name: None,
+            runner_version: None,
+            protocol_version: None,
+
             id: PluginId::new(7),
             location: url::Url::from_file_path(path).unwrap().into(),
             state,
@@ -381,4 +385,67 @@ fn offline_log_uses_selected_site_and_bootstrap() {
     }
     let (_, fresh) = super::Config::select_named_config(None, None, &search).unwrap();
     assert!(fresh.site_dir().is_none());
+}
+
+#[test]
+fn runner_status_json_is_additive_and_plain_text_escapes_controls() {
+    use yinz_types::cli::{PluginResponse, PluginState};
+    let mut response = file_status(&std::env::current_dir().unwrap(), PluginState::Running);
+    let legacy = serde_json::to_value(&response).unwrap();
+    for key in ["runner_name", "runner_version", "protocol_version"] {
+        assert!(legacy["plugins"][0].get(key).is_none());
+    }
+    assert_eq!(
+        serde_json::from_value::<PluginResponse>(legacy).unwrap(),
+        response
+    );
+    let status = &mut response.plugins[0];
+    assert_eq!(super::plugin_runner_column(status), "");
+    status.runner_name = Some("peer\nname".into());
+    status.runner_version = Some("2\r".into());
+    status.protocol_version = Some(1);
+    assert_eq!(
+        super::plugin_runner_column(status),
+        r" runner: peer\nname version: 2\r protocol: 1"
+    );
+    let json = serde_json::to_string(&response).unwrap();
+    assert_eq!(
+        serde_json::from_str::<PluginResponse>(&json).unwrap(),
+        response
+    );
+    #[derive(serde::Deserialize)]
+    struct OldStatus {
+        state: PluginState,
+    }
+    assert_eq!(
+        serde_json::from_str::<OldStatus>(&serde_json::to_string(&response.plugins[0]).unwrap())
+            .unwrap()
+            .state,
+        PluginState::Running
+    );
+}
+
+#[test]
+fn log_runtime_reports_each_copy_and_unavailable_status() {
+    use super::plugin_log_runtime;
+    use yinz_types::cli::PluginState;
+    let mut response = file_status(&std::env::current_dir().unwrap(), PluginState::Loading);
+    let mut second = response.plugins[0].clone();
+    second.id = yinz_types::internal_ids::PluginId::new(8);
+    second.runner_name = Some("second".into());
+    response.plugins.push(second);
+    assert_eq!(
+        plugin_log_runtime(Some(&Ok(response.clone())), None),
+        "plugin_7: loading (pane: pending), plugin_8: loading (pane: pending) runner: second"
+    );
+    response.plugins.clear();
+    assert_eq!(plugin_log_runtime(Some(&Ok(response)), None), "not loaded");
+    assert_eq!(
+        plugin_log_runtime(None, None),
+        "runtime status unknown: no available session"
+    );
+    assert_eq!(
+        plugin_log_runtime(Some(&Err(anyhow::anyhow!("offline"))), None),
+        "runtime status unknown: offline"
+    );
 }

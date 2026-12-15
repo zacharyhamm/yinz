@@ -379,6 +379,15 @@ Lifecycle operations apply to the selected identity across the session.
 ## Read runtime status
 
 Use `plugins list --running --json` to inspect locations, configurations, background placement, panes, sharing, client copies, pending permissions, and errors.
+Plain listings and each runtime entry in `plugins log` show the software
+that answered the handshake, for example `runner: script version: 2 protocol: 1`.
+The corresponding optional JSON fields are `runner_name`, `runner_version`
+(strings) and `protocol_version` (number). They appear when the available
+copies agree on an accepted Ready. Each string is limited to 256 bytes with
+`[elided]` marking omitted text. Plain output escapes control characters.
+`plugins log --json` keeps the `runtime` string, `historical` flag and
+`output` text and includes a `plugins` array when inspection succeeds.
+
 For long plugin errors, `latest_error` shows up to 8 KiB and marks omitted text with `[elided]`.
 `pane` is `true`, `false` for a headless plugin, or `null` while the declaration is unknown, such as during a clone.
 Plain output prints it as `pane: yes`, `pane: no (headless)`, or `pane: pending`.
@@ -390,6 +399,18 @@ A failed identity remains available for inspection and reload, including after i
 
 `plugins log TARGET` reports runtime status and labels existing log lines as historical output.
 It distinguishes `not loaded` from a loaded plugin with no log lines. Without an available session, runtime status is unknown.
+
+Manifest output, diagnostics and stderr use the configured runner key and
+absolute entry, for example `[example:/work/tools/entry.data]`. For `exec`
+the entry is the selected `plugin.kdl`. History follows the manifest source.
+Steel keeps its `[steel:<path>]` tags and legacy bare-name lookup.
+
+Check history for handshake failures, including the offered protocol,
+the peer software and selection when readable, and captured stderr (first
+64 KiB). Exit diagnostics include the wait status when available. A failed
+additional client can leave a healthy copy running with the rejection
+recorded only in history. Failures during stop or reload stay with the old
+source and do not become errors on a successful replacement.
 
 For a plugin directory named `tools` with alias `my-tools` configured as
 `location="file:tools"`, these queries share history when they select the

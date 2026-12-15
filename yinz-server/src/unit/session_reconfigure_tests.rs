@@ -12,6 +12,10 @@ fn scheduled_plugins() -> PluginResponse {
             .into_iter()
             .enumerate()
             .map(|(id, state)| PluginStatus {
+                runner_name: None,
+                runner_version: None,
+                protocol_version: None,
+
                 id: PluginId::new(id as u32),
                 location: "file:/background.scm".into(),
                 configuration: Default::default(),

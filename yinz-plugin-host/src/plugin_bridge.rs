@@ -155,7 +155,7 @@ pub struct PluginBridge {
     // Last scheduled attempt: a delayed load result must not settle a replacement cache.
     load_ids: HashMap<PluginId, u64>,
     // Preparation can select a different manifest without publishing a replacement.
-    manifest_attempts: HashMap<PluginId, Arc<std::sync::OnceLock<String>>>,
+    manifest_attempts: HashMap<PluginId, Arc<crate::plugin_loader::ManifestAttempt>>,
     // plugins that run as a single instance for the whole session rather than one per client
     shared_plugin_ids: HashSet<PluginId>,
     plugin_ids_waiting_for_permission_request: HashSet<PluginId>,

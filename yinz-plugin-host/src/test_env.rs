@@ -31,6 +31,7 @@ pub(crate) fn test_env() -> PluginEnv {
     PluginEnv {
         registry: Default::default(),
         worker_image: None,
+        manifest_attempt: Default::default(),
         runner: None,
         fixed_grants: false,
         paths: test_paths(),

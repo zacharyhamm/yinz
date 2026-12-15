@@ -1708,14 +1708,15 @@ fn run_plugins(
         } else if let Ok(response) = &result {
             for plugin in &response.plugins {
                 println!(
-                    "plugin_{} {} {} {} pane: {}",
+                    "plugin_{} {} {} {} pane: {}{}",
                     plugin.id,
                     serde_json::to_value(plugin.state)?
                         .as_str()
                         .unwrap_or_default(),
                     plugin.location,
                     serde_json::to_string(&plugin.configuration)?,
-                    plugin_pane_column(plugin.pane)
+                    plugin_pane_column(plugin.pane),
+                    plugin_runner_column(plugin)
                 );
             }
         }
@@ -2103,30 +2104,7 @@ fn run_plugins(
             } else {
                 None
             };
-            let runtime = match &status {
-                Some(Ok(response)) if response.plugins.is_empty() => "not loaded".to_owned(),
-                Some(Ok(response)) => response
-                    .plugins
-                    .iter()
-                    .map(|plugin| {
-                        format!(
-                            "plugin_{}: {} (pane: {})",
-                            plugin.id,
-                            serde_json::to_value(plugin.state)
-                                .unwrap_or_default()
-                                .as_str()
-                                .unwrap_or_default(),
-                            plugin_pane_column(plugin.pane)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                Some(Err(error)) => format!("runtime status unknown: {error:#}"),
-                None => format!(
-                    "runtime status unknown: {}",
-                    target_error.as_deref().unwrap_or("no available session")
-                ),
-            };
+            let runtime = plugin_log_runtime(status.as_ref(), target_error.as_deref());
             let output = plugin_log_output(
                 &name,
                 status.as_ref().and_then(|result| result.as_ref().ok()),
@@ -2137,10 +2115,12 @@ fn run_plugins(
                 lines,
             )?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"runtime":runtime,"historical":true,"output":output})
-                );
+                let mut log =
+                    serde_json::json!({"runtime":runtime,"historical":true,"output":output});
+                if let Some(Ok(response)) = &status {
+                    log["plugins"] = serde_json::to_value(&response.plugins)?;
+                }
+                println!("{log}");
             } else {
                 println!("{runtime}");
                 if output.is_empty() {
@@ -2178,6 +2158,37 @@ fn plugin_id_target(target: &str) -> bool {
     target
         .strip_prefix("plugin_")
         .is_some_and(|id| id.parse::<u32>().is_ok())
+}
+
+fn plugin_log_runtime(
+    status: Option<&anyhow::Result<yinz_types::cli::PluginResponse>>,
+    target_error: Option<&str>,
+) -> String {
+    match status {
+        Some(Ok(response)) if response.plugins.is_empty() => "not loaded".to_owned(),
+        Some(Ok(response)) => response
+            .plugins
+            .iter()
+            .map(|plugin| {
+                format!(
+                    "plugin_{}: {} (pane: {}){}",
+                    plugin.id,
+                    serde_json::to_value(plugin.state)
+                        .unwrap_or_default()
+                        .as_str()
+                        .unwrap_or_default(),
+                    plugin_pane_column(plugin.pane),
+                    plugin_runner_column(plugin)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Some(Err(error)) => format!("runtime status unknown: {error:#}"),
+        None => format!(
+            "runtime status unknown: {}",
+            target_error.unwrap_or("no available session")
+        ),
+    }
 }
 
 fn plugin_log_output(
@@ -2332,6 +2343,20 @@ fn plugin_lifecycle_request(
         candidates,
         caller,
     })
+}
+
+fn plugin_runner_column(plugin: &yinz_types::cli::PluginStatus) -> String {
+    let mut column = String::new();
+    if let Some(name) = &plugin.runner_name {
+        column.push_str(&format!(" runner: {}", name.escape_debug()));
+    }
+    if let Some(version) = &plugin.runner_version {
+        column.push_str(&format!(" version: {}", version.escape_debug()));
+    }
+    if let Some(protocol) = plugin.protocol_version {
+        column.push_str(&format!(" protocol: {protocol}"));
+    }
+    column
 }
 
 /// Whether a running instance has a pane; `None` while its declaration is still being read.

@@ -19,6 +19,9 @@ impl Process {
         if !self.0.stopped() {
             return Ok(());
         }
+        if diagnostics.raw {
+            bail!("runner interrupted")
+        }
         let (ordinary, terminal) = diagnostics.admission();
         let stderr = String::from_utf8_lossy(&ordinary);
         if let Some(cause) = terminal {
@@ -28,6 +31,9 @@ impl Process {
             bail!("Steel worker exited with {status}: {stderr}");
         }
         bail!("Steel worker interrupted")
+    }
+    pub(super) fn reaped_status(&self) -> Option<std::process::ExitStatus> {
+        self.0.reaped_status()
     }
     pub(crate) fn terminate(&self) {
         let _ = self.0.retire();
@@ -184,10 +190,8 @@ impl Transport {
             return match result {
                 Ok(value) => Ok(value),
                 Err(Diagnostic(e)) => Err(e),
-                Err(Eof) => Err(RunnerExit("runner stdout EOF".into()).into()),
-                Err(Exited(status)) => {
-                    Err(RunnerExit(format!("runner exited with {status}")).into())
-                },
+                Err(Eof) => Err(RunnerExit::Eof.into()),
+                Err(Exited(status)) => Err(RunnerExit::Status(status).into()),
                 Err(Closed) => bail!("runner closed input"),
                 Err(Interrupted) => bail!("runner interrupted"),
                 Err(Deadline) => {

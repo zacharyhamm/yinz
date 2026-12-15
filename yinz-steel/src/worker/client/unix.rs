@@ -147,6 +147,13 @@ impl Process {
         }
         result
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn reaped_status(&self) -> Option<std::process::ExitStatus> {
+        match self.0.lock().unwrap_or_else(|e| e.into_inner()).phase {
+            Retirement::Done(status) => Some(status),
+            _ => None,
+        }
+    }
     pub(crate) fn terminate(&self) {
         let _ = self.poll(false);
     }
@@ -294,7 +301,7 @@ impl Transport {
         match self.output.read(&mut [0; 1]) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
             Err(e) => Err(e).context("check worker output"),
-            Ok(0) if io.diagnostics.raw => Err(RunnerExit("runner stdout EOF".into()).into()),
+            Ok(0) if io.diagnostics.raw => Err(RunnerExit::Eof.into()),
             Ok(0) => bail!("Steel worker exited"),
             Ok(_) => bail!("unexpected worker output"),
         }
@@ -451,7 +458,7 @@ impl Transport {
                         Drain::Eof,
                     )?;
                     if io.diagnostics.raw {
-                        return Err(RunnerExit("runner stdout EOF".into()).into());
+                        return Err(RunnerExit::Eof.into());
                     }
                     bail!("Steel worker exited: {}", io.diagnostic());
                 },
@@ -536,7 +543,7 @@ impl Transport {
                 );
             }
             if io.diagnostics.raw {
-                return Err(RunnerExit(format!("runner exited with {status}")).into());
+                return Err(RunnerExit::Status(status).into());
             }
             bail!("Steel worker exited with {status}: {}", io.diagnostic());
         }

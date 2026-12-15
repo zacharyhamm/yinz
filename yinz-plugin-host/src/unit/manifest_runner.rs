@@ -44,8 +44,12 @@ fn run(root: &Path) -> RunPlugin {
     }
 }
 fn start(test: &mut TestBridge, run: RunPlugin) -> PluginId {
-    let client = ClientId::new(1);
-    test.connect(&[client]);
+    start_clients(test, run, &[ClientId::new(1)])
+}
+
+fn start_clients(test: &mut TestBridge, run: RunPlugin, clients: &[ClientId]) -> PluginId {
+    let client = clients[0];
+    test.connect(clients);
     let PaneRequest::Show(mut show) = shown() else {
         unreachable!()
     };
@@ -2288,4 +2292,286 @@ fn manifest_worker_each_peer_confirms_and_owns_its_roster() {
             assert!(worker_log(&root, g).starts_with(&format!("worker {name} ")));
         }
     }
+}
+
+use crate::plugin_process::peer::{capture_history, history};
+use yinz_types::cli::{PluginOperation as Op, PluginState, PluginStatus};
+
+fn status(test: &mut TestBridge, id: PluginId) -> PluginStatus {
+    let run = test.bridge.run_plugin_of_plugin_id(id).unwrap();
+    let mut get = |op| {
+        let mut request = lifecycle_request(op, &run);
+        request.target = Some(format!("plugin_{id}"));
+        test.bridge
+            .plugin_request(request, ClientId::new(1))
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap()
+    };
+    let current = get(Op::Inspect);
+    assert_eq!(get(Op::List), current);
+    current
+}
+
+fn assert_running(current: &PluginStatus) {
+    assert_eq!(current.state, PluginState::Running, "{current:?}");
+    assert_eq!(current.latest_error, None);
+    assert_eq!(current.runner_name.as_deref(), Some("script"));
+    assert_eq!(current.runner_version.as_deref(), Some("2"));
+    assert_eq!(current.protocol_version, Some(1));
+}
+
+#[test]
+fn plugin_status_busy_copies_rekey_and_replacement() {
+    let (_dir, root) = fixture("pane", "");
+    let mut test = TestBridge::new();
+    let [one, two, three] = [1, 2, 3].map(ClientId::new);
+    let id = start(&mut test, run(&root));
+    let map = test.bridge.plugin_map.clone();
+    let instance = map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(one))
+        .unwrap();
+    {
+        let _busy = instance.lock().unwrap();
+        assert_running(&status(&mut test, id));
+    }
+    // A legacy test runtime can be registered without an accepted Ready.
+    let (_, subscriptions) = map
+        .lock()
+        .unwrap()
+        .get_running_plugin_and_subscriptions(id, one)
+        .unwrap();
+    let ready = instance.lock().unwrap().env_mut().runner.take();
+    map.lock()
+        .unwrap()
+        .insert(id, one, instance.clone(), subscriptions.clone());
+    assert_eq!(status(&mut test, id).runner_name, None);
+    instance.lock().unwrap().env_mut().runner = ready;
+    map.lock().unwrap().insert(id, one, instance, subscriptions);
+    write(&root, "alternate", "");
+    test.bridge.add_client(two).unwrap();
+    test.finish_reload(id);
+    let divergent = status(&mut test, id);
+    assert_eq!(divergent.clients, [one, two]);
+    assert_eq!(
+        (
+            divergent.runner_name,
+            divergent.runner_version,
+            divergent.protocol_version
+        ),
+        (None, None, None)
+    );
+    test.bridge.remove_client(two);
+    test.wait_for_executor(id);
+    assert!(map.lock().unwrap().rekey_client(id, one, three));
+    let rekeyed = status(&mut test, id);
+    assert_running(&rekeyed);
+    assert_eq!(rekeyed.clients, [three]);
+    assert!(map.lock().unwrap().rekey_client(id, three, one));
+    let release = test.hold_executor(id);
+    write(&root, "large", "");
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    let pending = status(&mut test, id);
+    release.send(()).unwrap();
+    assert_eq!(pending.runner_name, None);
+    test.finish_reload(id);
+    let large = status(&mut test, id);
+    let name = large.runner_name.unwrap();
+    let version = large.runner_version.unwrap();
+    assert!(version.contains("[elided]") && version.len() <= 256 && version.ends_with('山'));
+    assert!(name.contains("[elided]") && name.len() <= 256 && name.ends_with('λ'));
+}
+
+#[test]
+fn manifest_runner_peer_rejection_preserves_primary() {
+    capture_history();
+    for attach in [false, true] {
+        let (_dir, root) = fixture("peer", "");
+        let mut test = TestBridge::new();
+        let [one, two] = [1, 2].map(ClientId::new);
+        let id = if attach {
+            let id = start(&mut test, run(&root));
+            test.bridge.add_client(two).unwrap();
+            test.wait_for_executor(id);
+            let replay = test
+                .receiver::<PluginInstruction>()
+                .try_iter()
+                .filter(|(i, _)| {
+                    matches!(i,
+                PluginInstruction::ApplyCachedEvents{plugin_ids,..} if plugin_ids.contains(&id))
+                })
+                .count();
+            assert_eq!(replay, 1);
+            test.finish_reload(id);
+            id
+        } else {
+            start_clients(&mut test, run(&root), &[one, two])
+        };
+        assert!(!test
+            .bridge
+            .cached_events_for_pending_plugins
+            .contains_key(&id));
+        let current = status(&mut test, id);
+        assert_running(&current);
+        assert_eq!(current.clients, [one]);
+        update(&mut test, id);
+        assert!(calls(&root).contains("ConfigWasWrittenToDisk"));
+        let path = root.join("plugin.kdl");
+        let log = history(&path);
+        let failures: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("offers protocol"))
+            .collect();
+        assert_eq!(failures.len(), 1, "{log}");
+        let failure = failures[0];
+        for part in [
+            "[exec:",
+            "peer client",
+            "offers protocol [1]",
+            "runner script 2 selected protocol 42",
+            "READY_STDERR_SUFFIX",
+        ] {
+            assert!(failure.contains(part), "{log}");
+        }
+        assert_eq!(failure.matches("[plugin-source:").count(), 1);
+    }
+}
+
+#[test]
+fn manifest_runner_exit_during_before_close() {
+    capture_history();
+    for reload in [false, true] {
+        let (_dir, root) = fixture("close", "");
+        let disposed = Watched::new(false);
+        let observed = disposed.clone();
+        let _probe = discovery::observe(&root.join("plugin.kdl"), move |_, _, _, event| {
+            if event == discovery::Event::Disposed {
+                *observed.lock() = true;
+            }
+        });
+        let mut test = TestBridge::new();
+        let id = start(&mut test, run(&root));
+        if reload {
+            write(&root, "pane", "");
+            test.bridge.reload_plugin_with_id(id).unwrap();
+            test.finish_reload(id);
+            assert_running(&status(&mut test, id));
+        } else {
+            test.bridge.unload_plugin(id).unwrap();
+        }
+        disposed.wait_until("retired after BeforeClose", rv::default_timeout(), |done| {
+            done.then_some(())
+        });
+        let path = root.join("plugin.kdl");
+        let log = history(&path);
+        assert!(
+            log.lines()
+                .any(|line| line.contains(&format!("[exec:{}]", path.display()))
+                    && line.contains("BeforeClose failed")
+                    && line.contains("exit status: 27")
+                    && line.contains("CLOSE_EXIT_SUFFIX")),
+            "{log}"
+        );
+        assert!(!calls(&root).contains("unload"));
+    }
+}
+
+#[test]
+fn manifest_runner_runtime_exit_reaches_status_and_history() {
+    capture_history();
+    let (_dir, root) = fixture("crash", "");
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    update(&mut test, id);
+    let (generation, instance, error) = test
+        .receiver::<PluginInstruction>()
+        .try_iter()
+        .find_map(|(i, _)| match i {
+            PluginInstruction::PluginFailed {
+                generation,
+                instance_id,
+                error,
+                failed_to_load: false,
+                ..
+            } => Some((generation, instance_id, error)),
+            _ => None,
+        })
+        .unwrap();
+    test.bridge
+        .plugin_failed(id, None, generation, instance, error, false)
+        .unwrap();
+    let current = status(&mut test, id);
+    assert_eq!(current.state, PluginState::Failed);
+    assert_eq!(current.runner_name, None);
+    let log = history(&root.join("plugin.kdl"));
+    for text in [current.latest_error.unwrap(), log] {
+        assert!(
+            text.contains("exit status: 28") && text.contains("UPDATE_EXIT_SUFFIX"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn manifest_runner_no_surviving_peer_propagates_once() {
+    capture_history();
+    let (_dir, root) = fixture("reject", "");
+    let mut test = TestBridge::new();
+    let [one, two, three] = [1, 2, 3].map(ClientId::new);
+    test.connect(&[one, two, three]);
+    // Skip the disconnected primary. Both remaining copies reach Hello.
+    test.bridge
+        .reserve_client(one)
+        .store(true, Ordering::Release);
+    let (id, _) = test
+        .bridge
+        .load_plugin(
+            &Some(run(&root)),
+            None,
+            Size::default(),
+            None,
+            false,
+            Some(one),
+            shown(),
+        )
+        .unwrap();
+    test.finish_failed_reload(id);
+    let failed = status(&mut test, id);
+    assert_eq!(failed.state, PluginState::Failed);
+    assert!(failed.clients.is_empty());
+    assert_eq!(failed.runner_name, None);
+    let error = failed.latest_error.unwrap();
+    assert!(
+        error.contains("no available primary") && error.contains("READY_STDERR_SUFFIX"),
+        "{error}"
+    );
+    let log = history(&root.join("plugin.kdl"));
+    assert_eq!(log.matches("offers protocol [1]").count(), 2, "{log}");
+    assert_eq!(log.matches("no available primary").count(), 1, "{log}");
+}
+
+#[test]
+fn manifest_runner_exec_multiline_output_and_stderr() {
+    capture_history();
+    let (_dir, root) = fixture("logs", "");
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let path = root.join("plugin.kdl");
+    let log = history(&path);
+    for label in ["output", "second", "diagnostic", "stderr"] {
+        let token = format!("{label}-one argument");
+        let line = log
+            .lines()
+            .find(|line| line.contains(&token))
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(
+            line.contains(&format!("[exec:{}]", path.display())),
+            "{line}"
+        );
+    }
+    assert_running(&status(&mut test, id));
 }

@@ -33,6 +33,41 @@ fn create_plugin_fs_entries(plugin_own_data_dir: &PathBuf, plugin_own_cache_dir:
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct ManifestAttempt {
+    pub marker: std::sync::OnceLock<String>,
+    pub tag: std::sync::OnceLock<Arc<str>>,
+}
+
+#[derive(Debug)]
+struct StartError {
+    message: String,
+    tag: Option<Arc<str>>,
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+pub(crate) fn report_peer_failure(
+    id: PluginId,
+    load: Option<u64>,
+    client: ClientId,
+    error: &anyhow::Error,
+) {
+    let message = format!("plugin {id} load {load:?} peer client {client} failed: {error:#}");
+    if let Some(tag) = error
+        .downcast_ref::<StartError>()
+        .and_then(|e| e.tag.as_deref())
+    {
+        crate::plugin_process::publish_error(tag, &message);
+    } else {
+        log::error!("{message}");
+    }
+}
+
 pub(crate) fn script_start_error(config: &PluginConfig) -> String {
     if let Some(selection) = &config.manifest
         && let Some(name) = &selection.runner
@@ -93,6 +128,7 @@ pub struct PluginLoader {
     pick_opening: Option<Arc<AtomicBool>>,
     plugin_id: PluginId,
     load_id: Option<u64>,
+    manifest_attempt: Arc<ManifestAttempt>,
     client_id: ClientId,
     plugin_cwd: PathBuf,
     plugin_own_data_dir: PathBuf,
@@ -163,6 +199,12 @@ impl PluginLoader {
             pick_cancelled: loading_context.pick_cancelled,
             pick_opening: loading_context.pick_opening,
             plugin_id: loading_context.plugin_id,
+            // Initial copies share one immutable selection. A later attachment
+            // prepares its own source and must never borrow the primary's tag.
+            manifest_attempt: loading_context
+                .pane_ticket
+                .and(loading_context.manifest_attempt)
+                .unwrap_or_default(),
             load_id: loading_context.pane_ticket.map(|ticket| ticket.load_id),
             client_id: loading_context.client_id,
             plugin_cwd: loading_context.plugin_cwd,
@@ -266,7 +308,10 @@ impl PluginLoader {
         if self.script_client_disconnected() {
             return self.clone_instance_for_other_clients();
         }
-        let err_context = || script_start_error(&self.plugin_config);
+        let err_context = || StartError {
+            message: script_start_error(&self.plugin_config),
+            tag: self.manifest_attempt.tag.get().cloned(),
+        };
         self.loading_indication.override_previous_error();
         // A load, and the instances it clones for the other clients, evaluate the source its
         // declaration was scanned from. An instance for a client attaching to a running plugin
@@ -653,6 +698,7 @@ impl PluginLoader {
             fixed_grants: grants.is_some(),
             registry: self.registry.clone(),
             worker_image: self.worker_image.clone(),
+            manifest_attempt: self.manifest_attempt.clone(),
             runner: None,
             paths: self.paths.clone(),
             issued_actors: Default::default(),
@@ -751,15 +797,14 @@ impl PluginLoader {
                 self.client_id = client_id;
                 self.client_cancel = client_cancel;
                 if let Err(error) = self.start_plugin() {
-                    log::error!(
-                        "plugin {} load {:?} peer client {client_id} failed: {error:#}",
-                        self.plugin_id,
-                        self.load_id,
-                    );
-                    peer_failure.get_or_insert(error);
+                    if peer_failure.is_none() {
+                        peer_failure = Some((client_id, error));
+                    } else {
+                        report_peer_failure(self.plugin_id, self.load_id, client_id, &error);
+                    }
                 }
             }
-            if let Some(error) = peer_failure {
+            if let Some((client, error)) = peer_failure {
                 // Like a failed later attachment, a failed peer must not fail surviving
                 // instances. The outer load/reload completion replays cached work once,
                 // after all peers have been attempted. A deferred primary is still live:
@@ -769,10 +814,12 @@ impl PluginLoader {
                     && map.has_available_instance(self.plugin_id)
                     && (!self.web.is_target(self.plugin_id)
                         || self.web.selected(self.plugin_id).is_some());
+                drop(map);
                 if !survives {
                     return Err(error)
-                        .context("no available primary or peer survived initialization");
+                        .with_context(|| format!("no available primary or peer survived initialization (peer client {client})"));
                 }
+                report_peer_failure(self.plugin_id, self.load_id, client, &error);
             }
         }
         Ok(())

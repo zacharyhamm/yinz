@@ -3198,3 +3198,136 @@ build "./build""#,
         observed(&folder);
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn plugin_runner_status_manifest_history_and_recovery() {
+    let session = Session::with_setup(|dir| {
+        let peer = std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap();
+        for name in ["tools", "other"] {
+            let root = dir.join(name);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("entry.data"), "logs").unwrap();
+            std::fs::write(
+                root.join("plugin.kdl"),
+                "runner \"example\"\nentrypoint \"entry.data\"\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("config.kdl"),
+            format!(
+                r#"
+load_plugins clear-defaults=true {{}}
+detachable_panes false
+plugin_runners {{ example {peer:?} "manifest-local" "fixture"; }}
+plugins {{ my-tools location="{}"; }}
+"#,
+                url::Url::from_file_path(dir.join("tools")).unwrap()
+            ),
+        )
+        .unwrap();
+    });
+    let log = |target: &str| success(session.run(&["plugins", "log", target, "--json"], None));
+    let wait = |target: &str, state: &str, needle: &str| {
+        let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+        loop {
+            let current = log(target);
+            if current["plugins"][0]["state"] == state
+                && current["output"].as_str().unwrap().contains(needle)
+            {
+                break current;
+            }
+            assert!(std::time::Instant::now() < deadline, "{current}");
+        }
+    };
+    let start = |target| {
+        success(session.run(&["plugins", "start", target, "--json"], None))["plugins"][0]["id"]
+            .clone()
+    };
+    let tools = start("my-tools");
+    let other = start("./other");
+    assert_ne!(tools, other);
+    wait("my-tools", "running", "stderr-tools");
+    wait("./other", "running", "stderr-other");
+    let details = "runner: script version: 2 protocol: 1";
+    let list = session.plugin_cli(&["plugins", "list", "--running"]);
+    assert_eq!(list.matches(details).count(), 2, "{list}");
+    let root = session.0.path().canonicalize().unwrap();
+    for (name, excluded, id, targets) in [
+        (
+            "tools",
+            "other",
+            &tools,
+            &["./tools", "./tools/plugin.kdl", "file:tools", "my-tools"][..],
+        ),
+        ("other", "tools", &other, &["./other"][..]),
+    ] {
+        let tag = format!("[example:{}]", root.join(name).join("entry.data").display());
+        for target in targets {
+            let current = log(target);
+            let plugin = &current["plugins"][0];
+            assert_eq!(&plugin["id"], id, "{current}");
+            assert_eq!(plugin["state"], "running");
+            assert_eq!(plugin["runner_name"], "script");
+            assert_eq!(plugin["runner_version"], "2");
+            assert_eq!(plugin["protocol_version"], 1);
+            assert_eq!(current["historical"], true);
+            assert!(current["runtime"].as_str().unwrap().contains(details));
+            let plain = session.plugin_cli(&["plugins", "log", target]);
+            assert!(
+                plain.starts_with(&format!("plugin_{id}: running")) && plain.contains(details),
+                "{plain}"
+            );
+            for text in [plain.as_str(), current["output"].as_str().unwrap()] {
+                for prefix in ["output", "second", "diagnostic", "stderr"] {
+                    let token = format!("{prefix}-{name}");
+                    assert!(
+                        text.lines()
+                            .any(|line| line.contains(&tag) && line.contains(&token)),
+                        "{text}"
+                    );
+                    assert!(!text.contains(&format!("{prefix}-{excluded}")), "{text}");
+                }
+            }
+        }
+    }
+    let reload = |mode| {
+        std::fs::write(root.join("tools/entry.data"), mode).unwrap();
+        session.plugin_cli(&["plugins", "reload", "./tools/plugin.kdl"]);
+    };
+    for (mode, needle, suffix) in [
+        (
+            "reject",
+            "runner script 2 selected protocol 42",
+            "READY_STDERR_SUFFIX",
+        ),
+        ("exit", "exit status: 26", "INITIALIZE_EXIT_SUFFIX"),
+    ] {
+        reload(mode);
+        let current = wait("my-tools", "failed", needle);
+        let plugin = &current["plugins"][0];
+        assert_eq!(plugin["id"], tools);
+        for field in ["runner_name", "runner_version", "protocol_version"] {
+            assert!(plugin.get(field).is_none(), "{current}");
+        }
+        for text in [
+            plugin["latest_error"].as_str().unwrap(),
+            current["output"].as_str().unwrap(),
+        ] {
+            assert!(
+                text.contains("example") && text.contains(needle) && text.contains(suffix),
+                "{text}"
+            );
+            if mode == "reject" {
+                assert!(text.contains("offers protocol [1]"), "{text}");
+            }
+        }
+        assert!(!log("./other")["output"].as_str().unwrap().contains(suffix));
+        reload("logs");
+        let recovered = wait("file:tools", "running", "output-tools");
+        assert_eq!(recovered["plugins"][0]["id"], tools);
+        assert_eq!(recovered["plugins"][0]["runner_name"], "script");
+        assert!(recovered["plugins"][0]["latest_error"].is_null());
+    }
+}

@@ -255,7 +255,13 @@ impl WorkerRuntime {
         {
             self.poison()
         }
-        Ok(outcome?.map(|_| ()))
+        let outcome = outcome.map_err(|error| self.retired_error(error))?;
+        Ok(outcome.map_result(|result| {
+            result.map(|_| ()).map_err(|error| match error {
+                EvalError::Setup(e) => EvalError::Setup(self.retired_error(e)),
+                EvalError::Evaluation(e) => EvalError::Evaluation(self.retired_error(e)),
+            })
+        }))
     }
     pub(super) fn poison(&mut self) {
         self.failed = true;

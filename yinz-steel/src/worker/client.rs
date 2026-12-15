@@ -34,10 +34,16 @@ use super::{
 use crate::{InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
 #[derive(Debug)]
-struct RunnerExit(String);
+enum RunnerExit {
+    Eof,
+    Status(std::process::ExitStatus),
+}
 impl std::fmt::Display for RunnerExit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Eof => f.write_str("runner stdout EOF"),
+            Self::Status(status) => write!(f, "runner exited with {status}"),
+        }
     }
 }
 impl std::error::Error for RunnerExit {}
@@ -724,8 +730,8 @@ impl WorkerRuntime {
                     "failed before Ready"
                 };
                 bail!(
-                    "{tag} {phase} ({error:#}), stderr={}",
-                    runtime.diagnostics.retained()
+                    "{tag} {phase} ({error:#}), {}",
+                    runtime.retirement_details(&error)
                 );
             }
             runtime.startup_deadline = Some(deadline);
@@ -1070,10 +1076,15 @@ impl WorkerRuntime {
 
     fn admit_process(&mut self) -> Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.process.admit(&self.diagnostics).inspect_err(|_| {
+        if let Err(error) = self.process.admit(&self.diagnostics) {
             self.failed = true;
+            if self.ordinary {
+                self.diagnostics.retire(self.transport.stderr(), false);
+                return Err(self.retired_error(error));
+            }
             self.diagnostics.offer();
-        })?;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1096,6 +1107,37 @@ impl WorkerRuntime {
         self.complete(exchange, charges)
     }
 
+    // Read the completed wait only. EOF and broken pipes can win the race
+    // against the transport's status check, and retirement may force a kill.
+    fn retirement_details(&self, error: &anyhow::Error) -> String {
+        use std::os::unix::process::ExitStatusExt;
+        let status = match self.process.reaped_status() {
+            Some(_)
+                if matches!(
+                    error.downcast_ref::<RunnerExit>(),
+                    Some(RunnerExit::Status(_))
+                ) =>
+            {
+                String::new()
+            },
+            Some(status) if status.signal() == Some(libc::SIGKILL) => {
+                format!("runner exited by forced termination ({status}), ")
+            },
+            Some(status) => format!("runner exited with {status}, "),
+            None => "runner exit status unavailable, ".into(),
+        };
+        format!("{status}stderr={}", self.diagnostics.retained())
+    }
+
+    fn retired_error(&self, error: anyhow::Error) -> anyhow::Error {
+        if self.ordinary {
+            let details = self.retirement_details(&error);
+            error.context(details)
+        } else {
+            error
+        }
+    }
+
     fn complete(
         &mut self,
         exchange: Result<Outcome<Output, EvalError>>,
@@ -1110,7 +1152,7 @@ impl WorkerRuntime {
                 if let Some(group) = &mut self.group {
                     *group = charges;
                 }
-                if result.result.is_err() {
+                if self.ordinary || result.result.is_err() {
                     self.diagnostics.offer();
                 }
                 Ok(result)
@@ -1119,7 +1161,7 @@ impl WorkerRuntime {
                 self.failed = true;
                 self.process.terminate();
                 self.diagnostics.retire(self.transport.stderr(), false);
-                Err(error)
+                Err(self.retired_error(error))
             },
         }
     }

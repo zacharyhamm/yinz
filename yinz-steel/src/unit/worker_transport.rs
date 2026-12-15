@@ -2944,6 +2944,62 @@ mod manifest_runner_describe_tests {
     }
 
     #[test]
+    fn runner_status_early_exit_and_rejection() {
+        for (mode, selection, suffix) in [
+            (
+                "manifest-early-exit",
+                "runner unknown unknown selected protocol unknown",
+                "EARLY_EXIT_SUFFIX",
+            ),
+            (
+                "manifest-reject",
+                "runner script 2 selected protocol 42",
+                "READY_STDERR_SUFFIX",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let program = std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let sink = captured.clone();
+            let error = Client::command(
+                CommandLaunch {
+                    program: Path::new(&program),
+                    args: &[mode.into()],
+                    root: &root,
+                    label: "example",
+                    id: "1".into(),
+                    overlay: Default::default(),
+                    inherited: Default::default(),
+                },
+                Default::default(),
+                |_, _, _| panic!(),
+                move |bytes| {
+                    sink.lock().unwrap().extend_from_slice(bytes);
+                    Ok(())
+                },
+            )
+            .err()
+            .unwrap();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(selection) && message.contains("offers protocol [1]"),
+                "{message}"
+            );
+            if mode == "manifest-early-exit" {
+                assert_eq!(message.matches("exit status: 25").count(), 1, "{message}");
+            }
+            assert_eq!(message.matches(suffix).count(), 1, "{message}");
+            assert_eq!(
+                String::from_utf8_lossy(&captured.lock().unwrap())
+                    .matches(suffix)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
     fn manifest_runner_describe_frame_fit_and_unsent_over() {
         let (_dir, mut client) = peer("manifest-describe");
         let call = |configuration| {

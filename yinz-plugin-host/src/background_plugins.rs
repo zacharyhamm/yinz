@@ -7,6 +7,18 @@ use yinz_types::cli::{PluginOperation, PluginRequest, PluginResponse, PluginStat
 // statuses even when JSON escaping costs six bytes per input byte.
 const MAX_STATUS_ERROR_BYTES: usize = 8 * 1024;
 
+fn status_identity(value: &str) -> String {
+    const LIMIT: usize = 256;
+    const ELISION: &str = " … [elided] … ";
+    if value.len() <= LIMIT {
+        return value.to_owned();
+    }
+    let half = (LIMIT - ELISION.len()) / 2;
+    let head = value.floor_char_boundary(half);
+    let tail = value.ceil_char_boundary(value.len() - half);
+    format!("{}{ELISION}{}", &value[..head], &value[tail..])
+}
+
 fn status_error(error: &str) -> String {
     const ELISION: &str = " … [elided] … ";
     if error.len() <= MAX_STATUS_ERROR_BYTES {
@@ -401,11 +413,16 @@ impl PluginBridge {
     }
 
     fn plugin_status(&self, id: PluginId, run: &RunPlugin) -> PluginStatus {
-        let mut clients = self
-            .plugin_map
-            .lock()
-            .unwrap()
-            .owner_client_ids_of_plugin_id(id);
+        let (mut clients, runner_name, runner_version, protocol_version) = {
+            let map = self.plugin_map.lock().unwrap();
+            let runner = map.runner_identity(id);
+            (
+                map.owner_client_ids_of_plugin_id(id),
+                runner.map(|(identity, _)| status_identity(&identity.name)),
+                runner.map(|(identity, _)| status_identity(&identity.version)),
+                runner.map(|(_, version)| *version),
+            )
+        };
         clients.sort();
         let latest_error = self.latest_plugin_errors.get(&id).map(|error| {
             if self.web.is_target(id) {
@@ -441,6 +458,9 @@ impl PluginBridge {
             (panes.background(id), panes.presence(id))
         };
         PluginStatus {
+            runner_name,
+            runner_version,
+            protocol_version,
             id,
             location: match &self.loaded_plugin_identity(id, run.clone()).location {
                 RunPluginLocation::File(path) => Url::from_file_path(path)

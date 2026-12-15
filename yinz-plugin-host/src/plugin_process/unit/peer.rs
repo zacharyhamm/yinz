@@ -374,6 +374,7 @@ fn interrupt_during_host_reply() {
 // are injectable. The real watchdog owns the interrupt and joins on disposal.
 #[derive(Clone)]
 pub(crate) struct CleanupProbe {
+    label: &'static str,
     expire_clock: bool,
     start: crossbeam::channel::Receiver<()>,
     interrupted: crossbeam::channel::Sender<()>,
@@ -405,9 +406,17 @@ impl CleanupProbe {
         self.interrupted.send(()).unwrap();
     }
     pub(super) fn outcome(&self, result: &Result<()>) {
-        let error = result.as_ref().unwrap_err().to_string();
+        let failure = result.as_ref().unwrap_err();
+        assert_eq!(
+            failure.to_string(),
+            format!("unloading {} plugin", self.label)
+        );
+        let error = failure.root_cause().to_string();
         if self.expire_clock {
-            assert_eq!(error, "Steel unload exceeded its two-second deadline");
+            assert_eq!(
+                error,
+                format!("{} unload exceeded its two-second deadline", self.label)
+            );
         } else {
             assert!(
                 error.contains("interrupted") || error.contains("exited"),
@@ -429,16 +438,30 @@ impl CleanupProbe {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pending_unload_grace_retires_process() {
-    for expire_clock in [true, false] {
+    capture_history();
+    for (steel, expire_clock) in [(false, true), (false, false), (true, true), (true, false)] {
         let direct = rv::direct().unwrap();
         let witness = direct.witness();
         witness.watch(&[CommandType::GetPluginIds]);
         let dir = tempfile::tempdir().unwrap();
-        let path = path(&dir);
+        let path = if steel {
+            path(&dir).with_extension("scm")
+        } else {
+            path(&dir)
+        };
         let trace = Trace::default();
         let gate = Gate::new(&trace, &path);
-        let mut plugin =
-            PluginProcess::start(spec(&path, "host-pending"), test_env(), Arc::default()).unwrap();
+        let mut env = test_env();
+        env.resolved_source_path = Some(path.clone());
+        let mut plugin = if steel {
+            PluginProcess::new(r#"
+                (define (unload) (yinz-deferred))
+                (define cache yinz-agent-cache-event)
+                (set! yinz-agent-cache-event (lambda (event) (yinz-command "GetPluginIds") (cache event)))
+            "#, &path, env, Arc::default()).unwrap()
+        } else {
+            PluginProcess::start(spec(&path, "host-pending"), env, Arc::default()).unwrap()
+        };
         let g = plugin.generation();
         let actor = ClientId::for_attachment(3, AttachmentGeneration([4; 16]));
         let reply = queued(g, actor, Event::InputReceived);
@@ -449,6 +472,7 @@ fn pending_unload_grace_retires_process() {
         let (interrupted, rx) = crossbeam::channel::bounded(1);
         let events = Arc::new(Mutex::new(vec![]));
         plugin.cleanup_probe = Some(CleanupProbe {
+            label: if steel { "Steel" } else { "fixture" },
             expire_clock,
             start,
             interrupted,
@@ -475,6 +499,19 @@ fn pending_unload_grace_retires_process() {
         }
         drop(plugin);
         removed(g);
+        if !steel {
+            let history = history(&path);
+            assert!(history.contains("unloading fixture plugin"), "{history}");
+            assert!(!history.contains("Steel"), "{history}");
+            if expire_clock {
+                assert!(history.contains("fixture unload exceeded its two-second deadline"));
+            } else {
+                assert!(
+                    history.contains("interrupted") || history.contains("exited"),
+                    "{history}"
+                );
+            }
+        }
         if expire_clock {
             assert_eq!(
                 *events.lock().unwrap(),
@@ -1178,4 +1215,35 @@ pub(crate) mod registry {
         assert!(process.tick().is_err());
         process.dispose_with_cleanup(false);
     }
+}
+
+struct History(Mutex<Vec<String>>);
+static HISTORY: History = History(Mutex::new(Vec::new()));
+impl log::Log for History {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        HISTORY.0.lock().unwrap().push(record.args().to_string());
+    }
+    fn flush(&self) {}
+}
+
+pub(crate) fn capture_history() {
+    log::set_logger(&HISTORY).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+}
+
+pub(crate) fn history(path: &Path) -> String {
+    use yinz_plugin_authoring::{log_target_tail, LogIdentity, LogTarget};
+    use yinz_types::input::layout::RunPluginLocation;
+    let other = path.with_file_name("other").join("plugin.kdl");
+    let marker = LogIdentity::manifest(&RunPluginLocation::File(other.clone()), &other).marker();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("history");
+    let lines = HISTORY.0.lock().unwrap().join("\n");
+    std::fs::write(&file, format!("{lines}\n{marker} unrelated-source\n")).unwrap();
+    let selected = log_target_tail(&file, &LogTarget::File(path.into()), 1000).unwrap();
+    assert!(!selected.contains("unrelated-source"));
+    selected
 }

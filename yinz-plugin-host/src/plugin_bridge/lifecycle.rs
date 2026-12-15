@@ -79,7 +79,7 @@ pub struct LoadingContext {
     pub temporary_data_dir: Arc<OwnedDir>,
     pub plugin_own_cache_dir: PathBuf,
     pub plugin_config: PluginConfig,
-    manifest_attempt: Option<Arc<std::sync::OnceLock<String>>>,
+    pub(crate) manifest_attempt: Option<Arc<crate::plugin_loader::ManifestAttempt>>,
     pub data_owner: Url,
     pub tab_index: Option<TabId>,
     pub path_to_default_shell: PathBuf,
@@ -282,7 +282,9 @@ impl LoadingContext {
         }
         if let Some(runner) = self.registry.manifest(
             &mut self.plugin_config,
-            self.pane_ticket.and(self.manifest_attempt.as_deref()),
+            self.pane_ticket
+                .and(self.manifest_attempt.as_deref())
+                .map(|a| &a.marker),
         )? {
             self.runner = runner;
         }
@@ -520,7 +522,7 @@ fn close_plugin_instance(
         match apply_before_close_event_to_plugin(plugin_id, client_id, &mut rp, senders.clone()) {
             Ok(()) => {},
             Err(e) => {
-                log::error!("{:?}", e);
+                report_before_close(&rp, &e);
                 rp.mark_failed();
                 let stringified_error = format!("{:?}", e).replace("\n", "\n\r");
                 if !rp.is_disposed() {
@@ -1067,9 +1069,13 @@ impl PluginBridge {
         if load_id.is_some_and(|id| !self.load_is_current(plugin_id, id)) {
             return Ok(());
         }
+        let mut failed_tag = None;
         if !failed_to_load {
             let mut map = self.plugin_map.lock().unwrap();
             let instances = map.pipe_failure_instances(plugin_id, instance_id, generation);
+            failed_tag = instances
+                .first()
+                .and_then(|(client, _, _)| map.manifest_tag(plugin_id, *client));
             if instances.is_empty() && (instance_id.is_some() || generation.is_some()) {
                 return Ok(());
             }
@@ -1181,19 +1187,15 @@ impl PluginBridge {
             })
             .context("resolve notifications after policy failure")
             .non_fatal();
-        let attempted = load_id.and_then(|_| self.manifest_attempts.get(&plugin_id)?.get());
-        if let Some(identity) = attempted
+        let attempted = load_id.and_then(|_| self.manifest_attempts.get(&plugin_id));
+        if let Some(tag) = failed_tag.as_ref().or_else(|| attempted?.tag.get()) {
+            crate::plugin_process::publish_error(tag, &error);
+        } else if let Some(marker) = attempted
+            .and_then(|a| a.marker.get())
             .cloned()
             .or_else(|| self.plugin_map.lock().unwrap().log_identity(plugin_id))
         {
-            // The diagnostic sent to the client already includes its source on the first line.
-            for line in error.lines() {
-                if line.starts_with(&identity) {
-                    log::error!("{line}");
-                } else {
-                    log::error!("{identity} {line}");
-                }
-            }
+            crate::plugin_process::publish_error(&marker, &error);
         }
         self.web.failed(
             plugin_id,
@@ -1434,7 +1436,7 @@ impl PluginBridge {
                         senders.clone(),
                     ) {
                         running_plugin.mark_failed();
-                        log::error!("{:?}", e);
+                        report_before_close(&running_plugin, &e);
                     }
                 }
                 running_plugin.dispose();
@@ -1820,7 +1822,7 @@ impl PluginBridge {
                                 "attach trace: plugin executor client_id={client_id} plugin_id={plugin_id} plugin load failed after {:?}",
                                 load_started_at.elapsed()
                             );
-                            log::error!("Failed to load plugin for new client: {}", e);
+                            crate::plugin_loader::report_peer_failure(plugin_id, Some(load_id), client_id, &e);
                             finish_failed_attach(&senders, load_id, plugin_id);
                         },
                     }
@@ -2027,6 +2029,16 @@ fn handle_plugin_successful_loading(
     let _ = senders.send_to_screen(ScreenInstruction::RequestStateUpdateForPlugins);
     let _ = senders.send_to_background_jobs(BackgroundJob::ReportPluginList(plugin_list));
     let _ = senders.send_to_plugin(PluginInstruction::RequestStateUpdateForPlugin(plugin_id));
+}
+
+// Stop and reload retire the instance before this callback. Its stale crash
+// notification cannot be used to attribute the final diagnostic.
+fn report_before_close(plugin: &crate::plugin_map::RunningPlugin, error: &anyhow::Error) {
+    if let Some(tag) = plugin.env().manifest_attempt.tag.get() {
+        crate::plugin_process::publish_error(tag, &format!("BeforeClose failed: {error:#}"));
+    } else {
+        log::error!("{error:?}");
+    }
 }
 
 /// End a new client's load of a plugin that still runs for the other clients: the loading

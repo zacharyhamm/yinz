@@ -420,3 +420,56 @@ fn explicit_scheme_history_ignores_competing_scripts() {
         }
     }
 }
+
+#[test]
+fn manifest_directory_and_alias_select_only_marked_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let [selected, other] = ["tools", "other"].map(|name| {
+        let root = cwd.join(name);
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("plugin.kdl");
+        std::fs::write(&path, "runner \"exec\"\ncommand \"peer\"\n").unwrap();
+        LogIdentity::manifest(&RunPluginLocation::File(path.clone()), &path).marker()
+    });
+    let aliases = PluginAliases::from_data(
+        [(
+            "my-tools".into(),
+            RunPlugin {
+                location: RunPluginLocation::File(cwd.join("tools")),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    );
+    let path = cwd.join("tools/plugin.kdl");
+    let url = format!("file://{}", path.display());
+    let file = cwd.join("log");
+    let tag = format!("[exec:{}]", path.display());
+    let first = format!("{selected} {tag} output\n");
+    let second = format!("{selected} {tag} [stderr] final\n");
+    std::fs::write(
+        &file,
+        format!("{first}{other} {tag} foreign\n{tag} unmarked\n{second}"),
+    )
+    .unwrap();
+    for name in [
+        "./tools",
+        "./tools/plugin.kdl",
+        "file:tools",
+        "my-tools",
+        url.as_str(),
+    ] {
+        let target = resolve_log_target(name, None, None, &aliases, &cwd).unwrap();
+        assert_eq!(
+            log_target_tail(&file, &target, 1).unwrap(),
+            second,
+            "{name}"
+        );
+        assert_eq!(
+            log_target_tail(&file, &target, 10).unwrap(),
+            format!("{first}{second}"),
+            "{name}"
+        );
+    }
+}

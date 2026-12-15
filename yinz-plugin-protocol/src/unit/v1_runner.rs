@@ -13,6 +13,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         std::fs::write(marker, "started")?;
     }
+    // Select local fixture behavior before Ready, without inspecting Initialize.
+    let mode = if mode == "manifest-local" {
+        format!(
+            "manifest-{}",
+            std::fs::read_to_string(std::env::args_os().nth(3).unwrap())?
+        )
+    } else {
+        mode
+    };
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let HostMessage::Hello(h) = CODEC.read_json(&mut input)? else {
@@ -67,9 +76,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ready.capabilities.push("describe".into());
         }
     }
+    let reject_peer = mode == "manifest-peer"
+        && match std::fs::File::create_new("primary") {
+            Ok(_) => false,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => true,
+            Err(e) => return Err(e.into()),
+        };
+    if reject_peer || mode == "manifest-reject" {
+        eprintln!("negotiation detail\nREADY_STDERR_SUFFIX");
+        ready.version = 42;
+    }
     match mode.as_str() {
         "probe-exit" => return Ok(()),
         "probe-disagree" => ready.capabilities.clear(),
+        "manifest-early-exit" => {
+            eprintln!("EARLY_EXIT_SUFFIX");
+            std::process::exit(25);
+        },
+        "manifest-large" => {
+            ready.runner.name = "λ".repeat(5000);
+            ready.runner.version = "山".repeat(5000);
+        },
+        "manifest-alternate" => ready.runner.version = "3".into(),
         "version" => ready.version = 2,
         "missing" => ready.capabilities.remove(1).clear(),
         "malformed" => {
@@ -649,8 +677,9 @@ fn manifest(
     assert_ne!(init.plugin.generation, 0);
     assert!(!init.server.binary.is_empty());
     assert_eq!(init.runner, Json::Null);
+    let local = std::env::args().nth(1).as_deref() == Some("manifest-local");
     let mut args = std::env::args().skip(2);
-    let label = args.next().expect("label");
+    let mut label = args.next().expect("label");
     if mode == "manifest-configured" {
         assert!(matches!(init.plugin.location, RunPluginLocation::Git(_)));
         let entry = root.join("entry.data");
@@ -660,7 +689,14 @@ fn manifest(
         assert!(matches!(init.plugin.location, RunPluginLocation::Git(_)));
         assert_eq!(init.entry, None);
     } else {
-        assert_eq!(init.entry, None);
+        if local {
+            let entry = root.join("entry.data");
+            assert_eq!(init.entry.as_ref(), Some(&entry));
+            assert_eq!(args.next().as_deref(), entry.to_str());
+            label = root.file_name().unwrap().to_str().unwrap().to_owned();
+        } else {
+            assert_eq!(init.entry, None);
+        }
         assert_eq!(
             init.plugin.location,
             RunPluginLocation::File(root.join("plugin.kdl"))
@@ -703,6 +739,10 @@ fn manifest(
             command: json!("GetPluginIds"),
         })
     };
+    if mode == "manifest-exit" {
+        eprintln!("INITIALIZE_EXIT_SUFFIX");
+        std::process::exit(26);
+    }
     if mode == "manifest-init-host" {
         CODEC.write_json(output, &forbidden(id))?;
         let _: HostMessage = CODEC.read_json(input)?;
@@ -722,6 +762,11 @@ fn manifest(
         if mode == "manifest-workers-init-error" {
             initial.value = Err("worker initialization refused".into());
         }
+    }
+    if mode == "manifest-logs" {
+        eprintln!("stderr-{label}");
+        initial.output = format!("output-{label}\nsecond-{label}").into();
+        initial.diagnostics = format!("diagnostic-{label}").into();
     }
     CODEC.write_json(output, &RunnerMessage::Finished(initial))?;
     let mut count = 0;
@@ -988,6 +1033,14 @@ fn manifest(
                             None,
                         )??;
                     }
+                }
+                if mode == "manifest-close" && e.event == "BeforeClose" {
+                    eprintln!("CLOSE_EXIT_SUFFIX");
+                    std::process::exit(27);
+                }
+                if mode == "manifest-crash" && e.event == "ConfigWasWrittenToDisk" {
+                    eprintln!("UPDATE_EXIT_SUFFIX");
+                    std::process::exit(28);
                 }
                 if e.event.get("Hook").is_some() {
                     writeln!(log, "hook {}", call.actor.as_ref().unwrap().id)?;
