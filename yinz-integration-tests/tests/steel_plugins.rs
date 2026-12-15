@@ -1585,6 +1585,7 @@ fn manifest_command(
 #[test]
 fn manifest_build_session_in_place_keeps_original_target() {
     use yinz_types::cli::PluginState;
+    use yinz_types::internal_ids::TerminalId;
     for remove_target in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1623,8 +1624,8 @@ keybinds {{
                 "layout { pane focus=true; pane; }".into(),
             ))
             .start();
-        let first = session.expect_pty_spawn();
-        let second = session.expect_pty_spawn();
+        let first = session.expect_pty_spawn_for(TerminalId::new(0));
+        let second = session.expect_pty_spawn_for(TerminalId::new(1));
         first.output(b"ORIGINAL\r\n");
         second.output(b"SURVIVOR\r\n");
         session.wait_until("both terminals", |s| {
