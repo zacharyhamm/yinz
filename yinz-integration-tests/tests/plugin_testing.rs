@@ -819,6 +819,57 @@ plugin_runners {{
     }
 
     #[test]
+    fn manifest_runner_session_initializes_and_reaps_named_workers() {
+        use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
+
+        let f = Fixture::new(false);
+        fs::write(
+            f.root.join("plugin.kdl"),
+            r#"runner "exec"
+command "./peer" "manifest-names-workers" "demo"
+pane
+workers "first" "second"
+"#,
+        )
+        .unwrap();
+        fs::write(f.root.join("names.json"), r#"["first","second"]"#).unwrap();
+        // Parent Load and render can only succeed after both worker initializations.
+        fs::write(
+            f.root.join("smoke.integration.test.scm"),
+            r#"(test "workers" (hash "grants" '()) (lambda ()
+  (test-session "start")
+  (test-session "load" (hash "path" "./plugin.kdl"))
+  (test-wait-for-text "size demo")))"#,
+        )
+        .unwrap();
+        let report = f.cli(&["demo"], &f.config(), true);
+        assert_eq!(report.tests.len(), 1);
+        assert_eq!(report.tests[0].name, "workers");
+        let calls = fs::read_to_string(f.root.join("calls")).unwrap();
+        assert!(calls.lines().any(|line| line == "names"), "{calls}");
+        let mut workers = Vec::new();
+        for entry in fs::read_dir(&f.root).unwrap() {
+            let entry = entry.unwrap();
+            if !entry.file_name().to_string_lossy().starts_with("worker-") {
+                continue;
+            }
+            let log = fs::read_to_string(entry.path()).unwrap();
+            let header = log.lines().next().unwrap();
+            let (name, pid) = header
+                .strip_prefix("worker ")
+                .unwrap()
+                .split_once(' ')
+                .unwrap();
+            let pid = Pid::from_raw(pid.parse().unwrap());
+            assert!(pid.as_raw() > 1);
+            assert_eq!(killpg(pid, None), Err(Errno::ESRCH), "{log}");
+            workers.push(name.to_owned());
+        }
+        workers.sort();
+        assert_eq!(workers, ["first", "second"]);
+    }
+
+    #[test]
     fn cli_real_key_and_assertion_cleanup() {
         for custom in [false, true] {
             let f = Fixture::new(custom);

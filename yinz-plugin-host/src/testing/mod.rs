@@ -723,10 +723,6 @@ fn bounded_error(error: &anyhow::Error) -> String {
 fn read_manifest(path: PathBuf) -> Result<ManifestInfo> {
     let mut selection = yinz_config::plugins::ManifestSelection::new(path)?;
     let file = selection.read_file(None)?;
-    anyhow::ensure!(
-        file.manifest.workers.is_empty(),
-        "manifest workers are unsupported"
-    );
     Ok(ManifestInfo {
         path: selection.identity(),
         runner: selection.runner.context("missing manifest runner")?,
