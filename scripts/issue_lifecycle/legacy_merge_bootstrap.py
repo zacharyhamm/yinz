@@ -898,6 +898,8 @@ class Guard:
         device = platform(self.repo, self.common, Path(binding["worktree"]))
         require(read(records / "checkout.json") == {**transaction, "tree": receipt["tree"], "filesystem": device,
                                                    "syncfs": "completed"}, "Missing or conflicting Git durability witness")
+        # A concurrent Git operation can move main during the Agenda read.
+        already_done = self.check_issue(binding, allow_done=True)
         main = direct_main(self.repo)
         issue_view(self.repo, Path(binding["worktree"]), binding["expectedBranch"], candidate)
         exact_checkout(self.repo, main)
@@ -907,7 +909,6 @@ class Guard:
             require(receipt["mergedCommit"] == candidate and raw_git(
                 self.repo, "merge-base", "--is-ancestor", candidate, main, check=False).returncode == 0,
                 "Bootstrapped candidate is no longer contained in main")
-        already_done = self.check_issue(binding, allow_done=True)
         if receipt["status"] == "verified" and finalize:
             receipt.update(status="merged", mergedCommit=candidate, mergedAt=git.now())
             publish(path, receipt)

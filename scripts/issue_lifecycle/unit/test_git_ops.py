@@ -1499,6 +1499,69 @@ if sys.argv[4:6] == ["item", "add"]:
                 })
             self.assertEqual(bootstrap.read(file)["status"], "confirmed")
 
+    def test_scoped_agenda_refuses_main_restored_during_final_status_read(self):
+        with self.bootstrap_fixture() as (guard, request, _):
+            guard.reserve(request)
+            attempt = request["attemptId"]
+            records = guard.attempt_directory(attempt)
+            path = records / "receipt.json"
+            publish = bootstrap.publish
+
+            def interrupt_final_receipt(file, value, **kwargs):
+                if file == path and value["status"] == "merged":
+                    raise OSError("interrupted merged receipt write")
+                return publish(file, value, **kwargs)
+
+            with mock.patch.object(bootstrap, "publish", side_effect=interrupt_final_receipt):
+                with self.assertRaisesRegex(git_ops.LifecycleError, "interrupted merged receipt write"):
+                    guard.integrate(request)
+            verified = bootstrap.read(path)
+            self.assertEqual(verified["status"], "verified")
+            base, candidate = verified["baseCommit"], verified["rebasedCommit"]
+            self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), candidate)
+            check_issue = guard.check_issue
+            completion = records / "completion.json"
+
+            def restore_during_final_read(binding, *, allow_done=False):
+                already_done = check_issue(binding, allow_done=allow_done)
+                # Completion writes its intent between the initial and final receipt reads.
+                if allow_done and (operation != "complete" or completion.exists()):
+                    self.git(self.repo, "reset", "--hard", base)
+                return already_done
+
+            operation = "replay"
+            with mock.patch.object(guard, "check_issue", side_effect=restore_during_final_read):
+                with self.assertRaisesRegex(git_ops.LifecycleError, "main at the exact candidate"):
+                    guard.integrate(request)
+                self.assertEqual(bootstrap.read(path), verified)
+                self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
+                self.git(self.repo, "reset", "--hard", candidate)
+            merged = guard.integrate(request)
+            self.assertEqual(merged["status"], "merged")
+
+            for operation, call, args in (
+                ("follow-up", guard.follow_up, {"argv": [
+                    "--workspace", "default", "--json", "item", "add", "Follow-up from #7: smoke", "--note", "note",
+                ]}),
+                ("complete", guard.complete, {
+                    "outcome": {"outcomeMet": True, "summary": "landed"}, "stateDigest": "state",
+                }),
+            ):
+                with (
+                    self.subTest(operation=operation),
+                    mock.patch.object(guard, "check_issue", side_effect=restore_during_final_read),
+                    mock.patch.object(
+                        guard, "guarded_agenda", side_effect=AssertionError("launched an Agenda writer"),
+                    ) as writer,
+                ):
+                    with self.assertRaisesRegex(git_ops.LifecycleError, "no longer contained in main"):
+                        call({"attemptId": attempt, **args})
+                    writer.assert_not_called()
+                    self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
+                    self.git(self.repo, "reset", "--hard", candidate)
+            self.assertEqual(bootstrap.read(completion)["status"], "pending")
+            self.assertFalse(bootstrap.read(self.agenda)["item"]["completed"])
+
     def test_scoped_bootstrap_exact_ref_and_existing_hooks(self):
         with self.bootstrap_fixture() as (guard, request, worktree):
             hooks = self.root / "effective-hooks"
