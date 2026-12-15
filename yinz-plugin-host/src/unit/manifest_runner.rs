@@ -3481,6 +3481,78 @@ fn manifest_build_late_peer_replay_on_launch_and_replacement() {
     }
 }
 
+fn attachment_indications(test: &TestBridge, id: PluginId) -> Vec<(ClientId, String)> {
+    let screen = test.receiver::<ScreenInstruction>();
+    screen
+        .try_iter()
+        .filter_map(|(i, _)| match i {
+            ScreenInstruction::StartClientPluginLoadingIndication(pid, client, stage)
+                if pid == id =>
+            {
+                Some((client, stage.to_string()))
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn manifest_build_join_during_git_reload_selection() {
+    for fail in [false, true] {
+        let (mut test, root, _, _) = installed_build();
+        let id = start(&mut test, git("tools/plugin.kdl"));
+        pump_build(&mut test, true);
+        let events = FileEvents::new(&root);
+        let fail_once = if fail { "exit 42" } else { ":" };
+        yinz_test_support::write_warm_script(
+            &root.join("make"),
+            &format!(
+                "if [ ! -f entered ]; then touch entered; while [ ! -f release ]; do :; done; {fail_once}; fi"
+            ),
+        );
+        test.bridge.reload_plugin_with_id(id).unwrap();
+        // The harness processes Git completion only at the next pump.
+        let joining = ClientId::new(2);
+        let departing = ClientId::new(3);
+        test.bridge.add_client(joining).unwrap();
+        joining_key(&mut test, id, 2, 'b');
+        test.bridge.add_client(departing).unwrap();
+        joining_key(&mut test, id, 3, 'c');
+        test.bridge.remove_client(departing);
+        assert!(attachment_indications(&test, id).is_empty());
+
+        pump_build(&mut test, false);
+        events.wait("Git reload compiler", || root.join("entered").exists());
+        assert_eq!(
+            attachment_indications(&test, id),
+            [(joining, format!("Building plugin_{id}"))]
+        );
+        joining_key(&mut test, id, 1, 'a');
+        test.settle(id);
+        assert!(
+            frames_by_client(&mut test, id).contains(&(ClientId::new(1), "size git edited".into()))
+        );
+        assert_eq!(calls(&root).matches("Key").count(), 1);
+
+        fs::write(root.join("release"), "").unwrap();
+        pump_build(&mut test, true);
+        if fail {
+            assert!(test.bridge.builds.errors[&id].contains("42"));
+            pump_build(&mut test, true); // Fresh attachment to the surviving plugin.
+        }
+        test.finish_reload(id);
+        assert!(test.bridge.attaching.is_empty());
+        assert!(frames_by_client(&mut test, id).contains(&(joining, "size git edited".into())));
+        let log = calls(&root);
+        let keys: Vec<_> = log.lines().filter(|line| line.contains("Key")).collect();
+        assert_eq!(keys.len(), 2, "{log}");
+        assert!(
+            keys[0].contains("\"a\"") && keys[1].contains("\"b\""),
+            "{log}"
+        );
+    }
+}
+
 #[test]
 fn manifest_build_join_during_live_reload() {
     for fail in [false, true] {
@@ -3552,20 +3624,8 @@ fn manifest_build_attachment_replays_only_joining_client_in_order() {
     test.bridge.add_client(ClientId::new(2)).unwrap();
     events.wait("attach started", || root.join("entered").exists());
     test.bridge.add_client(ClientId::new(3)).unwrap();
-    let screen = test.receiver::<ScreenInstruction>();
-    let indications: Vec<_> = screen
-        .try_iter()
-        .filter_map(|(i, _)| match i {
-            ScreenInstruction::StartClientPluginLoadingIndication(pid, client, stage)
-                if pid == id =>
-            {
-                Some((client, stage.to_string()))
-            },
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        indications,
+        attachment_indications(&test, id),
         [
             (ClientId::new(2), format!("Building plugin_{id}")),
             (ClientId::new(3), format!("Building plugin_{id}")),

@@ -408,6 +408,15 @@ impl PluginBridge {
             self.show_attachment_build(attempt.id, client, false);
         } else if matches!(attempt.purpose, Purpose::Reload(_)) {
             self.log_reload_build(attempt.id, ticket, "queued");
+            // Git selection can defer joins before we know there's a build.
+            // A prior handoff may already have replayed some of these clients.
+            if let Some(clients) = self.builds.deferred.get(&attempt.id) {
+                for &client in clients {
+                    if self.attaching.contains_key(&(attempt.id, client)) {
+                        self.show_attachment_build(attempt.id, client, false);
+                    }
+                }
+            }
         }
         self.builds.pending.insert(
             ticket,
