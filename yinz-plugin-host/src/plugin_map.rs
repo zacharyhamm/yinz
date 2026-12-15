@@ -995,6 +995,7 @@ pub const CANCELLED_BY_HOST: &str = "plugin cancelled by the host";
 pub type WatchGenerations = Arc<Mutex<HashMap<yinz_types::internal_ids::DataWatchId, u64>>>;
 
 pub struct PluginEnv {
+    pub(crate) current_registry: crate::runner_registry::CurrentRegistry,
     pub(crate) fixed_grants: bool,
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:

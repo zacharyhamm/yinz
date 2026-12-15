@@ -30,6 +30,7 @@ pub(crate) fn test_context() -> Arc<yinz_runtime::RuntimeContext> {
 pub(crate) fn test_env() -> PluginEnv {
     PluginEnv {
         registry: Default::default(),
+        current_registry: Default::default(),
         worker_image: None,
         manifest_attempt: Default::default(),
         runner: None,

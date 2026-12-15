@@ -186,7 +186,8 @@ fn scheme_installed_instance_cancellation_stops_a_running_worker_and_reaps_its_s
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("cancel.integration.test.scm");
     std::fs::write(&path, r#"(test "cancel" (lambda () (test-session "start") (displayln "worker is running") (let loop () (loop))))"#).unwrap();
-    let mut owned = session::OwnedSession::new(crate::testing::fixture_data().path()).unwrap();
+    let mut owned =
+        session::OwnedSession::new(crate::testing::fixture_data().path(), None).unwrap();
     let session_root = owned.root().to_owned();
     let pid: i32 = std::fs::read_to_string(session_root.join("server.pid"))
         .unwrap()
@@ -202,6 +203,7 @@ fn scheme_installed_instance_cancellation_stops_a_running_worker_and_reaps_its_s
         }),
         session: Some(session_root.clone()),
         journal: None,
+        manifest: None,
     };
     let mut env = crate::test_env::test_env();
     env.plugin_id = crate::PluginId::new(3);

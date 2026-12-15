@@ -1365,3 +1365,20 @@ fn plugin_runners_invalid_layer() {
         assert!(Config::from_kdl(bad, None).is_err());
     }
 }
+
+#[test]
+fn plugin_runners_test_fragment() {
+    let runner = PluginRunner {
+        program: "two words".into(),
+        args: vec!["".into(), "$literal*".into(), "quote\"#\n\\".into()],
+        env: [("true".into(), "line\n\"#".into())].into(),
+    };
+    for name in ["true", "two words", "a\"#\n"] {
+        let fragment = Config::test_runner_fragment(name, &runner);
+        let config = Config::from_kdl(&fragment, None).unwrap();
+        assert_eq!(
+            config.plugin_runners,
+            [(name.to_owned(), runner.clone())].into()
+        );
+    }
+}

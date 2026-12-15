@@ -31,6 +31,9 @@ pub(crate) fn manifest_reason(error: &str) -> Option<String> {
 #[derive(Debug)]
 pub(crate) struct RunnerRegistry(pub PluginRunners, pub fn() -> std::env::VarsOs);
 
+// Queued loads keep their original Arc. A TestPlugin request takes a fresh snapshot.
+pub(crate) type CurrentRegistry = Arc<std::sync::Mutex<Arc<RunnerRegistry>>>;
+
 impl Default for RunnerRegistry {
     fn default() -> Self {
         Self(Default::default(), std::env::vars_os)
@@ -86,6 +89,11 @@ impl RunnerRegistry {
             let file = selection
                 .read_file(config.repository_root.as_deref())
                 .context(marker.clone())?;
+            crate::testing::check_manifest_permissions(
+                &file.manifest.permissions,
+                crate::testing::server_ceiling(),
+            )
+            .context(marker.clone())?;
             let name = selection
                 .runner
                 .as_deref()

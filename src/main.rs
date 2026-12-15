@@ -227,6 +227,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--plugin-test-server") {
         let paths = &process_paths();
         yinz_runtime::logging::configure_logger(paths);
+        if let Err(error) =
+            yinz_server::plugin_testing::init_server_ceiling(std::env::args().skip(3))
+        {
+            eprintln!("invalid test server permissions: {error}");
+            std::process::exit(1);
+        }
         let socket: std::path::PathBuf = std::env::args_os()
             .nth(2)
             .expect("test server socket")

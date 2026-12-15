@@ -118,6 +118,7 @@ fn pane_declaration_changed(loaded: bool, declared: bool) -> String {
 
 pub struct PluginLoader {
     runner: Arc<dyn Runner>,
+    pub(crate) current_registry: crate::runner_registry::CurrentRegistry,
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
@@ -204,6 +205,7 @@ impl PluginLoader {
             web: loading_context.web.clone(),
             yinz_data_dir: loading_context.yinz_data_dir.clone(),
             runner: loading_context.runner,
+            current_registry: loading_context.current_registry,
             registry: loading_context.registry,
             panes: loading_context.panes,
             prefetched_source: loading_context.prefetched_source,
@@ -708,6 +710,7 @@ impl PluginLoader {
             .grants()
             .map(|permissions| permissions.iter().copied().collect());
         PluginEnv {
+            current_registry: self.current_registry.clone(),
             fixed_grants: grants.is_some(),
             registry: self.registry.clone(),
             worker_image: self.worker_image.clone(),

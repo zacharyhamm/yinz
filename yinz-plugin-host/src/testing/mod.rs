@@ -2,6 +2,10 @@
 mod session;
 mod steel;
 
+#[cfg(test)]
+#[path = "unit/discovery.rs"]
+mod discovery;
+
 use crate::compilation_worker as worker;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -56,6 +60,7 @@ struct Request {
     case: Option<Case>,
     session: Option<PathBuf>,
     journal: Option<PathBuf>,
+    manifest: Option<PreparedManifest>,
 }
 
 /// Sequential by design. A subprocess bounds registration, type checking, and each case.
@@ -67,163 +72,7 @@ pub fn run(
     allowed: Option<&[PermissionType]>,
     cancel: &AtomicBool,
 ) -> Result<PluginTestReport> {
-    if options.timeout_ms == 0 || options.timeout_ms > 3_600_000 {
-        bail!("timeout_ms must be between 1 and 3600000");
-    }
-    if path.is_symlink() {
-        bail!("test selection refuses symlinks");
-    }
-    if options.kind == PluginTestKind::Unit {
-        // A suite directory can have any suffix. Only its child manifest
-        // can preempt recursive discovery.
-        let selected = if path.is_dir() {
-            path.join(MANIFEST_NAME)
-        } else {
-            yinz_plugin_authoring::manifest::file(path)?
-        };
-        if selected == path || selected.try_exists()? || selected.is_symlink() {
-            yinz_plugin_authoring::manifest::require_scheme(&selected, None, "test")?;
-        }
-    }
-    let path = path.canonicalize().context("resolve test selection")?;
-    let root = if path.is_dir() {
-        path.clone()
-    } else {
-        path.parent().context("test root")?.to_owned()
-    };
-    let mut files = Vec::new();
-    discover(&path, &root, &mut files)?;
-    files.sort();
-    files.dedup();
-    let mut report = PluginTestReport::default();
-    let timeout = Duration::from_millis(options.timeout_ms);
-    for path in files {
-        if cancel.load(Ordering::Acquire) {
-            report.tests.push(failed(
-                "cancelled".into(),
-                options.kind,
-                anyhow!("test run cancelled"),
-            ));
-            return Ok(report);
-        }
-        let kind = if path
-            .file_stem()
-            .is_some_and(|stem| stem.to_string_lossy().ends_with(".integration.test"))
-        {
-            PluginTestKind::Integration
-        } else {
-            PluginTestKind::Unit
-        };
-        if options.kind != PluginTestKind::All && options.kind != kind {
-            continue;
-        }
-        let mut request = Request {
-            path: path.clone(),
-            root: root.clone(),
-            index: None,
-            case: None,
-            session: None,
-            journal: None,
-        };
-        let found = invoke(&request, timeout, cancel);
-        let cases: Vec<Case> = match found
-            .and_then(|value| serde_json::from_value(value).context("decode discovered tests"))
-        {
-            Ok(cases) => cases,
-            Err(error) => {
-                report
-                    .tests
-                    .push(failed(path.display().to_string(), kind, error));
-                continue;
-            },
-        };
-        if report.tests.len() + cases.len() > 1000 {
-            bail!("test selection exceeds 1000 cases");
-        }
-        for (index, case) in cases.into_iter().enumerate() {
-            if options
-                .filter
-                .as_ref()
-                .is_some_and(|filter| !case.name.contains(filter))
-            {
-                continue;
-            }
-            if cancel.load(Ordering::Acquire) {
-                report
-                    .tests
-                    .push(failed(case.name, kind, anyhow!("test run cancelled")));
-                return Ok(report);
-            }
-            if kind == PluginTestKind::Integration
-                && allowed
-                    .is_some_and(|allowed| !allowed.contains(&PermissionType::RunActionsAsUser))
-            {
-                report.tests.push(failed(case.name, kind, anyhow!("integration session controls require RunActionsAsUser on the calling plugin")));
-                continue;
-            }
-            if allowed.is_some_and(|allowed| {
-                case.options
-                    .grants
-                    .iter()
-                    .any(|grant| !allowed.contains(grant))
-            }) {
-                report.tests.push(failed(
-                    case.name,
-                    kind,
-                    anyhow!("test grants exceed the calling plugin's permissions"),
-                ));
-                continue;
-            }
-            let started = Instant::now();
-            let owned = if kind == PluginTestKind::Integration {
-                Some(session::OwnedSession::new(data_dir)?)
-            } else {
-                None
-            };
-            request.session = owned.as_ref().map(|session| session.root().to_owned());
-            request.index = Some(index);
-            request.case = Some(case.clone());
-            let result = invoke(&request, timeout, cancel);
-            let mut test = match result {
-                Ok(value) => serde_json::from_value(value).context("decode test result")?,
-                Err(error) => failed(case.name, kind, error),
-            };
-            if let Some(mut owned) = owned {
-                if let Err(error) = owned.shutdown() {
-                    test.status = "failed".into();
-                    test.error = Some(format!(
-                        "{}\ncleanup: {error:#}",
-                        test.error.unwrap_or_default()
-                    ));
-                }
-                if test.status != "passed" {
-                    append_bounded(&mut test.output, &owned.diagnostics());
-                }
-            }
-            test.kind = kind;
-            test.duration_ms = started.elapsed().as_millis() as u64;
-            if let Some(error) = &mut test.error {
-                // Wait failures lead with the failed condition and screen, followed by logs.
-                // Keep that cause when the logs exceed the report's size limit.
-                let mut end = error.len().min(OUTPUT_LIMIT);
-                while !error.is_char_boundary(end) {
-                    end -= 1;
-                }
-                error.truncate(end);
-            }
-            let text = std::mem::take(&mut test.output);
-            append_bounded(&mut test.output, &text);
-            report.tests.push(test);
-        }
-    }
-    if report.tests.is_empty() {
-        report.tests.push(failed(
-            "discovery".into(),
-            options.kind,
-            anyhow!("no matching tests"),
-        ));
-    }
-    Ok(report)
+    TestRunners::default().run(data_dir, path, options, allowed, cancel)
 }
 
 pub fn run_named(
@@ -234,20 +83,206 @@ pub fn run_named(
     allowed: Option<&[PermissionType]>,
     cancel: &AtomicBool,
 ) -> Result<PluginTestReport> {
-    if yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&name) {
-        let path = yinz_steel_builtins::builtin_path(data_dir, name)?;
-        return run(data_dir, &path, options, allowed, cancel);
+    TestRunners::default().run_named(data_dir, dir, name, options, allowed, cancel)
+}
+
+#[derive(Default)]
+pub struct TestRunners<'a> {
+    pub table: Option<&'a yinz_config::config::PluginRunners>,
+    pub config_error: Option<&'a str>,
+}
+
+impl TestRunners<'_> {
+    pub fn run_named(
+        &self,
+        data_dir: &Path,
+        dir: &Path,
+        name: &str,
+        options: &PluginTestOptions,
+        allowed: Option<&[PermissionType]>,
+        cancel: &AtomicBool,
+    ) -> Result<PluginTestReport> {
+        if yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&name) {
+            let path = yinz_steel_builtins::builtin_path(data_dir, name)?;
+            return self.run(data_dir, &path, options, allowed, cancel);
+        }
+        let path = named_target(dir, name).map_err(|error| match self.config_error {
+            Some(cause) => error.context(format!(
+                "cannot resolve plugin name with invalid config ({cause}); try --file"
+            )),
+            None => error,
+        })?;
+        self.run(data_dir, &path, options, allowed, cancel)
     }
-    if dir.as_os_str().is_empty() {
-        bail!("no plugin folder is configured; set user_plugin_dir or pass --config-dir");
+
+    pub fn run(
+        &self,
+        data_dir: &Path,
+        path: &Path,
+        options: &PluginTestOptions,
+        allowed: Option<&[PermissionType]>,
+        cancel: &AtomicBool,
+    ) -> Result<PluginTestReport> {
+        if options.timeout_ms == 0 || options.timeout_ms > 3_600_000 {
+            bail!("timeout_ms must be between 1 and 3600000");
+        }
+        if path.is_symlink() {
+            bail!("test selection refuses symlinks");
+        }
+        let path = path.canonicalize().context("resolve test selection")?;
+        let root = if path.is_dir() {
+            path.clone()
+        } else {
+            path.parent().context("test root")?.to_owned()
+        };
+        let mut files = Vec::new();
+        let explicit = path.is_file() && path.file_name().is_some_and(|name| name == MANIFEST_NAME);
+        if explicit {
+            if options.kind == PluginTestKind::Unit {
+                let mut report = PluginTestReport::default();
+                report.tests.push(failed(
+                    path.display().to_string(),
+                    options.kind,
+                    anyhow!("Unit tests are Steel-only. Use the runner's native test tooling or, for Rust, yinz_plugin_sdk::testing::Harness."),
+                ));
+                return Ok(report);
+            }
+            discover_manifest(&root, &mut files)?;
+        } else {
+            discover(&path, &root, &mut files)?;
+        }
+        files.sort();
+        files.dedup();
+        let mut report = PluginTestReport::default();
+        let timeout = Duration::from_millis(options.timeout_ms);
+        for path in files {
+            if cancel.load(Ordering::Acquire) {
+                report.tests.push(failed(
+                    "cancelled".into(),
+                    options.kind,
+                    anyhow!("test run cancelled"),
+                ));
+                return Ok(report);
+            }
+            let kind = if path
+                .file_stem()
+                .is_some_and(|stem| stem.to_string_lossy().ends_with(".integration.test"))
+            {
+                PluginTestKind::Integration
+            } else {
+                PluginTestKind::Unit
+            };
+            if options.kind != PluginTestKind::All && options.kind != kind {
+                continue;
+            }
+            let mut request = Request {
+                path: path.clone(),
+                root: root.clone(),
+                index: None,
+                case: None,
+                session: None,
+                journal: None,
+                manifest: None,
+            };
+            let found = invoke(&request, timeout, cancel);
+            let Discovery { cases, manifest } = match found
+                .and_then(|value| serde_json::from_value(value).context("decode discovered tests"))
+            {
+                Ok(cases) => cases,
+                Err(error) => {
+                    report
+                        .tests
+                        .push(failed(path.display().to_string(), kind, error));
+                    continue;
+                },
+            };
+            request.manifest = manifest.map(|metadata| {
+                metadata.and_then(|metadata| {
+                    self.prepare(metadata, allowed)
+                        .map_err(|error| bounded_error(&error))
+                })
+            });
+            if report.tests.len() + cases.len() > 1000 {
+                bail!("test selection exceeds 1000 cases");
+            }
+            for (index, case) in cases.into_iter().enumerate() {
+                if options
+                    .filter
+                    .as_ref()
+                    .is_some_and(|filter| !case.name.contains(filter))
+                {
+                    continue;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    report
+                        .tests
+                        .push(failed(case.name, kind, anyhow!("test run cancelled")));
+                    return Ok(report);
+                }
+                if kind == PluginTestKind::Integration
+                    && allowed
+                        .is_some_and(|allowed| !allowed.contains(&PermissionType::RunActionsAsUser))
+                {
+                    report.tests.push(failed(case.name, kind, anyhow!("integration session controls require RunActionsAsUser on the calling plugin")));
+                    continue;
+                }
+                if allowed.is_some_and(|allowed| {
+                    case.options
+                        .grants
+                        .iter()
+                        .any(|grant| !allowed.contains(grant))
+                }) {
+                    report.tests.push(failed(
+                        case.name,
+                        kind,
+                        anyhow!("test grants exceed the calling plugin's permissions"),
+                    ));
+                    continue;
+                }
+                if explicit && let Some(Err(error)) = &request.manifest {
+                    report
+                        .tests
+                        .push(failed(case.name, kind, anyhow!("{error}")));
+                    continue;
+                }
+                let started = Instant::now();
+                let owned = if kind == PluginTestKind::Integration {
+                    Some(session::OwnedSession::new(data_dir, allowed)?)
+                } else {
+                    None
+                };
+                request.session = owned.as_ref().map(|session| session.root().to_owned());
+                request.index = Some(index);
+                request.case = Some(case.clone());
+                let result = invoke(&request, timeout, cancel);
+                let mut test = match result {
+                    Ok(value) => serde_json::from_value(value).context("decode test result")?,
+                    Err(error) => failed(case.name, kind, error),
+                };
+                if let Some(mut owned) = owned {
+                    owned.finish(&mut test);
+                }
+                test.kind = kind;
+                test.duration_ms = started.elapsed().as_millis() as u64;
+                if let Some(error) = &mut test.error {
+                    // Wait failures lead with the failed condition and screen, followed by logs.
+                    // Keep that cause when the logs exceed the report's size limit.
+                    error.truncate(error.floor_char_boundary(OUTPUT_LIMIT));
+                }
+                let text = std::mem::take(&mut test.output);
+                append_bounded(&mut test.output, &text);
+                report.tests.push(test);
+            }
+        }
+        if report.tests.is_empty() {
+            report.tests.push(failed(
+                "discovery".into(),
+                options.kind,
+                anyhow!("no matching tests"),
+            ));
+        }
+        Ok(report)
     }
-    if options.kind == PluginTestKind::Unit {
-        let target = yinz_plugin_authoring::manifest::managed(dir, name, false)?;
-        yinz_plugin_authoring::manifest::require_scheme(&target, None, "test")?;
-    }
-    let path = yinz_plugin_authoring::authoring::resolve_plugin_file(dir, name)
-        .map_err(|error| anyhow!(error))?;
-    run(data_dir, &path, options, allowed, cancel)
 }
 
 fn failed(name: String, kind: PluginTestKind, error: anyhow::Error) -> PluginTestResult {
@@ -292,6 +327,9 @@ fn discover(path: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             .to_string_lossy();
         for suffix in ["test", "integration.test"] {
             let adjacent = path.with_file_name(format!("{stem}.{suffix}.{extension}"));
+            if adjacent.is_symlink() {
+                bail!("test discovery refuses symlinks: {}", adjacent.display());
+            }
             if adjacent.is_file() {
                 out.push(adjacent);
             }
@@ -313,12 +351,12 @@ fn invoke(request: &Request, timeout: Duration, cancel: &AtomicBool) -> Result<V
     let journal = tempfile::NamedTempFile::new().context("create bounded test output journal")?;
     let mut input = serde_json::to_value(request).context("encode test request")?;
     input["journal"] = json!(journal.path());
-    let result = worker::exchange_cancel(
-        &mut command,
-        &serde_json::to_vec(&input).context("encode test request")?,
-        timeout,
-        Some(cancel),
+    let input = serde_json::to_vec(&input).context("encode test request")?;
+    anyhow::ensure!(
+        input.len() <= yinz_ipc::MAX_IPC_FRAME_LEN,
+        "test request exceeds frame limit"
     );
+    let result = worker::exchange_cancel(&mut command, &input, timeout, Some(cancel));
     match (result, &request.case) {
         (Err(error), Some(case)) => {
             let mut test = failed(case.name.clone(), PluginTestKind::Unit, error);
@@ -345,7 +383,19 @@ fn append_bounded(output: &mut String, text: &str) {
 
 fn execute(request: Request) -> Result<Value> {
     crate::steel::confine_process().context("limit Scheme test worker resources")?;
-    steel::execute(request)
+    if request.index.is_some() {
+        return steel::execute(request);
+    }
+    let manifest = request
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.ends_with(".integration.test.scm"))
+        .map(|_| {
+            read_manifest(request.path.with_file_name(MANIFEST_NAME))
+                .map_err(|error| bounded_error(&error))
+        });
+    Ok(json!({"cases": steel::execute(request)?, "manifest": manifest}))
 }
 
 #[doc(hidden)]
@@ -454,6 +504,11 @@ fn start_run(
         .clone()
         .or_else(|| env.paths.config().default_user_plugin_dir())
         .unwrap_or_default();
+    let registry = env
+        .current_registry
+        .lock()
+        .map_err(|_| anyhow!("runner registry unavailable"))?
+        .clone();
     let key = (
         env.plugin_id,
         env.client_id,
@@ -495,7 +550,11 @@ fn start_run(
         }
     });
     std::thread::spawn(move || {
-        let result = run_named(
+        let result = TestRunners {
+            table: Some(&registry.0),
+            config_error: None,
+        }
+        .run_named(
             &data_dir,
             &dir,
             &name,
@@ -527,4 +586,187 @@ fn fixture_data() -> tempfile::TempDir {
     let data = tempfile::tempdir().unwrap();
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
     data
+}
+
+fn named_target(dir: &Path, name: &str) -> Result<PathBuf> {
+    use std::fs::symlink_metadata;
+    if dir.as_os_str().is_empty() {
+        bail!("no plugin folder is configured; set user_plugin_dir or pass --config-dir");
+    }
+    let name = name.trim();
+    let scheme = yinz_plugin_authoring::authoring::resolve_plugin_file(dir, name)
+        .map_err(anyhow::Error::msg)?;
+    if yinz_plugin_authoring::authoring::is_script_plugin(Path::new(name)) {
+        return Ok(scheme);
+    }
+    match symlink_metadata(&scheme) {
+        Ok(_) => return Ok(scheme),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e).context("inspect named Scheme plugin"),
+    }
+    // resolve_plugin_file has validated the trimmed components.
+    let mut folder = dir.to_owned();
+    for part in name.split('/') {
+        folder.push(part);
+        if folder.is_symlink() {
+            bail!("manifest selection refuses symlinks: {}", folder.display());
+        }
+    }
+    let path = folder.join(MANIFEST_NAME);
+    let meta = symlink_metadata(&path)
+        .with_context(|| format!("expected {} or {}", scheme.display(), path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "expected regular manifest file (no symlinks): {}",
+        path.display()
+    );
+    Ok(path)
+}
+
+fn discover_manifest(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(root).context("list manifest suites")? {
+        let entry = entry.context("read manifest suite entry")?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with('.') && name.ends_with(".integration.test.scm") {
+            let kind = entry.file_type().context("inspect manifest suite")?;
+            anyhow::ensure!(
+                !kind.is_symlink(),
+                "test discovery refuses symlinks: {name}"
+            );
+            if kind.is_file() {
+                anyhow::ensure!(files.len() < 1000, "test selection exceeds 1000 files");
+                files.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Discovery {
+    cases: Vec<Case>,
+    manifest: Option<std::result::Result<ManifestInfo, String>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ManifestInfo {
+    path: PathBuf,
+    runner: String,
+    permissions: Vec<PermissionType>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionManifest {
+    url: String,
+    fragment: String,
+}
+
+type PreparedManifest = std::result::Result<SessionManifest, String>;
+
+fn bounded_error(error: &anyhow::Error) -> String {
+    format!("{error:#}").chars().take(1024).collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_manifest(path: PathBuf) -> Result<ManifestInfo> {
+    let mut selection = yinz_config::plugins::ManifestSelection::new(path)?;
+    let file = selection.read_file(None)?;
+    anyhow::ensure!(
+        file.manifest.workers.is_empty(),
+        "manifest workers are unsupported"
+    );
+    Ok(ManifestInfo {
+        path: selection.identity(),
+        runner: selection.runner.context("missing manifest runner")?,
+        permissions: file.manifest.permissions,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_manifest(_: PathBuf) -> Result<ManifestInfo> {
+    bail!("manifest plugins are unsupported on this platform")
+}
+
+impl TestRunners<'_> {
+    fn prepare(
+        &self,
+        info: ManifestInfo,
+        allowed: Option<&[PermissionType]>,
+    ) -> Result<SessionManifest> {
+        check_manifest_permissions(&info.permissions, allowed)?;
+        let url = url::Url::from_file_path(info.path)
+            .map_err(|_| anyhow!("invalid manifest path"))?
+            .to_string();
+        let fragment = if info.runner == "exec" {
+            String::new()
+        } else {
+            if let Some(error) = self.config_error {
+                bail!("cannot load plugin_runners from config: {error}");
+            }
+            let runner = self
+                .table
+                .and_then(|table| table.get(&info.runner))
+                .with_context(|| {
+                    format!(
+                        "unknown plugin runner {:?}; register it in plugin_runners",
+                        info.runner
+                    )
+                })?;
+            // Leave room for JSON escaping and the case in the same request.
+            const MAX_FRAGMENT: usize = yinz_ipc::MAX_IPC_FRAME_LEN / 4;
+            let bytes = std::iter::once(&runner.program)
+                .chain(&runner.args)
+                .chain(runner.env.keys())
+                .chain(runner.env.values())
+                .map(String::len)
+                .sum::<usize>();
+            anyhow::ensure!(
+                bytes <= MAX_FRAGMENT,
+                "plugin runner configuration exceeds test request limit"
+            );
+            let text = yinz_config::config::Config::test_runner_fragment(&info.runner, runner);
+            anyhow::ensure!(
+                text.len() <= MAX_FRAGMENT,
+                "plugin runner configuration exceeds test request limit"
+            );
+            text
+        };
+        Ok(SessionManifest { url, fragment })
+    }
+}
+
+// Set only in the dedicated test-server process. An empty list still imposes a ceiling.
+static SERVER_CEILING: std::sync::OnceLock<Vec<PermissionType>> = std::sync::OnceLock::new();
+const MAX_CEILING: usize = 8192;
+
+#[doc(hidden)]
+pub fn init_server_ceiling(mut args: impl Iterator<Item = String>) -> Result<()> {
+    if let Some(input) = args.next() {
+        anyhow::ensure!(
+            input.len() <= MAX_CEILING && args.next().is_none(),
+            "invalid permission list"
+        );
+        let permissions = serde_json::from_str(&input).context("decode caller permissions")?;
+        SERVER_CEILING
+            .set(permissions)
+            .map_err(|_| anyhow!("caller permissions already set"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn server_ceiling() -> Option<&'static [PermissionType]> {
+    SERVER_CEILING.get().map(Vec::as_slice)
+}
+
+pub(crate) fn check_manifest_permissions(
+    grants: &[PermissionType],
+    allowed: Option<&[PermissionType]>,
+) -> Result<()> {
+    if let Some(allowed) = allowed
+        && let Some(missing) = grants.iter().find(|grant| !allowed.contains(grant))
+    {
+        bail!("manifest grants exceed the calling plugin's permissions: {missing:?}");
+    }
+    Ok(())
 }

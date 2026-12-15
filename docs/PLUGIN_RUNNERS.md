@@ -2480,6 +2480,6 @@ owning issue.
 | 80 native bindings, `yinz-ui-call`, `yinz-ui-pure` | `yinz-steel/src/ui/` | Kept as a Steel-runner extension; host answers for other runners | #419 | **Decision** |
 | Compilation-worker tooling (`yinz plugins check`, `format`, `write`, `edit`) | `yinz-plugin-authoring` | Kept as a Steel-runner extension; manifest check and listing for other runners | #414 | **Decision** |
 | `.test.scm` unit tests | Steel test runner | Steel-only. Rust plugins use `testing::Harness` for hooks and deferred work | #410, #411 | **Implemented** |
-| `.integration.test.scm` session tests | Steel test runner | Kept for Steel; integration suites for other runners | #416 | **Decision** |
+| `.integration.test.scm` session tests | Steel test runner | [Scheme suites for Steel and local manifest plugins](PLUGIN_TESTING.md#testing-non-steel-plugins) | #416 | **Implemented** |
 | `yinz repl` | `steel/repl.rs`, CLI | Only Eval remains behind `eval`. Value and Invoke are internal | #397, #401 | **Decision** |
 | `confine_process` | `yinz-steel/src/worker/server.rs` | Kept as a Steel-runner extension; host descriptor closing at spawn for other runners | #404 | **Decision** |

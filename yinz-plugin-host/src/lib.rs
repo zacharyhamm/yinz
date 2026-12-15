@@ -189,7 +189,7 @@ pub fn plugin_thread_main(
         server_session.clone(),
     )?;
     assign_worker(&mut plugin_bridge, worker_generation);
-    plugin_bridge.registry = Arc::new(runner_registry::RunnerRegistry(runners, server_environment));
+    plugin_bridge.replace_registry(runner_registry::RunnerRegistry(runners, server_environment));
     plugin_bridge.set_log_selection(&plugin_aliases, user_plugin_dir, site_plugin_dir);
     plugin_bridge.publish_plugin_search_directories()?;
     // The background plugins below and the first layout's plugins are loaded for the first
@@ -1690,8 +1690,8 @@ pub fn plugin_thread_main(
                 plugin_bridge.send_pipe_outcomes(outcomes);
             },
             PluginInstruction::ReplacePluginRunners(table) => {
-                plugin_bridge.registry =
-                    Arc::new(runner_registry::RunnerRegistry(table, server_environment));
+                plugin_bridge
+                    .replace_registry(runner_registry::RunnerRegistry(table, server_environment));
             },
             PluginInstruction::ConfigWritten(client) => {
                 if client == ClientId::NONE || bus.senders.session.owns_attachment(client) {

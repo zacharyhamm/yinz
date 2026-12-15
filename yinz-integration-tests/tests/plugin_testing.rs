@@ -607,3 +607,442 @@ fn installed_palette_table_wraps_and_opens_original_action() {
     .unwrap();
     assert!(report.passed(), "{report:#?}");
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod manifest {
+    use super::assert_server_gone;
+    use std::{
+        fs,
+        path::PathBuf,
+        process::Command,
+        time::{Duration, Instant},
+    };
+    use yinz_integration_tests::{LayoutInfo, TestRunner, TERMINAL_SIZE};
+    use yinz_types::authoring::PluginTestReport;
+
+    const SUITE: &str = r#"
+(test "keyboard" (hash "grants" '(GRANTS)) (lambda ()
+  (test-session "start")
+  (test-session "load" (hash "path" "./plugin.kdl"))
+  (test-wait-for-text "size demo;")
+  (test-session "key" "x")
+  (test-wait-for-text "size demo edited;")
+  FINISH))
+"#;
+    const CUSTOM: &str =
+        "runner \"local\"\nentrypoint \"entry.data\"\npane\npermissions \"ReadApplicationState\"\n";
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        started: Instant,
+    }
+    impl Fixture {
+        fn new(custom: bool) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap().join("demo");
+            fs::create_dir(&root).unwrap();
+            fs::copy(
+                std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+                root.join("peer"),
+            )
+            .unwrap();
+            fs::write(root.join("entry.data"), "input").unwrap();
+            fs::write(
+                root.join("plugin.kdl"),
+                if custom {
+                    CUSTOM
+                } else {
+                    "runner \"exec\"\ncommand \"./peer\" \"manifest-test-exec\" \"demo\"\npane\n"
+                },
+            )
+            .unwrap();
+            let fixture = Self {
+                _temp: temp,
+                root,
+                started: Instant::now(),
+            };
+            fixture.suite(
+                if custom {
+                    ""
+                } else {
+                    r#""ReadApplicationState""#
+                },
+                "#t",
+            );
+            fixture
+        }
+        fn suite(&self, grants: &str, finish: &str) {
+            fs::write(
+                self.root.join("smoke.integration.test.scm"),
+                SUITE.replace("GRANTS", grants).replace("FINISH", finish),
+            )
+            .unwrap();
+        }
+        fn config(&self) -> String {
+            format!(
+                r#"user_plugin_dir "{}"
+plugin_runners {{
+    local "peer" "manifest-test-custom" "demo" "$literal *" {{
+        env {{
+            PATH "{}"
+            SELECTED "explicit value"
+        }}
+    }}
+    unrelated "unavailable" {{ env {{ UNRELATED "secret"; }}; }}
+}}
+"#,
+                self.root.parent().unwrap().display(),
+                self.root.display()
+            )
+        }
+        fn cli(&self, args: &[&str], config: &str, success: bool) -> PluginTestReport {
+            let dir = self.root.parent().unwrap();
+            fs::write(dir.join("config.kdl"), config).unwrap();
+            let result = Command::new(yinz_server::plugin_testing::binary().unwrap())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", dir)
+                .env("UNRELATED", "ambient")
+                .current_dir(dir)
+                .arg("--data-dir")
+                .arg(yinz_integration_tests::test_env::init().join("data"))
+                .arg("--config-dir")
+                .arg(dir)
+                .args(["plugins", "test", "--json"])
+                .args(args)
+                .output()
+                .unwrap();
+            let report: PluginTestReport = serde_json::from_slice(&result.stdout)
+                .unwrap_or_else(|e| panic!("{e}: {result:?}"));
+            assert_eq!(result.status.success(), success, "{report:#?} {result:?}");
+            assert_eq!(report.passed(), success, "{report:#?}");
+            report
+        }
+        fn group(&self) -> [i32; 3] {
+            let text = fs::read_to_string(self.root.join("group")).unwrap();
+            let [leader, child, group] = text
+                .split_whitespace()
+                .map(|p| p.parse().unwrap())
+                .collect::<Vec<i32>>()
+                .try_into()
+                .unwrap();
+            assert!(leader > 1 && child > 1 && child != leader && leader == group);
+            [leader, child, group]
+        }
+        fn live(&self) -> Vec<(i32, i32)> {
+            let [leader, child, group] = self.group();
+            // ps reports orphan zombies until the system reaper collects them.
+            let out = Command::new("ps")
+                .args(["-A", "-o", "pid=,pgid=,stat="])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let mut saw_self = false;
+            let mut live = Vec::new();
+            for line in String::from_utf8(out.stdout).unwrap().lines() {
+                let mut fields = line.split_whitespace();
+                let pid: i32 = fields.next().unwrap().parse().unwrap();
+                let pgid: i32 = fields.next().unwrap().parse().unwrap();
+                saw_self |= pid == std::process::id() as i32;
+                if (pid == leader || pid == child || pgid == group)
+                    && !fields.next().unwrap().starts_with('Z')
+                {
+                    live.push((pid, pgid));
+                }
+            }
+            assert!(saw_self);
+            live
+        }
+        fn retired(&self) {
+            let end = Instant::now() + Duration::from_secs(15);
+            loop {
+                let live = self.live();
+                assert!(
+                    self.started.elapsed() < Duration::from_secs(110),
+                    "fixture alarm could mask failed cleanup"
+                );
+                if live.is_empty() {
+                    break;
+                }
+                assert!(Instant::now() < end, "runner group still active: {live:?}");
+            }
+            fs::remove_file(self.root.join("group")).unwrap();
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if self.root.join("group").exists() {
+                // On test failure clean up only a member still in the recorded private group.
+                let [leader, child, group] = self.group();
+                for (pid, pgid) in self.live() {
+                    if pgid == group && [leader, child].contains(&pid) {
+                        let _ = nix::sys::signal::kill(
+                            nix::unistd::Pid::from_raw(pid),
+                            nix::sys::signal::Signal::SIGKILL,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn cli_real_key_and_assertion_cleanup() {
+        for custom in [false, true] {
+            let f = Fixture::new(custom);
+            for args in [&["demo"][..], &["--file", "demo/plugin.kdl"]] {
+                let report = f.cli(args, &f.config(), true);
+                assert_eq!(report.tests.len(), 1);
+                assert_eq!(report.tests[0].name, "keyboard");
+                f.retired();
+            }
+            f.suite("", r#"(assert #f "intentional manifest failure")"#);
+            let report = f.cli(&["demo"], &f.config(), false);
+            let case = &report.tests[0];
+            assert!(
+                case.error
+                    .as_ref()
+                    .unwrap()
+                    .contains("intentional manifest failure"),
+                "{report:?}"
+            );
+            assert!(
+                case.output.contains("recent screen:") && case.output.contains("size demo edited;"),
+                "{report:?}"
+            );
+            assert_server_gone(&case.output);
+            f.retired();
+        }
+    }
+    #[test]
+    fn directory_keeps_nested_steel_units() {
+        let f = Fixture::new(true);
+        fs::create_dir(f.root.join("nested")).unwrap();
+        fs::write(
+            f.root.join("nested/other.test.scm"),
+            r#"(test "nested" (lambda () (error "nested failure")))"#,
+        )
+        .unwrap();
+        fs::write(
+            f.root.join("helper.test.scm"),
+            r#"(test "helper" (lambda () #t))"#,
+        )
+        .unwrap();
+        for (args, names, success) in [
+            (
+                &["--file", "demo"][..],
+                vec!["helper", "nested", "keyboard"],
+                false,
+            ),
+            (
+                &["--file", "demo", "--kind", "unit"],
+                vec!["helper", "nested"],
+                false,
+            ),
+            (
+                &["--file", "demo", "--kind", "integration"],
+                vec!["keyboard"],
+                true,
+            ),
+            (&["demo"], vec!["keyboard"], true),
+            (&["--file", "demo/plugin.kdl"], vec!["keyboard"], true),
+        ] {
+            let report = f.cli(args, &f.config(), success);
+            assert_eq!(
+                report
+                    .tests
+                    .iter()
+                    .map(|case| case.name.as_str())
+                    .collect::<Vec<_>>(),
+                names
+            );
+            if names.contains(&"keyboard") {
+                assert_eq!(report.tests.last().unwrap().status, "passed");
+                f.retired();
+            }
+        }
+    }
+    #[test]
+    fn deferred_sibling_errors_and_explicit_preflight() {
+        let f = Fixture::new(true);
+        fs::write(
+            f.root.join("friend.scm"),
+            r#"(yinz-declare-pane) (define (render r c) "Steel companion")"#,
+        )
+        .unwrap();
+        fs::write(
+            f.root.join("smoke.integration.test.scm"),
+            r#"
+(test "companion" (lambda ()
+  (test-session "start")
+  (test-session "load" (hash "path" "./friend.scm"))
+  (test-wait-for-text "Steel companion")))
+(test "manifest" (lambda ()
+  (test-session "start")
+  (test-session "load" (hash "path" "./plugin.kdl"))))
+"#,
+        )
+        .unwrap();
+        let report = f.cli(&["--file", "demo/smoke.integration.test.scm"], "", false);
+        assert_eq!(report.tests.len(), 2);
+        assert_eq!(report.tests[0].status, "passed", "{report:?}");
+        assert!(
+            report.tests[1]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("unknown plugin runner"),
+            "{report:?}"
+        );
+        for (config, cause) in [
+            ("", "unknown plugin runner"),
+            (
+                "plugin_runners { local \"\" \"secret\"; }",
+                "cannot load plugin_runners",
+            ),
+        ] {
+            let report = f.cli(
+                &["--file", "demo/plugin.kdl", "--filter", "companion"],
+                config,
+                false,
+            );
+            assert_eq!(report.tests.len(), 1);
+            let case = &report.tests[0];
+            assert!(case.error.as_ref().unwrap().contains(cause), "{report:?}");
+            assert!(!case.error.as_ref().unwrap().contains("secret"));
+            assert!(case.output.is_empty());
+        }
+        let unit = f.cli(&["demo", "--kind", "unit"], &f.config(), false);
+        assert!(unit.tests[0].error.as_ref().unwrap().contains("Steel-only"));
+        fs::write(f.root.join("plugin.kdl"), "x".repeat(65537)).unwrap();
+        let oversized = f.cli(&["demo"], &f.config(), false);
+        assert!(oversized.tests.iter().all(|case| case.output.is_empty()
+            && case
+                .error
+                .as_ref()
+                .is_some_and(|error| error.contains("exceeds") && error.len() < 4096)));
+        fs::write(f.root.join("plugin.kdl"), "invalid").unwrap();
+        let report = f.cli(&["demo"], &f.config(), false);
+        assert!(report
+            .tests
+            .iter()
+            .all(|case| case.output.is_empty()
+                && case.error.as_ref().unwrap().contains("read manifest")));
+        assert!(!f.root.join("calls").exists());
+    }
+
+    fn api(f: &Fixture, grants: &str, kind: &str, expected: &str) {
+        // The live host caches grants by plugin URL across sessions.
+        let caller = tempfile::tempdir().unwrap();
+        let path = caller.path().canonicalize().unwrap().join("caller.scm");
+        let ready = (expected == "running request").then(|| {
+            let socket = std::os::unix::net::UnixDatagram::bind(f.root.join("notify")).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            socket
+        });
+        fs::write(
+            &path,
+            r#"
+(yinz-declare-pane)
+(define state "waiting")
+(define pending #f)
+(define (show text) (set! state text) (yinz-request-render))
+(define (load config)
+  (yinz-then (yinz-wait-for-permissions '(GRANTS)) (lambda (_)
+    (yinz-command (hash "Subscribe" '("Key")))
+    (show "ready for request"))))
+(define (update event)
+  (when (and (hash? event) (hash-contains? event "Key"))
+    (if pending (yinz-cancel! pending)
+      (begin
+        (show "running request")
+        (define failure (with-handler %async-error
+          (set! pending (yinz-test-plugin "demo" (hash "kind" "KIND")))
+          (yinz-catch (yinz-then pending (lambda (report)
+            (define tests (hash-ref report "tests"))
+            (unless (= 1 (length tests)) (error "expected one case"))
+            (define result (car tests))
+            (if (equal? (hash-ref result "status") "passed")
+              (show (string-append "passed " (hash-ref result "name")))
+              (show (hash-ref result "error")))))
+            (lambda (e) (show (string-append "rejected " e)))) #f))
+        (when failure (show failure)))))
+  #t)
+(define (render rows columns) state)
+"#
+            .replace("GRANTS", grants)
+            .replace("KIND", kind),
+        )
+        .unwrap();
+        let mut session = TestRunner::new(TERMINAL_SIZE)
+            .with_config(&format!(
+                "load_plugins clear-defaults=true {{}}\n{}",
+                f.config()
+            ))
+            .with_layout(LayoutInfo::Stringified(format!(
+                "layout {{ pane {{ plugin location=\"file:{}\"; }}; }}",
+                path.display()
+            )))
+            .start();
+        session.wait_until("caller permission prompt", |s| {
+            s.contains("Plugin permissions")
+        });
+        session.send_stdin(b"\t\r");
+        session.wait_until("caller loaded", |s| s.contains("ready for request"));
+        session.send_stdin(b"r");
+        session.wait_until(expected, |s| s.contains(expected));
+        if let Some(ready) = ready {
+            let mut message = [0; 3];
+            ready.recv(&mut message).unwrap_or_else(|error| {
+                panic!("peer never received key: {error} {:?}", session.snapshot())
+            });
+            assert_eq!(&message, b"key");
+            let [leader, child, group] = f.group();
+            let live = f.live();
+            assert!(live.contains(&(leader, group)) && live.contains(&(child, group)));
+            session.send_stdin(b"c");
+            session.wait_until("cancelled promise", |s| s.contains("cancel"));
+            f.retired();
+        } else if expected == "passed keyboard" {
+            f.retired();
+        } else {
+            assert!(!f.root.join("calls").exists());
+        }
+        session.quit();
+    }
+
+    const AUTHORIZED: &str = r#""AuthorPlugins" "RunActionsAsUser" "ReadApplicationState""#;
+
+    #[test]
+    fn api_configured_and_active_cancel() {
+        let f = Fixture::new(true);
+        api(&f, AUTHORIZED, "all", "passed keyboard");
+        let f = Fixture::new(true);
+        f.suite("", r#"(test-wait-for-text "keep waiting" 25000)"#);
+        api(&f, AUTHORIZED, "integration", "running request");
+    }
+
+    #[test]
+    fn api_rejects_before_initialization() {
+        let f = Fixture::new(true);
+        api(&f, AUTHORIZED, "unit", "Steel-only");
+        api(&f, r#""RunActionsAsUser""#, "integration", "AuthorPlugins");
+        api(&f, r#""AuthorPlugins""#, "integration", "RunActionsAsUser");
+        api(
+            &f,
+            r#""AuthorPlugins" "RunActionsAsUser""#,
+            "integration",
+            "manifest grants exceed",
+        );
+        f.suite(r#""RunCommands""#, "#t");
+        api(&f, AUTHORIZED, "integration", "test grants exceed");
+        f.suite("", "#t");
+        fs::write(
+            f.root.join("plugin.kdl"),
+            CUSTOM.replace("local", "missing"),
+        )
+        .unwrap();
+        api(&f, AUTHORIZED, "integration", "unknown plugin runner");
+    }
+}

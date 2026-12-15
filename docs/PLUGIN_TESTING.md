@@ -29,6 +29,68 @@ without starting a session. Resolution stays inside the selected source root
 and rejects symlinks, special files, and unsupported extensions. Arguments use
 URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
 
+## Testing non-Steel plugins
+
+On Linux and macOS, put a Scheme integration suite such as
+`smoke.integration.test.scm` beside `plugin.kdl`. Build the plugin first.
+For example, if the pane initially renders `size demo;` and pressing `x`
+changes it to `size demo edited;`, use this suite.
+
+```scheme
+(test "keyboard" (lambda ()
+  (test-session "start")
+  (test-session "load" (hash "path" "./plugin.kdl"))
+  (test-wait-for-text "size demo;")
+  (test-session "key" "x")
+  (test-wait-for-text "size demo edited;")))
+```
+
+With `user_plugin_dir` pointing to `./plugins`, these commands select the
+visible `*.integration.test.scm` files immediately inside `demo`, whatever
+their stem.
+
+```sh
+yinz plugins test demo
+yinz plugins test --file ./plugins/demo/plugin.kdl --kind integration
+```
+
+Builtin names take precedence, followed by existing Scheme entries such as
+`demo.scm`, then `demo/plugin.kdl`. Explicit Scheme filenames keep their usual
+selection rules. For a manifest, `all` runs integration tests only. Unit tests
+are Steel-only. Use your runner's native test tools for units. Rust plugins
+can use `yinz_plugin_sdk::testing::Harness`. Yinz never invokes native tests.
+
+A directory always selects recursively. For example, both commands below
+include a nested `other.test.scm` even when `demo/plugin.kdl` exists.
+Only the first also runs integration suites.
+
+```sh
+yinz plugins test --file ./plugins/demo
+yinz plugins test --file ./plugins/demo --kind unit
+```
+
+Each integration suite can load its own sibling with `"./plugin.kdl"` or its
+exact canonical local file URL. Loading is explicit. `test-resolve`, imports,
+copies and unit mocks remain Scheme-only. Selecting a manifest reports a
+malformed manifest or missing runner before starting a session. Selecting
+a Scheme suite directly or through a directory lets Steel cases run and
+reports the cause if a case tries to load that sibling.
+
+The `exec` runner needs no registration. Register a custom runner under
+`plugin_runners` in the invoking CLI configuration or the calling session.
+Only its definition, including literal arguments and explicit environment
+values, enters the disposable configuration. External runners are trusted
+local programs with normal OS access. The manifest's declared permissions
+are its exact Yinz grants, even when empty. Case grants and the Steel
+permission cache cannot add to them.
+
+The `TestPlugin` command uses the same name selection. For example, a Scheme
+caller can use `(yinz-test-plugin "demo" (hash "kind" "integration"))`.
+A nonbuiltin caller needs `AuthorPlugins`, `RunActionsAsUser` for integration
+controls, and every permission in both the case and the manifest. The case
+does not have to repeat the manifest's permissions. Excess grants fail the
+request before the runner starts.
+
 ## Register cases and assertions
 
 ```scheme
@@ -42,7 +104,7 @@ URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
 unique within a file. Register all cases during module initialization.
 
 The options hash accepts `"grants"`, a list of permission names. These grants
-apply to plugins in the disposable integration session:
+apply to session controls and Steel plugins in the disposable integration session.
 
 ```scheme
 (test "command fixture" (hash "grants" '("RunCommands")) (lambda ()
@@ -130,7 +192,8 @@ but commands emitted by the plugin must remain valid.
 ## Integration tests
 
 An integration case controls its own disposable Yinz session. It does not
-attach to an existing session or use your normal configuration and data.
+attach to an existing session. It has its own home, data and configuration.
+For a manifest suite, it can import the selected runner definition.
 
 ```scheme
 (test "plugin appears in a real pane" (lambda ()
@@ -227,9 +290,13 @@ not need to retry database-open errors.
 The default worker deadline is 30 seconds per discovery operation or case.
 Set `--timeout-ms` to an integer from 1 through 3600000. A timeout or cancellation
 terminates and reaps the worker. Integration cleanup also shuts down the owned
-server and its processes. A cleanup failure fails the case.
+server. On success, assertion failure and cancellation the server's normal
+supervisor retires the runner and its process group. Cleanup failures and
+unexpected server exits fail the case and include bounded diagnostics with
+the owned server PID. External termination of the server can prevent cleanup
+of its runner groups.
 
-The worker confines plugin execution and denies direct filesystem, process,
+The worker confines Steel plugin execution and denies direct filesystem, process,
 and network authority. Integration effects use explicit session controls and
 declared grants. When a plugin invokes the test API, the requested grants must
 fit its existing permissions. Integration controls also require

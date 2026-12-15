@@ -478,6 +478,14 @@ mod registry {
         }
     }
     pub(super) fn run(mode: &str) -> Result<()> {
+        if mode == "registry-test-child" {
+            unsafe {
+                libc::alarm(120);
+            }
+            println!("{} {}", std::process::id(), unsafe { libc::getpgrp() });
+            io::stdout().flush()?;
+            hold()
+        }
         // Bound every wait, including an abandoned test rendezvous.
         unsafe {
             libc::alarm(45);
@@ -680,7 +688,20 @@ fn manifest(
     let local = std::env::args().nth(1).as_deref() == Some("manifest-local");
     let mut args = std::env::args().skip(2);
     let mut label = args.next().expect("label");
-    if mode == "manifest-configured" {
+    let session_test = mode.starts_with("manifest-test-");
+    if mode == "manifest-test-custom" {
+        assert_eq!(
+            init.plugin.location,
+            RunPluginLocation::File(root.join("plugin.kdl"))
+        );
+        let entry = root.join("entry.data");
+        assert_eq!(init.entry.as_ref(), Some(&entry));
+        assert_eq!(args.next().as_deref(), Some("$literal *"));
+        assert_eq!(args.next().as_deref(), entry.to_str());
+        assert_eq!(std::env::var("SELECTED")?, "explicit value");
+        assert!(std::env::var_os("UNRELATED").is_none());
+        assert_eq!(std::env::current_exe()?.canonicalize()?, root.join("peer"));
+    } else if mode == "manifest-configured" {
         assert!(matches!(init.plugin.location, RunPluginLocation::Git(_)));
         let entry = root.join("entry.data");
         assert_eq!(init.entry.as_ref(), Some(&entry));
@@ -730,6 +751,32 @@ fn manifest(
         "init {label} {} {}",
         init.plugin.id, init.plugin.generation
     )?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _member = if session_test {
+        use std::{
+            io::BufRead,
+            process::{Command, Stdio},
+        };
+        // The supervisor must retire this member even if the leader sees EOF.
+        unsafe {
+            libc::alarm(120);
+        }
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("registry-test-child")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut line = String::new();
+        io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
+        let leader = std::process::id();
+        assert_eq!(line.trim(), format!("{} {leader}", child.id()));
+        assert_eq!(unsafe { libc::getpgrp() }, leader as i32);
+        std::fs::write("group.tmp", format!("{leader} {line}"))?;
+        std::fs::rename("group.tmp", "group")?;
+        Some(child)
+    } else {
+        None
+    };
     let mut id = 2;
     let forbidden = |id| {
         RunnerMessage::HostCall(HostCall {
@@ -989,6 +1036,17 @@ fn manifest(
                 if mode == "manifest-register-load-crash" {
                     return Ok(());
                 }
+                if session_test {
+                    let read = callback(json!("GetLayoutDir"), None)?;
+                    if mode == "manifest-test-custom" {
+                        read?;
+                    } else {
+                        assert!(read
+                            .unwrap_err()
+                            .to_string()
+                            .contains("ReadApplicationState"));
+                    }
+                }
                 if mode == "manifest-grants" {
                     callback(json!("GetLayoutDir"), None)??;
                     let denial = callback(json!("CloseFocus"), None)?.unwrap_err();
@@ -1073,7 +1131,13 @@ fn manifest(
                         return Ok(());
                     }
                 }
-                if e.event.get("Key").is_some() || e.event == "ConfigWasWrittenToDisk" {
+                if e.event.get("Key").is_some()
+                    || (!session_test && e.event == "ConfigWasWrittenToDisk")
+                {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if session_test && root.join("notify").exists() {
+                        std::os::unix::net::UnixDatagram::unbound()?.send_to(b"key", "notify")?;
+                    }
                     changed = true;
                     redraw = true;
                 }

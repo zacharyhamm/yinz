@@ -39,18 +39,30 @@ fn bounded_post_shutdown_diagnostics_keep_the_owned_pid() {
         stopped: false,
     };
     session.child.wait().unwrap();
-    session.shutdown().unwrap();
-    assert!(session.stopped);
-    assert!(session.child.try_wait().unwrap().is_some());
     fs::write(session.root().join("server.log"), "λ".repeat(OUTPUT_LIMIT)).unwrap();
     fs::write(
         session.root().join("diagnostics"),
         format!("{}\npost-shutdown evidence\n", "x".repeat(OUTPUT_LIMIT)),
     )
     .unwrap();
-    let diagnostics = session.diagnostics();
-    let mut output = "case output".repeat(OUTPUT_LIMIT);
-    append_bounded(&mut output, &diagnostics);
+    let mut case = failed(
+        "early exit".into(),
+        PluginTestKind::Integration,
+        anyhow!("assertion"),
+    );
+    case.error = Some("assertion".repeat(OUTPUT_LIMIT));
+    case.output = "case output".repeat(OUTPUT_LIMIT);
+    session.finish(&mut case);
+    let error = case.error.unwrap();
+    assert!(error.len() <= OUTPUT_LIMIT && error.starts_with("assertion"));
+    assert!(
+        error.contains("unexpectedly") && error.contains("exit status: 0"),
+        "{error}"
+    );
+    session.shutdown().unwrap();
+    assert!(session.stopped);
+    assert!(session.child.try_wait().unwrap().is_some());
+    let output = case.output;
     assert!(output.len() <= OUTPUT_LIMIT);
     assert!(output.contains("post-shutdown evidence"));
     assert!(output.ends_with(&format!("owned server pid: {}\n", session.child.id())));
@@ -285,7 +297,7 @@ fn raw_actions_cannot_launch_or_reconfigure() {
 
 #[test]
 fn disposable_sessions_do_not_schedule_durable_metadata_checkpoints() {
-    let mut session = OwnedSession::new(crate::testing::fixture_data().path()).unwrap();
+    let mut session = OwnedSession::new(crate::testing::fixture_data().path(), None).unwrap();
     let entry = session.root().join("case.test.scm");
     fs::write(&entry, "").unwrap();
     let loader = super::super::steel::Sources {
@@ -309,7 +321,7 @@ fn disposable_sessions_do_not_schedule_durable_metadata_checkpoints() {
 #[test]
 fn test_agent_requests_reject_remote_spawn_and_launch_before_forwarding() {
     use yinz_types::agent::{control::AgentRequest, launch::LaunchRequest};
-    let mut session = OwnedSession::new(crate::testing::fixture_data().path()).unwrap();
+    let mut session = OwnedSession::new(crate::testing::fixture_data().path(), None).unwrap();
     let entry = session.root().join("case.test.scm");
     fs::write(&entry, "").unwrap();
     let loader = super::super::steel::Sources {
@@ -382,7 +394,7 @@ fn test_agent_requests_reject_remote_spawn_and_launch_before_forwarding() {
 
 #[test]
 fn connected_repl_cli_evaluates_with_session_host_access() {
-    let mut session = OwnedSession::new(crate::testing::fixture_data().path()).unwrap();
+    let mut session = OwnedSession::new(crate::testing::fixture_data().path(), None).unwrap();
     let entry = session.root().join("case.test.scm");
     fs::write(&entry, "").unwrap();
     let loader = super::super::steel::Sources {
@@ -407,4 +419,90 @@ fn connected_repl_cli_evaluates_with_session_host_access() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
     session.shutdown().unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manifest_location_and_server_reread_preserve_the_ceiling() {
+    let mut session = OwnedSession::new(crate::testing::fixture_data().path(), Some(&[])).unwrap();
+    let root = session.root().canonicalize().unwrap();
+    let entry = root.join("case.integration.test.scm");
+    fs::write(&entry, "").unwrap();
+    let loader = super::super::steel::Sources {
+        entry,
+        root: root.clone(),
+    };
+    let path = root.join("plugin.kdl");
+    fs::copy(
+        std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+        root.join("peer"),
+    )
+    .unwrap();
+    let source = "runner \"exec\"\ncommand \"./peer\" \"manifest-pane\" \"probe\"\n";
+    fs::write(&path, source).unwrap();
+    let mut controller = Controller::new(root.clone(), vec![PermissionType::RunCommands]);
+    controller.manifest = Some(Ok(TestRunners::default()
+        .prepare(read_manifest(path.clone()).unwrap(), Some(&[]))
+        .unwrap()));
+    let url = url::Url::from_file_path(&path).unwrap().to_string();
+    for target in ["./plugin.kdl", &url] {
+        assert_eq!(controller.location(target, &loader).unwrap(), url);
+    }
+    for target in [
+        "./plugin.kdl?query",
+        "./plugin.kdl#frag",
+        "../plugin.kdl",
+        "./nested/plugin.kdl",
+        "file://elsewhere/plugin.kdl",
+    ] {
+        assert!(controller.location(target, &loader).is_err(), "{target}");
+    }
+    controller.grant(&url).unwrap();
+    assert!(!root
+        .join("cache")
+        .join(session.child.id().to_string())
+        .join("cache/permissions.kdl")
+        .exists());
+    fs::rename(&path, root.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", &path).unwrap();
+    assert!(controller.location("./plugin.kdl", &loader).is_err());
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, format!("{source}permissions \"RunCommands\"\n")).unwrap();
+    controller.call("start", json!({}), &loader).unwrap();
+    let result = controller.call(
+        "load",
+        json!({"path":"./plugin.kdl","headless":true}),
+        &loader,
+    );
+    let end = Instant::now() + Duration::from_secs(15);
+    while !session.diagnostics().contains("manifest grants exceed")
+        && !format!("{result:?}").contains("manifest grants exceed")
+    {
+        assert!(Instant::now() < end, "{result:?} {}", session.diagnostics());
+        controller.collect(true).unwrap();
+    }
+    session.shutdown().unwrap();
+    assert!(!root.join("calls").exists());
+}
+
+#[test]
+fn zero_exit_before_owned_shutdown_fails_a_passing_case() {
+    let mut session = OwnedSession {
+        root: tempfile::tempdir().unwrap(),
+        child: Command::new("/usr/bin/true").spawn().unwrap(),
+        stopped: false,
+    };
+    session.child.wait().unwrap();
+    let mut case = PluginTestResult {
+        name: "finished".into(),
+        kind: PluginTestKind::Integration,
+        status: "passed".into(),
+        duration_ms: 0,
+        error: None,
+        output: String::new(),
+    };
+    session.finish(&mut case);
+    assert_eq!(case.status, "failed");
+    assert!(case.error.unwrap().contains("exit status: 0"));
+    assert!(case.output.contains("owned server pid:"));
 }

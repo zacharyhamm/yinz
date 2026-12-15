@@ -5251,3 +5251,36 @@ fn manifest_location_inspect_native_scheme_retarget_avoids_plain_link_cache() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "manifest_runner.rs"]
 mod manifest_runner;
+
+#[test]
+fn manifest_runner_test_callers_follow_only_their_own_session_registry() {
+    let mut test = TestBridge::new();
+    let other = TestBridge::new();
+    test.bridge.replace_registry(Default::default());
+    let context = test.context(1, 1, SOURCE);
+    let queued = context.registry.clone();
+    let id = context.plugin_id;
+    let (tx, rx) = mpsc::sync_channel(1);
+    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
+        id,
+        "inspect test registries",
+        false,
+        move |senders, map, clients| {
+            let loader = PluginLoader::new(context, senders, map, clients);
+            tx.send(loader.role_envs().map(|env| env.current_registry))
+                .unwrap();
+        }
+    ));
+    let handles = rx
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    let snapshot = handles[0].lock().unwrap().clone();
+    test.bridge.replace_registry(Default::default());
+    for handle in handles {
+        assert!(Arc::ptr_eq(&handle.lock().unwrap(), &test.bridge.registry));
+        assert!(!Arc::ptr_eq(&handle, &other.bridge.current_registry));
+    }
+    assert!(Arc::ptr_eq(&snapshot, &queued));
+    assert!(!Arc::ptr_eq(&snapshot, &test.bridge.registry));
+    test.wait_for_executor(id);
+}

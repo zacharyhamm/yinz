@@ -1506,6 +1506,7 @@ fn run_plugins(
     } else {
         None
     };
+    let mut config_error = None;
     let (config, choice) = if let Some((config, choice)) = selection {
         (Some(config), Some(choice))
     } else if matches!(
@@ -1532,7 +1533,14 @@ fn run_plugins(
             None,
         )
     } else {
-        (yinz_cli::setup::load_config(opts, paths).ok(), None)
+        (
+            yinz_cli::setup::load_config(opts, paths)
+                .inspect_err(|error| {
+                    config_error = Some(error.diagnostic_message());
+                })
+                .ok(),
+            None,
+        )
     };
     let (user_dir, site_dir) = plugin_search_dirs(
         paths.config(),
@@ -1598,8 +1606,12 @@ fn run_plugins(
             .map(|signal| signal_hook::flag::register(signal, cancel.clone()))
             .into_iter()
             .collect::<std::io::Result<Vec<_>>>()?;
+        let runners = yinz_server::plugin_testing::TestRunners {
+            table: config.as_ref().map(|config| &config.plugin_runners),
+            config_error: config_error.as_deref(),
+        };
         let report = match (name, file) {
-            (_, Some(path)) => yinz_server::plugin_testing::run(
+            (_, Some(path)) => runners.run(
                 &opts
                     .data_dir
                     .clone()
@@ -1612,7 +1624,7 @@ fn run_plugins(
             (Some(name), None) => {
                 let directory = plugin_dir().ok();
                 let directory = directory.as_deref().unwrap_or(std::path::Path::new(""));
-                yinz_server::plugin_testing::run_named(
+                runners.run_named(
                     &opts
                         .data_dir
                         .clone()

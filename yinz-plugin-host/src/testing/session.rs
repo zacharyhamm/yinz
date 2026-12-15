@@ -86,7 +86,7 @@ pub(super) struct OwnedSession {
     stopped: bool,
 }
 impl OwnedSession {
-    pub fn new(data_dir: &Path) -> Result<Self> {
+    pub fn new(data_dir: &Path, allowed: Option<&[PermissionType]>) -> Result<Self> {
         // Short /tmp paths fit macOS's 104-byte Unix socket limit too.
         let root = tempfile::Builder::new()
             .prefix("ypt-")
@@ -112,9 +112,18 @@ impl OwnedSession {
         )?;
         let mut command = Command::new(binary()?);
         environment(&mut command, root.path());
+        let ceiling = allowed
+            .map(serde_json::to_string)
+            .transpose()
+            .context("encode caller permissions")?;
+        anyhow::ensure!(
+            ceiling.as_ref().is_none_or(|s| s.len() <= MAX_CEILING),
+            "caller permission list too large"
+        );
         let child = command
             .arg("--plugin-test-server")
             .arg(session_socket(root.path()))
+            .args(ceiling)
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -144,16 +153,32 @@ impl OwnedSession {
         );
         text
     }
+    pub fn finish(&mut self, test: &mut PluginTestResult) {
+        if let Err(error) = self.shutdown() {
+            test.status = "failed".into();
+            let cleanup = format!("cleanup: {error:#}");
+            let cause = test.error.get_or_insert_default();
+            if !cause.is_empty() {
+                // Keep the start of the assertion and reserve room for the exit status.
+                cause.truncate(
+                    cause.floor_char_boundary(OUTPUT_LIMIT.saturating_sub(cleanup.len() + 1)),
+                );
+                cause.push('\n');
+            }
+            cause.push_str(&cleanup);
+        }
+        if test.status != "passed" {
+            append_bounded(&mut test.output, &self.diagnostics());
+        }
+    }
+
     pub fn shutdown(&mut self) -> Result<()> {
         if self.stopped {
             return Ok(());
         }
         if let Some(status) = self.child.try_wait().context("reap test server")? {
             self.stopped = true;
-            if !status.success() {
-                bail!("test server exited with {status}");
-            }
-            return Ok(());
+            bail!("test server exited unexpectedly before shutdown with {status}");
         }
         let delivery = ipc_connect(&session_socket(self.root.path()))
             .context("connect to owned test session for shutdown")
@@ -169,7 +194,9 @@ impl OwnedSession {
                 if !status.success() {
                     bail!("test server exited with {status}; shutdown IPC: {delivery:?}");
                 }
-                return delivery;
+                return delivery.with_context(|| {
+                    format!("test server exited with {status} before shutdown delivery")
+                });
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -221,6 +248,7 @@ fn log_files(root: &Path) -> Vec<PathBuf> {
 }
 
 pub(super) struct Controller {
+    pub(super) manifest: Option<PreparedManifest>,
     root: PathBuf,
     grants: Vec<PermissionType>,
     sender: Option<IpcSenderWithContext<ClientMsg>>,
@@ -241,6 +269,7 @@ impl Controller {
         Self {
             root,
             grants,
+            manifest: None,
             sender: None,
             messages: None,
             grid: Grid::new(
@@ -360,6 +389,27 @@ impl Controller {
         Ok(())
     }
     fn location(&self, path: &str, loader: &impl TestPaths) -> Result<String> {
+        if let Some(prepared) = &self.manifest {
+            let selected = loader.entry_path()?.with_file_name("plugin.kdl");
+            let url = url::Url::from_file_path(&selected)
+                .map_err(|_| anyhow!("invalid manifest path"))?;
+            if path == "./plugin.kdl" || path == url.as_str() {
+                let manifest = prepared.as_ref().map_err(|cause| anyhow!("{cause}"))?;
+                anyhow::ensure!(
+                    manifest.url == url.as_str()
+                        && selected
+                            .symlink_metadata()
+                            .context("inspect sibling manifest")?
+                            .is_file()
+                        && selected
+                            .canonicalize()
+                            .context("resolve sibling manifest")?
+                            == selected,
+                    "expected the selected regular sibling plugin.kdl without symlinks"
+                );
+                return Ok(manifest.url.clone());
+            }
+        }
         if let Some(name) = path.strip_prefix("yinz:") {
             if yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&name) {
                 return Ok(path.to_owned());
@@ -465,7 +515,9 @@ impl Controller {
         .descriptor())
     }
     fn grant(&self, location: &str) -> Result<()> {
-        if !self.auto_grant_permissions {
+        if !self.auto_grant_permissions
+            || matches!(&self.manifest, Some(Ok(manifest)) if manifest.url == location)
+        {
             return Ok(());
         }
         let pid =
@@ -655,8 +707,15 @@ impl Controller {
                     }
                 }
                 config.push_str(" }\n");
-                yinz_config::config::Config::from_kdl(&config, None)
-                    .map_err(|error| anyhow!("invalid disposable session config: {error:?}"))?;
+                if let Some(Ok(manifest)) = &self.manifest {
+                    config.push_str(&manifest.fragment);
+                }
+                yinz_config::config::Config::from_kdl(&config, None).map_err(|error| {
+                    anyhow!(
+                        "invalid disposable session config: {}",
+                        error.diagnostic_message()
+                    )
+                })?;
                 fs::write(self.root.join("config.kdl"), config).context("write test config")?;
                 fs::write(self.root.join("layout.kdl"), "layout { pane; }")
                     .context("write test layout")?;

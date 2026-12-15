@@ -1307,6 +1307,16 @@ impl Config {
             .to_string())
     }
 
+    /// Only the requested definition crosses into a disposable integration session.
+    pub fn test_runner_fragment(name: &str, runner: &crate::config::PluginRunner) -> String {
+        let mut doc = KdlDocument::new();
+        doc.nodes_mut()
+            .push(runners::to_kdl(&[(name.to_owned(), runner.clone())].into()));
+        doc.fmt();
+        runners::quote_strings(&mut doc.nodes_mut()[0]);
+        doc.to_string()
+    }
+
     pub(crate) fn to_kdl(&self, add_comments: bool) -> Result<KdlDocument, ConfigError> {
         let mut document = KdlDocument::new();
 

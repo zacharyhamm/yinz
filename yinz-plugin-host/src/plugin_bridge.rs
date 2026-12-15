@@ -126,6 +126,7 @@ pub(crate) mod picker;
 
 pub struct PluginBridge {
     runner: Arc<dyn crate::runner::Runner>,
+    pub(crate) current_registry: crate::runner_registry::CurrentRegistry,
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
@@ -248,6 +249,11 @@ pub(crate) fn executor_threads() -> usize {
 }
 
 impl PluginBridge {
+    pub(crate) fn replace_registry(&mut self, registry: crate::runner_registry::RunnerRegistry) {
+        self.registry = Arc::new(registry);
+        *self.current_registry.lock().unwrap() = self.registry.clone();
+    }
+
     // Session-wide, including queued loaders and workers skipped by client reconfiguration.
     pub(crate) fn set_log_selection(
         &mut self,
@@ -353,6 +359,7 @@ impl PluginBridge {
         ));
         Ok(PluginBridge {
             runner: Arc::new(crate::steel::preparation::Steel),
+            current_registry: Default::default(),
             registry: Default::default(),
             worker_image: None,
             web: Default::default(),

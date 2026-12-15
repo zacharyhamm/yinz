@@ -686,14 +686,16 @@ pub(super) fn execute(request: Request) -> Result<Value> {
         started: Instant::now(),
         pending: String::new(),
         session: request.session.map(|root| {
-            session::Controller::new(
+            let mut controller = session::Controller::new(
                 root,
                 request
                     .case
                     .as_ref()
                     .map(|case| case.options.grants.clone())
                     .unwrap_or_default(),
-            )
+            );
+            controller.manifest = request.manifest;
+            controller
         }),
     };
     let clock = state.now.clone();
