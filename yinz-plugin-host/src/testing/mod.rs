@@ -643,6 +643,13 @@ fn fixture_data() -> tempfile::TempDir {
     data
 }
 
+/// Let the CLI reserve offline alias advice for names without a local test target.
+pub fn has_managed_target(dir: &Path, name: &str) -> bool {
+    // Explicit Scheme filenames resolve even when the file is missing. Check
+    // the leaf without following links so discovery still diagnoses a link.
+    named_target(dir, name).is_ok_and(|path| path.symlink_metadata().is_ok())
+}
+
 fn named_target(dir: &Path, name: &str) -> Result<PathBuf> {
     use std::fs::symlink_metadata;
     if dir.as_os_str().is_empty() {

@@ -2878,6 +2878,78 @@ plugins {{
     }
 
     #[test]
+    fn manifest_cli_unit_prefers_managed_targets_over_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &root.join("yinz"))
+            .unwrap();
+        let plugins = root.join("plugins");
+        fs::create_dir_all(plugins.join("demo")).unwrap();
+        fs::write(
+            plugins.join("demo/smoke.integration.test.scm"),
+            r#"(test "local manifest" (lambda () (assert #t)))"#,
+        )
+        .unwrap();
+        // Both names alias the same manifest, including its own managed name.
+        fs::write(
+            root.join("config.kdl"),
+            format!(
+                r#"user_plugin_dir "{0}"
+plugins {{
+  chosen location="file:{0}/demo"
+  demo location="file:{0}/demo"
+}}"#,
+                plugins.canonicalize().unwrap().display()
+            ),
+        )
+        .unwrap();
+        yinz_test_support::write_warm_script(&plugins.join("demo/entry"), "exit 1");
+        fs::write(
+            plugins.join("demo/plugin.kdl"),
+            "runner \"exec\"\ncommand \"./entry\"\n",
+        )
+        .unwrap();
+        let run = |name: &str, kind: &str| {
+            cli(root, &["test", name, "--kind", kind, "--json"])
+                .output()
+                .unwrap()
+        };
+        failure(
+            run("chosen", "unit"),
+            "yinz plugins check --file ./plugin.kdl",
+        );
+        fs::write(plugins.join("chosen.scm"), "; Steel").unwrap();
+        fs::write(
+            plugins.join("chosen.test.scm"),
+            r#"(test "local Steel" (lambda () (assert #t)))"#,
+        )
+        .unwrap();
+        for kind in ["unit", "all"] {
+            assert_eq!(
+                success(run("chosen", kind))["tests"][0]["name"],
+                "local Steel"
+            );
+        }
+        assert_eq!(
+            success(run("demo", "all"))["tests"][0]["name"],
+            "local manifest"
+        );
+        let out = run("demo", "unit");
+        assert!(!out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let test = &report["tests"][0];
+        assert_eq!(test["status"], "failed");
+        let error = test["error"].as_str().unwrap();
+        for hint in [
+            "Steel-only",
+            "native unit test",
+            "yinz_plugin_sdk::testing::Harness",
+        ] {
+            assert!(error.contains(hint), "{error}");
+        }
+    }
+
+    #[test]
     fn manifest_cli_unit_with_linked_root() {
         let dir = fixture();
         let root = dir.path();
