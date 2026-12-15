@@ -3209,9 +3209,30 @@ fn manifest_build_selected_git_admission_differs_from_invalid_sibling() {
         .unwrap()
         .aliases
         .insert("sibling".into(), git("plugin.kdl"));
+    let gate = test.hold_executor(id);
     test.bridge.reload_plugin_with_id(id).unwrap();
+    test.bridge.add_client(ClientId::new(2)).unwrap();
+    joining_key(&mut test, id, 2, 'b');
+    joining_pipe(&mut test, id, 2, "during-selection");
+    pump_build(&mut test, false);
+    test.bridge.add_client(ClientId::new(3)).unwrap();
+    joining_pipe(&mut test, id, 3, "during-cleanup");
+    gate.send(()).unwrap();
     test.finish_failed_reload(id);
     assert!(test.bridge.latest_plugin_errors[&id].contains("./missing"));
+    let mut outcomes = test.pipe_outcomes();
+    outcomes.sort_by_key(|(name, _)| name.clone());
+    assert_eq!(outcomes.len(), 2);
+    for ((pipe, result), expected) in outcomes
+        .into_iter()
+        .zip(["during-cleanup", "during-selection"])
+    {
+        assert_eq!(pipe, expected);
+        assert!(result.unwrap_err().contains("./missing"));
+    }
+    assert!(test.bridge.attaching.is_empty());
+    assert!(!test.bridge.pending_pipes.has_recipient(id));
+    assert_eq!(calls(&root).matches("init git").count(), 1);
     assert!(!test
         .bridge
         .plugin_map
@@ -3309,6 +3330,69 @@ fn joining_key(test: &mut TestBridge, id: PluginId, client: u32, ch: char) {
             tokio::sync::mpsc::channel(1).0,
         )
         .unwrap();
+}
+
+#[test]
+fn manifest_build_rejected_staged_peer_settles_once() {
+    capture_history();
+    let (_dir, root) = fixture("peer", "pane");
+    compiler(&root, "echo built >> builds");
+    yinz_test_support::write_warm_script(
+        &root.join("artifact"),
+        "exec ./peer manifest-peer staged",
+    );
+    let mut test = TestBridge::new();
+    let [one, two] = [1, 2].map(ClientId::new);
+    test.connect(&[one]);
+    let id = queue_build(&mut test, run(&root));
+    // The bridge has not consumed the build result, so two is in the snapshot.
+    test.bridge.add_client(two).unwrap();
+    joining_key(&mut test, id, 2, 'b');
+    joining_pipe(&mut test, id, 2, "rejected");
+    let bus = test.receiver::<PluginInstruction>();
+    let deadline = Instant::now() + rv::default_timeout();
+    loop {
+        match bus
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .0
+        {
+            PluginInstruction::ManifestPrepared(ticket) => {
+                test.bridge.manifest_prepared(ticket).unwrap()
+            },
+            PluginInstruction::ApplyCachedEvents {
+                load_id,
+                plugin_ids,
+                done_receiving_permissions,
+            } => {
+                test.bridge
+                    .apply_cached_events_for_load(
+                        load_id,
+                        plugin_ids,
+                        done_receiving_permissions,
+                        tokio::sync::mpsc::channel(1).0,
+                    )
+                    .unwrap();
+            },
+            PluginInstruction::ManifestReleased(ticket) => {
+                test.bridge.manifest_released(ticket);
+                break;
+            },
+            PluginInstruction::PluginFailed { error, .. } => panic!("{error}"),
+            _ => {},
+        }
+    }
+    test.settle(id);
+    assert!(test.bridge.check_build(id).is_ok());
+    assert!(test.bridge.attaching.is_empty());
+    assert!(!test.bridge.pending_pipes.has_recipient(id));
+    assert_eq!(test.pipe_failures(), ["rejected"]);
+    assert_eq!(fs::read_to_string(root.join("builds")).unwrap(), "built\n");
+    let log = history(&root.join("plugin.kdl"));
+    assert_eq!(log.matches("offers protocol").count(), 1, "{log}");
+    assert!(log.contains("READY_STDERR_SUFFIX"), "{log}");
+    assert_eq!(status(&mut test, id).clients, [one]);
+    assert!(!calls(&root).contains("Key"));
 }
 
 #[test]

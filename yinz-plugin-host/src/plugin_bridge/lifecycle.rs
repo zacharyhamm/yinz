@@ -1066,6 +1066,7 @@ impl PluginBridge {
             }
             drop(panes);
             // A failed launch has no peer replay to consume joining clients' tickets.
+            self.builds.fail_load(plugin_id);
             self.attaching.retain(|&(id, _), cache| {
                 if id != plugin_id {
                     return true;
@@ -1312,6 +1313,7 @@ impl PluginBridge {
             .or_default();
         // Only this reload's declaration decides the plugin's pane from now on.
         self.panes.lock().unwrap().reload(plugin_id, load_id);
+        self.builds.begin_replacement(plugin_id, &selection);
         let loading_context = LoadingContext::new(
             self,
             cwd,

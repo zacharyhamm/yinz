@@ -61,6 +61,9 @@ pub(in crate::plugin_bridge) struct Builds {
     next: u64,
     pending: BTreeMap<u64, Pending>,
     handoffs: HashMap<u64, Handoff>,
+    // A Git replacement without a build has no reservation to hold joins
+    // through cleanup. Wait for its load-scoped failure or replay instead.
+    replacing: HashSet<PluginId>,
     deferred: HashMap<PluginId, Vec<ClientId>>,
     pub(in crate::plugin_bridge) errors: HashMap<PluginId, String>,
     pub(in crate::plugin_bridge) attach_errors: HashSet<PluginId>,
@@ -85,12 +88,28 @@ impl Builds {
     }
 
     fn busy(&self, id: PluginId) -> bool {
-        self.pending.values().any(|p| p.attempt.id == id)
+        self.replacing.contains(&id)
+            || self.pending.values().any(|p| p.attempt.id == id)
             || self.handoffs.values().any(|handoff| handoff.id == id)
     }
 
-    pub(super) fn cancel(&mut self, id: PluginId) {
+    pub(super) fn begin_replacement(&mut self, id: PluginId, selection: &Selection) {
+        if selection.reservation.is_none()
+            && matches!(selection.config.location, RunPluginLocation::Git(_))
+        {
+            self.replacing.insert(id);
+        } else {
+            self.replacing.remove(&id);
+        }
+    }
+
+    pub(super) fn fail_load(&mut self, id: PluginId) {
+        self.replacing.remove(&id);
         self.deferred.remove(&id);
+    }
+
+    pub(super) fn cancel(&mut self, id: PluginId) {
+        self.fail_load(id);
         self.errors.remove(&id);
         self.attach_errors.remove(&id);
         self.pending
@@ -560,6 +579,21 @@ impl PluginBridge {
                 self.resume_deferred_reload(id, run);
             }
             self.advance(id, Some(path));
+        }
+    }
+
+    pub(in crate::plugin_bridge) fn settle_staged_peers(&mut self, id: PluginId) {
+        if let Some(attempt) = self.manifest_attempts.get(&id) {
+            let rejected = std::mem::take(&mut *attempt.rejected_peers.lock().unwrap());
+            if let Some(clients) = self.builds.deferred.get_mut(&id) {
+                clients.retain(|client| !rejected.contains(client));
+            }
+            for client in rejected {
+                self.discard_attachment(id, client, "Plugin peer failed to start");
+            }
+        }
+        if self.builds.replacing.remove(&id) {
+            self.advance(id, None);
         }
     }
 

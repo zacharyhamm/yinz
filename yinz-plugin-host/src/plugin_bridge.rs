@@ -1584,6 +1584,9 @@ impl PluginBridge {
                 .non_fatal();
         }
         for plugin_id in plugin_ids {
+            if !done_receiving_permissions {
+                self.settle_staged_peers(plugin_id);
+            }
             self.resume_deferred_reload(plugin_id, applied_plugin_paths.remove(&plugin_id));
         }
         Ok(())

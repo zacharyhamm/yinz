@@ -40,6 +40,9 @@ pub(crate) struct ManifestAttempt {
     // Attachments join the same load. Its replay may run before or after
     // another attachment has registered a working copy.
     pub attachment: Mutex<AttachmentFailure>,
+    // A rejected peer and a client outside the snapshot both lack a map
+    // entry. Only the latter still needs an attachment after replay.
+    pub rejected_peers: Mutex<HashSet<ClientId>>,
 }
 
 #[derive(Debug, Default)]
@@ -817,6 +820,11 @@ impl PluginLoader {
                 self.client_id = client_id;
                 self.client_cancel = client_cancel;
                 if let Err(error) = self.start_plugin() {
+                    self.manifest_attempt
+                        .rejected_peers
+                        .lock()
+                        .unwrap()
+                        .insert(client_id);
                     if peer_failure.is_none() {
                         peer_failure = Some((client_id, error));
                     } else {
