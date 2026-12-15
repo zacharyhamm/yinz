@@ -74,6 +74,9 @@ fn start_clients(test: &mut TestBridge, run: RunPlugin, clients: &[ClientId]) ->
             .unwrap()
             .0
         {
+            PluginInstruction::ManifestPrepared(ticket) => {
+                test.bridge.manifest_prepared(ticket).unwrap()
+            },
             PluginInstruction::PluginFailed { error, .. } => panic!("{error}"),
             PluginInstruction::PluginTick(pid, _, generation) => {
                 assert_eq!(pid, id);
@@ -1078,14 +1081,13 @@ fn manifest_runner_missing_build_output_is_not_launchable() {
         root.join("plugin.kdl"),
         r#"runner "exec"
 command "./missing"
-build "./peer" "manifest-pane" "build"
+build "./make"
 "#,
     )
     .unwrap();
+    yinz_test_support::write_warm_script(&root.join("make"), "exit 0");
     let mut test = TestBridge::new();
-    let mut context = test.context(1, 1, "");
-    context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
-    let error = format!("{:#}", test.load(context).unwrap_err());
+    let error = failed_build(&mut test, &root);
     assert!(
         error.contains("existing regular file") && error.contains("missing"),
         "{error}"
