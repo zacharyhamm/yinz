@@ -394,6 +394,11 @@ Plain output prints it as `pane: yes`, `pane: no (headless)`, or `pane: pending`
 States are `loading`, `awaiting_permission`, `running`, and `failed`. A stop response reports `stopped`.
 `running` means the runtime is available. Asynchronous initialization can still be in progress.
 
+If one client’s copy crashes, the plugin can show `failed` while other copies
+keep running. In that case, plain listings and log headers label the runner
+details with `surviving copies:`. The runner fields in JSON also describe
+those copies. Check `latest_error` and the log history for the crash.
+
 Start and reload report scheduling without waiting for a permission decision. Inspect runtime status for later load failures.
 A failed identity remains available for inspection and reload, including after its source disappears.
 

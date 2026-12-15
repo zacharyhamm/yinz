@@ -400,12 +400,12 @@ fn runner_status_json_is_additive_and_plain_text_escapes_controls() {
         response
     );
     let status = &mut response.plugins[0];
-    assert_eq!(super::plugin_runner_column(status), "");
+    assert_eq!(super::plugin_runner_column(status, false), "");
     status.runner_name = Some("peer\nname".into());
     status.runner_version = Some("2\r".into());
     status.protocol_version = Some(1);
     assert_eq!(
-        super::plugin_runner_column(status),
+        super::plugin_runner_column(status, false),
         r" runner: peer\nname version: 2\r protocol: 1"
     );
     let json = serde_json::to_string(&response).unwrap();
@@ -435,17 +435,64 @@ fn log_runtime_reports_each_copy_and_unavailable_status() {
     second.runner_name = Some("second".into());
     response.plugins.push(second);
     assert_eq!(
-        plugin_log_runtime(Some(&Ok(response.clone())), None),
+        plugin_log_runtime(Some(&Ok(response.clone())), None, false),
         "plugin_7: loading (pane: pending), plugin_8: loading (pane: pending) runner: second"
     );
     response.plugins.clear();
-    assert_eq!(plugin_log_runtime(Some(&Ok(response)), None), "not loaded");
     assert_eq!(
-        plugin_log_runtime(None, None),
+        plugin_log_runtime(Some(&Ok(response)), None, false),
+        "not loaded"
+    );
+    assert_eq!(
+        plugin_log_runtime(None, None, false),
         "runtime status unknown: no available session"
     );
     assert_eq!(
-        plugin_log_runtime(Some(&Err(anyhow::anyhow!("offline"))), None),
+        plugin_log_runtime(Some(&Err(anyhow::anyhow!("offline"))), None, false),
         "runtime status unknown: offline"
     );
+}
+
+#[test]
+fn failed_status_labels_only_surviving_runner_details_in_plain_output() {
+    use super::{plugin_list_row, plugin_log_runtime};
+    use yinz_types::cli::PluginState::{Failed, Running};
+
+    let details = " runner: script version: 3 protocol: 1";
+    for (state, has_runner, label) in [
+        (Running, true, ""),
+        (Failed, true, " surviving copies:"),
+        (Failed, false, ""),
+    ] {
+        let mut response = file_status(&std::env::current_dir().unwrap(), state);
+        let plugin = &mut response.plugins[0];
+        plugin.pane = Some(false);
+        if state == Failed {
+            plugin.latest_error = Some("runner exited with exit status: 28".into());
+        }
+        if has_runner {
+            plugin.runner_name = Some("script".into());
+            plugin.runner_version = Some("3".into());
+            plugin.protocol_version = Some(1);
+        }
+        let state = if state == Failed { "failed" } else { "running" };
+        let runner = if has_runner { details } else { "" };
+        assert_eq!(
+            plugin_list_row(plugin).unwrap(),
+            format!(
+                "plugin_7 {state} {} {{}} pane: no (headless){label}{runner}",
+                plugin.location
+            )
+        );
+        let status = Ok(response);
+        let header = format!("plugin_7: {state} (pane: no (headless))");
+        assert_eq!(
+            plugin_log_runtime(Some(&status), None, false),
+            format!("{header}{label}{runner}")
+        );
+        assert_eq!(
+            plugin_log_runtime(Some(&status), None, true),
+            format!("{header}{runner}")
+        );
+    }
 }

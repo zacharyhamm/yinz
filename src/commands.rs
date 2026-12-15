@@ -1707,17 +1707,7 @@ fn run_plugins(
             }
         } else if let Ok(response) = &result {
             for plugin in &response.plugins {
-                println!(
-                    "plugin_{} {} {} {} pane: {}{}",
-                    plugin.id,
-                    serde_json::to_value(plugin.state)?
-                        .as_str()
-                        .unwrap_or_default(),
-                    plugin.location,
-                    serde_json::to_string(&plugin.configuration)?,
-                    plugin_pane_column(plugin.pane),
-                    plugin_runner_column(plugin)
-                );
+                println!("{}", plugin_list_row(plugin)?);
             }
         }
         result?;
@@ -2104,7 +2094,7 @@ fn run_plugins(
             } else {
                 None
             };
-            let runtime = plugin_log_runtime(status.as_ref(), target_error.as_deref());
+            let runtime = plugin_log_runtime(status.as_ref(), target_error.as_deref(), json);
             let output = plugin_log_output(
                 &name,
                 status.as_ref().and_then(|result| result.as_ref().ok()),
@@ -2160,9 +2150,26 @@ fn plugin_id_target(target: &str) -> bool {
         .is_some_and(|id| id.parse::<u32>().is_ok())
 }
 
+fn plugin_list_row(plugin: &yinz_types::cli::PluginStatus) -> anyhow::Result<String> {
+    use anyhow::Context;
+
+    let state = serde_json::to_value(plugin.state).context("serialize plugin state")?;
+    let configuration =
+        serde_json::to_string(&plugin.configuration).context("serialize plugin configuration")?;
+    Ok(format!(
+        "plugin_{} {} {} {configuration} pane: {}{}",
+        plugin.id,
+        state.as_str().unwrap_or_default(),
+        plugin.location,
+        plugin_pane_column(plugin.pane),
+        plugin_runner_column(plugin, false)
+    ))
+}
+
 fn plugin_log_runtime(
     status: Option<&anyhow::Result<yinz_types::cli::PluginResponse>>,
     target_error: Option<&str>,
+    json: bool,
 ) -> String {
     match status {
         Some(Ok(response)) if response.plugins.is_empty() => "not loaded".to_owned(),
@@ -2178,7 +2185,7 @@ fn plugin_log_runtime(
                         .as_str()
                         .unwrap_or_default(),
                     plugin_pane_column(plugin.pane),
-                    plugin_runner_column(plugin)
+                    plugin_runner_column(plugin, json)
                 )
             })
             .collect::<Vec<_>>()
@@ -2345,7 +2352,7 @@ fn plugin_lifecycle_request(
     })
 }
 
-fn plugin_runner_column(plugin: &yinz_types::cli::PluginStatus) -> String {
+fn plugin_runner_column(plugin: &yinz_types::cli::PluginStatus, json: bool) -> String {
     let mut column = String::new();
     if let Some(name) = &plugin.runner_name {
         column.push_str(&format!(" runner: {}", name.escape_debug()));
@@ -2355,6 +2362,10 @@ fn plugin_runner_column(plugin: &yinz_types::cli::PluginStatus) -> String {
     }
     if let Some(protocol) = plugin.protocol_version {
         column.push_str(&format!(" protocol: {protocol}"));
+    }
+    // Keep the runtime string in log JSON stable for existing readers.
+    if !json && plugin.state == yinz_types::cli::PluginState::Failed && !column.is_empty() {
+        column.insert_str(0, " surviving copies:");
     }
     column
 }
