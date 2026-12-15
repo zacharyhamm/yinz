@@ -159,7 +159,11 @@ impl TestRunners<'_> {
                 report.tests.push(failed(
                     path.display().to_string(),
                     options.kind,
-                    anyhow!("Unit tests are Steel-only. Use the runner's native unit test command or, for Rust, yinz_plugin_sdk::testing::Harness. Verify declarations with yinz plugins check --file ./plugin.kdl. {detail}"),
+                    anyhow!(
+                        "Unit tests are Steel-only. Use the runner's native unit test command or, \
+                         for Rust, yinz_plugin_sdk::testing::Harness. To verify declarations, run \
+                         yinz plugins check --file ./plugin.kdl from the selected plugin directory. {detail}"
+                    ),
                 ));
                 return Ok(report);
             }

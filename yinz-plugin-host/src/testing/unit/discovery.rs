@@ -50,7 +50,12 @@ fn explicit_manifest_and_recursive_directory() {
     ] {
         assert!(!report.passed());
         let error = report.tests[0].error.as_ref().unwrap();
-        for hint in ["Steel-only", "native", "yinz_plugin_sdk::testing::Harness"] {
+        for hint in [
+            "Steel-only",
+            "native",
+            "yinz_plugin_sdk::testing::Harness",
+            "yinz plugins check --file ./plugin.kdl from the selected plugin directory",
+        ] {
             assert!(error.contains(hint), "{error}");
         }
     }
