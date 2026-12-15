@@ -13,7 +13,7 @@ mod native {
         time::Duration,
     };
     use yinz_plugin_sdk::{
-        run,
+        json, run,
         types::data::EventType,
         types::pick::{PickKind, PickOptions},
         Actor, Capabilities, Error, Event, Frame, Host, Job, PermissionType, Plugin,
@@ -60,6 +60,18 @@ mod native {
     impl Worker for Echo {
         fn message(&mut self, name: &str, payload: &str, h: &mut Host<'_>) -> Result<Job, Error> {
             assert_eq!(name, "reverse");
+            // All four attempts must fail locally before this client's timer
+            // and reply can proceed with the parent's registration intact.
+            for result in [
+                h.command(C::Subscribe([EventType::Timer].into())).map(drop),
+                h.command(C::Unsubscribe([EventType::Timer].into()))
+                    .map(drop),
+                h.raw_json(json!({"Subscribe": ["Timer"]})).map(drop),
+                h.raw_json(json!({"Unsubscribe": ["Timer"]})).map(drop),
+            ] {
+                assert!(matches!(result, Err(Error::Local(reason))
+                    if reason.contains("parent") && reason.contains("generation-tagged replies")));
+            }
             let answer = payload.chars().rev().collect::<String>();
             h.sleep(Duration::ZERO, move |h| h.post_plugin("answer", &answer))
                 .map(Job::Pending)

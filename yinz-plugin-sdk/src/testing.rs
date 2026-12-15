@@ -3,8 +3,10 @@
 //! the test process.
 //!
 //! The clock starts frozen. [Harness::advance] changes monotonic time only.
-//! Script subscription and timeout acknowledgements with [Harness::expect],
-//! then deliver [Event::Timer] with [Harness::update]. For command results,
+//! For a parent's first sleep without an existing Timer subscription, script
+//! `Subscribe` and `SetTimeout` with [Harness::expect]. Advance to the deadline
+//! and deliver [Event::Timer] with [Harness::update]. Expect `Unsubscribe`
+//! when the last timer settles without explicit interest. For command results,
 //! echo the context or ID from [Harness::commands]. A parent callback error
 //! appears on the next delivery, so include that grant in a negative test.
 //!
@@ -14,6 +16,43 @@
 //! [Operation::Event] with [protocol::encode_event] in place of the parent's
 //! [Harness::update]. Check [Finished::busy] and [Finished::diagnostics]
 //! on that turn. The harness never sends a tick or forwards a post for you.
+//!
+//! A worker's first sleep needs only a `SetTimeout` acknowledgement. Advance
+//! the clock, then deliver the timer to the worker to run its callback.
+//!
+//! ```
+//! use std::time::Duration;
+//! use yinz_plugin_sdk::{*, testing::{Harness, parent}, types::units::FractionalSeconds};
+//!
+//! struct Parent;
+//! struct Sleeper;
+//! impl Plugin for Parent {
+//!     fn register_workers(workers: &mut Workers) -> Result<(), Error> {
+//!         workers.register("delay", || Sleeper)
+//!     }
+//! }
+//! impl Worker for Sleeper {
+//!     fn message(&mut self, _: &str, _: &str, host: &mut Host<'_>) -> Result<Job, Error> {
+//!         host.sleep(Duration::from_secs(1), |_| Ok(())).map(Job::Pending)
+//!     }
+//! }
+//! let mut init = parent();
+//! init.role = v1::Role::Worker(v1::Worker { name: "delay".into() });
+//! let mut worker = Harness::start(Parent, init)?;
+//! let actor = Actor { id: 1, generation: None };
+//! let delay = FractionalSeconds::new(1.0);
+//! worker.expect(PluginCommand::SetTimeout(delay), TypedReply::Unit(()))?;
+//! let job = v1::Message { name: "start".into(), payload: String::new() };
+//! let pending = worker.call(Some(actor.clone()), v1::Operation::Message(job))?;
+//! assert_eq!(pending.busy, Some(true));
+//! worker.advance(Duration::from_secs(1))?;
+//! let event = protocol::encode_event(&Event::Timer(delay)).unwrap();
+//! let done = worker.call(Some(actor), v1::Operation::Event(v1::Event { event }))?;
+//! assert_eq!(done.busy, Some(false));
+//! assert_eq!(done.diagnostics, v1::Port::default());
+//! worker.verify()?;
+//! # Ok::<(), Error>(())
+//! ```
 //!
 //! A delivered turn returns a [Finished] even when the hook panics. Use
 //! `?` on each delivery and finish a positive test with [Harness::verify]

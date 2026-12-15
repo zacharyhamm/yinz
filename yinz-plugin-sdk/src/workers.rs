@@ -12,6 +12,9 @@ pub enum Job {
 
 /// One persistent instance in a separate process. There is no load or unload
 /// hook. Return an error to log a rejected message and continue with the next.
+/// Manage subscriptions in the parent. Workers receive generation-tagged
+/// replies directly. Typed and raw Subscribe and Unsubscribe commands return
+/// [Error::Local] in workers.
 pub trait Worker {
     fn message(&mut self, name: &str, payload: &str, host: &mut Host<'_>) -> Result<Job, Error>;
 

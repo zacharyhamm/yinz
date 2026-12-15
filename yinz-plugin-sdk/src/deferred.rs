@@ -311,6 +311,11 @@ impl Host<'_> {
             },
             _ => return self.wire.callback(self.actor, command, permission),
         };
+        if !self.tasks.parent {
+            return Err(Error::local(
+                "workers cannot Subscribe or Unsubscribe. Manage subscriptions in the parent and use generation-tagged replies in the worker",
+            ));
+        }
         if !subscribe && let Some(list) = command["Unsubscribe"].as_array_mut() {
             // Filter the original list, including alternate representations
             // of unit variants understood by the command decoder.
