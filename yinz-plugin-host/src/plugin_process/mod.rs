@@ -79,6 +79,24 @@ impl Drop for EnvScope<'_> {
     }
 }
 
+fn check_host_cancellation(env: &PluginEnv, generation: u64) -> Result<()> {
+    if env.cancel.load(Ordering::Acquire) {
+        // Before callback entry the watcher is inactive. Remember why this
+        // manifest worker stopped even if parent cleanup clears shared cancel.
+        // Parents still need their untripped latch to run cleanup.
+        if env.plugin_config.manifest.is_some()
+            && env
+                .workers
+                .as_ref()
+                .is_some_and(|workers| workers.parent_generation != generation)
+        {
+            env.cancel_tripped.store(true, Ordering::Release);
+        }
+        bail!(CANCELLED_BY_HOST);
+    }
+    Ok(())
+}
+
 struct ActiveScope(Arc<Mutex<bool>>);
 impl Drop for ActiveScope {
     fn drop(&mut self) {
@@ -539,7 +557,8 @@ impl PluginProcess {
                 incarnation: Some(identity.server_incarnation.to_owned()),
             },
         };
-        if env.cancel.load(Ordering::Acquire) || client_cancel.load(Ordering::Acquire) {
+        check_host_cancellation(&env, generation)?;
+        if client_cancel.load(Ordering::Acquire) {
             bail!(CANCELLED_BY_HOST)
         }
         #[cfg(test)]
@@ -693,9 +712,7 @@ impl PluginProcess {
                 .active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if self.env().cancel.load(Ordering::Acquire) {
-                bail!(CANCELLED_BY_HOST);
-            }
+            check_host_cancellation(self.env(), self.generation)?;
             *active = true;
         }
         let session = self.env().senders.session.clone();
@@ -847,9 +864,7 @@ impl PluginProcess {
         if self.is_disposed() {
             return Ok(vec![]);
         }
-        if self.env().cancel.load(Ordering::Acquire) {
-            bail!(CANCELLED_BY_HOST);
-        }
+        check_host_cancellation(self.env(), self.generation)?;
         if let Some(workers) = self.env().workers.clone()
             && workers.parent_generation == self.generation
         {

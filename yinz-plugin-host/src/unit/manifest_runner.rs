@@ -1709,7 +1709,17 @@ fn manifest_worker_failure_shows_log_command_before_long_name() {
 
 #[test]
 fn manifest_worker_shutdown_interrupt_during_parent_cleanup() {
-    use discovery::Event::{CleanupAttempt, Finish, Interrupted};
+    check_worker_shutdown(false);
+}
+
+#[test]
+fn manifest_worker_shutdown_before_callback_during_parent_cleanup() {
+    check_worker_shutdown(true);
+}
+
+fn check_worker_shutdown(before_entry: bool) {
+    use crate::background_worker::tests::{Observations, Step};
+    use discovery::Event::{CleanupAttempt, Disposed, Interrupted};
 
     let logs = description::capture();
     let (_dir, root) = fixture("workers", r#"workers "first""#);
@@ -1719,12 +1729,19 @@ fn manifest_worker_shutdown_interrupt_during_parent_cleanup() {
     let (closing, cleanup) = crossbeam::channel::bounded(1);
     let (release, hold) = crossbeam::channel::bounded(1);
     let timeout = rv::default_timeout();
+    let target = Arc::new(OnceLock::new());
+    let worker = target.clone();
     let _guard = discovery::observe(&root.join("plugin.kdl"), move |_, g, _, event| {
         match event {
             Interrupted => interrupted.send(g).unwrap(),
-            // Keep the interrupted callback from unwinding until BeforeClose
-            // clears shared cancellation. Hold the parent short of Workers::stop.
-            Finish(false) => cleanup.recv_timeout(timeout).unwrap(),
+            // Hold reporting until BeforeClose clears shared cancellation.
+            // Keep the parent short of Workers::stop until the worker departs.
+            Disposed if worker.get() == Some(&g) => {
+                if before_entry {
+                    interrupted.send(g).unwrap();
+                }
+                cleanup.recv_timeout(timeout).unwrap();
+            },
             CleanupAttempt("BeforeClose") => {
                 closing.send(()).unwrap();
                 hold.recv_timeout(timeout).unwrap();
@@ -1736,9 +1753,19 @@ fn manifest_worker_shutdown_interrupt_during_parent_cleanup() {
     let cancel = test.bridge.cancel_tokens[&id].clone();
     let workers = registry(&test);
     let (g, bytes, stopped) = workers.worker_state("first");
-    post(&workers, "first", "interrupt");
-    assert_eq!(receive(&socket), "active");
-    test.bridge.cancel_all_plugins();
+    target.set(g).unwrap();
+    workers.barrier(g);
+    if before_entry {
+        let observations = Observations::new(&root.join("plugin.kdl"));
+        post(&workers, "first", "queued");
+        let enter = observations.next(Step::Job("queued".into())).unwrap();
+        test.bridge.cancel_all_plugins();
+        enter.send(()).unwrap();
+    } else {
+        post(&workers, "first", "interrupt");
+        assert_eq!(receive(&socket), "active");
+        test.bridge.cancel_all_plugins();
+    }
     assert_eq!(interrupt.recv_timeout(timeout).unwrap(), g);
     test.bridge.cleanup(Instant::now() + timeout);
     let report = test.owner().wait(|r| {
@@ -1757,6 +1784,9 @@ fn manifest_worker_shutdown_interrupt_during_parent_cleanup() {
         .wait_until("interrupted worker joined", timeout, |joined| {
             joined.contains(&g).then_some(())
         });
+    if before_entry {
+        assert!(!worker_log(&root, g).contains("queued"));
+    }
     assert!(!report.has("worker failure logged"));
     assert!(!logs.lock().unwrap().iter().any(|line| {
         line.contains(root.to_str().unwrap()) && line.contains("Plugin worker first failed")
