@@ -4212,3 +4212,80 @@ fn manifest_build_log_hint_falls_back_to_quoted_absolute_path() {
     let quoted = path.to_str().unwrap().replace('\'', "'\\''");
     assert!(diagnostic.contains(&format!("yinz plugins log '{quoted}'")));
 }
+
+#[test]
+fn manifest_worker_sdk_round_trip() {
+    let logs = description::capture();
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::copy(
+        std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap(),
+        root.join("peer"),
+    )
+    .unwrap();
+    write(&root, "sdk", r#"workers "echo""#);
+    let processes = Arc::new(Mutex::new(HashMap::new()));
+    let observed = processes.clone();
+    let _guard = source::observe(&root.join("plugin.kdl"), move |g, phase| {
+        if let source::Phase::Ready(runtime) = phase {
+            // The status probe holds a weak reference. Keep the process handle through join.
+            observed
+                .lock()
+                .unwrap()
+                .insert(g, (runtime.interruption_handle(), runtime.reaped_status()));
+        }
+    });
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let workers = registry(&test);
+    let (child, _, cancelled) = workers.worker_state("echo");
+    assert_ne!(child, workers.parent_generation);
+    assert!(processes.lock().unwrap()[&child].1().is_none());
+    let instructions = test.receiver::<PluginInstruction>();
+    update(&mut test, id);
+    let deadline = Instant::now() + rv::default_timeout();
+    let (client, generation, event, reply) = loop {
+        match instructions
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .0
+        {
+            PluginInstruction::PluginReply(pid, client, generation, event, reply) => {
+                assert_eq!(pid, id);
+                break (client, generation, event, reply);
+            },
+            PluginInstruction::PluginFailed { error, .. } => panic!("{error}"),
+            _ => {},
+        }
+    };
+    assert_eq!(client, ClientId::new(1));
+    assert_eq!(generation, workers.parent_generation);
+    assert_eq!(event, Event::CustomMessage("answer".into(), "tsur".into()));
+    let marker = format!("SDK parent received tsur for client 1 generation {generation}");
+    let received = || {
+        logs.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains(&marker))
+    };
+    assert!(!received());
+    test.bridge
+        .plugin_replies(
+            id,
+            generation,
+            vec![(client, event, Some(reply))],
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+    test.settle(id);
+    assert!(reply.claim().is_none());
+    assert!(received());
+    test.bridge.unload_plugin(id).unwrap();
+    workers
+        .joined
+        .wait_until("SDK worker joined", rv::default_timeout(), |joined| {
+            joined.contains(&child).then_some(())
+        });
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(processes.lock().unwrap()[&child].1().is_some());
+}

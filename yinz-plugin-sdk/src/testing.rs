@@ -5,8 +5,15 @@
 //! The clock starts frozen. [Harness::advance] changes monotonic time only.
 //! Script subscription and timeout acknowledgements with [Harness::expect],
 //! then deliver [Event::Timer] with [Harness::update]. For command results,
-//! echo the context or ID from [Harness::commands]. A callback error appears
-//! on the next delivery, so include that grant in a negative test.
+//! echo the context or ID from [Harness::commands]. A parent callback error
+//! appears on the next delivery, so include that grant in a negative test.
+//!
+//! To test a worker, set [v1::Initialize::role] to [v1::Role::Worker]
+//! and use a distinct plugin generation for each harness. Use [Harness::call]
+//! with [Operation::Message] only while the last terminal is idle. Deliver
+//! [Operation::Event] with [protocol::encode_event] in place of the parent's
+//! [Harness::update]. Check [Finished::busy] and [Finished::diagnostics]
+//! on that turn. The harness never sends a tick or forwards a post for you.
 //!
 //! A delivered turn returns a [Finished] even when the hook panics. Use
 //! `?` on each delivery and finish a positive test with [Harness::verify]

@@ -32,6 +32,17 @@ The separate consumer builds check the default Hello plugin, the UI-only
 public API and the Markdown API with its implied UI feature. Each uses
 only the SDK. The lockfile includes optional packages for all three.
 
+## Manifest worker round trip
+
+On Linux or macOS, run the real host with this worktree’s SDK executable.
+Host and workspace selections automatically build and retain `sdk_runner`
+as `YINZ_TEST_SDK_RUNNER` alongside the production worker and independent
+v1 peer. Protocol-only selections still use the opt-in below.
+
+```sh
+cargo x test -- -p yinz-plugin-host --no-tests fail --retries 0 -E 'test(manifest_worker_sdk_round_trip)'
+```
+
 ## Native conformance
 
 Run on both Linux and macOS. The opt-in retains this checkout’s compiled

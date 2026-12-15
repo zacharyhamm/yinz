@@ -47,6 +47,16 @@ pub enum Frame {
 /// precede load. Returning true requests a render on this delivery.
 pub trait Plugin {
     const CAPABILITIES: Capabilities = Capabilities::NONE;
+    /// Called before Ready in every process. Register inert factories and
+    /// keep the same roster as the exec manifest. Do no I/O here.
+    fn register_workers(_workers: &mut crate::Workers) -> Result<(), crate::Error> {
+        Ok(())
+    }
+    /// Confirm the manifest pane when workers are registered. Override for
+    /// conditional panes. Called without an actor or command authority.
+    fn pane(_configuration: &BTreeMap<String, String>) -> bool {
+        Self::CAPABILITIES.render
+    }
     /// Called once with the string map supplied by the host. A successful
     /// return sets the loaded flag for this and all subsequent successes.
     fn load(&mut self, _configuration: BTreeMap<String, String>, _host: &mut Host<'_>) {}

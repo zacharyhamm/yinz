@@ -1496,6 +1496,7 @@ fn sdk_frame_lifetime() {
         t.driver.plugin.mode = mode;
         let f = t.call(Some(actor(1)), render()).unwrap();
         if mode == "large" {
+            assert_eq!(f.busy, None);
             assert!(f.value.unwrap_err().contains("frame limit"));
             assert_eq!(t.driver.tasks.storage(), (0, 0));
             assert!(t

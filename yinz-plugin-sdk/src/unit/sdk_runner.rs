@@ -1,4 +1,4 @@
-//! Stationary executable for the protocol crate's opt-in conformance target.
+//! Executable for manifest host and opt-in protocol conformance tests.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native {
     use std::{
@@ -14,14 +14,49 @@ mod native {
     };
     use yinz_plugin_sdk::{
         run,
+        types::data::EventType,
         types::pick::{PickKind, PickOptions},
-        Actor, Capabilities, Error, Event, Frame, Host, PermissionType, Plugin, PluginCommand as C,
-        TaskId,
+        Actor, Capabilities, Error, Event, Frame, Host, Job, PermissionType, Plugin,
+        PluginCommand as C, TaskId, Worker, Workers,
     };
     unsafe extern "C" {
         fn alarm(seconds: u32) -> u32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
+    struct Manifest;
+    struct Echo;
+    impl Plugin for Manifest {
+        fn register_workers(workers: &mut Workers) -> Result<(), Error> {
+            workers.register("echo", || Echo)
+        }
+        fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+            h.command(C::Subscribe(
+                [EventType::ConfigWasWrittenToDisk, EventType::CustomMessage].into(),
+            ))
+            .unwrap();
+        }
+        fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+            match event {
+                Event::ConfigWasWrittenToDisk => h.post_worker("echo", "reverse", "rust").unwrap(),
+                Event::CustomMessage(name, payload) if name == "answer" && payload == "tsur" => h
+                    .log(&format!(
+                        "SDK parent received tsur for client {} generation {}",
+                        h.actor().id,
+                        h.context().plugin.generation
+                    )),
+                _ => {},
+            }
+            false
+        }
+    }
+    impl Worker for Echo {
+        fn message(&mut self, name: &str, payload: &str, h: &mut Host<'_>) -> Result<Job, Error> {
+            assert_eq!(name, "reverse");
+            h.post_plugin("answer", &payload.chars().rev().collect::<String>())?;
+            Ok(Job::Complete)
+        }
+    }
+
     struct Fixture<'a> {
         mode: String,
         clients: Vec<Actor>,
@@ -246,6 +281,9 @@ mod native {
         // SAFETY: this single-use test executable owns its lifetime timer.
         unsafe { alarm(45) };
         let mode = env::args().nth(1).unwrap();
+        if mode == "manifest-sdk" {
+            return Ok(run(Manifest)?);
+        }
         if mode == "deferred" {
             let mut frame = String::from("now");
             run(Deferred {

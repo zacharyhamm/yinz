@@ -10,8 +10,8 @@ their typed byte positions. Issue #458 adds the typed bare command encoder.
 Issue #398 adds engine-free model selection and typed encoding and decoding for
 every granted synchronous command success. Issue #516 connects production
 dispatch and Steel callbacks to the same command-selected models.
-The [Rust SDK](../yinz-plugin-sdk/src/lib.rs) (#410, #411) runs a public v1
-parent with synchronous hooks and optional owned callbacks. Its
+The [Rust SDK](../yinz-plugin-sdk/src/lib.rs) (#410, #411, #412) runs a public v1
+parent and named workers with synchronous hooks and optional owned callbacks. Its
 [session-free test host](../yinz-plugin-sdk/src/testing.rs) uses the same driver.
 See [dependencies and native checks](../yinz-plugin-sdk/DEPENDENCIES.md).
 
@@ -852,7 +852,7 @@ always travels by value. The split costs at most 201,328,712 bytes.
 matched callbacks run under their original actors. Command and web results
 echo a reserved context entry. Picker and private permission completions use
 separate request IDs. Timers retain confirmed host sleeps through early
-hints. A returned callback error is reported once on the next Call, which
+hints. In the parent, a returned callback error is reported once on the next Call, which
 skips guest entry. The host may dispose instead. Only explicitly marked
 command, web and timer waits delay unload. The host can interrupt before
 Cancel. See the [Rust SDK contract](../yinz-plugin-sdk/src/lib.rs).
@@ -1056,7 +1056,7 @@ Use `features = ["markdown"]` to include both UI and the CommonMark parser.
 The Rust SDK uses the split types from #206. Both features use the pure
 `yinz-tile` libraries without the host runtime.
 See the [resolved dependency trees](../yinz-plugin-sdk/DEPENDENCIES.md).
-Rust worker support is separate (#412).
+Named workers are available with the default SDK features.
 
 Keep a `Form` or `Dialog` in the plugin and enable `Capabilities.render`.
 Subscribe to `EventType::Key` and `EventType::Mouse` during load. In update,
@@ -1273,6 +1273,23 @@ completions arrive as `Message::Permission`, not through a tick. The host
 routes a `Tick` addressed to a worker generation to that worker only, and a
 worker-role runner must accept it. v1 defines no trigger for one (Open under
 [Deferred rendering](#deferred-rendering)).
+
+**Rust SDK (#412)** · Use the [compiled example](../yinz-plugin-sdk/src/lib.rs)
+with a matching exec manifest. Register factories before Ready with
+`Plugin::register_workers`. With a nonempty roster the SDK advertises
+`workers`, `describe` and `describe-names` in every process. The parent
+confirms the pane with `Plugin::pane` (defaults to the render capability)
+and separately confirms all names. The manifest determines which processes
+the host launches. Each child binds one factory during Initialize.
+
+Subscribe the parent to `CustomMessage` before calling `Host::post_worker`.
+The worker can answer with `Host::post_plugin` under the job's actor.
+Return `Job::Complete` or bind one fresh task with `Job::Pending(id)`.
+Its callback returns or the task is revoked before another message starts.
+An independent wait can outlive the job. The optional `Worker::event` runs
+before matched callbacks, which retain their original actors. There are no
+spontaneous ticks. Worker hook and callback errors are logged on the same
+turn so a rejection cannot consume the next job.
 
 **Decision**: every worker-role result carries `busy`. After each result the
 host starts the next queued `Message` only when the worker reports not busy.

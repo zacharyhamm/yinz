@@ -824,3 +824,18 @@ fn sdk_runner_opt_in() {
         ));
     }
 }
+
+#[test]
+fn sdk_runner_for_manifest_host() {
+    for args in [
+        &[][..],
+        &["-p", "yinz-plugin-host"],
+        &["-p", "yinz-plugin-host", "-p", "xtask"],
+    ] {
+        assert!(super::needs_sdk_runner(&selection(args), None));
+    }
+    assert!(!super::needs_sdk_runner(
+        &selection(&["-p", "yinz-plugin-sdk"]),
+        None
+    ));
+}

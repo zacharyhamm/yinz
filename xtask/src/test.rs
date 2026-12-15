@@ -29,21 +29,18 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
         .context(err_context)?;
     let worker = run.retain_worker(&crate::project_root().join("target/debug/yinz"))?;
     let (selection, filtered) = selection(&flags.args);
-    let selects = |name: &str| match &selection {
-        Selection::Packages(packages) => selected_package_names(packages)
-            .iter()
-            .any(|selected| selected == name),
-        _ => true,
-    };
     // Cargo only provides CARGO_BIN_EXE_v1_runner to the protocol crate's tests.
     // Retain the same independent peer for the CLI, Steel client and host process checks.
-    let _peer = if selects("yinz") || selects("yinz-steel") || selects("yinz-plugin-host") {
+    let _peer = if selects(&selection, "yinz")
+        || selects(&selection, "yinz-steel")
+        || selects(&selection, "yinz-plugin-host")
+    {
         let peer = run.retain_v1_runner(sh)?;
         Some(sh.push_env("YINZ_TEST_V1_RUNNER", peer))
     } else {
         None
     };
-    let _sdk = if sdk_runner_opt_in(&selection, std::env::var_os("YINZ_TEST_BUILD_SDK_RUNNER")) {
+    let _sdk = if needs_sdk_runner(&selection, std::env::var_os("YINZ_TEST_BUILD_SDK_RUNNER")) {
         cmd!(sh, "{cargo} build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support")
             .run()
             .context("build SDK conformance runner")?;
@@ -54,7 +51,7 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     } else {
         None
     };
-    let _history = if selects("yinz-steel") || selects("yinz-plugin-host") {
+    let _history = if selects(&selection, "yinz-steel") || selects(&selection, "yinz-plugin-host") {
         cmd!(sh,"{cargo} build --locked --offline -p yinz-steel --example steel_history --features test-support").run().context("build historical Steel test worker")?;
         let history =
             run.retain_history(&crate::project_root().join("target/debug/examples/steel_history"))?;
@@ -352,6 +349,19 @@ fn selection(args: &[OsString]) -> (Selection, bool) {
         Selection::Workspace(selectors)
     };
     (scope, filtered)
+}
+
+fn selects(selection: &Selection, name: &str) -> bool {
+    match selection {
+        Selection::Packages(packages) => selected_package_names(packages)
+            .iter()
+            .any(|selected| selected == name),
+        _ => true,
+    }
+}
+
+fn needs_sdk_runner(selection: &Selection, flag: Option<OsString>) -> bool {
+    selects(selection, "yinz-plugin-host") || sdk_runner_opt_in(selection, flag)
 }
 
 fn sdk_runner_opt_in(selection: &Selection, flag: Option<OsString>) -> bool {

@@ -95,6 +95,7 @@ impl Budget {
 }
 pub(crate) fn fail(f: &mut Finished, message: String) {
     f.value = Err(message);
+    f.busy = f.busy.map(|_| false);
     f.loaded = false;
     f.render_requested = false;
 }

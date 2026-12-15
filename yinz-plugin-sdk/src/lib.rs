@@ -1,4 +1,4 @@
-//! Host-driven Rust parent plugins for Yinz protocol 1.
+//! Host-driven Rust plugins and named workers for Yinz protocol 1.
 //!
 //! A standalone executable needs just this dependency during development.
 //! Adjust the path to your checkout.
@@ -92,6 +92,66 @@
 //! retains confirmed sleeps through early hints, arming the earliest
 //! uncovered head. Test with [testing::Harness::advance] and a Timer event.
 //!
+//! # Named workers
+//!
+//! Put the executable beside this headless `plugin.kdl`.
+//!
+//! ```text
+//! runner "exec"
+//! command "./hello-yinz"
+//! workers "echo"
+//! ```
+//!
+//! ```no_run
+//! use yinz_plugin_sdk::{*, types::data::EventType};
+//! use std::collections::BTreeMap;
+//!
+//! struct Parent;
+//! struct Echo;
+//!
+//! impl Plugin for Parent {
+//!     fn register_workers(workers: &mut Workers) -> Result<(), Error> {
+//!         workers.register("echo", || Echo)
+//!     }
+//!     fn load(&mut self, _: BTreeMap<String, String>, host: &mut Host<'_>) {
+//!         let events = [EventType::CustomMessage, EventType::ConfigWasWrittenToDisk];
+//!         if let Err(error) = host.command(PluginCommand::Subscribe(events.into())) {
+//!             host.log(&error.to_string());
+//!         }
+//!     }
+//!     fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
+//!         match event {
+//!             Event::ConfigWasWrittenToDisk => {
+//!                 if let Err(error) = host.post_worker("echo", "saved", "configuration") {
+//!                     host.log(&error.to_string());
+//!                 }
+//!             }
+//!             Event::CustomMessage(name, text) if name == "answer" => host.log(&text),
+//!             _ => {}
+//!         }
+//!         false
+//!     }
+//! }
+//! impl Worker for Echo {
+//!     fn message(&mut self, name: &str, payload: &str, host: &mut Host<'_>) -> Result<Job, Error> {
+//!         let text = format!("{name} {payload}");
+//!         let task = host.defer(move |h| h.post_plugin("answer", &text))?;
+//!         Ok(Job::Pending(task))
+//!     }
+//! }
+//! fn main() -> Result<(), Error> { run(Parent) }
+//! ```
+//!
+//! Register up to 16 distinct names of 1–128 UTF-8 bytes. The host checks
+//! the names against the manifest and starts the same binary in a separate
+//! process per name. Override [Plugin::pane] for conditional panes. Each
+//! worker retains its own state until disposal, without an unload hook.
+//! The callback above settles in the same turn. Bind a fresh command or
+//! timer wait to keep the queue busy across calls. Only that task holds
+//! the queue. Its callback keeps the initiating actor. Worker message and
+//! callback errors go to diagnostics on the current turn, leaving later
+//! jobs available. Panics and failed captures stop the worker.
+//!
 //! # Rendering and cleanup
 //!
 //! Ordinary [Plugin::render] retains no frames. Override [Plugin::render_frame]
@@ -128,7 +188,7 @@
 //! interrupt without a final Cancel. Picker and private permission replies
 //! may be unavailable during cleanup.
 //!
-//! A callback returning Err leaves its delivery successful and reports a
+//! A parent callback returning Err leaves its delivery successful and reports a
 //! bounded diagnostic once on the next Call, before any hook. That delivery
 //! is skipped and never replayed. A later legal call can continue if the
 //! host keeps the connection. No report is guaranteed after disposal.
@@ -147,6 +207,8 @@ pub mod testing;
 #[cfg(feature = "ui")]
 pub mod ui;
 mod wire;
+mod workers;
+pub use workers::{Job, Worker, Workers};
 
 pub use deferred::{CommandResult, TaskId, WebResult};
 pub use host::Host;
@@ -218,3 +280,6 @@ mod deferred_tests;
 #[cfg(test)]
 #[path = "unit/lifecycle.rs"]
 mod lifecycle;
+#[cfg(test)]
+#[path = "unit/workers.rs"]
+mod worker_tests;

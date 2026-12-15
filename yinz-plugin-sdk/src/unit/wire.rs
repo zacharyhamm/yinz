@@ -136,11 +136,11 @@ fn sdk_invalid_turns_and_eof() {
     ] {
         let mut p = Pipe::handshake();
         p.input = input.into();
-        assert!(Wire::open::<Probe>(p).is_err());
+        assert!(Wire::open::<Probe>(p, false).is_err());
     }
     let mut p = Pipe::handshake();
     p.after_flush.clear();
-    assert!(Wire::open::<Probe>(p).is_err());
+    assert!(Wire::open::<Probe>(p, false).is_err());
     let mut d = driver();
     assert!(!d.step().unwrap());
     let tick = frame(HostMessage::Call(call(3, Operation::Tick)));
@@ -322,4 +322,36 @@ fn sdk_unsent_and_partial_write() {
         assert_eq!(d.wire.io.sent.len(), 2);
         assert_eq!(d.wire.io.attempts, if partial { 4 } else { 3 });
     }
+}
+
+impl Transport for &mut Pipe {
+    type Output = Buffer;
+
+    fn capture(&self, n: usize) -> io::Result<Buffer> {
+        Pipe::capture(self, n)
+    }
+
+    fn boundary(&mut self) -> io::Result<()> {
+        Pipe::boundary(self)
+    }
+}
+
+#[test]
+fn worker_failed_bind_sends_one_idle_terminal() {
+    let mut pipe = Pipe::handshake();
+    let mut init = parent();
+    init.role = Role::Worker(Worker {
+        name: "missing".into(),
+    });
+    pipe.after_flush = [frame(HostMessage::Initialize(init))].into();
+    assert!(Driver::start(crate::worker_tests::Parent::default(), &mut pipe).is_err());
+    let [RunnerMessage::Ready(_), RunnerMessage::Finished(f)] = pipe.sent.as_slice() else {
+        panic!("expected Ready and one terminal")
+    };
+    assert!(f.value.as_ref().unwrap_err().contains("unknown worker"));
+    assert_eq!(f.busy, Some(false));
+    let bind = f.worker_init.as_ref().unwrap();
+    assert_eq!(bind.phase, Phase::Bind);
+    assert_eq!(bind.eval.output, Port::default());
+    assert_eq!(bind.eval.diagnostics, Port::default());
 }

@@ -118,6 +118,7 @@ pub(crate) struct Tasks {
     driver: u64,
     prefix: String,
     serial: u64,
+    job: Option<u64>,
     live: BTreeMap<u64, Task>,
     ready: VecDeque<u64>,
     deadlines: BTreeSet<(Instant, u64)>,
@@ -139,6 +140,7 @@ impl Tasks {
             driver,
             prefix: format!("{PREFIX}{generation}:"),
             serial: 0,
+            job: None,
             live: BTreeMap::new(),
             ready: VecDeque::new(),
             deadlines: BTreeSet::new(),
@@ -182,6 +184,9 @@ impl Tasks {
     }
     fn take(&mut self, id: u64) -> Option<Task> {
         let task = self.live.remove(&id)?;
+        if self.job == Some(id) {
+            self.job = None;
+        }
         if let Wait::Sleep { deadline, .. } = task.wait {
             self.deadlines.remove(&(deadline, id));
         }
@@ -206,10 +211,37 @@ impl Tasks {
             }
         }
     }
+    // A rejected binding must not leave callbacks from this hook behind
+    // or revoke an older task whose ID was accidentally returned.
+    fn fresh(&mut self, id: TaskId, before: u64, actor: &Actor) -> Option<&mut Task> {
+        if self.check(id).is_ok()
+            && id.serial > before
+            && self
+                .live
+                .get(&id.serial)
+                .is_some_and(|task| task.actor == *actor)
+        {
+            return self.live.get_mut(&id.serial);
+        }
+        let fresh: Vec<_> = self
+            .live
+            .range((
+                std::ops::Bound::Excluded(before),
+                std::ops::Bound::Unbounded,
+            ))
+            .map(|(&id, _)| id)
+            .collect();
+        for serial in fresh {
+            self.revoke(serial);
+        }
+        None
+    }
+
     pub fn finished(&self) -> bool {
         !self.live.values().any(|t| t.cleanup)
     }
     pub fn clear(&mut self) {
+        self.job = None;
         self.ready.clear();
         self.frames.clear();
         self.publishing = None;
@@ -962,26 +994,10 @@ impl Host<'_> {
                 self.tasks.frames.entry(key.clone()).or_default().candidate = Some(text)
             },
             Frame::Pending(id) => {
-                if self.tasks.check(id).is_ok()
-                    && id.serial > before
-                    && let Some(task) = self.tasks.live.get_mut(&id.serial)
-                    && task.actor == *self.actor
-                {
+                if let Some(task) = self.tasks.fresh(id, before, self.actor) {
                     task.frame = Some(key.clone());
                     self.tasks.frames.entry(key.clone()).or_default().pending = Some(id.serial);
                 } else {
-                    let fresh: Vec<_> = self
-                        .tasks
-                        .live
-                        .range((
-                            std::ops::Bound::Excluded(before),
-                            std::ops::Bound::Unbounded,
-                        ))
-                        .map(|(&id, _)| id)
-                        .collect();
-                    for id in fresh {
-                        self.tasks.revoke(id);
-                    }
                     self.tasks
                         .report(Error::local("expected fresh render task"));
                 }
@@ -989,6 +1005,52 @@ impl Host<'_> {
         }
         Rendered::Cached(key)
     }
+    pub(crate) fn worker_turn(
+        &mut self,
+        worker: &mut dyn crate::Worker,
+        op: Operation,
+    ) -> Result<bool, String> {
+        match op {
+            Operation::Message(message) => {
+                if self.tasks.job.is_some() {
+                    return Err("worker already busy".into());
+                }
+                let before = self.tasks.serial;
+                match worker.message(&message.name, &message.payload, self) {
+                    Ok(crate::Job::Complete) => {},
+                    Ok(crate::Job::Pending(id)) => {
+                        if self.tasks.fresh(id, before, self.actor).is_some() {
+                            self.tasks.job = Some(id.serial);
+                        } else {
+                            self.tasks
+                                .report(Error::local("expected fresh worker task"));
+                        }
+                    },
+                    Err(error) => self.tasks.report(error),
+                }
+            },
+            Operation::Event(delivery) => {
+                let event = crate::protocol::decode_event(delivery.event)
+                    .map_err(|e| format!("invalid event: {e:#}"))?;
+                self.tasks.event(&event);
+                worker.event(event, self);
+            },
+            Operation::PermissionResult(permission) => self.tasks.permission(&permission),
+            Operation::Tick => {},
+            _ => return Err("unsupported worker operation".into()),
+        }
+        if let Err(error) = self.drain() {
+            self.tasks.report(error);
+        }
+        self.wire.check().map_err(|e| e.to_string())?;
+        // A failed terminal retires the worker. Consume recoverable errors now
+        // so the next queued message cannot be skipped by parent error handling.
+        if let Some(message) = self.tasks.diagnostic.take() {
+            self.log(&message);
+        }
+        Ok(self.tasks.job.is_some())
+    }
+
     pub(crate) fn drain(&mut self) -> Result<bool, Error> {
         let mut remaining = MAX_READY;
         let mut settled = false;

@@ -75,6 +75,24 @@ impl Host<'_> {
         extract(self.command(command)?)
             .ok_or_else(|| Error::Reply("extractor rejected result".into()))
     }
+    /// Enqueue a job on a named worker under the current actor.
+    pub fn post_worker(&mut self, worker: &str, name: &str, payload: &str) -> Result<(), Error> {
+        self.post(PluginCommand::PostMessageTo(
+            crate::types::data::PluginMessage::new_to_worker(worker, name, payload),
+        ))
+    }
+    /// Send a CustomMessage to the subscribed parent.
+    pub fn post_plugin(&mut self, name: &str, payload: &str) -> Result<(), Error> {
+        self.post(PluginCommand::PostMessageToPlugin(
+            crate::types::data::PluginMessage::new_to_plugin(name, payload),
+        ))
+    }
+    fn post(&mut self, command: PluginCommand) -> Result<(), Error> {
+        self.call(command, |reply| match reply {
+            TypedReply::Unit(()) => Some(()),
+            _ => None,
+        })
+    }
     pub fn get_plugin_ids(&mut self) -> Result<PluginIds, Error> {
         self.call(PluginCommand::GetPluginIds, |r| match r {
             TypedReply::PluginIds(ids) => Some(ids),

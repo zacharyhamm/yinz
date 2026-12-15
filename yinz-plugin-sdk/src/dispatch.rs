@@ -30,6 +30,8 @@ struct Lifecycle {
 
 pub(crate) struct Driver<P, T> {
     pub plugin: P,
+    names: Vec<String>,
+    worker: Option<Box<dyn crate::Worker>>,
     pub wire: Wire<T>,
     pub init: Initialize,
     pub budget: Budget,
@@ -39,11 +41,46 @@ pub(crate) struct Driver<P, T> {
 
 impl<P: Plugin, T: Transport> Driver<P, T> {
     pub fn start(plugin: P, io: T) -> Result<Self, Error> {
-        let (wire, init) = Wire::open::<P>(io)?;
+        use crate::v1::{Capture, Role, WorkerInit};
+        let mut workers = crate::Workers::default();
+        P::register_workers(&mut workers)?;
+        let names = workers.names();
+        let (mut wire, init) = Wire::open::<P>(io, !names.is_empty())?;
+        let tasks = Tasks::new(init.plugin.generation)?;
+        let mut terminal = Finished::success(init.exchange_id, Value::Unit);
+        let worker = match &init.role {
+            Role::Parent => None,
+            Role::Worker(selection) => {
+                terminal.busy = Some(false);
+                terminal.worker_init = Some(WorkerInit {
+                    phase: crate::v1::Phase::Bind,
+                    eval: Capture {
+                        output: Default::default(),
+                        diagnostics: Default::default(),
+                    },
+                });
+                let bound = catch_unwind(AssertUnwindSafe(|| workers.bind(&selection.name)))
+                    .map_err(|payload| Error::local(panic_message(payload)))
+                    .and_then(|result| result);
+                match bound {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        fail(&mut terminal, format!("{error:.1024}"));
+                        wire.finish(terminal)?;
+                        return Err(error);
+                    },
+                }
+            },
+        };
+        if !wire.finish(terminal)? {
+            return Err(Error::wire("initialization failed"));
+        }
         Ok(Self {
             plugin,
+            names,
+            worker,
             wire,
-            tasks: Tasks::new(init.plugin.generation)?,
+            tasks,
             init,
             budget: Budget::full(PORTS),
             state: Lifecycle::default(),
@@ -62,6 +99,9 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
         let mut budget = self.budget.begin(call.group, self.wire.limits);
         let mut state = self.state.clone();
         let mut f = Finished::success(call.exchange_id, Value::Unit);
+        if self.worker.is_some() {
+            f.busy = Some(false);
+        }
         let mut log = Buffer::new(budget.log);
         let mut display = self.wire.io.capture(budget.display).map_err(Error::wire)?;
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -75,7 +115,7 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             Ok(Ok(())) => true,
             Ok(Err(reason)) => {
                 fail(&mut f, format!("{reason:.1024}"));
-                false
+                self.worker.is_some()
             },
             Err(payload) => {
                 fail(&mut f, panic_message(payload));
@@ -140,6 +180,19 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             (Active, _) | (Unloading(_), Update(_)) => {},
             _ => return Err("invalid operation during cleanup".into()),
         }
+        match op {
+            Describe(config) => {
+                f.value = Ok(Value::Pane(
+                    P::pane(&configuration(config.configuration)?).into(),
+                ));
+                return Ok(());
+            },
+            DescribeNames => {
+                f.value = Ok(Value::Names(crate::json!(self.names)));
+                return Ok(());
+            },
+            _ => {},
+        }
         if let RetireClient(retire) = op {
             self.tasks.retire(&retire.client);
             self.plugin.retire_client(retire.client);
@@ -160,6 +213,10 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             log,
             redraw: false,
         };
+        if let Some(worker) = &mut self.worker {
+            f.busy = Some(host.worker_turn(worker.as_mut(), op)?);
+            return Ok(());
+        }
         match op {
             Load(load) => {
                 if load.initial_render && !P::CAPABILITIES.render {
@@ -170,15 +227,8 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
                         env!("CARGO_PKG_NAME")
                     ));
                 }
-                let config = CODEC
-                    .encode_json(&load.configuration)
-                    .map_err(|e| e.to_string())?;
-                self.plugin.load(
-                    CODEC
-                        .read_json(&mut config.as_slice())
-                        .map_err(|e| e.to_string())?,
-                    &mut host,
-                );
+                self.plugin
+                    .load(configuration(load.configuration)?, &mut host);
                 state.loaded = true;
                 f.render_requested = load.initial_render;
             },
@@ -241,6 +291,13 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
         f.loaded = state.loaded;
         Ok(())
     }
+}
+
+fn configuration(value: crate::Json) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let bytes = CODEC.encode_json(&value).map_err(|e| e.to_string())?;
+    CODEC
+        .read_json(&mut bytes.as_slice())
+        .map_err(|e| e.to_string())
 }
 
 fn panic_message(payload: Box<dyn Any + Send>) -> String {

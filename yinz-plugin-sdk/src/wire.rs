@@ -44,12 +44,16 @@ fn successor(current: u64, ceiling: u64) -> Option<u64> {
 }
 
 impl<T: Transport> Wire<T> {
-    pub fn open<P: Plugin>(mut io: T) -> Result<(Self, Initialize), Error> {
+    pub fn open<P: Plugin>(mut io: T, workers: bool) -> Result<(Self, Initialize), Error> {
         let Some(HostMessage::Hello(hello)) = receive(&mut io)? else {
             return Err(Error::wire("expected Hello"));
         };
         if hello.validate().map_err(Error::wire)? {
             return Err(Error::wire("native extension unsupported"));
+        }
+        let mut capabilities = P::CAPABILITIES.names();
+        if workers {
+            capabilities.extend(["workers", "describe", "describe-names"].map(String::from));
         }
         let ready = Ready {
             exchange_id: 1,
@@ -58,7 +62,7 @@ impl<T: Transport> Wire<T> {
                 name: env!("CARGO_PKG_NAME").into(),
                 version: env!("CARGO_PKG_VERSION").into(),
             },
-            capabilities: P::CAPABILITIES.names(),
+            capabilities,
         };
         let mut session = Session::negotiate(&hello, ready.clone()).map_err(Error::wire)?;
         send(
@@ -71,16 +75,13 @@ impl<T: Transport> Wire<T> {
             return Err(Error::wire("expected Initialize"));
         };
         session.initialize(&init).map_err(Error::wire)?;
-        let mut wire = Self {
+        let wire = Self {
             io,
             session,
             limits: PORTS,
             ceiling: u64::MAX,
             failure: None,
         };
-        if !wire.finish(Finished::success(init.exchange_id, Value::Unit))? {
-            return Err(Error::wire("initialization failed"));
-        }
         Ok((wire, init))
     }
     fn check(&self) -> Result<(), Error> {
@@ -107,11 +108,18 @@ impl<T: Transport> Wire<T> {
         if successor(self.session.current(), self.ceiling) != Some(call.exchange_id) {
             return Err(Error::wire("invalid call grant"));
         }
-        if matches!(
-            call.operation,
-            Operation::Describe(_) | Operation::DescribeNames
-        ) {
-            return Err(Error::wire("discovery unsupported"));
+        match call.operation {
+            Operation::Describe(_) => self
+                .session
+                .ready()
+                .require("describe")
+                .map_err(Error::wire)?,
+            Operation::DescribeNames => self
+                .session
+                .ready()
+                .require("describe-names")
+                .map_err(Error::wire)?,
+            _ => {},
         }
         self.session.call(&call).map_err(Error::wire)?;
         self.failure = None;
