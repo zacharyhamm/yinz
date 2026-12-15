@@ -308,7 +308,10 @@ limited to 1 MiB. Render dimensions range from 1 through 500 rows and 1 through
 1000 columns.
 
 A report contains each case's name, kind, status, duration, error, and output.
-Failed integration cases include recent screen content and session diagnostics.
+If validation fails before the disposable session starts, for example because
+a custom runner is missing, `error` explains the cause and `output` may be empty.
+Once the session starts, `output` for a failed integration case can include
+recent screen content and session diagnostics.
 Captured output is bounded to 32 KiB and survives worker timeouts. An empty
 selection fails with `no matching tests`. The CLI exits unsuccessfully if any
 case fails.
