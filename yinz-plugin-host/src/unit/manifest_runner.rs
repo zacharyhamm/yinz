@@ -1374,7 +1374,7 @@ fn manifest_worker_invalid_rosters_prevent_spawn() {
 
 #[test]
 fn manifest_worker_child_ready_admission() {
-    for action in [b'r', b'x', b'c', b'y'] {
+    for action in *b"rxcy" {
         let (_dir, root) = fixture("workers-ready", TWO);
         let socket = control(&root);
         let mut test = TestBridge::new();
