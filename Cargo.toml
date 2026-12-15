@@ -317,21 +317,18 @@ opt-level = 3
 debug = false
 
 [profile.release]
-lto = true
+lto = "thin"
 strip = true
-codegen-units = 1
+codegen-units = 8
 
-# `cargo x install --low-memory`. Whole-program LTO with one codegen unit optimizes every crate as
-# one module in one rustc process, which peaks at several GB and can trip the OOM killer on
-# machines with less memory. Thin LTO keeps cross-crate optimization while splitting that work.
+# `cargo x install --low-memory` splits each crate into more codegen units.
 [profile.release-low-mem]
 inherits = "release"
 lto = "thin"
 codegen-units = 16
 
-# `cargo bench` inherits `release` by default, whose `lto = true` + `codegen-units = 1` make
-# every bench build painfully slow for no measurement benefit. Keep the optimizations, drop the
-# whole-program link step, and keep line tables so profilers can attribute samples.
+# Skip the release profile's cross-crate LTO to speed up benchmark builds.
+# Keep line tables so profilers can attribute samples.
 [profile.bench]
 inherits = "release"
 lto = false

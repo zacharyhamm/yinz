@@ -133,8 +133,8 @@ cargo x install "$HOME/.local/bin/yinz" --data-dir /path/to/data
 yinz --data-dir /path/to/data
 ```
 
-The release build's final link step can need several GB of memory. On machines
-with less memory, add `--low-memory` to build with thin LTO instead:
+Release builds use ThinLTO with 8 codegen units. On machines with less memory,
+use `--low-memory` to increase the count to 16:
 
 ```sh
 cargo x install "$HOME/.local/bin/yinz" --low-memory

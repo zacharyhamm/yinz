@@ -1,0 +1,20 @@
+manifestVersion: 1
+name: "@hammz/yinz"
+version: "2026.09.06.1"
+description: "Project-owned local agent work, review, questions and guarded integration"
+models:
+    - yinz.ts
+    - git_workflow.ts
+    - question.ts
+    - yinz_install.ts
+    - branch_cleanup.ts
+reports:
+    - workflow.ts
+    - branch_cleanup.ts
+workflows:
+    - workflow-yinz-agent-work.yaml
+    - workflow-yinz-review-integration.yaml
+    - workflow-yinz-question.yaml
+    - workflow-yinz-agent-exit.yaml
+    - workflow-yinz-install.yaml
+    - workflow-branch-cleanup.yaml

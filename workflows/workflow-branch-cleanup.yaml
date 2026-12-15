@@ -1,0 +1,41 @@
+id: a4aceda5-4c93-49df-8bf8-13a28fb8cfe4
+name: '@hammz/branch-cleanup'
+description: Remove clean, idle worktrees and local branches whose commits are all in the target branch. Report the ones holding uncommitted changes or unique commits.
+version: 1
+tags: {}
+inputs:
+  type: object
+  properties:
+    targetBranch:
+      type: string
+      default: main
+    dryRun:
+      type: boolean
+      default: false
+    repoPath:
+      type: string
+      default: .
+reports:
+  require:
+  - '@hammz/branch-cleanup'
+jobs:
+- name: main
+  description: Inspect every worktree and local branch, then remove the merged ones
+  steps:
+  - name: prune-merged
+    description: Remove merged worktrees and branches; keep and describe the rest
+    task:
+      type: model_method
+      modelType: '@swamp/git'
+      modelName: branch-cleanup
+      methodName: prune_merged
+      globalArgs:
+        repoPath: ${{ inputs.repoPath }}
+      inputs:
+        targetBranch: ${{ inputs.targetBranch }}
+        dryRun: ${{ inputs.dryRun }}
+    dependsOn: []
+    weight: 0
+    allowFailure: false
+  dependsOn: []
+  weight: 0
