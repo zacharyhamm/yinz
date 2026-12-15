@@ -1060,7 +1060,9 @@ impl PluginBridge {
                 }
             }
             for (plugin_id, cached_events) in self.cached_events_for_pending_plugins.iter_mut() {
-                if pid.is_none() || pid.as_ref() == Some(plugin_id) {
+                if (pid.is_none() || pid.as_ref() == Some(plugin_id))
+                    && !cid.is_some_and(|owner| self.attaching.contains_key(&(*plugin_id, owner)))
+                {
                     cached_events.push(EventOrPipeMessage::Event(cid, event.clone()));
                 }
             }
@@ -1209,14 +1211,7 @@ impl PluginBridge {
             if let (Some(id), Some(r)) = (plugin, request) {
                 self.pending_pipes.target(r, id);
             }
-            self.admit_pipe(
-                plugin,
-                plugin.is_some(),
-                client,
-                message,
-                request,
-                &mut deliveries,
-            );
+            self.admit_pipe(plugin, None, client, message, request, &mut deliveries);
         }
         self.schedule_pipes(deliveries, shutdown_sender, notification_end);
         self.finish_pipe_requests();
@@ -1241,12 +1236,15 @@ impl PluginBridge {
     fn admit_pipe(
         &mut self,
         plugin: Option<PluginId>,
-        directed: bool,
+        replay: Option<CachedPipeRoute>,
         client: Option<ClientId>,
         message: PipeMessage,
         request: Option<PipeRequestId>,
         deliveries: &mut Vec<PipeDelivery>,
     ) -> bool {
+        let directed = replay
+            .as_ref()
+            .map_or(plugin.is_some(), |route| route.directed);
         let mut admitted = false;
         let mut available = HashSet::new();
         let instances = self.plugin_map.lock().unwrap().pipe_instances();
@@ -1297,26 +1295,32 @@ impl PluginBridge {
                 request,
             });
         }
-        for (&(id, owner), cache) in &mut self.attaching {
-            if !Self::message_is_directed_at_plugin(plugin, client, &id, &owner, false) {
-                continue;
+        // A cached broadcast already reached each joining client's queue
+        // on first admission. Replay must only fan out to live recipients.
+        if replay.is_none() {
+            for (&(id, owner), cache) in &mut self.attaching {
+                if !Self::message_is_directed_at_plugin(plugin, client, &id, &owner, false) {
+                    continue;
+                }
+                admitted = true;
+                if let Some(request) = request {
+                    self.pending_pipes.cache(request, id, cache.ticket);
+                }
+                cache.messages.push(EventOrPipeMessage::PipeMessage(
+                    Some(owner),
+                    message.clone(),
+                    request,
+                    CachedPipeRoute {
+                        load: cache.ticket,
+                        directed,
+                    },
+                ));
             }
-            admitted = true;
-            if let Some(request) = request {
-                self.pending_pipes.cache(request, id, cache.ticket);
-            }
-            cache.messages.push(EventOrPipeMessage::PipeMessage(
-                Some(owner),
-                message.clone(),
-                request,
-                CachedPipeRoute {
-                    load: cache.ticket,
-                    directed,
-                },
-            ));
         }
         for (id, cache) in &mut self.cached_events_for_pending_plugins {
-            if plugin.is_some_and(|plugin| plugin != *id) {
+            if plugin.is_some_and(|plugin| plugin != *id)
+                || client.is_some_and(|owner| self.attaching.contains_key(&(*id, owner)))
+            {
                 continue;
             }
             if !available.contains(id)
@@ -2209,22 +2213,17 @@ impl PluginBridge {
         if let Some(messages) = self.cached_events_for_pending_plugins.remove(&plugin_id) {
             let mut events = vec![];
             for message in messages {
-                if let EventOrPipeMessage::PipeMessage(
-                    client,
-                    message,
-                    request,
-                    CachedPipeRoute { load, directed },
-                ) = message
-                {
+                if let EventOrPipeMessage::PipeMessage(client, message, request, route) = message {
                     self.replay_events(
                         plugin_id,
                         std::mem::take(&mut events),
                         shutdown_sender.clone(),
                     );
                     let mut deliveries = vec![];
+                    let load = route.load;
                     let admitted = self.admit_pipe(
                         Some(plugin_id),
-                        directed,
+                        Some(route),
                         client,
                         message,
                         request,

@@ -3206,7 +3206,12 @@ fn manifest_build_attach_disconnect_and_rejection_release_queue() {
         .bridge
         .cached_events_for_pending_plugins
         .contains_key(&id));
-    joining_pipe(&mut test, id);
+    joining_pipe(&mut test, id, 2, "joining");
+    test.bridge.add_client(ClientId::new(4)).unwrap();
+    joining_pipe(&mut test, id, 4, "deferred");
+    test.bridge.remove_client(ClientId::new(4));
+    assert_eq!(test.pipe_failures(), ["deferred"]);
+    assert!(test.bridge.pending_pipes.has_recipient(id));
     test.bridge.remove_client(ClientId::new(2));
     pump_build(&mut test, false);
     assert_eq!(test.pipe_failures(), ["joining"]);
@@ -3223,19 +3228,13 @@ fn manifest_build_attach_disconnect_and_rejection_release_queue() {
     assert!(!calls(&root).contains("init fresh"));
 }
 
-fn joining_pipe(test: &mut TestBridge, id: PluginId) {
+fn joining_pipe(test: &mut TestBridge, id: PluginId, client: u32, name: &str) {
     test.bridge
         .pipe_messages(
             vec![(
                 Some(id),
-                Some(ClientId::new(2)),
-                PipeMessage::new(
-                    PipeSource::Cli("joining".into()),
-                    "joining",
-                    &None,
-                    &None,
-                    true,
-                ),
+                Some(ClientId::new(client)),
+                PipeMessage::new(PipeSource::Cli(name.into()), name, &None, &None, true),
             )],
             tokio::sync::mpsc::channel(1).0,
             None,
@@ -3247,7 +3246,7 @@ fn joining_pipe(test: &mut TestBridge, id: PluginId) {
 #[test]
 fn manifest_build_attachment_replays_only_joining_client_in_order() {
     use yinz_types::keys::{BareKey, KeyWithModifier};
-    let (_dir, root) = fixture("pane", "pane\npermissions \"ReadApplicationState\"");
+    let (_dir, root) = fixture("pipe", "pane\npermissions \"ReadApplicationState\"");
     let mut test = TestBridge::new();
     let id = start(&mut test, run(&root));
     let events = FileEvents::new(&root);
@@ -3255,12 +3254,13 @@ fn manifest_build_attachment_replays_only_joining_client_in_order() {
     compiler(
         &root,
         &format!(
-            "touch entered\nwhile [ ! -f release ]; do :; done\n{}",
+            "if [ -f entered ]; then while [ ! -f third ]; do :; done; fi\ntouch entered\nwhile [ ! -f release ]; do :; done\n{}",
             COMPILE.replace("manifest-pane", "manifest-pipe")
         ),
     );
     test.bridge.add_client(ClientId::new(2)).unwrap();
     events.wait("attach started", || root.join("entered").exists());
+    test.bridge.add_client(ClientId::new(3)).unwrap();
     let key = |test: &mut TestBridge, client, ch| {
         test.bridge
             .update_plugins(
@@ -3275,32 +3275,86 @@ fn manifest_build_attachment_replays_only_joining_client_in_order() {
     };
     key(&mut test, 1, 'a');
     key(&mut test, 2, 'b');
-    joining_pipe(&mut test, id);
+    joining_pipe(&mut test, id, 2, "joining");
     key(&mut test, 2, 'c');
+    key(&mut test, 3, 'd');
+    joining_pipe(&mut test, id, 3, "deferred");
     test.settle(id);
     assert!(frames_by_client(&mut test, id)
         .contains(&(ClientId::new(1), "size one argument edited".into())));
     assert_eq!(calls(&root).matches("update ").count(), 1);
     fs::write(root.join("release"), "").unwrap();
+    pump_build(&mut test, false);
+    // Client 2 now owns the plugin-wide replay cache. A directed pipe
+    // belongs only to 3, while a broadcast must reach each instance once.
+    joining_pipe(&mut test, id, 3, "handoff");
+    test.pipe(id, "all");
     pump_build(&mut test, true);
     test.finish_reload(id);
     assert_eq!(test.pipe_acknowledgements(), ["joining"]);
-    assert!(
-        frames_by_client(&mut test, id).contains(&(ClientId::new(2), "size joining edited".into()))
-    );
+    assert!(test.bridge.pending_pipes.has_recipient(id));
+    key(&mut test, 3, 'e');
+    fs::write(root.join("third"), "").unwrap();
+    pump_build(&mut test, true);
+    test.finish_reload(id);
+    let mut acknowledged = test.pipe_acknowledgements();
+    acknowledged.sort();
+    assert_eq!(acknowledged, ["all", "deferred", "handoff"]);
+    assert!(!test.bridge.pending_pipes.has_recipient(id));
+    let frames = frames_by_client(&mut test, id);
+    for client in [2, 3] {
+        assert!(frames.contains(&(ClientId::new(client), "size joining edited".into())));
+    }
     let log = calls(&root);
     let delivered: Vec<_> = log
         .lines()
         .filter(|l| l.starts_with("update ") || *l == "pipe")
         .collect();
-    assert_eq!(delivered.len(), 4, "{log}");
+    assert_eq!(delivered.len(), 11, "{log}");
     assert!(
         delivered[0].contains("\"a\"")
             && delivered[1].contains("\"b\"")
             && delivered[2] == "pipe"
-            && delivered[3].contains("\"c\""),
+            && delivered[3].contains("\"c\"")
+            && delivered[4..6] == ["pipe", "pipe"]
+            && delivered[6].contains("\"d\"")
+            && delivered[7..10] == ["pipe", "pipe", "pipe"]
+            && delivered[10].contains("\"e\""),
         "{log}"
     );
+}
+
+#[test]
+fn manifest_build_deferred_attachment_failure_rejects_only_its_waiter() {
+    let (_dir, root) = fixture("pane", "pane");
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let original = test.instance_id(id, ClientId::new(1));
+    fs::write(root.join("source"), "second").unwrap();
+    compiler(
+        &root,
+        &format!("if [ -f builds ]; then exit 37; fi\n{COMPILE}"),
+    );
+    test.bridge.add_client(ClientId::new(2)).unwrap();
+    // Join during the handoff, before the executor reservation is released.
+    pump_build(&mut test, false);
+    test.bridge.add_client(ClientId::new(3)).unwrap();
+    joining_pipe(&mut test, id, 3, "deferred");
+    assert!(test.bridge.attaching.contains_key(&(id, ClientId::new(3))));
+    pump_build(&mut test, true);
+    test.finish_reload(id);
+    pump_build(&mut test, true);
+    assert_eq!(test.pipe_failures(), ["deferred"]);
+    assert!(!test.bridge.pending_pipes.has_recipient(id));
+    assert!(test.bridge.attaching.is_empty());
+    assert_eq!(test.instance_id(id, ClientId::new(1)), original);
+    assert!(test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .contains(id, ClientId::new(2)));
+    assert!(test.bridge.builds.errors[&id].contains("37"));
 }
 
 #[test]
@@ -3319,7 +3373,7 @@ fn manifest_build_returning_client_failure_and_retry() {
         .has_available_instance(id));
     compiler(&root, "exit 37");
     test.bridge.add_client(ClientId::new(2)).unwrap();
-    joining_pipe(&mut test, id);
+    joining_pipe(&mut test, id, 2, "joining");
     pump_build(&mut test, true);
     assert_eq!(test.pipe_failures(), ["joining"]);
     let status = |test: &mut TestBridge| {

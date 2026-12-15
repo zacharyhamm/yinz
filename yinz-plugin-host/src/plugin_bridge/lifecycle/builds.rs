@@ -51,11 +51,17 @@ struct Pending {
     phase: Phase,
 }
 
+struct Handoff {
+    id: PluginId,
+    path: PathBuf,
+    attachment: bool,
+}
+
 #[derive(Default)]
 pub(in crate::plugin_bridge) struct Builds {
     next: u64,
     pending: BTreeMap<u64, Pending>,
-    handoffs: HashMap<u64, (PluginId, PathBuf)>,
+    handoffs: HashMap<u64, Handoff>,
     deferred: HashMap<PluginId, Vec<ClientId>>,
     pub(in crate::plugin_bridge) errors: HashMap<PluginId, String>,
     pub(in crate::plugin_bridge) attach_errors: HashSet<PluginId>,
@@ -65,7 +71,7 @@ pub(in crate::plugin_bridge) struct Builds {
 impl Builds {
     fn busy(&self, id: PluginId) -> bool {
         self.pending.values().any(|p| p.attempt.id == id)
-            || self.handoffs.values().any(|(owner, _)| *owner == id)
+            || self.handoffs.values().any(|handoff| handoff.id == id)
     }
 
     pub(super) fn cancel(&mut self, id: PluginId) {
@@ -97,15 +103,6 @@ impl Builds {
         released
     }
 
-    pub(super) fn defer_attachment(&mut self, id: PluginId, client: ClientId) -> bool {
-        if self.busy(id) {
-            self.deferred.entry(id).or_default().push(client);
-            true
-        } else {
-            false
-        }
-    }
-
     pub(super) fn wait(&mut self, deadline: Instant) {
         for (_, p) in std::mem::take(&mut self.pending) {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -135,6 +132,39 @@ fn background<T: Send + 'static>(
 }
 
 impl PluginBridge {
+    fn track_attachment(&mut self, id: PluginId, client: ClientId) {
+        self.attaching.entry((id, client)).or_insert_with(|| {
+            self.next_load_id += 1;
+            AttachmentCache {
+                ticket: self.next_load_id,
+                messages: Vec::new(),
+            }
+        });
+    }
+
+    pub(super) fn defer_attachment(&mut self, id: PluginId, client: ClientId) -> bool {
+        if !self.builds.busy(id) {
+            return false;
+        }
+        // Initial loads and reloads can stage peers themselves. An attachment
+        // starts only its own instance, so later clients need independent queues.
+        if self
+            .builds
+            .pending
+            .values()
+            .any(|p| p.attempt.id == id && matches!(p.attempt.purpose, Purpose::Attach(_)))
+            || self
+                .builds
+                .handoffs
+                .values()
+                .any(|h| h.id == id && h.attachment)
+        {
+            self.track_attachment(id, client);
+        }
+        self.builds.deferred.entry(id).or_default().push(client);
+        true
+    }
+
     pub(crate) fn cancel_builds(&self) {
         for p in self.builds.pending.values() {
             p.attempt.cancel.store(true, Ordering::Release);
@@ -142,7 +172,11 @@ impl PluginBridge {
     }
 
     pub(in crate::plugin_bridge) fn check_build(&self, id: PluginId) -> Result<()> {
-        if self.builds.handoffs.values().any(|(owner, _)| *owner == id)
+        if self
+            .builds
+            .handoffs
+            .values()
+            .any(|handoff| handoff.id == id)
             || self
                 .builds
                 .pending
@@ -175,9 +209,12 @@ impl PluginBridge {
             .pending
             .values()
             .filter_map(|p| Some((p.attempt.id, p.path.as_ref()?)));
-        for (id, root) in
-            building.chain(self.builds.handoffs.values().map(|(id, root)| (*id, root)))
-        {
+        for (id, root) in building.chain(
+            self.builds
+                .handoffs
+                .values()
+                .map(|handoff| (handoff.id, &handoff.path)),
+        ) {
             if *root == candidate.root
                 && let Some(live) = self.run_plugin_of_plugin_id(id)
                 && configuration
@@ -335,14 +372,7 @@ impl PluginBridge {
             .root
             .clone();
         if let Purpose::Attach(client) = attempt.purpose {
-            self.next_load_id += 1;
-            self.attaching.insert(
-                (attempt.id, client),
-                AttachmentCache {
-                    ticket: self.next_load_id,
-                    messages: Vec::new(),
-                },
-            );
+            self.track_attachment(attempt.id, client);
         }
         self.builds.pending.insert(
             ticket,
@@ -357,7 +387,12 @@ impl PluginBridge {
     }
 
     fn start_next(&mut self, path: &std::path::Path) {
-        if self.builds.handoffs.values().any(|(_, root)| root == path) {
+        if self
+            .builds
+            .handoffs
+            .values()
+            .any(|handoff| handoff.path == path)
+        {
             return;
         }
         let Some((&ticket, pending)) = self
@@ -450,9 +485,14 @@ impl PluginBridge {
             Phase::Building(rx) => {
                 let mut selection = rx.try_recv().context("receive build result")?;
                 selection.reservation = Some(Reservation(ticket, self.senders.clone()));
-                self.builds
-                    .handoffs
-                    .insert(ticket, (id, pending.path.context("missing build root")?));
+                self.builds.handoffs.insert(
+                    ticket,
+                    Handoff {
+                        id,
+                        path: pending.path.context("missing build root")?,
+                        attachment: matches!(pending.attempt.purpose, Purpose::Attach(_)),
+                    },
+                );
                 self.publish(pending.attempt, selection, true)
             },
             Phase::Waiting(_) => {
@@ -463,7 +503,7 @@ impl PluginBridge {
     }
 
     pub(crate) fn manifest_released(&mut self, ticket: u64) {
-        if let Some((id, path)) = self.builds.handoffs.remove(&ticket) {
+        if let Some(Handoff { id, path, .. }) = self.builds.handoffs.remove(&ticket) {
             if self.run_plugin_of_loading_plugin_id(id).is_none() {
                 let run = self.builds.reload_paths.remove(&id);
                 self.resume_deferred_reload(id, run);

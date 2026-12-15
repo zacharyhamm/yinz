@@ -1624,17 +1624,26 @@ impl PluginBridge {
                 .unwrap()
                 .contains(plugin_id, client_id)
         {
+            self.discard_attachment(plugin_id, client_id, "Attachment no longer needed");
             return;
         }
-        if self.builds.defer_attachment(plugin_id, client_id)
-            || self.panes.lock().unwrap().pending(plugin_id)
+        if self.defer_attachment(plugin_id, client_id) {
+            return;
+        }
+        if !self.panes.lock().unwrap().pending(plugin_id)
+            && let Some(config) = self.plugin_config_of_plugin_id(plugin_id)
         {
-            return;
+            let result = self.prepare_manifest(plugin_id, config, Purpose::Attach(client_id));
+            if result.is_ok() {
+                return;
+            }
+            result.non_fatal();
         }
-        if let Some(config) = self.plugin_config_of_plugin_id(plugin_id) {
-            self.prepare_manifest(plugin_id, config, Purpose::Attach(client_id))
-                .non_fatal();
-        }
+        self.discard_attachment(
+            plugin_id,
+            client_id,
+            "Attachment unavailable before pipe delivery",
+        );
     }
 
     fn dispatch_attachment(
