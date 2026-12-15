@@ -1598,6 +1598,9 @@ fn run_plugins(
         if options.kind == yinz_types::authoring::PluginTestKind::Unit
             && let Some(name) = name.as_deref()
             && !yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&name)
+            // Local names need Scheme suite discovery before manifest refusal.
+            && (name.starts_with("file:")
+                || config.as_ref().is_some_and(|c| c.plugins.aliases.contains_key(name)))
         {
             offline.guard(name, "test")?;
         }

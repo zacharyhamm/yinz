@@ -112,7 +112,7 @@ impl TestRunners<'_> {
             )),
             None => error,
         })?;
-        self.run(data_dir, &path, options, allowed, cancel)
+        self.run_selection(data_dir, &path, Some((dir, name)), options, allowed, cancel)
     }
 
     pub fn run(
@@ -123,6 +123,19 @@ impl TestRunners<'_> {
         allowed: Option<&[PermissionType]>,
         cancel: &AtomicBool,
     ) -> Result<PluginTestReport> {
+        self.run_selection(data_dir, path, None, options, allowed, cancel)
+    }
+
+    fn run_selection(
+        &self,
+        data_dir: &Path,
+        path: &Path,
+        managed: Option<(&Path, &str)>,
+        options: &PluginTestOptions,
+        allowed: Option<&[PermissionType]>,
+        cancel: &AtomicBool,
+    ) -> Result<PluginTestReport> {
+        use yinz_plugin_authoring::manifest;
         if options.timeout_ms == 0 || options.timeout_ms > 3_600_000 {
             bail!("timeout_ms must be between 1 and 3600000");
         }
@@ -139,17 +152,37 @@ impl TestRunners<'_> {
         let explicit = path.is_file() && path.file_name().is_some_and(|name| name == MANIFEST_NAME);
         if explicit {
             if options.kind == PluginTestKind::Unit {
+                let detail = manifest::declaration(&path, None)
+                    .map(|runner| format!("Manifest runner {runner:?}."))
+                    .unwrap_or_else(|error| bounded_error(&error));
                 let mut report = PluginTestReport::default();
                 report.tests.push(failed(
                     path.display().to_string(),
                     options.kind,
-                    anyhow!("Unit tests are Steel-only. Use the runner's native test tooling or, for Rust, yinz_plugin_sdk::testing::Harness."),
+                    anyhow!("Unit tests are Steel-only. Use the runner's native unit test command or, for Rust, yinz_plugin_sdk::testing::Harness. Verify declarations with yinz plugins check --file ./plugin.kdl. {detail}"),
                 ));
                 return Ok(report);
             }
             discover_manifest(&root, &mut files)?;
         } else {
             discover(&path, &root, options.kind, &mut files)?;
+            // Keep offline runner diagnostics only when discovery found no Steel
+            // unit suite. A sibling manifest must never hide an existing suite.
+            if options.kind == PluginTestKind::Unit
+                && !files
+                    .iter()
+                    .any(|file| selected_suite_kind(file, options.kind).is_some())
+            {
+                if path.is_dir() {
+                    let target = path.join(MANIFEST_NAME);
+                    if target.try_exists()? || target.is_symlink() {
+                        manifest::require_scheme(&target, None, "test")?;
+                    }
+                } else if let Some((dir, name)) = managed {
+                    let target = manifest::managed(dir, name, false)?;
+                    manifest::require_scheme(&target, None, "test")?;
+                }
+            }
         }
         files.sort();
         files.dedup();

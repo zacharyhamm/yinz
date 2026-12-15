@@ -11,12 +11,12 @@ yinz plugins test --file ./example.test.scm --filter "timer" --json
 ```
 
 A plugin name resolves inside `user_plugin_dir`. Builtin names use their bundled
-test sources first. For `--kind unit`, a managed directory with `plugin.kdl`
-takes precedence over implicit `.scm`. Use the runner's unit test command for
-a manifest plugin and `yinz plugins check` for its declarations. Select a
-Scheme sibling explicitly with `example.scm`. A file selects its adjacent suites.
-A directory without a manifest discovers suites
-recursively and skips hidden entries.
+test sources first. An existing Scheme entry takes precedence over a same-named
+manifest directory. A Scheme file selects its adjacent suites. A directory
+discovers suites recursively and skips hidden entries. If unit discovery finds
+no Steel suite for a managed name or directory, a local manifest can supply
+runner-specific advice. For offline `yinz plugins check`, a managed manifest
+takes precedence over implicit `.scm`. Use `example.scm` to check Scheme explicitly.
 
 Use `example.test.scm` for unit tests and `example.integration.test.scm` for
 integration tests. Tests can use relative `require` modules within the selected

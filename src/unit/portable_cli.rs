@@ -2438,6 +2438,10 @@ plugins {{
             suite.join("plugin.kdl"),
         )
         .unwrap();
+        // A mixed collection still runs its Steel units. With no unit suite
+        // left, retain the offline diagnostic for the manifest runner.
+        assert_eq!(success(run())["tests"][0]["status"], "passed");
+        fs::remove_file(suite.join("example.test.scm")).unwrap();
         failure(run(), "custom");
     }
 
@@ -2865,7 +2869,7 @@ plugins {{
             builtin.join("agent-opencode.test.scm"),
         )
         .unwrap();
-        for name in ["demo.scm", "agent-opencode"] {
+        for name in ["demo", "demo.scm", "agent-opencode"] {
             assert_eq!(
                 success(run(&["test", name, "--kind", "unit", "--json"]))["tests"][0]["status"],
                 "passed"
