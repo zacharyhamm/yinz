@@ -1709,15 +1709,40 @@ fn manifest_worker_failure_shows_log_command_before_long_name() {
 
 #[test]
 fn manifest_worker_stop_releases_intercept_registered_during_unload() {
+    check_worker_stop(false);
+}
+
+#[test]
+fn manifest_worker_stop_cancels_queued_git_reload_and_releases_intercept() {
+    check_worker_stop(true);
+}
+
+fn check_worker_stop(reload_git: bool) {
     let (_dir, root) = fixture(
-        "workers-stop",
+        if reload_git {
+            "workers-stop-git"
+        } else {
+            "workers-stop"
+        },
         "workers \"first\"\npermissions \"InterceptInput\"",
     );
     let socket = control(&root);
     let mut test = TestBridge::new();
+    let plugin = if reload_git {
+        RunPlugin {
+            location: RunPluginLocation::Git(yinz_types::input::git_plugin::GitPlugin {
+                repo: root.to_str().unwrap().into(),
+                entrypoint: "plugin.kdl".into(),
+                revision: None,
+            }),
+            ..Default::default()
+        }
+    } else {
+        run(&root)
+    };
     let id = start(
         &mut test,
-        run(&root).with_configuration(BTreeMap::from([("shared".into(), "true".into())])),
+        plugin.with_configuration(BTreeMap::from([("shared".into(), "true".into())])),
     );
     let actor = ClientId::new(2);
     test.bridge.add_client(actor).unwrap();
@@ -1728,7 +1753,25 @@ fn manifest_worker_stop_releases_intercept_registered_during_unload() {
         .post("first", actor, "intercept".into(), String::new())
         .unwrap();
     assert_eq!(receive(&socket), "active");
-    test.bridge.unload_plugin(id).unwrap();
+    if reload_git {
+        // Git preparation runs separately. Hold the executor until the reload
+        // is queued and stop has invalidated its replacement token.
+        let (release, hold) = mpsc::channel();
+        let (queued, ready) = mpsc::channel();
+        let executor = &test.bridge.plugin_executor;
+        executor.execute_for_plugin(id, move |_, _, _| {
+            hold.recv_timeout(rv::default_timeout()).unwrap();
+        });
+        executor.before_load(id, move || queued.send(()).unwrap());
+        test.bridge.reload_plugin_with_id(id).unwrap();
+        ready.recv_timeout(rv::default_timeout()).unwrap();
+        let replacement = test.bridge.cancel_tokens[&id].clone();
+        test.bridge.unload_plugin(id).unwrap();
+        assert!(replacement.load(Ordering::Acquire));
+        release.send(()).unwrap();
+    } else {
+        test.bridge.unload_plugin(id).unwrap();
+    }
     assert_eq!(receive(&socket), "closing");
     socket.send_to(b"y", root.join("active")).unwrap();
     let deadline = Instant::now() + rv::default_timeout();
@@ -1756,6 +1799,13 @@ fn manifest_worker_stop_releases_intercept_registered_during_unload() {
         })
         .collect();
     assert_eq!(releases, [None]);
+    assert_eq!(
+        calls(&root)
+            .lines()
+            .filter(|line| line.starts_with("load "))
+            .count(),
+        1
+    );
 }
 
 #[test]

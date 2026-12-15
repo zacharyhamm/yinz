@@ -496,7 +496,7 @@ fn close_plugin_instance(
     running_plugin: Arc<Mutex<RunningPlugin>>,
     subscriptions: Arc<Mutex<Subscriptions>>,
     senders: ThreadSenders,
-) {
+) -> bool {
     let (needs_before_close, poisoned_subscriptions) = match subscriptions.lock() {
         Ok(subscriptions) => (subscriptions.contains(&EventType::BeforeClose), false),
         Err(_) => (false, true),
@@ -536,6 +536,7 @@ fn close_plugin_instance(
         }
     }
 
+    let was_manifest = rp.env().plugin_config.manifest.is_some();
     rp.dispose();
     drop(rp);
     let _ = senders.send_to_screen(ScreenInstruction::SubscribePaneOutput(
@@ -543,6 +544,7 @@ fn close_plugin_instance(
     ));
     drop(running_plugin);
     drop(subscriptions);
+    was_manifest
 }
 
 /// The attachment token for work done for `client_id`. A client registered by
@@ -936,7 +938,7 @@ impl PluginBridge {
         // Remove from plugin_map on main thread. A plugin whose loader has not run yet has
         // nothing to remove; it is marked instead, under the same lock, so the loader gives up
         // when its turn comes - see `unloaded_while_loading`.
-        let (plugins_to_cleanup, retiring_manifest) = {
+        let (plugins_to_cleanup, pending_manifest) = {
             let Some(mut plugin_map) = lock_with_deadline(&self.plugin_map, plugin_map_deadline)
             else {
                 log::error!(
@@ -945,9 +947,10 @@ impl PluginBridge {
                 );
                 return Ok(());
             };
-            let retiring_manifest = plugin_map
-                .cached_metadata(pid)
-                .is_some_and(|metadata| metadata.config.manifest.is_some());
+            let pending_manifest = still_loading
+                && plugin_map
+                    .cached_metadata(pid)
+                    .is_some_and(|metadata| metadata.config.manifest.is_some());
             let removed: Vec<_> = plugin_map.remove_plugins(pid).into_iter().collect();
             if removed.is_empty() && still_loading {
                 self.unloaded_while_loading.lock().unwrap().insert(pid);
@@ -963,7 +966,7 @@ impl PluginBridge {
                 .collect();
             self.resolved_plugin_locations
                 .retain(|_, location| retained_locations.contains(location));
-            (removed, retiring_manifest)
+            (removed, pending_manifest)
         };
         self.cached_events_for_pending_plugins.remove(&pid);
         self.cached_resizes_for_pending_plugins.remove(&pid);
@@ -973,14 +976,11 @@ impl PluginBridge {
         // in this order; only the last one may unregister the plugin, because a job
         // submitted for an unregistered plugin is dropped — see
         // `PinnedExecutor::execute_plugin_unload`.
-        // Workers can still intercept for any acting client during Unload.
-        // Only the final pinned stop has joined every instance's workers.
-        let release_intercepts = move |senders: &ThreadSenders| {
-            if retiring_manifest {
-                let _ =
-                    senders.send_to_screen(ScreenInstruction::ClearKeyPressesIntercepts(pid, None));
-            }
-        };
+        // Git reload metadata already describes the replacement. Identify the
+        // removed instances under their guest locks on the pinned thread.
+        // A shared worker can intercept for any actor during Unload, so wait
+        // for every instance's workers to join before clearing the plugin.
+        let retired_manifest = Arc::new(AtomicBool::new(false));
         let last_cleanup = plugins_to_cleanup.len().saturating_sub(1);
         if plugins_to_cleanup.is_empty() && still_loading {
             let _ = self
@@ -990,7 +990,11 @@ impl PluginBridge {
             self.plugin_executor
                 .execute_plugin_unload(pid, move |senders, _, _| {
                     unloaded_while_loading.lock().unwrap().remove(&pid);
-                    release_intercepts(&senders);
+                    if pending_manifest {
+                        let _ = senders.send_to_screen(
+                            ScreenInstruction::ClearKeyPressesIntercepts(pid, None),
+                        );
+                    }
                 });
         }
         if let (Some(cancel), false, false) =
@@ -1006,20 +1010,25 @@ impl PluginBridge {
             plugins_to_cleanup.into_iter().enumerate()
         {
             clear_screen_registrations(&self.senders, plugin_id, Some(client_id));
+            let retired_manifest = retired_manifest.clone();
 
             let cleanup =
                 move |senders: ThreadSenders,
                       _plugin_map: Arc<Mutex<PluginMap>>,
                       _connected_clients: Arc<Mutex<Vec<ClientId>>>| {
-                    close_plugin_instance(
+                    if close_plugin_instance(
                         plugin_id,
                         client_id,
                         running_plugin,
                         subscriptions,
                         senders.clone(),
-                    );
-                    if index == last_cleanup {
-                        release_intercepts(&senders);
+                    ) {
+                        retired_manifest.store(true, Ordering::Relaxed);
+                    }
+                    if index == last_cleanup && retired_manifest.load(Ordering::Relaxed) {
+                        let _ = senders.send_to_screen(
+                            ScreenInstruction::ClearKeyPressesIntercepts(pid, None),
+                        );
                     }
                 };
             let accepted = if index == last_cleanup {

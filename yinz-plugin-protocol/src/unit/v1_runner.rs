@@ -591,6 +591,9 @@ fn manifest(
         let entry = root.join("entry.data");
         assert_eq!(init.entry.as_ref(), Some(&entry));
         assert_eq!(args.next().as_deref(), entry.to_str());
+    } else if mode == "manifest-workers-stop-git" {
+        assert!(matches!(init.plugin.location, RunPluginLocation::Git(_)));
+        assert_eq!(init.entry, None);
     } else {
         assert_eq!(init.entry, None);
         assert_eq!(
@@ -966,7 +969,7 @@ fn manifest(
             },
             Operation::Unload => {
                 writeln!(log, "unload")?;
-                if mode == "manifest-workers-stop" {
+                if matches!(mode, "manifest-workers-stop" | "manifest-workers-stop-git") {
                     gate("closing")?;
                 }
                 if mode == "manifest-hang" {
