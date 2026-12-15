@@ -1073,10 +1073,15 @@ fn neutral_agent_cli_keeps_hooks_separate_from_launchers() {
         let help = try_parse_cli(["yinz", "hooks", action, "--help"])
             .unwrap_err()
             .to_string();
-        assert!(
-            help.contains("plugin.kdl") && help.contains("AGENT_OR_PLUGIN"),
-            "{help}"
-        );
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "AGENT_OR_PLUGIN",
+            "default (all) covers only built-in hook targets",
+            "same source path to install, status and uninstall",
+            "Scheme file, plugin.kdl or plugin directory",
+        ] {
+            assert!(help.contains(phrase), "{help}");
+        }
         assert!(try_parse_cli(["yinz", "hooks", action, "--agent", "./plugin.kdl"]).is_ok());
     }
     for args in [

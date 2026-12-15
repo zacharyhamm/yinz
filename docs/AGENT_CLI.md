@@ -114,8 +114,15 @@ yinz hooks install --agent muse
 yinz hooks install --agent agy
 ```
 
-`yinz hooks install` without `--agent` wires every agent at once.
-Use `yinz hooks status --agent KIND` to inspect an existing installation.
+For user-level hooks, `install`, `status` and `uninstall` default to `--agent all`.
+This covers only built-in hook targets. Use `yinz hooks status --agent codex`
+to check just Codex. Project installs and uninstalls default to Claude.
+
+For a custom provider, pass the same source path with `--agent` each time you
+install, check or remove hooks. Yinz reads the [manifest](#manifest-agent-plugins)
+or [Scheme file](#scheme-agent-plugins) each time. It does not look up custom
+providers by agent kind or remember previous installations.
+
 Install the hooks on the host where the provider runs. If startup reports
 `status_unavailable`, inspect the pane and hook status before retrying.
 Claude Code launches receive the hooks through the existing launch planner.
@@ -545,8 +552,9 @@ To investigate missing or stale tracking:
 
 1. Save `yinz --session SESSION agent list --json` and
    `yinz --session SESSION action list-panes --all --json` before recovery.
-2. Run `yinz hooks status --agent KIND` on the agent's host and in its
-   project directory. For Codex, also inspect hook trust with `/hooks`.
+2. Run `yinz hooks status --agent AGENT_OR_PLUGIN` on the agent's host in its
+   project directory. Supply the built-in name or the path to the custom plugin
+   used for installation. For Codex, also inspect hook trust with `/hooks`.
 3. Record the binary versions, session, pane reference, conversation ID, and time.
    Save provider hook logs and the visible dialog or composer state.
 4. In a disposable reproduction, set `YINZ_HOOK_TRACE=1` in the reporter's
@@ -1291,7 +1299,8 @@ yinz hooks status --agent .
 yinz hooks uninstall --agent .
 ```
 
-All three commands accept the manifest file or its directory. The installer
+Here `.` selects the same `./plugin.kdl` through its directory. You can also
+repeat `--agent ./plugin.kdl` for status and uninstall. The installer
 reads the declared relative path under the [manifest path rules](PLUGIN_RUNNERS.md#manifest).
 The JSON file has its own 65,536-byte limit. Read errors, malformed JSON and
 invalid provider fields identify the file before any hook is written. Inspection

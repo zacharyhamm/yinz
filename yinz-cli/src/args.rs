@@ -435,6 +435,11 @@ pub enum HookAgent {
     All,
 }
 
+const HOOK_AGENT_HELP: &str = "Choose a built-in agent by name or yinz: tag. \
+    The user-level default (all) covers only built-in hook targets. \
+    For custom providers, pass the same source path to install, status and uninstall \
+    (Scheme file, plugin.kdl or plugin directory).";
+
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]
 pub enum Hooks {
     /// Write hook scripts and add them to the agents' settings.
@@ -442,11 +447,7 @@ pub enum Hooks {
     /// Idempotent: running it again rewrites the script and replaces the entries it
     /// put there before, leaving everything else in the file alone.
     Install {
-        /// Install for one agent. User-level installs default to every agent; a project
-        /// install defaults to Claude because only Claude Code has a machine-local
-        /// project file.
-        /// Accepts an agent name, yinz: tag, Scheme file, plugin.kdl or plugin directory.
-        #[clap(long, value_name = "AGENT_OR_PLUGIN")]
+        #[clap(long, value_name = "AGENT_OR_PLUGIN", help = format!("{HOOK_AGENT_HELP} Project operations default to Claude."))]
         agent: Option<String>,
         /// Install into this project's `.claude/settings.local.json` (not committed)
         /// instead of `~/.claude/settings.json`.
@@ -466,10 +467,7 @@ pub enum Hooks {
     },
     /// Remove the hook entries and the script.
     Uninstall {
-        /// Uninstall for one agent. User-level uninstalls default to every agent; a project
-        /// uninstall defaults to Claude.
-        /// Accepts an agent name, yinz: tag, Scheme file, plugin.kdl or plugin directory.
-        #[clap(long, value_name = "AGENT_OR_PLUGIN")]
+        #[clap(long, value_name = "AGENT_OR_PLUGIN", help = format!("{HOOK_AGENT_HELP} Project operations default to Claude."))]
         agent: Option<String>,
         /// Uninstall from this project's `.claude/settings.local.json` (and its
         /// committed `settings.json`, if an older install is still in it).
@@ -482,9 +480,7 @@ pub enum Hooks {
     },
     /// Say what is wired up, and what would stop it working.
     Status {
-        /// Show one agent instead of every one.
-        /// Accepts an agent name, yinz: tag, Scheme file, plugin.kdl or plugin directory.
-        #[clap(long, value_name = "AGENT_OR_PLUGIN")]
+        #[clap(long, value_name = "AGENT_OR_PLUGIN", help = HOOK_AGENT_HELP)]
         agent: Option<String>,
     },
 }

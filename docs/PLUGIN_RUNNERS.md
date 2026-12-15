@@ -2319,8 +2319,10 @@ operand before each spawn.
 ### Agent provider metadata
 
 On Linux and macOS, `yinz hooks install`, `status` and `uninstall` accept
-`--agent ./plugin.kdl` or the containing directory. The optional `agent-provider`
-path resolves relative to the manifest under the same containment rules.
+`--agent ./plugin.kdl` or the containing directory. Pass the same plugin path
+for all three commands. The default `all` covers only built-in hook targets.
+The optional `agent-provider` path resolves relative to the manifest under the
+same containment rules.
 Hook inspection reads up to 65,536 bytes of JSON in a separate file, validates
 the decoded `AgentProvider` and reports the filename on failure. It runs no
 build or plugin code. See the [hook example](AGENT_CLI.md#manifest-agent-plugins).
