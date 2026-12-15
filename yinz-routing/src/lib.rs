@@ -1860,6 +1860,33 @@ pub fn route_action(
                         .get_or_insert_with(BTreeMap::new)
                         .insert("_yinz_id".to_owned(), Uuid::new_v4().to_string());
                 }
+                // MessagePlugin bypasses Screen's launch path. Snapshot focus before
+                // the pipe can start a build and release the next input action.
+                let mut completion = NotificationEnd::new(completion_tx);
+                if should_open_in_place
+                    && pane_id.is_none()
+                    && plugin.is_some()
+                    && plugin_id.is_none()
+                {
+                    let (response_channel, focus) = crossbeam::channel::bounded(1);
+                    senders
+                        .send_to_screen(ScreenInstruction::GetFocusedPaneInfo {
+                            client_id,
+                            response_channel,
+                        })
+                        .with_context(err_context)?;
+                    match focus.recv_timeout(completion::ACTION_COMPLETION_TIMEOUT) {
+                        Ok(yinz_types::data::GetFocusedPaneInfoResponse::Ok {
+                            pane_id, ..
+                        }) => {
+                            completion.plugin_build_target = Some(pane_id);
+                        },
+                        Ok(yinz_types::data::GetFocusedPaneInfoResponse::Err(_)) => {},
+                        Err(error) => log::warn!(
+                            "Cannot snapshot MessagePlugin focus for {client_id}: {error}"
+                        ),
+                    }
+                }
                 senders
                     .send_to_plugin(PluginInstruction::KeybindPipe {
                         name,
@@ -1875,7 +1902,7 @@ pub fn route_action(
                         skip_cache,
                         cli_client_id: client_id,
                         plugin_and_client_id: plugin_id.map(|plugin_id| (plugin_id, client_id)),
-                        notification_end: Some(NotificationEnd::new(completion_tx)),
+                        notification_end: Some(completion),
                     })
                     .with_context(err_context)?;
             } else {

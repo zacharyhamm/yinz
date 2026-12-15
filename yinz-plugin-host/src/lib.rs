@@ -1435,7 +1435,7 @@ pub fn plugin_thread_main(
                             &cwd,
                             skip_cache,
                             should_float,
-                            false,
+                            None,
                             &pane_id_to_replace,
                             &pane_title,
                             Some(cli_client_id),
@@ -1542,7 +1542,16 @@ pub fn plugin_thread_main(
                 } else {
                     match plugin {
                         Some(plugin_url) => {
-                            // send to specific plugin(s)
+                            // The pipe owns the action completion. Only detached
+                            // placement metadata belongs to a newly launched pane.
+                            let implicit_in_place =
+                                (should_open_in_place && pane_id_to_replace.is_none()).then(|| {
+                                    let mut placement = NotificationEnd::detached();
+                                    placement.plugin_build_target = notification_end
+                                        .as_ref()
+                                        .and_then(|end| end.plugin_build_target);
+                                    placement
+                                });
                             pipe_to_specific_plugins(
                                 PipeSource::Keybind,
                                 &plugin_url,
@@ -1550,7 +1559,7 @@ pub fn plugin_thread_main(
                                 &cwd,
                                 skip_cache,
                                 should_float,
-                                should_open_in_place,
+                                implicit_in_place,
                                 &pane_id_to_replace,
                                 &pane_title,
                                 Some(cli_client_id),
@@ -1624,7 +1633,7 @@ pub fn plugin_thread_main(
                             &None,
                             skip_cache,
                             should_float,
-                            false,
+                            None,
                             &pane_id_to_replace,
                             &pane_title,
                             None,
@@ -2160,7 +2169,7 @@ fn pipe_to_specific_plugins(
     cwd: &Option<PathBuf>,
     skip_cache: bool,
     should_float: bool,
-    should_open_in_place: bool,
+    implicit_in_place: Option<NotificationEnd>,
     pane_id_to_replace: &Option<PaneId>,
     pane_title: &Option<String>,
     cli_client_id: Option<ClientId>,
@@ -2191,7 +2200,7 @@ fn pipe_to_specific_plugins(
                 initial_cwd.or_else(|| cwd.clone()),
                 skip_cache,
                 should_float,
-                should_open_in_place || pane_id_to_replace.is_some(),
+                implicit_in_place,
                 pane_title.clone(),
                 *pane_id_to_replace,
                 cli_client_id,

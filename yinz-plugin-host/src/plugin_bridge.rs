@@ -2922,7 +2922,7 @@ impl PluginBridge {
         cwd: Option<PathBuf>,
         skip_cache: bool,
         should_float: bool,
-        should_be_open_in_place: bool,
+        implicit_in_place: Option<NotificationEnd>,
         pane_title: Option<String>,
         pane_id_to_replace: Option<PaneId>,
         cli_client_id: Option<ClientId>,
@@ -2945,7 +2945,7 @@ impl PluginBridge {
                     // receives the message headless.
                     let pane = PaneRequest::Show(Box::new(crate::plugin_panes::ShowPane {
                         should_float: Some(should_float),
-                        in_place: should_be_open_in_place,
+                        in_place: implicit_in_place.is_some() || pane_id_to_replace.is_some(),
                         replaced: yinz_bus::pty::ReplacedPane::Suppress,
                         run: run_plugin_or_alias,
                         title: pane_title,
@@ -2956,7 +2956,7 @@ impl PluginBridge {
                         should_focus: Some(should_focus),
                         // Replaced by the client the load resolves to.
                         client_id: Some(ClientId::NONE),
-                        completion: None,
+                        completion: implicit_in_place,
                         overlay: None,
                         reserved_slot: None,
                     }));

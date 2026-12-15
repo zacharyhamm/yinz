@@ -1586,7 +1586,7 @@ fn manifest_command(
 fn manifest_build_session_in_place_keeps_original_target() {
     use yinz_types::cli::PluginState;
     use yinz_types::internal_ids::TerminalId;
-    for remove_target in [false, true] {
+    for (message, remove_target) in [(false, false), (false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         fs::copy(
@@ -1594,7 +1594,27 @@ fn manifest_build_session_in_place_keeps_original_target() {
             root.join("peer"),
         )
         .unwrap();
-        write_manifest_pane(&root, "BUILT");
+        let action = if message {
+            fs::write(
+                root.join("plugin.kdl"),
+                r#"runner "exec"
+command "./peer" "manifest-pipe" "BUILT"
+pane
+permissions "ReadApplicationState"
+"#,
+            )
+            .unwrap();
+            format!(
+                r#"MessagePlugin "file:{}" {{ name "refresh"; payload "queued"; in_place true; }}"#,
+                root.display()
+            )
+        } else {
+            write_manifest_pane(&root, "BUILT");
+            format!(
+                r#"LaunchPlugin "file:{}" {{ in_place true; close_replaced_pane true; }}"#,
+                root.display()
+            )
+        };
         writeln!(
             fs::OpenOptions::new()
                 .append(true)
@@ -1613,12 +1633,11 @@ fn manifest_build_session_in_place_keeps_original_target() {
 load_plugins clear-defaults=true {{}}
 keybinds {{
     normal {{
-        bind "Ctrl d" {{ LaunchPlugin "file:{}" {{ in_place true; close_replaced_pane true; }}; }}
+        bind "Ctrl d" {{ {action}; }}
         bind "Ctrl e" {{ FocusNextPane; }}
     }}
 }}
-"#,
-                root.display()
+"#
             ))
             .with_layout(LayoutInfo::Stringified(
                 "layout { pane focus=true; pane; }".into(),
@@ -1650,12 +1669,17 @@ keybinds {{
                 s.contains(&format!("Cannot open plugin_{}", pending.id))
             });
         } else {
+            let frame = if message {
+                "size BUILT;queued"
+            } else {
+                "size BUILT;"
+            };
             session.wait_until("only original replaced", |s| {
-                s.contains("size BUILT;") && s.contains("SURVIVOR") && !s.contains("ORIGINAL")
+                s.contains(frame) && s.contains("SURVIVOR") && !s.contains("ORIGINAL")
             });
         }
         let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
-        while !first.is_exited()
+        while (!message && !first.is_exited())
             || (remove_target
                 && !lifecycle(
                     &session,
@@ -1671,6 +1695,12 @@ keybinds {{
                 "replacement did not settle"
             );
             std::thread::yield_now();
+        }
+        if message && !remove_target {
+            // MessagePlugin suppresses the original pane instead of closing it.
+            assert!(!first.is_exited());
+            let calls = fs::read_to_string(root.join("calls")).unwrap();
+            assert_eq!(calls.lines().filter(|line| *line == "pipe").count(), 1);
         }
         assert!(!second.is_exited());
         session.quit();

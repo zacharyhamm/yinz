@@ -2887,6 +2887,55 @@ fn manifest_build_failure_never_starts_stale_output() {
 }
 
 #[test]
+fn manifest_build_failed_start_keeps_assignment_until_stop() {
+    use yinz_types::cli::{PluginOperation as Op, PluginState};
+
+    for retry in [false, true] {
+        let (_dir, root) = fixture("pane", "pane");
+        compiler(&root, "exit 27");
+        let mut test = TestBridge::new();
+        let client = ClientId::new(1);
+        test.connect(&[client]);
+        let id = queue_build(&mut test, run(&root));
+        test.finish_failed_reload(id);
+        pump_build(&mut test, true);
+        let request = |operation| yinz_types::cli::PluginRequest {
+            target: Some(format!("plugin_{id}")),
+            fallback: None,
+            ..lifecycle_request(operation, &run(&root))
+        };
+        let status = test
+            .bridge
+            .plugin_request(request(Op::Inspect), client)
+            .unwrap();
+        assert_eq!(status.plugins[0].state, PluginState::Failed);
+        assert!(test.bridge.plugin_executor.registered(id));
+        assert!(!root.join("calls").exists());
+
+        if retry {
+            compiler(&root, COMPILE);
+            fs::write(root.join("source"), "retry").unwrap();
+            test.bridge
+                .plugin_request(request(Op::Reload), client)
+                .unwrap();
+            pump_build(&mut test, true);
+            test.finish_reload(id);
+            assert!(calls(&root).contains("init retry"));
+            assert!(test.bridge.plugin_executor.registered(id));
+        }
+        let stopped = test
+            .bridge
+            .plugin_request(request(Op::Stop), client)
+            .unwrap();
+        assert_eq!(stopped.plugins[0].state, PluginState::Stopped);
+        test.owner()
+            .wait(|report| report.has("plugin unregistered"));
+        assert!(!test.bridge.plugin_executor.registered(id));
+        assert!(test.bridge.run_plugin_of_plugin_id(id).is_none());
+    }
+}
+
+#[test]
 fn manifest_build_live_reload_refusal_failure_retry_and_attachment() {
     use yinz_types::cli::{PluginOperation as Op, PluginState};
     let (_dir, root) = fixture("pane", "pane");

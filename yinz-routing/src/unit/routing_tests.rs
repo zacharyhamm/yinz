@@ -58,6 +58,32 @@ fn actions_without_completion_owners_do_not_wait_for_timeout() {
     }
 }
 
+// Consume the notification while route_action waits for the plugin thread.
+fn receive_keybind_placement(
+    rx: yinz_runtime::channels::Receiver<(
+        PluginInstruction,
+        yinz_types::diagnostics::ErrorContext,
+    )>,
+    expected_focus: Option<PaneId>,
+) -> (bool, Option<PaneId>) {
+    loop {
+        let (instruction, _) = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        if let PluginInstruction::KeybindPipe {
+            should_open_in_place,
+            pane_id_to_replace,
+            notification_end,
+            ..
+        } = instruction
+        {
+            assert_eq!(
+                notification_end.unwrap().plugin_build_target,
+                expected_focus
+            );
+            return (should_open_in_place, pane_id_to_replace);
+        }
+    }
+}
+
 #[test]
 fn keybind_pipe_forwards_in_place_intent_and_explicit_targets() {
     use yinz_types::internal_ids::TerminalId;
@@ -76,12 +102,13 @@ fn keybind_pipe_forwards_in_place_intent_and_explicit_targets() {
             to_plugin: Some(SenderWithContext::new(plugin_tx)),
             ..Default::default()
         };
+        let plugin = std::thread::spawn(move || receive_keybind_placement(plugin_rx, None));
         let result = route_action(
             Action::KeybindPipe {
                 name: Some("message".into()),
                 payload: None,
                 args: None,
-                plugin: None,
+                plugin: pane_id.map(|_| "yinz:configuration".to_owned()),
                 plugin_id: None,
                 configuration: None,
                 launch_new: false,
@@ -104,19 +131,7 @@ fn keybind_pipe_forwards_in_place_intent_and_explicit_targets() {
         );
         result.unwrap();
         assert!(screen_rx.try_recv().is_err());
-        let (instruction, _) = plugin_rx.try_recv().unwrap();
-        let PluginInstruction::KeybindPipe {
-            should_open_in_place,
-            pane_id_to_replace,
-            ..
-        } = instruction
-        else {
-            panic!("unexpected plugin instruction");
-        };
-        assert_eq!(
-            (should_open_in_place, pane_id_to_replace),
-            (in_place, expected)
-        );
+        assert_eq!(plugin.join().unwrap(), (in_place, expected));
     }
 }
 
@@ -283,18 +298,45 @@ fn a_suppressed_action_tells_the_plugins_nothing_about_the_input() {
     );
 }
 
-/// A keybind is routed with no pane id, so its `in_place` can never become a
-/// `pane_id_to_replace`; the instruction carries the intent on its own for the host to
-/// resolve against the client's focused pane.
+/// Keep the implicit intent for ordinary launches. Only built panes use
+/// the separate snapshot of the client's focus.
 #[test]
 fn a_keybind_pipe_opened_in_place_carries_the_intent_without_a_pane_id() {
+    use yinz_types::data::GetFocusedPaneInfoResponse;
+    use yinz_types::internal_ids::{TabId, TerminalId};
+
+    let focused = PaneId::Terminal(TerminalId::new(7));
+    let (screen_tx, screen_rx) = yinz_runtime::channels::unbounded();
     let (tx, rx) = yinz_runtime::channels::unbounded();
     let senders = ThreadSenders {
+        to_screen: Some(SenderWithContext::new(screen_tx)),
         to_plugin: Some(SenderWithContext::new(tx)),
         ..Default::default()
     }
     .or_sink();
-    let _ = route_action(
+    let responder = std::thread::spawn(move || {
+        let (
+            ScreenInstruction::GetFocusedPaneInfo {
+                client_id,
+                response_channel,
+            },
+            _,
+        ) = screen_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap()
+        else {
+            panic!("expected a focus query");
+        };
+        assert_eq!(client_id, ClientId::new(1));
+        response_channel
+            .send(GetFocusedPaneInfoResponse::Ok {
+                tab_id: TabId::new(0),
+                pane_id: focused,
+            })
+            .unwrap();
+        receive_keybind_placement(rx, Some(focused))
+    });
+    route_action(
         Action::KeybindPipe {
             name: Some("go".to_owned()),
             payload: None,
@@ -319,17 +361,9 @@ fn a_keybind_pipe_opened_in_place_carries_the_intent_without_a_pane_id() {
         None,
         false,
         true, // is_client_input
-    );
-    let placement = std::iter::from_fn(|| rx.try_recv().ok())
-        .find_map(|(instruction, _ctx)| match instruction {
-            PluginInstruction::KeybindPipe {
-                should_open_in_place,
-                pane_id_to_replace,
-                ..
-            } => Some((should_open_in_place, pane_id_to_replace)),
-            _ => None,
-        })
-        .expect("the keybind reached the plugin thread");
+    )
+    .unwrap();
+    let placement = responder.join().unwrap();
     assert_eq!(placement, (true, None));
 }
 

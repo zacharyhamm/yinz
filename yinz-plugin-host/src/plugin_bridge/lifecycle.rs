@@ -865,7 +865,7 @@ impl PluginBridge {
         // Remove from plugin_map on main thread. A plugin whose loader has not run yet has
         // nothing to remove; it is marked instead, under the same lock, so the loader gives up
         // when its turn comes - see `unloaded_while_loading`.
-        let (plugins_to_cleanup, pending_manifest) = {
+        let (plugins_to_cleanup, pending_manifest, had_metadata) = {
             let Some(mut plugin_map) = lock_with_deadline(&self.plugin_map, plugin_map_deadline)
             else {
                 log::error!(
@@ -874,10 +874,10 @@ impl PluginBridge {
                 );
                 return Ok(());
             };
+            let metadata = plugin_map.cached_metadata(pid);
+            let had_metadata = metadata.is_some();
             let pending_manifest = still_loading
-                && plugin_map
-                    .cached_metadata(pid)
-                    .is_some_and(|metadata| metadata.config.manifest.is_some());
+                && metadata.is_some_and(|metadata| metadata.config.manifest.is_some());
             let removed: Vec<_> = plugin_map.remove_plugins(pid).into_iter().collect();
             if removed.is_empty() && still_loading {
                 self.unloaded_while_loading.lock().unwrap().insert(pid);
@@ -893,7 +893,7 @@ impl PluginBridge {
                 .collect();
             self.resolved_plugin_locations
                 .retain(|_, location| retained_locations.contains(location));
-            (removed, pending_manifest)
+            (removed, pending_manifest, had_metadata)
         };
         self.cached_events_for_pending_plugins.remove(&pid);
         self.cached_resizes_for_pending_plugins.remove(&pid);
@@ -909,10 +909,14 @@ impl PluginBridge {
         // Unload. Reset the whole plugin only after all workers have joined.
         let retired_manifest = Arc::new(AtomicBool::new(false));
         let last_cleanup = plugins_to_cleanup.len().saturating_sub(1);
-        if plugins_to_cleanup.is_empty() && still_loading {
-            let _ = self
-                .senders
-                .send_to_background_jobs(BackgroundJob::StopPluginLoadingAnimation(pid));
+        // A settled build failure retains metadata and its executor for retry,
+        // but has no guest to schedule the final unregister on stop.
+        if plugins_to_cleanup.is_empty() && (still_loading || had_metadata) {
+            if still_loading {
+                let _ = self
+                    .senders
+                    .send_to_background_jobs(BackgroundJob::StopPluginLoadingAnimation(pid));
+            }
             let unloaded_while_loading = self.unloaded_while_loading.clone();
             self.plugin_executor
                 .execute_plugin_unload(pid, move |senders, _, _| {
