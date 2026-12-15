@@ -1271,6 +1271,11 @@ impl PluginBridge {
         // The old cache belongs to the retiring generation. Joining clients
         // have separate tickets that must survive until replacement replay.
         if let Some(old) = self.cached_events_for_pending_plugins.remove(&plugin_id) {
+            for (&(id, _), cache) in &mut self.attaching {
+                if id == plugin_id {
+                    cache.reset_global_positions();
+                }
+            }
             for message in old {
                 if let EventOrPipeMessage::PipeMessage(_, _, Some(request), route) = message {
                     self.pending_pipes.finish_cached(

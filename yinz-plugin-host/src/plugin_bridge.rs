@@ -90,6 +90,15 @@ struct AttachmentCache {
 }
 
 impl AttachmentCache {
+    fn reset_global_positions(&mut self) {
+        // The retained FIFO predates every message in the next global cache.
+        // It already receives broadcasts directly, so inherit no new prefix.
+        self.global_prefix = 0;
+        for (position, _) in &mut self.messages {
+            *position = 0;
+        }
+    }
+
     fn collect_staged(
         &mut self,
         client: ClientId,
@@ -2270,9 +2279,14 @@ impl PluginBridge {
             if !self.attaching.is_empty() {
                 let map = self.plugin_map.lock().unwrap();
                 for (&(id, client), cache) in &mut self.attaching {
-                    if id == plugin_id && map.contains(id, client) {
+                    if id != plugin_id {
+                        continue;
+                    }
+                    if map.contains(id, client) {
                         cache.collect_staged(client, &messages, &mut scoped);
                         staged.push((id, client));
+                    } else {
+                        cache.reset_global_positions();
                     }
                 }
             }

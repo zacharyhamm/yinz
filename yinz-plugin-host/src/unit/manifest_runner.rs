@@ -3638,6 +3638,68 @@ fn manifest_build_returning_client_failure_and_retry() {
 }
 
 #[test]
+fn manifest_build_git_deferred_reload_preserves_late_peer_input() {
+    let (mut test, root, _, _) = installed_build();
+    let late = ClientId::new(3);
+    test.connect(&[ClientId::new(1), ClientId::new(2)]);
+    let ready = Watched::new((0, false));
+    let barrier = ready.clone();
+    let _probe = source::observe(&root.join("plugin.kdl"), move |_, phase| {
+        if matches!(phase, source::Phase::Ready(_)) {
+            barrier.lock().0 += 1;
+            if barrier.get().0 == 2 {
+                barrier.wait_until("release initial peer", rv::default_timeout(), |s| {
+                    s.1.then_some(())
+                });
+            }
+        }
+    });
+
+    let run = git("tools/plugin.kdl");
+    let id = queue_build(&mut test, run.clone());
+    let mut request = lifecycle_request(yinz_types::cli::PluginOperation::Reload, &run);
+    request.target = Some(format!("plugin_{id}"));
+    test.bridge
+        .plugin_request(request, ClientId::new(1))
+        .unwrap();
+    assert!(test.bridge.pending_plugin_id_reloads.contains(&id));
+    pump_build(&mut test, false); // Git selection
+    pump_build(&mut test, false); // Initial build
+    ready.wait_until("peer snapshot taken", rv::default_timeout(), |s| {
+        (s.0 == 2).then_some(())
+    });
+    joining_key(&mut test, id, 1, 'a');
+    test.bridge.add_client(late).unwrap();
+    joining_key(&mut test, id, 3, 'c');
+    ready.lock().1 = true;
+    test.finish_reload(id);
+    pump_build(&mut test, true); // Release starts the deferred reload.
+    assert!(!test.bridge.pending_plugin_id_reloads.contains(&id));
+    assert!(test.bridge.attaching.contains_key(&(id, late)));
+    assert!(!calls(&root).contains("\"c\""));
+
+    pump_build(&mut test, false); // Replacement Git selection
+    joining_key(&mut test, id, 3, 'd');
+    pump_build(&mut test, true);
+    // The replacement's first broadcast is already in the late peer's FIFO.
+    test.bridge
+        .update_plugins(
+            vec![(Some(id), None, Event::ConfigWasWrittenToDisk)],
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+    test.finish_reload(id);
+    assert!(test.bridge.attaching.is_empty());
+    let log = calls(&root);
+    assert_eq!(log.matches("ConfigWasWrittenToDisk").count(), 3, "{log}");
+    let keys: Vec<_> = log.lines().filter(|line| line.contains("Key")).collect();
+    assert_eq!(keys.len(), 3, "{log}");
+    for (line, key) in keys.iter().zip(["\"a\"", "\"c\"", "\"d\""]) {
+        assert!(line.contains(key), "{log}");
+    }
+}
+
+#[test]
 fn manifest_build_git_deferred_reload_survives_success_and_failure() {
     use yinz_types::cli::PluginOperation;
     for (fail, by_id) in [(false, true), (true, true), (false, false), (true, false)] {
