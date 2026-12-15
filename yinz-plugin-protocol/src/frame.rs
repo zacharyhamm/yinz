@@ -122,6 +122,8 @@ impl FrameCodec {
     }
 
     /// Read one frame, validating its header before reserving or reading the body.
+    /// Header, size, reservation or body errors can leave the stream off a
+    /// frame boundary. Discard it unless independently resynchronized.
     pub fn read_payload(&self, reader: &mut impl Read) -> Result<Vec<u8>, FrameError> {
         self.read_payload_with(reader, Vec::try_reserve_exact)
     }
@@ -148,6 +150,8 @@ impl FrameCodec {
     }
 
     /// Read one frame and decode its payload as JSON.
+    /// A [`FrameError::Decode`] consumes the entire frame. Earlier errors
+    /// have the same recovery constraints as [`Self::read_payload`].
     pub fn read_json<T: DeserializeOwned>(&self, reader: &mut impl Read) -> Result<T, FrameError> {
         self.read_json_with(reader, Vec::try_reserve_exact)
     }

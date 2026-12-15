@@ -1,5 +1,11 @@
 # Plugins from Git repositories
 
+See [manifest registration](PLUGIN_RUNNERS.md#runner-walkthrough) in
+`yinz plugins docs runners` and the [Rust clock](PLUGINS.md#rust-clock)
+in `yinz plugins docs guide`. For session-free tests use the [Rust SDK
+Harness](PLUGIN_SDK.md#rust-sdk) in `yinz plugins docs sdk`. Run [manifest integration tests](PLUGIN_TESTING.md#testing-non-steel-plugins)
+with a local fixture as described in `yinz plugins docs testing`.
+
 Declare repository plugins in the `plugins` block of your configuration:
 
 ```kdl

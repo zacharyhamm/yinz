@@ -1566,3 +1566,186 @@ fn plugin_schema_hooks_and_providers() {
 fn plugin_schema_command_inventory_and_docs() {
     inventory::inventory();
 }
+
+const WALKTHROUGH: &str = include_str!("v1/walkthrough.jsonl");
+
+#[test]
+fn documented_frames_match_goldens() {
+    let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs");
+    let mut transcripts = 0;
+    for path in fs::read_dir(&docs)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .chain([docs.join("../assets/skills/yinz-plugins/SKILL.md")])
+    {
+        if path.extension().is_none_or(|s| s != "md") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        for fence in text.split("```").skip(1).step_by(2) {
+            let Some((language, body)) = fence.split_once('\n') else {
+                continue;
+            };
+            if language == "jsonl" {
+                assert!(path.ends_with("PLUGIN_RUNNERS.md"));
+                assert_eq!(body, WALKTHROUGH);
+                transcripts += 1;
+            } else {
+                for candidate in std::iter::once(body).chain(body.lines()) {
+                    if let Ok(Value::Object(object)) = serde_json::from_str(candidate) {
+                        for name in [
+                            "Hello",
+                            "Ready",
+                            "Initialize",
+                            "Call",
+                            "HostCall",
+                            "HostReply",
+                            "Finished",
+                        ] {
+                            assert!(!object.contains_key(name), "unaccounted {name} in {path:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(transcripts, 1);
+
+    // Project independent #397 variants into a single configured pane session.
+    let h = samples(HOST);
+    let r = samples(RUNNER);
+    assert_eq!(
+        h[1]["Initialize"]["runner"],
+        json!({"$yinz-bytes":"literal"})
+    );
+    let mut expected = [
+        &h[0], &r[0], &h[1], &r[4], &h[3], &r[1], &h[23], &r[4], &h[22], &r[4], &h[13], &r[5],
+    ]
+    .map(Clone::clone);
+    expected[1]["Ready"]["capabilities"] = json!(["render"]);
+    let init = &mut expected[2]["Initialize"];
+    init["runner"] = Value::Null;
+    init["root"] = json!("/demo");
+    init["entry"] = json!("/demo/a");
+    init["plugin"]["location"]["File"] = json!("/demo/plugin.kdl");
+    for (frame, id) in expected
+        .iter_mut()
+        .zip([1, 1, 2, 2, 3, 3, 3, 4, 5, 5, 6, 6])
+    {
+        let body = frame.as_object_mut().unwrap().values_mut().next().unwrap();
+        body["exchange_id"] = json!(id);
+    }
+    for (index, tag) in [(4, "Call"), (5, "HostCall"), (10, "Call")] {
+        expected[index][tag]["actor"] = h[22]["Call"]["actor"].clone();
+    }
+    expected[6]["HostReply"]["next_id"] = json!(4);
+    for index in [7, 9, 11] {
+        expected[index]["Finished"]["loaded"] = json!(true);
+    }
+    expected[9]["Finished"]["render_requested"] = json!(true);
+    expected[11]["Finished"]["value"]["Ok"]["Frame"] = json!("Plugin 3");
+    let actual: Vec<Value> = WALKTHROUGH
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn walkthrough_replays_framed_session() {
+    use v1::{HostMessage as H, RunnerMessage as R};
+    let mut wire = Vec::new();
+    for line in WALKTHROUGH.lines() {
+        v1::CODEC.write_payload(&mut wire, line.as_bytes()).unwrap();
+    }
+    let mut input = wire.as_slice();
+    let mut read = |host| {
+        let value: Value = v1::CODEC.read_json(&mut input).unwrap();
+        message(&value, host, true, "walkthrough");
+        value
+    };
+    let host = |v| serde_json::from_value::<H>(v).unwrap();
+    let runner = |v| serde_json::from_value::<R>(v).unwrap();
+    let H::Hello(hello) = host(read(true)) else {
+        panic!()
+    };
+    let R::Ready(ready) = runner(read(false)) else {
+        panic!()
+    };
+    let mut session = v1::Session::negotiate(&hello, ready).unwrap();
+    let H::Initialize(init) = host(read(true)) else {
+        panic!()
+    };
+    assert!(init.runner.is_null());
+    session.initialize(&init).unwrap();
+    let R::Finished(mut initialized) = runner(read(false)) else {
+        panic!()
+    };
+    session.finish(&mut initialized).unwrap();
+    let H::Call(load) = host(read(true)) else {
+        panic!()
+    };
+    assert!(matches!(&load.operation, v1::Operation::Load(l) if l.initial_render));
+    session.call(&load).unwrap();
+    let R::HostCall(callback) = runner(read(false)) else {
+        panic!()
+    };
+    assert_eq!(callback.actor, Some(load.actor.clone()));
+    check(
+        &definition("PluginCommand"),
+        &callback.command,
+        true,
+        "GetPluginIds",
+    );
+    assert_eq!(callback.command, "GetPluginIds");
+    assert!(session.host_call(&callback).unwrap());
+    let H::HostReply(mut reply) = host(read(true)) else {
+        panic!()
+    };
+    let selected = definition(&format!(
+        "CommandReplies/properties/{}",
+        callback.command.as_str().unwrap()
+    ));
+    check(
+        &selected,
+        reply.reply.as_ref().unwrap(),
+        true,
+        "selected reply",
+    );
+    check(&selected, &Value::Null, false, "wrong unit reply");
+    reply.next_id += 1;
+    assert!(session.reply(&reply).is_err());
+    reply.next_id -= 1;
+    session.reply(&reply).unwrap();
+    let R::Finished(mut loaded) = runner(read(false)) else {
+        panic!()
+    };
+    assert!(loaded.loaded);
+    session.finish(&mut loaded).unwrap();
+    let H::Call(tick) = host(read(true)) else {
+        panic!()
+    };
+    assert!(matches!(tick.operation, v1::Operation::Tick));
+    session.call(&tick).unwrap();
+    let R::Finished(mut dirty) = runner(read(false)) else {
+        panic!()
+    };
+    assert!(dirty.render_requested && dirty.loaded);
+    session.finish(&mut dirty).unwrap();
+    let H::Call(render) = host(read(true)) else {
+        panic!()
+    };
+    assert!(matches!(render.operation, v1::Operation::Render(_)));
+    session.call(&render).unwrap();
+    let R::Finished(mut drawn) = runner(read(false)) else {
+        panic!()
+    };
+    assert_eq!(
+        drawn.value,
+        Ok(v1::Value::Frame(format!("Plugin {}", init.plugin.id)))
+    );
+    session.finish(&mut drawn).unwrap();
+    assert!(input.is_empty() && !session.failed() && !session.is_worker());
+    assert_eq!(session.next_id().unwrap(), 7);
+    assert!(session.complete_sent(true).is_err());
+}

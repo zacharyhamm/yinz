@@ -1828,7 +1828,7 @@ fn run_plugins(
         PluginsCli::Test { .. } => unreachable!("tests return above"),
         PluginsCli::Docs { section } => {
             let content = match section.as_str() {
-                "index" => "guide: plugin authoring guide\nsdk: Steel Scheme SDK reference\nprotocol: command and event shapes\ntesting: plugin test API\nrepositories: Git repository plugins",
+                "index" => "guide: manifests, permissions and complete Rust clock files\nrunners: plugin_runners registration and no-SDK walkthrough\nsdk: Rust SDK, session-free Harness and Steel Scheme reference\nprotocol: v1 frames, commands and events\ntesting: unit and session tests\nrepositories: Git repository plugins",
                 "guide" => concat!(
                     include_str!("../docs/PLUGINS.md"),
                     "\n\nClock example:\n\n", include_str!("../example-plugins/clock.scm"),
@@ -1839,11 +1839,12 @@ fn run_plugins(
                     "\n### src/main.rs\n\n```rust\n", include_str!("../example-plugins/rust-clock/src/main.rs"), "```\n",
                     "\n### src/unit/clock.rs\n\n```rust\n", include_str!("../example-plugins/rust-clock/src/unit/clock.rs"), "```\n",
                 ),
+                "runners" => include_str!("../docs/PLUGIN_RUNNERS.md"),
                 "repositories" => include_str!("../docs/GIT_PLUGINS.md"),
                 "sdk" => include_str!("../docs/PLUGIN_SDK.md"),
                 "protocol" => include_str!("../docs/PLUGIN_PROTOCOL.md"),
                 "testing" => include_str!("../docs/PLUGIN_TESTING.md"),
-                _ => anyhow::bail!("unknown docs section; use index, guide, sdk, protocol, testing or repositories"),
+                _ => anyhow::bail!("unknown docs section; use index, guide, runners, sdk, protocol, testing or repositories"),
             };
             println!(
                 "{}",

@@ -1,0 +1,12 @@
+{"Hello":{"exchange_id":1,"versions":[1],"limits":{"max_frame":100663296,"stderr_bound":65536,"call_deadline":30000},"host":{"name":"yinz","version":"test"}}}
+{"Ready":{"exchange_id":1,"version":1,"runner":{"name":"script","version":"2"},"capabilities":["render"]}}
+{"Initialize":{"exchange_id":2,"plugin":{"id":3,"location":{"File":"/demo/plugin.kdl"},"generation":7},"role":"parent","entry":"/demo/a","root":"/demo","server":{"binary":"yinz","session":null,"incarnation":null},"runner":null}}
+{"Finished":{"exchange_id":2,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":"","diagnostics":""}}
+{"Call":{"exchange_id":3,"generation":7,"actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"},"operation":{"Load":{"configuration":{"a":"b"},"initial_render":true}}}}
+{"HostCall":{"exchange_id":3,"permission_id":null,"command":"GetPluginIds","actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"}}}
+{"HostReply":{"exchange_id":3,"next_id":4,"reply":{"Ok":{"plugin_id":3,"yinz_pid":20,"initial_cwd":"/","client_id":2,"hostname":"local","host_id":"host7","max_session_name_bytes":81}}}}
+{"Finished":{"exchange_id":4,"value":{"Ok":"Unit"},"render_requested":false,"loaded":true,"output":"","diagnostics":""}}
+{"Call":{"exchange_id":5,"generation":7,"actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"},"operation":"Tick"}}
+{"Finished":{"exchange_id":5,"value":{"Ok":"Unit"},"render_requested":true,"loaded":true,"output":"","diagnostics":""}}
+{"Call":{"exchange_id":6,"generation":7,"actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"},"operation":{"Render":{"rows":5,"columns":10}}}}
+{"Finished":{"exchange_id":6,"value":{"Ok":{"Frame":"Plugin 3"}},"render_requested":false,"loaded":true,"output":"","diagnostics":""}}

@@ -1247,6 +1247,19 @@ fn native_terminal_opacity_mode_drop_ins_override_inherit_and_reject_invalid_wri
 #[test]
 fn plugin_runners_parse_roundtrip() {
     let docs = include_str!("../../../docs/PLUGIN_RUNNERS.md");
+    let registration = docs
+        .split_once("## Runner walkthrough\n")
+        .unwrap()
+        .1
+        .split_once("```kdl\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let demo = Config::from_kdl(registration, None).unwrap();
+    assert_eq!(demo.plugin_runners["demo"].program, "/opt/demo/runner");
+    assert!(demo.plugin_runners["demo"].args.is_empty());
     let sample = docs
         .split_once("## Runners\n")
         .unwrap()

@@ -53,7 +53,7 @@ fn reader_fixture() -> Option<tempfile::TempDir> {
     None
 }
 
-fn success(path: &Path, pin: Option<&Path>, text: &str) {
+fn success(path: &Path, pin: Option<&Path>, text: &str) -> ManifestFile {
     let result = read_manifest(path, pin).unwrap();
     assert_eq!(result.selected.as_os_str(), path.as_os_str());
     assert_eq!(
@@ -70,6 +70,7 @@ fn success(path: &Path, pin: Option<&Path>, text: &str) {
         pin.unwrap_or(parent).canonicalize().unwrap()
     );
     assert_eq!(result.manifest, parse_manifest(path, text).unwrap());
+    result
 }
 
 fn diagnostic_body(path: &Path, pin: Option<&Path>, err: &ManifestFileError) -> String {
@@ -89,6 +90,98 @@ fn refused(path: &Path, pin: Option<&Path>, rule: &str) -> String {
     let body = diagnostic_body(path, pin, &err);
     assert!(body.contains(rule), "expected {rule} in {err}");
     body
+}
+
+#[test]
+fn documented_public_reader_paths() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    eprintln!("{} fixture {}", std::env::consts::OS, root.display());
+    // Only the explicit compatibility audit needs system volume tools.
+    // The three reader checks below always run.
+    if std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref() == Ok("1") {
+        #[cfg(target_os = "linux")]
+        let volume = Command::new("findmnt")
+            .args(["-no", "TARGET,SOURCE,FSTYPE", "-T"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        let volume = {
+            let df = Command::new("df").arg("-P").arg(&root).output().unwrap();
+            assert!(df.status.success());
+            let listing = String::from_utf8(df.stdout).unwrap();
+            let device = listing
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            Command::new("diskutil")
+                .args(["info", device])
+                .output()
+                .unwrap()
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert!(
+                volume.status.success() && !volume.stdout.is_empty(),
+                "{volume:?}"
+            );
+            eprintln!("{}", String::from_utf8_lossy(&volume.stdout));
+        }
+    }
+
+    let path = root.join("plugin.kdl");
+    let text = documentation_example("Exec with build example");
+    fs::write(&path, text).unwrap();
+    let executable = root.join("./target/release/my-plugin");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::copy("/usr/bin/true", &executable).unwrap();
+    assert!(executable.is_file());
+    assert_ne!(
+        executable.metadata().unwrap().permissions().mode() & 0o111,
+        0
+    );
+    let local = success(&path, None, text);
+    local.validate_launch().unwrap();
+    assert_eq!(
+        local.manifest.launch,
+        ManifestLaunch::Exec(ManifestCommand {
+            program: ManifestProgram::RelativePath("./target/release/my-plugin".into()),
+            args: vec!["--mode".into(), "stdio".into()],
+        })
+    );
+    eprintln!("validated existing local ./target/release/my-plugin");
+
+    let repo = root.join("repo");
+    let tools = repo.join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    fs::create_dir(repo.join("shared")).unwrap();
+    let path = tools.join("plugin.kdl");
+    for (entry, intended) in [
+        ("../shared/plugin.py", "shared/plugin.py"),
+        ("plugin.py", "tools/plugin.py"),
+    ] {
+        let file = repo.join(intended);
+        fs::write(&file, entry).unwrap();
+        let text = format!("runner \"python\"\nentrypoint \"{entry}\"\n");
+        fs::write(&path, &text).unwrap();
+        let pinned = success(&path, Some(&repo), &text);
+        pinned.validate_launch().unwrap();
+        assert_eq!(
+            pinned.manifest.launch,
+            ManifestLaunch::Configured {
+                runner: "python".into(),
+                entrypoint: entry.into()
+            }
+        );
+        let selected = pinned.manifest_dir.join(entry);
+        assert_eq!(selected.canonicalize().unwrap(), file);
+        assert_eq!(fs::read_to_string(selected).unwrap(), entry);
+        eprintln!("validated pinned repo/tools/plugin.kdl -> {entry}");
+    }
 }
 
 #[test]

@@ -1,5 +1,15 @@
 # Plugin lifecycle and permissions
 
+Choose a Steel source file or a [manifest](#file-locations-and-manifests).
+Use `exec` with a program that speaks v1, including the [Rust clock](#rust-clock).
+For a shared interpreter, register its command in `plugin_runners` and select
+that name with an entrypoint in `plugin.kdl`. See [registration and the
+walkthrough](PLUGIN_RUNNERS.md#runner-walkthrough) in `yinz plugins docs runners`.
+Use `yinz plugins docs sdk` for the [Rust SDK and Harness](PLUGIN_SDK.md#rust-sdk),
+`yinz plugins docs testing` for [session tests](PLUGIN_TESTING.md) and
+`yinz plugins docs repositories` for [Git selection](GIT_PLUGINS.md).
+The installed `guide` section includes all four Rust clock files at the end.
+
 ## Overlay plugin tabs
 
 The overlay contains Agents by default. Set `overlay_tab_plugins`
@@ -78,6 +88,7 @@ configured. Add the runner to `plugin_runners` or correct the spelling in the
 manifest. For example, if the list includes `python`, change `runner "Python"`
 to `runner "python"`. Yinz starts the runner in the manifest directory.
 Only run trusted plugins. External programs run with the server user's access.
+See [accepted permission names](PLUGIN_PROTOCOL.md#sdk-notation) under `type Permission`.
 The manifest grants exactly the listed host permissions without a prompt.
 Cached grants cannot change that set.
 Supply a prebuilt executable or declare a trusted [build command](PLUGIN_RUNNERS.md#exec-with-build-example)
@@ -505,6 +516,17 @@ Steel startup and call failures and worker disposal can leave historical
 the first 64 KiB of ordinary stderr per process. It escapes lone carriage
 returns and displays invalid or split UTF-8 as `�`.
 
+### Recover a retired pane
+
+If a render exceeds the 16 MiB output limit, inspect `yinz plugins list --running --json`
+and `yinz plugins log plugin_10` with the affected ID. Reduce the complete
+frame including printed output (for example, draw only the visible rows).
+Rebuild and restage any prebuilt executable. For a retained failed record,
+use `yinz plugins reload plugin_10` to replace the retired process. Check
+status again for `running`, a cleared error and visible output. Historical
+log entries may remain. If the identity is gone, launch the pane again by
+its original location.
+
 ## Answer a permission request
 
 ### Manifest plugins
@@ -734,7 +756,7 @@ Unlike the builtin, a custom web plugin must request `RunCommands`.
 
 On Linux or macOS, try the pane in `example-plugins/rust-clock`. This workspace
 member uses the SDK at `../../yinz-plugin-sdk` with the `ui` feature. Its manifest
-grants `RunCommands` for a fixed `/usr/bin/true` probe. The pane shows the
+requires `render` and grants `RunCommands` for a fixed `/usr/bin/true` probe. The pane shows the
 plugin ID from a typed reply and displays `Probe ok` when the matching command
 result arrives.
 

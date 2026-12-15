@@ -266,6 +266,7 @@ pub enum Plugins {
     Status { aliases: Vec<String> },
     /// Read bundled plugin documentation without a source checkout.
     Docs {
+        /// index, guide (manifests and Rust clock), runners, sdk (Rust and Steel), protocol, testing or repositories.
         #[clap(default_value = "index")]
         section: String,
     },

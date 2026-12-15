@@ -44,7 +44,8 @@ pub struct Inventory {
     pub entries: Vec<Entry>,
     /// The stock client sends false, and the host preserves the flag from successful clients.
     /// The host sets true in its current-server-only fallback for clients without session
-    /// request support. Older replies that omit the flag decode to false.
+    /// request support. In that case use `PluginCommand::SwitchSession` for
+    /// sessions on this server. Older replies that omit the flag decode to false.
     #[serde(default)]
     pub current_server_only: bool,
 }

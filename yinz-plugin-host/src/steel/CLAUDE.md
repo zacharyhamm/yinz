@@ -11,6 +11,12 @@ for named jobs. The engine and guest SDK
 live in `yinz-steel/src`; builtin source assets live in
 `yinz-steel-builtins/assets/plugins`.
 
+`PluginProcess` uses `yinz_steel::runner_client::Client` for the selected
+`RunnerSpec`, including external executables. The client lives in
+`yinz-steel/src/worker/client/runner.rs` and uses `yinz-plugin-protocol` for
+public v1. Keep verified native Steel negotiation, actor preludes and
+Scheme evaluation inside the Steel implementation.
+
 ## Rules for every runner
 
 Host command checks, actor identity, generation and mailbox routing, pinned

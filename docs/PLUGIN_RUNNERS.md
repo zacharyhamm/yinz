@@ -17,14 +17,17 @@ See [dependencies and native checks](../yinz-plugin-sdk/DEPENDENCIES.md).
 
 Linux and macOS sessions load manifest parents and Steel plugins.
 [PLUGINS.md](PLUGINS.md) covers selection, reload and stop. See the
-[Rust clock](PLUGINS.md#rust-clock) for a working SDK pane. The broader
-runner-author walk-through belongs to #418.
+[Rust clock](PLUGINS.md#rust-clock) for a working SDK pane. Start with the
+[runner walkthrough](#runner-walkthrough). In an installation use
+`yinz plugins docs guide` for the complete clock, `yinz plugins docs sdk`
+for [Rust and Harness](PLUGIN_SDK.md#rust-sdk), and `yinz plugins docs protocol`
+for the [public schema and commands](PLUGIN_PROTOCOL.md).
 
 A *runner* is a supervised child process that runs one plugin instance or one
 named worker of that instance. The host talks to it over the protocol below.
 The built-in Steel worker becomes one runner kind among several.
 
-Markers: every normative statement or table row carries **Decision** (settled;
+In the original design sections, markers include **Decision** (settled;
 implementing issues follow it) or **Open** (not settled; the item names its
 default and the issue that settles it). Sentences labelled *Today* describe the
 source at commit f6559250e. They are facts, not decisions.
@@ -32,6 +35,164 @@ source at commit f6559250e. They are facts, not decisions.
 **Decision** (Q1): there is no throwaway spike. Evidence that the contract works
 comes from the #397 conformance fixture runner, driven by #401 through the real
 host.
+
+## Runner walkthrough
+
+Build a small parent without an SDK. It displays its plugin ID. Use
+binary stdin and stdout, a JSON codec with exact unsigned 64-bit integers
+and a trusted executable at `/opt/demo/runner`. Register it in the
+session's `config.kdl` before starting the session (see [Runners](#runners)
+for layering). Use the same config for offline checks.
+
+```kdl
+plugin_runners {
+    demo "/opt/demo/runner"
+}
+```
+
+### Walkthrough manifest
+
+Put this in `/demo/plugin.kdl`. Create a regular entry file `/demo/a`
+(an empty file suffices for this fixed display). The host appends its
+absolute path as the sole argument and runs in `/demo`. This pane needs
+`render` only, with no workers or host grants. GetPluginIds is unrestricted.
+
+```kdl
+runner "demo"
+entrypoint "a"
+pane
+```
+
+### Implement the loop
+
+Use these constructors with the exact nesting and field spellings in the
+transcript below. `take` requires the indicated outer tag and consumes
+one frame. Fail closed on malformed input, wrong role, generation, actor
+presence, grant, unexpected operation or truncation. Between turns EOF
+ends the process. Send nothing on startup until Hello arrives.
+
+```text
+read():
+    n = unsigned_big_endian(read_exactly(4))
+    require 0 < n <= 100663296 before allocating
+    return parse_one_json(decode_utf8(read_exactly(n)))
+
+send(message):
+    b = encode_utf8(compact_json(message))
+    require length(b) <= 100663296
+    write_all(big_endian_u32(length(b)) + b)
+    flush(stdout)
+
+hello = take(Hello)
+require grant 1, versions [1], public offer and limits as below
+send(Ready(1, 1, runner={name:"script", version:"2"}, capabilities=["render"]))
+init = take(Initialize)
+require grant 2, parent role, positive generation, absolute root, entry == argv[1]
+generation = init.plugin.generation
+id = 2
+loaded = dirty = false
+text = ""
+finish(Unit)
+while more frames:
+    c = take(Call)
+    require c.generation == generation and c.exchange_id == id + 1
+    id = c.exchange_id
+    match c.operation:
+        Load:
+            send(HostCall(id, actor=c.actor, permission_id=null, command="GetPluginIds"))
+            reply = take(HostReply)
+            require reply.exchange_id == id and reply.next_id == id + 1
+            id = reply.next_id
+            if reply.reply is Err:
+                fail_turn(reply.reply.Err)
+                continue
+            validate reply.reply.Ok as GetPluginIds success
+            text = "Plugin " + decimal(reply.reply.Ok.plugin_id)
+            loaded = true
+            dirty = c.operation.Load.initial_render
+            finish(Unit)
+        Tick:
+            redraw = dirty
+            dirty = false
+            finish(Unit, redraw)
+        Render:
+            finish(Frame(text clipped to the available columns and rows))
+        Update, PermissionResult, RetireClient, Unload, Cancel:
+            finish(Unit)
+        UnloadStatus:
+            finish(Status(finished=true))
+        otherwise:
+            abort process
+```
+
+`finish(value, redraw=false)` sends Finished with the **current** ID,
+`value.Ok`, `loaded`, `render_requested` and empty output and diagnostics.
+`fail_turn` instead sends `value.Err` with a string, both flags false
+and the same empty ports. Neither advances the ID. No worker `busy` field.
+This parent has no outstanding work or per-client caches. Accept actorless
+RetireClient and UnloadStatus. Require an actor for all other supported
+calls, including restored Cancel. Honor continued groups without resetting
+capture budgets. Handle calls even before Load. No host calls during
+Initialize or actorless operations.
+
+### Golden exchange
+
+One payload per line in wire order. Add the binary prefix to each, without
+a newline. Hello, Initialize, Call and HostReply come from Yinz. Ready,
+HostCall and Finished go to Yinz. These example identities, configuration,
+dimensions and paths vary at runtime. The [companion golden](../yinz-plugin-protocol/src/unit/v1/walkthrough.jsonl)
+uses #397 [host](../yinz-plugin-protocol/src/unit/v1/host.json) and
+[runner](../yinz-plugin-protocol/src/unit/v1/runner.json) variants. Those
+files are independent cases. Here the manifest replaces the opaque
+Initialize runner object with null, paths name the demo, one actor stays
+attached, capabilities narrow to render and grants and results form a session.
+
+```jsonl
+{"Hello":{"exchange_id":1,"versions":[1],"limits":{"max_frame":100663296,"stderr_bound":65536,"call_deadline":30000},"host":{"name":"yinz","version":"test"}}}
+{"Ready":{"exchange_id":1,"version":1,"runner":{"name":"script","version":"2"},"capabilities":["render"]}}
+{"Initialize":{"exchange_id":2,"plugin":{"id":3,"location":{"File":"/demo/plugin.kdl"},"generation":7},"role":"parent","entry":"/demo/a","root":"/demo","server":{"binary":"yinz","session":null,"incarnation":null},"runner":null}}
+{"Finished":{"exchange_id":2,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":"","diagnostics":""}}
+{"Call":{"exchange_id":3,"generation":7,"actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"},"operation":{"Load":{"configuration":{"a":"b"},"initial_render":true}}}}
+{"HostCall":{"exchange_id":3,"permission_id":null,"command":"GetPluginIds","actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"}}}
+{"HostReply":{"exchange_id":3,"next_id":4,"reply":{"Ok":{"plugin_id":3,"yinz_pid":20,"initial_cwd":"/","client_id":2,"hostname":"local","host_id":"host7","max_session_name_bytes":81}}}}
+{"Finished":{"exchange_id":4,"value":{"Ok":"Unit"},"render_requested":false,"loaded":true,"output":"","diagnostics":""}}
+{"Call":{"exchange_id":5,"generation":7,"actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"},"operation":"Tick"}}
+{"Finished":{"exchange_id":5,"value":{"Ok":"Unit"},"render_requested":true,"loaded":true,"output":"","diagnostics":""}}
+{"Call":{"exchange_id":6,"generation":7,"actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"},"operation":{"Render":{"rows":5,"columns":10}}}}
+{"Finished":{"exchange_id":6,"value":{"Ok":{"Frame":"Plugin 3"}},"render_requested":false,"loaded":true,"output":"","diagnostics":""}}
+```
+
+Load arms the redraw. The host schedules a Tick after Load and uses the
+Tick result to request Render for a pane with area. A Load flag alone
+cannot do this. A resize can independently cause Render. Keep serving
+calls after the first frame. With no pending tasks, accept Unload and
+Cancel with Unit. For UnloadStatus return `{"Status":{"finished":true}}`
+in `value.Ok`. Unit operations such as Tick are strings in `operation`.
+RetireClient and PermissionResult use a single-key object. Ignore their
+payloads in this stateless example.
+
+### Launch and conformance checklist
+
+Run `yinz plugins check file:///demo/plugin.kdl`. Skip `--handshake` for this
+minimal runner because that optional probe requires Describe. In the
+configured session run `yinz action launch-or-focus-plugin file:/demo`.
+Expect `Plugin ` followed by the assigned ID. Inspect `yinz plugins list --running --json` and `yinz plugins log file:/demo`. Try resizing, then
+`yinz plugins reload file:/demo` and `yinz plugins stop file:/demo`.
+
+- Validate payloads in both directions with the matching checkout's
+  `docs/schema/plugin-protocol-v1.schema.json`. Check command-selected
+  replies separately. Reject skipped, reused or wrapped IDs and surplus output.
+- Exercise short reads, malformed JSON and oversized headers. A JSON decode
+  error consumes the full frame. Earlier read, size or allocation errors
+  can leave the stream misaligned. Retire a broken transport in either case.
+- Keep stdout exclusively for frames, display within 16 MiB and logs within
+  4 MiB. Only 64 KiB of stderr is retained. Never depend on a later Tick
+  to settle work already delivered. Check denial and cleanup paths.
+- Respect 30-second calls. Only synchronous host handling extends the
+  deadline. Test interruption and hangs with a disposable session. The
+  host kills the process group and reaps the runner on interruption or
+  timeout. Never reuse a failed process or depend on cleanup after failure.
+  See [robustness](#robustness) for the separate unload budgets.
 
 ## Answers to the #388 open questions
 
@@ -903,13 +1064,18 @@ uses the private request prelude described above (#608).
   head reaches the host, later requests include earlier grants, and a private
   completion resolves the requesting work exactly once.
 
+For public v1, Initialize, private Bind, Describe, DescribeNames and Eval
+always report false for both `loaded` and `render_requested`. All guest
+errors do too and cannot report busy true. Other successes report actual
+lifecycle state. Success alone does not imply loaded. See [result kinds](PLUGIN_PROTOCOL.md#public-v1-exchanges).
+
 **Decision**: every `Finished` carries:
 
 | Field | Meaning |
 |---|---|
 | `value` | The operation's result value (tables below), or an error string. |
 | `render_requested` | The instance wants `render` called again. |
-| `loaded` | The plugin's `load` has completed, including deferred work it returned. |
+| `loaded` | Whether load has completed, including any deferred result of load itself. Use false for the exceptions above. |
 | `output` | Captured plugin output (what a guest prints). |
 | `diagnostics` | Captured diagnostic log lines. |
 | `busy` | Worker role only: a job is still settling (see [Named workers](#named-workers)). |
@@ -2049,9 +2215,21 @@ The independent Linux attachment check also requires mount evidence.
 cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_linux_attachment$/)' --no-tests fail --no-capture
 ```
 
-Run the ordinary link check on APFS. For #418, keep the native macOS audit
-open until both independent attachment and scoped fallback checks run on
-APFS. Record the exact tested commit and host.
+For #418 run this ordinary public reader compatibility check separately
+on Linux and native macOS/APFS. Record the exact SHA, OS, fixture mount
+and all three successes. Repeat after integration if reader, validator or
+fixtures change. Native macOS/APFS remains open until measured there.
+
+```sh
+env YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 cargo x test -- -p yinz-config --lib -E 'test(=plugin_manifest::file_tests::documented_public_reader_paths)' --no-tests fail --no-capture --retries 0
+```
+
+The controller records #518's earlier Linux gate at
+`adfff3b1aa670baee8c67492731d8d1c1492fb9f` (receipt
+`43d18825-3f2f-4ae7-96eb-e462bcf57e99`) including `native_attachment_controls`.
+That supports the earlier attachment work only. The broader independent
+link, attachment and scoped fallback audit below remains separate from
+#418. Record its exact tested commit and host too.
 
 ```sh
 cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_darwin_ordinary_links$/)' --no-tests fail --no-capture
@@ -2395,6 +2573,8 @@ Project providers have no offline descriptor.
 This manifest requires a configured runner named `python` that speaks the runner
 protocol and a `plugin.py` file alongside `plugin.kdl`. The provider declaration
 names a companion JSON file in the same directory. The runner must support both roles and advertise `workers`.
+Advertise `render` for the visible pane. The grants are `ReadFiles` and
+`PluginData`. See [permission spellings](#permissions).
 
 ```kdl
 runner "python"
@@ -2413,7 +2593,7 @@ version "1.0"
 step. This example requires Cargo on the server's program search path and a
 Rust project in the manifest directory with a binary target named `my-plugin`.
 The binary speaks the runner protocol and the build writes it under
-`target/release/`.
+`target/release/`. Advertise `render`. The only grant is `ReadApplicationState`.
 
 ```kdl
 runner "exec"
@@ -2442,7 +2622,7 @@ executable is `./target/release/my-plugin`. For a prebuilt binary, omit
 A workspace member in `plugins/my-plugin` can publish a copy of the shared
 release binary inside its own manifest directory. Keep the launch path
 inside that directory. Make `./build.sh` executable and put it beside
-`plugin.kdl`.
+`plugin.kdl`. This requires `render` and grants no permissions.
 
 ```kdl
 runner "exec"
@@ -2484,6 +2664,11 @@ for status and attempted source lookup.
 
 ## Permissions
 
+Use the exact [Permission list](PLUGIN_PROTOCOL.md#sdk-notation) under
+`type Permission` in `yinz plugins docs protocol`. Manifest and wire names
+use `ReadFiles` and `RunCommands`. Authoring tools can display `read_files`
+and `run_commands`. These snake_case labels are invalid in `plugin.kdl`.
+
 **Decision** (Q7): a non-Steel plugin declares its permissions in the manifest
 and receives exactly that set at load, without a prompt. Nothing is written to
 permissions.kdl. Runtime requests for subsets, including the empty set,
@@ -2505,16 +2690,37 @@ load and #407 interprets the separate agent-provider file.
 
 ## Inventory of Scheme-specific couplings
 
-Every coupling listed under "Current state" in #388, with its disposition and
-owning issue.
+Source audit of the #388 “Current state” inventory on local main
+`6445399148ef190892bba6d52a8123bdb9129a84`. The historical decision
+sections above remain the design record. Here “implemented” means the
+host coupling was removed or isolated to the named Steel extension.
 
-| Coupling | Where (today) | Disposition | Owner | Status |
+Trace `runner.rs` through `RunnerRegistry::resolve` to `PluginProcess` and
+`yinz_steel::runner_client::Client`. `worker/client/runner.rs` handles
+public v1 alongside verified native Steel. `selected` scopes actors,
+`dispose_with_cleanup` restores them per reply, and `Group::ordinary_call`
+combines entry with the operation. Steel SDK calls below execute inside
+`yinz-steel/src/worker/server.rs`. For manifests compare `manifest.rs`
+(`spec`, `grants`, `pane_declared`, `worker_names`) with `steel/preparation.rs`.
+Only Steel uses `inspect` in `steel/agent_provider.rs`, `repl_pipe` and
+`confine_process`. `yinz-plugin-authoring/src/manifest.rs::require_scheme`
+keeps source editing separate.
+
+In `plugin_process/mod.rs`, `dispatch` checks issued actors and
+`dispatch_command` calls `decode_command`. Trace `encode_command` through
+`validate_command_native_metadata` and the shared `positions.rs` selectors
+to `reply_model` and `decode_typed_reply`. In `yinz-plugin-sdk/src`,
+`wire.rs` advertises worker discovery, `dispatch.rs` runs hooks and
+`testing.rs` drives the same dispatcher. `yinz-tile/Cargo.toml` uses
+`yinz-types` and `yinz-errors` without a runtime dependency.
+
+| Coupling | Source | Disposition | Owner | Status |
 |---|---|---|---|---|
-| `yinz-async-enter` before each host-capable callback | `plugin_process/mod.rs` (`with_runtime`) | Removed: the acting client travels on the call and each `HostCall` | #608 | **Decision** |
-| `yinz-async-enter` for each reply during the unload grace | `plugin_process/mod.rs` (`dispose_with_cleanup`) | Removed: an `update` call carries the reply's acting client | #608 | **Decision** |
+| `yinz-async-enter` before each host-capable callback | `plugin_process/mod.rs` (`with_runtime`) | Removed: the acting client travels on the call and each `HostCall` | #608 | **Implemented** |
+| `yinz-async-enter` for each reply during the unload grace | `plugin_process/mod.rs` (`dispose_with_cleanup`) | Removed: an `update` call carries the reply's acting client | #608 | **Implemented** |
 | `yinz-async-retire` for lost recipients and explicit disconnects | Steel worker | `RetireClient` names the client and optional attachment generation | #392 | **Implemented** |
 | `yinz-async-poll` on tick | Steel worker | `Tick` | #392 | **Implemented** |
-| Post-evaluation poll | `steel/repl.rs` | Uses `Tick` today. The v1 runner keeps polling behind `eval`. | #392, #397 | **Implemented** for private Steel |
+| Post-evaluation poll | `steel/repl.rs` | Steel `evaluate` retains its follow-up Tick behind the REPL boundary. | #392, #397 | **Implemented** for private Steel |
 | `yinz-async-unloaded` and `yinz-async-cancel` | Steel worker | `UnloadStatus` and `Cancel` | #392 | **Implemented** |
 | `yinz-async-permission` | Steel worker | `PermissionResult` | #392 | **Implemented** |
 | `yinz-request-render` after load | Steel worker | `initial_render` arms the next poll | #392 | **Implemented** |
@@ -2525,13 +2731,13 @@ owning issue.
 | `yinz-worker-event` | Steel SDK | Public v1 `Event`, private Steel `WorkerEvent` | #393 | **Implemented** for Steel and manifest runners |
 | `yinz-worker-ready` | Steel SDK | `busy` on the callback result | #393 | **Implemented** for Steel and manifest runners |
 | `yinz-worker-message` | Steel SDK | Public v1 `Message`, private Steel `WorkerMessage` | #393 | **Implemented** for Steel and manifest runners |
-| `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
-| Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Only Eval remains behind `eval`. Value and Invoke are internal | #397, #401 | **Decision** |
-| Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Handled inside the worker without callback messages | #396 | **Decision** |
-| Two round trips (enter, call with captures) | `plugin_process/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Finished` | #608 | **Decision** |
+| `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Implemented** |
+| Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Eval is capability-gated. Value and Invoke stay private to Steel | #397, #401 | **Implemented** |
+| Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Steel uses `SourceRoot::file` and `with_location` inside the worker without callback messages | #396 | **Implemented** |
+| Two round trips (enter, call with captures) | `plugin_process/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Finished` | #608 | **Implemented** |
 | Outbound command context | `plugin_process/mod.rs`, `yinz-steel/src/worker/protocol.rs`, `yinz-steel/src/async.scm` | Separate `HostCall` fields | #394 | **Implemented** |
 | Plugin instance lifetime | `yinz-plugin-host/src/plugin_process` | `PluginProcess` owns each parent and named worker | #401 | **Implemented** |
-| Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Decision** |
+| Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Implemented** |
 | Event and synchronous-reply byte positions | `yinz-plugin-protocol/src/positions.rs`, `event.rs`, `reply.rs` | Shared by the live host writers, Rust readers and Steel conversion | #456 | **Implemented** |
 | Typed command native metadata validation | `yinz-plugin-protocol/src/command_validation.rs` | Reject native metadata that the command wire would discard before the encoder stages or serializes the command | #503 | **Implemented** |
 | Typed command encoding | `yinz-plugin-protocol/src/encode.rs` | Encode an owned bare command for the matching decoder using shared byte positions | #458 | **Implemented** |
@@ -2540,13 +2746,13 @@ owning issue.
 | PLUGIN_PROTOCOL.md reference | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Implemented** |
 | Pre-load pane scan | `runner.rs`, `steel/preparation.rs`, `yinz-steel/src/manifest.rs` | Steel prepares the entry and declaration before enqueue and confirms the scan after Initialize. Manifest parents use the same ledger and confirm only when advertising describe. | #402, #406 | **Implemented** |
 | Worker names read after evaluation | `steel/workers.rs` | Steel `DescribeNames` after pane comparison or without a scan, optional `DescribeNames` confirmation for manifests | #607, #420 | **Implemented** for Steel and manifest runners |
-| Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Decision** |
-| Extension gates: `PluginConfig::from_run_plugin`, `is_script_plugin`, `main.scm` defaults | `yinz-config`, `yinz-plugin-authoring`, `yinz-types` | Widened to accept `plugin.kdl`; the `main.scm` default stays | #405, #414 | **Decision** |
+| Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Implemented** |
+| Extension gates: `PluginConfig::from_run_plugin`, `is_script_plugin`, `main.scm` defaults | `yinz-config/src/plugins.rs`, `yinz-plugin-authoring/src/authoring.rs`, `yinz-layout-types/src/plugins.rs` | `select_in` recognizes manifests. `is_script_plugin` still selects only `PluginEntry::Steel`. Git defaults to `main.scm` | #405, #414 | **Implemented** |
 | `yinz-tile` depends on `yinz-runtime` | `yinz-tile` | Removed before the Rust SDK shipped | #409, #206 | **Implemented** |
 | Rust SDK distribution | `yinz-plugin-sdk` | Local path or Git revision containing the SDK | #410 | **Implemented** |
-| 80 native bindings, `yinz-ui-call`, `yinz-ui-pure` | `yinz-steel/src/ui/` | Kept as a Steel-runner extension; host answers for other runners | #419 | **Decision** |
-| Compilation-worker tooling (`yinz plugins check`, `format`, `write`, `edit`) | `yinz-plugin-authoring` | Kept as a Steel-runner extension; manifest check and listing for other runners | #414 | **Decision** |
+| 80 native bindings, `yinz-ui-call`, `yinz-ui-pure` | `yinz-steel/src/ui/` | Steel-only bindings. Rust uses `yinz_plugin_sdk::ui` | #419 | **Implemented** |
+| Compilation-worker tooling (`yinz plugins check`, `format`, `write`, `edit`) | `yinz-plugin-authoring` | Kept as a Steel-runner extension; manifest check and listing for other runners | #414 | **Implemented** |
 | `.test.scm` unit tests | Steel test runner | Steel-only. Rust plugins use `testing::Harness` for hooks and deferred work | #410, #411 | **Implemented** |
 | `.integration.test.scm` session tests | Steel test runner | [Scheme suites for Steel and local manifest plugins](PLUGIN_TESTING.md#testing-non-steel-plugins) | #416 | **Implemented** |
-| `yinz repl` | `steel/repl.rs`, CLI | Only Eval remains behind `eval`. Value and Invoke are internal | #397, #401 | **Decision** |
-| `confine_process` | `yinz-steel/src/worker/server.rs` | Kept as a Steel-runner extension; host descriptor closing at spawn for other runners | #404 | **Decision** |
+| `yinz repl` | `steel/repl.rs`, CLI | Eval is capability-gated. Value and Invoke stay private to Steel | #397, #401 | **Implemented** |
+| `confine_process` | `yinz-steel/src/worker/server.rs` | Kept as a Steel-runner extension; host descriptor closing at spawn for other runners | #404 | **Implemented** |

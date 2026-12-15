@@ -1,11 +1,56 @@
 # Plugin command and event shapes
 
-This reference describes the values accepted by `yinz-command` and delivered to
-`update` and `pipe`. Use the Scheme functions in [the SDK reference](PLUGIN_SDK.md)
-to construct and consume them.
+Use this JSON reference with the [SDKs](PLUGIN_SDK.md) or follow the
+[no-SDK walkthrough](PLUGIN_RUNNERS.md#runner-walkthrough) in
+`yinz plugins docs runners`.
+
+## Public v1 exchanges
+
+Send one externally tagged UTF-8 JSON value after an unsigned four-byte
+big-endian byte count. Read stdin exactly and flush each stdout frame.
+The host sends Hello with versions and limits. Reply Ready on grant 1 with
+a mutually supported version (1), runner identity and capabilities.
+Initialize assigns paths, plugin generation, role and server metadata.
+Return Finished without host calls. Each subsequent Call targets that
+generation. Initialize and Call grant the exact next unsigned 64-bit ID.
+Never wrap. Within an acting call issue zero or more HostCalls in series.
+Each consumes the current grant. Wait for HostReply with that ID and use
+its successor `next_id` even on Err. End with one Finished on the current
+grant. There are no unsolicited messages.
+
+| Operation | Finished.value.Ok |
+|---|---|
+| Initialize, Load, Update, Tick, RetireClient, PermissionResult, Unload, Cancel | `"Unit"` |
+| Pipe, Palette, Web (advertised parent hooks) | `"Unit"` |
+| Message, Event (workers) | `"Unit"` |
+| Render | `{"Frame":"text"}` or `"Unchanged"` |
+| UnloadStatus | `{"Status":{"finished":true}}` with a boolean completion flag |
+| Describe, DescribeNames | `{"Pane":true}` or `{"Pane":false}`, `{"Names":[]}` with actual names |
+| Eval (Steel extension) | Eval object with values |
+
+Workers share Tick and PermissionResult with parents and require `workers`.
+Parents advertise `render` for panes and optional `describe` and
+`describe-names` for declaration checks. Describe, DescribeNames,
+RetireClient and UnloadStatus are actorless. Other Calls carry a client and
+optional attachment generation. Retain both across deferred work and
+supply the initiating actor in HostCall. Omitting the actor selects bare
+scope and requires a null permission ID. Explicit null means detached.
+Keep diagnostic text separate
+from display `output`. Workers include `busy`, parents omit it.
+
+On Initialize (including private Bind), Describe, DescribeNames and Eval,
+`loaded` and `render_requested` must both be false. The same holds for
+every guest `value.Err`, which also forbids `busy: true`. Other successes
+report actual load completion and redraw state independently of success.
+A successful delivery can precede load completion. A guest error consumes
+a full response. Framing or protocol failure retires the process.
+The blocking frame reader consumes the complete frame before a JSON decode
+error. Header, length, reservation and body failures can leave the stream
+off a boundary. Never resume a failed live exchange.
 
 ## Public v1 JSON Schema
 
+In the matching source revision open `docs/schema/plugin-protocol-v1.schema.json`.
 The [generated Draft 7 schema](schema/plugin-protocol-v1.schema.json) is
 authoritative for canonical public v1 messages, events, commands and granted
 replies. Its root describes one JSON payload after the four-byte length prefix.
@@ -19,7 +64,7 @@ and validate the bare value there. The envelope has no command name and accepts
 overlapping successes. For example, a string map can look like a byte marker.
 Listing a command here grants no permission to call it.
 
-The Rust types and codec projections are the source. After changing them,
+The Rust types and codec projections are the source. From that source checkout after changing them,
 run `cargo x plugin-schema` and commit both the JSON schema and the generated
 tables in this document. Run
 `cargo x plugin-schema --check` to compare bytes without writing.
@@ -28,9 +73,21 @@ wire fixtures.
 
 The schema describes what writers emit. Readers also accept some older or
 explicit forms. For example, `Call` omits `entry` for `"enter"` and `group`
-for `"start"`. A pane manifest always carries a `metadata` object, even
-`{}`. Pane tab descriptors, layouts and transferred panes omit an empty
+for `"start"`. In a PaneUpdate event, `/PaneUpdate/panes/0/0/metadata` selects
+the first PaneInfo metadata map in tab key `0` when present. Each PaneInfo
+carries this object even when empty (`{}`). The optional `pane` descriptor
+in `plugin.kdl` instead determines whether the plugin owns a pane. Pane tab descriptors, layouts and transferred panes omit an empty
 map. Each metadata value can be any JSON, including a marker lookalike.
+
+Typed readers retain legacy input forms. Examples include positional
+plugin-data definitions, attributes, fetch requests and rows in events and
+replies, positional key metadata and legacy numeric byte arrays in direct
+events and replies. Decoded aggregate limits still apply. Use canonical
+named objects and the schema's byte representation when writing new data.
+Older GetSessionInventory replies without `current_server_only` decode as
+false. When an older client lacks inventory support the host returns true
+for its current-server fallback. Rust authors can use
+`PluginCommand::SwitchSession` for sessions on that server.
 
 At compact command, event and reply byte positions the writer uses `{"$yinz-bytes":"…"}`.
 Readers also accept legacy byte arrays and positional plugin-data rows. Actions inside
@@ -51,34 +108,44 @@ ordering, grants, roles and deadlines also require runtime checks.
 
 ## SDK notation
 
-The notation describes data, not executable plugin source:
+Read the generated tables using these conventions.
 
-- `string`, `boolean`, `number`, and `null` correspond to Scheme strings, booleans,
-  numbers, and `json-null`. `Integer` is an exact signed or unsigned integer within
-  the destination field's range. `Bytes` is a bytevector in binary command replies
-  and output events. Binary command arguments also accept lists of integers from
-  0 through 255. The generated tables use `CompactBytes` for the single-key
+- `string`, `boolean`, `number`, and `null` are JSON primitives. `Integer` is an exact signed or unsigned integer within
+  the destination field's range. `Bytes` denotes binary data. Steel maps it to bytevectors
+  and maps null to `json-null`. The generated tables use `CompactBytes` for the single-key
   base64 object and `Integer[]` for numeric arrays.
 - In the generated tables, `Wire<"Name">` refers to `#/definitions/Name` in the
   schema, including any bounds and omission rules. `DecimalKey` is a canonical
   unsigned decimal string. `PaneKey` is a pane key such as `terminal_7`.
   Other SDK examples may also show forms accepted only by readers.
-- `T[]` is a list. `[A, B]` is a positional list of two values. `{field: T}` is a
-  string-keyed hash. `field?` is optional. `Record<string, T>` is a string-keyed hash.
+- `T[]` is an array. `[A, B]` is a positional array of two values. `{field: T}` is a
+  JSON object. `field?` is optional. `Record<string, T>` is a JSON object.
 - `A | B` permits either shape. Quoted strings are literal enum values.
 - `CommandArgs` maps each command name to its payload. `undefined` means a unit
-  command: pass the name as a string. Other commands use `(hash name payload)`.
+  command sent as a string. Other commands use a single-key object mapping
+  name to payload.
 - `CommandReplies` lists every granted success. Rows that specify only
-  `null` acknowledge with `json-null`. Some commands, including `ListClients` and
-  `TestPlugin`, deliver their data later by event. Host errors raise Scheme errors.
-- `EventPayloads` maps event names to payloads. Unit events are strings; other
-  events are single-key hashes, such as `(hash "Timer" 0.0)`.
+  `null` acknowledge with JSON null. Some commands, including `ListClients` and
+  `TestPlugin`, deliver their data later by event. HostReply carries failures in `reply.Err`.
+- `EventPayloads` maps event names to payloads. Unit events are strings. Other
+  events are single-key objects, such as `{"Timer":0.0}`.
 
 These definitions retain the host field names and tuple positions. The Rust wire
 models in `yinz-plugin-types` define commands and events. The exhaustive
 `yinz_plugin_protocol::reply_model` table selects the Rust success model for
 each `CommandType`. Production handlers use that model for granted results,
 including unit acknowledgments.
+
+For `SetTimeout` supply finite nonnegative seconds representable by
+`Duration::try_from_secs_f64`. Zero is valid. A conversion failure at
+dispatch logs an invalid timeout and schedules no Timer, even though the
+command returns a unit acknowledgement. Subscribe first and allow for
+delivery delay. Timer carries elapsed seconds without an ID.
+
+When answering a context menu opening, preserve the configured item's
+`id` to restore its original actions even after relabeling. An absent or
+unknown ID has no configured actions. For a new selectable item supply
+`context` and read it back as `ContextMenuItemSelected.item_context`.
 
 `GetCellPixelSize` reports the acting client's terminal cell width and height in
 pixels, or `null` until a valid report is available. It requires no permission.
@@ -1279,7 +1346,8 @@ with a parse error in `error`. A rejected write raises a command error.
 `GetSessionInventory` returns the bare inventory object. The stock client sends
 `current_server_only: false`, and the host preserves a successful client's flag
 while merging the entries. The host's fallback for a client without session
-request support sets the flag to true. Older replies that omit it decode to false.
+request support sets the flag to true. Use `SwitchSession` for sessions
+on that server when the client lacks this support. Older replies that omit it decode to false.
 `SwitchSessionDestination` forwards the correlated successful client reply with
 its tag. Stock clients use `"Pending"`, `"Ready"` and `"Complete"` for switches.
 A successful client reply carrying an inventory keeps the `{"Inventory": ...}`
@@ -1548,13 +1616,15 @@ All three new-tab openers include both `tab_id` and `pane_id` in object replies.
 Each key can independently be null. A populated pane can be either a Terminal
 or Plugin, depending on the affected pane reported by the loaded layout.
 `OpenCommandPaneInNewTab` can also return bare null before routing.
+An unconfirmed new-tab launch may still take effect. Refresh both tab and
+pane state (TabUpdate and PaneUpdate) and check for the requested result
+before retrying to avoid duplicates.
 
 ## Headless plugins
 
-A plugin without a [pane declaration](PLUGIN_SDK.md#pane-declaration) has no pane.
-Commands that need the calling plugin's own pane are refused with a Scheme error:
-`'<command>' needs the plugin's own pane, but <plugin> declares no pane; add
-(yinz-declare-pane) at the top level of its entry file`. The SDK reference lists them.
+A headless plugin cannot issue commands requiring its own pane. Declare
+`pane` in the [manifest](PLUGIN_RUNNERS.md#manifest) or use a
+[Steel pane declaration](PLUGIN_SDK.md#pane-declaration).
 An ordinary open that completes with a running headless plugin returns
 `{"Plugin": id}`. That ID addresses the running plugin for `MessageToPlugin`.
 Focusing it has no effect, and closing it unloads the plugin. An ordinary
@@ -1571,14 +1641,14 @@ closed, or suppressed behind the new pane until the new pane leaves the slot.
 `ReplacePaneWithExistingPane`, and the `…InPlaceOfPlugin` and `…InPlaceOfPaneId`
 commands, require a target that holds a slot: a tiled, floating, or overlay pane.
 A suppressed or missing target, or one that would be replaced by itself, is
-refused with a Scheme error. Nothing is moved, and a pane spawned for the request
+refused with a host error. Nothing is moved, and a pane spawned for the request
 is closed instead of left running unseen. The commands that open in place of the
 calling plugin fail the same way while the plugin is hidden.
 
 With `close_replaced_pane` false, the `…InPlaceOfPlugin` and `…InPlaceOfPaneId`
 commands *lend* the slot. Every close of the new pane, including an explicit one,
 restores the pane behind it. This includes Ctrl-C on a held command,
-`CloseTerminalPane`, and the user's close-pane key. For example, an `agent_exit`
+`CloseTerminalPane`, and the user's close-pane key. For example, a Steel `agent_exit`
 hook `P` over its agent `A` can run a CI gate `C` in its own slot:
 
 ```scheme

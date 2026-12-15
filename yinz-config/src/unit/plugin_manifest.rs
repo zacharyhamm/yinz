@@ -958,3 +958,122 @@ fn validates_workspace_member_build_example() {
         ManifestProgram::RelativePath("./bin/my-plugin".into())
     );
 }
+
+#[test]
+fn complete_manifest_inventory() {
+    use PaneDeclaration::{Always, None as Headless, Unless};
+    use PermissionType::{PluginData, ReadApplicationState, ReadFiles, RunCommands};
+    let configured = |runner: &str, entrypoint: &str| ManifestLaunch::Configured {
+        runner: runner.into(),
+        entrypoint: entrypoint.into(),
+    };
+    let exec = |program: &str, args: &[&str]| {
+        ManifestLaunch::Exec(ManifestCommand {
+            program: ManifestProgram::RelativePath(program.into()),
+            args: args.iter().map(|s| s.to_string()).collect(),
+        })
+    };
+    let mode = &["--mode", "stdio"];
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs");
+    let mut examples = Vec::new();
+    for path in std::fs::read_dir(&docs)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .chain([docs.join("../assets/skills/yinz-plugins/SKILL.md")])
+    {
+        if path.extension().is_none_or(|s| s != "md") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for fence in text.split("```").skip(1).step_by(2) {
+            if fence
+                .lines()
+                .any(|l| l.trim_start().starts_with("runner \""))
+            {
+                let (lang, body) = fence.split_once('\n').unwrap();
+                assert_eq!(lang, "kdl", "{path:?}");
+                examples.push(body.trim().to_owned());
+            }
+        }
+    }
+    let provider = "runner \"exec\"\ncommand \"./runner\"\nagent-provider \"./provider.json\"";
+    let mut required = vec![provider];
+    for heading in [
+        "Walkthrough manifest",
+        "Configured runner example",
+        "Exec with build example",
+        "Workspace member example",
+    ] {
+        required.push(documentation_example(heading));
+    }
+    examples.sort();
+    required.sort();
+    assert_eq!(examples, required);
+    let clock = include_str!("../../../example-plugins/rust-clock/plugin.kdl");
+    let rustdoc = include_str!("../../../yinz-plugin-sdk/src/lib.rs")
+        .lines()
+        .filter_map(|line| line.strip_prefix("//! "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let worker = rustdoc
+        .split_once("```text\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    for (text, launch, pane, permissions, workers) in [
+        (provider, exec("./runner", &[]), Headless, vec![], vec![]),
+        (
+            documentation_example("Walkthrough manifest"),
+            configured("demo", "a"),
+            Always,
+            vec![],
+            vec![],
+        ),
+        (
+            documentation_example("Configured runner example"),
+            configured("python", "./plugin.py"),
+            Unless {
+                key: "view".into(),
+                value: "headless".into(),
+            },
+            vec![ReadFiles, PluginData],
+            vec!["index", "refresh"],
+        ),
+        (
+            documentation_example("Exec with build example"),
+            exec("./target/release/my-plugin", mode),
+            Always,
+            vec![ReadApplicationState],
+            vec![],
+        ),
+        (
+            documentation_example("Workspace member example"),
+            exec("./bin/my-plugin", mode),
+            Always,
+            vec![],
+            vec![],
+        ),
+        (
+            clock,
+            exec("./rust-clock", &[]),
+            Always,
+            vec![RunCommands],
+            vec![],
+        ),
+        (
+            worker,
+            exec("./hello-yinz", &[]),
+            Headless,
+            vec![],
+            vec!["echo"],
+        ),
+    ] {
+        let manifest = parse_manifest(Path::new("plugin.kdl"), text).unwrap();
+        assert_eq!(manifest.launch, launch);
+        assert_eq!(manifest.pane, pane);
+        assert_eq!(manifest.permissions, permissions);
+        assert_eq!(manifest.workers, workers);
+    }
+}

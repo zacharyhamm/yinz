@@ -1,13 +1,45 @@
 ---
 name: yinz-plugins
-description: Author, check, test, reload, and diagnose Yinz Steel Scheme plugins using bundled SDK documentation and the installed Yinz CLI.
+description: Author, check, test, reload, and diagnose Yinz manifest, Rust and Steel Scheme plugins using bundled SDK documentation and the installed Yinz CLI.
 ---
 
-Use `yinz plugins docs index`, then `docs guide`, `docs sdk`, or `docs testing`.
-These commands return JSON with bundled documentation in `content`; no source
-checkout or internet access is required. Use `yinz plugins dir` and `plugins list`
-to locate source files, then native file reading, search, and editing tools.
-Follow the bundled SDK; plugins use confined `require` imports and the built-in Scheme SDK.
+Read the JSON `content` offline. Start with the guide for selection, build,
+permissions, logs and complete Rust clock files. Use runners for `plugin_runners`
+registration and the no-SDK example, protocol for v1 frames, sdk for Rust
+and Steel, testing for suites and repositories for Git entrypoints.
+
+```sh
+yinz plugins docs index
+yinz plugins docs guide
+yinz plugins docs runners
+yinz plugins docs protocol
+yinz plugins docs sdk
+yinz plugins docs testing
+yinz plugins docs repositories
+yinz plugins dir
+yinz plugins list
+```
+
+## Manifest plugins
+
+Use trusted programs only. Set `runner` to `exec` with a command or a
+configured name with an entrypoint. Declare `pane` for a visible plugin
+and grant only required permissions. Grants are fixed without a prompt.
+Edit directly and use the language's own unit tests. For Rust start with
+`testing::Harness` without a session, then build and stage the clock as
+shown in guide. Static checks run no build. Probe only a built runner
+supporting `describe`, then check live status after scheduling a launch.
+
+```sh
+yinz plugins check ./panel/plugin.kdl --json
+yinz plugins check ./panel/plugin.kdl --handshake
+yinz --session main plugins start file:///absolute/path/panel/plugin.kdl
+yinz --session main plugins stop plugin_10
+```
+
+## Steel Scheme
+
+Use confined `require` imports and the built-in Scheme SDK.
 
 ```sh
 yinz plugins write clock.scm --file clock.scm
@@ -32,11 +64,13 @@ Each replacement must match exactly once unless `replace_all` is explicit.
 The batch is checked and formatted before writing. Missing or ambiguous matches,
 compiler errors, and stale source during checking leave the original intact.
 
-A plugin has a pane only if its entry file has a literal top-level
+A Steel plugin has a pane only if its entry file has a literal top-level
 `(yinz-declare-pane)` or `(yinz-declare-pane-unless "KEY" "VALUE")`. Without one it
 runs headless: no pane, no `render`, and own-pane commands such as `HideSelf` or
 `SetSelectable` fail. `plugins check` prints `pane: always|unless KEY=VALUE|none`
 and warns about these mistakes. Running status reports `pane`.
+
+## Managing either kind
 
 Use `plugins start TARGET` to load a background plugin. Use `plugins reload TARGET`
 to reload an existing identity in place, or `plugins stop TARGET` to unload it.
@@ -45,7 +79,7 @@ configuration with `--configuration-json '{"shared":"true"}'` when needed.
 No Agent plugin is required. `reload --headless` remains a compatibility spelling.
 Reloading a missing target fails with `not loaded; use plugins start`.
 
-Permission requests appear in a host-owned modal. Loading and permission requests
+Steel permission requests appear in a host-owned modal. Loading and permission requests
 preserve pane focus and background placement. Start and reload report scheduling.
 Use `plugins list --running --json` to inspect loading, pending permissions, or
 failure. `plugins log` reports runtime status and labels historical log output.

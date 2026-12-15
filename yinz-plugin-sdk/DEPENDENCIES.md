@@ -5,6 +5,12 @@ Git revision recipe. The [standalone consumer](src/unit/consumer) uses a
 local path with a separate lockfile. The [harness](src/testing.rs) drives
 the same dispatcher and callback queue without starting a session.
 
+The [Rust chapter](../docs/PLUGIN_SDK.md#rust-sdk) pins local revision
+`6445399148ef190892bba6d52a8123bdb9129a84`. From the consumer directory
+`../../..` selects that checkout's SDK. The path builds below verify
+local sources only. Git availability and its lockfile require a separate
+published revision check.
+
 ## Offline checks
 
 Run from the workspace root with stable Rust, rustdoc, cargo-nextest,

@@ -54,6 +54,96 @@ fn success(out: Output) -> Value {
     serde_json::from_slice(&out.stdout).expect("exactly one JSON value")
 }
 #[test]
+fn plugins_docs_navigation_and_skill_commands() {
+    let directory = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| command(directory.path()).args(args).output().unwrap();
+    let index = success(run(&["plugins", "docs"]));
+    assert_eq!(index, success(run(&["plugins", "docs", "index"])));
+    assert_eq!(index["section"], "index");
+    let sections = index["content"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(|l| l.split_once(':').unwrap().0)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sections,
+        [
+            "guide",
+            "runners",
+            "sdk",
+            "protocol",
+            "testing",
+            "repositories"
+        ]
+    );
+    let invalid = run(&["plugins", "docs", "unknown"]);
+    assert!(!invalid.status.success());
+    let help = run(&["plugins", "docs", "--help"]);
+    assert!(help.status.success());
+    for section in sections {
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains(section));
+        assert!(String::from_utf8_lossy(&help.stdout).contains(section));
+        let value = success(run(&["plugins", "docs", section]));
+        assert_eq!(value["section"], section);
+        let content = value["content"].as_str().unwrap();
+        let (source, count) = match section {
+            "runners" => (include_str!("../../docs/PLUGIN_RUNNERS.md"), 4),
+            "sdk" => (include_str!("../../docs/PLUGIN_SDK.md"), 0),
+            "protocol" => (include_str!("../../docs/PLUGIN_PROTOCOL.md"), 0),
+            "testing" => (include_str!("../../docs/PLUGIN_TESTING.md"), 0),
+            "repositories" => (include_str!("../../docs/GIT_PLUGINS.md"), 0),
+            "guide" => (include_str!("../../docs/PLUGINS.md"), 1),
+            _ => unreachable!(),
+        };
+        if section == "guide" {
+            assert!(content.starts_with(source));
+            for link in ["docs runners", "docs sdk", "Rust clock files"] {
+                assert!(content.contains(link));
+            }
+        } else {
+            assert_eq!(content, source);
+        }
+        let mut parsed = 0;
+        for fence in content.split("```kdl\n").skip(1) {
+            let body = fence.split_once("```").unwrap().0;
+            if body
+                .lines()
+                .any(|l| l.trim_start().starts_with("runner \""))
+            {
+                yinz_config::plugin_manifest::parse_manifest(Path::new("plugin.kdl"), body)
+                    .unwrap();
+                parsed += 1;
+            }
+        }
+        assert_eq!(parsed, count, "{section}");
+    }
+
+    let skill = include_str!("../../assets/skills/yinz-plugins/SKILL.md");
+    assert_eq!(
+        run(&["skills", "show", "yinz-plugins"]).stdout,
+        skill.as_bytes()
+    );
+    let mut commands = 0;
+    for line in skill
+        .lines()
+        .filter_map(|line| line.strip_prefix("yinz "))
+        .chain([
+            "plugins reload clock.scm --headless",
+            "plugins write clock.scm --file - --overwrite",
+            "plugins start clock.scm --configuration-json {}",
+        ])
+    {
+        let mut args = line.split_whitespace().collect::<Vec<_>>();
+        args.push("--help");
+        let out = run(&args);
+        assert!(out.status.success(), "{line}: {out:?}");
+        commands += 1;
+    }
+    assert_eq!(commands, 24);
+}
+
+#[test]
 fn plugins_docs_guide_bundles_rust_clock() {
     let dir = tempfile::tempdir().unwrap();
     let response = success(

@@ -1,4 +1,165 @@
-# Steel plugin SDK
+# Plugin SDKs
+
+## Rust SDK
+
+For a working pane, open `yinz plugins docs guide` at [Rust clock](PLUGINS.md#rust-clock).
+The installed guide ends with its manifest, Cargo package, main and unit test.
+The clock is a workspace member. Its build writes to the workspace target,
+so stage the executable beside the manifest after every build. The manifest
+uses `exec` and grants `RunCommands` for the probe. For your own binary,
+see [standalone exec](PLUGIN_RUNNERS.md#exec-with-build-example) in
+`yinz plugins docs runners`. External programs run as the server user.
+
+### Start outside the workspace
+
+Use stable Rust. In a new package with `src/main.rs`, pin the whole Yinz
+checkout so the SDK and its path dependencies agree.
+
+```toml
+[package]
+name = "hello-yinz"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+yinz-plugin-sdk = { git = "https://github.com/zacharyhamm/yinz", rev = "6445399148ef190892bba6d52a8123bdb9129a84" }
+```
+
+This revision identifies local source. Confirm your chosen revision is
+published before distributing a Git dependency. Commit the consumer's
+`Cargo.lock` and build with `cargo build --locked` after initial resolution.
+For offline use with a sibling checkout at the same revision replace the
+dependency with `yinz-plugin-sdk = { path = "../yinz/yinz-plugin-sdk" }`.
+Resolve the path lockfile separately with cached dependencies. The matching
+[standalone consumer](../yinz-plugin-sdk/src/unit/consumer) already has one.
+From the Yinz root run
+`cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer/Cargo.toml`.
+See [offline checks](../yinz-plugin-sdk/DEPENDENCIES.md) for optional features.
+
+```rust
+use yinz_plugin_sdk::{Capabilities, Host, Plugin, run};
+
+struct Hello;
+impl Plugin for Hello {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: true, ..Capabilities::NONE
+    };
+    fn render(&mut self, _: usize, _: usize, host: &mut Host<'_>) -> String {
+        format!("Hello, client {}", host.actor().id)
+    }
+}
+fn main() -> Result<(), yinz_plugin_sdk::Error> { run(Hello) }
+```
+
+Pair this with the standalone manifest, changing the binary name in both
+command and build to `hello-yinz`, removing the mode arguments and omitting
+permissions. Keep `pane`. The SDK owns stdin and stdout. Use `host.log` for
+diagnostics and return a complete frame from `render` (empty clears it).
+
+### Hooks and calls
+
+`run` negotiates v1 and initializes one mutable instance. Advertise only
+implemented optional hooks (render, pipe, palette, web). Read immutable
+initialization data from `host.context()` and the current client and optional
+attachment generation from `host.actor()`. Key shared view state by attachment
+and release it in `retire_client`. Allow delivery and cleanup before `load`.
+Load receives a string map. A normal return marks the plugin loaded even
+with work pending. An initial render request survives until the first Tick.
+Return true from `update` or `pipe`, or call `host.request_render()` for changes.
+
+`host.command(PluginCommand::GetPluginIds)` selects a `TypedReply`.
+`host.get_plugin_ids()?` extracts its model. Choose `call_raw` for a typed
+command with opaque success JSON or `raw_json` for JSON both ways. A denial
+or malformed success consumes the callback. Report it without resending.
+See `yinz plugins docs protocol` for [results](PLUGIN_PROTOCOL.md#typed-synchronous-replies).
+For example, the clock subscribes before RunCommand and checks the later
+RunCommandResult by context. Acknowledgement alone says nothing about exit.
+
+### Deferred work and workers
+
+Move owned data into one-shot callbacks. Share mutable state with
+`Rc<RefCell<_>>` and release borrows before callbacks run. `host.defer`
+queues work on this turn. The SDK snapshots matching waits before ordinary
+delivery and drains live callbacks afterwards in queue order with a fresh
+Host for each original actor. Nothing runs between calls. Reserve context
+key `yinz.sdk.request` and ID prefix `yinz.sdk:`. Only private permission
+completions resolve permission waits. Parent callback errors surface once
+on the next call if it arrives, skipping its hook. `host.cancel(id)` revokes
+a callback and cancels an open picker. Other external work can continue.
+In `unload` use `await_unload` for command, web or timer tasks that must
+delay cleanup. Interruption can cut cleanup short.
+
+Register inert factories in `Plugin::register_workers` before Ready, e.g.
+`workers.register("echo", || Echo)` for an `Echo` implementing `Worker`.
+Match the manifest roster exactly. A nonempty roster enables `workers`, `describe` and `describe-names`.
+Without workers the SDK omits discovery, so use static checks and a live
+launch for the clock. An optional `--handshake` probe requires `describe`. Override `Plugin::pane` for conditional panes. Each child owns
+persistent state in a separate process without load or unload. In
+`Worker::message` return `Job::Complete` or `Job::Pending(id)` with a fresh
+task. Only that task holds the serial queue until completion or cancellation.
+A rejected job logs on this turn and later jobs can run. Subscribe in the
+parent to `CustomMessage` to receive posts back.
+
+### Frames and helper equivalents
+
+Add `features = ["ui"]` to the dependency for `yinz_plugin_sdk::ui`
+(`Text` and `serialize_text_with_coordinates` in the clock). Use
+`features = ["markdown"]` for `ui::markdown` and UI together. Both default
+off. For deferred output override `render_frame`, return `Frame::Ready`
+for a fallback or bind a fresh task with `Frame::Pending` and call
+`finish_frame` in its callback. Until completion the host sees a published
+fallback for that attachment and size or `Unchanged`. Resize supersedes
+pending work except an open picker. Save its selection for a fresh render.
+
+| Steel | Rust |
+|---|---|
+| `yinz-declare-pane` | Manifest `pane` plus `render: true` in `CAPABILITIES` |
+| `yinz-command` | `Host::command` or `Host::raw_json` |
+| `yinz-request-render`, `yinz-log` | `Host::request_render`, `Host::log` |
+| `yinz-sleep`, `yinz-wait-for-permissions` | `Host::sleep` with a Duration, `Host::wait_for_permissions` |
+| `yinz-register-workers` | `Plugin::register_workers` |
+| `yinz-post-worker`, `yinz-post-plugin` | `Host::post_worker`, `Host::post_plugin` |
+| `yinz-wait-for-event` | No general wait helper. Subscribe and match in `update`. |
+| Steel `require`, REPL evaluation, Scheme test macros | No SDK equivalents. Use Rust modules and Cargo tests. |
+
+### Test without a session
+
+Use `cargo test` in a standalone package. This test needs no installed
+runner, terminal or Yinz server.
+
+```rust
+#[test]
+fn delivers_input() -> Result<(), yinz_plugin_sdk::Error> {
+    use yinz_plugin_sdk::{*, testing::{Harness, parent}};
+    struct Keys;
+    impl Plugin for Keys {
+        fn update(&mut self, _: Event, host: &mut Host<'_>) -> bool {
+            host.command(PluginCommand::Write(vec![255])).unwrap();
+            true
+        }
+    }
+    let mut h = Harness::start(Keys, parent())?;
+    h.expect(PluginCommand::Write(vec![255]), TypedReply::Unit(()))?;
+    let actor = Actor { id: 4, generation: None };
+    let result = h.update(actor.clone(), Event::InputReceived)?;
+    assert!(result.render_requested);
+    assert_eq!(h.commands()[0].call.actor, Some(Some(actor)));
+    h.verify()?;
+    Ok(())
+}
+```
+
+Script replies in order. Drive ticks and deliveries explicitly. For sleep,
+advance the frozen clock and deliver Timer. `verify` checks results and
+script consumption. For expected failure inspect `Finished.value` and use
+`verify_script`. This mock does not prove live permission grants. In the
+checkout use `cargo x test -p rust-clock` for the Harness and
+`cargo x integration-test -E 'test(rust_clock_manifest_session)' -j 16`
+for the [real session](PLUGIN_TESTING.md#testing-non-steel-plugins).
+
+## Steel plugin SDK
+
+The remainder of this reference describes Steel Scheme.
 
 Yinz loads `.scm`, `.ss`, and `.sld` entrypoints in a confined Steel interpreter.
 The functions below are available without an import. Use `require` and `provide`

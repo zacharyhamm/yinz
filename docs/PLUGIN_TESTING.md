@@ -1,6 +1,13 @@
-# Scheme plugin tests
+# Plugin tests
 
-Run adjacent tests with the installed Yinz binary:
+See [manifest registration](PLUGIN_RUNNERS.md#runner-walkthrough) in
+`yinz plugins docs runners` and the [Rust clock](PLUGINS.md#rust-clock)
+in `yinz plugins docs guide`. For session-free tests use the [Rust SDK
+Harness](PLUGIN_SDK.md#rust-sdk) in `yinz plugins docs sdk`. See [repository entrypoints](GIT_PLUGINS.md)
+in `yinz plugins docs repositories`. For a local manifest jump to
+[session tests](#testing-non-steel-plugins).
+
+Run adjacent Scheme tests with the installed Yinz binary:
 
 ```sh
 yinz plugins test example

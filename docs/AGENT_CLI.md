@@ -1268,7 +1268,9 @@ recovery also ingest bounded transcript prose to cover message-hook gaps.
 
 For offline hook installation, put an `agent-provider` declaration in
 `plugin.kdl`. This example assumes an existing runner executable named
-`runner` alongside the manifest.
+`runner` alongside the manifest. It is headless, with no workers, optional
+runner capabilities or host grants required. Provider inspection reads the
+JSON without launching the program.
 
 ```kdl
 runner "exec"
