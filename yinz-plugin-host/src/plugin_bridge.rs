@@ -80,6 +80,8 @@ pub enum EventOrPipeMessage {
 }
 
 struct AttachmentCache {
+    // A rejected staged peer cannot render over its private progress.
+    showing_build: bool,
     // A separate pending-pipe recipient for each joining client.
     ticket: u64,
     // Broadcasts before this position exist only in the plugin-wide cache.

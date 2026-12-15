@@ -3334,6 +3334,15 @@ fn joining_key(test: &mut TestBridge, id: PluginId, client: u32, ch: char) {
 
 #[test]
 fn manifest_build_rejected_staged_peer_settles_once() {
+    rejected_staged_peer(false);
+}
+
+#[test]
+fn manifest_build_rejected_staged_peer_replaces_private_progress() {
+    rejected_staged_peer(true);
+}
+
+fn rejected_staged_peer(join_at_ready: bool) {
     capture_history();
     let (_dir, root) = fixture("peer", "pane");
     compiler(&root, "echo built >> builds");
@@ -3345,10 +3354,27 @@ fn manifest_build_rejected_staged_peer_settles_once() {
     let [one, two] = [1, 2].map(ClientId::new);
     test.connect(&[one]);
     let id = queue_build(&mut test, run(&root));
-    // The bridge has not consumed the build result, so two is in the snapshot.
+    let ready = Watched::new((false, false));
+    let barrier = ready.clone();
+    let _probe = source::observe(&root.join("plugin.kdl"), move |_, phase| {
+        if join_at_ready && matches!(phase, source::Phase::Ready(_)) {
+            barrier.lock().0 = true;
+            barrier.wait_until("release primary", rv::default_timeout(), |s| {
+                s.1.then_some(())
+            });
+        }
+    });
+    // Join before build completion or after pane declaration, both before the peer snapshot.
+    if join_at_ready {
+        pump_build(&mut test, false);
+        ready.wait_until("primary Ready", rv::default_timeout(), |s| {
+            s.0.then_some(())
+        });
+    }
     test.bridge.add_client(two).unwrap();
     joining_key(&mut test, id, 2, 'b');
     joining_pipe(&mut test, id, 2, "rejected");
+    ready.lock().1 = true;
     let bus = test.receiver::<PluginInstruction>();
     let deadline = Instant::now() + rv::default_timeout();
     loop {
@@ -3393,6 +3419,20 @@ fn manifest_build_rejected_staged_peer_settles_once() {
     assert!(log.contains("READY_STDERR_SUFFIX"), "{log}");
     assert_eq!(status(&mut test, id).clients, [one]);
     assert!(!calls(&root).contains("Key"));
+    if join_at_ready {
+        let indications = attachment_indications(&test, id);
+        let [progress, failure] = indications.as_slice() else {
+            panic!("expected private progress then failure: {indications:?}");
+        };
+        assert_eq!(progress, &(two, format!("Building plugin_{id}")));
+        assert_eq!(failure.0, two);
+        assert!(failure.1.contains("failed to start"), "{failure:?}");
+        assert!(failure
+            .1
+            .contains(&format!("yinz plugins reload plugin_{id}")));
+        update(&mut test, id);
+        assert!(frames_by_client(&mut test, id).contains(&(one, "size staged edited".into())));
+    }
 }
 
 #[test]
