@@ -1708,6 +1708,66 @@ fn manifest_worker_failure_shows_log_command_before_long_name() {
 }
 
 #[test]
+fn manifest_worker_shutdown_interrupt_during_parent_cleanup() {
+    use discovery::Event::{CleanupAttempt, Finish, Interrupted};
+
+    let logs = description::capture();
+    let (_dir, root) = fixture("workers", r#"workers "first""#);
+    let socket = control(&root);
+    let mut test = TestBridge::new();
+    let (interrupted, interrupt) = mpsc::channel();
+    let (closing, cleanup) = crossbeam::channel::bounded(1);
+    let (release, hold) = crossbeam::channel::bounded(1);
+    let timeout = rv::default_timeout();
+    let _guard = discovery::observe(&root.join("plugin.kdl"), move |_, g, _, event| {
+        match event {
+            Interrupted => interrupted.send(g).unwrap(),
+            // Keep the interrupted callback from unwinding until BeforeClose
+            // clears shared cancellation. Hold the parent short of Workers::stop.
+            Finish(false) => cleanup.recv_timeout(timeout).unwrap(),
+            CleanupAttempt("BeforeClose") => {
+                closing.send(()).unwrap();
+                hold.recv_timeout(timeout).unwrap();
+            },
+            _ => {},
+        }
+    });
+    let id = start(&mut test, run(&root));
+    let cancel = test.bridge.cancel_tokens[&id].clone();
+    let workers = registry(&test);
+    let (g, bytes, stopped) = workers.worker_state("first");
+    post(&workers, "first", "interrupt");
+    assert_eq!(receive(&socket), "active");
+    test.bridge.cancel_all_plugins();
+    assert_eq!(interrupt.recv_timeout(timeout).unwrap(), g);
+    test.bridge.cleanup(Instant::now() + timeout);
+    let report = test.owner().wait(|r| {
+        r.events.iter().any(|e| {
+            matches!(e, rv::Event::Spawn(t, role, _)
+            if role == "worker:first" && r.marked(*t, "departed"))
+        })
+    });
+    assert!(!cancel.load(Ordering::Acquire));
+    assert!(!stopped.load(Ordering::Acquire));
+    assert!(!workers.contains(g));
+    assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    release.send(()).unwrap();
+    workers
+        .joined
+        .wait_until("interrupted worker joined", timeout, |joined| {
+            joined.contains(&g).then_some(())
+        });
+    assert!(!report.has("worker failure logged"));
+    assert!(!logs.lock().unwrap().iter().any(|line| {
+        line.contains(root.to_str().unwrap()) && line.contains("Plugin worker first failed")
+    }));
+    assert!(!test
+        .receiver::<ScreenInstruction>()
+        .try_iter()
+        .any(|(i, _)| matches!(i, ScreenInstruction::PluginNotify { .. })));
+}
+
+#[test]
 fn manifest_worker_terminal_failures_are_local() {
     let logs = description::capture();
     for job in ["init", "crash", "fail", "exit", "busy-exit", "traffic"] {

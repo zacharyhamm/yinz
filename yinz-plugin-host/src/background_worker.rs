@@ -186,9 +186,14 @@ impl Workers {
 
         let finished = Arc::new(AtomicBool::new(false));
         let done = finished.clone();
-        let report = startup
-            .as_ref()
-            .map(|_| (env.senders.clone(), env.plugin_id, env.cancel.clone()));
+        let report = startup.as_ref().map(|_| {
+            (
+                env.senders.clone(),
+                env.plugin_id,
+                env.cancel.clone(),
+                env.cancel_tripped.clone(),
+            )
+        });
         let worker_name = name.clone();
         let identity = env.log_identity();
         #[cfg(test)]
@@ -213,6 +218,8 @@ impl Workers {
                 #[cfg(test)]
                 let _scope =
                     crate::reply_verifier::enter(producer, format!("worker:{worker_name}"));
+                #[cfg(test)]
+                let _departure = crate::reply_verifier::Departure;
                 let run = crate::plugin_process::workers::run(
                     &worker_name,
                     spec,
@@ -234,17 +241,22 @@ impl Workers {
                         let _ = sender.send(Err(error));
                         return;
                     }
-                    if let Some((_, _, cancel)) = &report {
+                    if let Some((_, _, cancel, tripped)) = &report {
                         // run has dropped the runtime, reservations and pause receipts.
                         done.store(true, Ordering::Release);
-                        if worker_cancel.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                        // Parent cleanup can clear the shared token after the
+                        // worker has already latched a host interruption.
+                        if worker_cancel.load(Ordering::Acquire)
+                            || cancel.load(Ordering::Acquire)
+                            || tripped.load(Ordering::Acquire)
+                        {
                             return;
                         }
                     }
                     for line in format!("{error:#}").lines() {
                         log::error!("{identity} {line}");
                     }
-                    if let Some((senders, plugin_id, _)) = report {
+                    if let Some((senders, plugin_id, ..)) = report {
                         let text = format!(
                             "Worker failed.\nyinz plugins log plugin_{plugin_id}\n{worker_name:?}"
                         );

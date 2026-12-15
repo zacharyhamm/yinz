@@ -1260,22 +1260,22 @@ correspond to `background_worker::Message` handling in
 
 | Operation | Request fields | Delivery | Replaces | Status |
 |---|---|---|---|---|
-| `message` | name, payload; acting client of the posting call | Queued by the host; started only when the worker is not busy | `yinz-worker-message` (`Message::Job`) | **Decision** |
-| `event` | event; acting client | Only after the host's attachment-ownership and event permission checks. Claimed host replies and the worker's own `Timer` events reach it this way, as replies reach the parent through `update`. | `yinz-worker-event` (`Message::Event`) | **Decision** |
-| `tick` | none | Addressed to the worker's own generation; settles its deferred work | `Operation::Tick` (`Message::Tick`) | **Decision** |
-| `permission-result` | permission-request id, outcome | The completion of a request this worker made, routed to it by the shared permission coordinator | `Operation::PermissionResult` (`Message::Permission`) | **Decision** |
+| `Message` | name, payload; acting client of the posting call | Queued by the host; started only when the worker is not busy | `yinz-worker-message` (`Message::Job`) | **Decision** |
+| `Event` | event; acting client | Only after the host's attachment-ownership and event permission checks. Claimed host replies and the worker's own `Timer` events reach it this way, as replies reach the parent through `update`. | `yinz-worker-event` (`Message::Event`) | **Decision** |
+| `Tick` | none | Addressed to the worker's own generation; settles its deferred work | `Operation::Tick` (`Message::Tick`) | **Decision** |
+| `PermissionResult` | permission-request id, outcome | The completion of a request this worker made, routed to it by the shared permission coordinator | `Operation::PermissionResult` (`Message::Permission`) | **Decision** |
 
-**Decision**: a worker's timers arrive as `event` (`Timer`) calls tagged with the
-worker's generation. A `tick` sent to the parent is never broadcast to workers.
+**Decision**: a worker's timers arrive as `Event` (`Timer`) calls tagged with the
+worker's generation. A `Tick` sent to the parent is never broadcast to workers.
 *Today* no host path sends a worker-generation tick: the initial-load tick and
 the permission wake-up carry the parent generation, and worker permission
 completions arrive as `Message::Permission`, not through a tick. The host
-routes a `tick` addressed to a worker generation to that worker only, and a
+routes a `Tick` addressed to a worker generation to that worker only, and a
 worker-role runner must accept it. v1 defines no trigger for one (Open under
 [Deferred rendering](#deferred-rendering)).
 
 **Decision**: every worker-role result carries `busy`. After each result the
-host starts the next queued `message` only when the worker reports not busy.
+host starts the next queued `Message` only when the worker reports not busy.
 
 *Today* the Steel child captures the SDK's active-job binding before guest
 definitions can shadow it. It reads that same slot when projecting each
@@ -1284,9 +1284,11 @@ deferred can remain pending. Generic SDK callers can still invoke
 `yinz-worker-ready`. The live queue uses the initial busy state returned by Initialize
 and subsequent callbacks without a readiness call or extra poll.
 
-`WorkerMessage` delivers the job name and payload to the bound handler.
-`WorkerEvent` uses the same typed byte decoding as `Update` and dispatches
-through the worker SDK alone. After the host processes both captures, a job
+Public v1 uses `Message` for the job name and payload and `Event` for a
+worker event. The private Steel operations are `WorkerMessage` and
+`WorkerEvent`, respectively. Steel delivers the job to the bound handler
+and decodes event bytes as in `Update` before dispatching through the
+worker SDK alone. After the host processes both captures, a job
 settling on an event, tick or private answer releases its reservation and
 starts the next queued job on that turn (Q4). Ordinary permission events
 cannot consume private answers. Pause waits for the queue to drain.
@@ -2446,9 +2448,9 @@ owning issue.
 | `yinz-worker-names` | `steel/workers.rs` | `DescribeNames` for Steel and optional `DescribeNames` confirmation for manifests | #607, #420 | **Implemented** for Steel and manifest runners |
 | `yinz-pane-declared?` | `steel/workers.rs` | `Describe` for Steel and manifest `pane` for other runners | #607, #402 | **Implemented** for private Steel |
 | `yinz-worker-bind` | Steel SDK | Worker-role Initialize | #393 | **Implemented** for Steel and manifest runners |
-| `yinz-worker-event` | Steel SDK | `WorkerEvent` | #393 | **Implemented** for Steel and manifest runners |
+| `yinz-worker-event` | Steel SDK | Public v1 `Event`, private Steel `WorkerEvent` | #393 | **Implemented** for Steel and manifest runners |
 | `yinz-worker-ready` | Steel SDK | `busy` on the callback result | #393 | **Implemented** for Steel and manifest runners |
-| `yinz-worker-message` | Steel SDK | `WorkerMessage` | #393 | **Implemented** for Steel and manifest runners |
+| `yinz-worker-message` | Steel SDK | Public v1 `Message`, private Steel `WorkerMessage` | #393 | **Implemented** for Steel and manifest runners |
 | `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
 | Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Only Eval remains behind `eval`. Value and Invoke are internal | #397, #401 | **Decision** |
 | Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Handled inside the worker without callback messages | #396 | **Decision** |

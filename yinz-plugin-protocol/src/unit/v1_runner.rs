@@ -711,6 +711,9 @@ fn manifest(
                     call.actor.as_ref().unwrap().id
                 )?;
                 match message.name.as_str() {
+                    "interrupt" => {
+                        gate("active")?;
+                    },
                     "crash" => return Ok(()),
                     "fail" => failure = true,
                     "reject" => rejection = true,
