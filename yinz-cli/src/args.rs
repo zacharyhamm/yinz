@@ -1549,7 +1549,10 @@ pub enum Sessions {
     /// A configured overlay requires a pane declaration and can return an existing slot's ID.
     /// A Git plugin's ID can arrive while it is still loading.
     ///
-    /// An ordinary open that starts a headless plugin prints a "runs headless" line before the ID.
+    /// An ordinary open prints a "runs headless" line before the ID if the plugin is already
+    /// known to be headless. A queued manifest build can return only the ID before compilation
+    /// finishes. No headless notice follows. Check yinz plugins list --running --json for the
+    /// eventual pane and latest_error fields.
     #[clap(visible_alias = "p")]
     Plugin {
         /// Plugin URL, can either start with file: or yinz:
@@ -2516,7 +2519,10 @@ pub enum CliAction {
     /// A configured overlay requires a pane declaration and can return an existing slot's ID.
     /// A Git plugin's ID can arrive while it is still loading.
     ///
-    /// An ordinary open that starts a headless plugin prints a "runs headless" line before the ID.
+    /// An ordinary open prints a "runs headless" line before the ID if the plugin is already
+    /// known to be headless. A queued manifest build can return only the ID before compilation
+    /// finishes. No headless notice follows. Check yinz plugins list --running --json for the
+    /// eventual pane and latest_error fields.
     LaunchOrFocusPlugin {
         #[clap(short, long, value_parser)]
         floating: bool,
@@ -2548,7 +2554,10 @@ pub enum CliAction {
     /// A configured overlay requires a pane declaration and can return an existing slot's ID.
     /// A Git plugin's ID can arrive while it is still loading.
     ///
-    /// An ordinary open that starts a headless plugin prints a "runs headless" line before the ID.
+    /// An ordinary open prints a "runs headless" line before the ID if the plugin is already
+    /// known to be headless. A queued manifest build can return only the ID before compilation
+    /// finishes. No headless notice follows. Check yinz plugins list --running --json for the
+    /// eventual pane and latest_error fields.
     LaunchPlugin {
         #[clap(short, long, value_parser)]
         floating: bool,

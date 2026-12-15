@@ -191,6 +191,17 @@ fn plugins_docs_guide_distinguishes_manifest_and_steel() {
             && row.contains("directed CLI pipe reports an error")
     }));
 
+    let (_, status) = guide.split_once("## Read runtime status").unwrap();
+    let status = status.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in [
+        "save A's absolute manifest path",
+        "B's `location` and a cleared `latest_error`",
+        "The ID now selects B's log",
+        "yinz plugins log /absolute/path/to/A/plugin.kdl",
+    ] {
+        assert!(status.contains(phrase), "missing {phrase}");
+    }
+
     let (_, permissions) = guide.split_once("## Answer a permission request").unwrap();
     let (manifest, steel) = permissions.split_once("### Steel plugins").unwrap();
     assert!(manifest.contains("without a dialog"));

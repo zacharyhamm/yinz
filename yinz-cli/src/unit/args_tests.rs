@@ -658,6 +658,30 @@ fn native_terminal_remote_takes_a_dash_leading_session_after_double_dash() {
 }
 
 #[test]
+fn plugin_launch_help_explains_early_build_acknowledgement() {
+    for args in [
+        vec!["yinz", "plugin", "--help"],
+        vec!["yinz", "action", "launch-plugin", "--help"],
+        vec!["yinz", "action", "launch-or-focus-plugin", "--help"],
+    ] {
+        let help = try_parse_cli(&args).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = help
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in [
+            r#"An ordinary open prints a "runs headless" line before the ID if the plugin is already known to be headless."#,
+            "A queued manifest build can return only the ID before compilation finishes. No headless notice follows.",
+            "Check yinz plugins list --running --json for the eventual pane and latest_error fields.",
+        ] {
+            assert!(text.contains(phrase), "{args:?} missing {phrase} in {text}");
+        }
+    }
+}
+
+#[test]
 fn help_preserves_the_existing_cli() {
     for (args, expected) in [
         (

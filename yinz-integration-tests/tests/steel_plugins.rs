@@ -2246,10 +2246,21 @@ fn manifest_build_session_retarget_log_and_recovery() {
     assert!(!progress.contains("attempted-output"));
     fs::write(second.join("release"), "").unwrap();
     session.wait_until("successful retry", |s| s.contains("size SECOND;"));
+    let replacement = wait_for_plugin_state(&session, &second, PluginState::Running);
+    assert_eq!(replacement.id, id);
+    assert!(replacement.location.contains("second/plugin.kdl"));
+    assert!(replacement.latest_error.is_none());
+    let history = cli(&["log", first.join("plugin.kdl").to_str().unwrap()]);
+    let current_log = cli(&["log", &target]);
+    let outcome = "succeeded, starting replacement";
     assert!(
-        wait_for_plugin_state(&session, &second, PluginState::Running)
-            .latest_error
-            .is_none()
+        history["output"].as_str().unwrap().contains(outcome),
+        "{history}"
+    );
+    let output = current_log["output"].as_str().unwrap();
+    assert!(
+        output.contains("attempted-output") && !output.contains(outcome),
+        "{current_log}"
     );
     session.quit();
 }

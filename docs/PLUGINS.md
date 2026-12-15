@@ -440,14 +440,21 @@ yinz plugins log my-tools --configuration-json '{"shared":"true"}'
 yinz plugins log plugin_10
 ```
 
-During reload, `yinz plugins log plugin_N` shows a numbered build when
-queued and its outcome after validation. The old plugin can stay `running`
+Before changing an alias or symlink from A to B, save A's absolute manifest
+path from `location` in `yinz plugins list --running --json`. During reload,
+`yinz plugins log plugin_N` shows the numbered build in A's log when queued.
+The host records the outcome there after validation. The old plugin can stay `running`
 throughout compilation. On retry, `yinz plugins list --running --json`
 labels the previous error in `latest_error` while the build is pending.
 Success clears that error. A new failure replaces it.
 
-A failed build keeps the old instance serving on reload. If the selection moved
-from A to B, the plugin ID still shows A's log. Follow the command in the
+After a successful switch, confirm that the same ID is `running` with B's
+`location` and a cleared `latest_error`. The ID now selects B's log.
+To see the numbered build progress and outcome, use the saved path with
+`yinz plugins log /absolute/path/to/A/plugin.kdl`.
+
+A failed build keeps the old instance serving on reload. The plugin ID
+still shows A's log. Follow the command in the
 error to see B's bounded compiler output, fix the problem and retry by ID.
 Use the configuration that matches your instance if the name is ambiguous.
 A session returns the selected instance's recorded location. Use its ID
