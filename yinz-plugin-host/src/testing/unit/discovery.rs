@@ -183,7 +183,7 @@ fn adjacent_steel_classifies_the_complete_integration_stem() {
     };
     fs::write(&entry, "").unwrap();
     fs::write(&short, "").unwrap();
-    assert_eq!(suites(Integration), [short.clone()]);
+    assert_eq!(suites(Integration), std::slice::from_ref(&short));
 
     fs::write(&long, "").unwrap();
     for kind in [Integration, All] {
