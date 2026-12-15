@@ -210,7 +210,7 @@ pub fn check(
     let mut report = PluginCheckReport::default();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let result = (|| -> Result<Option<Launch>> {
-        let (file, pending) =
+        let (file, inspection) =
             inspect_manifest(&selection.selected, pin, source, true, |manifest, lines| {
                 report = declarations(manifest, lines)
             })
@@ -221,6 +221,7 @@ pub fn check(
         );
         let root = file.manifest_dir;
         let manifest = file.manifest;
+        let pending = inspection.pending;
         if pending {
             report
                 .warnings
@@ -249,9 +250,8 @@ pub fn check(
             },
             _ => {},
         }
-        if let Some(provider) = &manifest.agent_provider {
-            check_provider(&root.join(provider))
-                .with_context(|| format!("agent-provider {provider}"))?;
+        if let Some((provider, bytes)) = inspection.provider {
+            check_provider(&bytes).with_context(|| format!("agent-provider {provider}"))?;
         }
         Ok((!pending).then_some(Launch { manifest, root }))
     })();
@@ -281,25 +281,9 @@ pub fn program(command: &ManifestCommand) -> &str {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn check_provider(path: &Path) -> Result<()> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .context("open provider")?;
-    anyhow::ensure!(
-        file.metadata().context("inspect provider")?.is_file(),
-        "expected a regular file"
-    );
-    let mut bytes = Vec::new();
-    let limit = crate::limits::MAX_SOURCE_BYTES;
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .context("read provider")?;
-    anyhow::ensure!(bytes.len() <= limit, "provider exceeds {limit} bytes");
+fn check_provider(bytes: &[u8]) -> Result<()> {
     let provider: yinz_types::agent::provider::AgentProvider =
-        serde_json::from_slice(&bytes).context("decode provider JSON")?;
+        serde_json::from_slice(bytes).context("decode provider JSON")?;
     provider.validate().map_err(anyhow::Error::msg)
 }
 

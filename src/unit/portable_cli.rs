@@ -2960,6 +2960,42 @@ build "./build""#,
     }
 
     #[test]
+    fn manifest_cli_provider_file_limit_before_handshake() {
+        let dir = fixture();
+        let root = dir.path();
+        let folder = root.join("plugins/demo");
+        fs::write(
+            folder.join("plugin.kdl"),
+            "runner \"custom\"\nentrypoint \"entry\"\nagent-provider \"provider.json\"",
+        )
+        .unwrap();
+        let probe = || {
+            cli(root, &["check", "demo", "--handshake", "--json"])
+                .output()
+                .unwrap()
+        };
+        let mut json = br#"{"kind":"demo","executable":"test"}"#.to_vec();
+        json.resize(65_537, b' ');
+        fs::write(folder.join("provider.json"), &json).unwrap();
+        let out = probe();
+        assert!(!out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let error = report["diagnostics"][0].as_str().unwrap();
+        assert!(
+            error.contains("provider.json") && error.contains("exceeds 65536 bytes"),
+            "{error}"
+        );
+        assert!(!root.join("started").exists());
+
+        fs::write(folder.join("provider.json"), &json[..65_536]).unwrap();
+        success(cli(root, &["check", "demo", "--json"]).output().unwrap());
+        assert!(!root.join("started").exists());
+        success(probe());
+        assert!(root.join("started").exists());
+        observed(&folder);
+    }
+
+    #[test]
     fn manifest_cli_handshake() {
         let dir = fixture();
         let root = dir.path();

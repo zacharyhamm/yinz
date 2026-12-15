@@ -119,6 +119,48 @@ fn manifest_check_paths_provider_and_lines() {
 }
 
 #[test]
+fn manifest_check_inline_provider_file_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let dir = repo.join("demo");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("plugin.kdl");
+    fs::write(&file, "invalid disk manifest").unwrap();
+    let selection = ManifestSelection::new(file).unwrap();
+    let source = "runner \"exec\"\ncommand \"true\"\nagent-provider \"../provider.json\"";
+    let inspect = || {
+        check(
+            &selection,
+            Some(repo),
+            Some(source),
+            &Default::default(),
+            None,
+        )
+    };
+    let mut json = br#"{"kind":"demo","executable":"test"}"#.to_vec();
+    json.resize(65_536, b' ');
+    fs::write(repo.join("provider.json"), &json).unwrap();
+    let (report, launch) = inspect();
+    assert!(
+        report.diagnostics.is_empty() && launch.is_some(),
+        "{report:?}"
+    );
+
+    json.push(b' ');
+    fs::write(repo.join("provider.json"), json).unwrap();
+    let (report, launch) = inspect();
+    assert!(launch.is_none());
+    assert!(
+        report.diagnostics[0].contains("../provider.json"),
+        "{report:?}"
+    );
+    assert!(
+        report.diagnostics[0].contains("exceeds 65536 bytes"),
+        "{report:?}"
+    );
+}
+
+#[test]
 fn manifest_check_command_search() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

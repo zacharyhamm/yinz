@@ -231,34 +231,43 @@ pub fn read_agent_provider(
         true,
         |_, _| {},
         |binding, validation| {
-            let (declaration, expected) = validation
-                .provider
-                .ok_or(Cause::Invalid("manifest has no agent-provider declaration"))?;
-            let name = declaration.spelling();
-            let bytes = reader::read_provider(binding.parent(), name, expected)
-                .map_err(|error| Cause::Declaration(format!("{declaration}: {error}")))?;
-            Ok((name.to_owned(), bytes))
+            validation
+                .read_provider(binding)?
+                .ok_or(Cause::Invalid("manifest has no agent-provider declaration"))
         },
     )
     .map(|(_, provider)| provider)
 }
 
+/// Results of path validation. Declaration-only inspection leaves both fields empty.
+pub struct ManifestInspection {
+    /// A missing launch file explained by a declared build.
+    pub pending: bool,
+    /// Original relative name and bounded bytes from the validated provider.
+    pub provider: Option<(String, Vec<u8>)>,
+}
+
 /// Observe declarations before any path refusal. A supplied source replaces only
-/// the disk read. The returned flag identifies a proven provisional launch output.
+/// the disk manifest read. Path validation also reads any declared provider.
 pub fn inspect_manifest(
     selected: &Path,
     pinned_root: Option<&Path>,
     source: Option<&str>,
     validate_paths: bool,
     parsed: impl FnOnce(&PluginManifest, super::DeclarationLines),
-) -> Result<(ManifestFile, bool), ManifestFileError> {
+) -> Result<(ManifestFile, ManifestInspection), ManifestFileError> {
     read_selection(
         selected,
         pinned_root,
         source,
         validate_paths,
         parsed,
-        |_, validation| Ok(validation.pending),
+        |binding, validation| {
+            Ok(ManifestInspection {
+                pending: validation.pending,
+                provider: validation.read_provider(binding)?,
+            })
+        },
     )
 }
 
@@ -266,6 +275,18 @@ pub fn inspect_manifest(
 struct Validation<'a> {
     pending: bool,
     provider: Option<(Declaration<'a>, NativePathMetadata)>,
+}
+
+impl Validation<'_> {
+    fn read_provider(self, binding: &Binding<'_>) -> Result<Option<(String, Vec<u8>)>, Cause> {
+        let Some((declaration, expected)) = self.provider else {
+            return Ok(None);
+        };
+        let name = declaration.spelling();
+        let bytes = reader::read_provider(binding.parent(), name, expected)
+            .map_err(|error| Cause::Declaration(format!("{declaration}: {error}")))?;
+        Ok(Some((name.to_owned(), bytes)))
+    }
 }
 
 fn read_selection<T>(
