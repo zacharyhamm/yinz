@@ -168,6 +168,37 @@ fn disposable_config_copies_only_the_selected_runner() {
 }
 
 #[test]
+fn adjacent_steel_classifies_the_complete_integration_stem() {
+    use PluginTestKind::{All, Integration, Unit};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let entry = root.join("demo.integration.scm");
+    let short = root.join("demo.integration.test.scm");
+    let long = root.join("demo.integration.integration.test.scm");
+    let suites = |kind| {
+        let mut files = Vec::new();
+        discover(&entry, root, kind, &mut files).unwrap();
+        files
+    };
+    fs::write(&entry, "").unwrap();
+    fs::write(&short, "").unwrap();
+    assert_eq!(suites(Integration), [short.clone()]);
+
+    fs::write(&long, "").unwrap();
+    for kind in [Integration, All] {
+        assert_eq!(suites(kind), [short.clone(), long.clone()]);
+    }
+    assert!(suites(Unit).is_empty());
+
+    fs::remove_file(&short).unwrap();
+    symlink("missing", &short).unwrap();
+    assert!(suites(Unit).is_empty());
+    let error = discover(&entry, root, Integration, &mut vec![]).unwrap_err();
+    assert!(error.to_string().contains("refuses symlinks"), "{error}");
+}
+
+#[test]
 fn adjacent_steel_checks_only_selected_links() {
     use PluginTestKind::{All, Integration, Unit};
     for (kind, selected, excluded, other) in [

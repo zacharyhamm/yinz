@@ -164,17 +164,9 @@ impl TestRunners<'_> {
                 ));
                 return Ok(report);
             }
-            let kind = if path
-                .file_stem()
-                .is_some_and(|stem| stem.to_string_lossy().ends_with(".integration.test"))
-            {
-                PluginTestKind::Integration
-            } else {
-                PluginTestKind::Unit
-            };
-            if options.kind != PluginTestKind::All && options.kind != kind {
+            let Some(kind) = selected_suite_kind(&path, options.kind) else {
                 continue;
-            }
+            };
             let mut request = Request {
                 path: path.clone(),
                 root: root.clone(),
@@ -306,6 +298,18 @@ fn failed(name: String, kind: PluginTestKind, error: anyhow::Error) -> PluginTes
     }
 }
 
+fn selected_suite_kind(path: &Path, requested: PluginTestKind) -> Option<PluginTestKind> {
+    let kind = if path
+        .file_stem()
+        .is_some_and(|stem| stem.to_string_lossy().ends_with(".integration.test"))
+    {
+        PluginTestKind::Integration
+    } else {
+        PluginTestKind::Unit
+    };
+    (requested == PluginTestKind::All || requested == kind).then_some(kind)
+}
+
 fn discover(path: &Path, root: &Path, kind: PluginTestKind, out: &mut Vec<PathBuf>) -> Result<()> {
     if out.len() >= 1000 {
         bail!("test selection exceeds 1000 files");
@@ -335,13 +339,12 @@ fn discover(path: &Path, root: &Path, kind: PluginTestKind, out: &mut Vec<PathBu
             .extension()
             .context("plugin extension")?
             .to_string_lossy();
-        let suffixes: &[&str] = match kind {
-            PluginTestKind::Unit => &["test"],
-            PluginTestKind::Integration => &["integration.test"],
-            PluginTestKind::All => &["test", "integration.test"],
-        };
-        for suffix in suffixes {
+        // The entry stem itself can end in .integration.
+        for suffix in ["test", "integration.test"] {
             let adjacent = path.with_file_name(format!("{stem}.{suffix}.{extension}"));
+            if selected_suite_kind(&adjacent, kind).is_none() {
+                continue;
+            }
             if adjacent.is_symlink() {
                 bail!("test discovery refuses symlinks: {}", adjacent.display());
             }
