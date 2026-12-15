@@ -1653,10 +1653,27 @@ keybinds {{
         session.send_stdin(b"a");
         first.wait_for_stdin("initial focus", |b| b.contains(&b'a'));
         session.send_stdin(b"\x04");
+        let mut pending = wait_for_plugin_state(&session, &root, PluginState::Loading);
+        if !message {
+            let target = format!("plugin_{}", pending.id);
+            session.wait_until("queued keyboard launch and cancellation command", |s| {
+                s.contains(&format!("Build queued for {target}"))
+                    && s.contains(&format!("yinz plugins stop {target}"))
+            });
+            if !remove_target {
+                manifest_command(&session, &["plugins", "stop", &target]);
+                session.wait_until("cancelled build leaves both terminals intact", |s| {
+                    !s.contains("Build queued") && s.contains("ORIGINAL") && s.contains("SURVIVOR")
+                });
+                assert!(!first.is_exited());
+                session.send_stdin(b"\x04");
+                pending = wait_for_plugin_state(&session, &root, PluginState::Loading);
+                assert_ne!(target, format!("plugin_{}", pending.id));
+            }
+        }
         session.send_stdin(b"\x05");
         session.send_stdin(b"b");
         second.wait_for_stdin("changed focus during build", |b| b.contains(&b'b'));
-        let pending = wait_for_plugin_state(&session, &root, PluginState::Loading);
         if remove_target {
             first.exit(Some(0));
             session.wait_until("original target closed", |s| {

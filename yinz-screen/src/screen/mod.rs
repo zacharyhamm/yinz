@@ -606,6 +606,7 @@ struct NotificationController {
     notification_history: Vec<NotificationRecord>,
     notification_return_panes: HashMap<ClientId, PaneId>,
     notification_return_retry_until: HashMap<ClientId, Instant>,
+    build_notices: HashMap<ClientId, (PluginId, Instant)>,
     notification_policy: notification_policy::NotificationPolicy,
     /// Toasts committed before any client was ever connected, in arrival order: the session's
     /// first layout can raise one while its first client is still being registered. They are
@@ -1060,6 +1061,11 @@ impl Screen {
             .notification_return_retry_until
             .values()
             .any(|until| now < *until)
+            || self
+                .notices
+                .build_notices
+                .values()
+                .any(|(_, until)| now < *until)
             || !self.core.animating_plugin_loads.is_empty()
             || self
                 .core
@@ -1499,6 +1505,7 @@ impl Screen {
                 notification_history: vec![],
                 notification_return_panes: HashMap::new(),
                 notification_return_retry_until: HashMap::new(),
+                build_notices: HashMap::new(),
                 notification_policy: Default::default(),
                 toasts_before_first_client: Some(vec![]),
                 notification_browsers: HashMap::new(),

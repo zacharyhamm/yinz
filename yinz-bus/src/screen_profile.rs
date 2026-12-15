@@ -257,6 +257,7 @@ impl ScreenInstruction {
             | I::OverrideLayoutComplete(..)
             | I::PluginPaneless { .. }
             | I::PluginResolving { .. }
+            | I::PluginBuildQueued(..)
             | I::PluginFailed(..)
             | I::PluginRecovered(..)
             | I::PluginUnloaded(..)

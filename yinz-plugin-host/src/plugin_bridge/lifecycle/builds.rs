@@ -414,6 +414,16 @@ impl PluginBridge {
         if !matches!(selection.config.location, RunPluginLocation::Git(_)) {
             self.acknowledge(&attempt);
         }
+        // Git may have answered the launch long before build admission.
+        if let Purpose::Initial(_) = attempt.purpose
+            && let Some(load) = attempt.load
+            && let Some(client) = self.panes.lock().unwrap().build_client(attempt.id, load)
+        {
+            self.senders
+                .send_to_screen(ScreenInstruction::PluginBuildQueued(attempt.id, client))
+                .context("show queued plugin build")
+                .non_fatal();
+        }
         // Order by admission, not Git request time. A late resolution must
         // never sort ahead of an already running build or reuse its notification.
         self.builds.next += 1;

@@ -599,6 +599,7 @@ pub enum ScreenInstruction {
         run: Box<RunPluginOrAlias>,
         completion: Option<NotificationEnd>,
     },
+    PluginBuildQueued(PluginId, ClientId),
     /// The plugin's load failed, or it crashed, and it has no pane to show the failure in: it is
     /// not running, though it can be reloaded. A launch of the same plugin starts another.
     PluginFailed(PluginId),

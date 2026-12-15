@@ -53,9 +53,9 @@ pub(super) fn build_diagnostic(path: &std::path::Path, target: &str, reason: &st
     diagnostic
 }
 
-fn status_error(error: &str) -> String {
+fn status_error(error: &str, limit: usize) -> String {
     const ELISION: &str = " … [elided] … ";
-    if error.len() <= MAX_STATUS_ERROR_BYTES {
+    if error.len() <= limit {
         return error.to_owned();
     }
 
@@ -64,7 +64,7 @@ fn status_error(error: &str) -> String {
     let cause = error
         .rsplit_once("\n\nStack backtrace:")
         .map_or(error, |(cause, _)| cause);
-    let budget = MAX_STATUS_ERROR_BYTES - ELISION.len();
+    let budget = limit - ELISION.len();
     if cause.len() <= budget {
         return format!("{cause}{ELISION}");
     }
@@ -475,7 +475,7 @@ impl PluginBridge {
                     })
                     .unwrap_or_else(|| "configured application initialization failed".into())
             } else {
-                status_error(error)
+                status_error(error, MAX_STATUS_ERROR_BYTES)
             }
         });
         // Attachment errors are recoverable only while another instance serves.
@@ -494,6 +494,38 @@ impl PluginBridge {
         let (background, pane) = {
             let panes = self.panes.lock().unwrap();
             (panes.background(id), panes.presence(id))
+        };
+        let build_error = self.builds.errors.get(&id).map(|error| {
+            if self.builds.reload_build_pending(id) {
+                let progress = format!(
+                    "Reload build pending. See yinz plugins log plugin_{id}. Previous error"
+                );
+                // Never clip a quoted lookup command in the historical diagnostic.
+                return if progress.len() + 2 + error.len() <= MAX_STATUS_ERROR_BYTES {
+                    format!("{progress}: {error}")
+                } else {
+                    format!("{progress} omitted.")
+                };
+            }
+            error.clone()
+        });
+        // A crash can leave another copy serving. Keep the failure state above,
+        // but reserve the complete attempted-source command before clipping the
+        // crash summary. Full crash details remain in the live source's log.
+        let latest_error = match (latest_error, build_error) {
+            (Some(crash), Some(mut build))
+                if !self.builds.attach_errors.contains(&id) && !self.web.is_target(id) =>
+            {
+                let label = format!("\nInstance failure (yinz plugins log plugin_{id}): ");
+                if let Some(room) = MAX_STATUS_ERROR_BYTES.checked_sub(build.len() + label.len())
+                    && room >= 64
+                {
+                    build.push_str(&label);
+                    build.push_str(&status_error(&crash, room));
+                }
+                Some(build)
+            },
+            (error, build) => error.or(build),
         };
         PluginStatus {
             runner_name,
@@ -517,23 +549,7 @@ impl PluginBridge {
                 .filter(|pending| pending.contains_plugin(id))
                 .flat_map(|pending| pending.permissions.iter().copied())
                 .collect(),
-            latest_error: latest_error.or_else(|| {
-                let error = self.builds.errors.get(&id)?;
-                if self.builds.reload_build_pending(id) {
-                    let progress = format!(
-                        "Reload build pending. See yinz plugins log plugin_{id}. Previous error"
-                    );
-                    // Never clip a quoted lookup command in the historical diagnostic.
-                    return Some(
-                        if progress.len() + 2 + error.len() <= MAX_STATUS_ERROR_BYTES {
-                            format!("{progress}: {error}")
-                        } else {
-                            format!("{progress} omitted.")
-                        },
-                    );
-                }
-                Some(status_error(error))
-            }),
+            latest_error,
             pane,
         }
     }

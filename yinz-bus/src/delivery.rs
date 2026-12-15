@@ -196,6 +196,7 @@ impl ScreenInstruction {
             | Self::AddPlugin(..)
             | Self::PluginPaneless { .. }
             | Self::PluginResolving { .. }
+            | Self::PluginBuildQueued(..)
             | Self::PluginFailed(..)
             | Self::PluginRecovered(..)
             | Self::PluginUnloaded(..)

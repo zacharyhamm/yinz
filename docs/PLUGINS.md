@@ -278,6 +278,10 @@ that queues a manifest build returns only `plugin_N` before compilation
 finishes, even for a local headless plugin. Git resolution can also return
 the ID early. No headless note follows an early acknowledgement.
 
+A foreground build briefly shows the initiating client its ID and a stop
+command. For example, run `yinz plugins stop plugin_10` to cancel that launch
+before placement. Each explicit `LaunchPlugin` can queue a separate build.
+
 Find that ID in `yinz plugins list --running --json`. While `pane` is
 `null`, the declaration is pending. A running plugin with `pane: false`
 is headless. If the state is `failed`, read `latest_error` and check
@@ -454,7 +458,9 @@ To see the numbered build progress and outcome, use the saved path with
 `yinz plugins log /absolute/path/to/A/plugin.kdl`.
 
 A failed build keeps the old instance serving on reload. The plugin ID
-still shows A's log. Follow the command in the
+still shows A's log. If one client copy already crashed, the state stays
+`failed`. Read `latest_error` for the build failure and use the ID for
+the full crash history. Follow the command in the
 error to see B's bounded compiler output, fix the problem and retry by ID.
 Use the configuration that matches your instance if the name is ambiguous.
 A session returns the selected instance's recorded location. Use its ID

@@ -1462,6 +1462,9 @@ pub(super) fn dispatch(
         } => {
             screen.plugin_resolving(plugin_id, *run, completion);
         },
+        ScreenInstruction::PluginBuildQueued(plugin_id, client) => {
+            screen.show_build_notice(plugin_id, client)?;
+        },
         ScreenInstruction::PluginFailed(plugin_id) => {
             screen.plugin_failed(plugin_id);
         },

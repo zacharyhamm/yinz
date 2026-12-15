@@ -569,6 +569,18 @@ impl PaneLedger {
         })]
     }
 
+    pub(crate) fn build_client(&self, plugin_id: PluginId, load_id: u64) -> Option<ClientId> {
+        let entry = self.entries.get(&plugin_id)?;
+        match &entry.state {
+            PaneState::Pending {
+                request: Some(PaneRequest::Show(show)),
+                resolving: true,
+                ..
+            } if entry.load_id == load_id => show.client_id,
+            _ => None,
+        }
+    }
+
     /// Only a built pane needs the launch-time focus. Ordinary launches keep
     /// their existing client placement and explicit targets always win.
     pub(crate) fn declare_built_pane(

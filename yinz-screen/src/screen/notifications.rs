@@ -28,6 +28,24 @@ const RETURN_RETRY_MESSAGE: &str = "Layout loading. Try the return shortcut agai
 const RETURN_RETRY_DURATION: Duration = Duration::from_secs(2);
 
 impl Screen {
+    pub(super) fn show_build_notice(
+        &mut self,
+        id: crate::plugins::PluginId,
+        client: ClientId,
+    ) -> Result<()> {
+        if !self.core.resolving_plugins.contains_key(&id)
+            || !self.core.connected_clients.borrow().contains(&client)
+        {
+            return Ok(());
+        }
+        let now = self.frame_now();
+        self.notices
+            .build_notices
+            .insert(client, (id, now + Duration::from_secs(5)));
+        self.sync_animation_clock(now)?;
+        self.render()
+    }
+
     fn notification_is_actionable(&self, record: &NotificationRecord) -> bool {
         record.on_click.is_some()
             || record
@@ -288,6 +306,7 @@ impl Screen {
         if self.notices.notifications.is_empty()
             && self.notices.notification_browsers.is_empty()
             && self.notices.notification_return_retry_until.is_empty()
+            && self.notices.build_notices.is_empty()
             && self.notices.last_notification_fill.is_empty()
         {
             return vec![];
@@ -374,7 +393,7 @@ impl Screen {
         };
         rects.extend(
             self.notices
-                .notification_return_retry_layout(viewport, now, client_id)
+                .private_notice_layout(viewport, now, client_id)
                 .map(|(rect, _)| rect),
         );
         rects
@@ -387,12 +406,10 @@ impl Screen {
         client_id: ClientId,
         now: Instant,
     ) -> Result<()> {
-        let retry = self
-            .notices
-            .notification_return_retry_layout(viewport, now, client_id);
+        let notice = self.notices.private_notice_layout(viewport, now, client_id);
         if self.notices.notifications.is_empty()
             && self.notices.notification_browsers.is_empty()
-            && retry.is_none()
+            && notice.is_none()
         {
             return Ok(());
         }
@@ -437,7 +454,7 @@ impl Screen {
                     );
                 }
             }
-            if let Some((rect, lines)) = retry {
+            if let Some((rect, lines)) = notice {
                 let chunks = notification_chunks(
                     &lines,
                     None,
@@ -476,7 +493,7 @@ impl Screen {
         let line = usize::try_from(position.line()).ok()?;
         if self
             .notices
-            .notification_return_retry_layout(viewport, now, client_id)
+            .private_notice_layout(viewport, now, client_id)
             .is_some_and(|(rect, _)| rect.contains(position.column(), line))
         {
             return None;
@@ -822,15 +839,27 @@ impl crate::screen::NotificationController {
             );
         }
     }
-    pub(in crate::screen) fn notification_return_retry_layout(
+    pub(in crate::screen) fn private_notice_layout(
         &self,
         viewport: Viewport,
         now: Instant,
         client_id: ClientId,
     ) -> Option<(CellRect, Vec<String>)> {
-        if now >= *self.notification_return_retry_until.get(&client_id)? {
-            return None;
-        }
+        let build;
+        let message = if self
+            .notification_return_retry_until
+            .get(&client_id)
+            .is_some_and(|until| now < *until)
+        {
+            RETURN_RETRY_MESSAGE
+        } else {
+            let (id, until) = self.build_notices.get(&client_id)?;
+            if now >= *until {
+                return None;
+            }
+            build = format!("Build queued for plugin_{id}\nyinz plugins stop plugin_{id}");
+            &build
+        };
         // Leave the toast stack at its usual edge.
         let position = match self.notification_position {
             NotificationPosition::TopLeft => NotificationPosition::BottomLeft,
@@ -838,8 +867,8 @@ impl crate::screen::NotificationController {
             NotificationPosition::BottomLeft => NotificationPosition::TopLeft,
             NotificationPosition::BottomRight => NotificationPosition::TopRight,
         };
-        let cols = notification_width(RETURN_RETRY_MESSAGE, viewport.cols)?;
-        let lines = notification_lines(RETURN_RETRY_MESSAGE, cols);
+        let cols = notification_width(message, viewport.cols)?;
+        let lines = notification_lines(message, cols);
         let rows = notification_height(lines.len());
         let (x, y) = notification_origins(viewport, position, &[rows], cols).pop()?;
         Some((CellRect { x, y, cols, rows }, lines))
@@ -862,6 +891,7 @@ impl super::NotificationController {
 
 impl super::NotificationController {
     pub(super) fn on_client_removed(&mut self, client_id: ClientId) {
+        self.build_notices.remove(&client_id);
         self.notification_mouse_captures.remove(&client_id);
         self.close_notification_browser(client_id);
     }

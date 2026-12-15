@@ -325,7 +325,7 @@ impl Screen {
         let column = event.position.column();
         if self
             .notices
-            .notification_return_retry_layout(viewport, now, client_id)
+            .private_notice_layout(viewport, now, client_id)
             .is_some_and(|(rect, _)| rect.contains(column, line))
         {
             return true;

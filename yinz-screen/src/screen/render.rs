@@ -256,6 +256,9 @@ impl Screen {
         self.notices
             .notification_return_retry_until
             .retain(|_, until| now < *until);
+        self.notices
+            .build_notices
+            .retain(|_, (id, until)| now < *until && self.core.resolving_plugins.contains_key(id));
         self.advance_frame_color_fades(now);
         self.advance_plugin_loading_animations();
 
@@ -408,6 +411,7 @@ impl Screen {
             let has_overlays = !self.notices.notifications.is_empty()
                 || !self.notices.notification_browsers.is_empty()
                 || !self.notices.notification_return_retry_until.is_empty()
+                || !self.notices.build_notices.is_empty()
                 || !self.menus.context_menus.is_empty();
             let regular_client_ids: Vec<ClientId> = if has_overlays {
                 self.core

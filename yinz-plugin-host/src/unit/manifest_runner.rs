@@ -881,7 +881,10 @@ fn manifest_runner_failed_load_releases_intercept() {
 fn manifest_runner_failure_preserves_healthy_and_replacement_registrations() {
     let (_dir, root) = fixture("register-crash", REGISTRATION_GRANTS);
     let mut test = TestBridge::new();
-    let id = start(&mut test, run(&root));
+    let links = tempdir().unwrap();
+    let alias = links.path().join("current");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    let id = start(&mut test, run(&alias));
     let first = ClientId::new(1);
     let second = ClientId::new(2);
     test.bridge.add_client(second).unwrap();
@@ -944,6 +947,40 @@ fn manifest_runner_failure_preserves_healthy_and_replacement_registrations() {
     assert!(!server
         .try_iter()
         .any(|(i, _)| matches!(i, ServerInstruction::ResetManifestKeybinds(pid) if pid == id)));
+
+    let before = status(&mut test, id);
+    let crash = before.latest_error.unwrap();
+    let (_other, other) = fixture("pane", "pane");
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+    let target = Url::from_file_path(other.join("plugin.kdl")).unwrap();
+    compiler(&other, "exit 42");
+    fs::remove_file(other.join("make")).unwrap();
+    for (admitted, reason) in [(false, "./make"), (true, "exit status: 42")] {
+        if admitted {
+            compiler(&other, "exit 42");
+        }
+        test.bridge.reload_plugin_with_id(id).unwrap();
+        if admitted {
+            pump_build(&mut test, true);
+        }
+        let current = status(&mut test, id);
+        assert_eq!(current.state, PluginState::Failed);
+        assert_eq!(current.location, before.location);
+        assert_eq!(current.runner_version, before.runner_version);
+        assert_eq!(current.clients, before.clients);
+        assert_eq!(test.instance_id(id, second), healthy);
+        let detail = current.latest_error.unwrap();
+        assert!(detail.contains(&crash), "{detail}");
+        assert!(detail.contains(reason), "{detail}");
+        assert!(
+            detail.contains(&format!("yinz plugins log '{target}'")),
+            "{detail}"
+        );
+        assert!(detail.len() <= 8192);
+    }
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
 
     test.bridge.reload_plugin_with_id(id).unwrap();
     test.finish_reload(id);

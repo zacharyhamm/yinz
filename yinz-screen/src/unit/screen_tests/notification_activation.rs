@@ -822,6 +822,29 @@ fn assert_return_after_pending_layout(cancel_layout: bool) {
 }
 
 #[test]
+fn manifest_build_notice_is_private_and_expires() {
+    let (mut screen, client, viewport, now) = setup();
+    let id = crate::plugins::PluginId::new(17);
+    screen.plugin_resolving(id, Default::default(), None);
+    screen.show_build_notice(id, client).unwrap();
+    let notices = &screen.notices;
+    let (_, lines) = notices
+        .private_notice_layout(viewport, now, client)
+        .unwrap();
+    assert_eq!(
+        lines,
+        ["Build queued for plugin_17", "yinz plugins stop plugin_17"]
+    );
+    assert!(notices
+        .private_notice_layout(viewport, now, ClientId::new(2))
+        .is_none());
+    let deadline = notices.build_notices[&client].1;
+    assert!(notices
+        .private_notice_layout(viewport, deadline, client)
+        .is_none());
+}
+
+#[test]
 fn notification_return_retry_cue_refreshes_expires_and_clears_after_success() {
     let (mut screen, client, _held, now) = setup();
     let tab = TabId::new(0);
@@ -927,7 +950,7 @@ fn notification_return_retry_cue_blocks_covered_history_input() {
     let viewport = screen.notification_browser_viewport(client).unwrap();
     let (cue, cue_lines) = screen
         .notices
-        .notification_return_retry_layout(viewport, now, client)
+        .private_notice_layout(viewport, now, client)
         .unwrap();
     let frame = screen.notification_browser_frame(client, viewport).unwrap();
     let selected = &frame.layout.entries[0];
