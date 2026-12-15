@@ -995,6 +995,82 @@ fn manifest_runner_failure_preserves_healthy_and_replacement_registrations() {
 }
 
 #[test]
+fn manifest_build_last_crash_retires_reload_error_before_retargeted_retry() {
+    let (_dir, root) = fixture("register-crash", REGISTRATION_GRANTS);
+    let links = tempdir().unwrap();
+    let alias = links.path().join("current");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&alias));
+    let retarget = |path: &Path| {
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(path, &alias).unwrap();
+        let target = Url::from_file_path(path.join("plugin.kdl")).unwrap();
+        format!("yinz plugins log '{target}'")
+    };
+
+    let previous = links.path().canonicalize().unwrap().join("previous");
+    fs::create_dir(&previous).unwrap();
+    compiler(&previous, "exit 42");
+    let obsolete = retarget(&previous);
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    pump_build(&mut test, true);
+    let serving = status(&mut test, id);
+    assert_eq!(serving.state, PluginState::Running);
+    assert!(serving.latest_error.unwrap().contains(&obsolete));
+
+    update(&mut test, id);
+    let (generation, instance, crash) = test
+        .receiver::<PluginInstruction>()
+        .try_iter()
+        .find_map(|(i, _)| match i {
+            PluginInstruction::PluginFailed {
+                plugin_id,
+                generation: Some(g),
+                instance_id: Some(instance),
+                error,
+                failed_to_load: false,
+                ..
+            } if plugin_id == id => Some((g, instance, error)),
+            _ => None,
+        })
+        .expect("last client's crash");
+    test.bridge
+        .plugin_failed(
+            id,
+            None,
+            Some(generation),
+            Some(instance),
+            crash.clone(),
+            false,
+        )
+        .unwrap();
+    test.settle(id);
+    let stopped = status(&mut test, id);
+    assert_eq!(stopped.state, PluginState::Failed);
+    assert_eq!(stopped.latest_error, Some(crash));
+    assert!(!test.bridge.builds.errors.contains_key(&id));
+
+    let retry = links.path().canonicalize().unwrap().join("retry");
+    // The URL fits in status on its own, but adding the log marker would clip it.
+    #[cfg(target_os = "linux")]
+    let retry = (0..12).fold(retry, |path, _| path.join(" ".repeat(200)));
+    fs::create_dir_all(&retry).unwrap();
+    compiler(&retry, "exit 37");
+    let current = retarget(&retry);
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_failed_reload(id);
+    let failed = status(&mut test, id);
+    assert_eq!(failed.state, PluginState::Failed);
+    let detail = failed.latest_error.unwrap();
+    assert!(detail.len() <= 8192);
+    assert!(detail.contains("exit status: 37"), "{detail}");
+    assert!(detail.contains(&current), "{detail}");
+    assert!(!detail.contains(&obsolete));
+    assert!(!detail.contains("Instance failure"));
+}
+
+#[test]
 fn manifest_runner_failed_update_is_retired() {
     for mode in ["crash", "timeout"] {
         let (_dir, root) = fixture(&format!("register-{mode}"), REGISTRATION_GRANTS);

@@ -103,15 +103,19 @@ impl Builds {
         }
     }
 
+    pub(super) fn clear_error(&mut self, id: PluginId) {
+        self.errors.remove(&id);
+        self.attach_errors.remove(&id);
+    }
+
     pub(super) fn fail_load(&mut self, id: PluginId) {
+        self.clear_error(id);
         self.replacing.remove(&id);
         self.deferred.remove(&id);
     }
 
     pub(super) fn cancel(&mut self, id: PluginId) {
         self.fail_load(id);
-        self.errors.remove(&id);
-        self.attach_errors.remove(&id);
         self.pending
             .retain(|_, p| p.attempt.id != id || !matches!(p.phase, Phase::Waiting(_)));
         for p in self.pending.values().filter(|p| p.attempt.id == id) {
@@ -685,8 +689,9 @@ impl PluginBridge {
                 return Ok(());
             }
             selection.runner = Err(anyhow!("{marker} {diagnostic}"));
-        } else if self.builds.attach_errors.remove(&id) || !matches!(purpose, Purpose::Attach(_)) {
-            self.builds.errors.remove(&id);
+        }
+        if self.builds.attach_errors.contains(&id) || !matches!(purpose, Purpose::Attach(_)) {
+            self.builds.clear_error(id);
         }
         match purpose {
             Purpose::Initial(context) => self.dispatch_initial(*context, selection),

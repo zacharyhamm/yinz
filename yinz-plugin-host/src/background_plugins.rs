@@ -447,7 +447,7 @@ impl PluginBridge {
     }
 
     fn plugin_status(&self, id: PluginId, run: &RunPlugin) -> PluginStatus {
-        let (mut clients, runner_name, runner_version, protocol_version) = {
+        let (mut clients, runner_name, runner_version, protocol_version, build_has_survivor) = {
             let map = self.plugin_map.lock().unwrap();
             let runner = map.runner_identity(id);
             (
@@ -455,6 +455,7 @@ impl PluginBridge {
                 runner.map(|(identity, _)| status_identity(&identity.name)),
                 runner.map(|(identity, _)| status_identity(&identity.version)),
                 runner.map(|(_, version)| *version),
+                self.builds.errors.contains_key(&id) && map.has_available_instance(id),
             )
         };
         clients.sort();
@@ -474,14 +475,23 @@ impl PluginBridge {
                         })
                     })
                     .unwrap_or_else(|| "configured application initialization failed".into())
+            } else if error.len() > MAX_STATUS_ERROR_BYTES
+                && let Some(marker) = self.manifest_attempts.get(&id).and_then(|a| a.marker.get())
+                && let Some(detail) = error.strip_prefix(marker).and_then(|s| s.strip_prefix(' '))
+                && let Some(line) = detail.lines().next()
+                && line.len() <= MAX_STATUS_ERROR_BYTES
+                && (line.starts_with("Build ") || line.starts_with("yinz plugins log '"))
+            {
+                // The bounded build diagnostic already includes its complete lookup.
+                // Keep the redundant source marker and backtrace in the log.
+                line.to_owned()
             } else {
                 status_error(error, MAX_STATUS_ERROR_BYTES)
             }
         });
         // Attachment errors are recoverable only while another instance serves.
         let state = if latest_error.is_some()
-            || (self.builds.attach_errors.contains(&id)
-                && !self.plugin_map.lock().unwrap().has_available_instance(id))
+            || (self.builds.attach_errors.contains(&id) && !build_has_survivor)
         {
             PluginState::Failed
         } else if self.plugin_ids_waiting_for_permission_request.contains(&id) {
@@ -514,7 +524,9 @@ impl PluginBridge {
         // crash summary. Full crash details remain in the live source's log.
         let latest_error = match (latest_error, build_error) {
             (Some(crash), Some(mut build))
-                if !self.builds.attach_errors.contains(&id) && !self.web.is_target(id) =>
+                if build_has_survivor
+                    && !self.builds.attach_errors.contains(&id)
+                    && !self.web.is_target(id) =>
             {
                 let label = format!("\nInstance failure (yinz plugins log plugin_{id}): ");
                 if let Some(room) = MAX_STATUS_ERROR_BYTES.checked_sub(build.len() + label.len())

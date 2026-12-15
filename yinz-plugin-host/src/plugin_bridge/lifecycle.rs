@@ -1010,6 +1010,9 @@ impl PluginBridge {
             }
             // The failed instances were just marked unavailable; another client's may run on.
             let stopped = !map.has_available_instance(plugin_id);
+            if stopped {
+                self.builds.clear_error(plugin_id);
+            }
             if !instances.is_empty()
                 && map
                     .cached_metadata(plugin_id)
