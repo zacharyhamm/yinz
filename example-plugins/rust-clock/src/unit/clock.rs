@@ -14,7 +14,7 @@ fn actor() -> Actor {
     }
 }
 
-fn loaded() -> Result<Harness<Clock>, Error> {
+fn loaded(probe_reply: Result<(), String>) -> Result<Harness<Clock>, Error> {
     let mut test = Harness::start(Clock::default(), parent())?;
     test.expect(
         PluginCommand::Subscribe(
@@ -39,17 +39,21 @@ fn loaded() -> Result<Harness<Clock>, Error> {
             max_session_name_bytes: None,
         }),
     )?;
-    test.expect(
-        PluginCommand::RunCommand(
-            vec!["/usr/bin/true".into()],
-            BTreeMap::new(),
-            "/".into(),
-            BTreeMap::from([("rust-clock".into(), "startup".into())]),
-            Some(128),
-            None,
+    let probe = PluginCommand::RunCommand(
+        vec!["/usr/bin/true".into()],
+        BTreeMap::new(),
+        "/".into(),
+        BTreeMap::from([("rust-clock".into(), "startup".into())]),
+        Some(128),
+        None,
+    );
+    match probe_reply {
+        Ok(()) => test.expect(probe, TypedReply::Unit(()))?,
+        Err(message) => test.expect_raw(
+            yinz_plugin_sdk::protocol::encode_command(probe).unwrap(),
+            Err(message),
         ),
-        TypedReply::Unit(()),
-    )?;
+    }
     let load = test.call(
         Some(actor()),
         Operation::Load(Load {
@@ -112,7 +116,7 @@ fn start(test: &mut Harness<Clock>) -> Result<(), Error> {
 
 #[test]
 fn command_before_timer_and_restart() -> Result<(), Error> {
-    let mut test = loaded()?;
+    let mut test = loaded(Ok(()))?;
     check(&mut test, "Starts 0 Timer idle", "Probe waiting")?;
     assert!(!test.update(actor(), key('y'))?.render_requested);
     assert!(
@@ -139,7 +143,7 @@ fn command_before_timer_and_restart() -> Result<(), Error> {
 
 #[test]
 fn timer_before_failed_command_and_small_viewport() -> Result<(), Error> {
-    let mut test = loaded()?;
+    let mut test = loaded(Ok(()))?;
     start(&mut test)?;
     assert!(
         test.update(actor(), Event::Timer(FractionalSeconds::new(1.0)))?
@@ -149,5 +153,43 @@ fn timer_before_failed_command_and_small_viewport() -> Result<(), Error> {
     assert!(test.update(actor(), result(1))?.render_requested);
     check(&mut test, "Starts 1 Timer done", "Probe failed")?;
     frame(&mut test, 1, 5, &["Clock"])?;
+    test.verify()
+}
+
+#[test]
+fn rejected_probe_keeps_timer_available() -> Result<(), Error> {
+    let mut test = loaded(Err("RunCommands permission denied".into()))?;
+    check(
+        &mut test,
+        "Starts 0 Timer idle",
+        "Probe unavailable - see log",
+    )?;
+    start(&mut test)?;
+    check(
+        &mut test,
+        "Starts 1 Timer running",
+        "Probe unavailable - see log",
+    )?;
+    test.verify()
+}
+
+#[test]
+fn narrow_timer_shows_completion() -> Result<(), Error> {
+    let mut test = loaded(Ok(()))?;
+    start(&mut test)?;
+    let narrow = |test: &mut Harness<Clock>, timer: &str| {
+        frame(
+            test,
+            4,
+            15,
+            &["Clock [x] start", "Plugin 37 Runne", timer, "Probe waiting"],
+        )
+    };
+    narrow(&mut test, "1 running")?;
+    assert!(
+        test.update(actor(), Event::Timer(FractionalSeconds::new(1.0)))?
+            .render_requested
+    );
+    narrow(&mut test, "1 done")?;
     test.verify()
 }

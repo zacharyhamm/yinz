@@ -20,8 +20,17 @@ struct Clock {
     starts: u32,
     pending: bool,
     done: bool,
-    probe: Option<bool>,
-    failed: bool,
+    probe: Probe,
+    timer_error: bool,
+}
+
+#[derive(Default)]
+enum Probe {
+    #[default]
+    Unavailable,
+    Waiting,
+    Ok,
+    Failed,
 }
 
 fn probe_context() -> BTreeMap<String, String> {
@@ -48,6 +57,7 @@ impl Clock {
             Some(128),
             None,
         ))?;
+        self.probe = Probe::Waiting;
         Ok(())
     }
 }
@@ -61,7 +71,6 @@ impl Plugin for Clock {
     fn load(&mut self, _: BTreeMap<String, String>, host: &mut Host<'_>) {
         if let Err(error) = self.start(host) {
             host.log(&error.to_string());
-            self.failed = true;
         }
         host.request_render();
     }
@@ -73,8 +82,9 @@ impl Plugin for Clock {
                     host.command(PluginCommand::SetTimeout(FractionalSeconds::new(1.0)))
                 {
                     host.log(&error.to_string());
-                    self.failed = true;
+                    self.timer_error = true;
                 } else {
+                    self.timer_error = false;
                     self.starts = self.starts.saturating_add(1);
                     self.pending = true;
                     self.done = false;
@@ -85,10 +95,12 @@ impl Plugin for Clock {
                 self.done = true;
             },
             Event::RunCommandResult(code, _, _, context) if context == probe_context() => {
-                self.probe = Some(code == Some(0));
-                if code != Some(0) {
+                self.probe = if code == Some(0) {
+                    Probe::Ok
+                } else {
                     host.log(&format!("startup probe failed with status {code:?}"));
-                }
+                    Probe::Failed
+                };
             },
             _ => return false,
         }
@@ -104,20 +116,25 @@ impl Plugin for Clock {
             "idle"
         };
         let probe = match self.probe {
-            Some(true) => "ok",
-            Some(false) => "failed",
-            None => "waiting",
+            Probe::Unavailable => "unavailable - see log",
+            Probe::Waiting => "waiting",
+            Probe::Ok => "ok",
+            Probe::Failed => "failed",
         };
         let id = self.id.map(|id| id.to_string()).unwrap_or_default();
+        let mut status = format!("Starts {} Timer {timer}", self.starts);
+        if status.len() > columns {
+            status = format!("{} {timer}", self.starts);
+        }
         let lines = [
-            if self.failed {
+            if self.id.is_none() || self.timer_error {
                 "Clock error"
             } else {
                 "Clock [x] start 1s"
             }
             .to_owned(),
             format!("Plugin {id} Runner PID {}", std::process::id()),
-            format!("Starts {} Timer {timer}", self.starts),
+            status,
             format!("Probe {probe}"),
         ];
         let mut frame = String::new();

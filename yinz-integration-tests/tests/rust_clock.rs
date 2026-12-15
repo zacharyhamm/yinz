@@ -7,11 +7,13 @@ use nix::{
 };
 use std::{
     fs,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::Path,
     process::{Command, Stdio},
     thread,
     time::Instant,
 };
+use yinz_cli::args::CliAction;
 use yinz_config::plugin_manifest::{parse_manifest, ManifestProgram};
 use yinz_integration_tests::{
     default_timeout, GridSnapshot, LayoutInfo, TestRunner, TestSession, TERMINAL_SIZE,
@@ -19,7 +21,9 @@ use yinz_integration_tests::{
 use yinz_test_support::{copy_executable, Watched};
 use yinz_types::{
     cli::{PluginResponse, PluginState},
+    data::PaneListEntry,
     internal_ids::PluginId,
+    pane_id::PaneId,
 };
 
 fn stage(root: &Path) {
@@ -130,6 +134,16 @@ fn rust_clock_manifest_session() {
         }}"#
         )))
         .start();
+    // Finish both bounded joins before the staged executable goes away.
+    // A shutdown failure must not replace the original assertion.
+    let run = catch_unwind(AssertUnwindSafe(|| exercise_clock(&session, &url)));
+    let shutdown = catch_unwind(AssertUnwindSafe(|| session.quit()));
+    if let Err(error) = run.and(shutdown) {
+        resume_unwind(error);
+    }
+}
+
+fn exercise_clock(session: &TestSession, url: &str) {
     session.expect_pty_spawn().output(b"SHELL READY\r\n");
     let (id, first) = session.wait_for_grid("idle clock and shell", idle);
     assert_live(first);
@@ -141,14 +155,14 @@ fn rust_clock_manifest_session() {
         (grid.contains("Starts 1 Timer done") && grid.contains("Probe ok")).then_some(())
     });
 
-    cli(&session, "reload", &url, id);
+    cli(session, "reload", url, id);
     let (_, second) = session.wait_for_grid("fresh clock after reload", |grid| {
         idle(grid)
             .filter(|&(current, pid)| current == id && pid != first && grid.contains("Probe ok"))
     });
     assert_live(second);
     wait_for_retirement(first);
-    assert_eq!(cli(&session, "stop", &url, id), PluginState::Stopped);
+    assert_eq!(cli(session, "stop", url, id), PluginState::Stopped);
     wait_for_retirement(second);
     session.wait_for_grid("shell remains after clock pane removal", |grid| {
         (grid.contains("SHELL READY")
@@ -156,5 +170,24 @@ fn rust_clock_manifest_session() {
             && !grid.contains("Runner PID"))
         .then_some(())
     });
-    session.quit();
+    let (status, json) = session.run_cli_action_reporting(CliAction::ListPanes {
+        tab: false,
+        command: false,
+        state: true,
+        geometry: false,
+        all: true,
+        json: true,
+    });
+    assert_eq!(status, 0, "{json}");
+    let panes: Vec<PaneListEntry> = serde_json::from_str(&json).unwrap();
+    assert!(
+        panes.iter().any(|pane| !pane.pane_info.is_plugin()),
+        "{json}"
+    );
+    assert!(
+        panes
+            .iter()
+            .all(|pane| pane.pane_info.id != PaneId::Plugin(id)),
+        "{json}"
+    );
 }
