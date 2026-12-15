@@ -192,6 +192,82 @@ fn chat_refuses_incomplete_or_unsafe_web_urls() {
 }
 
 #[test]
+fn chat_leaves_truncated_web_urls_as_text() {
+    for (source, expected) in [
+        (
+            "https://example.org/doc/part…",
+            "<p>https://example.org/doc/part…</p>\n",
+        ),
+        ("www.example.org/page…", "<p>www.example.org/page…</p>\n"),
+        (
+            "(www.example.org/readme.md…).",
+            "<p>(www.example.org/readme.md…).</p>\n",
+        ),
+        (
+            "`www.example.org/readme.md…`",
+            "<p><code>www.example.org/readme.md…</code></p>\n",
+        ),
+        (
+            "`(www.example.org/readme.md…).`",
+            "<p><code>(www.example.org/readme.md…).</code></p>\n",
+        ),
+        (
+            "**https://example.org/doc/part**…",
+            "<p><strong>https://example.org/doc/part</strong>…</p>\n",
+        ),
+    ] {
+        assert_eq!(
+            render_chat_bounded(source, 4096).as_deref(),
+            Some(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn chat_validates_web_authorities_and_keeps_file_fallback() {
+    for url in [
+        "http://[::1]:7419/path",
+        "http://[2001:db8::1]",
+        "https://example.org:8080/path",
+        "http://localhost:65535/",
+        "https://bücher.example./path",
+        "https://bücher.example/path",
+        "https://bu\u{0308}cher.example/path",
+    ] {
+        assert_eq!(
+            render_chat_bounded(&format!("({url})."), 4096).unwrap(),
+            format!("<p>({}).</p>\n", web_link(url, url)),
+        );
+    }
+    for url in [
+        "https://example.org:99999/path",
+        "https://example.org:+80/path",
+        "https://example.org:/path",
+        "https://example.org:80:12/path",
+        "https://-example.org/path",
+        "https://example-.org/path",
+        "https://example..org/path",
+        "https://example!.org/path",
+        "http://[not-ipv6]:7419/path",
+        "http://[::1:7419/path",
+        "http://[::1]extra/path",
+        "http://[::1]:65536/path",
+        "http://::1/path",
+    ] {
+        assert_eq!(
+            render_chat_bounded(url, 4096).unwrap(),
+            format!("<p>{url}</p>\n"),
+        );
+    }
+    assert_eq!(
+        render_chat_bounded("`www.test.js:12:3` and www.docs-/guide.md:3", 4096).unwrap(),
+        "<p><a href=\"#\" data-file-path=\"www.test.js\"><code>www.test.js:12:3</code></a> \
+         and <a href=\"#\" data-file-path=\"www.docs-/guide.md\">www.docs-/guide.md:3</a></p>\n",
+    );
+}
+
+#[test]
 fn chat_leaves_web_urls_split_by_inline_markup_unlinked() {
     for source in [
         "See https://github.com/o/r/blob/main/pkg/__init__.py now",
@@ -211,6 +287,80 @@ fn chat_leaves_web_urls_split_by_inline_markup_unlinked() {
             web_link("https://x.org/a", "https://x.org/a"),
             web_link("https://x.org/c", "https://x.org/c")
         )
+    );
+}
+
+#[test]
+fn chat_keeps_split_url_suffixes_unlinked_across_formatting() {
+    for (source, expected) in [
+        (
+            "**https://example**.**org**/guide.md",
+            "<p><strong>https://example</strong>.<strong>org</strong>/guide.md</p>\n",
+        ),
+        (
+            "~~**https://example**.~~**org**/guide.md",
+            "<p><del><strong>https://example</strong>.</del><strong>org</strong>/guide.md</p>\n",
+        ),
+        (
+            "**https://example.org/api**/v2",
+            "<p><strong>https://example.org/api</strong>/v2</p>\n",
+        ),
+        (
+            "~~**https://example.org/api**~~/v2.md",
+            "<p><del><strong>https://example.org/api</strong></del>/v2.md</p>\n",
+        ),
+        (
+            "**https://example.org/wiki/Foo_(bar**).",
+            "<p><strong>https://example.org/wiki/Foo_(bar</strong>).</p>\n",
+        ),
+        (
+            "https://example.org/*api*/docs/readme.md",
+            "<p>https://example.org/<em>api</em>/docs/readme.md</p>\n",
+        ),
+        (
+            "**https://example.org/api**`/v2.md`",
+            "<p><strong>https://example.org/api</strong><code>/v2.md</code></p>\n",
+        ),
+        (
+            "`https://example.org/api`/v2.md",
+            "<p><code>https://example.org/api</code>/v2.md</p>\n",
+        ),
+        (
+            "https://example.org/[release](/help)/v2.md",
+            "<p>https://example.org/<a href=\"/help\" rel=\"noopener noreferrer\" title=\"\">release</a>/v2.md</p>\n",
+        ),
+    ] {
+        assert_eq!(render_chat_bounded(source, 4096).as_deref(), Some(expected), "{source}");
+    }
+}
+
+#[test]
+fn chat_links_complete_urls_inside_or_after_formatting() {
+    let url = "https://example.org/api";
+    let link = web_link(url, url);
+    assert_eq!(
+        render_chat_bounded("**https://example.org/api**. Next", 4096).unwrap(),
+        format!("<p><strong>{link}</strong>. Next</p>\n"),
+    );
+    assert_eq!(
+        render_chat_bounded("**https://example.org/api**", 4096).unwrap(),
+        format!("<p><strong>{link}</strong></p>\n"),
+    );
+    assert_eq!(
+        render_chat_bounded("(~~*https://example.org/api*~~).", 4096).unwrap(),
+        format!("<p>(<del><em>{link}</em></del>).</p>\n"),
+    );
+    assert_eq!(
+        render_chat_bounded(
+            "**https://example**.**org**/guide.md https://example.org/api docs/readme.md\n\n\
+             **https://example.org/api**`/v2.md`\n\nhttps://example.org/api",
+            4096,
+        )
+        .unwrap(),
+        format!(
+            "<p><strong>https://example</strong>.<strong>org</strong>/guide.md {link} <a href=\"#\" data-file-path=\"docs/readme.md\">docs/readme.md</a></p>\n\
+             <p><strong>{url}</strong><code>/v2.md</code></p>\n<p>{link}</p>\n",
+        ),
     );
 }
 

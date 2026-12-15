@@ -1,5 +1,5 @@
 //! HTML for untrusted Markdown. Raw markup is text; images never fetch resources.
-use std::{fmt, iter::Peekable};
+use std::{borrow::Cow, collections::VecDeque, fmt, iter::Peekable, net::Ipv6Addr};
 
 use percent_encoding::percent_decode_str;
 use pulldown_cmark::{
@@ -168,27 +168,14 @@ fn push_link_open(output: &mut String, href: &str, title: Option<&str>, new_tab:
     output.push('>');
 }
 
-/// A bare web URL at the start of `text`, as GFM's extended autolinks see it:
-/// its byte length and its href. `www.` URLs get an `https://` href.
-fn chat_web_url(text: &str) -> Option<(usize, String)> {
-    let has_prefix = |prefix: &str| {
-        text.get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    };
-    let (host_start, www) = if has_prefix("https://") {
-        (8, false)
-    } else if has_prefix("http://") {
-        (7, false)
-    } else if has_prefix("www.") {
-        (4, true)
-    } else {
-        return None;
-    };
+const CHAT_TOKEN_OPENERS: [char; 5] = ['(', '[', '{', '"', '\''];
+
+fn chat_url_end(text: &str, previous: &str) -> usize {
     let mut end = text
         .find(|c: char| c.is_whitespace() || c == '<')
         .unwrap_or(text.len());
     // Counted once so trimming a long run of closers stays linear.
-    let count = |c: char| text[..end].matches(c).count();
+    let count = |c: char| previous.matches(c).count() + text[..end].matches(c).count();
     let mut brackets = [
         ('(', ')', count('('), count(')')),
         ('[', ']', count('['), count(']')),
@@ -213,11 +200,68 @@ fn chat_web_url(text: &str) -> Option<(usize, String)> {
         }
         end -= last.len_utf8();
     }
-    let url = &text[..end];
-    if !url
-        .get(host_start..)
-        .is_some_and(|host| host.starts_with(char::is_alphanumeric))
-    {
+    end
+}
+
+/// The punctuation-trimmed URL candidate and its recognized prefix.
+fn chat_web_candidate(text: &str) -> Option<(&str, &'static str)> {
+    let prefix = ["https://", "http://", "www."].into_iter().find(|prefix| {
+        text.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })?;
+    Some((&text[..chat_url_end(text, "")], prefix))
+}
+
+fn valid_web_authority(authority: &str) -> bool {
+    let port = if let Some(ipv6) = authority.strip_prefix('[') {
+        let Some((address, after_bracket)) = ipv6.split_once(']') else {
+            return false;
+        };
+        if address.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        if after_bracket.is_empty() {
+            return true;
+        }
+        let Some(port) = after_bracket.strip_prefix(':') else {
+            return false;
+        };
+        Some(port)
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        // Normalize only for validation. Keep the original spelling in the href and label.
+        let host = if host.is_ascii() {
+            Cow::Borrowed(host)
+        } else if let Ok(domain) = idna::domain_to_ascii(host) {
+            Cow::Owned(domain)
+        } else {
+            return false;
+        };
+        let host = host.strip_suffix('.').unwrap_or(&host);
+        if !host.split('.').all(|label| {
+            label.starts_with(char::is_alphanumeric)
+                && label.ends_with(char::is_alphanumeric)
+                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        }) {
+            return false;
+        }
+        port
+    };
+    port.is_none_or(|port| line_number(port) && port.parse::<u16>().is_ok())
+}
+
+fn chat_web_href(url: &str, prefix: &str) -> Option<String> {
+    let after_prefix = url.get(prefix.len()..)?;
+    let www = prefix == "www.";
+    if www && !after_prefix.starts_with(char::is_alphanumeric) {
+        return None;
+    }
+    let authority = if www { url } else { after_prefix };
+    let authority = authority.split(['/', '?', '#']).next()?;
+    if !valid_web_authority(authority) {
         return None;
     }
     let href = if www {
@@ -225,31 +269,42 @@ fn chat_web_url(text: &str) -> Option<(usize, String)> {
     } else {
         url.to_owned()
     };
-    safe_link(&href).then_some((end, href))
+    safe_link(&href).then_some(href)
 }
 
-/// `split_word` reports inline markup right after `text`, which continues its
-/// last word, as `__init__` does inside `https://x.org/pkg/__init__.py`.
-fn linked_chat_text(text: &str, split_word: bool) -> Option<String> {
+fn linked_chat_text(
+    text: &str,
+    skip_first_word: bool,
+    word_continues: bool,
+    split_web_word: &mut bool,
+) -> Option<String> {
     let mut output = String::new();
     let mut offset = 0;
     let mut written = 0;
     for word in text.split_inclusive(char::is_whitespace) {
-        let trimmed = word.trim_start_matches(['(', '[', '{', '"', '\'']);
-        if let Some((len, href)) = chat_web_url(trimmed) {
-            let start = offset + word.len() - trimmed.len();
-            offset += word.len();
-            // The URL continues past this text, so linking this part would
-            // point at the wrong page. Leave the whole word as text.
-            if split_word && offset == text.len() && !word.ends_with(char::is_whitespace) {
+        let word_start = offset;
+        offset += word.len();
+        if skip_first_word && word_start == 0 {
+            continue;
+        }
+        let trimmed = word.trim_start_matches(CHAT_TOKEN_OPENERS);
+        let start = offset - trimmed.len();
+        if let Some((url, prefix)) = chat_web_candidate(trimmed) {
+            if word_continues && offset == text.len() && !word.ends_with(char::is_whitespace) {
+                *split_web_word = true;
                 continue;
             }
-            escape(&mut output, &text[written..start]);
-            push_link_open(&mut output, &href, None, true);
-            escape(&mut output, &trimmed[..len]);
-            output.push_str("</a>");
-            written = start + len;
-            continue;
+            if url.ends_with('…') {
+                continue;
+            }
+            if let Some(href) = chat_web_href(url, prefix) {
+                escape(&mut output, &text[written..start]);
+                push_link_open(&mut output, &href, None, true);
+                escape(&mut output, url);
+                output.push_str("</a>");
+                written = start + url.len();
+                continue;
+            }
         }
         let token = trimmed.trim_end_matches(|c: char| {
             c.is_whitespace()
@@ -262,14 +317,12 @@ fn linked_chat_text(text: &str, split_word: bool) -> Option<String> {
             && (token.starts_with(['/', '.']) || token.rsplit('/').next()?.contains('.'))
             && let Some(path) = chat_file_path(token, false)
         {
-            let start = offset + word.len() - trimmed.len();
             escape(&mut output, &text[written..start]);
             push_file_link(&mut output, &path);
             escape(&mut output, token);
             output.push_str("</a>");
             written = start + token.len();
         }
-        offset += word.len();
     }
     if output.is_empty() {
         return None;
@@ -587,22 +640,70 @@ fn table_html_within_budget(source: &str, max_bytes: usize) -> bool {
 
 struct SafeEvents<I: Iterator> {
     inner: Peekable<I>,
+    pending: VecDeque<I::Item>,
     image_depth: usize,
     links: Vec<bool>,
     tables: Vec<TableState>,
     chat: bool,
     code_block: bool,
+    split_web_word: bool,
 }
 
 impl<I: Iterator> SafeEvents<I> {
     fn new(inner: I, chat: bool) -> Self {
         Self {
             inner: inner.peekable(),
+            pending: VecDeque::new(),
             image_depth: 0,
             links: Vec::new(),
             tables: Vec::new(),
             chat,
             code_block: false,
+            split_web_word: false,
+        }
+    }
+}
+
+fn chat_inline_format(tag: TagEnd) -> bool {
+    matches!(
+        tag,
+        TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough
+    )
+}
+
+fn chat_inline_tag(tag: TagEnd) -> bool {
+    chat_inline_format(tag) || matches!(tag, TagEnd::Link | TagEnd::Image)
+}
+
+impl<'a, I: Iterator<Item = Event<'a>>> SafeEvents<I> {
+    fn chat_word_continues(&mut self, previous: &str) -> bool {
+        // Only closing tags and punctuation are queued for replay. None
+        // can start another URL, so don't look ahead again while replaying.
+        if !self.pending.is_empty() {
+            return false;
+        }
+        let previous_word = previous
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches(CHAT_TOKEN_OPENERS);
+        loop {
+            match self.inner.peek() {
+                Some(Event::End(tag)) if chat_inline_format(*tag) => {},
+                Some(Event::Text(text)) => {
+                    if chat_url_end(text, previous_word) > 0 {
+                        return true;
+                    }
+                    // A dot between formatted labels may be part of the host.
+                    if text.contains(|c: char| c.is_whitespace() || c == '<') {
+                        return false;
+                    }
+                },
+                Some(Event::Start(tag)) => return chat_inline_tag(tag.to_end()),
+                Some(Event::Code(_)) => return true,
+                _ => return false,
+            }
+            self.pending.extend(self.inner.next());
         }
     }
 }
@@ -611,7 +712,18 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
     type Item = Event<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(event) = self.inner.next() {
+        while let Some(event) = self.pending.pop_front().or_else(|| self.inner.next()) {
+            let skip_first_word = self.split_web_word;
+            if skip_first_word {
+                // A split URL can span several inline events. Whitespace or
+                // the end of the block lets subsequent links render normally.
+                self.split_web_word = match &event {
+                    Event::Text(text) | Event::Code(text) => !text.contains(char::is_whitespace),
+                    Event::Start(tag) => chat_inline_tag(tag.to_end()),
+                    Event::End(tag) => chat_inline_tag(*tag),
+                    _ => false,
+                };
+            }
             if self.image_depth > 0 {
                 match event {
                     Event::Start(Tag::Image { .. }) => self.image_depth += 1,
@@ -664,15 +776,29 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
                     return Some(event);
                 },
                 Event::Code(ref text) if self.chat && self.links.is_empty() => {
-                    if let Some((len, href)) = chat_web_url(text)
-                        && len == text.len()
+                    if skip_first_word {
+                        return Some(event);
+                    }
+                    if let Some((url, prefix)) =
+                        chat_web_candidate(text.trim_start_matches(CHAT_TOKEN_OPENERS))
                     {
-                        let mut output = String::new();
-                        push_link_open(&mut output, &href, None, true);
-                        output.push_str("<code>");
-                        escape(&mut output, text);
-                        output.push_str("</code></a>");
-                        return Some(Event::InlineHtml(output.into()));
+                        if !text.contains(char::is_whitespace) && self.chat_word_continues(text) {
+                            self.split_web_word = true;
+                            return Some(event);
+                        }
+                        if url.ends_with('…') {
+                            return Some(event);
+                        }
+                        if url.len() == text.len()
+                            && let Some(href) = chat_web_href(url, prefix)
+                        {
+                            let mut output = String::new();
+                            push_link_open(&mut output, &href, None, true);
+                            output.push_str("<code>");
+                            escape(&mut output, text);
+                            output.push_str("</code></a>");
+                            return Some(Event::InlineHtml(output.into()));
+                        }
                     }
                     if let Some(path) = chat_inline_file_path(text) {
                         let mut output = String::new();
@@ -685,19 +811,14 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
                     return Some(event);
                 },
                 Event::Text(ref text) if self.chat && self.links.is_empty() && !self.code_block => {
-                    let split_word = matches!(
-                        self.inner.peek(),
-                        Some(
-                            Event::Start(
-                                Tag::Emphasis
-                                    | Tag::Strong
-                                    | Tag::Strikethrough
-                                    | Tag::Link { .. }
-                                    | Tag::Image { .. }
-                            ) | Event::Code(_)
-                        )
-                    );
-                    if let Some(output) = linked_chat_text(text, split_word) {
+                    let word_continues =
+                        !text.ends_with(char::is_whitespace) && self.chat_word_continues(text);
+                    if let Some(output) = linked_chat_text(
+                        text,
+                        skip_first_word,
+                        word_continues,
+                        &mut self.split_web_word,
+                    ) {
                         return Some(Event::InlineHtml(output.into()));
                     }
                     return Some(event);
