@@ -1259,13 +1259,21 @@ impl PluginBridge {
 
         self.plugin_ids_waiting_for_permission_request
             .remove(&plugin_id);
-        self.pending_pipes
-            .reject_cached(plugin_id, None, "Plugin reloaded before pipe delivery");
-        self.cached_events_for_pending_plugins.remove(&plugin_id);
+        // The old cache belongs to the retiring generation. Joining clients
+        // have separate tickets that must survive until replacement replay.
+        if let Some(old) = self.cached_events_for_pending_plugins.remove(&plugin_id) {
+            for message in old {
+                if let EventOrPipeMessage::PipeMessage(_, _, Some(request), route) = message {
+                    self.pending_pipes.finish_cached(
+                        request,
+                        plugin_id,
+                        route.load,
+                        Err("Plugin reloaded before pipe delivery".into()),
+                    );
+                }
+            }
+        }
         self.finish_pipe_requests();
-        self.cached_events_for_pending_plugins
-            .entry(plugin_id)
-            .or_default();
         self.cached_resizes_for_pending_plugins
             .insert(plugin_id, (rows, columns));
 
@@ -1279,6 +1287,26 @@ impl PluginBridge {
         let plugin_executor = self.plugin_executor.clone();
 
         let load_id = self.begin_plugin_load(plugin_id);
+        let cache = self
+            .cached_events_for_pending_plugins
+            .entry(plugin_id)
+            .or_default();
+        self.attaching.retain(|&(id, _), joining| {
+            if id != plugin_id {
+                return true;
+            }
+            // A failed replacement rejects requests by the new load id.
+            for mut message in joining.messages.drain(..) {
+                if let EventOrPipeMessage::PipeMessage(_, _, Some(request), route) = &mut message {
+                    self.pending_pipes.cache(*request, id, load_id);
+                    self.pending_pipes
+                        .finish_cached(*request, id, route.load, Ok(()));
+                    route.load = load_id;
+                }
+                cache.push(message);
+            }
+            false
+        });
         // Only this reload's declaration decides the plugin's pane from now on.
         self.panes.lock().unwrap().reload(plugin_id, load_id);
         let loading_context = LoadingContext::new(

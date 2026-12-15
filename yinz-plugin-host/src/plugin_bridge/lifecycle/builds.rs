@@ -69,6 +69,14 @@ pub(in crate::plugin_bridge) struct Builds {
 }
 
 impl Builds {
+    pub(in crate::plugin_bridge) fn reload_build_pending(&self, id: PluginId) -> bool {
+        self.pending.values().any(|p| {
+            p.attempt.id == id
+                && matches!(p.attempt.purpose, Purpose::Reload(_))
+                && p.path.is_some()
+        })
+    }
+
     fn busy(&self, id: PluginId) -> bool {
         self.pending.values().any(|p| p.attempt.id == id)
             || self.handoffs.values().any(|handoff| handoff.id == id)
@@ -146,18 +154,16 @@ impl PluginBridge {
         if !self.builds.busy(id) {
             return false;
         }
-        // Initial loads and reloads can stage peers themselves. An attachment
-        // starts only its own instance, so later clients need independent queues.
-        if self
+        // Live reloads have no replacement cache until retirement. A failed
+        // build leaves the client waiting for its own attachment instead.
+        if self.builds.pending.values().any(|p| {
+            p.attempt.id == id
+                && matches!(p.attempt.purpose, Purpose::Attach(_) | Purpose::Reload(_))
+        }) || self
             .builds
-            .pending
+            .handoffs
             .values()
-            .any(|p| p.attempt.id == id && matches!(p.attempt.purpose, Purpose::Attach(_)))
-            || self
-                .builds
-                .handoffs
-                .values()
-                .any(|h| h.id == id && h.attachment)
+            .any(|h| h.id == id && h.attachment)
         {
             self.track_attachment(id, client);
         }
@@ -314,6 +320,12 @@ impl PluginBridge {
         }
     }
 
+    fn log_reload_build(&self, id: PluginId, ticket: u64, progress: &str) {
+        if let Some(marker) = self.plugin_map.lock().unwrap().log_identity(id) {
+            log::info!("{marker} plugin_{id} reload build #{ticket} {progress}");
+        }
+    }
+
     fn select_manifest(
         &mut self,
         attempt: Attempt,
@@ -373,6 +385,8 @@ impl PluginBridge {
             .clone();
         if let Purpose::Attach(client) = attempt.purpose {
             self.track_attachment(attempt.id, client);
+        } else if matches!(attempt.purpose, Purpose::Reload(_)) {
+            self.log_reload_build(attempt.id, ticket, "queued");
         }
         self.builds.pending.insert(
             ticket,
@@ -484,13 +498,23 @@ impl PluginBridge {
             },
             Phase::Building(rx) => {
                 let mut selection = rx.try_recv().context("receive build result")?;
+                if matches!(pending.attempt.purpose, Purpose::Reload(_)) {
+                    let outcome = if selection.runner.is_ok() {
+                        "succeeded, starting replacement"
+                    } else {
+                        "failed, see latest_error for the attempted source"
+                    };
+                    self.log_reload_build(id, ticket, outcome);
+                }
                 selection.reservation = Some(Reservation(ticket, self.senders.clone()));
                 self.builds.handoffs.insert(
                     ticket,
                     Handoff {
                         id,
                         path: pending.path.context("missing build root")?,
-                        attachment: matches!(pending.attempt.purpose, Purpose::Attach(_)),
+                        attachment: matches!(pending.attempt.purpose, Purpose::Attach(_))
+                            || (matches!(pending.attempt.purpose, Purpose::Reload(_))
+                                && selection.runner.is_err()),
                     },
                 );
                 self.publish(pending.attempt, selection, true)

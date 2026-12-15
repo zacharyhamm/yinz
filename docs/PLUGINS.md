@@ -264,7 +264,7 @@ delivers keys as `InterceptedKeyPress` instead. Commands that need its own pane 
 | Launch | Declared | Undeclared |
 |---|---|---|
 | `load_plugins`, `plugins start`, background `LoadNewPlugin`, headless hooks, pickers | Hidden pane record | No pane; events arrive by subscription |
-| `LaunchPlugin`, `yinz plugin --`, `New*PluginPane`, foreground `LoadNewPlugin`, `start-or-reload-plugin` outside configured overlay slot selection | Pane as requested | Headless; succeeds and prints `<location> runs headless: it declares no pane`, then `plugin_N` on the last line |
+| `LaunchPlugin`, `yinz plugin --`, `New*PluginPane`, foreground `LoadNewPlugin`, `start-or-reload-plugin` outside configured overlay slot selection | Pane as requested | Headless. When the declaration is known at acknowledgement, the CLI prints `<location> runs headless: it declares no pane` before `plugin_N` |
 | `LaunchOrFocusPlugin` outside configured overlay slot selection | Focus or launch | Reuses a running headless instance. Only runners that support `pipe` receive the private `launch_or_focus` message. Replaces a failed or crashed instance or starts a new one headless if absent. |
 | `yinz pipe --plugin`, keybind pipes, plugin messages to a missing destination | Floating, unfocused | Headless. Delivery requires runner support for `pipe`. A directed CLI pipe reports an error if support is missing. |
 | `ReplacePane` hooks, in-place opens | In place | Headless; the target pane stays, even with `--close-replaced-pane` |
@@ -273,14 +273,20 @@ delivers keys as `InterceptedKeyPress` instead. Commands that need its own pane 
 | `focus-pane-id plugin_N` | Focus | Error: the plugin runs headless |
 | Other actions and plugin commands naming `plugin_N` (rename, pin, float, move, resize, scroll, stack, break to a tab, hide, show) | Act on the pane | Error: the plugin runs headless. A plugin command with no reply logs it |
 
-A script that reads the ID a launch prints should take the last line: a headless launch
-prints its note first.
+Read the last line for the ID. A fresh `yinz plugin -- file:tools` launch
+that queues a manifest build returns only `plugin_N` before compilation
+finishes, even for a local headless plugin. Git resolution can also return
+the ID early. No headless note follows an early acknowledgement.
+
+Find that ID in `yinz plugins list --running --json`. While `pane` is
+`null`, the declaration is pending. A running plugin with `pane: false`
+is headless. If the state is `failed`, read `latest_error` and check
+`yinz plugins log plugin_N`.
 
 An unreadable source, unresolved alias, failed clone, or invalid declaration can stop
 a load before the declaration is known. A fresh foreground open that is still waiting
 for placement leaves no pane. It reports the error to the acting client and fails any
-pending launch completion. If a fresh Git launch already returned a Plugin ID through
-`PluginResolving`, the later failure is reported separately.
+pending launch completion. After an early acknowledgement, check status for the later failure.
 
 A layout slot shows the error. A configured Git overlay can already have a pane when
 Git preparation fails. The pane can keep its Plugin ID and show the error even if the
@@ -434,8 +440,13 @@ yinz plugins log my-tools --configuration-json '{"shared":"true"}'
 yinz plugins log plugin_10
 ```
 
-Check `yinz plugins list --running --json` for `latest_error`. A failed
-build keeps the old instance serving on reload. If the selection moved
+During reload, `yinz plugins log plugin_N` shows a numbered build when
+queued and its outcome after validation. The old plugin can stay `running`
+throughout compilation. On retry, `yinz plugins list --running --json`
+labels the previous error in `latest_error` while the build is pending.
+Success clears that error. A new failure replaces it.
+
+A failed build keeps the old instance serving on reload. If the selection moved
 from A to B, the plugin ID still shows A's log. Follow the command in the
 error to see B's bounded compiler output, fix the problem and retry by ID.
 Use the configuration that matches your instance if the name is ambiguous.

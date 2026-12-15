@@ -517,8 +517,23 @@ impl PluginBridge {
                 .filter(|pending| pending.contains_plugin(id))
                 .flat_map(|pending| pending.permissions.iter().copied())
                 .collect(),
-            latest_error: latest_error
-                .or_else(|| self.builds.errors.get(&id).map(|e| status_error(e))),
+            latest_error: latest_error.or_else(|| {
+                let error = self.builds.errors.get(&id)?;
+                if self.builds.reload_build_pending(id) {
+                    let progress = format!(
+                        "Reload build pending. See yinz plugins log plugin_{id}. Previous error"
+                    );
+                    // Never clip a quoted lookup command in the historical diagnostic.
+                    return Some(
+                        if progress.len() + 2 + error.len() <= MAX_STATUS_ERROR_BYTES {
+                            format!("{progress}: {error}")
+                        } else {
+                            format!("{progress} omitted.")
+                        },
+                    );
+                }
+                Some(status_error(error))
+            }),
             pane,
         }
     }

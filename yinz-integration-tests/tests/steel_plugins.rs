@@ -1546,17 +1546,24 @@ fn manifest_cli(
     target: &str,
     id: yinz_types::internal_ids::PluginId,
 ) -> yinz_types::cli::PluginState {
-    use std::process::{Command, Stdio};
     use yinz_types::cli::PluginResponse;
+    let output = manifest_command(session, &["plugins", operation, target, "--json"]);
+    let response: PluginResponse =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
+    assert_eq!(response.plugins.len(), 1, "{output:?}");
+    assert_eq!(response.plugins[0].id, id, "{output:?}");
+    response.plugins[0].state
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn manifest_command(
+    session: &yinz_integration_tests::TestSession,
+    args: &[&str],
+) -> std::process::Output {
+    use std::process::{Command, Stdio};
     let mut child = Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
-        .args([
-            "--session",
-            session.session_name(),
-            "plugins",
-            operation,
-            target,
-            "--json",
-        ])
+        .args(["--session", session.session_name()])
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1565,20 +1572,77 @@ fn manifest_cli(
     while child.try_wait().unwrap().is_none() {
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
-            panic!(
-                "plugins {operation} timed out: {:?}",
-                child.wait_with_output()
-            );
+            panic!("{args:?} timed out: {:?}", child.wait_with_output());
         }
         std::thread::yield_now();
     }
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{operation}: {output:?}");
-    let response: PluginResponse =
-        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
-    assert_eq!(response.plugins.len(), 1, "{output:?}");
-    assert_eq!(response.plugins[0].id, id, "{output:?}");
-    response.plugins[0].state
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    output
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manifest_build_session_foreground_acknowledges_before_headless_or_failure() {
+    use yinz_types::cli::PluginState;
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    session.expect_pty_spawn().output(b"READY\r\n");
+    session.wait_until("terminal ready", |s| s.contains("READY"));
+    for fail in [false, true] {
+        let root = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(format!("headless-{fail}"));
+        fs::create_dir(&root).unwrap();
+        fs::copy(
+            std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+            root.join("peer"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("plugin.kdl"),
+            r#"runner "exec"
+command "./peer" "manifest-pipe" "headless"
+build "./make"
+permissions "ReadApplicationState"
+"#,
+        )
+        .unwrap();
+        let exit = if fail { 38 } else { 0 };
+        yinz_test_support::write_warm_script(
+            &root.join("make"),
+            &format!("while [ ! -f release ]; do :; done\nexit {exit}"),
+        );
+        let output = manifest_command(
+            &session,
+            &["plugin", "--", &format!("file:{}", root.display())],
+        );
+        let pending = wait_for_plugin_state(&session, &root, PluginState::Loading);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            format!("plugin_{}", pending.id)
+        );
+        assert_eq!(pending.pane, None);
+        fs::write(root.join("release"), "").unwrap();
+        let state = if fail {
+            PluginState::Failed
+        } else {
+            PluginState::Running
+        };
+        let settled = wait_for_plugin_state(&session, &root, state);
+        assert_eq!(settled.id, pending.id);
+        if fail {
+            assert!(settled.latest_error.unwrap().contains("38"));
+        } else {
+            assert_eq!(settled.pane, Some(false));
+        }
+    }
+    session.quit();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2154,8 +2218,33 @@ fn manifest_build_session_retarget_log_and_recovery() {
     session.wait_until("old plugin still reacts", |s| {
         s.contains("size FIRST edited;")
     });
-    yinz_test_support::write_warm_script(&second.join("make"), "exit 0");
-    manifest_cli(&session, "reload", &target, id);
+    yinz_test_support::write_warm_script(
+        &second.join("make"),
+        "while [ ! -f release ]; do :; done",
+    );
+    assert_eq!(
+        manifest_cli(&session, "reload", &target, id),
+        PluginState::Running
+    );
+    let status: PluginResponse = serde_json::from_value(cli(&["list", "--running"])).unwrap();
+    let retry = status.plugins.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(retry.state, PluginState::Running);
+    assert_eq!(retry.location, live.location);
+    let previous = retry.latest_error.as_deref().unwrap();
+    assert!(
+        previous.contains("Reload build pending")
+            && previous.contains("Previous error")
+            && previous.contains("23"),
+        "{previous}"
+    );
+    let progress = cli(&["log", &target]);
+    let progress = progress["output"].as_str().unwrap();
+    assert!(
+        progress.contains("failed, see latest_error") && progress.matches(" queued").count() >= 2,
+        "{progress}"
+    );
+    assert!(!progress.contains("attempted-output"));
+    fs::write(second.join("release"), "").unwrap();
     session.wait_until("successful retry", |s| s.contains("size SECOND;"));
     assert!(
         wait_for_plugin_state(&session, &second, PluginState::Running)
