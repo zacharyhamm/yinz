@@ -1168,7 +1168,7 @@ fn manifest_runner_provider_registration_and_disposal() {
                 let reason = if granted {
                     format!("{label} provider plugins require shared true in their configuration")
                 } else {
-                    format!("'{command}' requires 'RunCommands'; request it with RequestPluginPermissions")
+                    format!("'{command}' requires 'RunCommands'; add \"RunCommands\" to permissions in plugin.kdl and reload the plugin")
                 };
                 assert!(
                     log.lines()

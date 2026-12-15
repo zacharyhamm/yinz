@@ -217,7 +217,9 @@ agent-provider "./provider.json"
     assert!(dry.contains("would write"));
     assert!(!hook.exists());
     success(run(&["install", "--agent", "./plugin.kdl"]));
-    let expected = format!("# demo-hook\n'{}' --version\n", env!("CARGO_BIN_EXE_yinz"));
+    let binary = fs::canonicalize(env!("CARGO_BIN_EXE_yinz")).unwrap();
+    let quoted = binary.to_string_lossy().replace('\'', "'\\''");
+    let expected = format!("# demo-hook\n'{quoted}' --version\n");
     assert_eq!(fs::read_to_string(&hook).unwrap(), expected);
     assert!(success(run(&["status", "--agent", "."])).contains("current"));
 
