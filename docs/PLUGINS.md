@@ -518,9 +518,19 @@ returns and displays invalid or split UTF-8 as `�`.
 
 ### Recover a retired pane
 
-If a render exceeds the 16 MiB output limit, inspect `yinz plugins list --running --json`
-and `yinz plugins log plugin_10` with the affected ID. Reduce the complete
-frame including printed output (for example, draw only the visible rows).
+If an oversized render retires a pane, check `yinz plugins list --running --json`
+and `yinz plugins log plugin_10` with the affected ID. Identify which limit
+was exceeded before reloading.
+
+- **Steel** combines text printed during `render` with the returned text.
+  Keep their total within 16 MiB, for example by drawing only visible rows.
+- **Public v1 runners** have separate capture limits of 16 MiB for `output`
+  and 4 MiB for `diagnostics`. Reduce writes to the affected port. The
+  returned `Frame` text counts against neither capture limit. The entire
+  `Finished` JSON payload, including the frame, both captures and all other
+  fields, must fit in 96 MiB after JSON escaping. If that payload is too
+  large, shorten the frame or reduce the captures.
+
 Rebuild and restage any prebuilt executable. For a retained failed record,
 use `yinz plugins reload plugin_10` to replace the retired process. Check
 status again for `running`, a cleared error and visible output. Historical
