@@ -28,6 +28,32 @@ enum SelectionMode {
     Mutation,
 }
 
+impl SelectionMode {
+    fn direct_file(self, path: &Path) -> Result<PathBuf> {
+        if matches!(self, Self::Check)
+            && !manifest::explicit(path)
+            && path.extension().is_some_and(|ext| ext == "kdl")
+        {
+            // Only a regular file qualifies for filename advice. Keep lookup
+            // failures outside the report, as for file: URL selection.
+            let metadata = std::fs::metadata(path).with_context(|| {
+                NonManifestFile::Other(format!("failed to read {}", path.display()))
+            })?;
+            if metadata.is_dir() {
+                return Ok(path.join(yinz_types::input::plugins::MANIFEST_NAME));
+            }
+            if !metadata.is_file() {
+                anyhow::bail!(NonManifestFile::Unsupported {
+                    path: path.to_owned(),
+                    regular: false,
+                });
+            }
+            return Ok(path.to_owned());
+        }
+        manifest::file(path)
+    }
+}
+
 struct Selected {
     selection: ManifestSelection,
     pin: Option<PathBuf>,
@@ -46,7 +72,7 @@ impl Targets<'_> {
         let mut pin = None;
         let mut selected = None;
         let path = if let Some(path) = file {
-            manifest::file(path)?
+            mode.direct_file(path)?
         } else if let Some(name) = name {
             alias = self
                 .config
@@ -116,7 +142,7 @@ impl Targets<'_> {
                     if let Some(path) =
                         resolve_explicit_plugin_path(name, &std::env::current_dir()?)?
                     {
-                        manifest::file(&path)?
+                        mode.direct_file(&path)?
                     } else if matches!(mode, SelectionMode::Check)
                         && is_script_plugin(Path::new(name.trim()))
                     {

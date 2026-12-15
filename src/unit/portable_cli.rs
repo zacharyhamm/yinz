@@ -1584,12 +1584,37 @@ fn manifest_cli_misnamed_kdl_recovery() {
         }
         failure(text, message);
     }
-    for target in ["file:./missing.kdl", "file:./panel.kdl/child.kdl"] {
-        let out = command(dir.path())
-            .args(["plugins", "check", target, "--json"])
-            .output()
-            .unwrap();
-        failure(out, "unsupported or missing source");
+    for path in ["./missing.kdl", "./panel.kdl/child.kdl"] {
+        let native = std::fs::metadata(dir.path().join(path)).unwrap_err();
+        // URL selection exhausts its search roots before reporting absence.
+        let url_error = if native.kind() == std::io::ErrorKind::NotFound {
+            "failed to find the plugin".to_owned()
+        } else {
+            native.to_string()
+        };
+        let direct_error = native.to_string();
+        let relative = format!("file:{path}");
+        let absolute = url::Url::from_file_path(dir.path().join(path)).unwrap();
+        for (target, expected) in [
+            (&[path][..], &direct_error),
+            (&["--file", path], &direct_error),
+            (&[relative.as_str()], &url_error),
+            (&[absolute.as_str()], &url_error),
+        ] {
+            let mut check = command(dir.path());
+            check.args(["plugins", "check"]).args(target);
+            for out in [
+                check.output().unwrap(),
+                check.arg("--json").output().unwrap(),
+            ] {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(!stderr.contains("named exactly plugin.kdl"), "{stderr}");
+                if target[0].starts_with("file:") {
+                    assert!(stderr.contains("unsupported or missing source"), "{stderr}");
+                }
+                failure(out, expected);
+            }
+        }
     }
 }
 
