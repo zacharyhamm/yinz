@@ -84,15 +84,22 @@ struct AttachmentCache {
     ticket: u64,
     // Broadcasts before this position exist only in the plugin-wide cache.
     global_prefix: usize,
-    messages: Vec<EventOrPipeMessage>,
+    // Number of plugin-wide messages preceding each scoped delivery.
+    // Tagged replies stay in the global stream until generation checks at replay.
+    messages: Vec<(usize, EventOrPipeMessage)>,
 }
 
 impl AttachmentCache {
-    fn append_staged(&mut self, client: ClientId, messages: &mut Vec<EventOrPipeMessage>) {
+    fn collect_staged(
+        &mut self,
+        client: ClientId,
+        global: &[EventOrPipeMessage],
+        staged: &mut Vec<(usize, EventOrPipeMessage)>,
+    ) {
         // Only a staged peer inherits broadcasts from before it joined.
         // Replay registers every recipient before settling the original request.
-        for index in 0..self.global_prefix.min(messages.len()) {
-            let directed = match &messages[index] {
+        for (index, message) in global.iter().take(self.global_prefix).enumerate() {
+            let directed = match message {
                 EventOrPipeMessage::Event(None, event) => {
                     EventOrPipeMessage::Event(Some(client), event.clone())
                 },
@@ -106,9 +113,9 @@ impl AttachmentCache {
                 },
                 _ => continue,
             };
-            messages.push(directed);
+            staged.push((index, directed));
         }
-        messages.append(&mut self.messages);
+        staged.append(&mut self.messages);
     }
 }
 
@@ -1081,9 +1088,14 @@ impl PluginBridge {
         for (pid, cid, event) in updates.drain(..) {
             for (&(id, owner), cache) in &mut self.attaching {
                 if Self::message_is_directed_at_plugin(pid, cid, &id, &owner, false) {
-                    cache
-                        .messages
-                        .push(EventOrPipeMessage::Event(Some(owner), event.clone()));
+                    let position = self
+                        .cached_events_for_pending_plugins
+                        .get(&id)
+                        .map_or(0, Vec::len);
+                    cache.messages.push((
+                        position,
+                        EventOrPipeMessage::Event(Some(owner), event.clone()),
+                    ));
                 }
             }
             for (plugin_id, cached_events) in self.cached_events_for_pending_plugins.iter_mut() {
@@ -1338,14 +1350,21 @@ impl PluginBridge {
                 if let Some(request) = request {
                     self.pending_pipes.cache(request, id, cache.ticket);
                 }
-                cache.messages.push(EventOrPipeMessage::PipeMessage(
-                    Some(owner),
-                    message.clone(),
-                    request,
-                    CachedPipeRoute {
-                        load: cache.ticket,
-                        directed,
-                    },
+                let position = self
+                    .cached_events_for_pending_plugins
+                    .get(&id)
+                    .map_or(0, Vec::len);
+                cache.messages.push((
+                    position,
+                    EventOrPipeMessage::PipeMessage(
+                        Some(owner),
+                        message.clone(),
+                        request,
+                        CachedPipeRoute {
+                            load: cache.ticket,
+                            directed,
+                        },
+                    ),
                 ));
             }
         }
@@ -2247,14 +2266,22 @@ impl PluginBridge {
             // for peers the executor actually installed. Keep their keys until
             // replay ends so global broadcasts skip the scoped recipients.
             let mut staged = Vec::new();
+            let mut scoped = Vec::new();
             if !self.attaching.is_empty() {
                 let map = self.plugin_map.lock().unwrap();
                 for (&(id, client), cache) in &mut self.attaching {
                     if id == plugin_id && map.contains(id, client) {
-                        cache.append_staged(client, &mut messages);
+                        cache.collect_staged(client, &messages, &mut scoped);
                         staged.push((id, client));
                     }
                 }
+            }
+            if !scoped.is_empty() {
+                // Stable ordering keeps each client's FIFO ahead of the next
+                // global message, even when multiple inputs share a position.
+                scoped.extend(messages.into_iter().enumerate());
+                scoped.sort_by_key(|(position, _)| *position);
+                messages = scoped.into_iter().map(|(_, message)| message).collect();
             }
             let mut events = vec![];
             for message in messages {

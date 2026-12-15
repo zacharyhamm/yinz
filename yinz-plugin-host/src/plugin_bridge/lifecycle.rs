@@ -1719,7 +1719,7 @@ impl PluginBridge {
             .entry(plugin_id)
             .or_default();
         if let Some(attachment) = self.attaching.remove(&(plugin_id, client_id)) {
-            cache.extend(attachment.messages);
+            cache.extend(attachment.messages.into_iter().map(|(_, message)| message));
         }
         self.cached_resizes_for_pending_plugins
             .insert(plugin_id, (rows, columns));

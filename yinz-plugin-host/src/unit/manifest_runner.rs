@@ -3279,18 +3279,18 @@ fn manifest_build_late_peer_replay_on_launch_and_replacement() {
             test.bridge.reload_plugin_with_id(id).unwrap();
             id
         } else {
-            test.connect(&[ClientId::new(1), ClientId::new(2)]);
+            test.connect(&[ClientId::new(1)]);
             queue_build(&mut test, run(&root))
         };
         pump_build(&mut test, false);
         ready.wait_until("primary ready", rv::default_timeout(), |s| {
             (s.0 == 1).then_some(())
         });
+        joining_key(&mut test, id, 1, 'a');
         test.pipe(id, "before");
-        if reload {
-            // This client will be included in the replacement's peer snapshot.
-            test.bridge.add_client(ClientId::new(2)).unwrap();
-        }
+        // Join before the peer snapshot on both launch and replacement.
+        test.bridge.add_client(ClientId::new(2)).unwrap();
+        assert!(test.bridge.attaching.contains_key(&(id, ClientId::new(2))));
         joining_key(&mut test, id, 2, 'b');
         joining_pipe(&mut test, id, 2, "peer");
         ready.lock().1 = 1;
@@ -3304,8 +3304,6 @@ fn manifest_build_late_peer_replay_on_launch_and_replacement() {
         joining_pipe(&mut test, id, 4, "cancelled");
         test.bridge.remove_client(ClientId::new(4));
         assert_eq!(test.pipe_failures(), ["cancelled"]);
-        joining_key(&mut test, id, 1, 'a');
-        test.pipe(id, "all");
         fs::write(root.join("source"), "fresh").unwrap();
         ready.lock().1 = 3;
 
@@ -3328,6 +3326,36 @@ fn manifest_build_late_peer_replay_on_launch_and_replacement() {
                         done_receiving_permissions,
                     } => {
                         assert_eq!(plugin_ids, [id]);
+                        if first {
+                            // The peer is installed, but replay has not started. Admit
+                            // a real mailbox reply between its directed and broadcast pipes.
+                            let client = ClientId::new(2);
+                            let (peer, subscriptions) = test
+                                .bridge
+                                .plugin_map
+                                .lock()
+                                .unwrap()
+                                .get_running_plugin_and_subscriptions(id, client)
+                                .unwrap();
+                            let generation = peer.lock().unwrap().generation().unwrap();
+                            subscriptions.lock().unwrap().insert(EventType::Timer);
+                            let timer =
+                                Event::Timer(yinz_types::units::FractionalSeconds::new(1.0));
+                            let PluginInstruction::PluginReply(_, _, _, event, reply) =
+                                crate::test_env::notification(generation, client, timer)
+                            else {
+                                panic!("expected a tagged timer");
+                            };
+                            test.bridge
+                                .plugin_replies(
+                                    id,
+                                    generation,
+                                    vec![(client, event, Some(reply))],
+                                    tokio::sync::mpsc::channel(1).0,
+                                )
+                                .unwrap();
+                            test.pipe(id, "all");
+                        }
                         test.bridge
                             .apply_cached_events_for_load(
                                 load_id,
@@ -3377,15 +3405,21 @@ fn manifest_build_late_peer_replay_on_launch_and_replacement() {
         let log = calls(&root);
         let delivered: Vec<_> = log
             .lines()
-            .filter(|l| l.contains("Key") || *l == "pipe")
+            .filter(|l| l.contains("Key") || l.contains("Timer") || *l == "pipe")
             .collect();
         // Each client receives the broadcast once. The late client's queue
         // spans both sides of the first release and preserves callback order.
-        assert_eq!(delivered.len(), 11, "{log}");
+        assert_eq!(delivered.len(), 12, "{log}");
         assert!(
-            delivered[7].contains("\"c\"")
-                && delivered[8..10] == ["pipe", "pipe"]
-                && delivered[10].contains("\"d\""),
+            delivered.windows(3).any(|batch| batch[0].contains("\"b\"")
+                && batch[1] == "pipe"
+                && batch[2].contains("Timer")),
+            "{log}"
+        );
+        assert!(
+            delivered[8].contains("\"c\"")
+                && delivered[9..11] == ["pipe", "pipe"]
+                && delivered[11].contains("\"d\""),
             "{log}"
         );
         assert_eq!(
