@@ -149,7 +149,7 @@ impl TestRunners<'_> {
             }
             discover_manifest(&root, &mut files)?;
         } else {
-            discover(&path, &root, &mut files)?;
+            discover(&path, &root, options.kind, &mut files)?;
         }
         files.sort();
         files.dedup();
@@ -205,6 +205,17 @@ impl TestRunners<'_> {
             if report.tests.len() + cases.len() > 1000 {
                 bail!("test selection exceeds 1000 cases");
             }
+            // Case names are unique only within a suite. Keep the public name and
+            // filter unchanged, including when the worker fails to return a result.
+            let suite = (explicit || matches!(request.manifest, Some(Ok(_))))
+                .then(|| format!("{}: ", path.strip_prefix(&root).unwrap_or(&path).display()));
+            let case_failure = |name, error| {
+                let mut test = failed(name, kind, error);
+                if let (Some(prefix), Some(message)) = (&suite, &mut test.error) {
+                    message.insert_str(0, prefix);
+                }
+                test
+            };
             for (index, case) in cases.into_iter().enumerate() {
                 if options
                     .filter
@@ -216,14 +227,14 @@ impl TestRunners<'_> {
                 if cancel.load(Ordering::Acquire) {
                     report
                         .tests
-                        .push(failed(case.name, kind, anyhow!("test run cancelled")));
+                        .push(case_failure(case.name, anyhow!("test run cancelled")));
                     return Ok(report);
                 }
                 if kind == PluginTestKind::Integration
                     && allowed
                         .is_some_and(|allowed| !allowed.contains(&PermissionType::RunActionsAsUser))
                 {
-                    report.tests.push(failed(case.name, kind, anyhow!("integration session controls require RunActionsAsUser on the calling plugin")));
+                    report.tests.push(case_failure(case.name, anyhow!("integration session controls require RunActionsAsUser on the calling plugin")));
                     continue;
                 }
                 if allowed.is_some_and(|allowed| {
@@ -232,9 +243,8 @@ impl TestRunners<'_> {
                         .iter()
                         .any(|grant| !allowed.contains(grant))
                 }) {
-                    report.tests.push(failed(
+                    report.tests.push(case_failure(
                         case.name,
-                        kind,
                         anyhow!("test grants exceed the calling plugin's permissions"),
                     ));
                     continue;
@@ -242,7 +252,7 @@ impl TestRunners<'_> {
                 if explicit && let Some(Err(error)) = &request.manifest {
                     report
                         .tests
-                        .push(failed(case.name, kind, anyhow!("{error}")));
+                        .push(case_failure(case.name, anyhow!("{error}")));
                     continue;
                 }
                 let started = Instant::now();
@@ -260,7 +270,7 @@ impl TestRunners<'_> {
                     Err(error) => failed(case.name, kind, error),
                 };
                 if let Some(mut owned) = owned {
-                    owned.finish(&mut test);
+                    owned.finish(&mut test, suite.as_deref());
                 }
                 test.kind = kind;
                 test.duration_ms = started.elapsed().as_millis() as u64;
@@ -296,7 +306,7 @@ fn failed(name: String, kind: PluginTestKind, error: anyhow::Error) -> PluginTes
     }
 }
 
-fn discover(path: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn discover(path: &Path, root: &Path, kind: PluginTestKind, out: &mut Vec<PathBuf>) -> Result<()> {
     if out.len() >= 1000 {
         bail!("test selection exceeds 1000 files");
     }
@@ -309,7 +319,7 @@ fn discover(path: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            discover(&entry.path(), root, out)?;
+            discover(&entry.path(), root, kind, out)?;
         }
     } else if yinz_plugin_authoring::authoring::is_script_plugin(path)
         && path
@@ -325,7 +335,12 @@ fn discover(path: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             .extension()
             .context("plugin extension")?
             .to_string_lossy();
-        for suffix in ["test", "integration.test"] {
+        let suffixes: &[&str] = match kind {
+            PluginTestKind::Unit => &["test"],
+            PluginTestKind::Integration => &["integration.test"],
+            PluginTestKind::All => &["test", "integration.test"],
+        };
+        for suffix in suffixes {
             let adjacent = path.with_file_name(format!("{stem}.{suffix}.{extension}"));
             if adjacent.is_symlink() {
                 bail!("test discovery refuses symlinks: {}", adjacent.display());

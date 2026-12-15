@@ -153,8 +153,14 @@ impl OwnedSession {
         );
         text
     }
-    pub fn finish(&mut self, test: &mut PluginTestResult) {
-        if let Err(error) = self.shutdown() {
+    pub fn finish(&mut self, test: &mut PluginTestResult, suite: Option<&str>) {
+        let shutdown = self.shutdown();
+        if let Some(prefix) = suite
+            && (test.error.is_some() || shutdown.is_err())
+        {
+            test.error.get_or_insert_default().insert_str(0, prefix);
+        }
+        if let Err(error) = shutdown {
             test.status = "failed".into();
             let cleanup = format!("cleanup: {error:#}");
             let cause = test.error.get_or_insert_default();
@@ -469,6 +475,13 @@ impl Controller {
                 .context("test repository is not UTF-8")?
                 .to_owned();
             return Ok(plugin.descriptor());
+        }
+        let location = path.split(['?', '#']).next().unwrap_or_default();
+        if Path::new(location)
+            .file_name()
+            .is_some_and(|name| name == "plugin.kdl")
+        {
+            bail!("put the integration suite beside plugin.kdl and load ./plugin.kdl or its exact canonical file URL");
         }
         if let Ok(url) = url::Url::parse(path)
             && let Ok(target) = url.to_file_path()

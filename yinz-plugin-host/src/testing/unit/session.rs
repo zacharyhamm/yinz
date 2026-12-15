@@ -52,7 +52,7 @@ fn bounded_post_shutdown_diagnostics_keep_the_owned_pid() {
     );
     case.error = Some("assertion".repeat(OUTPUT_LIMIT));
     case.output = "case output".repeat(OUTPUT_LIMIT);
-    session.finish(&mut case);
+    session.finish(&mut case, None);
     let error = case.error.unwrap();
     assert!(error.len() <= OUTPUT_LIMIT && error.starts_with("assertion"));
     assert!(
@@ -475,11 +475,23 @@ fn manifest_location_and_server_reread_preserve_the_ceiling() {
     for target in [
         "./plugin.kdl?query",
         "./plugin.kdl#frag",
+        "plugin.kdl",
         "../plugin.kdl",
+        "../demo/plugin.kdl",
         "./nested/plugin.kdl",
         "file://elsewhere/plugin.kdl",
     ] {
-        assert!(controller.location(target, &loader).is_err(), "{target}");
+        let error = controller
+            .location(target, &loader)
+            .unwrap_err()
+            .to_string();
+        for hint in [
+            "beside plugin.kdl",
+            "./plugin.kdl",
+            "exact canonical file URL",
+        ] {
+            assert!(error.contains(hint), "{target}: {error}");
+        }
     }
     assert!(!root
         .join("cache")
@@ -524,7 +536,7 @@ fn zero_exit_before_owned_shutdown_fails_a_passing_case() {
         error: None,
         output: String::new(),
     };
-    session.finish(&mut case);
+    session.finish(&mut case, None);
     assert_eq!(case.status, "failed");
     assert!(case.error.unwrap().contains("exit status: 0"));
     assert!(case.output.contains("owned server pid:"));

@@ -847,6 +847,29 @@ plugin_runners {{
         }
     }
     #[test]
+    fn duplicate_case_failure_identifies_the_manifest_suite() {
+        let f = Fixture::new(false);
+        fs::write(
+            f.root.join("other.integration.test.scm"),
+            r#"(test "keyboard" (lambda () (assert #f "other failure")))
+               (test "unrelated" (lambda () #t))"#,
+        )
+        .unwrap();
+        let report = f.cli(&["demo", "--filter", "keyboard"], &f.config(), false);
+        let [failed, passed] = report.tests.as_slice() else {
+            panic!("expected two matching cases: {report:?}");
+        };
+        assert_eq!(failed.name, "keyboard");
+        assert_eq!(passed.name, "keyboard");
+        assert_eq!(passed.status, "passed");
+        assert_eq!(failed.status, "failed");
+        let error = failed.error.as_deref().unwrap();
+        assert!(error.starts_with("other.integration.test.scm: "), "{error}");
+        assert!(error.contains("other failure"), "{error}");
+        f.retired();
+    }
+
+    #[test]
     fn directory_keeps_nested_steel_units() {
         let f = Fixture::new(true);
         fs::create_dir(f.root.join("nested")).unwrap();

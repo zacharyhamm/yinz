@@ -339,14 +339,20 @@ fn scheme_installed_adjacent_tests_preserve_selected_root_and_script_extensions(
             std::fs::write(path, "").unwrap();
         }
         let mut found = vec![];
-        discover(&entry, root.path(), &mut found).unwrap();
+        discover(&entry, root.path(), PluginTestKind::All, &mut found).unwrap();
         if matches!(extension, "scm" | "ss" | "sld") {
             assert_eq!(found, adjacent);
         } else {
             assert!(found.is_empty(), "{extension}: {found:?}");
         }
         found.clear();
-        discover(&entry, root.path().parent().unwrap(), &mut found).unwrap();
+        discover(
+            &entry,
+            root.path().parent().unwrap(),
+            PluginTestKind::All,
+            &mut found,
+        )
+        .unwrap();
         assert!(found.is_empty(), "adjacency stays in selected root");
     }
 }

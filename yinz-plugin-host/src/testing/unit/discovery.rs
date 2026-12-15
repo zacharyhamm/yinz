@@ -21,7 +21,7 @@ fn explicit_manifest_and_recursive_directory() {
     discover_manifest(&root, &mut files).unwrap();
     assert_eq!(files, [root.join("smoke.integration.test.scm")]);
     let mut files = vec![];
-    discover(&root, &root, &mut files).unwrap();
+    discover(&root, &root, PluginTestKind::All, &mut files).unwrap();
     files.sort();
     assert_eq!(
         files,
@@ -37,7 +37,7 @@ fn explicit_manifest_and_recursive_directory() {
     discover_manifest(&root, &mut files).unwrap();
     assert_eq!(files.len(), 1);
     files.clear();
-    discover(&root, &root, &mut files).unwrap();
+    discover(&root, &root, PluginTestKind::All, &mut files).unwrap();
     assert_eq!(files.len(), 4);
     let options = PluginTestOptions {
         kind: PluginTestKind::Unit,
@@ -165,4 +165,37 @@ fn disposable_config_copies_only_the_selected_runner() {
         [("local".into(), table["local"].clone())].into()
     );
     assert!(prepare("exec").is_empty());
+}
+
+#[test]
+fn adjacent_steel_checks_only_selected_links() {
+    use PluginTestKind::{All, Integration, Unit};
+    for (kind, selected, excluded, other) in [
+        (
+            Unit,
+            "demo.test.scm",
+            "demo.integration.test.scm",
+            Integration,
+        ),
+        (
+            Integration,
+            "demo.integration.test.scm",
+            "demo.test.scm",
+            Unit,
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let entry = root.join("demo.scm");
+        fs::write(&entry, "").unwrap();
+        fs::write(root.join(selected), "").unwrap();
+        symlink("missing", root.join(excluded)).unwrap();
+        let mut files = Vec::new();
+        discover(&entry, root, kind, &mut files).unwrap();
+        assert_eq!(files, [root.join(selected)]);
+        for (path, selection) in [(entry.as_path(), other), (&entry, All), (root, kind)] {
+            let error = discover(path, root, selection, &mut vec![]).unwrap_err();
+            assert!(error.to_string().contains("refuses symlinks"), "{error}");
+        }
+    }
 }
