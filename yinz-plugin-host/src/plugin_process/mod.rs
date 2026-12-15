@@ -505,7 +505,9 @@ impl PluginProcess {
                     .into()
                 })
                 .clone(),
-            _ => log_tag(&env.log_identity(), &label, &env.plugin_config.path).into(),
+            _ => env.manifest_attempt.tag.get().cloned().unwrap_or_else(|| {
+                log_tag(&env.log_identity(), &label, &env.plugin_config.path).into()
+            }),
         };
         let stderr = stderr_tag(&tag, generation, worker);
         let worker_started = Instant::now();

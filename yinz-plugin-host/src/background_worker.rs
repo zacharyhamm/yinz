@@ -195,7 +195,12 @@ impl Workers {
             )
         });
         let worker_name = name.clone();
-        let identity = env.log_identity();
+        let identity = env
+            .manifest_attempt
+            .tag
+            .get()
+            .cloned()
+            .unwrap_or_else(|| env.log_identity().into());
         #[cfg(test)]
         let producer = crate::reply_verifier::capture();
         #[cfg(test)]

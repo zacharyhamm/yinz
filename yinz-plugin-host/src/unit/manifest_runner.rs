@@ -494,6 +494,7 @@ fn manifest_runner_directory_identity_on_reload_and_attachment() {
 
 #[test]
 fn manifest_runner_configured_and_git() {
+    let logs = description::capture();
     let (dir, root) = fixture("pane", "");
     let mut test = TestBridge::new();
     fs::write(root.join("entry.data"), "input").unwrap();
@@ -526,6 +527,18 @@ fn manifest_runner_configured_and_git() {
     let (g, _, _) = workers.worker_state("first");
     workers.barrier(g);
     assert!(worker_log(&root, g).contains("init configured label"));
+    let entry = root.join("entry.data");
+    let stderr = format!(
+        r#"[example:{}] [generation={g}] [worker="first"] [stderr] configured worker ready"#,
+        entry.display()
+    );
+    {
+        let lines = logs.lock().unwrap().clone();
+        assert!(
+            lines.iter().any(|line| line.contains(&stderr)),
+            "{stderr} {lines:?}"
+        );
+    }
     assert!(frames(&mut test, id).contains(&"size configured label".into()));
     let map = test.bridge.plugin_map.lock().unwrap();
     let metadata = map.reload_metadata(id).unwrap();
@@ -1709,6 +1722,7 @@ fn manifest_worker_failure_shows_log_command_before_long_name() {
     }
     assert!(logs.lock().unwrap().iter().any(|line| {
         line.contains(root.to_str().unwrap())
+            && line.contains(&format!("[exec:{}]", root.join("plugin.kdl").display()))
             && line.contains(&format!("Plugin worker {name} failed"))
     }));
     update(&mut test, id);

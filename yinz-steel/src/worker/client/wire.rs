@@ -254,6 +254,9 @@ impl WorkerRuntime {
             || self.wire.as_ref().is_some_and(v::Session::failed)
         {
             self.poison()
+        } else if self.ordinary {
+            // A named worker can stay idle indefinitely after Initialize.
+            self.diagnostics.offer_lines();
         }
         let outcome = outcome.map_err(|error| self.retired_error(error))?;
         Ok(outcome.map_result(|result| {

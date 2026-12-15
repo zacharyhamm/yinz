@@ -750,6 +750,9 @@ fn manifest(
     }
     let mut initial = Finished::success(id, Value::Unit);
     if worker.is_some() {
+        if mode == "manifest-configured" {
+            eprintln!("configured worker ready");
+        }
         initial.busy = Some(mode == "manifest-workers-busy");
         initial.worker_init = Some(WorkerInit {
             phase: Phase::Bind,
