@@ -569,6 +569,20 @@ fn gate(label: &str) -> io::Result<u8> {
     Ok(byte[0])
 }
 
+fn registration_commands(pattern: &str) -> [Json; 3] {
+    [
+        json!("InterceptKeyPresses"),
+        json!({"RegisterDefaultKeybindings":
+            r#"keybinds { normal { bind "Alt x" { NoOp; }; }; }"#
+        }),
+        json!({"SetPaneRegexHighlights":[{"Terminal":1},[{
+            "pattern":pattern, "style":"Emphasis0", "layer":"Hint",
+            "context":{}, "on_hover":false, "bold":false,
+            "italic":false, "underline":true
+        }]]}),
+    ]
+}
+
 fn manifest(
     mode: &str,
     init: Initialize,
@@ -714,9 +728,11 @@ fn manifest(
                     call.actor.as_ref().unwrap().id
                 )?;
                 match message.name.as_str() {
-                    "intercept" => {
+                    "register" => {
                         gate("active")?;
-                        callback(json!("InterceptKeyPresses"), None)??;
+                        for command in registration_commands("late") {
+                            callback(command, None)??;
+                        }
                     },
                     "interrupt" => {
                         gate("active")?;
@@ -751,8 +767,10 @@ fn manifest(
                         callback(json!({"RequestPluginPermissions":list}), Some(message.name))??;
                     },
                     "permissions" => {
-                        let allowed = callback(json!("GetLayoutDir"), None)?.is_ok();
-                        writeln!(log, "read {allowed}")?;
+                        match callback(json!("GetLayoutDir"), None)? {
+                            Ok(_) => writeln!(log, "read granted")?,
+                            Err(error) => writeln!(log, "read denied {error}")?,
+                        }
                         for (key, list) in [
                             ("read", json!(["ReadApplicationState"])),
                             ("empty", json!([])),
@@ -860,21 +878,9 @@ fn manifest(
                     callback(json!({"Subscribe":["Hook"]}), None)??;
                 }
                 if let Some(pattern) = mode.strip_prefix("manifest-register-") {
-                    callback(json!("InterceptKeyPresses"), None)??;
-                    callback(
-                        json!({"RegisterDefaultKeybindings":
-                            r#"keybinds { normal { bind "Alt x" { NoOp; }; }; }"#
-                        }),
-                        None,
-                    )??;
-                    callback(
-                        json!({"SetPaneRegexHighlights":[{"Terminal":1},[{
-                            "pattern":pattern, "style":"Emphasis0", "layer":"Hint",
-                            "context":{}, "on_hover":false, "bold":false,
-                            "italic":false, "underline":true
-                        }]]}),
-                        None,
-                    )??;
+                    for command in registration_commands(pattern) {
+                        callback(command, None)??;
+                    }
                 }
                 if mode == "manifest-register-load-crash" {
                     return Ok(());
@@ -882,7 +888,6 @@ fn manifest(
                 if mode == "manifest-grants" {
                     callback(json!("GetLayoutDir"), None)??;
                     let denial = callback(json!("CloseFocus"), None)?.unwrap_err();
-                    assert_eq!(denial,"'CloseFocus' requires 'ChangeApplicationState'; request it with RequestPluginPermissions");
                     writeln!(log, "{denial}")?;
                     for (name, list) in [
                         ("read", json!(["ReadApplicationState"])),

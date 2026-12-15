@@ -269,9 +269,8 @@ fn manifest_runner_grants() {
             "{log}"
         );
     }
-    assert!(log.contains(
-        "'CloseFocus' requires 'ChangeApplicationState'; request it with RequestPluginPermissions"
-    ));
+    let expected = r#"'CloseFocus' requires 'ChangeApplicationState'; add "ChangeApplicationState" to permissions in plugin.kdl and reload the plugin"#;
+    assert!(log.lines().any(|line| line == expected), "{log}");
     assert_eq!(fs::read(path).unwrap(), prior);
     grant(&mut test);
     assert!(test.bridge.permission_requests.is_empty());
@@ -1654,7 +1653,12 @@ fn manifest_worker_messages_permissions_and_timer() {
             log.contains("job 1 reply echo 1") && log.contains("job 2 permissions check 2"),
             "{log}"
         );
-        assert!(log.contains(&format!("read {granted}")), "{log}");
+        let expected = if granted {
+            "read granted"
+        } else {
+            r#"read denied 'GetLayoutDir' requires 'ReadApplicationState'; add "ReadApplicationState" to permissions in plugin.kdl and reload the plugin"#
+        };
+        assert!(log.lines().any(|line| line == expected), "{log}");
         assert_eq!(
             log.matches(&format!("answer read {answer} 2\nanswer empty Granted 2"))
                 .count(),
@@ -1724,7 +1728,7 @@ fn check_worker_stop(reload_git: bool) {
         } else {
             "workers-stop"
         },
-        "workers \"first\"\npermissions \"InterceptInput\"",
+        &format!("workers \"first\"\n{REGISTRATION_GRANTS}"),
     );
     let socket = control(&root);
     let mut test = TestBridge::new();
@@ -1749,8 +1753,9 @@ fn check_worker_stop(reload_git: bool) {
     let workers = registry(&test);
     let (generation, _, _) = workers.worker_state("first");
     let screen = test.receiver::<ScreenInstruction>();
+    let server = test.receiver::<ServerInstruction>();
     workers
-        .post("first", actor, "intercept".into(), String::new())
+        .post("first", actor, "register".into(), String::new())
         .unwrap();
     assert_eq!(receive(&socket), "active");
     if reload_git {
@@ -1775,14 +1780,28 @@ fn check_worker_stop(reload_git: bool) {
     assert_eq!(receive(&socket), "closing");
     socket.send_to(b"y", root.join("active")).unwrap();
     let deadline = Instant::now() + rv::default_timeout();
+    let mut intercepted = false;
     loop {
-        if let ScreenInstruction::InterceptKeyPresses(plugin, client) = screen
+        match screen
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap()
             .0
         {
-            assert_eq!((plugin, client), (id, actor));
-            break;
+            ScreenInstruction::InterceptKeyPresses(plugin, client) => {
+                assert_eq!((plugin, client), (id, actor));
+                intercepted = true;
+            },
+            ScreenInstruction::SetPluginRegexHighlights {
+                plugin_id,
+                highlights,
+                ..
+            } => {
+                assert_eq!(plugin_id, id);
+                assert_eq!(highlights[0].pattern, "late");
+                assert!(intercepted);
+                break;
+            },
+            _ => {},
         }
     }
     socket.send_to(b"y", root.join("closing")).unwrap();
@@ -1792,13 +1811,37 @@ fn check_worker_stop(reload_git: bool) {
     let releases: Vec<_> = screen
         .try_iter()
         .filter_map(|(instruction, _)| match instruction {
-            ScreenInstruction::ClearKeyPressesIntercepts(plugin, client) if plugin == id => {
-                Some(client)
+            ScreenInstruction::ClearKeyPressesIntercepts(plugin, client) => {
+                assert_eq!((plugin, client), (id, None));
+                Some("release")
+            },
+            ScreenInstruction::ClearAllPluginHighlights(plugin) => {
+                assert_eq!(plugin, id);
+                Some("clear")
             },
             _ => None,
         })
         .collect();
-    assert_eq!(releases, [None]);
+    assert_eq!(releases, ["release", "clear"]);
+    let bindings: Vec<_> = server
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ServerInstruction::RebindKeys {
+                plugin_id,
+                keys_to_rebind,
+                ..
+            } if !keys_to_rebind.is_empty() => {
+                assert_eq!(plugin_id, Some(id));
+                Some("bind")
+            },
+            ServerInstruction::ResetManifestKeybinds(plugin) => {
+                assert_eq!(plugin, id);
+                Some("reset")
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bindings, ["bind", "reset"]);
     assert_eq!(
         calls(&root)
             .lines()

@@ -978,8 +978,8 @@ impl PluginBridge {
         // `PinnedExecutor::execute_plugin_unload`.
         // Git reload metadata already describes the replacement. Identify the
         // removed instances under their guest locks on the pinned thread.
-        // A shared worker can intercept for any actor during Unload, so wait
-        // for every instance's workers to join before clearing the plugin.
+        // Workers can register defaults, highlights and intercepts during
+        // Unload. Reset the whole plugin only after all workers have joined.
         let retired_manifest = Arc::new(AtomicBool::new(false));
         let last_cleanup = plugins_to_cleanup.len().saturating_sub(1);
         if plugins_to_cleanup.is_empty() && still_loading {
@@ -991,9 +991,7 @@ impl PluginBridge {
                 .execute_plugin_unload(pid, move |senders, _, _| {
                     unloaded_while_loading.lock().unwrap().remove(&pid);
                     if pending_manifest {
-                        let _ = senders.send_to_screen(
-                            ScreenInstruction::ClearKeyPressesIntercepts(pid, None),
-                        );
+                        reset_manifest_registrations(&senders, pid, None);
                     }
                 });
         }
@@ -1026,9 +1024,7 @@ impl PluginBridge {
                         retired_manifest.store(true, Ordering::Relaxed);
                     }
                     if index == last_cleanup && retired_manifest.load(Ordering::Relaxed) {
-                        let _ = senders.send_to_screen(
-                            ScreenInstruction::ClearKeyPressesIntercepts(pid, None),
-                        );
+                        reset_manifest_registrations(&senders, pid, None);
                     }
                 };
             let accepted = if index == last_cleanup {

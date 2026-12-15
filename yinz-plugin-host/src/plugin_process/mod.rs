@@ -20,9 +20,7 @@ use yinz_steel::runner_client::{
     LogBuffer, Outcome,
 };
 use yinz_steel::InterruptHandle;
-use yinz_types::data::{
-    CommandType, Event, PermissionStatus, PermissionType, PipeMessage, PluginCommand,
-};
+use yinz_types::data::{CommandType, Event, PermissionStatus, PipeMessage, PluginCommand};
 
 use crate::plugin_map::{PluginEnv, CANCELLED_BY_HOST};
 use crate::response::DecodedResponse;
@@ -1228,13 +1226,7 @@ fn dispatch_command(
         if permission_answer_pending(env) {
             bail!("'{command_type}' requires '{permission}'; wait for PermissionRequestResult before calling it");
         }
-        if env.fixed_grants
-            && permission == PermissionType::RunCommands
-            && matches!(
-                command_type,
-                CommandType::RegisterAgentProvider | CommandType::RegisterProjectProvider
-            )
-        {
+        if env.fixed_grants {
             bail!("'{command_type}' requires '{permission}'; add \"{permission}\" to permissions in plugin.kdl and reload the plugin");
         }
         bail!("'{command_type}' requires '{permission}'; request it with RequestPluginPermissions");
