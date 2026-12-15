@@ -715,9 +715,12 @@ Set `"confirmation"` to `#t` to put Cancel before Submit and show scrollable con
 
 All choice fields support typing to search their options. Left and Right select adjacent options.
 Steel adds a **Browse…** action alongside text entry for `file` and `directory` fields.
-[Rust providers](PLUGIN_SDK.md#rust-command-palette) supply the action and picker handling themselves.
-Browsing requires `MessageAndLaunchOtherPlugins`. The palette releases input while the picker is open.
-A selected path updates the field. Cancellation preserves all field values.
+Steel releases palette input while the picker is open, updates only the selected field
+and preserves all values on cancellation. Browsing requires `MessageAndLaunchOtherPlugins`.
+
+[Rust providers](PLUGIN_SDK.md#rust-command-palette) supply the action and picker handling.
+Save the full draft from `Execute` and return it in `Reply::Fields` on selection or cancellation.
+Omitting a text field clears it.
 
 Dynamic nested action sources refresh once per second while visible.
 Refresh preserves the query and selected action ID. Navigation and dismissal invalidate pending refreshes.

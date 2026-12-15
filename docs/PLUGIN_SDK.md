@@ -112,7 +112,20 @@ at most 16 fields and the 256 KiB reply limit.
 
 The Rust `file` and `directory` constructors provide text entry. Steel adds
 **Browse…** separately when building the form. For browsing in Rust, add
-your own form action and handle the picker request and result.
+your own form action and grant `MessageAndLaunchOtherPlugins`.
+
+**`Reply::Fields` replaces all text values.** Omitting a field clears its
+text, so returning just the selected path can erase an unrelated draft.
+
+1. Save the scope and the complete `values` map from the Browse action's
+   `Message::Execute`. Call `host.palette_suspend(scope.clone(), true)`
+   before starting `host.pick`.
+2. On `Ok(Some(path))`, replace only the value for the browsed field in the
+   saved map. On `Ok(None)` (cancellation), leave the map unchanged.
+3. Resume with `host.palette_suspend(scope.clone(), false)` before calling
+   `host.palette_reply(scope, Ok(Reply::Fields { values }))` with the full
+   map. If the picker fails to start or returns an error, resume first
+   and reply with `Err(reason)` on the same scope.
 
 Use `palette::sanitize` to expand tabs and remove terminal escapes and controls
 while preserving newlines. Apply `palette::escape_literal` to protect literal
