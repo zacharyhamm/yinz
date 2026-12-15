@@ -76,6 +76,14 @@ impl Builds {
         })
     }
 
+    fn build_in_progress(&self, id: PluginId) -> bool {
+        self.handoffs.values().any(|handoff| handoff.id == id)
+            || self
+                .pending
+                .values()
+                .any(|p| p.attempt.id == id && !matches!(p.phase, Phase::Resolving(..)))
+    }
+
     fn busy(&self, id: PluginId) -> bool {
         self.pending.values().any(|p| p.attempt.id == id)
             || self.handoffs.values().any(|handoff| handoff.id == id)
@@ -139,6 +147,24 @@ fn background<T: Send + 'static>(
 }
 
 impl PluginBridge {
+    fn show_attachment_build(&self, id: PluginId, client: ClientId, failed: bool) {
+        if self.panes.lock().unwrap().surface(id) != Some(Surface::Pane) {
+            return;
+        }
+        let mut indication = LoadingIndication::building(format!("plugin_{id}"));
+        if failed {
+            indication.indicate_loading_error(format!(
+                "Build failed for plugin_{id}\nRetry with yinz plugins reload plugin_{id}"
+            ));
+        }
+        self.senders
+            .send_to_screen(ScreenInstruction::StartClientPluginLoadingIndication(
+                id, client, indication,
+            ))
+            .context("show attachment build status")
+            .non_fatal();
+    }
+
     fn track_attachment(&mut self, id: PluginId, client: ClientId) {
         self.attaching.entry((id, client)).or_insert_with(|| {
             self.next_load_id += 1;
@@ -160,6 +186,9 @@ impl PluginBridge {
         // The executor may already have taken its peer snapshot. Keep the
         // same ticket until replay can see which clients actually started.
         self.track_attachment(id, client);
+        if self.builds.build_in_progress(id) {
+            self.show_attachment_build(id, client, false);
+        }
         self.builds.deferred.entry(id).or_default().push(client);
         true
     }
@@ -171,17 +200,7 @@ impl PluginBridge {
     }
 
     pub(in crate::plugin_bridge) fn check_build(&self, id: PluginId) -> Result<()> {
-        if self
-            .builds
-            .handoffs
-            .values()
-            .any(|handoff| handoff.id == id)
-            || self
-                .builds
-                .pending
-                .values()
-                .any(|p| p.attempt.id == id && !matches!(p.phase, Phase::Resolving(..)))
-        {
+        if self.builds.build_in_progress(id) {
             bail!("plugin_{id} build already in progress");
         }
         Ok(())
@@ -349,6 +368,14 @@ impl PluginBridge {
                 selection.marker.get_or_insert_with(|| {
                     LogIdentity::manifest(&selection.config.location, &file.selected).marker()
                 });
+                if matches!(attempt.purpose, Purpose::Reload(_)) {
+                    self.builds.next += 1;
+                    self.log_reload_build(
+                        attempt.id,
+                        self.builds.next,
+                        "failed before starting the build program. See latest_error in yinz plugins list --running --json",
+                    );
+                }
                 return self.publish(attempt, selection, true);
             }
         }
@@ -378,6 +405,7 @@ impl PluginBridge {
             .clone();
         if let Purpose::Attach(client) = attempt.purpose {
             self.track_attachment(attempt.id, client);
+            self.show_attachment_build(attempt.id, client, false);
         } else if matches!(attempt.purpose, Purpose::Reload(_)) {
             self.log_reload_build(attempt.id, ticket, "queued");
         }
@@ -569,6 +597,7 @@ impl PluginBridge {
             let marker = selection.marker.as_deref().unwrap_or_default();
             log::error!("{marker} {diagnostic}");
             if let Purpose::Attach(client) = purpose {
+                self.show_attachment_build(id, client, true);
                 self.discard_attachment(id, client, &diagnostic);
                 // Preserve a failed reload while its live generation still serves.
                 if self.builds.errors.contains_key(&id)

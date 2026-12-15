@@ -19,6 +19,7 @@ const DOT_STATES: u128 = 4;
 pub struct LoadingIndication {
     pub ended: bool,
     error: Option<String>,
+    building: bool,
     plugin_name: String,
     terminal_emulator_colors: Option<Styling>,
     override_previous_error: bool,
@@ -34,6 +35,16 @@ impl LoadingIndication {
             ..Default::default()
         }
     }
+    /// Attachment builds can wait behind another load of the same plugin.
+    /// Show a steady message without taking over its shared animation clock.
+    pub fn building(plugin_name: String) -> Self {
+        Self {
+            building: true,
+            plugin_name,
+            ..Self::default()
+        }
+    }
+
     /// Date the load from `started_at` rather than from now: the dots and the grace before the
     /// indication shows count from there.
     pub fn with_started_at(mut self, started_at: Instant) -> Self {
@@ -142,6 +153,8 @@ impl Display for LoadingIndication {
                 red.bold()
                     .paint("ERROR IN PLUGIN - check logs for more info")
             ));
+        } else if self.building {
+            return write!(f, "Building {}", cyan.paint(plugin_name));
         } else {
             let loading_text = "Loading";
             stringified.push_str(&format!("{} {}", loading_text, cyan.paint(plugin_name)));

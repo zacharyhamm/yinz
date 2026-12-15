@@ -305,6 +305,9 @@ enum PaneState {
 
 #[derive(Debug)]
 struct Entry {
+    /// Saved separately because resolving a Git source can consume the completion
+    /// before we even know whether the manifest declares a build.
+    build_target: Option<PaneId>,
     background: bool,
     /// The raw scan result for the current load configuration: the eval check compares the
     /// evaluated module's declaration against it.
@@ -487,6 +490,12 @@ impl PaneLedger {
     /// Record what the launcher asked for. Called by `load_plugin` before the load is prepared.
     pub(crate) fn request(&mut self, plugin_id: PluginId, load_id: u64, request: PaneRequest) {
         let entry = Entry {
+            build_target: match &request {
+                PaneRequest::Show(show) => {
+                    show.completion.as_ref().and_then(|c| c.plugin_build_target)
+                },
+                _ => None,
+            },
             background: matches!(request, PaneRequest::Parked { .. }),
             scanned: None,
             load_id,
@@ -558,6 +567,46 @@ impl PaneLedger {
             run: Box::new(origin.run().clone()),
             completion,
         })]
+    }
+
+    /// Only a built pane needs the launch-time focus. Ordinary launches keep
+    /// their existing client placement and explicit targets always win.
+    pub(crate) fn declare_built_pane(
+        &mut self,
+        plugin_id: PluginId,
+        load_id: u64,
+    ) -> (Prepared, Vec<PaneEffect>) {
+        if let Some(entry) = self.entries.get_mut(&plugin_id)
+            && entry.load_id == load_id
+            && let PaneState::Pending {
+                request: Some(PaneRequest::Show(show)),
+                ..
+            } = &mut entry.state
+            && show.in_place
+            && show.pane_id_to_replace.is_none()
+        {
+            let Some(target) = entry.build_target else {
+                return (
+                    Prepared::Abort,
+                    vec![
+                        toast(
+                            plugin_id,
+                            format!(
+                                "Cannot open plugin_{plugin_id}. No pane was focused at launch."
+                            ),
+                        ),
+                        PaneEffect::Unload(plugin_id),
+                    ],
+                );
+            };
+            show.pane_id_to_replace = Some(target);
+            // The caller already has its ID. Carry only placement metadata back
+            // so the screen can report a lost target without a second reply.
+            let mut placement = NotificationEnd::detached();
+            placement.plugin_build_target = Some(target);
+            show.completion = Some(placement);
+        }
+        self.declare(plugin_id, load_id, true)
     }
 
     /// The prepare step learned the plugin's declaration (`scanned`, already evaluated against

@@ -924,6 +924,26 @@ fn screen_of(pane: &PluginPane, client: ClientId) -> String {
     pane.dump_screen(false, Some(client)).trim_end().to_owned()
 }
 
+#[test]
+fn attachment_build_feedback_is_private_until_retry_renders() {
+    let mut pane = test_plugin_pane(8, 64, Offset::default());
+    let owner = ClientId::new(1);
+    let joining = ClientId::new(2);
+    pane.add_client(owner);
+    plugin_frame(&mut pane, owner, b"owner");
+    pane.start_client_loading_indication(joining, LoadingIndication::building("plugin_7".into()));
+    pane.add_client(joining);
+    assert_eq!(screen_of(&pane, joining), "Building plugin_7");
+    let mut failed = LoadingIndication::building("plugin_7".into());
+    failed.indicate_loading_error("Build failed. Retry with yinz plugins reload plugin_7".into());
+    pane.start_client_loading_indication(joining, failed);
+    pane.progress_animation_offset();
+    assert!(screen_of(&pane, joining).contains("yinz plugins reload plugin_7"));
+    assert_eq!(screen_of(&pane, owner), "owner");
+    plugin_frame(&mut pane, joining, b"retry");
+    assert_eq!(screen_of(&pane, joining), "retry");
+}
+
 // Regression test: a client attaching loads its own instance of every non-shared plugin, and
 // that load used to raise the plugin-wide loading indication, wiping the tab bar of every client
 // already attached. Their instances get a state update that changes nothing once the newcomer's

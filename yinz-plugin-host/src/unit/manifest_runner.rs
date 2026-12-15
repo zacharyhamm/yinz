@@ -3500,6 +3500,25 @@ fn manifest_build_attachment_replays_only_joining_client_in_order() {
     test.bridge.add_client(ClientId::new(2)).unwrap();
     events.wait("attach started", || root.join("entered").exists());
     test.bridge.add_client(ClientId::new(3)).unwrap();
+    let screen = test.receiver::<ScreenInstruction>();
+    let indications: Vec<_> = screen
+        .try_iter()
+        .filter_map(|(i, _)| match i {
+            ScreenInstruction::StartClientPluginLoadingIndication(pid, client, stage)
+                if pid == id =>
+            {
+                Some((client, stage.to_string()))
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        indications,
+        [
+            (ClientId::new(2), format!("Building plugin_{id}")),
+            (ClientId::new(3), format!("Building plugin_{id}")),
+        ]
+    );
     joining_key(&mut test, id, 1, 'a');
     joining_key(&mut test, id, 2, 'b');
     joining_pipe(&mut test, id, 2, "joining");
@@ -3582,6 +3601,23 @@ fn manifest_build_deferred_attachment_failure_rejects_only_its_waiter() {
         .unwrap()
         .contains(id, ClientId::new(2)));
     assert!(test.bridge.builds.errors[&id].contains("37"));
+    let failures: Vec<_> = test
+        .receiver::<ScreenInstruction>()
+        .try_iter()
+        .filter_map(|(i, _)| match i {
+            ScreenInstruction::StartClientPluginLoadingIndication(pid, client, stage)
+                if pid == id && stage.is_error() =>
+            {
+                Some((client, stage.to_string()))
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, ClientId::new(3));
+    assert!(failures[0]
+        .1
+        .contains(&format!("yinz plugins reload plugin_{id}")));
 }
 
 #[test]

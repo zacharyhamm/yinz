@@ -57,6 +57,8 @@ pub struct NotificationEnd {
     pub pane_metadata: yinz_types::data::PaneMetadataMap,
     /// The source of a duplicate or fork, checked by Screen before placement.
     pub agent_source: Option<crate::os_input_output::TerminalSource>,
+    /// Focus at launch, before a manifest build releases the action barrier.
+    pub plugin_build_target: Option<PaneId>,
     placement_pending: bool,
     /// Reported as the error when the handle drops before an owner confirms: see
     /// `require_confirmation`.
@@ -103,6 +105,7 @@ impl Clone for NotificationEnd {
             launch: self.launch.clone(),
             pane_metadata: self.pane_metadata.clone(),
             agent_source: self.agent_source.clone(),
+            plugin_build_target: self.plugin_build_target,
             placement_pending: self.placement_pending,
             unconfirmed_failure: self.unconfirmed_failure.clone(),
             switch_source_retained: self.switch_source_retained,
@@ -128,6 +131,7 @@ impl NotificationEnd {
             launch: None,
             pane_metadata: Default::default(),
             agent_source: None,
+            plugin_build_target: None,
             placement_pending: false,
             unconfirmed_failure: None,
             switch_source_retained: false,
@@ -142,6 +146,13 @@ impl NotificationEnd {
             stdout_message: None,
             followers: vec![],
         }
+    }
+
+    pub fn detached() -> Self {
+        let (sender, _) = oneshot::channel();
+        let mut notification = Self::new(sender);
+        notification.channel = None;
+        notification
     }
 
     pub fn for_agent_layout(placement: AgentTabPlacement) -> Self {
@@ -250,6 +261,7 @@ impl NotificationEnd {
             launch: None,
             pane_metadata: Default::default(),
             agent_source: None,
+            plugin_build_target: None,
             placement_pending: false,
             unconfirmed_failure: None,
             switch_source_retained: false,

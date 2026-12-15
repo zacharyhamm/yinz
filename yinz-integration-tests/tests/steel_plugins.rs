@@ -1583,6 +1583,101 @@ fn manifest_command(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn manifest_build_session_in_place_keeps_original_target() {
+    use yinz_types::cli::PluginState;
+    for remove_target in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::copy(
+            std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+            root.join("peer"),
+        )
+        .unwrap();
+        write_manifest_pane(&root, "BUILT");
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(root.join("plugin.kdl"))
+                .unwrap(),
+            "build \"./make\""
+        )
+        .unwrap();
+        yinz_test_support::write_warm_script(
+            &root.join("make"),
+            "while [ ! -f release ]; do :; done",
+        );
+        let mut session = TestRunner::new(TERMINAL_SIZE)
+            .with_config(&format!(
+                r#"
+load_plugins clear-defaults=true {{}}
+keybinds {{
+    normal {{
+        bind "Ctrl d" {{ LaunchPlugin "file:{}" {{ in_place true; close_replaced_pane true; }}; }}
+        bind "Ctrl e" {{ FocusNextPane; }}
+    }}
+}}
+"#,
+                root.display()
+            ))
+            .with_layout(LayoutInfo::Stringified(
+                "layout { pane focus=true; pane; }".into(),
+            ))
+            .start();
+        let first = session.expect_pty_spawn();
+        let second = session.expect_pty_spawn();
+        first.output(b"ORIGINAL\r\n");
+        second.output(b"SURVIVOR\r\n");
+        session.wait_until("both terminals", |s| {
+            s.contains("ORIGINAL") && s.contains("SURVIVOR")
+        });
+        session.send_stdin(b"a");
+        first.wait_for_stdin("initial focus", |b| b.contains(&b'a'));
+        session.send_stdin(b"\x04");
+        session.send_stdin(b"\x05");
+        session.send_stdin(b"b");
+        second.wait_for_stdin("changed focus during build", |b| b.contains(&b'b'));
+        let pending = wait_for_plugin_state(&session, &root, PluginState::Loading);
+        if remove_target {
+            first.exit(Some(0));
+            session.wait_until("original target closed", |s| {
+                !s.contains("ORIGINAL") && s.contains("SURVIVOR")
+            });
+        }
+        fs::write(root.join("release"), "").unwrap();
+        if remove_target {
+            session.wait_until("placement declined", |s| {
+                s.contains(&format!("Cannot open plugin_{}", pending.id))
+            });
+        } else {
+            session.wait_until("only original replaced", |s| {
+                s.contains("size BUILT;") && s.contains("SURVIVOR") && !s.contains("ORIGINAL")
+            });
+        }
+        let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+        while !first.is_exited()
+            || (remove_target
+                && !lifecycle(
+                    &session,
+                    yinz_types::cli::PluginOperation::Inspect,
+                    &root,
+                    None,
+                )
+                .plugins
+                .is_empty())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "replacement did not settle"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!second.is_exited());
+        session.quit();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn manifest_build_session_foreground_acknowledges_before_headless_or_failure() {
     use yinz_types::cli::PluginState;
     let dir = tempfile::tempdir().unwrap();
@@ -2161,10 +2256,36 @@ fn manifest_build_session_retarget_log_and_recovery() {
     );
     fs::remove_file(&current).unwrap();
     symlink(&second, &current).unwrap();
+    fs::rename(second.join("make"), second.join("saved-make")).unwrap();
+    manifest_command(&session, &["plugins", "reload", &target]);
+    let log = manifest_command(&session, &["plugins", "log", &target]);
+    let log = String::from_utf8(log.stdout).unwrap();
+    assert!(
+        log.contains(&format!("{target} reload build #"))
+            && log.contains("failed before starting the build program")
+            && log.contains("yinz plugins list --running --json"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("second/plugin.kdl") && !log.contains("./make"),
+        "{log}"
+    );
+    let rejected = wait_for_plugin_state(&session, &first, PluginState::Running);
+    assert_eq!(rejected.id, id);
+    let reason = rejected.latest_error.unwrap();
+    assert!(
+        reason.contains("second/plugin.kdl") && reason.contains("make"),
+        "{reason}"
+    );
+    fs::rename(second.join("saved-make"), second.join("make")).unwrap();
     manifest_cli(&session, "reload", &target, id);
     wait_for_status(PluginState::Running, || {
         let mut response = lifecycle(&session, PluginOperation::Inspect, &first, None);
-        response.plugins.retain(|p| p.latest_error.is_some());
+        response.plugins.retain(|p| {
+            p.latest_error
+                .as_ref()
+                .is_some_and(|e| e.contains("23") && !e.contains("Reload build pending"))
+        });
         response
     });
     let cli = |args: &[&str]| {

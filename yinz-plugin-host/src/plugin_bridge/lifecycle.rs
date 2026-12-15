@@ -248,6 +248,8 @@ impl LoadingContext {
             let mut panes = self.panes.lock().unwrap();
             let (prepared, effects) = if ticket.reload {
                 panes.redeclare(self.plugin_id, ticket.load_id, declared)
+            } else if declared && self.runner.build().is_some() {
+                panes.declare_built_pane(self.plugin_id, ticket.load_id)
             } else {
                 panes.declare(self.plugin_id, ticket.load_id, declared)
             };

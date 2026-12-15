@@ -370,6 +370,37 @@ fn plugin_panes_repeated_early_failures_update_the_preserved_slot() {
     assert_eq!(ledger.presence(P1), Some(true));
 }
 
+#[test]
+fn manifest_build_in_place_only_pins_implicit_built_targets() {
+    let focus = PaneId::Plugin(PluginId::new(2));
+    let named = PaneId::Plugin(PluginId::new(3));
+    for (build, explicit, expected) in [
+        (false, None, None),
+        (true, Some(named), Some(named)),
+        (true, None, Some(focus)),
+    ] {
+        let mut ledger = PaneLedger::default();
+        let mut request = show(1, Some(CLIENT), None);
+        request.in_place = true;
+        request.pane_id_to_replace = explicit;
+        let (mut end, mut rx) = completion();
+        end.plugin_build_target = Some(focus);
+        request.completion = Some(end);
+        ledger.request(P1, 1, PaneRequest::Show(Box::new(request)));
+        drop(ledger.resolving(P1, 1));
+        assert_eq!(answered(&mut rx).affected_pane_id, Some(PaneId::Plugin(P1)));
+        let (_, effects) = if build {
+            ledger.declare_built_pane(P1, 1)
+        } else {
+            ledger.declare(P1, 1, true)
+        };
+        let PaneEffect::Screen(ScreenInstruction::AddPlugin(add)) = &effects[0] else {
+            panic!("expected placement");
+        };
+        assert_eq!(add.pane_id_to_replace, expected);
+    }
+}
+
 /// A git plugin's declaration waits for its repository. The screen hears at once that it is
 /// loading, so a second launch finds it, and the launch is answered with its id at once rather
 /// than after the clone. What it then turns out to be reaches the screen without a completion,

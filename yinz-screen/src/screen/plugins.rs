@@ -142,6 +142,12 @@ impl Screen {
         completion_tx: Option<NotificationEnd>,
         overlay_placement: Option<OverlayPlacement>,
     ) -> Result<()> {
+        let mut completion_tx = completion_tx;
+        if should_open_in_place && pane_id_to_replace.is_none() {
+            completion_tx
+                .get_or_insert_with(NotificationEnd::detached)
+                .plugin_build_target = self.active_pane_id(client_id);
+        }
         run_plugin.populate_run_plugin_if_needed(&self.core.plugin_aliases);
         self.core
             .bus
@@ -554,7 +560,7 @@ impl Screen {
             if let Some(pane_id_to_replace) = pane_id_to_replace {
                 let client_tab_index_or_pane_id =
                     ClientTabIndexOrPaneId::PaneId(pane_id_to_replace);
-                self.replace_pane(
+                let placed = self.replace_pane(
                     PaneId::Plugin(plugin_id),
                     None,
                     Some(run_plugin),
@@ -563,6 +569,17 @@ impl Screen {
                     client_tab_index_or_pane_id,
                     &mut completion_tx,
                 );
+                if !placed
+                    && completion_tx
+                        .as_ref()
+                        .is_some_and(|c| c.plugin_build_target.is_some())
+                {
+                    self.receive_toast(
+                        format!("Cannot open plugin_{plugin_id}. The original pane is no longer available."),
+                        None, None, None, None,
+                    )?;
+                    return Ok(false);
+                }
             } else if let Some(client_id) = client_id {
                 let client_tab_index_or_pane_id = ClientTabIndexOrPaneId::ClientId(client_id);
                 self.replace_pane(
