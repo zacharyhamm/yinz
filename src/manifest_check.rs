@@ -122,6 +122,14 @@ impl Targets<'_> {
             return Ok(None);
         };
         if !manifest::explicit(&path) {
+            if matches!(mode, SelectionMode::Check)
+                && path.extension().is_some_and(|ext| ext == "kdl")
+            {
+                anyhow::bail!(
+                    "{}: select a manifest named exactly plugin.kdl or its containing directory, or a Scheme file (.scm, .ss or .sld)",
+                    path.display()
+                );
+            }
             return Ok(None);
         }
         let selection = match selected {

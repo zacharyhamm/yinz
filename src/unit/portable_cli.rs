@@ -1549,6 +1549,37 @@ fn bundle_installation_preserves_unrelated_files_and_preflights_conflicts() {
 }
 
 #[test]
+fn manifest_cli_misnamed_kdl_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("panel.kdl"),
+        "runner \"exec\"\ncommand \"true\"",
+    )
+    .unwrap();
+    for target in [&["--file", "./panel.kdl"][..], &["./panel.kdl"]] {
+        let mut check = command(dir.path());
+        check.args(["plugins", "check"]).args(target);
+        let text = check.output().unwrap();
+        assert_eq!(text.status.code(), Some(1));
+        let json = check.arg("--json").output().unwrap();
+        assert_eq!(json.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+        let diagnostics = report["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        let message = diagnostics[0].as_str().unwrap();
+        for part in [
+            "panel.kdl",
+            "named exactly plugin.kdl",
+            "containing directory",
+            ".scm, .ss or .sld",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+        failure(text, message);
+    }
+}
+
+#[test]
 fn plugin_check_targets_have_text_json_parity() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
