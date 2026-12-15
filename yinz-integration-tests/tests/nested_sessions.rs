@@ -967,11 +967,14 @@ fn descend_on_first_load_when_guest_pane_is_already_focused() {
 
     nested.guest.wait_for_app_load();
     let host_descended_on_load = nested.wait_until_host_composites_settled_guest(
-        "host descended into the already-focused guest pane at load",
+        "host descended into the already-focused guest pane and displayed its cursor at load",
         single_blank_pane_guest_settled,
         |host_grid| {
+            // The composite matcher skips the guest cursor. The host's two
+            // header rows put the guest's row 2 cursor on row 4.
             host_descended_bar_with_ascend_keys_settled(host_grid)
                 && host_tab_bar_renamed_to_guest(host_grid, &guest_session_name)
+                && host_grid.cursor_is_at(col(0).row(4))
         },
     );
     assert_snapshot!(
