@@ -80,11 +80,16 @@ case "$*" in
   'tree -q -p yinz-integration-tests '*) echo 'nix v0.30.1 []' ;;
   'build --locked --offline -p yinz-plugin-protocol --bin v1_runner --features test-support')
     cp /usr/bin/true target/debug/v1_runner || exit 1 ;;
+  'build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support')
+    cp /usr/bin/true target/debug/sdk_runner || exit 1 ;;
   'build --locked --offline -p yinz-steel --example steel_history --features test-support')
     mkdir -p target/debug/examples && cp /usr/bin/true target/debug/examples/steel_history || exit 1 ;;
   'nextest run --profile unit'*|'test --no-fail-fast'*|'test --doc'*)
     [ "$YINZ_TEST_V1_RUNNER" = "$YINZ_TEST_CACHE_ROOT/worker/v1_runner" ] &&
       [ -x "$YINZ_TEST_V1_RUNNER" ] || exit 96
+    [ "$YINZ_TEST_SDK_RUNNER" = "$YINZ_TEST_CACHE_ROOT/worker/sdk_runner" ] &&
+      [ -f "$YINZ_TEST_SDK_RUNNER" ] && [ -x "$YINZ_TEST_SDK_RUNNER" ] || exit 94
+    echo 'sdk runner validated' >> "$GATE_LOG"
     [ "$YINZ_STEEL_HISTORY" = "$YINZ_TEST_CACHE_ROOT/worker/steel_history" ] &&
       [ -x "$YINZ_STEEL_HISTORY" ] && [ -s "$YINZ_STEEL_HISTORY.receipt" ] || exit 97
     case "$*" in
@@ -166,12 +171,12 @@ exit 0
         if no_nextest == "0" {
             assert!(
                 calls.contains(
-                    "3|nextest run --profile unit --workspace --exclude yinz-integration-tests\n"
+                    "3|nextest run --profile unit --workspace --exclude yinz-integration-tests\nsdk runner validated\n"
                 ),
                 "{calls}"
             );
             assert!(
-                calls.contains("3|test --doc --workspace --exclude yinz-integration-tests\n"),
+                calls.contains("3|test --doc --workspace --exclude yinz-integration-tests\nsdk runner validated\n"),
                 "{calls}"
             );
             assert!(
@@ -181,7 +186,7 @@ exit 0
         } else {
             assert!(
                 calls.contains(
-                    "3|test --no-fail-fast --workspace --exclude yinz-integration-tests --\n"
+                    "3|test --no-fail-fast --workspace --exclude yinz-integration-tests --\nsdk runner validated\n"
                 ),
                 "{calls}"
             );
