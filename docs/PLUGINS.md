@@ -318,12 +318,22 @@ Each item in `manifests` has a path and either its declared runner or a parse di
 ```sh
 yinz plugins check panel
 yinz plugins check --file ./panel/plugin.kdl --json
-yinz plugins check ./panel --handshake
 ```
 
-For a managed name, `panel/plugin.kdl` takes precedence over implicit `panel.scm`.
-Use an explicit `.scm`, `.ss` or `.sld` suffix to select Scheme. Checks also accept
-a configured alias or a file URL. An alias supplies its configuration to discovery.
+For offline `plugins check`, the bare managed name `panel` selects
+`panel/plugin.kdl` before `panel.scm`. Use an explicit `.scm`, `.ss` or `.sld`
+suffix to check Scheme. Without a configured alias, a fresh `plugins start panel`
+looks for `panel.scm`, even if you just checked the manifest.
+
+To check, probe and start the same manifest, use its absolute file URL throughout.
+You can also use a configured manifest alias in all three commands. The alias
+supplies its configuration to discovery.
+
+```sh
+yinz plugins check file:///absolute/path/panel/plugin.kdl
+yinz plugins check file:///absolute/path/panel/plugin.kdl --handshake
+yinz plugins start file:///absolute/path/panel/plugin.kdl
+```
 
 The static check validates the manifest, effective runner, launch and build commands,
 entrypoint and provider JSON. It runs no build or runner. A missing launch file
