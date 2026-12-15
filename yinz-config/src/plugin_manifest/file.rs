@@ -313,13 +313,13 @@ fn read_selection<T>(
                 .map(|path| Declaration::agent_provider(selected, path)),
         ];
         for declaration in declarations.into_iter().flatten() {
-            validate(
-                &binding,
-                declaration,
-                manifest.build.is_some(),
-                &mut validation,
-            )
-            .map_err(&error)?;
+            match validate(&binding, declaration, manifest.build.is_some()).map_err(&error)? {
+                Validated::Provider(expected) => {
+                    validation.provider = Some((declaration, expected))
+                },
+                Validated::BuildOutput => validation.pending = true,
+                Validated::Ready => {},
+            }
         }
     }
 
@@ -403,12 +403,17 @@ impl ManifestFile {
     }
 }
 
-fn validate<'a>(
+enum Validated {
+    Ready,
+    BuildOutput,
+    Provider(NativePathMetadata),
+}
+
+fn validate(
     binding: &Binding<'_>,
-    declaration: Declaration<'a>,
+    declaration: Declaration<'_>,
     has_build: bool,
-    validation: &mut Validation<'a>,
-) -> Result<(), Cause> {
+) -> Result<Validated, Cause> {
     let result = validate_manifest_path(declaration, binding.parent(), binding.root())
         .map_err(|e| Cause::Declaration(e.to_string()))?;
     let lookup = matches!(declaration.field(), Field::Command | Field::Build)
@@ -416,17 +421,12 @@ fn validate<'a>(
     let provisional =
         has_build && !lookup && matches!(declaration.field(), Field::Command | Field::Entrypoint);
     match result.outcome {
-        Outcome::Confirmed(proof) => {
-            if declaration.field() == Field::AgentProvider {
-                validation.provider = Some((declaration, proof.original.named));
-            }
-            Ok(())
+        Outcome::Confirmed(proof) if declaration.field() == Field::AgentProvider => {
+            Ok(Validated::Provider(proof.original.named))
         },
-        Outcome::Lookup if lookup => Ok(()),
-        Outcome::BuildOutput { .. } if provisional => {
-            validation.pending = true;
-            Ok(())
-        },
+        Outcome::Confirmed(_) => Ok(Validated::Ready),
+        Outcome::Lookup if lookup => Ok(Validated::Ready),
+        Outcome::BuildOutput { .. } if provisional => Ok(Validated::BuildOutput),
         _ => {
             let rule = if provisional {
                 "expected a regular file or valid missing build output within the containment root"

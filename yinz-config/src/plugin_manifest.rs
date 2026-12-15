@@ -16,7 +16,9 @@ mod text;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod file;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use file::{inspect_manifest, read_agent_provider, read_manifest, ManifestFile, ManifestFileError};
+pub use file::{
+    inspect_manifest, read_agent_provider, read_manifest, ManifestFile, ManifestFileError,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
