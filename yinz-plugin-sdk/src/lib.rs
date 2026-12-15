@@ -64,6 +64,41 @@
 //! redraw flag for both Load and the first subsequent Tick. Only the host
 //! schedules ticks and renders. Starting work does not delay Load.
 //!
+//! # Command palette
+//!
+//! The default SDK includes [palette]. The introductory Git pin in the
+//! plugin guide predates these helpers. Give the parent plugin the
+//! `ReadApplicationState` grant and advertise the palette capability.
+//! Unlike Steel, Rust plugins manage their own registration tokens and handles.
+//! Supply a token to [Host::palette_register] and reuse it for
+//! [Host::palette_unregister]. Keep the incoming scope for [Host::palette_reply],
+//! [Host::palette_suspend] and [Host::palette_close]. Each call acknowledges
+//! one command. [palette::decode] logs malformed messages once and returns None.
+//!
+//! ```
+//! use yinz_plugin_sdk::{palette::{decode, Message, Reply}, Capabilities, Host, Json, Plugin};
+//!
+//! struct Provider;
+//! impl Plugin for Provider {
+//!     const CAPABILITIES: Capabilities = Capabilities {
+//!         palette: true, ..Capabilities::NONE
+//!     };
+//!     fn palette(&mut self, message: Json, host: &mut Host<'_>) {
+//!         let Some(Message::Discover { scope, .. }) = decode(message, host) else { return };
+//!         let reply = Reply::Actions { actions: vec![] };
+//!         if let Err(error) = host.palette_reply(scope, Ok(reply)) {
+//!             host.log(&error.to_string());
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! Build validated fields with [palette::text], [palette::directory],
+//! [palette::multiline], [palette::number], [palette::file], [palette::key]
+//! and [palette::choice]. Use [palette::sanitize] to remove terminal controls,
+//! then [palette::escape_literal] for literal text in Markdown. Rendering
+//! Markdown in the plugin still requires the `markdown` feature.
+//!
 //! # Continuing inside a host call
 //!
 //! [Host::defer] queues a one-shot callback for the end of this call.
@@ -201,6 +236,7 @@ mod capture;
 mod deferred;
 mod dispatch;
 mod host;
+pub mod palette;
 mod plugin;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod stdio;

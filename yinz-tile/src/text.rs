@@ -8,6 +8,8 @@
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use yinz_types::graphemes::{display_width, prefix_within};
 
+pub use yinz_types::text::escape_literal;
+
 /// Sum the display widths of whole grapheme clusters on a single line.
 /// Use [`sanitize`] first for raw input, then measure each line separately.
 pub fn width(line: &str) -> usize {

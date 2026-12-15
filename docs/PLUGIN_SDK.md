@@ -75,6 +75,37 @@ See `yinz plugins docs protocol` for [results](PLUGIN_PROTOCOL.md#typed-synchron
 For example, the clock subscribes before RunCommand and checks the later
 RunCommandResult by context. Acknowledgement alone says nothing about exit.
 
+### Rust command palette
+
+The Git pin above predates the palette helpers. Use a checkout containing
+`yinz_plugin_sdk::palette`. The [standalone greeting example](../yinz-plugin-sdk/src/unit/consumer/examples/palette.rs)
+uses default features. Grant the parent plugin `ReadApplicationState` and
+set `palette: true` in `Plugin::CAPABILITIES`.
+
+Call `host.palette_register(id, title, registration, static_actions)` with
+your own registration token. Keep it for `host.palette_unregister(registration)`.
+Rust providers manage their own callback handles and process release messages.
+The raw `Plugin::palette` hook still receives bare JSON. Call
+`palette::decode(message, host)` once per delivery. On malformed input it
+logs one diagnostic and returns `None`. Return from the hook in that case.
+
+Use the delivered scope for `host.palette_reply(scope, Ok(reply))` or
+`host.palette_reply(scope, Err(reason))`, `host.palette_suspend(scope, suspended)`
+and `host.palette_close(scope)`. All five calls return `Result<(), Error>`.
+Success acknowledges receipt. The host validates replies and can release
+invalid views' handles. Report failures once without resending.
+
+Pass an ID, label and `palette::Input` settings to `text`, `directory`,
+`multiline`, `number`, `file` or `key`. Even an empty help or error string
+selects an input for text and directory. Use `choice` with a list of options
+and an optional default (otherwise the first option). Each constructor
+validates one field. The host checks the complete form for unique IDs,
+at most 16 fields and the 256 KiB reply limit.
+
+Use `palette::sanitize` to expand tabs and remove terminal escapes and controls
+while preserving newlines. Apply `palette::escape_literal` to protect literal
+content in Markdown. Neither helper requires the optional renderer.
+
 ### Deferred work and workers
 
 Move owned data into one-shot callbacks. Share mutable state with
@@ -117,6 +148,10 @@ pending work except an open picker. Save its selection for a fresh render.
 | `yinz-command` | `Host::command` or `Host::raw_json` |
 | `yinz-request-render`, `yinz-log` | `Host::request_render`, `Host::log` |
 | `yinz-sleep`, `yinz-wait-for-permissions` | `Host::sleep` with a Duration, `Host::wait_for_permissions` |
+| `yinz-palette-register`, `yinz-palette-unregister` | `Host::palette_register`, `Host::palette_unregister` |
+| Steel palette callbacks | `Plugin::palette`, `palette::decode`, `Host::palette_reply`, `Host::palette_suspend`, `Host::palette_close` |
+| Steel palette form fields | `palette::{text, directory, multiline, number, file, key, choice}` |
+| `yinz-markdown-escape`, `yinz-text-sanitize` | `palette::escape_literal`, `palette::sanitize` |
 | `yinz-register-workers` | `Plugin::register_workers` |
 | `yinz-post-worker`, `yinz-post-plugin` | `Host::post_worker`, `Host::post_plugin` |
 | `yinz-wait-for-event` | No general wait helper. Subscribe and match in `update`. |

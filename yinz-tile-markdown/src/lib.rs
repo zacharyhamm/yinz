@@ -37,6 +37,7 @@ use pulldown_cmark::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use yinz_tile::prelude::Text;
+pub use yinz_tile::text::escape_literal;
 use yinz_tile::text::sanitize;
 
 /// How one displayed character is painted.
@@ -378,31 +379,6 @@ pub fn escape_inline(text: &str) -> String {
         out.push(if ch == '\n' || ch == '\r' { ' ' } else { ch });
     }
     out
-}
-
-/// Escape literal palette display text, including block markers and HTML entities.
-/// Newlines remain line breaks so callers can also protect plain text documents.
-pub fn escape_literal(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    let mut leading = true;
-    for ch in text.chars() {
-        // Entities preserve indentation without opening a code block that ignores escapes.
-        if leading && matches!(ch, ' ' | '\t') {
-            escaped.push_str(if ch == ' ' { "&#32;" } else { "&#9;" });
-            continue;
-        }
-        if ch.is_ascii_punctuation() {
-            escaped.push('\\');
-        }
-        if ch == '\n' {
-            // Keep blank lines inside one paragraph so Markdown cannot collapse them.
-            escaped.push_str("&#10;");
-        } else {
-            escaped.push(ch);
-        }
-        leading = ch == '\n';
-    }
-    escaped
 }
 
 /// One block of markdown: a run of styled characters, and the prefixes its first and

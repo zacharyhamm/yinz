@@ -1,4 +1,4 @@
-use yinz_plugin_sdk::{Capabilities, Host, Plugin, run};
+use yinz_plugin_sdk::{run, Capabilities, Host, Plugin};
 
 struct Hello;
 

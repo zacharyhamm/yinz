@@ -68,14 +68,29 @@ fn palette_display_validation_rejects_ambiguous_controls_and_oversize_payloads()
         initial_value: Some("b".into()),
     };
     assert!(form(vec![field]).validate().is_err());
-    let field = Field::Text {
-        id: "field".into(),
+    let field = |i: usize| Field::Text {
+        id: i.to_string(),
         label: "Text".into(),
         initial_value: String::new(),
     };
-    assert!(form(vec![field.clone()]).validate().is_ok());
-    assert!(form(vec![field.clone(); 2]).validate().is_err());
-    assert!(form(vec![field; 17]).validate().is_err());
+    assert!(form(vec![field(1); 2]).validate().is_err());
+    assert!(form((0..16).map(field).collect()).validate().is_ok());
+    assert!(form((0..17).map(field).collect()).validate().is_err());
+    let invalid = Field::Input {
+        id: "1".into(),
+        label: "Count".into(),
+        initial_value: String::new(),
+        options: InputOptions {
+            kind: "unknown".into(),
+            ..Default::default()
+        },
+    };
+    assert!(invalid.validate().is_err());
+    assert!(form(vec![invalid.clone()]).validate().is_err());
+    assert_eq!(
+        form(vec![field(1), invalid]).validate().unwrap_err(),
+        "Palette field IDs must be unique"
+    );
     assert!(Reply::View {
         view: View::Text {
             title: "Text".into(),
@@ -345,4 +360,76 @@ fn client_timezone_palette_context_accepts_older_json() {
     context.timezone = Some("Asia/Kolkata".into());
     let json = serde_json::to_value(context).unwrap();
     assert_eq!(json["timezone"], "Asia/Kolkata");
+}
+
+#[test]
+fn host_messages_round_trip_through_bare_json() {
+    use serde_json::{json, to_value, Value};
+    let check = |message: Message, expected: Value| {
+        let wire = to_value(message).unwrap();
+        assert_eq!(wire, expected);
+        assert_eq!(
+            to_value(Message::try_from(wire).unwrap()).unwrap(),
+            expected
+        );
+    };
+    let scope = Scope {
+        registration: "r".into(),
+        opening: 2,
+        view: 3,
+        revision: 4,
+    };
+    let token = json!({"registration":"r","opening":2,"view":3,"revision":4});
+    for populated in [false, true] {
+        let context = Context {
+            client_id: 7,
+            pane_id: PaneId::from_legacy(8, populated),
+            tab_id: 9,
+            current_project: populated.then(|| "project".into()),
+            timezone: populated.then(|| "UTC".into()),
+            viewport: populated.then(|| ActionViewport {
+                visible_ids: vec!["a".into()],
+                selected_id: Some("a".into()),
+            }),
+        };
+        let expected = if populated {
+            json!({"clientId":7,"paneId":{"Plugin":8},"tabId":9,"currentProject":"project",
+                "timezone":"UTC","viewport":{"visibleIds":["a"],"selectedId":"a"}})
+        } else {
+            json!({"clientId":7,"paneId":{"Terminal":8},"tabId":9,"currentProject":null,"timezone":null})
+        };
+        check(
+            Message::Discover {
+                scope: scope.clone(),
+                context: context.clone(),
+                query: "q".into(),
+                source: populated.then(|| "nested".into()),
+            },
+            json!({"type":"discover","scope":token,"context":expected,"query":"q","source":populated.then_some("nested")}),
+        );
+        check(
+            Message::Execute {
+                scope: scope.clone(),
+                context,
+                handle: "h".into(),
+                values: populated.then(|| BTreeMap::from([("a".into(), "雪".into())])),
+            },
+            json!({"type":"execute","scope":token,"context":expected,"handle":"h","values":populated.then(|| json!({"a":"雪"}))}),
+        );
+    }
+    check(
+        Message::Cancel { scope },
+        json!({"type":"cancel","scope":token}),
+    );
+    check(
+        Message::Release {
+            handles: vec!["h".into()],
+        },
+        json!({"type":"release","handles":["h"]}),
+    );
+    check(
+        Message::Dismiss { opening: 2 },
+        json!({"type":"dismiss","opening":2}),
+    );
+    check(Message::Disconnect, json!({"type":"disconnect"}));
 }

@@ -464,10 +464,7 @@ impl Runtime {
             yinz_tile_markdown::escape_literal(&text)
         });
         engine.register_fn("yinz-text-sanitize", |text: String| -> String {
-            String::from_utf8_lossy(&strip_ansi_escapes::strip(text.replace('\t', "    ")))
-                .chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-                .collect()
+            yinz_types::text::sanitize(&text)
         });
         engine.register_fn(
             "yinz-text-truncate",

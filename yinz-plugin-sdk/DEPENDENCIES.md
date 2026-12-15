@@ -20,7 +20,7 @@ the native Yinz worker. Dependency boundary tests query all targets.
 
 ```sh
 cargo build --locked --offline -p yinz-plugin-sdk --lib
-cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer/Cargo.toml
+cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer/Cargo.toml --bins --example palette
 cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer/Cargo.toml --no-default-features --features ui --example ui
 cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer/Cargo.toml --no-default-features --features markdown --example markdown
 env CARGO_NET_OFFLINE=true cargo x test -p yinz-plugin-sdk
@@ -34,7 +34,7 @@ The package-only test command runs the unit tests and then
 main and the executed `src/testing.rs` harness example. A name filter
 skips the doc phase.
 
-The separate consumer builds check the default Hello plugin, the UI-only
+The separate consumer builds check the default Hello and palette plugins, the UI-only
 public API and the Markdown API with its implied UI feature. Each uses
 only the SDK. The lockfile includes optional packages for all three.
 

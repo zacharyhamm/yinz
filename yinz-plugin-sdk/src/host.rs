@@ -1,6 +1,9 @@
 use crate::{
-    capture::Buffer, protocol, v1, wire::Callback, Actor, CommandType, Error, Json, PermissionType,
-    PluginCommand, PluginIds, TypedReply,
+    capture::Buffer,
+    palette::{Command, Reply, Scope},
+    protocol, v1,
+    wire::Callback,
+    Actor, CommandType, Error, Json, PermissionType, PluginCommand, PluginIds, TypedReply,
 };
 use std::{io::Write, path::PathBuf};
 
@@ -77,21 +80,64 @@ impl Host<'_> {
     }
     /// Enqueue a job on a named worker under the current actor.
     pub fn post_worker(&mut self, worker: &str, name: &str, payload: &str) -> Result<(), Error> {
-        self.post(PluginCommand::PostMessageTo(
+        self.call_unit(PluginCommand::PostMessageTo(
             crate::types::data::PluginMessage::new_to_worker(worker, name, payload),
         ))
     }
     /// Send a CustomMessage to the subscribed parent.
     pub fn post_plugin(&mut self, name: &str, payload: &str) -> Result<(), Error> {
-        self.post(PluginCommand::PostMessageToPlugin(
+        self.call_unit(PluginCommand::PostMessageToPlugin(
             crate::types::data::PluginMessage::new_to_plugin(name, payload),
         ))
     }
-    fn post(&mut self, command: PluginCommand) -> Result<(), Error> {
+    fn call_unit(&mut self, command: PluginCommand) -> Result<(), Error> {
         self.call(command, |reply| match reply {
             TypedReply::Unit(()) => Some(()),
             _ => None,
         })
+    }
+    /// Register a provider with a caller-owned token. Success only acknowledges the command.
+    pub fn palette_register(
+        &mut self,
+        id: &str,
+        title: &str,
+        registration: &str,
+        static_actions: bool,
+    ) -> Result<(), Error> {
+        self.call_unit(PluginCommand::CommandPalette(Command::Register {
+            id: id.into(),
+            title: title.into(),
+            registration: registration.into(),
+            static_actions,
+        }))
+    }
+    /// Send the original result so the host can release handles even on validation failure.
+    pub fn palette_reply(
+        &mut self,
+        scope: Scope,
+        result: Result<Reply, String>,
+    ) -> Result<(), Error> {
+        self.call_unit(PluginCommand::CommandPalette(Command::Reply {
+            scope,
+            result,
+        }))
+    }
+    /// Suspend or resume the scoped palette.
+    pub fn palette_suspend(&mut self, scope: Scope, suspended: bool) -> Result<(), Error> {
+        self.call_unit(PluginCommand::CommandPalette(Command::Suspend {
+            scope,
+            suspended,
+        }))
+    }
+    /// Close the scoped palette.
+    pub fn palette_close(&mut self, scope: Scope) -> Result<(), Error> {
+        self.call_unit(PluginCommand::CommandPalette(Command::Close { scope }))
+    }
+    /// Remove the provider registered with this token.
+    pub fn palette_unregister(&mut self, registration: &str) -> Result<(), Error> {
+        self.call_unit(PluginCommand::CommandPalette(Command::Unregister {
+            registration: registration.into(),
+        }))
     }
     pub fn get_plugin_ids(&mut self) -> Result<PluginIds, Error> {
         self.call(PluginCommand::GetPluginIds, |r| match r {

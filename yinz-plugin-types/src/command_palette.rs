@@ -156,6 +156,70 @@ impl Field {
             | Self::Choice { id, .. } => id,
         }
     }
+
+    /// Validate one field. The enclosing reply checks uniqueness and size limits.
+    pub fn validate(&self) -> Result<(), String> {
+        label(self.id())?;
+        self.validate_contents()
+    }
+
+    fn validate_contents(&self) -> Result<(), String> {
+        match self {
+            Self::Input {
+                label: name,
+                initial_value,
+                options,
+                ..
+            } => {
+                label(name)?;
+                plain_text(initial_value)?;
+                plain_text(&options.help)?;
+                plain_text(&options.error)?;
+                if !["text", "number", "multiline", "file", "directory", "key"]
+                    .contains(&options.kind.as_str())
+                {
+                    return Err("Unknown palette input kind".into());
+                }
+                if options
+                    .minimum
+                    .zip(options.maximum)
+                    .is_some_and(|(min, max)| min > max)
+                {
+                    return Err("Invalid number bounds".into());
+                }
+            },
+            Self::Directory {
+                label: name,
+                initial_value,
+                ..
+            }
+            | Self::Text {
+                label: name,
+                initial_value,
+                ..
+            } => {
+                label(name)?;
+                plain_text(initial_value)?;
+            },
+            Self::Choice {
+                label: name,
+                options,
+                initial_value,
+                ..
+            } => {
+                label(name)?;
+                if options.is_empty()
+                    || initial_value.as_ref().is_some_and(|v| !options.contains(v))
+                {
+                    return Err("Palette choices require options and a valid default".into());
+                }
+                for option in options {
+                    label(option)?;
+                }
+            },
+        }
+        Ok(())
+    }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -245,7 +309,7 @@ pub enum Command {
     },
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Message {
     Discover {
@@ -270,6 +334,14 @@ pub enum Message {
         opening: u64,
     },
     Disconnect,
+}
+
+impl TryFrom<serde_json::Value> for Message {
+    type Error = serde_json::Error;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        serde_json::from_value(value)
+    }
 }
 
 pub fn label(value: &str) -> Result<(), String> {
@@ -387,63 +459,7 @@ impl Reply {
                         if !ids.insert(field.id()) {
                             return Err("Palette field IDs must be unique".into());
                         }
-                        match field {
-                            Field::Input {
-                                label: name,
-                                initial_value,
-                                options,
-                                ..
-                            } => {
-                                label(name)?;
-                                plain_text(initial_value)?;
-                                plain_text(&options.help)?;
-                                plain_text(&options.error)?;
-                                if !["text", "number", "multiline", "file", "directory", "key"]
-                                    .contains(&options.kind.as_str())
-                                {
-                                    return Err("Unknown palette input kind".into());
-                                }
-                                if options
-                                    .minimum
-                                    .zip(options.maximum)
-                                    .is_some_and(|(min, max)| min > max)
-                                {
-                                    return Err("Invalid number bounds".into());
-                                }
-                            },
-                            Field::Directory {
-                                label: name,
-                                initial_value,
-                                ..
-                            }
-                            | Field::Text {
-                                label: name,
-                                initial_value,
-                                ..
-                            } => {
-                                label(name)?;
-                                plain_text(initial_value)?;
-                            },
-                            Field::Choice {
-                                label: name,
-                                options,
-                                initial_value,
-                                ..
-                            } => {
-                                label(name)?;
-                                if options.is_empty()
-                                    || initial_value.as_ref().is_some_and(|v| !options.contains(v))
-                                {
-                                    return Err(
-                                        "Palette choices require options and a valid default"
-                                            .into(),
-                                    );
-                                }
-                                for option in options {
-                                    label(option)?;
-                                }
-                            },
-                        }
+                        field.validate_contents()?;
                     }
                     Ok(())
                 },
