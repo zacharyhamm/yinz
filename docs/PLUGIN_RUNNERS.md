@@ -16,8 +16,9 @@ parent with synchronous hooks and optional owned callbacks. Its
 See [dependencies and native checks](../yinz-plugin-sdk/DEPENDENCIES.md).
 
 Linux and macOS sessions load manifest parents and Steel plugins.
-[PLUGINS.md](PLUGINS.md) covers selection, reload and stop. The runner-author walk-through and examples
-belong to #418.
+[PLUGINS.md](PLUGINS.md) covers selection, reload and stop. See the
+[Rust clock](PLUGINS.md#rust-clock) for a working SDK pane. The broader
+runner-author walk-through belongs to #418.
 
 A *runner* is a supervised child process that runs one plugin instance or one
 named worker of that instance. The host talks to it over the protocol below.

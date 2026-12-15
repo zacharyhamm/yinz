@@ -658,6 +658,14 @@ impl TestSession {
         self.main_client.wait_until_raw_output(what, predicate)
     }
 
+    /// Extract a value from the current grid as soon as the requested content appears.
+    pub fn wait_for_grid<T>(&self, what: &str, observe: impl Fn(&GridSnapshot) -> Option<T>) -> T {
+        self.main_client
+            .fake_client_handle
+            .client_screen
+            .wait_for_grid(what, observe)
+    }
+
     pub fn snapshot(&self) -> GridSnapshot {
         self.main_client.snapshot()
     }

@@ -626,3 +626,46 @@ the `web` alias with a `title` setting. To customize it further, point
 [`yinz-web-agent-app`](PLUGIN_SDK.md#standard-agent-app) and wraps its hooks
 or [adds sections](PLUGIN_SDK.md#adding-a-section).
 Unlike the builtin, a custom web plugin must request `RunCommands`.
+
+## Rust clock
+
+On Linux or macOS, try the pane in `example-plugins/rust-clock`. This workspace
+member uses the SDK at `../../yinz-plugin-sdk` with the `ui` feature. Its manifest
+grants `RunCommands` for a fixed `/usr/bin/true` probe. The pane shows the
+plugin ID from a typed reply and displays `Probe ok` when the matching command
+result arrives.
+
+From the repository root in a Yinz session, build and stage the example.
+The manifest shows the Cargo build command. Cargo places the binary in the
+workspace target directory, while `./rust-clock` must be inside the manifest
+directory. Copy both files together before launching.
+
+```sh
+stage="$PWD/target/clock-pane"
+mkdir -p "$stage"
+cargo build -p rust-clock
+cp example-plugins/rust-clock/plugin.kdl "$stage/"
+cp target/debug/rust-clock "$stage/rust-clock.new"
+mv "$stage/rust-clock.new" "$stage/rust-clock"
+yinz action launch-or-focus-plugin "file:$stage"
+```
+
+Press `x` in the pane to start a one-second timer. After edits, repeat the build
+and both copies and rename the new executable into place before reloading.
+Reload resets the count and starts a fresh runner. Stop it when finished.
+
+```sh
+yinz plugins reload "file:$stage"
+yinz plugins stop "file:$stage"
+```
+
+Run the SDK tests and the whole-app test from the repository root. The latter
+uses a private copy of the prebuilt executable and omits the build declaration
+in its temporary manifest.
+
+```sh
+cargo x test -p rust-clock
+cargo x integration-test -E 'test(rust_clock_manifest_session)' -j 16
+```
+
+`yinz plugins docs guide` includes all four files after the Scheme examples.

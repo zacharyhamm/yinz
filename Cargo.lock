@@ -4853,6 +4853,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-clock"
+version = "0.1.0"
+dependencies = [
+ "yinz-plugin-sdk",
+]
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"

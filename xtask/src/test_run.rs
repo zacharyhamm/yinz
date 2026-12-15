@@ -73,6 +73,21 @@ impl TestRun {
         Ok(worker)
     }
 
+    pub fn retain_rust_clock(&self, sh: &xshell::Shell) -> anyhow::Result<PathBuf> {
+        use xshell::cmd;
+        let cargo = crate::cargo()?;
+        cmd!(sh, "{cargo} build --locked -p rust-clock --bin rust-clock")
+            .run()
+            .context("build Rust clock example")?;
+        let clock = self.path().join("worker/rust-clock");
+        std::fs::copy(
+            crate::project_root().join("target/debug/rust-clock"),
+            &clock,
+        )
+        .context("retain Rust clock example")?;
+        Ok(clock)
+    }
+
     pub fn retain_v1_runner(&self, sh: &xshell::Shell) -> anyhow::Result<PathBuf> {
         use xshell::cmd;
         let cargo = crate::cargo()?;

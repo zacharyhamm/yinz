@@ -63,9 +63,9 @@ fn gate_runs_integration_and_aggregates_failures() {
     let metadata = root.path().join("metadata.json");
     fs::write(&metadata, members.to_string()).unwrap();
     let cargo = root.path().join("cargo-stub");
-    fs::write(
+    yinz_test_support::write_warm_script(
         &cargo,
-        r#"#!/bin/sh
+        r#"
 printf '%s|%s\n' "$NEXTEST_TEST_THREADS" "$*" >> "$GATE_LOG"
 case "$*" in
   'metadata '*) cat "$GATE_METADATA" ;;
@@ -93,14 +93,19 @@ case "$*" in
     esac
     [ "$YINZ_SOCKET_DIR" = "$YINZ_TEST_CACHE_ROOT/sockets" ] || exit 99
     exit "$GATE_FAILURE" ;;
+  'build --locked -p rust-clock --bin rust-clock')
+    cp /usr/bin/true target/debug/rust-clock || exit 1 ;;
+  'nextest run -p yinz-integration-tests'*|'test -p yinz-integration-tests'*)
+    [ "$YINZ_TEST_RUST_CLOCK" = "$YINZ_TEST_CACHE_ROOT/worker/rust-clock" ] &&
+      [ -f "$YINZ_TEST_RUST_CLOCK" ] && [ -x "$YINZ_TEST_RUST_CLOCK" ] || exit 95
+    echo 'clock validated' >> "$GATE_LOG"
+    exit "$GATE_FAILURE" ;;
   'fmt '*|'clippy '*|'nextest run '*) exit "$GATE_FAILURE" ;;
   'nextest --version') exit "$GATE_NO_NEXTEST" ;;
 esac
 exit 0
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     for (failure, no_nextest, graph_failure) in [
         ("0", "0", "0"),
         ("1", "0", "0"),
@@ -129,6 +134,15 @@ exit 0
             "{stdout}\n{stderr}"
         );
         let calls = fs::read_to_string(log).unwrap();
+        let (_, after_build) = calls
+            .split_once("16|build --locked -p rust-clock --bin rust-clock\n")
+            .unwrap_or_else(|| panic!("missing clock build in {calls}"));
+        assert!(
+            after_build.contains("-p yinz-integration-tests\nclock validated\n")
+                || after_build
+                    .contains("-p yinz-integration-tests -- --test-threads=1\nclock validated\n"),
+            "{calls}"
+        );
         for root in ["yinz-tile", "yinz-tile-markdown"] {
             let expected = format!(
                 "3|tree --locked -p {root} --edges normal,build --target all --prefix none --format {{p}} --color never"

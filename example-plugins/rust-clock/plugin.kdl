@@ -1,0 +1,5 @@
+runner "exec"
+command "./rust-clock"
+pane
+permissions "RunCommands"
+build "cargo" "build" "-p" "rust-clock"

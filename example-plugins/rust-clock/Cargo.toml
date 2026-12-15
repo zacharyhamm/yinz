@@ -1,0 +1,11 @@
+[package]
+name = "rust-clock"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+yinz-plugin-sdk = { path = "../../yinz-plugin-sdk", features = ["ui"] }

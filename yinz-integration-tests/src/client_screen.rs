@@ -21,6 +21,7 @@ struct ReceivedBytes {
 struct ReceivedBytesWithChangeSignal {
     received_bytes: Mutex<ReceivedBytes>,
     change_signal: Condvar,
+    grid_changes: std::sync::OnceLock<yinz_test_support::Watched<()>>,
     stdout_tap: Mutex<Option<crossbeam::channel::Sender<Vec<u8>>>>,
 }
 
@@ -77,6 +78,17 @@ impl ClientScreen {
         let size = *self.size.lock().unwrap();
         let bytes = self.inner.received_bytes.lock().unwrap().bytes.clone();
         render_bytes(&bytes, size)
+    }
+
+    pub(crate) fn wait_for_grid<T>(
+        &self,
+        what: &str,
+        observe: impl Fn(&GridSnapshot) -> Option<T>,
+    ) -> T {
+        let changes = self.inner.grid_changes.get_or_init(Default::default);
+        changes.wait_until(what, crate::default_timeout(), |_| {
+            observe(&self.snapshot())
+        })
     }
 
     pub fn raw_bytes(&self) -> Vec<u8> {
@@ -187,6 +199,11 @@ impl std::io::Write for ClientScreenWriter {
             let _ = stdout_tap.send(buf.to_vec());
         }
         self.inner.change_signal.notify_all();
+        // The observer takes the Watched lock before reading the snapshot.
+        drop(received_bytes);
+        if let Some(changes) = self.inner.grid_changes.get() {
+            drop(changes.lock());
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {

@@ -1765,7 +1765,16 @@ pub(crate) fn plugins(
         PluginsCli::Docs { section } => {
             let content = match section.as_str() {
                 "index" => "guide: plugin authoring guide\nsdk: Steel Scheme SDK reference\nprotocol: command and event shapes\ntesting: plugin test API\nrepositories: Git repository plugins",
-                "guide" => concat!(include_str!("../docs/PLUGINS.md"), "\n\nClock example:\n\n", include_str!("../example-plugins/clock.scm"), "\n\nPermission and command example:\n\n", include_str!("../example-plugins/capabilities.scm")),
+                "guide" => concat!(
+                    include_str!("../docs/PLUGINS.md"),
+                    "\n\nClock example:\n\n", include_str!("../example-plugins/clock.scm"),
+                    "\n\nPermission and command example:\n\n", include_str!("../example-plugins/capabilities.scm"),
+                    "\n\n## Rust clock files\n",
+                    "\n### plugin.kdl\n\n```kdl\n", include_str!("../example-plugins/rust-clock/plugin.kdl"), "```\n",
+                    "\n### Cargo.toml\n\n```toml\n", include_str!("../example-plugins/rust-clock/Cargo.toml"), "```\n",
+                    "\n### src/main.rs\n\n```rust\n", include_str!("../example-plugins/rust-clock/src/main.rs"), "```\n",
+                    "\n### src/unit/clock.rs\n\n```rust\n", include_str!("../example-plugins/rust-clock/src/unit/clock.rs"), "```\n",
+                ),
                 "repositories" => include_str!("../docs/GIT_PLUGINS.md"),
                 "sdk" => include_str!("../docs/PLUGIN_SDK.md"),
                 "protocol" => include_str!("../docs/PLUGIN_PROTOCOL.md"),

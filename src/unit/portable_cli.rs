@@ -54,6 +54,41 @@ fn success(out: Output) -> Value {
     serde_json::from_slice(&out.stdout).expect("exactly one JSON value")
 }
 #[test]
+fn plugins_docs_guide_bundles_rust_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let response = success(
+        command(dir.path())
+            .args(["plugins", "docs", "guide"])
+            .output()
+            .unwrap(),
+    );
+    let guide = response["content"].as_str().unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("example-plugins/rust-clock");
+    for (file, language) in [
+        ("plugin.kdl", "kdl"),
+        ("Cargo.toml", "toml"),
+        ("src/main.rs", "rust"),
+        ("src/unit/clock.rs", "rust"),
+    ] {
+        let source = std::fs::read_to_string(root.join(file)).unwrap();
+        assert!(
+            guide.contains(&format!("### {file}\n\n```{language}\n{source}```")),
+            "{file}"
+        );
+    }
+    for usage in [
+        "cargo build -p rust-clock",
+        "yinz action launch-or-focus-plugin",
+        "yinz plugins reload",
+        "yinz plugins stop",
+        "cargo x test -p rust-clock",
+        "test(rust_clock_manifest_session)",
+    ] {
+        assert!(guide.contains(usage), "{usage}");
+    }
+}
+
+#[test]
 fn plugins_docs_guide_distinguishes_manifest_and_steel() {
     let dir = tempfile::tempdir().unwrap();
     let response = success(
