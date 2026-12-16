@@ -1025,22 +1025,22 @@ async function drive(
   } {
     const auto = driver.autoRepair;
     if (!auto) return {};
+    const sameScope = auto.issueDigest === state.issue.digest &&
+      auto.planVersion === state.planVersion &&
+      auto.rollbackId === state.rollbackId;
     if (
-      auto.issueDigest !== state.issue.digest ||
-      auto.planVersion !== state.planVersion ||
-      auto.rollbackId !== state.rollbackId
-    ) {
-      return {
-        reason:
-          "The auto-repair request covered earlier requirements, plan or rollback; renew it with drive --auto-repair",
-      };
-    }
-    if (
-      Math.max(auto.rounds, automaticRepairCount(state)) >= AUTO_REPAIR_ROUNDS
+      automaticRepairCount(state) >= AUTO_REPAIR_ROUNDS ||
+      (sameScope && auto.rounds >= AUTO_REPAIR_ROUNDS)
     ) {
       return {
         reason:
           `Auto-repair stopped after ${AUTO_REPAIR_ROUNDS} rounds. Select repairs or ignore findings explicitly for each further round`,
+      };
+    }
+    if (!sameScope) {
+      return {
+        reason:
+          "The auto-repair request covered earlier requirements, plan or rollback; renew it with drive --auto-repair",
       };
     }
     const pending = pendingReviewFindings(state);

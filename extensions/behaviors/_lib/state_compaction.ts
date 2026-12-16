@@ -87,6 +87,14 @@ function attempt<T>(read: () => T): T | string {
   }
 }
 
+// Repair import clears the current reviews, but delta scope still checks the pair.
+function repairReviewDigests(state: LifecycleState) {
+  return (state.reviewDecisions ?? []).filter((d) => d.repair.length).map(
+    ({ codeReview, uxReview }) =>
+      codeReviewDigest({ ...state, codeReview, uxReview }),
+  );
+}
+
 /**
  * The identities and obligations compaction must preserve: review and decision
  * fingerprints, finding lineage, follow-ups, ignores and the active repair.
@@ -108,6 +116,9 @@ export function continuityFacts(state: LifecycleState) {
         codeReviewDigest({ ...state, uxReview: undefined }),
       )
       : null,
+    repairs: repairReviewDigests(state).map((digest) =>
+      aliasedFingerprint(state, digest)
+    ),
     prior: priorImplementationFindings(state).map((record) => [
       identityKey(record.ref),
       record.fixed,
@@ -177,6 +188,10 @@ export async function compactState(
       ),
     );
   }
+  const legacyRepairs = repairReviewDigests(legacy);
+  repairReviewDigests(compact).forEach((digest, index) => {
+    alias(digest, aliasedFingerprint(legacy, legacyRepairs[index]));
+  });
   const state = StateSchema.parse({
     ...compact,
     ...(Object.keys(aliases).length ? { fingerprintAliases: aliases } : {}),

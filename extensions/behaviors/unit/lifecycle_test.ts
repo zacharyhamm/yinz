@@ -32,6 +32,8 @@ import {
   verificationPlan,
   VerificationSchema,
 } from "../_lib/lifecycle.ts";
+import { memoryDiffStore } from "../_lib/review_diffs.ts";
+import { compactState } from "../_lib/state_compaction.ts";
 
 function withUx(state: LifecycleState): LifecycleState {
   return transition(state, "review_ux", {
@@ -2403,11 +2405,11 @@ Deno.test("re-reviews after a repair pass are delta-scoped to the repair diff", 
     "regression",
   ]);
 });
-Deno.test("an ignored finding carries forward through delta re-reviews until it changes", () => {
+Deno.test("an ignored finding carries forward through compaction and delta re-reviews until it changes", async () => {
   const first = withUx(codeStage());
   const refs = priorImplementationFindings(first).map((p) => p.ref);
   const [bugRef, styleRef] = refs;
-  const repaired = transition(
+  const imported = transition(
     decide(first, ["bug"], ["style"]),
     "implement_review_fixes",
     {
@@ -2415,8 +2417,15 @@ Deno.test("an ignored finding carries forward through delta re-reviews until it 
       summary: "Fixed the bug",
     },
   );
+  const original = reviewScope(imported, "review_code", deltaBaseline);
+  assert(original.kind === "delta");
+  const store = memoryDiffStore();
+  const compacted = await compactState(imported, store);
+  assert(compacted.changed);
+  equal(reviewScope(compacted.state, "review_code", deltaBaseline), original);
+  const { state: repaired } = await compactState(compacted.state, store);
   const scope = reviewScope(repaired, "review_code", deltaBaseline);
-  assert(scope.kind === "delta");
+  equal(scope, original);
   const rereview = (
     finding: Record<string, unknown>,
     reviewScope: unknown = scope,

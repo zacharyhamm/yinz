@@ -7426,6 +7426,20 @@ Deno.test("auto-repair hands back to the user after its round limit and outside 
     ...state,
     reviewDecisions: [],
   });
+  // Exhausting a different plan's allowance does not prevent renewal.
+  h.resources.set("driver", {
+    ...DriverSchema.parse(h.resources.get("driver")),
+    autoRepair: {
+      request: "Repair the earlier plan",
+      createdAt: timestamp,
+      issueDigest: state.issue.digest,
+      planVersion: state.planVersion + 1,
+      rounds: 2,
+    },
+  });
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "address_review_findings");
+  assert(result(h).reason.includes("renew it with drive --auto-repair"));
   const persistent = h.controls.evidenceForRole!;
   h.controls.evidenceForRole = (task) => {
     if (task.role === "implement_review_fixes") {
@@ -7465,24 +7479,16 @@ Deno.test("auto-repair hands back to the user after its round limit and outside 
   equal(result(h).decision, "address_review_findings");
   equal(h.calls.length, launches);
   equal(DriverSchema.parse(h.resources.get("driver")).autoRepair?.rounds, 2);
-  // A request recorded for another plan version never applies.
-  const driver = DriverSchema.parse(h.resources.get("driver"));
-  h.resources.set("driver", {
-    ...driver,
-    autoRepair: { ...driver.autoRepair!, planVersion: 7, rounds: 0 },
-  });
-  await h.drive.execute({}, h.context);
-  equal(result(h).decision, "address_review_findings");
-  assert(
-    result(h).reason.includes("covered earlier requirements, plan or rollback"),
-    result(h).reason,
-  );
   await h.methods.restart_agent.execute({
     ...options,
     role: "review_ux",
     taskId: taskView(h.resources).id,
     request: "Restart UX review",
   }, h.context);
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "address_review_findings");
+  assert(result(h).reason.includes("Auto-repair stopped after 2 rounds"));
+  assert(!result(h).reason.includes("drive --auto-repair"));
   await h.drive.execute({
     autoRepair: { request: "Renew after restarting UX review" },
   }, h.context);
