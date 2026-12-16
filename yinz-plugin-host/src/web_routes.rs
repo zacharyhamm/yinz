@@ -2,7 +2,7 @@
 use super::{invalid, screen_lines, Checkout, MoveDestination, Operation, WebLaunch};
 use serde_json::{json, Map, Value};
 use std::path::{Component, Path as FilePath};
-use uuid::Uuid;
+use uuid::{Uuid, Variant, Version};
 use yinz_process::questions::PromptSubmission;
 use yinz_types::{
     agent::{
@@ -346,9 +346,12 @@ fn decode(
         }
         | Operation::Fork {
             ref submission_id, ..
+        }
+        | Operation::LaunchStatus {
+            ref submission_id, ..
         } if !submission_id
             .split_once('.')
-            .is_some_and(|(instance, _)| canonical_incarnation(instance)) =>
+            .is_some_and(|(instance, _)| valid_incarnation(instance)) =>
         {
             return Err(invalid_response(
                 "Use a server-qualified launch submission ID.",
@@ -363,7 +366,7 @@ fn decode(
             Checkout::Existing { path } if path.as_os_str().as_encoded_bytes().contains(&0) => {
                 return Err(invalid_response("Choose a valid absolute checkout path."));
             },
-            Checkout::New { branch } if !valid_checkout_branch(&branch) => {
+            Checkout::New { branch } if !valid_checkout_branch(branch.trim()) => {
                 return Err(invalid_response("Enter a valid Git branch name."));
             },
             _ => {},
@@ -374,7 +377,7 @@ fn decode(
         Operation::Move {
             destination: MoveDestination::Tab { incarnation, .. },
             ..
-        } if !canonical_incarnation(&incarnation) => {
+        } if !valid_incarnation(&incarnation) => {
             return Err(invalid_response("Invalid destination tab incarnation."));
         },
         Operation::File { path, .. }
@@ -405,6 +408,11 @@ fn decode(
                     ));
                 },
                 PromptSubmission::Question(submission) => {
+                    if !matches!(agent.kind.as_str(), "claude" | "codex") {
+                        return Err(invalid_response(
+                            "Only Claude and Codex support question responses.",
+                        ));
+                    }
                     if submission.answers.iter().any(|answer| {
                         answer
                             .text
@@ -431,8 +439,12 @@ fn decode(
     Ok(value)
 }
 
-fn canonical_incarnation(text: &str) -> bool {
-    Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text)
+fn valid_incarnation(text: &str) -> bool {
+    Uuid::parse_str(text).is_ok_and(|id| {
+        id.get_variant() == Variant::RFC4122
+            && id.get_version() == Some(Version::Random)
+            && id.hyphenated().to_string() == text
+    })
 }
 
 fn valid_checkout_branch(branch: &str) -> bool {

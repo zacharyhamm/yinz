@@ -7,6 +7,11 @@ use std::sync::{
 use yinz_types::web::WebAuth;
 
 const TOKEN: &str = "b0a5aea3-c1bf-4ac7-8df0-76127f928c2c";
+const UNISSUABLE_INCARNATIONS: [&str; 3] = [
+    "00000000-0000-0000-0000-000000000000",
+    "b0a5aea3-c1bf-1ac7-8df0-76127f928c2c",
+    "b0a5aea3-c1bf-4ac7-cdf0-76127f928c2c",
+];
 
 fn agent() -> Value {
     json!({"id":"a","kind":"codex","session_id":"s"})
@@ -1090,18 +1095,29 @@ fn launch_admission_checks_stateless_inputs() {
             json!({"agent":agent(),"submission_id":id,"kind":kind}),
         )
     };
+    let status = |id: &str| {
+        post(
+            "/api/agent/launch-status",
+            json!({"agent":agent(),"submission_id":id}),
+        )
+    };
     let existing = json!({"type":"existing","path":"/tmp/checkout"});
     let unknown = json!({"error":{"code":"launch_unknown","message":"No launch receipt"}});
+    let restarted = json!({"error":{"code":"target_changed","message":"The server restarted after this launch."}});
     for bad in [
-        "retry",
-        TOKEN,
-        "invalid.retry",
-        &format!("{}.retry", TOKEN.replace('-', "")),
-    ] {
+        "retry".to_owned(),
+        TOKEN.to_owned(),
+        "invalid.retry".to_owned(),
+        format!("{}.retry", TOKEN.replace('-', "")),
+        format!("{}.retry", TOKEN.to_ascii_uppercase()),
+    ]
+    .into_iter()
+    .chain(UNISSUABLE_INCARNATIONS.map(|instance| format!("{instance}.retry")))
+    {
         for request in [
-            launch(bad, "codex", existing.clone()),
-            dupe(bad),
-            fork(bad, "claude"),
+            launch(&bad, "codex", existing.clone()),
+            dupe(&bad),
+            fork(&bad, "claude"),
         ] {
             steel.early_rejection(
                 &request,
@@ -1111,10 +1127,24 @@ fn launch_admission_checks_stateless_inputs() {
                 503,
             );
         }
+        steel.early_rejection(
+            &status(&bad),
+            false,
+            "Use a server-qualified launch submission ID.",
+            restarted.clone(),
+            409,
+        );
     }
-    // Receipt lookup accepts old incarnations and the transaction's entire suffix alphabet.
+    // The decoder forwards the original ID so the native owner can check receipts or staleness.
     steel.accepted(&dupe(&format!("{TOKEN}.")), "dupe");
-    steel.accepted(&fork(&qualified, "custom_provider-2"), "fork");
+    for (request, op) in [
+        (launch(&qualified, "codex", existing.clone()), "launch"),
+        (dupe(&qualified), "dupe"),
+        (fork(&qualified, "custom_provider-2"), "fork"),
+        (status(&qualified), "launch_status"),
+    ] {
+        assert_eq!(steel.accepted(&request, op)["submission_id"], qualified);
+    }
 
     let unavailable = json!({"error":{"code":"invalid","message":"Choose an offered provider"}});
     for kind in ["bad kind", "Codex", &"a".repeat(33)] {
@@ -1140,8 +1170,18 @@ fn launch_admission_checks_stateless_inputs() {
         400,
     );
     let branch = |name| launch(&qualified, "codex", json!({"type":"new","branch":name}));
-    for valid in ["topic/fix-768", "répair/123", "@", "@{-1}"] {
-        steel.accepted(&branch(valid), "launch");
+    for valid in [
+        "topic/fix-768",
+        "répair/123",
+        "@",
+        "@{-1}",
+        " topic ",
+        "\u{2003}topic\u{2003}",
+    ] {
+        assert_eq!(
+            steel.accepted(&branch(valid), "launch")["checkout"]["branch"],
+            valid
+        );
     }
     for bad in [
         "topic:bad",
@@ -1189,13 +1229,15 @@ fn file_and_move_admission_leave_live_checks_to_owners() {
         )
     };
     steel.accepted(&move_tab(TOKEN), "move");
-    steel.early_rejection(
-        &move_tab("not-a-uuid"),
-        false,
-        "Invalid destination tab incarnation.",
-        json!({"error":{"code":"unavailable","message":"Destination changed. Refresh destinations and choose again."}}),
-        503,
-    );
+    for bad in ["not-a-uuid"].into_iter().chain(UNISSUABLE_INCARNATIONS) {
+        steel.early_rejection(
+            &move_tab(bad),
+            false,
+            "Invalid destination tab incarnation.",
+            json!({"error":{"code":"unavailable","message":"Destination changed. Refresh destinations and choose again."}}),
+            503,
+        );
+    }
 }
 
 #[test]
@@ -1226,6 +1268,18 @@ fn question_admission_checks_token_variant_and_typed_size() {
         invalid.clone(),
         400,
     );
+    let submission = json!({"token":TOKEN,"answers":[{"id":"color","choices":[0]}]});
+    steel.early_rejection(
+        &answer(
+            json!({"id":"a","kind":"pi","session_id":"s"}),
+            submission.clone(),
+        ),
+        false,
+        "Only Claude and Codex support question responses.",
+        json!({"error":{"code":"target_changed","message":"Agent or run changed"}}),
+        409,
+    );
+    steel.accepted(&answer(claude.clone(), submission), "answer_question");
 
     let mut answers: Vec<_> = (0..12)
         .map(|index| json!({"id":format!("choice-{index}"),"choices":[0]}))
