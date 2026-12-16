@@ -1,5 +1,6 @@
-//! Supported builtin tags and their migration destinations.
+//! Supported builtin tags, their migration destinations and shared UI helpers.
 
+pub mod common_ui;
 pub mod file_finder;
 
 /// Private first argument for running a registered SDK builtin in a child.

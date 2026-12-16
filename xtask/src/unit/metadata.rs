@@ -777,18 +777,28 @@ fn v1_runner_is_test_only() {
 fn normal_workspace_edges(deps: &[Value], paths: &[(&str, bool)]) -> bool {
     deps.len() == paths.len()
         && paths.iter().all(|(name, optional)| {
-            deps.iter().any(|d| {
-                d["name"] == *name
-                    && d["path"].as_str().map(Path::new)
-                        == Some(crate::project_root().join(name).as_path())
-                    && ["kind", "target", "rename", "source", "registry"]
-                        .iter()
-                        .all(|k| d[*k].is_null())
-                    && d["optional"] == *optional
-                    && d["uses_default_features"] == false
-                    && d["features"] == json!([])
-            })
+            deps.iter()
+                .any(|d| workspace_edge(d, name, None, *optional, false, &[]))
         })
+}
+
+fn workspace_edge(
+    dep: &Value,
+    name: &str,
+    kind: Option<&str>,
+    optional: bool,
+    default_features: bool,
+    features: &[&str],
+) -> bool {
+    dep["name"] == name
+        && dep["path"].as_str().map(Path::new) == Some(crate::project_root().join(name).as_path())
+        && dep["kind"] == json!(kind)
+        && ["target", "rename", "source", "registry"]
+            .iter()
+            .all(|key| dep[*key].is_null())
+        && dep["optional"] == optional
+        && dep["uses_default_features"] == default_features
+        && dep["features"] == json!(features)
 }
 
 const SDK_FORBIDDEN_PACKAGES: &[&str] = &[
@@ -814,11 +824,38 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
         .find(|p| p["name"] == root)
         .unwrap();
     let deps = builtins["dependencies"].as_array().unwrap();
-    assert!(
-        normal_workspace_edges(deps, &[("yinz-plugin-sdk", false)]),
-        "{deps:?}"
-    );
-    assert_eq!(builtins["features"], json!({}));
+    assert_eq!(deps.len(), 6, "{deps:?}");
+    for (name, kind, default_features, features) in [
+        ("yinz-plugin-sdk", None, false, &["ui"][..]),
+        ("yinz-plugin-sdk", Some("dev"), false, &["test-support"]),
+        ("yinz-errors", None, true, &[]),
+        ("yinz-test-support", Some("dev"), true, &[]),
+    ] {
+        assert!(
+            deps.iter().any(|dep| workspace_edge(
+                dep,
+                name,
+                kind,
+                false,
+                default_features,
+                features
+            )),
+            "{deps:?}"
+        );
+    }
+    for (name, kind) in [("serde_json", None), ("tempfile", Some("dev"))] {
+        assert!(
+            deps.iter().any(|dep| dep["name"] == name
+                && dep["kind"] == json!(kind)
+                && ["path", "target", "rename", "registry"]
+                    .iter()
+                    .all(|key| dep[*key].is_null())
+                && dep["optional"] == false
+                && dep["uses_default_features"] == false),
+            "{deps:?}"
+        );
+    }
+    assert_eq!(builtins["features"], json!({"builtin-sdk-fixture": []}));
 
     let edges = "normal,build";
     let tree = dependency_tree_command(&sh, &cargo, root, edges)

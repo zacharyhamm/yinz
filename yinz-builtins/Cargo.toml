@@ -14,7 +14,7 @@ builtin-sdk-fixture = []
 [dependencies]
 serde_json = { workspace = true }
 yinz-errors = { path = "../yinz-errors" }
-yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false }
+yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["ui"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
