@@ -435,13 +435,18 @@ pub(super) fn shortcut_rows(mode: &ModeInfo) -> Vec<(String, String)> {
                 .filter(|(_, _, candidate)| candidate == identity)
                 .map(|(key, _, _)| *key)
                 .collect();
+            let label = if matches!(predicate, Predicate::Plugin("new-agent")) {
+                "New agent".into()
+            } else {
+                identity.description()
+            };
             rows.push((
                 grouped_keys(
                     &keys,
                     mode.mode != InputMode::Normal,
                     *identity == Identity::Mode(InputMode::Locked),
                 ),
-                identity.description(),
+                label,
             ));
             seen.push(identity);
         }
@@ -548,7 +553,13 @@ impl TooltipLayout {
             Content::Table(entries) => {
                 let entries = &entries[..entries.len().min(if rows == 1 { 1 } else { rows - 1 })];
                 let (key_width, label_width) = table_widths(entries);
-                let key_width = key_width.min(cols);
+                let shortest_key = entries
+                    .iter()
+                    .map(|(key, _)| cell_width(key))
+                    .min()
+                    .unwrap_or(key_width);
+                let key_budget = cols.saturating_sub(label_width + 1).max(shortest_key);
+                let key_width = key_width.min(key_budget).min(cols);
                 let label_width = label_width.min(cols.saturating_sub(key_width + 1));
                 let header = if label_width == 0 {
                     vec![" "]
