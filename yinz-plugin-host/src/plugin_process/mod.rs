@@ -912,8 +912,22 @@ impl PluginProcess {
         } else {
             vec![]
         };
+        let attached_key = self.env().builtin_sdk && matches!(event, Event::Key(_));
         let event = crate::event::event_to_json(event)?;
         self.call_for_redraw(|runtime| {
+            if attached_key {
+                let env = runtime
+                    .env
+                    .as_deref()
+                    .and_then(Option::as_ref)
+                    .context("missing key delivery environment")?;
+                // Terminal input cannot enter the guest as detached-owner work.
+                if env.detached_callback_owner.is_some()
+                    || !env.senders.session.owns_attachment(env.client_id)
+                {
+                    return Ok(LifecycleResult::default());
+                }
+            }
             let mut result = runtime.update(event)?;
             let mut changed = result.render_requested;
             for completion in completions {

@@ -2515,6 +2515,8 @@ impl PluginBridge {
                         ) else {
                             continue;
                         };
+                        let tagged_keybinds =
+                            matches!(message, EventOrPipeMessage::InitialKeybinds(..));
                         let event = match message {
                             EventOrPipeMessage::Event(_, event) => event,
                             EventOrPipeMessage::PluginEvent(_, _, event, reply) => {
@@ -2531,7 +2533,15 @@ impl PluginBridge {
                             },
                             EventOrPipeMessage::PipeMessage(..) => continue,
                         };
-                        if !subs.contains(&EventType::from(&event))
+                        let subscribed = if tagged_keybinds {
+                            subscriptions
+                                .lock()
+                                .unwrap()
+                                .contains(&EventType::InitialKeybinds)
+                        } else {
+                            subs.contains(&EventType::from(&event))
+                        };
+                        if !subscribed
                             && !(matches!(event, Event::PermissionRequestResult(_))
                                 && plugin.generation().is_some())
                         {

@@ -4708,6 +4708,7 @@ fn sdk_host_session(permission_race: bool) -> Session {
             let config = r#"
 load_plugins clear-defaults=true {}
 detachable_panes false
+keybinds clear-defaults=true { normal { bind "F9" { NoOp; }; }; }
 plugins {
     sdk-pane location="yinz:test-fixture-conditional" {
         shared "true"
@@ -4753,7 +4754,10 @@ fn wait_sdk_log(session: &Session, plugin: &str, state: &str, text: &str) -> Val
         {
             return record;
         }
-        assert!(std::time::Instant::now() < deadline, "{plugin}: {record}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{plugin}: waiting for {text:?} in state {state}: {record}"
+        );
     }
 }
 
@@ -4824,6 +4828,12 @@ fn builtin_sdk_shared_host_semantics() {
         1
     );
     session.rendered(&pane, &format!("SDK_FRAME client={owner}"));
+    wait_sdk_log(
+        &session,
+        &pane,
+        "running",
+        &format!(r#"keys client={owner} normal=["F9"]"#),
+    );
 
     let control = session.0.path().join("sdk-permission-gate");
     let gate = std::fs::OpenOptions::new()
@@ -4878,18 +4888,32 @@ fn builtin_sdk_shared_host_semantics() {
         !output.contains(&format!("mode permission client={peer_id}")),
         "{output}"
     );
-    let _survivor =
+    let survivor_client =
         AttachedClient::with_options(session.0.path(), &["options", "--default-mode", "tab"]);
-    let joined = wait_sdk_log(&session, &pane, "running", "Some(Tab)");
-    let survivor: u64 = joined["output"]
-        .as_str()
-        .unwrap()
+    let joined = wait_sdk_log(&session, &pane, "running", r#"normal=["F10"]"#);
+    let joined_output = joined["output"].as_str().unwrap();
+    let survivor: u64 = joined_output
         .lines()
-        .filter_map(|line| line.split_once("mode client=").map(|(_, value)| value))
-        .find_map(|line| line.trim_end().strip_suffix(" Some(Tab)"))
+        .filter_map(|line| line.split_once("keys client=").map(|(_, value)| value))
+        .find_map(|line| line.trim_end().strip_suffix(r#" normal=["F10"]"#))
         .unwrap()
         .parse()
         .unwrap();
+    assert_ne!(survivor, owner);
+    assert!(!joined_output.contains(&format!(r#"keys client={owner} normal=["F10"]"#)));
+    assert_eq!(joined_output.matches("conditional load").count(), 1);
+    let survivor_frame = format!("SDK_FRAME client={survivor}");
+    survivor_client.2.wait_until_described(
+        "the peer's SDK frame while the owner is still attached",
+        yinz_test_support::default_timeout(),
+        |bytes| {
+            String::from_utf8_lossy(bytes)
+                .contains(&survivor_frame)
+                .then_some(())
+        },
+        |bytes| yinz_types::text::sanitize(&String::from_utf8_lossy(bytes)),
+    );
+    session.rendered(&pane, &format!("SDK_FRAME client={owner}"));
 
     drop(session.2.take());
     session.rendered(&pane, &format!("SDK_FRAME client={survivor}"));

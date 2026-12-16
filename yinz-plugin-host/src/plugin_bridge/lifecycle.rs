@@ -1627,20 +1627,21 @@ impl PluginBridge {
         self.base_modes
             .entry(client_id)
             .or_insert(self.default_mode);
-        {
+        let mut new_plugins = HashSet::new();
+        log::info!(
+            "attach trace: PluginBridge::add_client client_id={client_id} waiting for plugin_map lock"
+        );
+        let existing_plugin_ids = {
+            // Shared reload checks eligibility and registers under the same map lock.
             let map = self.plugin_map.lock().unwrap();
             let version = map.configuration_version;
             map.client_configurations
                 .lock()
                 .unwrap()
                 .insert(client_id, (version, self.plugin_configuration(client_id)));
-        }
-        self.connected_clients.lock().unwrap().push(client_id);
-        let mut new_plugins = HashSet::new();
-        log::info!(
-            "attach trace: PluginBridge::add_client client_id={client_id} waiting for plugin_map lock"
-        );
-        let existing_plugin_ids = self.plugin_map.lock().unwrap().plugin_ids();
+            self.connected_clients.lock().unwrap().push(client_id);
+            map.plugin_ids()
+        };
         log::info!(
             "attach trace: PluginBridge::add_client client_id={client_id} plugin_map read complete plugins={} after {:?}",
             existing_plugin_ids.len(),

@@ -12505,9 +12505,13 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
         owner.get(),
         r#"
         (yinz-declare-pane)
-        (define (load _) (yinz-command (hash "Subscribe" '("InitialKeybinds"))))
-        (define (update _)
-          (yinz-command (hash "ShowCursor" '(1 1)))
+        (define (load _) (yinz-command (hash "Subscribe" '("InitialKeybinds" "CustomMessage"))))
+        (define (update event)
+          (if (hash-contains? event "CustomMessage")
+            (begin
+              (yinz-command (hash "Unsubscribe" '("InitialKeybinds")))
+              (yinz-command (hash "ShowCursor" '(2 2))))
+            (yinz-command (hash "ShowCursor" '(1 1))))
           #f)
         (define (render _ __) "")
     "#,
@@ -12588,9 +12592,35 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
     let current_generation = current.lock().unwrap().generation().unwrap();
     assert_ne!(current_generation, generation);
     test.bridge
-        .deliver_initial_keybinds(id, owner, current_generation, false, shutdown);
+        .deliver_initial_keybinds(id, owner, current_generation, false, shutdown.clone());
     test.settle(id);
     assert_eq!(cursors(), [owner]);
+
+    test.bridge
+        .cached_events_for_pending_plugins
+        .entry(id)
+        .or_default();
+    test.bridge
+        .update_plugins(
+            vec![(
+                Some(id),
+                Some(owner),
+                Event::CustomMessage("unsubscribe".into(), String::new()),
+            )],
+            shutdown.clone(),
+        )
+        .unwrap();
+    test.bridge
+        .deliver_initial_keybinds(id, owner, current_generation, false, shutdown.clone());
+    test.bridge
+        .apply_cached_events(vec![id], false, shutdown)
+        .unwrap();
+    test.settle(id);
+    assert_eq!(
+        cursors(),
+        [owner],
+        "only the unsubscribe callback should run"
+    );
 }
 
 #[test]
@@ -12680,49 +12710,63 @@ fn shared_reload_reselects_detached_owner_before_load() {
     );
 
     // Hold a replacement after Ready and declaration checking but before its map registration.
-    session.register_attachment(owner);
-    session.register_attachment(peer);
-    test.connect(&[owner, peer]);
-    test.bridge
-        .reserve_client_with_settings(peer, keybinds_binding('b'), InputMode::Pane);
-    let mut context = test.context(2, owner.get(), SUBSCRIBES_TO_INITIAL_KEYBINDS);
-    context
-        .plugin_config
-        .initial_userspace_configuration
-        .insert("shared", "true");
-    let (entered, observing) = std::sync::mpsc::sync_channel(1);
-    let (release, barrier) = std::sync::mpsc::sync_channel(1);
-    let (completed, loaded) = std::sync::mpsc::sync_channel(1);
-    let replacement = context.plugin_id;
-    test.bridge
-        .plugin_executor
-        .execute_for_plugin(replacement, move |senders, map, clients| {
-            let mut loader = PluginLoader::new(context, senders, map, clients);
-            loader.before_register = Some(Box::new(move || {
-                entered.send(()).unwrap();
-                barrier
-                    .recv_timeout(yinz_test_support::default_timeout())
-                    .unwrap();
-            }));
-            completed.send(loader.start_replacement()).unwrap();
-        });
-    observing.recv_timeout(rv::default_timeout()).unwrap();
-    session.retire_attachment(owner);
-    release.send(()).unwrap();
-    let (actor, result) = loaded.recv_timeout(rv::default_timeout()).unwrap();
-    result.unwrap();
-    assert_eq!(actor, peer);
-    let received = test.receiver::<PluginInstruction>();
-    let load_actors: Vec<_> = received
-        .try_iter()
-        .filter_map(|(instruction, _)| match instruction {
-            PluginInstruction::PluginSubscribedToEvents(plugin, actor, _, _, _, _)
-                if plugin == replacement =>
-            {
-                Some(actor)
+    for (number, late_join) in [(2, false), (3, true)] {
+        if late_join {
+            session.retire_attachment(owner);
+            session.retire_attachment(peer);
+            test.connect(&[]);
+        } else {
+            session.register_attachment(owner);
+            session.register_attachment(peer);
+            test.connect(&[owner, peer]);
+        }
+        test.bridge
+            .reserve_client_with_settings(peer, keybinds_binding('b'), InputMode::Pane);
+        let mut context = test.context(number, owner.get(), SUBSCRIBES_TO_INITIAL_KEYBINDS);
+        context
+            .plugin_config
+            .initial_userspace_configuration
+            .insert("shared", "true");
+        let (entered, observing) = std::sync::mpsc::sync_channel(1);
+        let (release, barrier) = std::sync::mpsc::sync_channel(1);
+        let (completed, loaded) = std::sync::mpsc::sync_channel(1);
+        let replacement = context.plugin_id;
+        test.bridge.plugin_executor.execute_for_plugin(
+            replacement,
+            move |senders, map, clients| {
+                let mut loader = PluginLoader::new(context, senders, map, clients);
+                loader.before_register = Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    barrier
+                        .recv_timeout(yinz_test_support::default_timeout())
+                        .unwrap();
+                }));
+                completed.send(loader.start_replacement()).unwrap();
             },
-            _ => None,
-        })
-        .collect();
-    assert_eq!(load_actors, [peer]);
+        );
+        observing.recv_timeout(rv::default_timeout()).unwrap();
+        if late_join {
+            session.register_attachment(peer);
+            test.bridge.add_client(peer).unwrap();
+        } else {
+            session.retire_attachment(owner);
+        }
+        release.send(()).unwrap();
+        let (actor, result) = loaded.recv_timeout(rv::default_timeout()).unwrap();
+        result.unwrap();
+        assert_eq!(actor, peer);
+        let received = test.receiver::<PluginInstruction>();
+        let load_actors: Vec<_> = received
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                PluginInstruction::PluginSubscribedToEvents(plugin, actor, _, _, _, _)
+                    if plugin == replacement =>
+                {
+                    Some(actor)
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(load_actors, [peer]);
+    }
 }

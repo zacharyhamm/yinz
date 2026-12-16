@@ -519,6 +519,7 @@ impl PluginLoader {
         let previous = {
             let mut plugin_map = self.plugin_map.lock().unwrap();
             let load_is_current = plugin_map.load_is_current(self.plugin_id, &self.cancel);
+            // AddClient must take this lock to make a joining client eligible.
             let reselect = self.reload_owner() != self.reload_actor;
             if !load_is_current || reselect || self.script_client_disconnected() {
                 drop(plugin_map);

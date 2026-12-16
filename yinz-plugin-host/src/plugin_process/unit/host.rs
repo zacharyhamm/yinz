@@ -4961,6 +4961,8 @@ fn builtin_sdk_pane_policy() {
 
 #[test]
 fn builtin_sdk_host_authority() {
+    use yinz_types::keys::{BareKey, KeyWithModifier};
+
     let (mut env, instructions) = controlled_env();
     let owner = attachment(1, 1);
     let peer = attachment(2, 1);
@@ -4976,7 +4978,7 @@ fn builtin_sdk_host_authority() {
         (yinz-declare-pane)
         (define count 0)
         (define (update event)
-          (when (hash-contains? event "CustomMessage")
+          (when (or (hash-contains? event "CustomMessage") (hash-contains? event "Key"))
             (yinz-then (yinz-wait-for-permissions '("RunCommands"))
               (lambda (_) (set! count (+ 1 count))))) #f)
         (define (render rows cols) (number->string count))
@@ -5049,6 +5051,12 @@ fn builtin_sdk_host_authority() {
     assert!(process.permission_completions().unwrap().is_empty());
     assert_eq!(process.render(1, 5).unwrap(), b"1");
 
+    let key = Event::Key(KeyWithModifier::new(BareKey::Char('a')));
+    process.update(&key).unwrap();
+    let live_key = process.permission_completions().unwrap();
+    assert_eq!(live_key.len(), 1);
+    assert!(!live_key[0].request.detached_owner);
+
     // The same owner remains on the map after the last attachment leaves.
     // Its in-flight callback must keep its original admission.
     let host = process.host.clone();
@@ -5074,5 +5082,12 @@ fn builtin_sdk_host_authority() {
     assert_eq!(held.len(), 1);
     assert!(!held[0].request.detached_owner);
     assert_eq!(held[0].request.client, owner);
+
+    process.update(&key).unwrap();
+    assert!(process.permission_completions().unwrap().is_empty());
+    process.update(&request).unwrap();
+    let detached = process.permission_completions().unwrap();
+    assert_eq!(detached.len(), 1);
+    assert!(detached[0].request.detached_owner);
     process.dispose_with_cleanup(false);
 }

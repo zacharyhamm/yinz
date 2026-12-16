@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
-    types::data::{EventType, InputMode},
+    types::{
+        data::{EventType, InputMode},
+        input::actions::Action,
+        keys::{BareKey, KeyWithModifier},
+    },
     Capabilities, Error, Event, Host, Job, PermissionType, Plugin, PluginCommand, Worker, Workers,
 };
 
@@ -10,6 +14,7 @@ struct Fixture<const CONDITIONAL: bool> {
     value: String,
     attempt: String,
     permission_gate: Option<std::path::PathBuf>,
+    rebound_peer: bool,
 }
 
 struct DescribeOnly;
@@ -107,6 +112,22 @@ impl<const CONDITIONAL: bool> Plugin for Fixture<CONDITIONAL> {
         if CONDITIONAL {
             match &event {
                 Event::ModeUpdate(mode) => {
+                    if mode.base_mode == Some(InputMode::Tab) && !self.rebound_peer {
+                        host.command(PluginCommand::RebindKeys {
+                            keys_to_rebind: vec![(
+                                InputMode::Normal,
+                                KeyWithModifier::new(BareKey::F(10)),
+                                vec![Action::NoOp],
+                            )],
+                            keys_to_unbind: vec![(
+                                InputMode::Normal,
+                                KeyWithModifier::new(BareKey::F(9)),
+                            )],
+                            write_config_to_disk: false,
+                        })
+                        .unwrap();
+                        self.rebound_peer = true;
+                    }
                     let joining = mode.base_mode == Some(InputMode::Pane);
                     if let Some(gate) = &self.permission_gate
                         && (joining || mode.mode == InputMode::Locked)
@@ -132,7 +153,12 @@ impl<const CONDITIONAL: bool> Plugin for Fixture<CONDITIONAL> {
                     return true;
                 },
                 Event::InitialKeybinds(keys) => {
-                    println!("keys client={} {keys:?}", host.actor().id)
+                    let normal_keys: Vec<_> = keys
+                        .iter()
+                        .filter(|(mode, _)| *mode == InputMode::Normal)
+                        .flat_map(|(_, bindings)| bindings.iter().map(|(key, _)| key.to_string()))
+                        .collect();
+                    println!("keys client={} normal={normal_keys:?}", host.actor().id);
                 },
                 _ => {},
             }
