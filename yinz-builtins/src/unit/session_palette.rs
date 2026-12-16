@@ -414,14 +414,15 @@ fn same_name_on_local_and_ssh_alias_local_has_distinct_visible_routes() {
 }
 
 #[test]
-fn same_name_on_long_ssh_aliases_repairs_only_clipped_label_collisions() {
+fn long_ssh_aliases_keep_session_names_and_distinguish_clipped_label_collisions() {
     let snapshot = SessionListSnapshot::default();
     let prefix = "common".repeat(43);
     let padding = "x".repeat(245);
     let interior = "z".repeat(235);
-    for (aliases, differences, clipped_labels_collide) in [
+    for (aliases, names, differences, clipped_labels_collide) in [
         (
             [format!("{prefix}-a"), format!("{prefix}-b")],
+            ["work", "work"],
             ["-a", "-b"],
             true,
         ),
@@ -430,6 +431,7 @@ fn same_name_on_long_ssh_aliases_repairs_only_clipped_label_collisions() {
                 format!("{prefix}a-same-host-tail"),
                 format!("{prefix}b-same-host-tail"),
             ],
+            ["work", "work"],
             ["a-same", "b-same"],
             true,
         ),
@@ -438,6 +440,7 @@ fn same_name_on_long_ssh_aliases_repairs_only_clipped_label_collisions() {
                 format!("same-host-head-a-{padding}-same-host-tail"),
                 format!("same-host-head-b-{padding}-same-host-tail"),
             ],
+            ["work", "work"],
             ["head-a", "head-b"],
             false,
         ),
@@ -446,38 +449,48 @@ fn same_name_on_long_ssh_aliases_repairs_only_clipped_label_collisions() {
                 format!("shared-prefix-east-{interior}-shared-suffix"),
                 format!("shared-prefix-west-{interior}-shared-suffix"),
             ],
+            ["work", "work"],
             ["east", "west"],
             false,
+        ),
+        (
+            [prefix.clone(), prefix.clone()],
+            ["build", "review"],
+            ["common", "common"],
+            true,
         ),
     ] {
         let inventory = inventory(
             aliases
                 .iter()
-                .map(|alias| entry(Destination::Remote(alias.clone()), Some("work"), "Running"))
+                .zip(names)
+                .map(|(alias, name)| {
+                    entry(Destination::Remote(alias.clone()), Some(name), "Running")
+                })
                 .collect(),
         );
-        let ordinary = aliases
-            .each_ref()
-            .map(|alias| display(&format!("{alias} / work"), ""));
+        let ordinary: [_; 2] =
+            std::array::from_fn(|i| display(&format!("{} / {}", aliases[i], names[i]), ""));
         assert_eq!(ordinary[0] == ordinary[1], clipped_labels_collide);
         let obs = || observation(&snapshot, Some(&inventory));
         let mut test = PickerTest::new(Kind::Sessions);
-        let rows = test.page("work", obs());
+        let rows = test.page("", obs());
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].label, rows[1].label);
         for (i, (row, alias)) in rows.iter().zip(&aliases).enumerate() {
+            let name = names[i];
             if clipped_labels_collide {
                 assert!(row.label.contains(&escape_literal(differences[i])));
-                assert!(row.label.ends_with("work"));
+                assert!(row.label.ends_with(name));
             } else {
                 assert_eq!(row.label, escape_literal(&ordinary[i]));
             }
             assert_eq!(row.description, "Running");
             assert_eq!(
                 test.resolve(row, obs()),
-                Ok(candidate(Destination::Remote(alias.clone()), "work", false))
+                Ok(candidate(Destination::Remote(alias.clone()), name, false))
             );
-            let matched = test.page(alias, obs());
+            let matched = test.page(&format!("{alias} / {name}"), obs());
             assert_eq!(matched.len(), 1);
             assert_eq!(matched[0].id, row.id);
             assert_eq!(matched[0].label, row.label);

@@ -525,29 +525,30 @@ fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
         {
             let clipped = display(&row.label, "Unnamed destination");
             groups
-                .entry((target.name.as_str(), clipped))
+                .entry(clipped)
                 .or_default()
-                .push((alias.as_str(), index));
+                .push((alias.as_str(), target.name.as_str(), index));
         }
     }
     let mut labels = HashMap::new();
     let mut used = HashSet::new();
-    for ((name, _), mut group) in groups {
-        // Inventory order puts the longest shared prefixes next to each alias.
-        group.dedup_by_key(|row| row.0);
+    for mut group in groups.into_values() {
+        group.dedup_by_key(|row| (row.0, row.1));
         if group.len() < 2 {
             continue;
         }
-        let name = single_line(name);
-        for (i, &(alias, index)) in group.iter().enumerate() {
-            let shared = group
+        // Inventory order puts the longest shared prefixes next to each distinct alias.
+        let hosts: Vec<_> = group.chunk_by(|left, right| left.0 == right.0).collect();
+        for (i, host) in hosts.iter().enumerate() {
+            let alias = host[0].0;
+            let shared = hosts
                 .get(i + 1)
                 .into_iter()
-                .chain(i.checked_sub(1).and_then(|prev| group.get(prev)))
-                .map(|&(other, _)| {
+                .chain(i.checked_sub(1).and_then(|prev| hosts.get(prev)))
+                .map(|other| {
                     alias
                         .bytes()
-                        .zip(other.bytes())
+                        .zip(other[0].0.bytes())
                         .take_while(|(a, b)| a == b)
                         .count()
                 })
@@ -559,14 +560,17 @@ fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
             let before = if start > 0 { "…" } else { "" };
             let after = if end < alias.len() { "…" } else { "" };
             let excerpt = single_line(&alias[start..end]);
-            let label = format!("{before}{excerpt}{after} / {name}");
-            let label = if used.insert(clip_line(&label, "Unnamed destination")) {
-                label
-            } else {
-                // Different collisions can repeat the same excerpt.
-                format!("{}: {label}", index + 1)
-            };
-            labels.insert(index, label);
+            for &(_, name, index) in *host {
+                let name = single_line(name);
+                let label = format!("{before}{excerpt}{after} / {name}");
+                let label = if used.insert(clip_line(&label, "Unnamed destination")) {
+                    label
+                } else {
+                    // Different collisions can repeat the same excerpt.
+                    format!("{}: {label}", index + 1)
+                };
+                labels.insert(index, label);
+            }
         }
     }
     labels
