@@ -119,6 +119,10 @@ mod file_finder_tests;
 mod configuration_ui_tests;
 
 #[cfg(test)]
+#[path = "unit/configuration_presets.rs"]
+mod configuration_preset_tests;
+
+#[cfg(test)]
 #[path = "unit/file_finder_listing.rs"]
 mod file_finder_listing_tests;
 

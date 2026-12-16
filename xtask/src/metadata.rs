@@ -183,6 +183,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     (
         "yinz-steel-builtins",
         &[
+            "yinz-builtins",
             "yinz-runtime",
             "yinz-types",
             "yinz-config",
@@ -500,6 +501,7 @@ const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     (
         "yinz-steel-builtins",
         &[
+            "yinz-builtins",
             "yinz-types",
             "yinz-config",
             "yinz-steel",
