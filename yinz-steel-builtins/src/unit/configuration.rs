@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
+use yinz_config::{config::Config, editor};
+use yinz_types::configuration::{ConfigurationSnapshot, Destination, Patch};
 
 use crate::palette_tests::Palette;
 
@@ -444,11 +446,28 @@ fn configuration_sections_explain_themselves_in_nested_lists_and_forms() {
     }
 }
 
+fn draft_snapshot(
+    saved: &Config,
+    effective: &Config,
+    overrides: Vec<Patch>,
+) -> ConfigurationSnapshot {
+    let mut snapshot: ConfigurationSnapshot = serde_json::from_value(snapshot()).unwrap();
+    snapshot.saved = editor::inspection_document(saved, None, false).unwrap();
+    snapshot.clients = BTreeMap::from([(
+        "1".into(),
+        editor::inspection_document(effective, None, true).unwrap(),
+    )]);
+    snapshot.overrides = overrides;
+    snapshot.sections = editor::SECTIONS
+        .iter()
+        .map(|&section| section.into())
+        .collect();
+    snapshot
+}
+
 #[test]
 fn configuration_draft_reorder_round_trips_through_host_editor() {
     use yinz_builtins::configuration_drafts::{Draft, Scalar};
-    use yinz_config::{config::Config, editor};
-    use yinz_types::configuration::{ConfigurationSnapshot, Destination, Patch};
 
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.kdl");
@@ -472,21 +491,7 @@ overlay_tab_plugins {
         reset: false,
     };
     let effective = editor::apply(&saved, std::slice::from_ref(&frames)).unwrap();
-    let inspect = |saved: &Config, effective: &Config, overrides| {
-        let mut snapshot: ConfigurationSnapshot = serde_json::from_value(snapshot()).unwrap();
-        snapshot.saved = editor::inspection_document(saved, None, false).unwrap();
-        snapshot.clients = BTreeMap::from([(
-            "1".into(),
-            editor::inspection_document(effective, None, true).unwrap(),
-        )]);
-        snapshot.overrides = overrides;
-        snapshot.sections = editor::SECTIONS
-            .iter()
-            .map(|section| (*section).into())
-            .collect();
-        snapshot
-    };
-    let state = inspect(&saved, &effective, vec![frames.clone()]);
+    let state = draft_snapshot(&saved, &effective, vec![frames.clone()]);
     let mut draft = Draft::open(&state, "1", "overlay_tab_plugins").unwrap();
     let root = draft.root().unwrap();
     draft
@@ -582,9 +587,12 @@ overlay_tab_plugins {
     for (destination, state) in [
         (
             Destination::Session,
-            inspect(&base, &applied, records.to_vec()),
+            draft_snapshot(&base, &applied, records.to_vec()),
         ),
-        (Destination::Permanent, inspect(&saved, &saved, vec![])),
+        (
+            Destination::Permanent,
+            draft_snapshot(&saved, &saved, vec![]),
+        ),
     ] {
         let mut draft = Draft::open(&state, "1", "overlay_tab_plugins").unwrap();
         let id = draft.root().unwrap().children()[1].id();
@@ -598,4 +606,133 @@ overlay_tab_plugins {
         };
         assert!(error.contains(expected), "{error}");
     }
+}
+
+#[test]
+fn configuration_draft_repairs_check_nested_and_append_order_during_replay() {
+    use yinz_builtins::configuration_drafts::{Draft, Scalar};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.kdl");
+    std::fs::write(
+        &config_path,
+        r#"
+context_menu { A { WriteChars "a"; }; }
+overlay_tab_plugins { "yinz:configuration" label="Settings"; }
+"#,
+    )
+    .unwrap();
+    let search = yinz_runtime::ConfigSearch::empty();
+    let disk = editor::Disk::read(Some(&config_path), Some(dir.path()), &search).unwrap();
+    let (_, base, _) = disk.preview(&[], &[]).unwrap();
+    let action = |item, text| Patch {
+        path: ["context_menu", item, "WriteChars"]
+            .map(str::to_owned)
+            .to_vec(),
+        node: Some(serde_json::from_value(node("WriteChars", json!([text]), vec![])).unwrap()),
+        reset: false,
+    };
+    let records = [action("B", "b"), action("C", "c")];
+    let (fragment, saved, underlay) = disk.preview(&records, &[]).unwrap();
+    Config::try_write_editor_fragment(&disk.overlay, &fragment, underlay, || Ok(())).unwrap();
+    let disk = editor::Disk::read(Some(&config_path), Some(dir.path()), &search).unwrap();
+    let labels = |config: &Config| {
+        let nodes = editor::inspection_document(config, None, false).unwrap();
+        editor::find_node(&nodes, &["context_menu".into()])
+            .unwrap()
+            .children
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let (_, replayed, _) = disk.preview(&[action("B", "updated")], &[]).unwrap();
+    assert_eq!(labels(&saved), ["A", "B", "C"]);
+    assert_eq!(labels(&replayed), ["A", "C", "B"]);
+    let session_replay =
+        editor::apply(&base, &[records[1].clone(), action("B", "updated")]).unwrap();
+    assert_eq!(labels(&session_replay), labels(&replayed));
+    for (destination, overrides) in [
+        (Destination::Permanent, vec![]),
+        (Destination::Session, records.to_vec()),
+    ] {
+        let state = draft_snapshot(&saved, &saved, overrides);
+        let mut draft = Draft::open(&state, "1", "context_menu").unwrap();
+        let write = draft.root().unwrap().children()[1].children()[0].id();
+        draft
+            .set_argument(write, 0, Scalar::Text, "updated")
+            .unwrap();
+        let error = draft.edit(destination).unwrap_err().to_string();
+        assert!(error.contains("Cannot preserve order"), "{error}");
+    }
+
+    let tab = |location, label| -> yinz_types::configuration::Node {
+        serde_json::from_value(json!({"name": location, "properties": {"label": label}})).unwrap()
+    };
+    let files = Patch {
+        path: vec!["overlay_tab_plugins".into(), "yinz:strider".into()],
+        node: Some(tab("yinz:strider", "Files")),
+        reset: false,
+    };
+    let effective = editor::apply(&base, std::slice::from_ref(&files)).unwrap();
+    let state = draft_snapshot(&base, &effective, vec![files.clone()]);
+    let mut draft = Draft::open(&state, "1", "overlay_tab_plugins").unwrap();
+    let append = draft
+        .stage_insert(
+            draft.root().unwrap().id(),
+            2,
+            tab("yinz:file-finder", "Find Files"),
+        )
+        .unwrap();
+    draft.apply(append, false).unwrap();
+    let error = draft.edit(Destination::Permanent).unwrap_err().to_string();
+    assert!(error.contains("Cannot preserve order"), "{error}");
+    let edit = draft.edit(Destination::Session).unwrap().unwrap();
+    assert_eq!(
+        edit.patches[0].path,
+        ["overlay_tab_plugins", "yinz:file-finder"]
+    );
+    let order = |config: &Config| {
+        config
+            .overlay_tab_plugin_declarations()
+            .into_iter()
+            .map(|tab| tab.location)
+            .collect::<Vec<_>>()
+    };
+    let reconciled = editor::apply(&base, &edit.patches).unwrap();
+    assert_eq!(
+        order(&editor::apply(&reconciled, std::slice::from_ref(&files)).unwrap()),
+        ["yinz:configuration", "yinz:file-finder", "yinz:strider"]
+    );
+    let staged = [vec![files], edit.patches].concat();
+    assert_eq!(
+        order(&editor::apply(&base, &staged).unwrap()),
+        ["yinz:configuration", "yinz:strider", "yinz:file-finder"]
+    );
+}
+
+#[test]
+fn configuration_draft_repairs_round_trip_repeated_menu_actions() {
+    use yinz_builtins::configuration_drafts::Draft;
+
+    let base = Config::from_kdl(r#"context_menu { A { WriteChars "first"; }; }"#, None).unwrap();
+    let state = draft_snapshot(&base, &base, vec![]);
+    let mut draft = Draft::open(&state, "1", "context_menu").unwrap();
+    let item = &draft.root().unwrap().children()[0];
+    let first = item.children()[0].id();
+    let write = |text| serde_json::from_value(node("WriteChars", json!([text]), vec![])).unwrap();
+    let append = draft.stage_insert(item.id(), 1, write("second")).unwrap();
+    assert!(append.collisions().is_empty());
+    let second = draft.apply(append, false).unwrap();
+    assert_ne!(first, second);
+    let replace = draft.stage_replace(first, write("updated")).unwrap();
+    assert_eq!(draft.apply(replace, false).unwrap(), first);
+    let actions = draft.root().unwrap().children()[0].children();
+    assert_eq!([actions[0].id(), actions[1].id()], [first, second]);
+    let edit = draft.edit(Destination::Session).unwrap().unwrap();
+    assert_eq!(edit.patches.len(), 1);
+    assert_eq!(edit.patches[0].path, ["context_menu", "A"]);
+    let config = editor::apply(&base, &edit.patches).unwrap();
+    let inspected = editor::inspection_document(&config, None, true).unwrap();
+    let menu_item = editor::find_node(&inspected, &["context_menu".into(), "A".into()]).unwrap();
+    assert_eq!(menu_item.children, [write("updated"), write("second")]);
 }

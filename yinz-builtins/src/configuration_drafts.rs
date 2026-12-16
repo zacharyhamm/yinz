@@ -377,6 +377,12 @@ impl<'a> Draft<'a> {
         };
         let new_key = key(&node);
         let changes_key = target.as_ref().is_none_or(|target| key(target) != new_key);
+        let repeats = allows_repeat(
+            self.name,
+            &parent_node.fields.name,
+            &node.name,
+            parent.len(),
+        );
         let collisions = parent_node
             .children
             .iter()
@@ -388,9 +394,7 @@ impl<'a> Draft<'a> {
                 let collides = if binding && is_chord_node(&child.fields.name) {
                     chord_set(&child.fields).map(|keys| !keys.is_disjoint(&chords))
                 } else {
-                    Ok(changes_key
-                        && !allows_repeat(self.name, &parent_node.fields.name, &node.name)
-                        && key(&child.fields) == new_key)
+                    Ok(changes_key && !repeats && key(&child.fields) == new_key)
                 };
                 match collides {
                     Ok(false) => None,
@@ -635,9 +639,9 @@ fn is_chord_node(name: &str) -> bool {
     matches!(name, "bind" | "unbind")
 }
 
-fn allows_repeat(root: &str, parent: &str, child: &str) -> bool {
+fn allows_repeat(root: &str, parent: &str, child: &str, depth: usize) -> bool {
     parent == "bind"
-        || root == "context_menu" && child == "separator"
+        || root == "context_menu" && (child == "separator" || (depth == 1 && parent != "separator"))
         || parent == "keybinds" && matches!(child, "shared" | "shared_among" | "shared_except")
 }
 
@@ -768,6 +772,8 @@ impl Draft<'_> {
         let mut diff = Diff {
             permanent,
             scalar: self.setting.is_some(),
+            opening: &self.opening,
+            live: &self.live,
             documents,
             overrides,
             whole: BTreeSet::new(),
@@ -812,23 +818,24 @@ impl Draft<'_> {
             }
         }
 
-        let patches = diff.patches;
-        if patches.len() + resets.len() > 1024 {
+        if diff.patches.len() + resets.len() > 1024 {
             bail!("Too many configuration edits (limit 1024)");
         }
-        let mut paths: Vec<_> = patches
+        let mut paths: Vec<_> = diff
+            .patches
             .iter()
-            .map(|patch| &patch.path)
-            .chain(&resets)
+            .map(|patch| patch.path.as_slice())
+            .chain(resets.iter().map(Vec::as_slice))
             .collect();
         paths.sort_unstable();
         if let Some(pair) = paths.windows(2).find(|pair| pair[1].starts_with(pair[0])) {
             bail!("Configuration edits overlap at {:?}", pair[0]);
         }
+        diff.check_replay_order(before.as_ref(), &paths)?;
         Ok((!paths.is_empty()).then(|| Edit {
             revision: self.snapshot.revision.clone(),
             destination,
-            patches,
+            patches: diff.patches,
             reset: resets.into_iter().collect(),
         }))
     }
@@ -915,6 +922,7 @@ fn expand_keybinds(root: &Node) -> Node {
 fn ordered(parent: &[String]) -> bool {
     match parent.first().map(String::as_str) {
         None | Some("env" | "themes" | "plugins" | "ui" | "web") => false,
+        Some("load_plugins") if parent.len() == 1 => false,
         Some("keybinds") => parent.len() > 2,
         _ => true,
     }
@@ -952,6 +960,8 @@ fn lookup<'a>(
 struct Diff<'a> {
     permanent: bool,
     scalar: bool,
+    opening: &'a DraftNode,
+    live: &'a DraftNode,
     documents: Vec<Option<Node>>,
     overrides: Vec<(&'a Patch, Vec<Vec<String>>)>,
     whole: BTreeSet<Vec<String>>,
@@ -971,6 +981,16 @@ impl Diff<'_> {
         let (Some(before_node), Some(after_node)) = (before, after) else {
             return self.emit(path, before, after, true);
         };
+        if path == ["load_plugins"]
+            && before_node.arguments == after_node.arguments
+            && before_node.properties == after_node.properties
+            && same_entries(
+                before_node.children.iter(),
+                after_node.children.iter().collect(),
+            )
+        {
+            return Ok(());
+        }
         if self.whole.contains(path) {
             return self.emit(path, before, after, true);
         }
@@ -1001,13 +1021,17 @@ impl Diff<'_> {
         for part in old_groups.keys().chain(new_groups.keys()) {
             let old_indices = old_groups.get(part).map_or(&[][..], Vec::as_slice);
             let new_indices = new_groups.get(part).map_or(&[][..], Vec::as_slice);
-            if (old_indices.len() > 1 || new_indices.len() > 1)
-                && !old_indices
-                    .iter()
-                    .map(|&i| &before_node.children[i])
-                    .eq(new_indices.iter().map(|&i| &after_node.children[i]))
-            {
-                return self.emit(path, before, after, false);
+            if old_indices.len() > 1 || new_indices.len() > 1 {
+                let old_entries = old_indices.iter().map(|&i| &before_node.children[i]);
+                let new_entries = new_indices.iter().map(|&i| &after_node.children[i]);
+                let same = if path == ["load_plugins"] {
+                    same_entries(old_entries, new_entries.collect())
+                } else {
+                    old_entries.eq(new_entries)
+                };
+                if !same {
+                    return self.emit(path, before, after, false);
+                }
             }
         }
         if ordered(path)
@@ -1078,12 +1102,68 @@ impl Diff<'_> {
                 })
                 .transpose()?;
             let explicit = self.whole.contains(&[path, &[key(&canonical)]].concat());
+            if !explicit && let (Some(next), Some(replacement)) = (next, &replacement) {
+                self.check_moved_binding(path, next, replacement)?;
+            }
             self.emit(
                 &wire_path,
                 previous,
                 replacement.as_ref(),
                 explicit || next.is_none() || previous.is_none(),
             )?;
+        }
+        Ok(())
+    }
+
+    fn check_moved_binding(&self, path: &[String], next: &Node, replacement: &Node) -> Result<()> {
+        let binding = self
+            .live
+            .children
+            .iter()
+            .find(|mode| mode.fields.name == path[1])
+            .and_then(|mode| {
+                mode.children.iter().find(|entry| {
+                    entry.fields.name == next.name
+                        && entry.fields.arguments.contains(&next.arguments[0])
+                })
+            })
+            .context("Missing live binding")?;
+        let Some(original) = self
+            .opening
+            .children
+            .iter()
+            .find(|mode| mode.fields.name == path[1])
+            .and_then(|mode| mode.children.iter().find(|entry| entry.id == binding.id))
+        else {
+            return Ok(());
+        };
+        if chord_set(&original.fields)?.contains(&parse_chord(&next.arguments[0])?) {
+            return Ok(());
+        }
+        let remaining = chord_set(&binding.fields)?;
+        for arg in &original.fields.arguments {
+            let chord = parse_chord(arg)?;
+            if remaining.contains(&chord) {
+                continue;
+            }
+            let mut source = original.node();
+            source.arguments = vec![arg.clone()];
+            let wire = self.binding_path(path, &chord, &key(&source))?;
+            let source_path = [path, &[wire]].concat();
+            for root in &self.documents {
+                let observed = lookup(root.as_ref(), &source_path, true)?;
+                if !observed.is_some_and(|node| carried_matches(&source, replacement, node)) {
+                    bail!("Changing the chord would copy binding actions or fields at {source_path:?}");
+                }
+            }
+            if self
+                .overrides
+                .iter()
+                .flat_map(|(_, paths)| paths)
+                .any(|other| intersects(&source_path, other))
+            {
+                bail!("Changing the chord would reconcile a session override at {source_path:?}");
+            }
         }
         Ok(())
     }
@@ -1171,12 +1251,12 @@ impl Diff<'_> {
             bail!("Configuration normalization changes the edit path {path:?}");
         }
         let insertion = before.is_none() && after.is_some();
-        self.check_path(
-            path,
-            insertion || self.scalar || (path.len() == 1 && before.is_none()),
-        )?;
         for root in &self.documents {
-            let observed = lookup(root.as_ref(), path, true)?;
+            let observed = lookup(
+                root.as_ref(),
+                path,
+                after.is_none() || insertion || self.scalar,
+            )?;
             // Scalar settings have explicit reconciliation intent even if the selected
             // client has no value. Insertion of a collection entry has no such intent.
             if insertion && observed.is_some() && !self.scalar {
@@ -1199,26 +1279,6 @@ impl Diff<'_> {
         }
         if insertion && path.len() > 1 && overridden.clone().any(|other| path.starts_with(other)) {
             bail!("Insertion overlaps an existing session override at {path:?}");
-        }
-        if !insertion
-            && after.is_some()
-            && ordered(&path[..path.len() - 1])
-            && (self.permanent || overridden.clone().any(|other| path.starts_with(other)))
-        {
-            // Replacing a record moves it to the end of the replay log. The permanent
-            // managed records and the raw client bases are absent from the inspection.
-            let (part, parent) = path.split_last().context("Missing edit target")?;
-            for root in &self.documents {
-                let parent =
-                    lookup(root.as_ref(), parent, false)?.context("Missing ordered parent")?;
-                if parent
-                    .children
-                    .last()
-                    .is_some_and(|last| key(last) != *part)
-                {
-                    bail!("Cannot preserve order when replaying the replacement at {path:?}");
-                }
-            }
         }
         let mut node = after.cloned();
         if let Some(node) = &mut node {
@@ -1244,6 +1304,67 @@ impl Diff<'_> {
         });
         Ok(())
     }
+
+    fn check_replay_order(&self, before: Option<&Node>, touched: &[&[String]]) -> Result<()> {
+        for patch in self.patches.iter().filter(|patch| patch.node.is_some()) {
+            let path = &patch.path;
+            if !self.permanent
+                && !self
+                    .overrides
+                    .iter()
+                    .flat_map(|(_, paths)| paths)
+                    .any(|other| intersects(path, other))
+            {
+                continue;
+            }
+            for (i, part) in path.iter().enumerate().skip(1) {
+                let parent = &path[..i];
+                if !ordered(parent) {
+                    continue;
+                }
+                // A replayed record can create any missing ancestor at the end of its siblings.
+                if lookup(before, &path[..=i], true)?.is_some() {
+                    for root in &self.documents {
+                        let parent = lookup(root.as_ref(), parent, false)?
+                            .context("Missing ordered parent")?;
+                        if parent
+                            .children
+                            .last()
+                            .is_some_and(|last| key(last) != *part)
+                        {
+                            bail!(
+                                "Cannot preserve order when replaying the replacement at {path:?}"
+                            );
+                        }
+                    }
+                }
+                // Permanent writes reach the client bases before surviving session records replay.
+                if self.permanent
+                    && self.overrides.iter().any(|(record, paths)| {
+                        paths.iter().any(|other| {
+                            other.starts_with(parent)
+                                && other.get(i).is_some_and(|sibling| sibling != part)
+                                && (record.node.is_some() || record.reset || other.len() > i + 1)
+                                && !touched.iter().any(|path| other.starts_with(path))
+                        })
+                    })
+                {
+                    bail!("Cannot preserve order when replaying session overrides after saving {path:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn same_entries<'a>(old: impl Iterator<Item = &'a Node>, mut new: Vec<&Node>) -> bool {
+    for entry in old {
+        let Some(index) = new.iter().position(|other| *other == entry) else {
+            return false;
+        };
+        new.swap_remove(index);
+    }
+    new.is_empty()
 }
 
 fn bindings(nodes: &[Node]) -> Result<HashMap<KeyWithModifier, &Node>> {

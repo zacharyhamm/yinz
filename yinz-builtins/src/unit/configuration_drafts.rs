@@ -299,14 +299,32 @@ fn cross_layer_ambiguity_and_presence_are_checked_even_for_narrow_paths() {
     draft.apply(insert, false).unwrap();
     conflict(&draft, Destination::Permanent, "Insertion would replace");
 
-    let mut state = snapshot(keymap(vec![binding(&["Ctrl x"], &["Copy"])]));
-    state.saved[0].children[0].children.clear();
+    let mut state = snapshot(keymap(vec![binding(&["Ctrl c"], &["Copy"])]));
+    let temporary = binding(&["Ctrl x"], &["NoOp"]);
+    state.clients.get_mut("1").unwrap()[0].children[0]
+        .children
+        .push(temporary.clone());
+    let path = ["keybinds", "normal", "bind:[\"Ctrl x\"]"];
+    state.overrides.push(patch(&path, temporary));
     let mut draft = open_draft(&state, "keybinds");
-    draft.remove(at(&draft, &[0, 0])).unwrap();
+    draft.remove(at(&draft, &[0, 1])).unwrap();
+    for destination in [Destination::Session, Destination::Permanent] {
+        assert_eq!(
+            wire(&draft, destination).patches,
+            [Patch {
+                path: path.map(str::to_owned).to_vec(),
+                node: None,
+                reset: false,
+            }]
+        );
+    }
+    state.saved[0].children.clear();
+    let mut draft = open_draft(&state, "keybinds");
+    draft.remove(at(&draft, &[0, 1])).unwrap();
     conflict(
         &draft,
         Destination::Permanent,
-        "Missing configuration entry",
+        "Missing configuration ancestor",
     );
 }
 
@@ -362,6 +380,71 @@ fn confirmed_binding_replacement_touches_only_claimed_chords() {
     );
     assert_eq!(edit.revision, "opening-revision");
     assert_eq!(edit.destination, Destination::Permanent);
+}
+
+#[test]
+fn chord_field_changes_validate_the_actions_of_the_moved_binding() {
+    let grouped = binding(&["Ctrl x", "Ctrl z"], &["Copy", "Quit"]);
+    let neighbor = binding(&["Ctrl c"], &["NoOp"]);
+    let mut state = snapshot(keymap(vec![grouped, neighbor.clone()]));
+    state.overrides.push(patch(
+        &["keybinds", "normal", "bind:[\"Ctrl c\"]"],
+        neighbor.clone(),
+    ));
+    let different = vec![keymap(vec![
+        binding(&["Ctrl x"], &["Quit"]),
+        binding(&["Ctrl z"], &["Copy", "Quit"]),
+        neighbor,
+    ])];
+    for changed in [
+        {
+            let mut changed = state.clone();
+            changed.saved = different.clone();
+            changed
+        },
+        {
+            let mut changed = state.clone();
+            changed.clients.insert("2".into(), different);
+            changed
+        },
+    ] {
+        let mut draft = open_draft(&changed, "keybinds");
+        let id = at(&draft, &[0, 0]);
+        let action = at(&draft, &[0, 0, 0]);
+        draft.set_argument(id, 0, Scalar::Text, "ctrl y").unwrap();
+        for destination in [Destination::Session, Destination::Permanent] {
+            conflict(&draft, destination, "would copy binding actions");
+        }
+        assert_eq!(at(&draft, &[0, 0, 0]), action);
+        let explicit = draft
+            .stage_replace(id, binding(&["Ctrl y", "Ctrl z"], &["Copy", "Quit"]))
+            .unwrap();
+        draft.apply(explicit, false).unwrap();
+        assert_eq!(wire(&draft, Destination::Permanent).patches.len(), 2);
+    }
+
+    let mut draft = open_draft(&state, "keybinds");
+    draft
+        .set_argument(at(&draft, &[0, 0]), 0, Scalar::Text, "Ctrl y")
+        .unwrap();
+    for destination in [Destination::Session, Destination::Permanent] {
+        assert_eq!(
+            wire(&draft, destination).patches,
+            [
+                Patch {
+                    path: ["keybinds", "normal", "bind:[\"Ctrl x\"]"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                    node: None,
+                    reset: false,
+                },
+                patch(
+                    &["keybinds", "normal", "bind:[\"Ctrl y\"]"],
+                    binding(&["Ctrl y"], &["Copy", "Quit"])
+                ),
+            ]
+        );
+    }
 }
 
 #[test]
@@ -640,6 +723,42 @@ fn env_is_a_map_and_uses_the_combined_wire_batch_limit() {
         .unwrap();
     conflict(&draft, Destination::Permanent, "limit 1024");
     conflict(&draft, Destination::Session, "permanently");
+}
+
+#[test]
+fn background_plugin_order_is_local_even_when_locations_repeat() {
+    let plugin = |value| {
+        section(
+            "yinz:strider",
+            vec![node("example", vec![json!(value)], vec![])],
+        )
+    };
+    let state = snapshot(section(
+        "load_plugins",
+        vec![plugin("one"), leaf("yinz:configuration"), plugin("two")],
+    ));
+    let mut draft = open_draft(&state, "load_plugins");
+    let parent = at(&draft, &[]);
+    let moved = at(&draft, &[2]);
+    draft.move_child(parent, moved, 0).unwrap();
+    assert_eq!(at(&draft, &[0]), moved);
+    for destination in [Destination::Session, Destination::Permanent] {
+        assert!(draft.edit(destination).unwrap().is_none());
+    }
+    let mut whole = open_draft(&state, "load_plugins");
+    whole.replace_section(draft.root().unwrap().node()).unwrap();
+    assert!(whole.edit(Destination::Permanent).unwrap().is_none());
+    let insert = draft
+        .stage_insert(parent, 0, leaf("yinz:status-bar"))
+        .unwrap();
+    draft.apply(insert, false).unwrap();
+    assert_eq!(
+        wire(&draft, Destination::Permanent).patches,
+        [patch(
+            &["load_plugins", "yinz:status-bar"],
+            leaf("yinz:status-bar")
+        ),]
+    );
 }
 
 #[test]
