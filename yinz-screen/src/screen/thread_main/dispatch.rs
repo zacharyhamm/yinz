@@ -1160,8 +1160,8 @@ pub(super) fn dispatch(
         ScreenInstruction::ChangeMode(input_mode, base_mode, client_id, _completion_tx) => {
             input::change_mode(state, screen, input_mode, base_mode, client_id)?
         },
-        ScreenInstruction::ChangeModeForAllClients(input_mode, base_mode, _completion_tx) => {
-            screen.change_mode_for_all_clients(input_mode, base_mode)?;
+        ScreenInstruction::ChangeModeForAllClients(input_mode, _completion_tx) => {
+            screen.change_mode_for_all_clients(input_mode)?;
             screen.render()?;
         },
         ScreenInstruction::MouseEvent(event, client_id, _completion_tx) => {

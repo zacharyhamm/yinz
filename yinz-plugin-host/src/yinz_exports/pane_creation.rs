@@ -359,7 +359,6 @@ pub(super) fn run_action(env: &PluginEnv, mut action: Action, context: BTreeMap<
     let source_pane = env.own_pane();
     let senders = env.senders.clone();
     let default_shell = env.default_shell.clone();
-    let default_mode = env.actor_base_mode();
     let plugin_name = env.name().to_string();
 
     let run = move || {
@@ -372,7 +371,6 @@ pub(super) fn run_action(env: &PluginEnv, mut action: Action, context: BTreeMap<
             senders.clone(),
             default_shell,
             None,
-            default_mode,
             None,
             false,
             false, // is_client_input

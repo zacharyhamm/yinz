@@ -52,7 +52,6 @@ fn notifications_preserve_pane_context_and_plugin_origin() {
             senders,
             None,
             None,
-            InputMode::Normal,
             None,
             false,
             is_client_input,

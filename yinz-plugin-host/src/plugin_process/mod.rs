@@ -895,8 +895,8 @@ impl PluginProcess {
         } else {
             vec![]
         };
-        let requires_attachment =
-            self.env().builtin_sdk && matches!(event, Event::Key(_) | Event::Mouse(_));
+        let requires_attachment = matches!(event, Event::InputReceived | Event::ModeUpdate(_))
+            || (self.env().builtin_sdk && matches!(event, Event::Key(_) | Event::Mouse(_)));
         let event = crate::event::event_to_json(event)?;
         self.call_for_redraw(|runtime| {
             if requires_attachment {
@@ -904,8 +904,8 @@ impl PluginProcess {
                     .env
                     .as_deref()
                     .and_then(Option::as_ref)
-                    .context("missing terminal input delivery environment")?;
-                // Terminal input cannot enter the guest as detached-owner work.
+                    .context("missing attachment event delivery environment")?;
+                // Events from a live attachment cannot enter as detached-owner work.
                 if env.detached_callback_owner.is_some()
                     || !env.senders.session.owns_attachment(env.client_id)
                 {

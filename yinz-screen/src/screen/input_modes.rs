@@ -414,11 +414,7 @@ impl Screen {
         }
         Ok(())
     }
-    pub fn change_mode_for_all_clients(
-        &mut self,
-        new_mode: InputMode,
-        base_mode: Option<InputMode>,
-    ) -> Result<()> {
+    pub fn change_mode_for_all_clients(&mut self, new_mode: InputMode) -> Result<()> {
         let err_context = || {
             format!(
                 "failed to change input mode to {:?} for all clients",
@@ -429,6 +425,12 @@ impl Screen {
         let connected_client_ids: Vec<ClientId> =
             self.core.active_tab_ids.keys().copied().collect();
         for client_id in connected_client_ids {
+            let base_mode = self
+                .core
+                .mode_info
+                .get(&client_id)
+                .unwrap_or(&self.core.default_mode_info)
+                .base_mode;
             self.change_mode(new_mode, base_mode, client_id)
                 .with_context(err_context)?;
         }

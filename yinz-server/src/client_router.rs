@@ -866,8 +866,6 @@ pub(crate) fn route_thread_main(
                                         return Some((
                                             s.senders.clone(),
                                             s.default_shell.clone(),
-                                            s.session_configuration
-                                                .get_client_default_input_mode(&client_id),
                                             vec![Action::Write {
                                                 key_with_modifier: Some(key),
                                                 bytes: raw_bytes,
@@ -888,12 +886,10 @@ pub(crate) fn route_thread_main(
                                     Some((
                                         s.senders.clone(),
                                         s.default_shell.clone(),
-                                        s.session_configuration
-                                            .get_client_default_input_mode(&client_id),
                                         actions,
                                     ))
                                 });
-                            if let Some((senders, default_shell, client_input_mode, actions)) =
+                            if let Some((senders, default_shell, actions)) =
                                 dispatch_inputs
                             {
                                 // Only a single write retaining the original key can go straight
@@ -951,7 +947,6 @@ pub(crate) fn route_thread_main(
                                             senders.clone(),
                                             default_shell.clone(),
                                             Some(&mut seen_cli_pipes),
-                                            client_input_mode,
                                             Some(os_input.clone()),
                                             leaves_clipboard_message,
                                             true, // is_client_input
@@ -1005,12 +1000,10 @@ pub(crate) fn route_thread_main(
                                     (
                                         s.senders.clone(),
                                         s.default_shell.clone(),
-                                        s.session_configuration
-                                            .get_client_default_input_mode(&client_id),
                                         resolve_client_paste(action, is_cli_client, s, client_id),
                                     )
                                 });
-                            if let Some((senders, default_shell, client_input_mode, actions)) =
+                            if let Some((senders, default_shell, actions)) =
                                 session_data_assets
                             {
                                 for action in actions {
@@ -1028,7 +1021,6 @@ pub(crate) fn route_thread_main(
                                         senders.clone(),
                                         default_shell.clone(),
                                         Some(&mut seen_cli_pipes),
-                                        client_input_mode,
                                         Some(os_input.clone()),
                                         action_leaves_clipboard_message,
                                         true, // is_client_input

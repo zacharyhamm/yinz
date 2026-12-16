@@ -11,7 +11,6 @@ macro_rules! apply_action {
             $env.senders.clone(),
             $env.default_shell.clone(),
             None,
-            $env.actor_base_mode(),
             None,
             false,
             false, // is_client_input

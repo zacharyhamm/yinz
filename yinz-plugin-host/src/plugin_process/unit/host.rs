@@ -5039,9 +5039,11 @@ fn builtin_sdk_host_authority() {
         (yinz-declare-pane)
         (define count 0)
         (define (update event)
-          (when (or (hash-contains? event "CustomMessage")
+          (when (or (equal? event "InputReceived")
+                    (hash-contains? event "CustomMessage")
                     (hash-contains? event "Key")
-                    (hash-contains? event "Mouse"))
+                    (hash-contains? event "Mouse")
+                    (hash-contains? event "ModeUpdate"))
             (yinz-then (yinz-wait-for-permissions '("RunCommands"))
               (lambda (_) (set! count (+ 1 count))))) #f)
         (define (render rows cols) (number->string count))
@@ -5118,6 +5120,8 @@ fn builtin_sdk_host_authority() {
     let terminal_input = [
         Event::Key(KeyWithModifier::new(BareKey::Char('a'))),
         Event::Mouse(Mouse::LeftClick(0, 0)),
+        Event::InputReceived,
+        Event::ModeUpdate(Default::default()),
     ];
     for event in &terminal_input {
         process.update(event).unwrap();
@@ -5152,6 +5156,7 @@ fn builtin_sdk_host_authority() {
     assert!(!held[0].request.detached_owner);
     assert_eq!(held[0].request.client, owner);
 
+    // Enter at the runtime boundary with the actor already selected by the bridge.
     for event in &terminal_input {
         process.update(event).unwrap();
         assert!(

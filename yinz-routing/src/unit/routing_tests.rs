@@ -1,5 +1,6 @@
 use super::*;
 use yinz_runtime::channels::SenderWithContext;
+use yinz_types::data::InputMode;
 
 #[test]
 fn actions_without_completion_owners_do_not_wait_for_timeout() {
@@ -30,7 +31,6 @@ fn actions_without_completion_owners_do_not_wait_for_timeout() {
             },
             None,
             None,
-            InputMode::Normal,
             None,
             true,
             true,
@@ -124,7 +124,6 @@ fn keybind_pipe_forwards_in_place_intent_and_explicit_targets() {
             senders,
             None,
             None,
-            InputMode::Normal,
             None,
             true,
             true, // is_client_input
@@ -176,7 +175,6 @@ fn cli_pipe_eof_requires_a_previous_message_on_the_same_connection() {
                 senders.clone(),
                 None,
                 Some(&mut seen),
-                InputMode::Normal,
                 None,
                 true,
                 true, // is_client_input
@@ -271,7 +269,6 @@ fn a_suppressed_action_tells_the_plugins_nothing_about_the_input() {
             senders,
             None,
             None,
-            InputMode::Normal,
             None,
             leaves_clipboard_message,
             true, // is_client_input
@@ -357,7 +354,6 @@ fn a_keybind_pipe_opened_in_place_carries_the_intent_without_a_pane_id() {
         senders,
         None,
         None,
-        InputMode::Normal,
         None,
         false,
         true, // is_client_input

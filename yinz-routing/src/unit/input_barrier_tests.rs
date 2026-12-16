@@ -92,7 +92,6 @@ fn only_client_writes_require_an_input_barrier() {
                 senders,
                 None,
                 None,
-                InputMode::Normal,
                 None,
                 false,
                 is_client_input,

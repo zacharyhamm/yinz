@@ -1148,10 +1148,6 @@ impl PluginEnv {
         self.with_client_settings(self.client_id, |keybinds, mode| (keybinds.clone(), mode))
     }
 
-    pub(crate) fn actor_base_mode(&self) -> InputMode {
-        self.with_client_settings(self.client_id, |_, mode| mode)
-    }
-
     pub(crate) fn with_client_settings<T>(
         &self,
         client: ClientId,

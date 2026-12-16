@@ -51,7 +51,6 @@ fn quit_confirmation_depends_on_input_origin() {
             senders,
             None,
             None,
-            InputMode::Normal,
             None,
             false,
             is_client_input,

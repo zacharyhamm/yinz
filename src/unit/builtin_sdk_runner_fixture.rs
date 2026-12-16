@@ -80,9 +80,10 @@ impl<const CONDITIONAL: bool> Plugin for Fixture<CONDITIONAL> {
             self.permission_gate = configuration.get("permission-gate").map(Into::into);
             let ids = host.get_plugin_ids().unwrap();
             println!(
-                "conditional load client={} generation={} config={configuration:?}",
+                "conditional load client={} generation={} pid={} config={configuration:?}",
                 host.actor().id,
-                host.context().plugin.generation
+                host.context().plugin.generation,
+                std::process::id()
             );
             let rename = host.command(PluginCommand::RenamePluginPane(
                 ids.plugin_id,
@@ -188,8 +189,16 @@ impl<const CONDITIONAL: bool> Plugin for Fixture<CONDITIONAL> {
         )
     }
 
-    fn unload(&mut self, _: &mut Host<'_>) {
-        println!("unload {}", self.label);
+    fn unload(&mut self, host: &mut Host<'_>) {
+        if CONDITIONAL {
+            println!(
+                "unload {} generation={}",
+                self.label,
+                host.context().plugin.generation
+            );
+        } else {
+            println!("unload {}", self.label);
+        }
     }
 }
 

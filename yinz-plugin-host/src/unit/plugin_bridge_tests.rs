@@ -12432,11 +12432,7 @@ fn shared_builtin_clients_keep_actor_settings() {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap();
         match instruction {
-            ScreenInstruction::ChangeModeForAllClients(
-                InputMode::Normal,
-                Some(InputMode::Pane),
-                _,
-            ) => routed = true,
+            ScreenInstruction::ChangeModeForAllClients(InputMode::Normal, _) => routed = true,
             ScreenInstruction::PluginBytes(assets)
                 if assets
                     .iter()
@@ -12474,6 +12470,26 @@ fn shared_builtin_clients_keep_actor_settings() {
         !running.lock().unwrap().is_unavailable(),
         "expired ModeUpdate entered the guest"
     );
+    // Exercise retirement after actor selection, past the bridge's early check.
+    session.register_attachment(peer);
+    let (completed, delivery) = std::sync::mpsc::sync_channel(1);
+    let selected = running.clone();
+    let attachments = session.clone();
+    test.bridge
+        .plugin_executor
+        .execute_for_plugin(id, move |_, _, _| {
+            let mut plugin = selected.lock().unwrap();
+            let previous = std::mem::replace(&mut plugin.env_mut().client_id, peer);
+            attachments.retire_attachment(peer);
+            let result = plugin.update(&Event::ModeUpdate(Default::default()));
+            plugin.env_mut().client_id = previous;
+            completed.send(result).unwrap();
+        });
+    assert!(!delivery
+        .recv_timeout(rv::default_timeout())
+        .unwrap()
+        .unwrap());
+
     session.register_attachment(peer);
     test.bridge.remove_client(owner);
     test.settle(id);

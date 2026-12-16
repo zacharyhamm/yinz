@@ -2154,7 +2154,7 @@ fn palette_keeps_screen_mode_locked_only_for_its_client() {
     for mode in [InputMode::Normal, InputMode::Pane, InputMode::Scroll] {
         screen.change_mode(mode, None, CLIENT).unwrap();
         assert_eq!(screen.core.mode_info[&CLIENT].mode, InputMode::Locked);
-        screen.change_mode_for_all_clients(mode, None).unwrap();
+        screen.change_mode_for_all_clients(mode).unwrap();
         assert_eq!(screen.core.mode_info[&CLIENT].mode, InputMode::Locked);
         assert_eq!(screen.core.mode_info[&other].mode, mode);
     }
@@ -8071,7 +8071,7 @@ fn suspended_palette_keeps_notifications_hidden_and_releases_mode_only_on_close(
         assert!(!screen.notification_browser_is_visible(CLIENT));
         for mode in [InputMode::Normal, InputMode::Notifications] {
             screen.change_mode(mode, None, CLIENT).unwrap();
-            screen.change_mode_for_all_clients(mode, None).unwrap();
+            screen.change_mode_for_all_clients(mode).unwrap();
             assert_eq!(screen.core.mode_info[&CLIENT].mode, InputMode::Locked);
             assert!(screen.notices.notification_browsers.contains_key(&CLIENT));
             assert!(!screen.notification_browser_is_visible(CLIENT));

@@ -25,7 +25,6 @@ fn reconfiguration_waits_for_server_completion_past_the_action_timeout() {
                 .or_sink(),
                 None,
                 None,
-                InputMode::Normal,
                 None,
                 false,
                 false,

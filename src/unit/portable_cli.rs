@@ -4943,6 +4943,49 @@ fn builtin_sdk_shared_host_semantics() {
         output.contains("\"label\": \"SDK_FRAME\"") && output.contains("\"shared\": \"true\""),
         "{output}"
     );
+    let loads: Vec<(u64, i32)> = output
+        .lines()
+        .filter(|line| line.contains("conditional load client="))
+        .map(|line| {
+            let (_, identity) = line.split_once(" generation=").unwrap();
+            let (generation, process) = identity.split_once(" pid=").unwrap();
+            let (pid, _) = process.split_once(" config=").unwrap();
+            (generation.parse().unwrap(), pid.parse().unwrap())
+        })
+        .collect();
+    let [(original_generation, _), (replacement_generation, replacement_pid)] = loads[..] else {
+        panic!("expected two SDK loads: {output}");
+    };
+    assert_ne!(original_generation, replacement_generation);
     session.rendered(&pane, &format!("SDK_FRAME client={survivor}"));
     session.plugin_cli(&["plugins", "stop", &pane]);
+
+    // Stop acknowledges scheduling. Once the runner is reaped, no more unloads can run.
+    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    loop {
+        match nix::sys::signal::kill(nix::unistd::Pid::from_raw(replacement_pid), None) {
+            Err(nix::errno::Errno::ESRCH) => break,
+            Ok(()) => assert!(
+                std::time::Instant::now() < deadline,
+                "stopped SDK runner {replacement_pid} was not reaped"
+            ),
+            Err(error) => panic!("checking stopped SDK runner {replacement_pid}: {error}"),
+        }
+        std::thread::yield_now();
+    }
+    let stopped = success(session.run(
+        &["plugins", "log", "sdk-pane", "--json", "--lines", "150"],
+        None,
+    ));
+    let output = stopped["output"].as_str().unwrap();
+    let unloads: Vec<u64> = output
+        .lines()
+        .filter_map(|line| line.split_once("unload SDK_FRAME generation="))
+        .map(|(_, generation)| generation.trim().parse().unwrap())
+        .collect();
+    assert_eq!(
+        unloads,
+        [original_generation, replacement_generation],
+        "{output}"
+    );
 }

@@ -5,9 +5,10 @@ use std::{fs, path::Path};
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, keys, normalized, start_yinz, GridSnapshot,
-    TestSession,
+    TestSession, TERMINAL_SIZE,
 };
 use yinz_types::data::InputMode;
+use yinz_types::input::{actions::Action, options::Options};
 
 const ARROW_DOWN: &[u8] = b"\x1b[B";
 const UNLOCK_FIRST_SNAPSHOT: &str =
@@ -122,5 +123,34 @@ fn switching_keybind_presets_updates_the_status_bar_without_a_new_tab() {
     let grid_snapshot = wait_for_default_status_bar(&yinz);
     assert_status_bar_snapshot(DEFAULT_SNAPSHOT, grid_snapshot);
 
+    let peer = yinz.attach_client_with_config_options(
+        TERMINAL_SIZE,
+        Options {
+            default_mode: Some(InputMode::Locked),
+            ..Default::default()
+        },
+    );
+    peer.wait_until("peer's locked status bar", |grid| grid.contains(" UNLOCK "));
+    let (code, output) = yinz.run_actions_reporting(vec![Action::SwitchModeForAllClients {
+        input_mode: InputMode::Locked,
+    }]);
+    assert_eq!(code, 0, "{output}");
+    yinz.wait_until("owner entered the shared locked mode", |grid| {
+        grid.contains(" LOCK ") && !grid.contains(" PANE ")
+    });
+    let (code, output) = yinz.run_actions_reporting(vec![Action::SwitchModeForAllClients {
+        input_mode: InputMode::Normal,
+    }]);
+    assert_eq!(code, 0, "{output}");
+    yinz.wait_until(
+        "owner's Normal bar still labels the shortcut Lock",
+        |grid| grid.contains(" PANE ") && grid.contains(" LOCK "),
+    );
+    peer.wait_until(
+        "peer's Normal bar still labels the shortcut Unlock",
+        |grid| grid.contains(" PANE ") && grid.contains(" UNLOCK "),
+    );
+
+    drop(peer);
     yinz.quit();
 }

@@ -27,7 +27,7 @@ use yinz_bus::{
 use yinz_errors::prelude::*;
 use yinz_types::geometry::{Direction, ResizeStrategy};
 use {
-    yinz_types::data::Event, yinz_types::data::InputMode, yinz_types::data::NewPanePlacement,
+    yinz_types::data::Event, yinz_types::data::NewPanePlacement,
     yinz_types::data::SessionConnection, yinz_types::input::actions::Action,
     yinz_types::input::actions::SearchDirection, yinz_types::input::actions::SearchOption,
     yinz_types::input::command::TerminalAction,
@@ -73,7 +73,6 @@ pub fn route_action(
     senders: ThreadSenders,
     default_shell: Option<TerminalAction>,
     mut seen_cli_pipes: Option<&mut HashSet<String>>,
-    default_mode: InputMode,
     os_input: Option<Box<dyn ClientTransport>>,
     leaves_clipboard_message: bool,
     is_client_input: bool,
@@ -817,7 +816,6 @@ pub fn route_action(
             senders
                 .send_to_screen(ScreenInstruction::ChangeModeForAllClients(
                     input_mode,
-                    Some(default_mode),
                     Some(NotificationEnd::new(completion_tx)),
                 ))
                 .with_context(err_context)?;

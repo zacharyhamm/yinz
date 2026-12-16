@@ -463,7 +463,6 @@ impl Screen {
         palette_tab: Option<(yinz_types::internal_ids::TabId, String)>,
     ) {
         let senders = self.core.bus.senders.clone();
-        let default_mode = self.core.default_mode_info.mode;
         let default_shell = self.core.default_shell_action.clone();
         // `UserInput` calls this a terminal id, and the only other place the two are related -
         // routing a CLI action - reads one back as `PaneId::Terminal`. A menu over a plugin pane
@@ -557,7 +556,6 @@ impl Screen {
                         senders.clone(),
                         default_shell.clone(),
                         None,
-                        default_mode,
                         None,
                         leaves_clipboard_message,
                         true, // is_client_input
@@ -593,7 +591,6 @@ impl Screen {
                                     senders.clone(),
                                     default_shell.clone(),
                                     None,
-                                    default_mode,
                                     None,
                                     false,
                                     true,

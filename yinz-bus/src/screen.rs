@@ -534,7 +534,7 @@ pub enum ScreenInstruction {
         ClientId,
         Option<NotificationEnd>,
     ),
-    ChangeModeForAllClients(InputMode, Option<InputMode>, Option<NotificationEnd>),
+    ChangeModeForAllClients(InputMode, Option<NotificationEnd>),
     MouseEvent(MouseEvent, ClientId, Option<NotificationEnd>),
     Copy(ClientId, Option<NotificationEnd>),
     AddClient(

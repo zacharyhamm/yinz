@@ -231,7 +231,6 @@ fn send_cli_action_to_server(
     .unwrap();
     let senders = session_metadata.senders.clone();
     let default_shell = None;
-    let default_mode = session_metadata.default_mode();
     let leaves_clipboard_message = actions_leave_clipboard_message(&actions);
     for action in actions {
         route_action(
@@ -242,7 +241,6 @@ fn send_cli_action_to_server(
             senders.clone(),
             default_shell.clone(),
             None,
-            default_mode,
             None,
             leaves_clipboard_message,
             true, // is_client_input
@@ -257,18 +255,8 @@ fn route_arbitrary_action_to_server(
     client_id: ClientId,
 ) {
     let senders = session_metadata.senders.clone();
-    let default_mode = session_metadata.default_mode();
     route_action(
-        action,
-        client_id,
-        None,
-        None,
-        senders,
-        None,
-        None,
-        default_mode,
-        None,
-        false,
+        action, client_id, None, None, senders, None, None, None, false,
         true, // is_client_input
     )
     .unwrap();
@@ -588,11 +576,6 @@ struct MockSession {
 }
 
 impl MockSession {
-    /// What the server resolves a client's default mode to under the default configuration.
-    fn default_mode(&self) -> InputMode {
-        InputMode::Normal
-    }
-
     /// The server's `propagate_configuration_changes` under the default configuration: no plugin
     /// has registered default keybinds, so each config reaches the threads as is, through the
     /// same `ThreadSenders::reconfigure_threads` the server sends with.
