@@ -7,6 +7,7 @@ pub(crate) const LOCKED_ONLY: &[InputMode] = &[Locked];
 pub(crate) const DEFAULT_SECONDARY_EXCEPT: &[InputMode] = &[Locked, Select];
 pub(crate) const UNLOCK_SECONDARY_AMONG: &[InputMode] = &[Normal, Locked];
 pub(crate) const UNLOCK_ENTRY_EXCEPT: &[InputMode] = &[Locked, RenameTab, RenamePane];
+pub(crate) const UNLOCK_SELECT_CANCEL: (KeyModifier, char) = (KeyModifier::Ctrl, 'c');
 pub(crate) const NOTIFICATION_ACTIVATE_EXCEPT: &[InputMode] = &[Locked, Select];
 pub(crate) const NOTIFICATION_RETURN_EXCEPT: &[InputMode] =
     &[Locked, Select, Notifications, RenameTab, RenamePane];
@@ -195,6 +196,7 @@ fn unlock_first(
     let notifications = notification_bindings("Locked", secondary);
     let lock_except = kdl_modes(UNLOCK_ENTRY_EXCEPT);
     let secondary_among = kdl_modes(UNLOCK_SECONDARY_AMONG);
+    let (cancel_modifier, cancel_key) = UNLOCK_SELECT_CANCEL;
     // Empty leaders retain the bare chords emitted by the Steel preset.
     format!(
         r#"
@@ -249,7 +251,7 @@ keybinds clear-defaults=true {{
         bind "l" "Right" {{ MoveTextSelection "Right"; }}
         bind "o" {{ SwapTextSelectionEnds; }}
         bind "Enter" {{ Copy; SwitchToMode "Locked"; }}
-        bind "Ctrl c" {{ SwitchToMode "Locked"; }}
+        bind "{cancel_modifier} {cancel_key}" {{ SwitchToMode "Locked"; }}
     }}
     move {{
         bind "m" {{ SwitchToMode "Normal"; }}
