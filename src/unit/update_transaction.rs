@@ -419,6 +419,32 @@ fn update_transaction_startup_refuses_unverifiable_records_without_editing_them(
 }
 
 #[test]
+fn update_transaction_startup_directs_malformed_owner_to_record_inspection() {
+    let installation = Installation::new(true);
+    let transaction = installation.prepare();
+    let claim = transaction.location.claim.clone();
+    let claim_bytes = fs::read(&claim).unwrap();
+    drop(transaction);
+
+    for executable in ["", "relative/yinz", "/", "/invalid\0/yinz"] {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "operation": "operation-1",
+            "executable": executable,
+        }))
+        .unwrap();
+        fs::write(&claim, &bytes).unwrap();
+        let error = format!("{:#}", installation.admit().unwrap_err());
+        assert!(error.contains(claim.to_str().unwrap()), "{error}");
+        assert!(error.contains("inspect the update records"), "{error}");
+        assert!(!error.contains("update --recover"), "{error}");
+        assert_eq!(fs::read(&claim).unwrap(), bytes);
+    }
+
+    fs::write(&claim, claim_bytes).unwrap();
+    installation.open().rollback().unwrap();
+}
+
+#[test]
 fn update_transaction_startup_recovery_command_quotes_custom_paths() {
     let mut installation = Installation::new(true);
     let binary = installation.binary.with_file_name("owner's yinz");

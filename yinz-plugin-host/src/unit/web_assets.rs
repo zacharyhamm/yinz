@@ -110,6 +110,55 @@ fn builtin_assets_remain_invalid_when_an_oversized_file_is_requested() {
 }
 
 #[test]
+fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    use yinz_runtime::builtin_generation::{pin_session_generation, source_path};
+
+    if nix::unistd::Uid::current().is_root() {
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("plugins/builtins");
+    let source = root.join("tab-bar.scm");
+    let custom = root.join("private/custom.json");
+    fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    fs::write(&source, "old").unwrap();
+    File::create(&custom)
+        .unwrap()
+        .set_len(9 * 1024 * 1024)
+        .unwrap();
+    let set_mode = |mode| fs::set_permissions(&custom, Permissions::from_mode(mode)).unwrap();
+    let assert_invalid_site = || {
+        let error = load_directory(data.path(), &source, "private").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("open asset custom.json"), "{message}");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    };
+
+    set_mode(0o000);
+    {
+        let _generation = pin_session_generation(data.path()).unwrap();
+        assert_eq!(source_path(&source).unwrap(), source);
+        assert_invalid_site();
+    }
+    set_mode(0o600);
+    let _generation = pin_session_generation(data.path()).unwrap();
+    set_mode(0o000);
+    fs::write(&source, "edited").unwrap();
+    assert_eq!(source_path(&source).unwrap(), source);
+    assert_invalid_site();
+
+    fs::rename(&root, data.path().join("backup")).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert_eq!(fs::read(source_path(&source).unwrap()).unwrap(), b"edited");
+    assert_invalid_site();
+}
+
+#[test]
 fn aggregate_asset_bytes_are_bounded_and_exact_limit_is_accepted() {
     let temp = tempfile::tempdir().unwrap();
     for i in 0..4 {

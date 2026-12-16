@@ -9,9 +9,9 @@ use nix::{
 };
 use std::{
     collections::HashMap,
-    fs::{self, File},
-    io::Read,
-    os::unix::fs::MetadataExt,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
 };
@@ -78,7 +78,8 @@ struct State {
     switched: bool,
 }
 
-type Fingerprint = Vec<(PathBuf, u64, u64, i64, i64, i64, i64)>;
+type FileFingerprint = (u64, u64, i64, i64, i64, i64);
+type Fingerprint = Vec<(PathBuf, Option<FileFingerprint>)>;
 
 /// Held for the entire plugin-host lifetime, including worker cleanup.
 pub struct SessionGeneration {
@@ -229,18 +230,24 @@ fn retained_source(path: &Path) -> bool {
     ) || web_asset_mime(path).is_some()
 }
 
+enum SourceEntry {
+    Directory,
+    File(File, fs::Metadata),
+    UnreadableWebAsset,
+}
+
 fn walk_sources(
     directory: &File,
     relative: &Path,
     depth: usize,
     visited: &mut usize,
-    visit: &mut impl FnMut(&Path, Option<(File, fs::Metadata)>) -> Result<()>,
+    visit: &mut impl FnMut(&Path, SourceEntry) -> Result<()>,
 ) -> Result<()> {
     anyhow::ensure!(
         depth <= 64,
         "builtin source generation exceeds maximum depth"
     );
-    visit(relative, None)?;
+    visit(relative, SourceEntry::Directory)?;
     for name in directory_entries(directory)? {
         *visited += 1;
         anyhow::ensure!(
@@ -264,13 +271,25 @@ fn walk_sources(
             .context("open builtin generation directory")?;
             walk_sources(&File::from(child), &path, depth + 1, visited, visit)?;
         } else if kind == SFlag::S_IFREG && retained_source(name) {
-            let input = open_beneath(directory, name)?;
+            let input = match open_beneath(directory, name) {
+                Ok(input) => input,
+                Err(error)
+                    if web_asset_mime(name).is_some()
+                        && error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == ErrorKind::PermissionDenied) =>
+                {
+                    visit(&path, SourceEntry::UnreadableWebAsset)?;
+                    continue;
+                },
+                Err(error) => return Err(error),
+            };
             let metadata = input.metadata().context("inspect opened builtin source")?;
             anyhow::ensure!(
                 metadata.is_file(),
                 "builtin source changed into a special file"
             );
-            visit(&path, Some((input, metadata)))?;
+            visit(&path, SourceEntry::File(input, metadata))?;
         }
     }
     Ok(())
@@ -278,18 +297,20 @@ fn walk_sources(
 
 fn fingerprint(source: &File) -> Result<Fingerprint> {
     let mut entries = Vec::new();
-    walk_sources(source, Path::new(""), 0, &mut 0, &mut |path, file| {
-        if let Some((_, metadata)) = file {
-            entries.push((
-                path.to_owned(),
+    walk_sources(source, Path::new(""), 0, &mut 0, &mut |path, entry| {
+        let metadata = match entry {
+            SourceEntry::Directory => return Ok(()),
+            SourceEntry::UnreadableWebAsset => None,
+            SourceEntry::File(_, metadata) => Some((
                 metadata.ino(),
                 metadata.len(),
                 metadata.mtime(),
                 metadata.mtime_nsec(),
                 metadata.ctime(),
                 metadata.ctime_nsec(),
-            ));
-        }
+            )),
+        };
+        entries.push((path.to_owned(), metadata));
         Ok(())
     })?;
     Ok(entries)
@@ -305,10 +326,23 @@ fn snapshot(source: Option<&File>, installed: &Path) -> Result<tempfile::TempDir
     if let Some(source) = source {
         let destination = snapshot.path().join("plugins/builtins");
         let mut bytes = 0;
-        walk_sources(source, Path::new(""), 0, &mut 0, &mut |relative, file| {
+        walk_sources(source, Path::new(""), 0, &mut 0, &mut |relative, entry| {
             let path = destination.join(relative);
-            let Some((input, metadata)) = file else {
-                return fs::create_dir_all(path).context("create builtin generation directory");
+            let (input, metadata) = match entry {
+                SourceEntry::Directory => {
+                    return fs::create_dir_all(path).context("create builtin generation directory");
+                },
+                SourceEntry::UnreadableWebAsset => {
+                    // Preserve the permission error when a site requests the retained asset.
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o000)
+                        .open(&path)
+                        .context("retain unreadable web asset")?;
+                    return Ok(());
+                },
+                SourceEntry::File(input, metadata) => (input, metadata),
             };
             let web_asset = web_asset_mime(relative).is_some();
             let file_limit = if web_asset {

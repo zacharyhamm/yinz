@@ -240,6 +240,31 @@ fn interactive_startup_respects_splash_option_and_detached_startup_stays_quiet()
 }
 
 #[test]
+fn detached_startup_timeout_reports_that_creation_may_continue() {
+    let os = FakeClientOsApi::new();
+    let opening = ClientToServerMsg::FirstClientConnected {
+        cli_assets: Default::default(),
+    };
+    let error = crate::await_detached_start(
+        &os,
+        std::path::Path::new("detached-test"),
+        opening,
+        std::time::Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        os.sent_messages().as_slice(),
+        [ClientToServerMsg::FirstClientConnected { .. }]
+    ));
+    let message = error.to_string();
+    assert!(message.contains("The session may still start"), "{message}");
+    assert!(
+        message.contains("`yinz list-sessions` before retrying"),
+        "{message}"
+    );
+}
+
+#[test]
 fn remote_attach_sends_only_terminal_assets_and_restores_before_switching() {
     let local_config = tempfile::tempdir().unwrap();
     let config_path = local_config.path().join("config.kdl");

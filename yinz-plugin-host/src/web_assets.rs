@@ -86,10 +86,11 @@ pub(crate) fn load_tree(root: File) -> Result<BTreeMap<String, StaticFile>> {
         for name in directory_entries(&directory)? {
             visited += 1;
             anyhow::ensure!(visited <= 4096, "asset tree has too many entries");
-            let file = open_beneath(&directory, Path::new(&name))?;
-            let metadata = file.metadata().context("inspect asset entry")?;
             let name = name.to_str().context("asset filename must be UTF-8")?;
             let path = format!("{prefix}{name}");
+            let file = open_beneath(&directory, Path::new(name))
+                .with_context(|| format!("open asset {path}"))?;
+            let metadata = file.metadata().context("inspect asset entry")?;
             if metadata.is_dir() {
                 pending.push((file, format!("{path}/"), depth + 1));
                 continue;

@@ -156,14 +156,24 @@ fn recovery_command(executable: &Path, data_dir: &Path) -> String {
 pub fn verify_startup(data_dir: &Path, executable: impl FnOnce() -> Result<PathBuf>) -> Result<()> {
     let plugins = data_dir.join("plugins");
     let claim_path = plugins.join(CLAIM_NAME);
-    let Some(claim) = read_json::<Claim>(&claim_path).with_context(|| {
+    let inspect_claim = || {
         format!(
             "cannot verify builtin installation update claim {}; ask the installation owner to inspect the update records",
             claim_path.display()
         )
-    })? else {
+    };
+    let Some(claim) = read_json::<Claim>(&claim_path).with_context(inspect_claim)? else {
         return Ok(());
     };
+    anyhow::ensure!(
+        claim.executable.is_absolute()
+            && claim.executable.file_name().is_some()
+            && !claim.executable.as_os_str().as_encoded_bytes().contains(&0)
+            && !claim.operation.is_empty()
+            && claim.operation.len() <= 256
+            && !claim.operation.chars().any(char::is_control),
+        inspect_claim()
+    );
 
     let executable = executable()?
         .canonicalize()
@@ -184,9 +194,6 @@ pub fn verify_startup(data_dir: &Path, executable: impl FnOnce() -> Result<PathB
             .with_context(|| format!("missing update journal {}", path.display()))?;
         anyhow::ensure!(
             journal.format == 1
-                && !claim.operation.is_empty()
-                && claim.operation.len() <= 256
-                && !claim.operation.chars().any(char::is_control)
                 && journal.operation == claim.operation
                 && journal.executable == executable
                 && journal.plugins == plugins,

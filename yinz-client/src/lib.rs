@@ -1304,7 +1304,12 @@ pub fn start_server_detached(
         startup.first_message(&mut os_input, info, Default::default())
     });
 
-    if let Err(error) = await_detached_start(&*os_input, &ipc_pipe, first_msg) {
+    if let Err(error) = await_detached_start(
+        &*os_input,
+        &ipc_pipe,
+        first_msg,
+        os_input_output::CONNECT_TO_SERVER_TIMEOUT,
+    ) {
         ClientTeardown::exit_after_startup_error(startup.teardown, format!("{error:#}"));
     }
 }
@@ -1313,6 +1318,7 @@ fn await_detached_start(
     os_input: &dyn ClientOsApi,
     path: &Path,
     first_msg: ClientToServerMsg,
+    acknowledgement_timeout: std::time::Duration,
 ) -> Result<()> {
     use yinz_ipc::ipc::IpcRecv;
 
@@ -1321,7 +1327,7 @@ fn await_detached_start(
     startup_stage("client.send_first_message", || {
         os_input.send_to_server(first_msg)
     });
-    let deadline = std::time::Instant::now() + os_input_output::CONNECT_TO_SERVER_TIMEOUT;
+    let deadline = std::time::Instant::now() + acknowledgement_timeout;
     loop {
         match os_input.recv_from_server_until(deadline) {
             IpcRecv::Msg(ServerToClientMsg::Connected { .. }, _) => return Ok(()),
@@ -1330,7 +1336,7 @@ fn await_detached_start(
             },
             IpcRecv::Eof => bail!("the server closed the connection during session startup"),
             _ if std::time::Instant::now() >= deadline => {
-                bail!("timed out waiting for session startup")
+                bail!("timed out waiting for session startup. The session may still start. Check `yinz list-sessions` before retrying.")
             },
             _ => {},
         }

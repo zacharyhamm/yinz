@@ -243,7 +243,7 @@ fn replaced_directory_path_cannot_redirect_snapshot_descent() {
             fs::rename(root.join(path), &retired).unwrap();
             std::os::unix::fs::symlink(&outside, root.join(path)).unwrap();
         }
-        if let Some((mut input, _)) = entry {
+        if let SourceEntry::File(mut input, _) = entry {
             let mut contents = String::new();
             input.read_to_string(&mut contents).unwrap();
             retained.push((path.to_owned(), contents));
