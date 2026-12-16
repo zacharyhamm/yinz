@@ -157,9 +157,12 @@ fn retained_web_denial_does_not_depend_on_file_permissions() {
     assert!(fs::read(retained.join("site/custom.json"))
         .unwrap()
         .is_empty());
-    check_retained_web_assets(&root.join("site")).unwrap();
-    check_retained_web_assets(&retained.join("other")).unwrap();
-    let error = check_retained_web_assets(&retained.join("site")).unwrap_err();
+    for path in [root.join("site"), retained.join("other")] {
+        check_retained_web_assets(&path, open_root(&path).as_ref().ok()).unwrap();
+    }
+    let site = retained.join("site");
+    let directory = open_root(&site).unwrap();
+    let error = check_retained_web_assets(&site, Some(&directory)).unwrap_err();
     assert_eq!(
         error.downcast_ref::<std::io::Error>().unwrap().kind(),
         ErrorKind::PermissionDenied

@@ -131,8 +131,8 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
         .set_len(9 * 1024 * 1024)
         .unwrap();
     let set_mode = |mode| fs::set_permissions(&custom, Permissions::from_mode(mode)).unwrap();
-    let assert_invalid_site = |source: &Path| {
-        let error = load_directory(data.path(), source, "private").unwrap_err();
+    let assert_invalid_site = |source: &Path, directory| {
+        let error = load_directory(data.path(), source, directory).unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("open asset custom.json"), "{message}");
         assert_eq!(
@@ -145,14 +145,14 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
     {
         let _generation = pin_session_generation(data.path()).unwrap();
         assert_eq!(source_path(&source).unwrap(), source);
-        assert_invalid_site(&source);
+        assert_invalid_site(&source, "private");
     }
     set_mode(0o600);
     let _generation = pin_session_generation(data.path()).unwrap();
     set_mode(0o000);
     fs::write(&source, "edited").unwrap();
     assert_eq!(source_path(&source).unwrap(), source);
-    assert_invalid_site(&source);
+    assert_invalid_site(&source, "private");
 
     fs::rename(&root, data.path().join("backup")).unwrap();
     fs::create_dir(&root).unwrap();
@@ -162,8 +162,12 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
     assert!(!retained_asset.exists());
     // A readable path in the snapshot cannot override the recorded denial.
     fs::write(&retained_asset, "").unwrap();
-    assert_invalid_site(&source);
-    assert_invalid_site(&retained);
+    assert_invalid_site(&source, "private");
+    assert_invalid_site(&retained, "private");
+    // The alternate spelling resolves on case-insensitive snapshot volumes.
+    if retained.with_file_name("Private").is_dir() {
+        assert_invalid_site(&retained, "Private");
+    }
     let files = load_directory(data.path(), &retained, "public").unwrap();
     assert!(files["empty.js"].bytes.is_empty());
 }

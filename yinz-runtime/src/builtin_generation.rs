@@ -1,7 +1,7 @@
 //! Keep old live servers on their builtin generation after installation exchange.
 use crate::{
     errors::prelude::*,
-    fs_beneath::{directory_entries, open_beneath},
+    fs_beneath::{directory_entries, open_beneath, open_root},
 };
 use nix::{
     fcntl::{openat, AtFlags, OFlag},
@@ -187,7 +187,7 @@ pub fn source_path(source: &Path) -> Result<PathBuf> {
 }
 
 /// Report denied reads from the selected snapshot even if the host can bypass file modes.
-pub fn check_retained_web_assets(directory: &Path) -> Result<()> {
+pub fn check_retained_web_assets(directory: &Path, opened: Option<&File>) -> Result<()> {
     let registry = GENERATIONS
         .lock()
         .map_err(|_| anyhow!("builtin generation registry is poisoned"))?;
@@ -200,20 +200,36 @@ pub fn check_retained_web_assets(directory: &Path) -> Result<()> {
         let Ok(relative) = directory.strip_prefix(&state.snapshot.root) else {
             continue;
         };
-        if let Some(path) = state
-            .snapshot
-            .unreadable_web_assets
-            .iter()
-            .find_map(|asset| {
-                if relative.starts_with(asset) {
-                    Some(asset.as_path())
-                } else {
-                    asset.strip_prefix(relative).ok()
-                }
-            })
-        {
-            return Err(std::io::Error::from(ErrorKind::PermissionDenied))
-                .with_context(|| format!("open asset {}", path.display()));
+        let assets = &state.snapshot.unreadable_web_assets;
+        if assets.is_empty() {
+            break;
+        }
+        let deny = |path: &Path| {
+            Err(std::io::Error::from(ErrorKind::PermissionDenied))
+                .with_context(|| format!("open asset {}", path.display()))
+        };
+        let identity = directory_identity(opened)?;
+        let root = opened
+            .map(|_| open_root(&state.snapshot.root))
+            .transpose()?;
+        let depth = relative.components().count();
+        for asset in assets {
+            if relative.starts_with(asset) {
+                return deny(asset);
+            }
+            let Some(root) = &root else {
+                continue;
+            };
+            // The filesystem can resolve different spellings to the same directory.
+            let ancestor: PathBuf = asset.iter().take(depth).collect();
+            let path = asset
+                .strip_prefix(&ancestor)
+                .context("resolve retained asset within requested directory")?;
+            if !path.as_os_str().is_empty()
+                && directory_identity(Some(&open_beneath(root, &ancestor)?))? == identity
+            {
+                return deny(path);
+            }
         }
         break;
     }

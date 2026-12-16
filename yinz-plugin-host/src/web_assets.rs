@@ -60,8 +60,9 @@ pub(crate) fn load_directory(
         let base = selected_source
             .parent()
             .context("plugin source has no parent")?;
-        check_retained_web_assets(&base.join(relative))?;
-        let root = open_beneath(&open_root(base)?, relative)?;
+        let root = open_root(base).and_then(|base| open_beneath(&base, relative));
+        check_retained_web_assets(&base.join(relative), root.as_ref().ok())?;
+        let root = root?;
         anyhow::ensure!(
             root.metadata().context("inspect asset root")?.is_dir(),
             "asset root is not a directory"
