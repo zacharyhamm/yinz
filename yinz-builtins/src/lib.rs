@@ -12,6 +12,7 @@ pub mod configuration_drafts;
 pub mod configuration_presets;
 pub mod opencode;
 pub mod project_wizard;
+pub mod session_palette;
 #[cfg(feature = "web-render")]
 pub mod web_render;
 
