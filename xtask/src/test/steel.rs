@@ -150,14 +150,16 @@ pub(super) fn roster(source: &str) -> Result<()> {
                     .get("filter")
                     .and_then(Toml::as_str)
                     .context("group filter")?;
-                ensure!(
-                    g.as_str().is_some_and(|name|name!=GROUP)
-                        && matches!(filter,
+                let disjoint = match g.as_str() {
+                    Some("protocol-large") => profile == "unit"
+                        && filter == "package(=yinz-plugin-protocol) & test(/^(legacy_wire_tests|encode_tests|event_tests|reply_tests)::large_/)",
+                    Some(name) if name != GROUP => matches!(filter,
                             "binary(yinz) & test(/^live_update::tests::client_update_real::native::/)" |
                             "binary(yinz) & test(/^live_update::tests::client_update_real::(native_restart|restart_desktop)::/)" |
                             "binary(yinz) & test(/^live_update::tests::client_update_real::/)"),
-                    "ambiguous group"
-                );
+                    _ => false,
+                };
+                ensure!(disjoint, "ambiguous group");
             }
         }
     }

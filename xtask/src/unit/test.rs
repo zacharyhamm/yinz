@@ -135,7 +135,16 @@ fn steel_native_unit_reservations_cover_exact_roster() {
     assert_eq!(other["threads-required"].as_str(), Some("num-test-threads"));
     assert_eq!(other["priority"].as_integer(), Some(100));
     let filter = other["filter"].as_str().unwrap();
-    assert!(filter.contains("package(yinz-plugin-protocol) & test(/^(legacy_wire_tests|encode_tests|event_tests|reply_tests)::large_/)"));
+    assert!(!filter.contains("yinz-plugin-protocol"));
+    let codecs = &rules[3];
+    assert_eq!(codecs["filter"].as_str(), Some("package(=yinz-plugin-protocol) & test(/^(legacy_wire_tests|encode_tests|event_tests|reply_tests)::large_/)"));
+    assert_eq!(codecs["test-group"].as_str(), Some("protocol-large"));
+    assert_eq!(codecs["threads-required"].as_integer(), Some(1));
+    assert_eq!(codecs["priority"].as_integer(), Some(90));
+    assert_eq!(
+        config["test-groups"]["protocol-large"]["max-threads"].as_integer(),
+        Some(3)
+    );
     for case in [
         "(package(=yinz-steel) & test(=worker::protocol::tests::describe_legacy_value_accounting))",
         "(package(=yinz-steel) & test(=worker::client::tests::describe_configuration_fit_and_unsent_over))",
@@ -239,6 +248,12 @@ fn steel_native_unit_reservations_enforce_override_precedence() {
     for (from, to) in [
         ("max-threads = 1", "max-threads = 2"),
         ("test-group = \"steel-native\"", "test-group = \"other\""),
+        (
+            "test-group = \"protocol-large\"",
+            "test-group = \"steel-native\"",
+        ),
+        ("test-group = \"protocol-large\"", "test-group = \"other\""),
+        ("package(=yinz-plugin-protocol)", "package(=yinz-steel)"),
         ("kind(lib)", "kind(test)"),
         (
             "threads-required = \"num-test-threads\"",
@@ -293,9 +308,9 @@ fn nextest_unit_admission_preserves_selection_and_rejects_overrides() {
             assert!(error.contains(reason), "{error}");
             assert_eq!(get("YINZ_STEEL_REFUSAL"), Some(error.as_str()));
         } else {
+            let file = snapshot.unwrap();
             assert_eq!(get("YINZ_STEEL_UNIT"), Some("qualified"));
             assert!(get("YINZ_STEEL_REFUSAL").is_none());
-            let file = snapshot.unwrap();
             assert_eq!(file.to_str(), get("YINZ_STEEL_CONFIG"));
             assert!(file.metadata().unwrap().permissions().readonly());
             assert_eq!(std::fs::read_to_string(file).unwrap(), POLICY);

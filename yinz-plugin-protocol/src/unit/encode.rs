@@ -259,20 +259,12 @@ action_tests!(large_run_action, 0,
     rename_pane: 8, false; rename_pane_wrapped: 8, true;
 );
 
-macro_rules! legacy_action_tests {
-    ($module:ident, $container:literal, $wrapped:literal) => {
-        action_tests!($module, $container,
-            write: 0, $wrapped; write_to_pane_id: 1, $wrapped; pane_name_input: 2, $wrapped;
-            tab_name_input: 3, $wrapped; search_input: 4, $wrapped; rename_terminal: 5, $wrapped;
-            rename_plugin: 6, $wrapped; rename_tab: 7, $wrapped; rename_pane: 8, $wrapped;
-        );
-    };
-}
-
-legacy_action_tests!(large_rebind_plain, 1, false);
-legacy_action_tests!(large_rebind_wrapped, 1, true);
-legacy_action_tests!(large_menu_plain, 2, false);
-legacy_action_tests!(large_menu_wrapped, 2, true);
+// Legacy containers use the same numeric array for every leaf. Exercise each
+// container and wrapper at full size and all leaves with the small fixtures.
+action_tests!(large_rebind_plain, 1, write: 0, false);
+action_tests!(large_rebind_wrapped, 1, write: 0, true);
+action_tests!(large_menu_plain, 2, write: 0, false);
+action_tests!(large_menu_wrapped, 2, write: 0, true);
 
 #[test]
 fn large_rebind_legacy_array_above_marker_cap() {

@@ -579,8 +579,10 @@ large_direct_tests!(
     large_max_size_fs_write: 3,
 );
 
+// RunAction supports compact markers for every leaf. The other containers
+// all use legacy arrays, so repeat only Write at full size in each one.
 macro_rules! large_action_tests {
-    ($($name:ident: $leaf:literal),+ $(,)?) => {$(
+    ($($name:ident: $leaf:literal $(; $case:ident: $container:literal)*),+ $(,)?) => {$(
         mod $name {
             use super::*;
 
@@ -589,26 +591,18 @@ macro_rules! large_action_tests {
                 check_action(0, $leaf, &pattern(LIMIT));
             }
 
-            #[test]
-            fn rebind() {
-                check_action(1, $leaf, &pattern(LIMIT));
-            }
-
-            #[test]
-            fn menu_named() {
-                check_action(2, $leaf, &pattern(LIMIT));
-            }
-
-            #[test]
-            fn menu_positional() {
-                check_action(3, $leaf, &pattern(LIMIT));
-            }
+            $(
+                #[test]
+                fn $case() {
+                    check_action($container, $leaf, &pattern(LIMIT));
+                }
+            )*
         }
     )+};
 }
 
 large_action_tests!(
-    large_max_size_action_write: 0,
+    large_max_size_action_write: 0; rebind: 1; menu_named: 2; menu_positional: 3,
     large_max_size_action_write_to_pane_id: 1,
     large_max_size_action_pane_name_input: 2,
     large_max_size_action_tab_name_input: 3,
@@ -635,10 +629,10 @@ large_defaults!(
     large_max_size_default_positional_both: true, true;
 );
 
-// Give each operation a separate test to keep it within the unit test timeout.
-// The large-test nextest override runs these fixtures one at a time.
+// Eq and In cover scalar and list Blob paths in every layout. Exercise the
+// other scalar tags at the limit once and in every layout with small inputs.
 macro_rules! large_predicate_tests {
-    ($($module:ident => $check:expr),+ $(,)?) => {$(
+    ($($module:ident $(; $name:ident: $op:literal)* => $check:expr),+ $(,)?) => {$(
         mod $module {
             use super::*;
 
@@ -650,7 +644,7 @@ macro_rules! large_predicate_tests {
             }
 
             large_predicate_tests!(@operations
-                eq: "Eq", ne: "Ne", gt: "Gt", gte: "Gte", lt: "Lt", lte: "Lte", in_list: "In",
+                eq: "Eq", in_list: "In", $($name: $op,)*
             );
         }
     )+};
@@ -663,7 +657,8 @@ macro_rules! large_predicate_tests {
 }
 
 large_predicate_tests!(
-    large_max_size_fetch_named => |op, nested, bytes| check_request("DataFetch", false, op, nested, bytes),
+    large_max_size_fetch_named; ne: "Ne"; gt: "Gt"; gte: "Gte"; lt: "Lt"; lte: "Lte" =>
+        |op, nested, bytes| check_request("DataFetch", false, op, nested, bytes),
     large_max_size_fetch_positional => |op, nested, bytes| check_request("DataFetch", true, op, nested, bytes),
     large_max_size_count_named => |op, nested, bytes| check_request("DataCount", false, op, nested, bytes),
     large_max_size_count_positional => |op, nested, bytes| check_request("DataCount", true, op, nested, bytes),
