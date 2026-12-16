@@ -8,6 +8,8 @@ use yinz_tile_markdown::html::render_chat_bounded;
 const MAX_HTML: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const MAX_MARKDOWN: usize = 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 64;
+const MAX_JSON_ITEMS: usize = 100_000;
 const MARKDOWN_WRAP: &str = "<div class=\"markdown\"></div>";
 
 /// Safe markup produced by a renderer or supplied by the caller after validation.
@@ -138,10 +140,30 @@ fn assets(out: &mut Html, urls: &Value, open: &str, close: &str) -> Result<()> {
     Ok(())
 }
 
-fn title(context: &Value) -> Result<&str> {
-    field(context, "title")?
-        .as_str()
-        .context("web title must be text")
+// Count depth from the standalone head or login fragment's outer list.
+fn title_child(out: &mut Html, value: &Value, depth: usize) -> Result<()> {
+    if depth > 64 {
+        bail!("HTML depth exceeds 64");
+    }
+    match value {
+        Value::Null | Value::Bool(false) => Ok(()),
+        Value::String(text) => out.text(text),
+        Value::Number(number) => {
+            let text = if number.is_f64() {
+                number.as_f64().context("invalid title number")?.to_string()
+            } else {
+                number.to_string()
+            };
+            out.text(&text)
+        },
+        Value::Array(children) => {
+            for child in children {
+                title_child(out, child, depth + 1)?;
+            }
+            Ok(())
+        },
+        _ => bail!("HTML children must be text, numbers, fragments or native markup"),
+    }
 }
 
 pub fn head(context: &Value) -> Result<Html> {
@@ -154,7 +176,9 @@ pub fn head(context: &Value) -> Result<Html> {
         "<link href=\"/static/icon-192.png\" rel=\"apple-touch-icon\">",
         "<meta content=\"dark\" name=\"color-scheme\">",
     ))?;
-    out.element("<title>", title(context)?, "</title>")?;
+    out.push("<title>")?;
+    title_child(&mut out, field(context, "title")?, 2)?;
+    out.push("</title>")?;
     out.push(concat!(
         "<link href=\"/static/manifest.webmanifest\" rel=\"manifest\">",
         "<link href=\"/static/icon.svg\" rel=\"icon\" type=\"image/svg+xml\">",
@@ -175,16 +199,7 @@ fn charge(remaining: &mut usize, bytes: usize) -> Result<()> {
     Ok(())
 }
 
-// Match Steel's preflight and JSON bridge before copying or sorting the config.
-fn bootstrap_budget(
-    value: &Value,
-    depth: usize,
-    bytes: &mut usize,
-    items: &mut usize,
-) -> Result<()> {
-    if depth > 64 {
-        bail!("JSON script depth exceeds 64");
-    }
+fn charge_json_items(value: &Value, items: &mut usize) -> Result<()> {
     let visits = match value {
         Value::String(_) => 2,
         Value::Object(fields) => 1 + fields.len(),
@@ -193,6 +208,20 @@ fn bootstrap_budget(
     *items = items
         .checked_sub(visits)
         .context("JSON bridge value exceeds size limit")?;
+    Ok(())
+}
+
+// Match Steel's preflight and JSON bridge before copying or sorting the config.
+fn bootstrap_budget(
+    value: &Value,
+    depth: usize,
+    bytes: &mut usize,
+    items: &mut usize,
+) -> Result<()> {
+    if depth > MAX_JSON_DEPTH {
+        bail!("JSON script depth exceeds {MAX_JSON_DEPTH}");
+    }
+    charge_json_items(value, items)?;
     charge(
         bytes,
         value.as_str().map_or(32, |s| s.len().saturating_add(2)),
@@ -233,7 +262,7 @@ impl io::Write for JsonBuffer {
 fn boot(out: &mut Html, context: &Value) -> Result<()> {
     let config = field(context, "config")?;
     let mut bytes = MAX_HTML;
-    let mut items = 100_000;
+    let mut items = MAX_JSON_ITEMS;
     bootstrap_budget(config, 0, &mut bytes, &mut items)?;
     let mut config = config.clone();
     config.sort_all_objects();
@@ -267,8 +296,10 @@ pub fn shell(context: &Value) -> Result<Html> {
 
 pub fn login(context: &Value) -> Result<Html> {
     let mut out = Html::default();
-    out.element("<main class=\"login\"><h1>", title(context)?, "</h1>")?;
+    out.push("<main class=\"login\"><h1>")?;
+    title_child(&mut out, field(context, "title")?, 3)?;
     out.push(concat!(
+        "</h1>",
         "<form action=\"/api/login\" id=\"login-form\" method=\"post\">",
         "<label for=\"password\">Password</label>",
         "<input autocomplete=\"current-password\" id=\"password\" name=\"password\" required type=\"password\">",
@@ -626,7 +657,30 @@ impl io::Write for JsonSize {
     }
 }
 
+fn skeleton_items(value: &Value, depth: usize, items: &mut usize) -> Result<()> {
+    if depth > MAX_JSON_DEPTH {
+        bail!("JSON bridge nesting exceeds {MAX_JSON_DEPTH}");
+    }
+    charge_json_items(value, items)?;
+    match value {
+        Value::Array(values) => {
+            for child in values {
+                skeleton_items(child, depth + 1, items)?;
+            }
+        },
+        Value::Object(fields) => {
+            for child in fields.values() {
+                skeleton_items(child, depth + 1, items)?;
+            }
+        },
+        _ => {},
+    }
+    Ok(())
+}
+
 fn remaining(payload: &Value) -> Result<i128> {
+    let mut items = MAX_JSON_ITEMS;
+    skeleton_items(payload, 0, &mut items)?;
     let mut size = JsonSize::default();
     serde_json::to_writer(&mut size, payload).context("measure web response skeleton")?;
     Ok(MAX_RESPONSE as i128 - size.0 as i128)
