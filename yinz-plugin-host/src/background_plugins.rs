@@ -656,8 +656,17 @@ impl PluginBridge {
         configurations.sort();
         configurations.dedup();
         if configurations.len() > 1 {
+            let advice = if request.operation == PluginOperation::Inspect
+                && fallback
+                    .as_ref()
+                    .is_some_and(|run| matches!(run.location, RunPluginLocation::Yinz(_)))
+            {
+                "select a matching plugin_N instance ID"
+            } else {
+                "specify --configuration-json"
+            };
             anyhow::bail!(
-                "ambiguous plugin {target}; specify --configuration-json: {}",
+                "ambiguous plugin {target}; {advice}: {}",
                 matches
                     .iter()
                     .map(|(id, run)| format!(

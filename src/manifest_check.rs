@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc},
 };
+use yinz_builtins::{Builtin, Destination};
 use yinz_config::{
     config::Config,
     plugins::{FileSelection, ManifestSelection, NonManifestFile, PluginConfig},
@@ -192,6 +193,7 @@ impl Targets<'_> {
     }
 
     pub fn guard(&self, name: &str, operation: &str) -> Result<()> {
+        self.guard_sdk_source(name, operation)?;
         // Unit tests check the selected leaf in testing::run and allow linked parents.
         let mode = if operation == "test" {
             SelectionMode::UnitTest
@@ -229,6 +231,16 @@ impl Targets<'_> {
         Ok(())
     }
 
+    pub fn guard_sdk_source(&self, name: &str, operation: &str) -> Result<()> {
+        if let Some(tag) = super::builtin_target(name, self.config)?
+            && yinz_builtins::lookup(&tag)
+                .is_some_and(|builtin| matches!(builtin.destination, Destination::Sdk { .. }))
+        {
+            anyhow::bail!("cannot {operation} yinz:{tag}: SDK builtin has no Scheme source");
+        }
+        Ok(())
+    }
+
     pub fn check(
         &self,
         name: Option<&str>,
@@ -236,6 +248,33 @@ impl Targets<'_> {
         json: bool,
         handshake: bool,
     ) -> Result<bool> {
+        if file.is_none()
+            && let Some(name) = name
+        {
+            match super::builtin_target(name, self.config) {
+                Ok(Some(tag)) => return self.check_builtin(&tag, json, handshake).map(|_| true),
+                Err(error) => {
+                    return print_report(
+                        &manifest::failure(format!("{error:#}")),
+                        json,
+                        None,
+                        None,
+                    )
+                    .map(|_| true);
+                },
+                Ok(None) => {},
+            }
+            if super::plugin_id_target(name)
+                && !self
+                    .config
+                    .is_some_and(|config| config.plugins.aliases.contains_key(name))
+            {
+                return print_report(
+                    &manifest::failure(format!("{name} is a session instance ID; use plugins status or check a builtin tag or source")),
+                    json, None, None,
+                ).map(|_| true);
+            }
+        }
         let target = match self.select(name, file, SelectionMode::Check) {
             Ok(Some(target)) => target,
             Ok(None) => {
@@ -244,6 +283,7 @@ impl Targets<'_> {
                         &manifest::failure("--handshake requires a plugin.kdl manifest"),
                         json,
                         None,
+                        None,
                     )
                     .map(|_| true);
                 }
@@ -251,7 +291,7 @@ impl Targets<'_> {
             },
             Err(error) if error.is::<NonManifestFile>() => return Err(error),
             Err(error) => {
-                return print_report(&manifest::failure(format!("{error:#}")), json, None)
+                return print_report(&manifest::failure(format!("{error:#}")), json, None, None)
                     .map(|_| true)
             },
         };
@@ -289,8 +329,50 @@ impl Targets<'_> {
                 report.diagnostics.push(format!("handshake: {error:#}"))
             }
         }
-        print_report(&report, json, Some(&target.selection.selected))?;
+        print_report(&report, json, Some(&target.selection.selected), None)?;
         Ok(true)
+    }
+
+    fn check_builtin(&self, tag: &str, json: bool, handshake: bool) -> Result<()> {
+        let Some(builtin) = yinz_builtins::lookup(tag) else {
+            return print_report(
+                &manifest::failure(format!("unknown builtin plugin yinz:{tag}")),
+                json,
+                None,
+                None,
+            );
+        };
+        let mut report = PluginCheckReport::default();
+        match builtin.destination {
+            Destination::Sdk { pane } => {
+                report.pane = Some(super::plugin_pane_column(Some(pane)).to_owned());
+                if handshake {
+                    report.diagnostics.push("--handshake requires a plugin.kdl manifest; SDK builtins support registration checks".into());
+                } else if crate::builtin_sdk_runner::factory(tag.as_ref()).is_none() {
+                    report.diagnostics.push(format!(
+                        "no SDK runner factory is registered for yinz:{tag} in this executable"
+                    ));
+                }
+            },
+            Destination::Steel => {
+                let detail = match yinz_steel_builtins::builtin_path(self.data, tag) {
+                    Ok(path) => format!(
+                        "check the installed source with --file {:?} or its file: URL",
+                        path
+                    ),
+                    Err(error) => format!("{error:#}"),
+                };
+                report.diagnostics.push(format!(
+                    "source checks are unsupported for Steel builtin yinz:{tag}; {detail}"
+                ));
+            },
+            Destination::Repl => {
+                report
+                    .diagnostics
+                    .push(format!("yinz:{tag} is a REPL builtin with no source check"));
+            },
+        }
+        print_report(&report, json, None, Some(builtin))
     }
 }
 
@@ -303,10 +385,33 @@ impl Drop for Signals {
     }
 }
 
-fn print_report(report: &PluginCheckReport, json: bool, path: Option<&Path>) -> Result<()> {
+fn print_report(
+    report: &PluginCheckReport,
+    json: bool,
+    path: Option<&Path>,
+    builtin: Option<&Builtin>,
+) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string(report)?)
+        let mut report = serde_json::to_value(report).context("serialize plugin check")?;
+        if let Some(builtin) = builtin {
+            report["builtin"] = super::builtin_declaration(builtin);
+        }
+        println!("{report}");
     } else {
+        if let Some(builtin) = builtin
+            && matches!(builtin.destination, Destination::Sdk { .. })
+        {
+            let verdict = if report.diagnostics.is_empty() {
+                " registration verified"
+            } else {
+                ""
+            };
+            println!(
+                "yinz:{} declared runner: {}{verdict}",
+                builtin.tag,
+                super::builtin_runner_kind(builtin)
+            );
+        }
         for entry in &report.outline {
             println!("{}: {}", entry.line, entry.text)
         }

@@ -254,15 +254,15 @@ impl CliArgs {
     }
 }
 
-/// Manage Scheme and manifest plugins.
-/// Managed plugin.kdl directories take precedence over implicit .scm.
+/// Manage executable builtins, Scheme files, and manifest plugins.
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]
 pub enum Plugins {
     /// Install configured repository plugins; omit aliases to select all.
     Install { aliases: Vec<String> },
     /// Update installed branches; tags and commits stay pinned. Reload explicitly to use updates.
     Update { aliases: Vec<String> },
-    /// Show repository sources and installed revisions without fetching.
+    /// Show repository revisions or inspect builtin tags, aliases, URLs, and session IDs.
+    /// Omit targets to show all configured repository revisions without fetching.
     Status { aliases: Vec<String> },
     /// Read bundled plugin documentation without a source checkout.
     Docs {
@@ -270,7 +270,7 @@ pub enum Plugins {
         #[clap(default_value = "index")]
         section: String,
     },
-    /// List Scheme files and manifests with runners, or session plugin lifecycle records with --running.
+    /// List registered builtins and managed sources, or inspect session plugins with --running.
     List {
         #[clap(long)]
         running: bool,
@@ -301,7 +301,7 @@ pub enum Plugins {
         #[clap(long)]
         file: PathBuf,
     },
-    /// Run adjacent Scheme tests. Use the manifest runner’s test command for unit tests.
+    /// Run adjacent Scheme tests. Use the runner's native test tools for SDK and manifest unit tests.
     Test {
         #[clap(required_unless_present = "file")]
         name: Option<String>,
@@ -329,6 +329,7 @@ pub enum Plugins {
         #[clap(long)]
         no_check: bool,
     },
+    /// Check SDK registration by builtin tag, alias, or yinz: URL.
     /// Check Scheme or plugin.kdl by managed name, alias, absolute path, ./path, ../path,
     /// file: URL, or --file. A managed directory with plugin.kdl wins over implicit .scm.
     /// Manifest checks never build and only launch code with --handshake.
@@ -351,7 +352,7 @@ pub enum Plugins {
         check: bool,
     },
     /// Reload an existing identity in place. Missing plugins require `plugins start`.
-    /// Accepts a managed name, alias, path, URL or plugin_N.
+    /// Accepts a builtin tag, managed name, alias, path, URL or plugin_N.
     Reload {
         name: String,
         /// Compatibility spelling. All reloads preserve existing placement.

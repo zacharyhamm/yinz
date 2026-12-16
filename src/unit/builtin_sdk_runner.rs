@@ -53,6 +53,17 @@ fn builtin_sdk_runner_default_cli() -> Result<()> {
         let error = yinz_config::plugins::PluginConfig::select_in(&run, []).unwrap_err();
         assert_eq!(error.to_string(), format!("unknown builtin {tag}"));
     }
+    let listing = command(root)
+        .args(["plugins", "list"])
+        .output()
+        .context("list default builtin registrations")?;
+    assert!(listing.status.success(), "{listing:?}");
+    let listing: serde_json::Value = serde_json::from_slice(&listing.stdout)?;
+    let builtins = listing["builtins"].as_array().unwrap();
+    assert!(builtins.iter().any(|row| row["location"] == "yinz:strider"));
+    assert!(builtins.iter().all(|row| {
+        row["location"] != "yinz:test-fixture" && row["location"] != "yinz:test-fixture-unknown"
+    }));
     let invalid_utf8 = OsStr::from_bytes(b"\xff");
     for identity in [
         OsStr::new("unknown"),

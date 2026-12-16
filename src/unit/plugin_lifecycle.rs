@@ -4,6 +4,25 @@ use yinz_config::plugins::PluginConfig;
 use yinz_types::{cli::PluginOperation, input::layout::RunPluginLocation};
 
 #[test]
+fn builtin_catalog_without_managed_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(directory.path()))
+            .unwrap();
+    let config = super::plugin_search_dirs(paths.config(), None, None, None);
+    assert_eq!(config, (None, None));
+    super::run_plugins(
+        &paths,
+        yinz_cli::args::Plugins::List {
+            running: false,
+            json: false,
+        },
+        &yinz_cli::args::CliArgs::default(),
+    )
+    .unwrap();
+}
+
+#[test]
 fn relative_file_url_preserves_plugin_directory_fallback() {
     let directory = tempfile::tempdir().unwrap();
     let name = format!(

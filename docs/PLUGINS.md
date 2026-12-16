@@ -338,6 +338,15 @@ yinz plugins stop plugin_10
 Use `--session NAME` before `plugins` to select a session. These commands work without the Agent plugin.
 Plain `plugins list` includes Scheme files and `plugin.kdl` in sorted `files`.
 Each item in `manifests` has a path and either its declared runner or a parse diagnostic.
+The `builtins` array lists the executable's registered `location` and `runner_kind`
+(`steel`, `sdk`, or `repl`). Without a configured managed directory, `directory`
+is null and both source arrays are empty.
+
+Use `plugins check TAG` to verify an SDK builtin's factory registration and see
+its declared pane. JSON includes a `builtin` object with the same fields as the
+catalog. This check works offline. `--handshake` requires a manifest.
+To check a Steel builtin's source, pass its installed Scheme path with `--file`.
+SDK builtins have no Scheme source for `edit`, `write`, `format`, or `test`.
 
 ### Check a manifest
 
@@ -387,7 +396,11 @@ The explicit `action start-or-reload-plugin` command retains its pane behavior f
 
 ## Select an identity
 
-Targets accept managed names, configured aliases, paths, URLs, and IDs such as `plugin_10`.
+Lifecycle targets accept registered builtin tags, managed names, configured aliases,
+paths, URLs, and IDs such as `plugin_10`. A configured alias takes precedence over
+a bare tag, and a bare tag takes precedence over implicit managed source lookup.
+Use a `yinz:` URL for the builtin or a suffixed filename such as `TAG.scm`, an
+explicit file path or URL, or a file alias for a managed namesake.
 An identity consists of the normalized location and its configuration. File URLs, relative paths, percent encoding, and symlinks resolve to the same location.
 
 For `plugins start` without `--configuration-json`, selection uses a unique existing identity first, then a unique `load_plugins` declaration, then alias defaults or empty configuration.
@@ -405,6 +418,12 @@ Lifecycle operations apply to the selected identity across the session.
 ## Read runtime status
 
 Use `plugins list --running --json` to inspect locations, configurations, background placement, panes, sharing, client copies, pending permissions, and errors.
+Use `plugins status TAG` for a builtin, or pass a builtin alias, a `yinz:` URL, or
+an instance ID in the selected local session. A cold builtin shows its local
+declaration and whether runtime status is unknown or the plugin is not loaded.
+When configurations are ambiguous, use one of the reported instance IDs.
+For a remote session, inspect the runtime with `plugins list --running` or `plugins log`
+and the global `--remote` option.
 Plain listings and each runtime entry in `plugins log` show the software
 that answered the handshake, for example `runner: script version: 2 protocol: 1`.
 The corresponding optional JSON fields are `runner_name`, `runner_version`
@@ -435,6 +454,9 @@ Manifest output, diagnostics and stderr use the configured runner key and
 absolute entry, for example `[example:/work/tools/entry.data]`. For `exec`
 the entry is the selected `plugin.kdl`. History follows the manifest source.
 Steel keeps its `[steel:<path>]` tags and legacy bare-name lookup.
+Builtin log history uses the exact `yinz:` location across runs and configurations.
+A managed Scheme file whose stem is a builtin tag uses its exact file marker,
+so its CLI history omits unmarked legacy lines.
 
 Check history for handshake failures, including the offered protocol,
 the peer software and selection when readable, and captured stderr (first

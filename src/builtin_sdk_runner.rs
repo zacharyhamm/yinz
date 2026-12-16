@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use yinz_runtime::errors::prelude::*;
 
 #[cfg(feature = "builtin-sdk-fixture")]
@@ -6,6 +6,12 @@ use yinz_runtime::errors::prelude::*;
 mod fixture;
 
 type Runner = fn() -> Result<(), yinz_plugin_sdk::Error>;
+
+pub(crate) fn factory(identity: &OsStr) -> Option<Runner> {
+    RUNNERS
+        .iter()
+        .find_map(|(name, run)| (identity == *name).then_some(*run))
+}
 
 // Factories must construct inert plugins until the SDK claims the protocol pipes.
 static RUNNERS: &[(&str, Runner)] = &[
@@ -20,9 +26,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             yinz_builtins::BUILTIN_SDK_RUNNER_ARG
         );
     };
-    let (_, run) = RUNNERS
-        .iter()
-        .find(|(name, _)| identity == *name)
-        .with_context(|| format!("unknown builtin SDK identity {identity:?}"))?;
+    let run =
+        factory(&identity).with_context(|| format!("unknown builtin SDK identity {identity:?}"))?;
     run().with_context(|| format!("builtin SDK runner {identity:?}"))
 }

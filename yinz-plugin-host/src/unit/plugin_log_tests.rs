@@ -2695,6 +2695,28 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
         markers.values().cloned().collect::<Vec<_>>().join("\n"),
     )
     .unwrap();
+    let cli_log = |name: &str| -> serde_json::Value {
+        let output =
+            std::process::Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
+                .current_dir(&cwd)
+                .env("TMPDIR", &cwd)
+                .env("YINZ_SOCKET_DIR", cwd.join("no-sessions"))
+                .env_remove("YINZ_SESSION_NAME")
+                .env_remove("YINZ_PANE_REF")
+                .arg("--data-dir")
+                .arg(&data)
+                .arg("--config")
+                .arg(&config)
+                .args(["plugins", "log", name, "--json"])
+                .output()
+                .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
     let missing = cwd.join("missing");
     for (user_root, site_root, selected, linked) in [
         (&missing, Some(&site), &site, false),
@@ -2726,31 +2748,34 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
         ] {
             let api = plugin_log_lines(&env, name, 100, &log).unwrap();
             assert_eq!(api, markers[&path].clone() + "\n", "{name} {selected:?}");
-            let output =
-                std::process::Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
-                    .current_dir(&cwd)
-                    .env("TMPDIR", &cwd)
-                    .env("YINZ_SOCKET_DIR", cwd.join("no-sessions"))
-                    .env_remove("YINZ_SESSION_NAME")
-                    .env_remove("YINZ_PANE_REF")
-                    .arg("--data-dir")
-                    .arg(&data)
-                    .arg("--config")
-                    .arg(&config)
-                    .args(["plugins", "log", name, "--json"])
-                    .output()
-                    .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let result = cli_log(name);
             assert_eq!(result["output"], api);
             assert_eq!(result["historical"], true);
             assert!(result["runtime"].as_str().unwrap().contains("unknown"));
         }
     }
+    let source = custom.join("agent-policy.scm");
+    fs::write(&source, "").unwrap();
+    let file = LogIdentity::new(&RunPluginLocation::File(source.clone()), &source, &cwd).marker();
+    let builtin = LogIdentity::new(
+        &RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("agent-policy")),
+        &source,
+        &cwd,
+    )
+    .marker();
+    fs::write(&log, format!("{file} managed\n{builtin} builtin\n")).unwrap();
+    assert_eq!(
+        plugin_log_lines(&env, "agent-policy", 100, &log).unwrap(),
+        format!("{file} managed\n{builtin} builtin\n"),
+    );
+    assert_eq!(
+        cli_log("agent-policy")["output"],
+        format!("{builtin} builtin\n")
+    );
+    assert_eq!(
+        cli_log("agent-policy.scm")["output"],
+        format!("{file} managed\n")
+    );
 }
 
 impl crate::plugin_map::PluginEnv {

@@ -1440,12 +1440,50 @@ impl Session {
 fn local_git_plugin_cli_reload_preserves_dirty_sources_and_configuration() {
     let fixture = GitPlugins::new();
     let session = Session::with_setup(|dir| {
-        plugin_config(dir, fixture.directory.path().to_str().unwrap(), None, true)
+        let repo = fixture.directory.path().to_str().unwrap();
+        plugin_config(dir, repo, None, true);
+        std::fs::write(
+            dir.join("config.d/status.kdl"),
+            format!("plugins {{ strider repo={repo:?}; plugin_42 repo={repo:?}; }}\n"),
+        )
+        .unwrap();
     });
     let hello = session.plugin_pane("hello");
     session.rendered(&hello, "hello v1 CONFIGURED");
     let nested = session.load_plugin("nested");
     session.rendered(&nested, "nested v1 NESTED_CONFIG");
+    let repositories = session.plugin_cli(&["plugins", "status"]);
+    for name in ["hello", "nested", "strider", "plugin_42"] {
+        assert!(
+            repositories
+                .lines()
+                .any(|row| row.starts_with(&format!("{name}:"))),
+            "{repositories}"
+        );
+    }
+    let mixed = session.plugin_cli(&[
+        "plugins",
+        "status",
+        "strider",
+        "yinz:strider",
+        "plugin_42",
+        &hello,
+    ]);
+    let rows: Vec<_> = mixed.lines().collect();
+    assert_eq!(rows.len(), 4, "{mixed}");
+    assert!(
+        rows[0].starts_with("strider:") && rows[0].contains("user-managed"),
+        "{mixed}"
+    );
+    assert!(
+        rows[1].starts_with("yinz:strider declared runner: steel"),
+        "{mixed}"
+    );
+    assert!(
+        rows[2].starts_with("plugin_42:") && rows[2].contains("user-managed"),
+        "{mixed}"
+    );
+    assert!(rows[3].starts_with(&hello), "{mixed}");
     for alias in ["hello", "nested"] {
         assert!(session
             .plugin_cli(&["plugins", "install", alias])
@@ -3527,6 +3565,406 @@ plugins {{ my-tools location="{}"; }}
     }
 }
 
+#[cfg(feature = "builtin-sdk-fixture")]
+#[test]
+fn builtin_sdk_inspection_offline() {
+    use std::{fs, io::Seek};
+    use yinz_server::plugin_authoring::LogIdentity;
+    use yinz_types::input::layout::RunPluginLocation;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let managed = root.join("managed");
+    let source = managed.join("test-fixture.scm");
+    let nested = managed.join("nested/test-fixture.scm");
+    let install = root.join("yinz/plugins/builtins");
+    let stale = install.join("test-fixture.scm");
+    let scheme = "(define value 1)\n";
+    let config = root.join("config.kdl");
+    let aliases = format!(
+        "user_plugin_dir {managed:?}\nplugins {{ sdk location=\"yinz:%74est-fixture\"; scheme location=\"file:{0}\"; }}\n",
+        source.display(),
+    );
+    fs::write(&config, &aliases).unwrap();
+    let cli = |args: &[&str]| {
+        let mut cmd = command(&root);
+        cmd.args(["--config", "config.kdl", "plugins"]).args(args);
+        cmd
+    };
+    let run = |args: &[&str]| cli(args).output().unwrap();
+    let source_free = success(run(&["check", "test-fixture", "--json"]));
+    assert_eq!(source_free["builtin"]["location"], "yinz:test-fixture");
+    assert_eq!(source_free["diagnostics"], json!([]));
+    for path in [
+        &source,
+        &nested,
+        &stale,
+        &install.join("test-fixture-unknown.scm"),
+        &install.join("strider.scm"),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, scheme).unwrap();
+    }
+    let list = success(run(&["list"]));
+    assert_eq!(list["directory"], json!(managed));
+    assert_eq!(list["files"], json!([nested, source]));
+    assert_eq!(list["manifests"], json!([]));
+    for (tag, runner_kind) in [
+        ("test-fixture", "sdk"),
+        ("test-fixture-unknown", "sdk"),
+        ("strider", "steel"),
+        ("repl", "repl"),
+    ] {
+        assert!(list["builtins"].as_array().unwrap().contains(&json!({
+            "location": format!("yinz:{tag}"),
+            "runner_kind": runner_kind,
+        })));
+    }
+    for name in ["test-fixture", "sdk", "yinz:%74est-fixture"] {
+        let report = success(run(&["check", name, "--json"]));
+        assert_eq!(
+            report["builtin"],
+            json!({"location":"yinz:test-fixture","runner_kind":"sdk"})
+        );
+        assert_eq!(report["pane"], "yes");
+        assert_eq!(report["diagnostics"], json!([]));
+        let text = output_text(run(&["check", name]));
+        assert!(
+            text.contains("yinz:test-fixture declared runner: sdk registration verified"),
+            "{text}"
+        );
+        assert!(text.contains("pane: yes"), "{text}");
+    }
+    for (args, diagnostic) in [
+        (
+            &["check", "test-fixture-unknown"][..],
+            "no SDK runner factory",
+        ),
+        (&["check", "yinz:absent"], "unknown builtin plugin"),
+        (
+            &["check", "test-fixture", "--handshake"],
+            "--handshake requires a plugin.kdl",
+        ),
+        (&["check", "plugin_42"], "session instance ID"),
+        (
+            &["check", "strider"],
+            "check the installed source with --file",
+        ),
+        (&["check", "repl"], "no source check"),
+    ] {
+        let out = run(&[args, &["--json"]].concat());
+        assert!(!out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            report["diagnostics"][0]
+                .as_str()
+                .unwrap()
+                .contains(diagnostic),
+            "{report}"
+        );
+    }
+    let installed = install.join("strider.scm");
+    success(run(&[
+        "check",
+        "--file",
+        installed.to_str().unwrap(),
+        "--json",
+    ]));
+    for (out, reason) in [
+        (run(&["status", "sdk"]), "no available session"),
+        (
+            cli(&["status", "sdk"])
+                .env("YINZ_PANE_REF", "unavailable")
+                .output()
+                .unwrap(),
+            "invalid YINZ_PANE_REF",
+        ),
+    ] {
+        let unavailable = output_text(out);
+        assert_eq!(
+            unavailable.trim(),
+            format!("yinz:test-fixture declared runner: sdk (runtime status unknown: {reason})"),
+        );
+    }
+    failure(run(&["status", "yinz:absent"]), "unknown local builtin");
+
+    for args in [
+        &["write", "test-fixture", "--overwrite", "--no-check"][..],
+        &["edit", "sdk", "--file", "-"],
+    ] {
+        let mut input = fs::File::open(&source).unwrap();
+        failure(
+            cli(args)
+                .stdin(input.try_clone().unwrap())
+                .output()
+                .unwrap(),
+            "SDK builtin has no Scheme source",
+        );
+        assert_eq!(input.stream_position().unwrap(), 0);
+    }
+    failure(
+        run(&["format", "yinz:%74est-fixture"]),
+        "SDK builtin has no Scheme source",
+    );
+    failure(
+        run(&["test", "test-fixture", "--kind", "unit"]),
+        "SDK builtin has no Scheme source",
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), scheme);
+    assert_eq!(fs::read_to_string(&stale).unwrap(), scheme);
+    assert_eq!(fs::read_dir(&managed).unwrap().count(), 2);
+    success(run(&["check", "test-fixture.scm", "--json"]));
+    let source_name = source.to_str().unwrap();
+    output_text(run(&["format", "--file", source_name, "--check"]));
+
+    let file_marker =
+        |path: &Path| LogIdentity::new(&RunPluginLocation::File(path.into()), path, &root).marker();
+    let builtin = LogIdentity::new(
+        &RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("test-fixture")),
+        &source,
+        &root,
+    )
+    .marker();
+    let builtin_line = format!("{builtin} builtin history\n");
+    let file_line = format!("{} managed history\n", file_marker(&source));
+    let nested_line = format!("{} nested history\n", file_marker(&nested));
+    let unrelated = file_marker(&root.join("elsewhere/test-fixture.scm"));
+    let log_dir = root.join(format!("yinz-{}/yinz-log", nix::unistd::Uid::current()));
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(log_dir.join("yinz.log"), format!(
+        "old test-fixture.scm\n{builtin_line}{file_line}{nested_line}{unrelated} unrelated history\n"
+    )).unwrap();
+    for (target, expected) in [
+        ("test-fixture", &builtin_line),
+        ("sdk", &builtin_line),
+        ("yinz:%74est-fixture", &builtin_line),
+        ("test-fixture.scm", &file_line),
+        ("nested/test-fixture.scm", &nested_line),
+        (source_name, &file_line),
+        ("scheme", &file_line),
+    ] {
+        let log = success(run(&["log", target, "--json"]));
+        assert_eq!(log["output"], *expected, "{target}");
+    }
+
+    fs::write(
+        &config,
+        aliases.replace("scheme location", "test-fixture location"),
+    )
+    .unwrap();
+    let check = success(run(&["check", "test-fixture", "--json"]));
+    assert!(check.get("builtin").is_none());
+    assert_eq!(
+        success(run(&["log", "test-fixture", "--json"]))["output"],
+        file_line
+    );
+    assert_eq!(
+        success(run(&["log", "yinz:test-fixture", "--json"]))["output"],
+        builtin_line
+    );
+    assert_eq!(
+        success(run(&["check", "yinz:test-fixture", "--json"]))["builtin"]["runner_kind"],
+        "sdk"
+    );
+}
+
+#[cfg(all(
+    feature = "builtin-sdk-fixture",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn builtin_sdk_inspection_lifecycle() {
+    use std::{fs, time::Instant};
+    use yinz_server::plugin_authoring::LogIdentity;
+    use yinz_types::input::layout::RunPluginLocation;
+
+    const TAG: &str = "test-fixture";
+    const URL: &str = "yinz:test-fixture";
+    const ENCODED: &str = "yinz:%74est-fixture";
+    const ALIAS: &str = "sdk-pane";
+    const RUNNER: &str = "yinz-plugin-sdk";
+    let session = Session::start_with_command(
+        |dir, start| {
+            start
+                .env_remove("YINZ_COMPILATION_WORKER")
+                .env_remove("YINZ_TEST_WORKER_GENERATION");
+            let control = dir.canonicalize().unwrap().join("control");
+            fs::write(&control, "first").unwrap();
+            fs::write(dir.join("config.kdl"), format!(
+                "load_plugins clear-defaults=true {{}}\ndetachable_panes false\nplugins {{ {ALIAS} location=\"{ENCODED}\" {{ test-control {control:?}; label \"one\"; }}; }}\n"
+            )).unwrap();
+        },
+        true,
+    );
+    let root = session.0.path().canonicalize().unwrap();
+    let control = root.join("control");
+    assert!(!root.join("yinz/plugins/builtins/test-fixture.scm").exists());
+    let log = |target: &str, configuration: Option<&str>| {
+        let mut args = vec!["plugins", "log", target, "--lines", "200", "--json"];
+        if let Some(configuration) = configuration {
+            args.extend(["--configuration-json", configuration]);
+        }
+        success(session.run(&args, None))
+    };
+    let status = |target: &str| session.plugin_cli(&["plugins", "status", target]);
+    let running = || success(session.run(&["plugins", "list", "--running", "--json"], None));
+    let start = |target: &str, configuration: Option<&str>| {
+        let mut args = vec!["plugins", "start", target, "--json"];
+        if let Some(configuration) = configuration {
+            args.extend(["--configuration-json", configuration]);
+        }
+        let record = success(session.run(&args, None));
+        format!("plugin_{}", record["plugins"][0]["id"].as_u64().unwrap())
+    };
+    let wait_load = |id: &str, token: &str| {
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        let raw_id = id.strip_prefix("plugin_").unwrap();
+        let guest = format!("sdk-load {token} {URL} plugin={raw_id} client=");
+        loop {
+            let record = log(id, None);
+            let plugin = &record["plugins"][0];
+            let history = record["output"].as_str().unwrap();
+            if plugin["state"] == "running"
+                && plugin["runner_name"] == RUNNER
+                && plugin["protocol_version"] == 1
+                && let Some((client, generation)) = history
+                    .lines()
+                    .find_map(|line| line.split_once(&guest)?.1.trim().split_once(" generation="))
+            {
+                let host_record =
+                    format!("plugin={raw_id} client={client} generation={generation} phase=load");
+                if history
+                    .lines()
+                    .any(|line| line.contains(&host_record) && line.contains("ok=true"))
+                {
+                    return (plugin.clone(), generation.parse::<u64>().unwrap());
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{id} did not finish Load for {token}: {record}"
+            );
+        }
+    };
+    assert_eq!(
+        status(TAG).trim(),
+        format!("{URL} declared runner: sdk (not loaded)")
+    );
+    let cold = log(TAG, None);
+    assert_eq!(cold["runtime"], "not loaded");
+    assert_eq!(cold["plugins"], json!([]));
+    let steel = status("strider");
+    assert!(
+        steel.contains("yinz:strider declared runner: steel (not loaded)"),
+        "{steel}"
+    );
+
+    let first_configuration = json!({"test-control": control,"label":"one"});
+    let first_exact = first_configuration.to_string();
+    let first = start(TAG, Some(&first_exact));
+    let (initial, generation) = wait_load(&first, "first");
+    assert_eq!(initial["configuration"], first_configuration);
+    assert_eq!(initial["pane"], true);
+    let row = status(&first);
+    assert!(row.contains(&format!("{first} running {URL}")), "{row}");
+    assert!(row.contains(&format!("runner: {RUNNER}")), "{row}");
+    assert_eq!(status(ALIAS), row);
+    assert_eq!(status(ENCODED), row);
+
+    fs::write(&control, "second").unwrap();
+    let second_configuration = json!({"test-control":control,"label":"two"});
+    let second_exact = second_configuration.to_string();
+    let second = start(ALIAS, Some(&second_exact));
+    assert_ne!(first, second);
+    let (other, _) = wait_load(&second, "second");
+    assert_eq!(other["configuration"], second_configuration);
+    for name in [ALIAS, ENCODED] {
+        let record = log(name, Some(&first_exact));
+        assert_eq!(record["plugins"], json!([initial]));
+        assert!(record["output"]
+            .as_str()
+            .unwrap()
+            .contains("sdk-load first"));
+    }
+    let list = running();
+    let plugins = list["plugins"].as_array().unwrap();
+    assert!(
+        plugins.contains(&initial) && plugins.contains(&other),
+        "{list}"
+    );
+    let ambiguous = session.run(&["plugins", "status", TAG], None);
+    assert!(!ambiguous.status.success());
+    let error = String::from_utf8_lossy(&ambiguous.stderr);
+    for part in [
+        "ambiguous plugin",
+        "instance ID",
+        &first,
+        &second,
+        &initial["configuration"].to_string(),
+        &other["configuration"].to_string(),
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert!(!error.contains("--configuration-json"), "{error}");
+
+    fs::write(&control, "reloaded").unwrap();
+    success(session.run(&["plugins", "reload", &first, "--json"], None));
+    let (reloaded, replacement) = wait_load(&first, "reloaded");
+    assert_ne!(replacement, generation);
+    for key in [
+        "id",
+        "location",
+        "configuration",
+        "pane",
+        "background",
+        "clients",
+        "shared",
+    ] {
+        assert_eq!(reloaded[key], initial[key], "{key}");
+    }
+    failure(
+        session.run(&["plugins", "stop", TAG], None),
+        "--configuration-json",
+    );
+    assert_eq!(log(TAG, Some(&first_exact))["plugins"], json!([reloaded]));
+    assert_eq!(log(TAG, Some(&second_exact))["plugins"], json!([other]));
+    success(session.run(
+        &[
+            "plugins",
+            "stop",
+            TAG,
+            "--configuration-json",
+            &first_exact,
+            "--json",
+        ],
+        None,
+    ));
+    failure(
+        session.run(&["plugins", "status", &first], None),
+        "not loaded",
+    );
+    assert_eq!(log(&second, None)["plugins"], json!([other]));
+    assert_eq!(log(TAG, Some(&first_exact))["plugins"], json!([]));
+
+    let namesake = root.join("plugins/test-fixture.scm");
+    fs::create_dir_all(namesake.parent().unwrap()).unwrap();
+    fs::write(&namesake, "(define value 1)").unwrap();
+    let marker =
+        LogIdentity::new(&RunPluginLocation::File(namesake.clone()), &namesake, &root).marker();
+    let log_path = root.join(format!(
+        "yinz-{}/yinz-log/yinz.log",
+        nix::unistd::Uid::current()
+    ));
+    writeln!(
+        fs::OpenOptions::new().append(true).open(log_path).unwrap(),
+        "{marker} namesake"
+    )
+    .unwrap();
+    let namesake_log = log("test-fixture.scm", None);
+    assert_eq!(namesake_log["runtime"], "not loaded");
+    assert_eq!(namesake_log["output"], format!("{marker} namesake\n"));
+}
+
 #[cfg(all(
     feature = "builtin-sdk-fixture",
     any(target_os = "linux", target_os = "macos")
@@ -3566,7 +4004,7 @@ fn builtin_sdk_resolution_live() {
 load_plugins clear-defaults=true {{}}
 detachable_panes false
 plugin_runners {{ builtin-sdk {peer:?} "manifest-local" "fixture"; }}
-plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }}; }}
+plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }}; test-fixture location="file:yinz/plugins/builtins/test-fixture.scm"; }}
 "#
                 ),
             )
@@ -3916,9 +4354,19 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
 
     let unbound = "yinz:test-fixture-unknown";
     success(session.run(&["plugins", "start", unbound, "--json"], None));
-    wait_status(unbound, "failed", &|status, output| {
+    let unbound_record = wait_status(unbound, "failed", &|status, output| {
         status["clients"] == json!([]) && output.contains("unknown builtin SDK identity")
     });
+    let failed_id = unbound_record["plugins"][0]["id"].as_u64().unwrap();
+    let failed_id = format!("plugin_{failed_id}");
+    for target in [unbound, &failed_id] {
+        let status = session.plugin_cli(&["plugins", "status", target]);
+        assert!(
+            status.starts_with(&format!("{failed_id} failed {unbound}")),
+            "{status}"
+        );
+        assert!(!status.contains("runner:"), "{status}");
+    }
     assert!(!manifest_trace.exists());
 
     let explicit = url::Url::from_file_path(stale.canonicalize().unwrap()).unwrap();
@@ -3928,6 +4376,13 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
     assert_ne!(file_id, id);
     assert_eq!(file["plugins"][0]["location"], explicit.as_str());
     session.rendered(&format!("plugin_{file_id}"), "STALE_SCHEME");
+    let shadow = success(session.run(&["plugins", "start", "test-fixture", "--json"], None));
+    assert_eq!(shadow["plugins"][0]["id"], file_id);
+    assert_eq!(log("test-fixture")["plugins"][0]["id"], file_id);
+    assert_eq!(log(URL)["plugins"][0]["id"], id);
+    let stopped = success(session.run(&["plugins", "stop", "test-fixture", "--json"], None));
+    assert_eq!(stopped["plugins"][0]["id"], file_id);
+    assert_eq!(log(URL)["plugins"][0]["state"], "running");
 
     success(session.run(&["plugins", "start", "./tools", "--json"], None));
     let manifest = wait_status("./tools", "running", &|_, output| {

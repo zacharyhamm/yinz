@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use yinz_builtins::{Builtin, Destination};
 use yinz_runtime::logging::startup_stage;
 use yinz_server::plugin_authoring::manifest;
 use yinz_types::internal_ids::SessionName;
@@ -1590,6 +1591,9 @@ fn run_plugins(
         json,
     } = command
     {
+        if let Some(name) = name.as_deref() {
+            offline.guard_sdk_source(name, "test")?;
+        }
         let options = yinz_types::authoring::PluginTestOptions {
             kind: serde_json::from_value(serde_json::Value::String(kind))?,
             filter,
@@ -1758,7 +1762,7 @@ fn run_plugins(
                 aliases
             };
             for name in &selected {
-                if !repositories.contains_key(name) {
+                if !repository_status && !repositories.contains_key(name) {
                     anyhow::bail!("{name} is not a configured repository plugin");
                 }
             }
@@ -1774,6 +1778,10 @@ fn run_plugins(
             let result = (|| -> anyhow::Result<()> {
                 let mut completed = std::collections::BTreeSet::new();
                 for name in selected {
+                    if repository_status && !repositories.contains_key(&name) {
+                        print_plugin_status(paths, opts, &name, config, offline.dir.as_deref())?;
+                        continue;
+                    }
                     let source = repositories[&name];
                     if !repository_status
                         && completed.insert((source.repo.clone(), source.revision.clone()))
@@ -1872,9 +1880,11 @@ fn run_plugins(
                 }
                 Ok(())
             }
-            let directory = plugin_dir()?;
+            let directory = offline.dir.as_deref();
             let mut files = Vec::new();
-            sources(&directory, &mut files)?;
+            if let Some(directory) = directory {
+                sources(directory, &mut files)?;
+            }
             files.sort();
             let manifests = files
                 .iter()
@@ -1888,9 +1898,12 @@ fn run_plugins(
                     },
                 })
                 .collect::<Vec<_>>();
+            let builtins: Vec<_> = yinz_builtins::registrations()
+                .map(builtin_declaration)
+                .collect();
             println!(
                 "{}",
-                serde_json::json!({"directory":directory,"files":files,"manifests":manifests})
+                serde_json::json!({"directory":directory,"files":files,"manifests":manifests,"builtins":builtins})
             );
             Ok(())
         },
@@ -2072,48 +2085,24 @@ fn run_plugins(
             configuration_json,
             json,
         } => {
-            let (requested, caller, target_error) = match yinz_process::pane_context::target(
-                opts.session.clone().map(SessionName::new),
-                paths.socket_dir(),
-            ) {
-                Ok((requested, caller)) => (requested, caller, None),
-                Err(error) => (None, None, Some(format!("{error:#}"))),
-            };
-            let session = requested.or_else(|| {
-                if target_error.is_none() {
-                    match get_active_session(paths) {
-                        ActiveSession::One(session) => Some(session),
-                        _ => None,
+            let (status, target_error) = inspect_plugin(
+                paths,
+                opts,
+                &name,
+                configuration_json.as_deref(),
+                config.as_ref(),
+                offline.dir.as_deref(),
+            )?;
+            let status = match status {
+                Some(Err(error))
+                    if error.is::<yinz_client::store_client::PluginRequestRejected>() =>
+                {
+                    if json {
+                        println!("{}", serde_json::json!({"error": format!("{error:#}")}));
                     }
-                } else {
-                    None
-                }
-            });
-            let status = if let Some(session) = session {
-                let request = plugin_lifecycle_request(
-                    PluginOperation::Inspect,
-                    Some(&name),
-                    configuration_json.as_deref(),
-                    config.as_ref(),
-                    plugin_dir().ok().as_deref(),
-                    caller,
-                )?;
-                match yinz_client::store_client::plugin_request(
-                    &yinz_client::session_target::SessionTarget::local(paths, &session),
-                    request,
-                ) {
-                    Err(error)
-                        if error.is::<yinz_client::store_client::PluginRequestRejected>() =>
-                    {
-                        if json {
-                            println!("{}", serde_json::json!({"error": format!("{error:#}")}));
-                        }
-                        return Err(error);
-                    },
-                    response => Some(response),
-                }
-            } else {
-                None
+                    return Err(error);
+                },
+                status => status,
             };
             let runtime = plugin_log_runtime(status.as_ref(), target_error.as_deref(), json);
             let output = plugin_log_output(
@@ -2169,6 +2158,129 @@ fn plugin_id_target(target: &str) -> bool {
     target
         .strip_prefix("plugin_")
         .is_some_and(|id| id.parse::<u32>().is_ok())
+}
+
+fn builtin_target(target: &str, config: Option<&Config>) -> anyhow::Result<Option<String>> {
+    use yinz_types::input::layout::RunPluginLocation;
+    if let Some(alias) = config.and_then(|config| config.plugins.aliases.get(target)) {
+        return Ok(match &alias.location {
+            RunPluginLocation::Yinz(tag) => Some(tag.to_string()),
+            _ => None,
+        });
+    }
+    if target
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("yinz"))
+    {
+        let location = yinz_runtime::plugin_location::parse_plugin_location(target, None)?;
+        if let RunPluginLocation::Yinz(tag) = location {
+            return Ok(Some(tag.to_string()));
+        }
+    }
+    Ok(yinz_builtins::lookup(target).map(|builtin| builtin.tag.to_owned()))
+}
+
+fn builtin_runner_kind(builtin: &Builtin) -> &'static str {
+    match builtin.destination {
+        Destination::Steel => "steel",
+        Destination::Sdk { .. } => "sdk",
+        Destination::Repl => "repl",
+    }
+}
+
+fn builtin_declaration(builtin: &Builtin) -> serde_json::Value {
+    serde_json::json!({
+        "location": format!("yinz:{}", builtin.tag),
+        "runner_kind": builtin_runner_kind(builtin),
+    })
+}
+
+type PluginInspect = (
+    Option<anyhow::Result<yinz_types::cli::PluginResponse>>,
+    Option<String>,
+);
+
+fn inspect_plugin(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+    name: &str,
+    configuration: Option<&str>,
+    config: Option<&Config>,
+    directory: Option<&Path>,
+) -> anyhow::Result<PluginInspect> {
+    let (requested, caller) = match yinz_process::pane_context::target(
+        opts.session.clone().map(SessionName::new),
+        paths.socket_dir(),
+    ) {
+        Ok(target) => target,
+        Err(error) => return Ok((None, Some(format!("{error:#}")))),
+    };
+    let session = requested.or_else(|| match get_active_session(paths) {
+        ActiveSession::One(session) => Some(session),
+        _ => None,
+    });
+    let Some(session) = session else {
+        return Ok((None, None));
+    };
+    let request = plugin_lifecycle_request(
+        yinz_types::cli::PluginOperation::Inspect,
+        Some(name),
+        configuration,
+        config,
+        directory,
+        caller,
+    )?;
+    let status = yinz_client::store_client::plugin_request(
+        &yinz_client::session_target::SessionTarget::local(paths, &session),
+        request,
+    );
+    Ok((Some(status), None))
+}
+
+fn print_plugin_status(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+    name: &str,
+    config: &Config,
+    directory: Option<&Path>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let id = plugin_id_target(name);
+    let tag = if id {
+        None
+    } else {
+        builtin_target(name, Some(config))?
+    };
+    anyhow::ensure!(
+        id || tag.is_some(),
+        "{name} is not a configured repository plugin, known builtin, or plugin instance ID"
+    );
+    let (status, target_error) = inspect_plugin(paths, opts, name, None, Some(config), directory)?;
+    match status {
+        Some(Ok(response)) if !response.plugins.is_empty() => {
+            for plugin in &response.plugins {
+                println!("{}", plugin_list_row(plugin)?);
+            }
+        },
+        Some(Err(error)) if error.is::<yinz_client::store_client::PluginRequestRejected>() => {
+            return Err(error);
+        },
+        status => {
+            let runtime = plugin_log_runtime(status.as_ref(), target_error.as_deref(), false);
+            if id {
+                anyhow::bail!("{name}: {runtime}");
+            }
+            let tag = tag.context("missing builtin tag")?;
+            let builtin = yinz_builtins::lookup(&tag)
+                .with_context(|| format!("unknown local builtin yinz:{tag}; {runtime}"))?;
+            println!(
+                "yinz:{tag} declared runner: {} ({runtime})",
+                builtin_runner_kind(builtin)
+            );
+        },
+    }
+    Ok(())
 }
 
 fn plugin_list_row(plugin: &yinz_types::cli::PluginStatus) -> anyhow::Result<String> {
@@ -2259,16 +2371,31 @@ fn plugin_log_output(
         }
     } else if plugin_id_target(name) {
         return Ok(String::new());
+    } else if let Some(tag) = builtin_target(name, config)? {
+        LogTarget::Builtin(tag)
     } else {
-        resolve_log_target(
+        let cwd = std::env::current_dir().context("resolve log working directory")?;
+        let target = resolve_log_target(
             name,
             user,
             site,
             &config
                 .map(|config| config.plugins.clone())
                 .unwrap_or_default(),
-            &std::env::current_dir().context("resolve log working directory")?,
-        )?
+            &cwd,
+        )?;
+        match target {
+            LogTarget::Legacy(path)
+                if path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(yinz_builtins::lookup)
+                    .is_some() =>
+            {
+                LogTarget::File(yinz_runtime::common_path::source_path(&path, &cwd))
+            },
+            target => target,
+        }
     };
     if log_file.exists() {
         log_target_tail(log_file, &target, lines)
@@ -2313,6 +2440,11 @@ fn plugin_lifecycle_request(
                     target,
                     Some(cwd.clone()),
                 )?,
+                ..Default::default()
+            }
+        } else if let Some(builtin) = yinz_builtins::lookup(target) {
+            RunPlugin {
+                location: RunPluginLocation::Yinz(yinz_types::data::PluginTag::new(builtin.tag)),
                 ..Default::default()
             }
         } else {

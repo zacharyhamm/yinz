@@ -17,8 +17,10 @@ yinz plugins test session-palette --kind integration
 yinz plugins test --file ./example.test.scm --filter "timer" --json
 ```
 
-A plugin name resolves inside `user_plugin_dir`. Builtin names use their bundled
-test sources first. An existing Scheme entry takes precedence over a same-named
+A plugin name resolves inside `user_plugin_dir`. Steel builtin names use their
+bundled test sources first. Named SDK builtins have no Scheme test source. Use
+an explicit Scheme filename or `--file` to test a managed namesake.
+An existing Scheme entry takes precedence over a same-named
 manifest directory. A Scheme file selects its adjacent suites. A directory
 discovers suites recursively and skips hidden entries. If unit discovery finds
 no Steel suite for a managed name or directory, a local manifest can supply

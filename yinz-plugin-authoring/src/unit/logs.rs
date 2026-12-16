@@ -158,18 +158,35 @@ fn builtin_aliases_exclude_legacy_and_bare_names_ignore_other_sources_messages()
     )
     .marker();
     let entry = format!("{builtin} [steel:agent-policy] new");
+    let source = dir.path().join("agent-policy.scm");
+    std::fs::write(&source, "").unwrap();
+    let managed = LogIdentity::new(
+        &RunPluginLocation::File(source.clone()),
+        &source,
+        dir.path(),
+    )
+    .marker();
     std::fs::write(
         &log,
-        format!("[steel:agent-policy] old\n{entry}\n{file} mentions agent-policy.scm\n"),
+        format!("[steel:agent-policy] old\n{entry}\n{managed} managed\n{file} mentions agent-policy.scm\n"),
     )
     .unwrap();
     assert_eq!(
         log_target_tail(&log, &LogTarget::Builtin("agent-policy".into()), 10).unwrap(),
         format!("{entry}\n")
     );
+    let target = resolve_log_target(
+        "agent-policy",
+        Some(dir.path()),
+        None,
+        &PluginAliases::default(),
+        dir.path(),
+    )
+    .unwrap();
+    assert!(matches!(&target, LogTarget::Legacy(path) if *path == source));
     assert_eq!(
-        crate::log_tail(&log, Path::new("/p/agent-policy.scm"), 10).unwrap(),
-        format!("[steel:agent-policy] old\n{entry}\n")
+        log_target_tail(&log, &target, 10).unwrap(),
+        format!("[steel:agent-policy] old\n{entry}\n{managed} managed\n")
     );
 }
 
