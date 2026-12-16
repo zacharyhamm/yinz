@@ -71,6 +71,7 @@ pub(super) fn subscribe(env: &PluginEnv, event_list: HashSet<EventType>) -> Resu
             // the guest may already be waiting for a synchronous reply from it.
             background_subscriptions,
             env.instance_id,
+            env.detached_callback_owner == Some(env.client_id),
         ))
         .context("register plugin subscriptions")?;
     if wants_timezones {
@@ -140,6 +141,7 @@ pub(super) fn unsubscribe(env: &PluginEnv, event_list: HashSet<EventType>) -> Re
                 HashSet::new(),
                 background_subscriptions,
                 env.instance_id,
+                false,
             ))?;
     }
     Ok(())

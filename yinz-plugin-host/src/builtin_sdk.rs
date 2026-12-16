@@ -16,7 +16,7 @@ use yinz_types::pane_declaration::PaneDeclaration;
 #[derive(Debug)]
 pub(crate) struct Sdk {
     pub tag: &'static str,
-    pub pane: bool,
+    pub pane: PaneDeclaration,
 }
 
 impl Runner for Sdk {
@@ -37,11 +37,7 @@ impl Runner for Sdk {
             path: entry.path,
             source: None,
             guard: None,
-            declaration: Some(if self.pane {
-                PaneDeclaration::Always
-            } else {
-                PaneDeclaration::None
-            }),
+            declaration: Some(self.pane.clone()),
             confirm_if_scanned: true,
         })
     }
@@ -64,7 +60,7 @@ impl Runner for Sdk {
         process: &mut PluginProcess,
         configuration: &BTreeMap<String, String>,
     ) -> Result<bool> {
-        describe_pane(process, configuration, self.pane)
+        describe_pane(process, configuration, self.pane.applies(configuration))
     }
 
     fn mismatch(&self, scanned: bool, evaluated: bool) -> String {
@@ -75,5 +71,17 @@ impl Runner for Sdk {
 
     fn worker_names(&self, _: &PreparedEntry, _: &mut PluginProcess) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+}
+
+pub(crate) fn pane_declaration(policy: yinz_runtime::builtins::PanePolicy) -> PaneDeclaration {
+    use yinz_runtime::builtins::PanePolicy;
+    match policy {
+        PanePolicy::None => PaneDeclaration::None,
+        PanePolicy::Always => PaneDeclaration::Always,
+        PanePolicy::Unless { key, value } => PaneDeclaration::Unless {
+            key: key.into(),
+            value: value.into(),
+        },
     }
 }

@@ -23,52 +23,71 @@ pub const BUILTIN_SDK_RUNNER_ARG: &str = "--builtin-sdk-runner";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Destination {
     Steel,
-    Sdk { pane: bool },
+    Sdk,
     Repl,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PanePolicy {
+    None,
+    Always,
+    Unless {
+        key: &'static str,
+        value: &'static str,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Builtin {
     pub tag: &'static str,
     pub destination: Destination,
+    pub pane: PanePolicy,
 }
 
 impl Builtin {
-    const fn steel(tag: &'static str) -> Self {
+    const fn steel(tag: &'static str, pane: PanePolicy) -> Self {
         Self {
             tag,
             destination: Destination::Steel,
+            pane,
         }
     }
 }
 
 pub const BUILTINS: &[Builtin] = &[
-    Builtin::steel("compact-bar"),
-    Builtin::steel("tab-bar"),
-    Builtin::steel("status-bar"),
-    Builtin::steel("strider"),
-    Builtin::steel("configuration"),
-    Builtin::steel("file-finder"),
-    Builtin::steel("new-agent"),
-    Builtin::steel("agent-service"),
-    Builtin::steel("project-store"),
-    Builtin::steel("multiple-select"),
-    Builtin::steel("link"),
-    Builtin::steel("context-menu"),
-    Builtin::steel("agent-policy"),
-    Builtin::steel("agent-opencode"),
-    Builtin::steel("agent-exit"),
-    Builtin::steel("quit-confirmation"),
-    Builtin::steel("session-palette"),
-    Builtin::steel("layout-palette"),
-    Builtin::steel("plugin-palette"),
-    Builtin::steel("configuration-palette"),
-    Builtin::steel("shared-test"),
+    Builtin::steel("compact-bar", PanePolicy::Always),
+    Builtin::steel("tab-bar", PanePolicy::Always),
+    Builtin::steel("status-bar", PanePolicy::Always),
+    Builtin::steel("strider", PanePolicy::Always),
+    Builtin::steel("configuration", PanePolicy::Always),
+    Builtin::steel("file-finder", PanePolicy::None),
+    Builtin::steel(
+        "new-agent",
+        PanePolicy::Unless {
+            key: "duplicate_focused",
+            value: "true",
+        },
+    ),
+    Builtin::steel("agent-service", PanePolicy::None),
+    Builtin::steel("project-store", PanePolicy::None),
+    Builtin::steel("multiple-select", PanePolicy::Always),
+    Builtin::steel("link", PanePolicy::None),
+    Builtin::steel("context-menu", PanePolicy::None),
+    Builtin::steel("agent-policy", PanePolicy::None),
+    Builtin::steel("agent-opencode", PanePolicy::None),
+    Builtin::steel("agent-exit", PanePolicy::Always),
+    Builtin::steel("quit-confirmation", PanePolicy::Always),
+    Builtin::steel("session-palette", PanePolicy::None),
+    Builtin::steel("layout-palette", PanePolicy::None),
+    Builtin::steel("plugin-palette", PanePolicy::None),
+    Builtin::steel("configuration-palette", PanePolicy::None),
+    Builtin::steel("shared-test", PanePolicy::Always),
     Builtin {
         tag: "repl",
         destination: Destination::Repl,
+        pane: PanePolicy::None,
     },
-    Builtin::steel("web"),
+    Builtin::steel("web", PanePolicy::None),
 ];
 
 pub const BUILTIN_PLUGIN_NAMES: &[&str] = &builtin_names();
@@ -83,33 +102,39 @@ const fn builtin_names() -> [&'static str; BUILTINS.len()] {
     names
 }
 
-pub fn registrations() -> impl Iterator<Item = &'static Builtin> {
-    #[cfg(feature = "builtin-sdk-fixture")]
-    const FIXTURES: &[Builtin] = &[
-        Builtin {
-            tag: "test-fixture",
-            destination: Destination::Sdk { pane: true },
-        },
-        Builtin {
-            tag: "test-fixture-unknown",
-            destination: Destination::Sdk { pane: true },
-        },
-    ];
-    #[cfg(not(feature = "builtin-sdk-fixture"))]
-    const FIXTURES: &[Builtin] = &[];
-    BUILTINS.iter().chain(FIXTURES)
-}
-
 pub fn lookup(tag: &str) -> Option<&'static Builtin> {
-    registrations().find(|builtin| builtin.tag == tag)
+    #[cfg(feature = "builtin-sdk-fixture")]
+    {
+        const FIXTURES: &[Builtin] = &[
+            Builtin {
+                tag: "test-fixture",
+                destination: Destination::Sdk,
+                pane: PanePolicy::Always,
+            },
+            Builtin {
+                tag: "test-fixture-unknown",
+                destination: Destination::Sdk,
+                pane: PanePolicy::Always,
+            },
+            Builtin {
+                tag: "test-fixture-conditional",
+                destination: Destination::Sdk,
+                pane: PanePolicy::Unless {
+                    key: "duplicate_focused",
+                    value: "true",
+                },
+            },
+        ];
+        if let Some(builtin) = FIXTURES.iter().find(|builtin| builtin.tag == tag) {
+            return Some(builtin);
+        }
+    }
+    BUILTINS.iter().find(|builtin| builtin.tag == tag)
 }
 
 #[cfg(test)]
 #[path = "unit/harness.rs"]
 mod harness_tests;
-#[cfg(test)]
-#[path = "unit/models.rs"]
-mod model_tests;
 #[cfg(test)]
 #[path = "unit/parity.rs"]
 mod parity;

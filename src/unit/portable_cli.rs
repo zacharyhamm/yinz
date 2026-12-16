@@ -526,6 +526,10 @@ struct AttachedClient(
 );
 impl AttachedClient {
     fn new(dir: &Path) -> Self {
+        Self::with_options(dir, &[])
+    }
+
+    fn with_options(dir: &Path, options: &[&str]) -> Self {
         let pty = nix::pty::openpty(
             Some(&nix::pty::Winsize {
                 ws_row: 60,
@@ -544,6 +548,7 @@ impl AttachedClient {
                 "attach",
                 "portable-test",
             ])
+            .args(options)
             .env("TERM", "xterm-256color")
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
@@ -4514,12 +4519,12 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
         "the joining client's attachment error and reload hint",
         yinz_test_support::default_timeout(),
         |output| {
-            let output = String::from_utf8_lossy(output);
+            let output = yinz_types::text::sanitize(&String::from_utf8_lossy(output));
             (output.contains("Plugin failed to load for this client")
                 && output.contains(&retry_hint))
             .then_some(())
         },
-        |output| String::from_utf8_lossy(output).into_owned(),
+        |output| yinz_types::text::sanitize(&String::from_utf8_lossy(output)),
     );
     session.rendered(&pane, "id:");
     drop(fourth_client);
@@ -4686,4 +4691,234 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
     assert!(fs::read_to_string(manifest_trace)
         .unwrap()
         .contains("init tools"));
+}
+
+#[cfg(all(
+    feature = "builtin-sdk-fixture",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn sdk_host_session(permission_race: bool) -> Session {
+    Session::start_with_command(
+        |dir, start| {
+            start
+                .env_remove("YINZ_COMPILATION_WORKER")
+                .env_remove("YINZ_TEST_WORKER_GENERATION");
+            let gate = dir.canonicalize().unwrap().join("sdk-permission-gate");
+            std::fs::write(&gate, "").unwrap();
+            let config = r#"
+load_plugins clear-defaults=true {}
+detachable_panes false
+plugins {
+    sdk-pane location="yinz:test-fixture-conditional" {
+        shared "true"
+        label "SDK_FRAME"
+        SDK_PERMISSION_GATE
+    }
+    sdk-headless location="yinz:test-fixture-conditional" { duplicate_focused "true"; label "SDK_HEADLESS"; }
+    sdk-bad-pane location="yinz:test-fixture-conditional" { test-describe-mismatch "true"; label "BAD_PANE"; }
+    sdk-bad-headless location="yinz:test-fixture-conditional" {
+        duplicate_focused "true"
+        test-describe-mismatch "true"
+        label "BAD_HEADLESS"
+    }
+}
+"#;
+            let gate_setting = permission_race.then(|| format!("permission-gate {gate:?}"));
+            std::fs::write(
+                dir.join("config.kdl"),
+                config.replace(
+                    "SDK_PERMISSION_GATE",
+                    gate_setting.as_deref().unwrap_or_default(),
+                ),
+            )
+            .unwrap();
+        },
+        true,
+    )
+}
+
+#[cfg(all(
+    feature = "builtin-sdk-fixture",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn wait_sdk_log(session: &Session, plugin: &str, state: &str, text: &str) -> Value {
+    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    loop {
+        let record = success(session.run(
+            &["plugins", "log", plugin, "--json", "--lines", "150"],
+            None,
+        ));
+        if record["plugins"][0]["state"] == state
+            && record["output"].as_str().unwrap().contains(text)
+        {
+            return record;
+        }
+        assert!(std::time::Instant::now() < deadline, "{plugin}: {record}");
+    }
+}
+
+#[cfg(all(
+    feature = "builtin-sdk-fixture",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn builtin_sdk_rejects_mismatched_describe() {
+    for (plugin, expected, text) in [
+        ("sdk-pane", "running", "load SDK_FRAME"),
+        ("sdk-headless", "running", "headless refusal"),
+        ("sdk-bad-pane", "failed", "disagrees with runner Describe"),
+        (
+            "sdk-bad-headless",
+            "failed",
+            "disagrees with runner Describe",
+        ),
+    ] {
+        let session = sdk_host_session(false);
+        let launch = session.run(&["action", "launch-or-focus-plugin", plugin], None);
+        if expected == "running" {
+            output_text(launch);
+        }
+        let log = wait_sdk_log(&session, plugin, expected, text);
+        let output = log["output"].as_str().unwrap();
+        if expected == "failed" {
+            assert!(
+                !output.contains("conditional load") && !output.contains("render BAD"),
+                "{output}"
+            );
+        }
+        if plugin.ends_with("headless") {
+            let id = &log["plugins"][0]["id"];
+            let panes = success(session.run(&["action", "list-panes", "--json"], None));
+            assert!(
+                !panes
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|pane| pane["is_plugin"] == true && &pane["id"] == id),
+                "{panes}"
+            );
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "builtin-sdk-fixture",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn builtin_sdk_shared_host_semantics() {
+    let mut session = sdk_host_session(true);
+    session.load_plugin("sdk-pane");
+    let loaded = wait_sdk_log(&session, "sdk-pane", "running", "permission client=");
+    let state = &loaded["plugins"][0];
+    let owner = state["clients"][0].as_u64().unwrap();
+    let id = state["id"].as_u64().unwrap();
+    let pane = format!("plugin_{id}");
+    assert_eq!(state["shared"], true);
+    assert_eq!(
+        loaded["output"]
+            .as_str()
+            .unwrap()
+            .matches("conditional load")
+            .count(),
+        1
+    );
+    session.rendered(&pane, &format!("SDK_FRAME client={owner}"));
+
+    let control = session.0.path().join("sdk-permission-gate");
+    let gate = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&control)
+        .unwrap();
+    gate.lock().unwrap();
+    let peer =
+        AttachedClient::with_options(session.0.path(), &["options", "--default-mode", "pane"]);
+    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    let peer_id: u64 = loop {
+        if let Ok(value) = std::fs::read_to_string(control.with_extension("ready"))
+            && let Ok(id) = value.parse()
+        {
+            break id;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "peer did not acknowledge the request"
+        );
+        session.plugin_cli(&["action", "list-clients"]);
+    };
+    assert_ne!(peer_id, owner);
+    drop(peer);
+    while session
+        .plugin_cli(&["action", "list-clients"])
+        .lines()
+        .skip(1)
+        .count()
+        != 1
+    {
+        assert!(std::time::Instant::now() < deadline);
+    }
+    gate.unlock().unwrap();
+
+    session.plugin_cli(&["action", "switch-mode", "locked"]);
+    let observed = wait_sdk_log(
+        &session,
+        "sdk-pane",
+        "running",
+        &format!("mode permission client={owner} Ok(Granted)"),
+    );
+    let output = observed["output"].as_str().unwrap();
+    assert_eq!(output.matches("conditional load").count(), 1, "{output}");
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains(&format!("mode client={peer_id} Some(Pane)"))),
+        "{output}"
+    );
+    assert!(
+        !output.contains(&format!("mode permission client={peer_id}")),
+        "{output}"
+    );
+    let _survivor =
+        AttachedClient::with_options(session.0.path(), &["options", "--default-mode", "tab"]);
+    let joined = wait_sdk_log(&session, &pane, "running", "Some(Tab)");
+    let survivor: u64 = joined["output"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once("mode client=").map(|(_, value)| value))
+        .find_map(|line| line.trim_end().strip_suffix(" Some(Tab)"))
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    drop(session.2.take());
+    session.rendered(&pane, &format!("SDK_FRAME client={survivor}"));
+    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    let before = loop {
+        let record = wait_sdk_log(&session, &pane, "running", "conditional load");
+        if record["plugins"][0]["clients"] == json!([survivor]) {
+            break record;
+        }
+        assert!(std::time::Instant::now() < deadline, "{record}");
+    };
+    let before_output = before["output"].as_str().unwrap();
+    assert_eq!(before_output.matches("conditional load").count(), 1);
+
+    session.plugin_cli(&["plugins", "reload", &pane]);
+    let replaced = wait_sdk_log(
+        &session,
+        &pane,
+        "running",
+        &format!("conditional load client={survivor} generation="),
+    );
+    assert_eq!(replaced["plugins"][0]["clients"], json!([survivor]));
+    let output = replaced["output"].as_str().unwrap();
+    assert_eq!(output.matches("unload SDK_FRAME").count(), 1, "{output}");
+    assert_eq!(output.matches("conditional load").count(), 2, "{output}");
+    assert!(
+        output.contains("\"label\": \"SDK_FRAME\"") && output.contains("\"shared\": \"true\""),
+        "{output}"
+    );
+    session.rendered(&pane, &format!("SDK_FRAME client={survivor}"));
+    session.plugin_cli(&["plugins", "stop", &pane]);
 }

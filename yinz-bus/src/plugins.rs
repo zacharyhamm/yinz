@@ -179,6 +179,8 @@ pub enum PluginInstruction {
     /// Mobile web interface: requests, activation and agent-view calls. See `crate::web`.
     Web(crate::web::WebInstruction),
     PluginEvent(PluginId, ClientId, u64, Event),
+    // The sender records whether the snapshot was admitted for a detached owner.
+    InitialKeybinds(PluginId, ClientId, u64, bool),
     ClientTimezoneSnapshot {
         plugin_id: PluginId,
         client_id: ClientId,
@@ -210,7 +212,11 @@ pub enum PluginInstruction {
     /// Register an attaching client's attachment token before anything can be loaded for it:
     /// the server sends it before the client counts as attached, so that a `Load` for the
     /// client always comes after it. Its `RemoveClient` cancels and forgets the token.
-    ReserveClient(ClientId),
+    ReserveClient(
+        ClientId,
+        yinz_types::input::keybinds::Keybinds,
+        yinz_types::data::InputMode,
+    ),
     AddClient(ClientId),
     RemoveClient(ClientId),
     CliPipesDisconnected(Vec<String>),
@@ -270,14 +276,15 @@ pub enum PluginInstruction {
         payload: String,
     },
     /// Newly requested events and, for background plugins, their complete current subscriptions,
-    /// from the instance named last. The plugin thread drops the background subscriptions of an
-    /// instance that has since been retired, as a reload retires the one it replaces.
+    /// from the originating instance. The plugin thread checks its identity before replaying
+    /// subscriptions after reload.
     PluginSubscribedToEvents(
         PluginId,
         ClientId,
         HashSet<EventType>,
         Option<HashSet<EventType>>,
         PluginInstanceId,
+        bool, // callback admitted for a detached owner
     ),
     /// A `yinz events` client asking for the session's state events, by name.
     ResolveAgentEventProjects {

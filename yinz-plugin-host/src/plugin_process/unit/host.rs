@@ -433,6 +433,12 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
         let source = yinz_steel_builtins::fixture_source(name).unwrap();
         let declaration = pane_declaration(&source)
             .unwrap_or_else(|error| panic!("{name} pane declaration: {error:#}"));
+        let builtin = yinz_runtime::builtins::lookup(name).unwrap();
+        assert_eq!(
+            crate::builtin_sdk::pane_declaration(builtin.pane),
+            expected_builtin_pane(name),
+            "{name}"
+        );
         assert_eq!(declaration, expected_builtin_pane(name), "{name}");
         let mut env = env();
         env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(
@@ -3837,11 +3843,14 @@ fn check_survivor_redraw(explicit: bool) {
         let marker = instructions
             .try_iter()
             .find_map(|(instruction, _)| match instruction {
-                PluginInstruction::PluginSubscribedToEvents(plugin, actor, events, _, instance)
-                    if events.contains(&EventType::CustomMessage) =>
-                {
-                    Some((plugin, actor, instance))
-                },
+                PluginInstruction::PluginSubscribedToEvents(
+                    plugin,
+                    actor,
+                    events,
+                    _,
+                    instance,
+                    ..,
+                ) if events.contains(&EventType::CustomMessage) => Some((plugin, actor, instance)),
                 _ => None,
             });
         assert_eq!(
@@ -4255,7 +4264,18 @@ fn actor_call_real_cleanup_cancel() {
     }
     p.dispose_with_cleanup(true);
     assert_eq!(p.env().client_id, u);
-    assert_sites(&w, p.env(), &[u, clients[0], clients[1], clients[2], u]);
+    let owner_client = p.env().owner_client_id;
+    assert_sites(
+        &w,
+        p.env(),
+        &[
+            owner_client,
+            clients[0],
+            clients[1],
+            clients[2],
+            owner_client,
+        ],
+    );
     let mut claimed = 0;
     for (instruction, _) in rx.try_iter() {
         if let PluginInstruction::PluginReply(_, _, _, _, reply) = instruction {
@@ -4275,11 +4295,11 @@ fn actor_call_pure_in_group() {
         (set! yinz-async-unloaded attempt)
         (define (update e) (attempt) #t)"#,
     );
-    let actor = actor_context(p.env().client_id);
+    let client = p.env().client_id;
     p.with_runtime(true, |c| {
         assert!(c.update(json!("BeforeClose"))?.render_requested);
         for error in [
-            c.retire_client(actor).unwrap_err(),
+            c.retire_client(client).unwrap_err(),
             c.unload_status().unwrap_err(),
         ] {
             assert!(
@@ -4890,4 +4910,169 @@ pub(crate) mod preparation_observation {
             record(path, || Event::Capability(process.generation(), name));
         }
     }
+}
+
+#[test]
+fn builtin_sdk_pane_policy() {
+    use crate::{builtin_sdk::Sdk, runner::Runner};
+
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("source-free");
+    let mut spec = super::peer::spec(&entry, "manifest-logs");
+    let Recipe::Command { payload, .. } = &mut spec.recipe else {
+        unreachable!()
+    };
+    payload.runner = Value::Null;
+    let mut env = env();
+    env.plugin_config.location = RunPluginLocation::File(root.path().join("plugin.kdl"));
+    let mut process = PluginProcess::start(spec, env, Arc::default()).unwrap();
+    for pane in [
+        PaneDeclaration::Always,
+        PaneDeclaration::None,
+        expected_builtin_pane("new-agent"),
+    ] {
+        let sdk = Sdk {
+            tag: "unused-fixture",
+            pane: pane.clone(),
+        };
+        let input = sdk
+            .read_entry(&process.env().plugin_config, [None, None], root.path())
+            .unwrap();
+        assert!(!input.path.exists() && input.source.is_none());
+        assert_eq!(
+            sdk.prepare(input, false).unwrap().declaration,
+            Some(pane.clone())
+        );
+        for (value, conditional) in [(None, true), (Some("true"), false), (Some("false"), true)] {
+            let config = value
+                .into_iter()
+                .map(|value| ("duplicate_focused".into(), value.into()))
+                .collect();
+            let expected = match pane {
+                PaneDeclaration::Always => true,
+                PaneDeclaration::None => false,
+                PaneDeclaration::Unless { .. } => conditional,
+            };
+            assert_eq!(sdk.pane_declared(&mut process, &config).unwrap(), expected);
+        }
+    }
+    process.dispose_with_cleanup(false);
+}
+
+#[test]
+fn builtin_sdk_host_authority() {
+    let (mut env, instructions) = controlled_env();
+    let owner = attachment(1, 1);
+    let peer = attachment(2, 1);
+    env.client_id = owner;
+    env.owner_client_id = owner;
+    let session = env.senders.session.clone();
+    session.register_attachment(owner);
+    session.register_attachment(peer);
+    let (screen_tx, screen) = channels::unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(screen_tx));
+    let mut process = PluginProcess::new(
+        r#"
+        (yinz-declare-pane)
+        (define count 0)
+        (define (update event)
+          (when (hash-contains? event "CustomMessage")
+            (yinz-then (yinz-wait-for-permissions '("RunCommands"))
+              (lambda (_) (set! count (+ 1 count))))) #f)
+        (define (render rows cols) (number->string count))
+        "#,
+        Path::new("test.scm"),
+        env,
+        Arc::default(),
+    )
+    .unwrap();
+    let rename = PluginCommand::RenamePluginPane(process.env().plugin_id, "allowed".into());
+    process
+        .env_mut()
+        .set_permissions([PermissionType::ChangeApplicationState].into());
+    process.label = "builtin-sdk".into();
+    let grant = PluginCommand::GrantPluginPermissions {
+        plugin_url: "yinz:new-agent".into(),
+        permissions: vec![PermissionType::RunCommands],
+    };
+    assert_eq!(
+        check_command_permission(process.env(), &grant).0,
+        PermissionStatus::Granted
+    );
+    let error = crate::yinz_exports::run_plugin_command(process.env_mut(), grant).unwrap_err();
+    assert!(error.to_string().contains("builtin"));
+    process.env_mut().plugin_config.location =
+        RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("new-agent"));
+    process.env_mut().builtin_sdk = true;
+    process.env_mut().surface = crate::plugin_panes::Surface::Headless;
+    let error = crate::yinz_exports::run_plugin_command(process.env_mut(), rename).unwrap_err();
+    assert!(error.to_string().contains("declares no pane"));
+    assert!(!error.to_string().contains("yinz-declare-pane"));
+    assert!(screen.is_empty());
+
+    process.load(&BTreeMap::new(), true).unwrap();
+    instructions.try_iter().for_each(drop);
+    process.env_mut().client_id = peer;
+    let request = Event::CustomMessage("request".into(), String::new());
+    process.update(&request).unwrap();
+    session.retire_attachment(peer);
+    session.register_attachment(attachment(2, 2));
+    process.env_mut().client_id = owner;
+    process
+        .update(&Event::PermissionRequestResult(PermissionStatus::Granted))
+        .unwrap();
+    assert_eq!(process.render(1, 5).unwrap(), b"0");
+    process.update(&request).unwrap();
+    process.tick().unwrap();
+    assert_eq!(process.render(1, 5).unwrap(), b"1");
+    let instructions: Vec<_> = instructions
+        .try_iter()
+        .map(|(instruction, _)| instruction)
+        .collect();
+    assert_eq!(
+        instructions
+            .iter()
+            .filter(|instruction| matches!(instruction, PluginInstruction::PluginTick(..)))
+            .count(),
+        2
+    );
+    assert!(!instructions
+        .iter()
+        .any(|instruction| matches!(instruction, PluginInstruction::RequestPermissions { .. })));
+    let rendered_peer = attachment(2, 2);
+    process.env_mut().client_id = rendered_peer;
+    process.render(1, 5).unwrap();
+    process.update(&request).unwrap();
+    session.retire_attachment(rendered_peer);
+    process.env_mut().client_id = owner;
+    process.retire_render(rendered_peer).unwrap();
+    assert!(process.permission_completions().unwrap().is_empty());
+    assert_eq!(process.render(1, 5).unwrap(), b"1");
+
+    // The same owner remains on the map after the last attachment leaves.
+    // Its in-flight callback must keep its original admission.
+    let host = process.host.clone();
+    process
+        .with_runtime(true, |callback| {
+            callback.selected(owner, true, |_, _| {
+                session.retire_attachment(owner);
+                let mut host = host.lock().unwrap();
+                let request =
+                    PluginCommand::RequestPluginPermissions(vec![PermissionType::RunCommands]);
+                dispatch(
+                    host.as_mut().unwrap(),
+                    Some(actor_context(owner)),
+                    Some("held".into()),
+                    yinz_plugin_protocol::encode_command(request).unwrap(),
+                )
+                .unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+    let held = process.permission_completions().unwrap();
+    assert_eq!(held.len(), 1);
+    assert!(!held[0].request.detached_owner);
+    assert_eq!(held[0].request.client, owner);
+    process.dispose_with_cleanup(false);
 }

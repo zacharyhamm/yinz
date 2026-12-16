@@ -119,7 +119,21 @@ fn pane_declaration_changed(loaded: bool, declared: bool) -> String {
     )
 }
 
+#[derive(Debug)]
+struct ReselectReloadOwner;
+
+impl std::fmt::Display for ReselectReloadOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shared reload owner changed before Load admission")
+    }
+}
+
+impl std::error::Error for ReselectReloadOwner {}
+
 pub struct PluginLoader {
+    reload_owner_preference: Option<ClientId>,
+    reload_actor: Option<(ClientId, bool)>,
+    initial_client: ClientId,
     runner: Arc<dyn Runner>,
     pub(crate) current_registry: crate::runner_registry::CurrentRegistry,
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
@@ -197,6 +211,9 @@ impl PluginLoader {
             &loading_context.plugin_own_cache_dir,
         );
         Self {
+            reload_owner_preference: None,
+            reload_actor: None,
+            initial_client: loading_context.client_id,
             #[cfg(test)]
             owned_steel: loading_context.owned_steel,
             #[cfg(test)]
@@ -268,7 +285,49 @@ impl PluginLoader {
         self
     }
 
+    pub(crate) fn start_replacement(&mut self) -> (ClientId, Result<()>) {
+        if self.plugin_config.is_shared() {
+            self.reload_owner_preference = Some(self.client_id);
+        }
+        let result = self.start_plugin();
+        let owner = if self.reload_owner_preference.is_some() {
+            self.client_id
+        } else {
+            self.initial_client
+        };
+        (owner, result)
+    }
+
+    fn reload_owner(&self) -> Option<(ClientId, bool)> {
+        let preferred = self.reload_owner_preference?;
+        let clients = self.connected_clients.as_ref()?.lock().unwrap();
+        let is_live = |client| self.senders.session.owns_attachment(client);
+        if clients.contains(&preferred) && is_live(preferred) {
+            return Some((preferred, true));
+        }
+        Some(
+            clients
+                .iter()
+                .copied()
+                .find(|client| is_live(*client))
+                .map_or((preferred, false), |client| (client, true)),
+        )
+    }
+
     pub fn start_plugin(&mut self) -> Result<()> {
+        loop {
+            self.reload_actor = self.reload_owner();
+            if let Some((owner, _)) = self.reload_actor {
+                self.client_id = owner;
+            }
+            match self.start_plugin_once() {
+                Err(error) if error.is::<ReselectReloadOwner>() => continue,
+                result => return result,
+            }
+        }
+    }
+
+    fn start_plugin_once(&mut self) -> Result<()> {
         if self.prefetched_source.is_none()
             && self.runner.grants().is_none()
             && let Some(runner) = self.registry.select(&mut self.plugin_config, None)?
@@ -399,16 +458,28 @@ impl PluginLoader {
                 client_cancel,
             ) {
                 Ok(process) => process,
+                Err(_) if self.reload_owner() != self.reload_actor => {
+                    return Err(ReselectReloadOwner.into());
+                },
                 Err(_) if self.script_client_disconnected() => {
                     return self.clone_instance_for_other_clients();
                 },
                 Err(error) => return Err(error).with_context(err_context),
             };
+            if self.reload_owner() != self.reload_actor {
+                process.dispose_with_cleanup(false);
+                return Err(ReselectReloadOwner.into());
+            }
             #[cfg(test)]
             process
                 .probe
                 .record(crate::plugin_process::describe_observation::Event::Initialized);
-            if let Err(error) = self.check_pane_declaration(prepared, &mut process) {
+            let declaration = self.check_pane_declaration(prepared, &mut process);
+            if self.reload_owner() != self.reload_actor {
+                process.dispose_with_cleanup(false);
+                return Err(ReselectReloadOwner.into());
+            }
+            if let Err(error) = declaration {
                 process.dispose_with_cleanup(false);
                 return Err(error).with_context(err_context);
             }
@@ -448,7 +519,8 @@ impl PluginLoader {
         let previous = {
             let mut plugin_map = self.plugin_map.lock().unwrap();
             let load_is_current = plugin_map.load_is_current(self.plugin_id, &self.cancel);
-            if !load_is_current || self.script_client_disconnected() {
+            let reselect = self.reload_owner() != self.reload_actor;
+            if !load_is_current || reselect || self.script_client_disconnected() {
                 drop(plugin_map);
                 #[cfg(test)]
                 registration.record(
@@ -459,22 +531,48 @@ impl PluginLoader {
                 running.dispose();
                 drop(running);
                 anyhow::ensure!(load_is_current, CANCELLED_BY_HOST);
+                if reselect {
+                    return Err(ReselectReloadOwner.into());
+                }
                 return self.clone_instance_for_other_clients();
             }
-            if let Some((version, configuration)) =
-                plugin_map.client_configurations.get(&self.client_id)
-            {
+            let snapshots = plugin_map.client_configurations.lock().unwrap();
+            let detached_replacement = matches!(self.reload_actor, Some((_, false)));
+            let snapshot = if detached_replacement {
+                snapshots.get(&ClientId::NONE)
+            } else {
+                snapshots.get(&self.client_id)
+            };
+            if let Some((version, configuration)) = snapshot {
                 // Older updates must not overwrite the bridge defaults captured by a newer context.
-                if *version > self.configuration_version {
+                if *version > self.configuration_version
+                    || self.client_id != self.initial_client
+                    || detached_replacement
+                {
                     configuration.apply_to(&mut plugin.lock().unwrap());
                 }
             }
-            let previous = plugin_map.insert(
-                self.plugin_id,
-                self.client_id,
-                plugin.clone(),
-                subscriptions,
-            );
+            drop(snapshots);
+            let register = || {
+                plugin_map.insert(
+                    self.plugin_id,
+                    self.client_id,
+                    plugin.clone(),
+                    subscriptions,
+                )
+            };
+            let previous = if let Some((owner, true)) = self.reload_actor {
+                let Some(previous) = self.senders.session.with_attachment(owner, register) else {
+                    drop(plugin_map);
+                    let mut running = plugin.lock().unwrap();
+                    running.mark_failed();
+                    running.dispose();
+                    return Err(ReselectReloadOwner.into());
+                };
+                previous
+            } else {
+                register()
+            };
             #[cfg(test)]
             registration.record(crate::plugin_process::describe_observation::Event::Registered);
             previous
@@ -717,6 +815,14 @@ impl PluginLoader {
             .grants()
             .map(|permissions| permissions.iter().copied().collect());
         PluginEnv {
+            client_configurations: self
+                .plugin_map
+                .lock()
+                .unwrap()
+                .client_configurations
+                .clone(),
+            builtin_sdk: false,
+            detached_callback_owner: None,
             current_registry: self.current_registry.clone(),
             fixed_grants: grants.is_some(),
             registry: self.registry.clone(),

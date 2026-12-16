@@ -11,7 +11,7 @@ macro_rules! apply_action {
             $env.senders.clone(),
             $env.default_shell.clone(),
             None,
-            $env.default_mode.clone(),
+            $env.actor_base_mode(),
             None,
             false,
             false, // is_client_input
@@ -218,6 +218,12 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
         && env.surface == Surface::Headless
         && let Some(name) = own_pane_command(&command, env.plugin_id)
     {
+        if env.builtin_sdk {
+            bail!(
+                "'{name}' needs the plugin's own pane, but {} declares no pane",
+                env.name()
+            );
+        }
         bail!("{}", own_pane_refusal(name, &env.name()));
     }
     match permission {

@@ -2024,3 +2024,26 @@ fn sdk_sleep_rearm_failure_settles_original_actor() {
         t.verify_script().unwrap();
     }
 }
+
+#[test]
+fn retire_client_releases_permission_wait_without_a_frame() {
+    let mut t = test();
+    let released = Rc::new(Cell::new(0));
+    for client in [1, 2] {
+        unit(&mut t, permissions());
+        let probe = Probe(released.clone());
+        act(&mut t, actor(client), move |host| {
+            host.wait_for_permissions(vec![PermissionType::ReadApplicationState], move |_, _| {
+                drop(probe);
+                panic!("retired permission wait ran");
+            })
+            .unwrap();
+        });
+    }
+    t.call(None, retire(2)).unwrap();
+    assert_eq!(released.get(), 1);
+    t.call(None, retire(1)).unwrap();
+    assert_eq!(released.get(), 2);
+    empty(&t);
+    t.verify().unwrap();
+}

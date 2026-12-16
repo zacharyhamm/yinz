@@ -29,6 +29,9 @@ pub(crate) fn test_context() -> Arc<yinz_runtime::RuntimeContext> {
 
 pub(crate) fn test_env() -> PluginEnv {
     PluginEnv {
+        client_configurations: Default::default(),
+        builtin_sdk: false,
+        detached_callback_owner: None,
         registry: Default::default(),
         current_registry: Default::default(),
         worker_image: None,

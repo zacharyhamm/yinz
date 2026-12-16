@@ -682,6 +682,8 @@ fn disconnect_during_initialization_keeps_only_the_connected_clients_instance() 
         .lock()
         .unwrap()
         .client_configurations
+        .lock()
+        .unwrap()
         .contains_key(&ClientId::new(1)));
     let (loaded, runtimes) = held.finish();
     loaded.unwrap();
@@ -696,6 +698,8 @@ fn disconnect_during_initialization_keeps_only_the_connected_clients_instance() 
         .lock()
         .unwrap()
         .client_configurations
+        .lock()
+        .unwrap()
         .contains_key(&ClientId::new(1)));
     assert_eq!(
         test.bridge.all_plugin_ids(),
@@ -845,6 +849,8 @@ fn failed_load_disposes_workers_and_keeps_only_retry_metadata() {
         .lock()
         .unwrap()
         .client_configurations
+        .lock()
+        .unwrap()
         .is_empty());
     assert_eq!(runtimes, 0);
     assert!(test.bridge.all_plugin_ids().is_empty());
@@ -1073,6 +1079,8 @@ fn configuration_cache_retires_departed_and_headless_owners() {
                     .lock()
                     .unwrap()
                     .client_configurations
+                    .lock()
+                    .unwrap()
                     .is_empty());
             } else {
                 assert!(test
@@ -1081,6 +1089,8 @@ fn configuration_cache_retires_departed_and_headless_owners() {
                     .lock()
                     .unwrap()
                     .client_configurations
+                    .lock()
+                    .unwrap()
                     .contains_key(&client));
             }
             test.bridge.unload_plugin(plugin).unwrap();
@@ -1090,6 +1100,8 @@ fn configuration_cache_retires_departed_and_headless_owners() {
                 .lock()
                 .unwrap()
                 .client_configurations
+                .lock()
+                .unwrap()
                 .is_empty());
         }
         test.bridge
@@ -1101,6 +1113,8 @@ fn configuration_cache_retires_departed_and_headless_owners() {
             .lock()
             .unwrap()
             .client_configurations
+            .lock()
+            .unwrap()
             .is_empty());
     }
 }
@@ -1119,6 +1133,8 @@ fn unused_loading_context_clones_release_their_configuration() {
         .lock()
         .unwrap()
         .client_configurations
+        .lock()
+        .unwrap()
         .contains_key(&ClientId::new(1)));
     drop(cloned);
     assert!(test
@@ -1127,6 +1143,8 @@ fn unused_loading_context_clones_release_their_configuration() {
         .lock()
         .unwrap()
         .client_configurations
+        .lock()
+        .unwrap()
         .is_empty());
 }
 
@@ -1173,7 +1191,10 @@ fn disconnected_shared_initializer_keeps_configuration_until_unloaded() {
         .lock()
         .unwrap()
         .client_configurations
-        .is_empty());
+        .lock()
+        .unwrap()
+        .keys()
+        .all(|id| *id == ClientId::NONE));
 }
 
 #[test]
@@ -1205,6 +1226,8 @@ fn disposed_instances_keep_retry_metadata_without_retaining_configuration() {
                 .lock()
                 .unwrap()
                 .client_configurations
+                .lock()
+                .unwrap()
                 .contains_key(&client),
             id == 1,
             "a healthy peer still needs the configuration"
@@ -1230,7 +1253,10 @@ fn disposed_instances_keep_retry_metadata_without_retaining_configuration() {
         .lock()
         .unwrap()
         .client_configurations
-        .is_empty());
+        .lock()
+        .unwrap()
+        .keys()
+        .all(|id| *id == ClientId::NONE));
     test.bridge.reload_plugin_with_id(PluginId::new(1)).unwrap();
     test.finish_reload(PluginId::new(1));
     let plugin = test
@@ -5289,4 +5315,46 @@ fn manifest_runner_test_callers_follow_only_their_own_session_registry() {
     assert!(Arc::ptr_eq(&snapshot, &queued));
     assert!(!Arc::ptr_eq(&snapshot, &test.bridge.registry));
     test.wait_for_executor(id);
+}
+
+#[test]
+fn reconfigure_during_initialization_reaches_each_client_at_same_version() {
+    let mut test = TestBridge::new();
+    let id = PluginId::new(1);
+    let primary = ClientId::new(1);
+    let peer = ClientId::new(2);
+    test.connect(&[primary, peer]);
+    test.bridge
+        .reconfigure(
+            primary,
+            Some(configured_keybinds(InputMode::Locked)),
+            Some(InputMode::Locked),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    test.bridge
+        .reconfigure(
+            peer,
+            Some(configured_keybinds(InputMode::Pane)),
+            Some(InputMode::Pane),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let context = test.context(1, 1, SOURCE);
+    let held = HeldLoad::start(&test, context);
+    held.finish().0.unwrap();
+    let running = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(peer))
+        .unwrap();
+    let running = running.lock().unwrap();
+    assert_eq!(running.env().default_mode, InputMode::Pane);
+    assert_eq!(running.env().keybinds, configured_keybinds(InputMode::Pane));
 }

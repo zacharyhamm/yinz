@@ -40,10 +40,10 @@ use yinz_types::geometry::FloatingPaneCoordinates;
 use yinz_types::input::keybinds::Keybinds;
 use yinz_types::style::HostTerminalThemeMode;
 use {
-    yinz_types::data::InputMode, yinz_types::data::KeybindsVec, yinz_types::data::LayoutInfo,
-    yinz_types::data::LayoutWithError, yinz_types::data::PaneContents,
-    yinz_types::data::PaneRenderReport, yinz_types::data::PermissionStatus,
-    yinz_types::data::PermissionType, yinz_types::data::PipeMessage, yinz_types::data::PipeSource,
+    yinz_types::data::InputMode, yinz_types::data::LayoutInfo, yinz_types::data::LayoutWithError,
+    yinz_types::data::PaneContents, yinz_types::data::PaneRenderReport,
+    yinz_types::data::PermissionStatus, yinz_types::data::PermissionType,
+    yinz_types::data::PipeMessage, yinz_types::data::PipeSource,
 };
 
 use crate::ClientId;
@@ -70,6 +70,7 @@ pub enum EventOrPipeMessage {
         Event,
         Option<yinz_bus::thread_bus::PluginReplyId>,
     ),
+    InitialKeybinds(ClientId, u64, bool),
     // The cached delivery owns the pipe until replay registers the actual instances.
     PipeMessage(
         Option<ClientId>,
@@ -157,14 +158,31 @@ impl EventOrPipeMessage {
     ) -> Option<ClientId> {
         match self {
             Self::PluginEvent(client, expected, _, _)
+            | Self::InitialKeybinds(client, expected, _)
                 if generation == Some(*expected) && (shared || *client == owner) =>
             {
                 Some(*client)
             },
             Self::Event(Some(client), _) => (shared || *client == owner).then_some(*client),
-            Self::PluginEvent(..) => None,
+            Self::PluginEvent(..) | Self::InitialKeybinds(..) => None,
             _ => Some(owner),
         }
+    }
+
+    fn keybinds_event(&self, env: &crate::plugin_map::PluginEnv) -> Option<Event> {
+        let Self::InitialKeybinds(client, _, detached) = self else {
+            return None;
+        };
+        let eligible = if *detached {
+            env.owner_client_id == *client
+        } else {
+            env.senders.session.owns_attachment(*client)
+        };
+        eligible.then(|| {
+            env.with_client_settings(*client, |keybinds, _| {
+                Event::InitialKeybinds(keybinds.to_keybinds_vec())
+            })
+        })
     }
 }
 
@@ -834,6 +852,46 @@ impl PluginBridge {
                 EventOrPipeMessage::PluginEvent(client, generation, event, reply)
             })
             .collect();
+        self.deliver_tagged_events(
+            plugin_id,
+            generation,
+            messages,
+            batch_label,
+            batch_has_input,
+            shutdown_sender,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn deliver_initial_keybinds(
+        &mut self,
+        plugin: PluginId,
+        client: ClientId,
+        generation: u64,
+        detached: bool,
+        shutdown: Sender<()>,
+    ) {
+        self.deliver_tagged_events(
+            plugin,
+            generation,
+            vec![EventOrPipeMessage::InitialKeybinds(
+                client, generation, detached,
+            )],
+            "initial keybinds".into(),
+            false,
+            shutdown,
+        );
+    }
+
+    fn deliver_tagged_events(
+        &mut self,
+        plugin_id: PluginId,
+        generation: u64,
+        messages: Vec<EventOrPipeMessage>,
+        batch_label: String,
+        batch_has_input: bool,
+        shutdown_sender: Sender<()>,
+    ) {
         if let Some(cached) = self.cached_events_for_pending_plugins.get_mut(&plugin_id) {
             cached.extend(messages);
         } else {
@@ -885,7 +943,11 @@ impl PluginBridge {
                                 )?;
                                 let EventOrPipeMessage::PluginEvent(_, _, event, reply) = message
                                 else {
-                                    unreachable!();
+                                    return subs
+                                        .contains(&EventType::InitialKeybinds)
+                                        .then(|| message.keybinds_event(plugin.env()))
+                                        .flatten()
+                                        .map(|event| (client, event));
                                 };
                                 if let Some(reply) = reply {
                                     reply.claim()?;
@@ -935,7 +997,6 @@ impl PluginBridge {
                 },
             );
         }
-        Ok(())
     }
 
     /// A pane-tab key may hand focus to the host. Finish that plugin event before the
@@ -1619,7 +1680,12 @@ impl PluginBridge {
     /// A shared plugin's single instance is keyed in the PluginMap under the client that loaded
     /// it. If that client is gone, hand the instance over to `new_owner` so that it keeps
     /// receiving events, and runs with `new_owner`'s keybinds and base mode.
-    fn rekey_shared_plugin_if_owner_gone(&mut self, plugin_id: PluginId, new_owner: ClientId) {
+    fn rekey_shared_plugin_if_owner_gone(
+        &mut self,
+        plugin_id: PluginId,
+        new_owner: ClientId,
+        joining: bool,
+    ) {
         let (keybinds, default_mode) = self.keybinds_and_mode_of(new_owner);
         let keybinds = keybinds.clone();
         self.plugin_executor.execute_for_plugin_tagged(
@@ -1636,34 +1702,34 @@ impl PluginBridge {
                 }
                 let mut rekeyed = false;
                 for owner in plugin_map.owner_client_ids_of_plugin_id(plugin_id) {
-                    if !connected_clients.contains(&owner) {
+                    if !connected_clients.contains(&owner)
+                        || !senders.session.owns_attachment(owner)
+                    {
                         rekeyed |= plugin_map.rekey_client(plugin_id, owner, new_owner);
                     }
                 }
-                let Some((running_plugin, subscriptions)) = rekeyed
-                    .then(|| plugin_map.get_running_plugin_and_subscriptions(plugin_id, new_owner))
-                    .flatten()
-                else {
-                    return;
-                };
+                if rekeyed
+                    && let Some(running_plugin) =
+                        plugin_map.get_running_plugin(plugin_id, Some(new_owner))
                 {
                     let mut running_plugin = running_plugin.lock().unwrap();
                     running_plugin.update_keybinds(keybinds.clone());
                     running_plugin.update_default_mode(default_mode);
                 }
-                if subscriptions
-                    .lock()
-                    .unwrap()
-                    .contains(&EventType::InitialKeybinds)
+                if (rekeyed || joining)
+                    && let Some(owner) = plugin_map
+                        .owner_client_ids_of_plugin_id(plugin_id)
+                        .into_iter()
+                        .next()
+                    && let Some((_, subscriptions)) =
+                        plugin_map.get_running_plugin_and_subscriptions(plugin_id, owner)
+                    && subscriptions
+                        .lock()
+                        .unwrap()
+                        .contains(&EventType::InitialKeybinds)
+                    && let Some(generation) = plugin_map.owner_generation(plugin_id, owner)
                 {
-                    senders
-                        .send_to_plugin(PluginInstruction::Update(vec![(
-                            Some(plugin_id),
-                            Some(new_owner),
-                            Event::InitialKeybinds(keybinds.to_keybinds_vec()),
-                        )]))
-                        .context("failed to send a rekeyed plugin its new owner's keybinds")
-                        .non_fatal();
+                    queue_initial_keybinds(&senders, plugin_id, new_owner, generation, false);
                 }
             },
         );
@@ -2112,24 +2178,36 @@ impl PluginBridge {
             .non_fatal();
     }
 
-    pub fn send_initial_keybinds_to_plugin(&self, plugin_id: PluginId, client_id: ClientId) {
-        // Use the same authoritative input as LoadingContext and reconfigure.
-        // Reading a guest's copy here can deadlock its synchronous host request.
-        let (keybinds, _) = self.keybinds_and_mode_of(client_id);
-        self.send_keybinds_payload_to_plugin(plugin_id, client_id, keybinds.to_keybinds_vec());
-    }
-
-    fn send_keybinds_payload_to_plugin(
+    pub fn send_initial_keybinds_to_plugin(
         &self,
         plugin_id: PluginId,
         client_id: ClientId,
-        keybinds: KeybindsVec,
+        instance: PluginInstanceId,
+        detached: bool,
     ) {
-        let _ = self.senders.send_to_plugin(PluginInstruction::Update(vec![(
-            Some(plugin_id),
-            Some(client_id),
-            Event::InitialKeybinds(keybinds),
-        )]));
+        // Use the same authoritative input as LoadingContext and reconfigure.
+        // Reading a guest's copy here can deadlock its synchronous host request.
+        let Some((owner, generation)) = self
+            .plugin_map
+            .lock()
+            .unwrap()
+            .instance_generation(plugin_id, instance)
+        else {
+            return;
+        };
+        if self.plugin_is_shared(&plugin_id) {
+            for client in self.connected_clients.lock().unwrap().iter().copied() {
+                if self.senders.session.owns_attachment(client) {
+                    queue_initial_keybinds(&self.senders, plugin_id, client, generation, false);
+                }
+            }
+            if self.client_is_connected(&client_id) {
+                return;
+            }
+        }
+        if client_id == owner && (detached || self.senders.session.owns_attachment(client_id)) {
+            queue_initial_keybinds(&self.senders, plugin_id, client_id, generation, detached);
+        }
     }
 
     pub fn run_plugin_of_loading_plugin_id(&self, plugin_id: PluginId) -> Option<&RunPlugin> {
@@ -2219,32 +2297,21 @@ impl PluginBridge {
             }
             map.configuration_version += 1;
             let version = map.configuration_version;
-            for (owner, cached) in &mut map.client_configurations {
+            let mut snapshots = map.client_configurations.lock().unwrap();
+            for (owner, cached) in &mut *snapshots {
                 if *owner == client_id || !self.keybinds.contains_key(owner) {
                     *cached = (version, self.plugin_configuration(*owner));
                 }
             }
+            snapshots.insert(
+                ClientId::NONE,
+                (version, self.plugin_configuration(ClientId::NONE)),
+            );
             if map.needs_client_configuration(client_id) {
-                map.client_configurations
-                    .insert(client_id, (version, configuration.clone()));
+                snapshots.insert(client_id, (version, configuration.clone()));
             }
             plugins
         };
-        // Plugins subscribed to InitialKeybinds hear the new ones after reconfiguration, each
-        // addressed by its owner: a plugin that is not shared is routed by owner.
-        let plugins_subscribed_to_initial_keybinds: Vec<(PluginId, ClientId)> =
-            if keybinds.is_some() {
-                plugins_to_reconfigure
-                    .iter()
-                    .filter(|(_, _, _, subs)| {
-                        subs.lock().unwrap().contains(&EventType::InitialKeybinds)
-                    })
-                    .map(|(plugin_id, owner, _, _)| (*plugin_id, *owner))
-                    .collect()
-            } else {
-                vec![]
-            };
-
         for (plugin_id, owner, running_plugin, _) in plugins_to_reconfigure {
             self.plugin_executor
                 .execute_for_plugin_tagged(plugin_id, "reconfigure", false, {
@@ -2259,13 +2326,30 @@ impl PluginBridge {
                     }
                 });
         }
-        // The payload is built from the reconfigure request rather than read back from each
-        // plugin's env: the env is updated on the executor above, asynchronously, so reading it
-        // here could still see the old keybinds.
-        if let Some(keybinds) = keybinds.as_ref() {
-            let keybinds_payload = keybinds.to_keybinds_vec();
-            for (plugin_id, owner) in plugins_subscribed_to_initial_keybinds {
-                self.send_keybinds_payload_to_plugin(plugin_id, owner, keybinds_payload.clone());
+        if keybinds.is_some() {
+            let mut map = self.plugin_map.lock().unwrap();
+            for (plugin_id, owner, _, subscriptions) in map.running_plugins_and_subscriptions() {
+                if !subscriptions
+                    .lock()
+                    .unwrap()
+                    .contains(&EventType::InitialKeybinds)
+                {
+                    continue;
+                }
+                let Some(generation) = map.owner_generation(plugin_id, owner) else {
+                    continue;
+                };
+                if self.plugin_is_shared(&plugin_id)
+                    && client_id != ClientId::NONE
+                    && client_id != owner
+                {
+                    queue_initial_keybinds(&self.senders, plugin_id, client_id, generation, false);
+                }
+                if owner == client_id || !self.keybinds.contains_key(&owner) {
+                    let detached = !self.senders.session.owns_attachment(owner)
+                        && !self.client_is_connected(&owner);
+                    queue_initial_keybinds(&self.senders, plugin_id, owner, generation, detached);
+                }
             }
         }
         Ok(())
@@ -2437,6 +2521,12 @@ impl PluginBridge {
                                 if reply.is_some_and(|reply| reply.claim().is_none()) {
                                     continue;
                                 }
+                                event
+                            },
+                            EventOrPipeMessage::InitialKeybinds(..) => {
+                                let Some(event) = message.keybinds_event(plugin.env()) else {
+                                    continue;
+                                };
                                 event
                             },
                             EventOrPipeMessage::PipeMessage(..) => continue,
@@ -3341,16 +3431,27 @@ pub fn render_plugin_for_clients(
         {
             continue;
         }
-        running_plugin.env_mut().client_id = client_id;
-        let Some(rendered_bytes) = running_plugin
-            .render_optional(rows, columns)
-            .with_context(err_context)?
-        else {
+        let previous = std::mem::replace(&mut running_plugin.env_mut().client_id, client_id);
+        let rendered = running_plugin.render_optional(rows, columns);
+        running_plugin.env_mut().client_id = previous;
+        let Some(rendered_bytes) = rendered.with_context(err_context)? else {
             continue;
         };
         plugin_render_assets.push(PluginRenderAsset::new(plugin_id, client_id, rendered_bytes));
     }
     Ok(plugin_render_assets)
+}
+
+fn queue_initial_keybinds(
+    senders: &ThreadSenders,
+    plugin: PluginId,
+    client: ClientId,
+    generation: u64,
+    detached: bool,
+) {
+    let _ = senders.send_to_plugin(PluginInstruction::InitialKeybinds(
+        plugin, client, generation, detached,
+    ));
 }
 
 /// Deliver a batch of events to one plugin instance, in order, then render it once if any of
@@ -3384,10 +3485,11 @@ pub fn apply_events_to_plugin(
     // regardless of order (see `pipes_to_block_or_unblock`); drained per event, the last change
     // to a pipe wins, as it did when every event was its own job.
     let mut pipe_changes: HashMap<String, PipeStateChange> = HashMap::new();
+    let previous = running_plugin.env().client_id;
     for (client_id, event) in events {
         if matches!(
             event,
-            Event::ModifiersHeld { .. } | Event::PermissionRequestResult(_)
+            Event::ModifiersHeld { .. } | Event::PermissionRequestResult(_) | Event::ModeUpdate(_)
         ) && !senders.session.owns_attachment(*client_id)
         {
             continue;
@@ -3410,16 +3512,17 @@ pub fn apply_events_to_plugin(
                     // A ModeUpdate that already names its base mode (Screen::change_mode sets it
                     // when a keybinding preset switches) must keep it: the plugin's env is updated
                     // asynchronously on reconfigure and may still hold the previous default mode.
-                    if mode_info.base_mode.is_none() {
-                        mode_info.base_mode = Some(running_plugin.env().default_mode);
-                    }
-                    if plugin_subscriptions.contains(&EventType::InitialKeybinds) {
-                        // Plugin caches keybindings via InitialKeybinds — send lightweight ModeUpdate
-                        mode_info.keybinds = vec![];
-                    } else {
-                        // Legacy plugin — send full keybindings as before
-                        mode_info.keybinds = running_plugin.env().keybinds.to_keybinds_vec();
-                    }
+                    running_plugin
+                        .env()
+                        .with_client_settings(*client_id, |keybinds, base_mode| {
+                            mode_info.base_mode.get_or_insert(base_mode);
+                            mode_info.keybinds =
+                                if plugin_subscriptions.contains(&EventType::InitialKeybinds) {
+                                    vec![]
+                                } else {
+                                    keybinds.to_keybinds_vec()
+                                };
+                        });
                 }
                 if let Event::NotificationRequested(notification) = &event {
                     senders
@@ -3469,6 +3572,7 @@ pub fn apply_events_to_plugin(
             },
         }
     }
+    running_plugin.env_mut().client_id = previous;
     if !handled_any {
         return Ok(());
     }

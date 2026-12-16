@@ -627,6 +627,15 @@ pub fn plugin_thread_main(
                     shutdown_send.clone(),
                 )?;
             },
+            PluginInstruction::InitialKeybinds(plugin, client, generation, detached) => {
+                plugin_bridge.deliver_initial_keybinds(
+                    plugin,
+                    client,
+                    generation,
+                    detached,
+                    shutdown_send.clone(),
+                );
+            },
             PluginInstruction::PluginDispose(plugin_id, generation) => {
                 plugin_bridge.plugin_dispose(plugin_id, generation);
             },
@@ -749,10 +758,8 @@ pub fn plugin_thread_main(
             PluginInstruction::Resize(pid, new_columns, new_rows) => {
                 plugin_bridge.resize_plugin(pid, new_columns, new_rows, shutdown_send.clone())?;
             },
-            PluginInstruction::ReserveClient(client_id) => {
-                if bus.senders.session.owns_attachment(client_id) {
-                    plugin_bridge.reserve_client(client_id);
-                }
+            PluginInstruction::ReserveClient(client_id, keybinds, mode) => {
+                plugin_bridge.reserve_client_with_settings(client_id, keybinds, mode);
             },
             PluginInstruction::AddClient(client_id) => {
                 let started_at = std::time::Instant::now();
@@ -1109,6 +1116,7 @@ pub fn plugin_thread_main(
                 events,
                 background_subscriptions,
                 instance,
+                detached,
             ) => {
                 if let Some(subscriptions) = background_subscriptions {
                     plugin_bridge.forward_background_subscriptions(
@@ -1148,7 +1156,8 @@ pub fn plugin_thread_main(
                     )?;
                 }
                 if events.contains(&EventType::InitialKeybinds) {
-                    plugin_bridge.send_initial_keybinds_to_plugin(plugin_id, client_id);
+                    plugin_bridge
+                        .send_initial_keybinds_to_plugin(plugin_id, client_id, instance, detached);
                 }
                 if events.contains(&EventType::HostTerminalThemeChanged) {
                     plugin_bridge.send_host_terminal_theme_mode_to_plugin(plugin_id, client_id);

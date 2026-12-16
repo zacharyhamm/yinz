@@ -937,7 +937,7 @@ impl SessionConfiguration {
             .collect()
     }
 
-    fn with_plugin_defaults(&self, mut config: Config) -> Config {
+    pub(super) fn with_plugin_defaults(&self, mut config: Config) -> Config {
         for defaults in self.plugin_default_keybinds.values() {
             for (mode, bindings) in &defaults.0 {
                 let effective = config.keybinds.0.entry(*mode).or_default();

@@ -265,7 +265,7 @@ impl Bus {
 
     fn subscribed(&self, actor: ClientId, event: EventType) {
         let instruction = self.next();
-        let PluginInstruction::PluginSubscribedToEvents(id, client, events, None, instance) =
+        let PluginInstruction::PluginSubscribedToEvents(id, client, events, None, instance, ..) =
             instruction
         else {
             panic!("expected subscription: {instruction:?}");

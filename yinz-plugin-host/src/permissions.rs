@@ -25,6 +25,7 @@ impl Drop for Reservation {
 pub(crate) struct Request {
     pub generation: u64,
     pub client: ClientId,
+    pub detached_owner: bool,
     pub permissions: Vec<PermissionType>,
     pub id: String,
     // Shared by dispatch, the active request and its completion, including worker inboxes.
@@ -44,6 +45,7 @@ impl Request {
             permissions,
             id,
             reservation: None,
+            detached_owner: false,
         }
     }
 }
@@ -180,6 +182,16 @@ impl background_worker::Workers {
             .forget(generation);
     }
 
+    pub(crate) fn retire_permission_completions(&self, client: ClientId) {
+        self.permissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .completions
+            .retain(|completion| {
+                completion.request.client != client || completion.request.detached_owner
+            });
+    }
+
     pub fn request_permissions(&self, env: &mut PluginEnv, request: Request) -> Result<()> {
         let immediate = (request.generation, request.id.clone());
         self.permissions.lock().to_anyhow()?.enqueue(request)?;
@@ -195,13 +207,14 @@ impl background_worker::Workers {
         loop {
             let request = self.permissions.lock().to_anyhow()?.next();
             let Some(request) = request else { break };
-            if env.fixed_grants {
-                let granted = env
-                    .permissions
-                    .lock()
-                    .to_anyhow()?
-                    .as_ref()
-                    .is_some_and(|fixed| request.permissions.iter().all(|p| fixed.contains(p)));
+            if env.fixed_grants || env.builtin_sdk {
+                let granted = env.builtin_sdk
+                    || env
+                        .permissions
+                        .lock()
+                        .to_anyhow()?
+                        .as_ref()
+                        .is_some_and(|fixed| request.permissions.iter().all(|p| fixed.contains(p)));
                 let status = if granted {
                     PermissionStatus::Granted
                 } else {

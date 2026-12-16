@@ -1,14 +1,41 @@
 use std::collections::BTreeMap;
-use yinz_plugin_sdk::{Capabilities, Error, Event, Host, Plugin};
+use yinz_plugin_sdk::{
+    types::data::{EventType, InputMode},
+    Capabilities, Error, Event, Host, Job, PermissionType, Plugin, PluginCommand, Worker, Workers,
+};
 
 #[derive(Default)]
-struct Fixture {
+struct Fixture<const CONDITIONAL: bool> {
     label: String,
     value: String,
     attempt: String,
+    permission_gate: Option<std::path::PathBuf>,
 }
 
-impl Plugin for Fixture {
+struct DescribeOnly;
+
+impl Worker for DescribeOnly {
+    fn message(&mut self, _: &str, _: &str, _: &mut Host<'_>) -> Result<Job, Error> {
+        panic!("the Describe fixture does not start workers");
+    }
+}
+
+impl<const CONDITIONAL: bool> Plugin for Fixture<CONDITIONAL> {
+    fn register_workers(workers: &mut Workers) -> Result<(), Error> {
+        if CONDITIONAL {
+            workers.register("describe-only", || DescribeOnly)?;
+        }
+        Ok(())
+    }
+
+    fn pane(configuration: &BTreeMap<String, String>) -> bool {
+        let applies = !CONDITIONAL
+            || !configuration
+                .get("duplicate_focused")
+                .is_some_and(|value| value == "true");
+        applies != configuration.contains_key("test-describe-mismatch")
+    }
+
     const CAPABILITIES: Capabilities = Capabilities {
         render: true,
         ..Capabilities::NONE
@@ -44,9 +71,72 @@ impl Plugin for Fixture {
             println!("{identity}");
         }
         println!("load {}", self.label);
+        if CONDITIONAL {
+            self.permission_gate = configuration.get("permission-gate").map(Into::into);
+            let ids = host.get_plugin_ids().unwrap();
+            println!(
+                "conditional load client={} generation={} config={configuration:?}",
+                host.actor().id,
+                host.context().plugin.generation
+            );
+            let rename = host.command(PluginCommand::RenamePluginPane(
+                ids.plugin_id,
+                self.label.clone(),
+            ));
+            if Self::pane(&configuration) {
+                rename.unwrap();
+            } else {
+                println!("headless refusal {}", rename.unwrap_err());
+            }
+            host.command(PluginCommand::Subscribe(
+                [EventType::ModeUpdate, EventType::InitialKeybinds].into(),
+            ))
+            .unwrap();
+            host.wait_for_permissions(
+                vec![PermissionType::ChangeApplicationState],
+                |host, status| {
+                    println!("permission client={} {status:?}", host.actor().id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
     }
 
-    fn update(&mut self, event: Event, _: &mut Host<'_>) -> bool {
+    fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
+        if CONDITIONAL {
+            match &event {
+                Event::ModeUpdate(mode) => {
+                    let joining = mode.base_mode == Some(InputMode::Pane);
+                    if let Some(gate) = &self.permission_gate
+                        && (joining || mode.mode == InputMode::Locked)
+                    {
+                        host.wait_for_permissions(
+                            vec![PermissionType::ChangeApplicationState],
+                            move |host, status| {
+                                println!("mode permission client={} {status:?}", host.actor().id);
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                        if joining {
+                            std::fs::write(
+                                gate.with_extension("ready"),
+                                host.actor().id.to_string(),
+                            )
+                            .unwrap();
+                            std::fs::File::open(gate).unwrap().lock_shared().unwrap();
+                        }
+                    }
+                    println!("mode client={} {:?}", host.actor().id, mode.base_mode);
+                    return true;
+                },
+                Event::InitialKeybinds(keys) => {
+                    println!("keys client={} {keys:?}", host.actor().id)
+                },
+                _ => {},
+            }
+        }
         match event {
             Event::CustomMessage(key, value) if key == "set" => {
                 self.value = value;
@@ -61,8 +151,11 @@ impl Plugin for Fixture {
         }
     }
 
-    fn render(&mut self, rows: usize, columns: usize, _: &mut Host<'_>) -> String {
+    fn render(&mut self, rows: usize, columns: usize, host: &mut Host<'_>) -> String {
         println!("render {}", self.label);
+        if CONDITIONAL {
+            return format!("{} client={}", self.label, host.actor().id);
+        }
         format!(
             "{}{}:{} ({rows}x{columns})",
             self.label, self.attempt, self.value
@@ -74,6 +167,6 @@ impl Plugin for Fixture {
     }
 }
 
-pub(super) fn run() -> Result<(), Error> {
-    yinz_plugin_sdk::run(Fixture::default())
+pub(super) fn run<const CONDITIONAL: bool>() -> Result<(), Error> {
+    yinz_plugin_sdk::run(Fixture::<CONDITIONAL>::default())
 }

@@ -681,7 +681,7 @@ pub(super) fn try_edit_layout(
         env.senders.clone(),
         env.default_shell.clone(),
         None,
-        env.default_mode,
+        env.actor_base_mode(),
         None,
         false,
         false, // is_client_input

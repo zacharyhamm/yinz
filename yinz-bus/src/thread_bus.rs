@@ -378,7 +378,7 @@ impl ThreadSenders {
                 plugin_aliases: new_config.plugins.clone(),
                 client_id,
                 keybinds: Some(new_config.keybinds),
-                default_mode: new_config.options.default_mode,
+                default_mode: Some(new_config.options.default_mode.unwrap_or_default()),
                 default_shell,
                 layout_dir,
                 // Re-derived rather than passed through: `PluginBridge::reconfigure` assigns

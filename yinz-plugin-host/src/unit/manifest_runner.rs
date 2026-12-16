@@ -4260,7 +4260,14 @@ fn manifest_worker_sdk_round_trip() {
     // its complete registration just as the plugin thread does.
     loop {
         match next() {
-            PluginInstruction::PluginSubscribedToEvents(pid, actor, _, Some(events), instance) => {
+            PluginInstruction::PluginSubscribedToEvents(
+                pid,
+                actor,
+                _,
+                Some(events),
+                instance,
+                ..,
+            ) => {
                 assert_eq!((pid, actor), (id, client));
                 assert!(events.contains(&EventType::TabUpdate));
                 assert!(events.contains(&EventType::CustomMessage));

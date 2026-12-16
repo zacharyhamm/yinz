@@ -414,7 +414,7 @@ fn builtin_resolution_config() {
         match lookup(tag) {
             Some(entry) => {
                 let plugin = select(alias).unwrap();
-                assert_eq!(entry.destination, Destination::Sdk { pane: true });
+                assert_eq!(entry.destination, Destination::Sdk);
                 assert_eq!(
                     plugin.location,
                     RunPluginLocation::Yinz(PluginTag::new(tag))

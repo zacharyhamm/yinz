@@ -49,7 +49,7 @@ pub fn builtin_path(data_dir: &Path, tag: &str) -> Result<PathBuf> {
     use crate::builtins::{lookup, Destination};
     let builtin = lookup(tag).with_context(|| format!("unknown builtin plugin '{tag}'"))?;
     anyhow::ensure!(
-        !matches!(builtin.destination, Destination::Sdk { .. }),
+        !matches!(builtin.destination, Destination::Sdk),
         "builtin plugin '{tag}' has no Scheme source"
     );
     let path = source_path(&data_dir.join("plugins/builtins").join(format!("{tag}.scm")))?;

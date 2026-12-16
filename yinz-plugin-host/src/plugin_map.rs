@@ -34,7 +34,7 @@ pub struct PluginMap {
     // A pending reload keeps the owner's /data alive across superseded cleanup jobs.
     pub(crate) reload_data_dirs: HashMap<PluginId, Option<Arc<yinz_runtime::owned_dir::OwnedDir>>>,
     pub(crate) configuration_version: u64,
-    pub(crate) client_configurations: HashMap<ClientId, (u64, PluginConfiguration)>,
+    pub(crate) client_configurations: ClientConfigurations,
     pub(crate) connected_clients: Arc<Mutex<Vec<ClientId>>>,
     pending_configuration_clients: HashMap<ClientId, usize>,
     plugin_assets: HashMap<(PluginId, ClientId), PluginAssets>,
@@ -257,8 +257,8 @@ impl PluginMap {
     }
 
     pub(crate) fn prune_client_configuration(&mut self, client: ClientId) {
-        if !self.needs_client_configuration(client) {
-            self.client_configurations.remove(&client);
+        if client != ClientId::NONE && !self.needs_client_configuration(client) {
+            self.client_configurations.lock().unwrap().remove(&client);
         }
     }
 
@@ -405,6 +405,29 @@ impl PluginMap {
         }
         self.instance_ids.retain(|(id, _), _| *id != plugin);
     }
+    pub(crate) fn instance_generation(
+        &self,
+        plugin: PluginId,
+        instance: PluginInstanceId,
+    ) -> Option<(ClientId, u64)> {
+        self.instance_ids
+            .iter()
+            .find_map(|(&(id, owner), current)| {
+                (id == plugin && *current == instance)
+                    .then(|| self.owner_generation(id, owner))
+                    .flatten()
+                    .map(|generation| (owner, generation))
+            })
+    }
+
+    pub(crate) fn owner_generation(&self, plugin: PluginId, owner: ClientId) -> Option<u64> {
+        let key = (plugin, owner);
+        self.instance_ids.get(&key)?;
+        let (generation, cancel) = self.client_cancellations.get(&key)?;
+        (!cancel.load(Ordering::Acquire) && !self.availability.get(&key)?.load(Ordering::Acquire))
+            .then_some((*generation)?)
+    }
+
     /// Whether `instance` is no longer one of the map's instances. A reload retires the old
     /// instance before its replacement is loaded, so a late report from the old one (a
     /// background subscription made by a handler still running) is recognised as stale even
@@ -842,14 +865,17 @@ impl PluginMap {
                                     .clone(),
                             ),
                         ] {
+                            let mut requested = events.clone();
+                            requested.remove(&EventType::InitialKeybinds);
                             plugin_env
                                 .senders
                                 .send_to_plugin(PluginInstruction::PluginSubscribedToEvents(
                                     plugin_id,
                                     client_id,
-                                    events.clone(),
+                                    requested,
                                     Some(events),
                                     plugin_env.instance_id,
+                                    false,
                                 ))
                                 .context("failed to move background plugin subscriptions")
                                 .non_fatal();
@@ -1005,7 +1031,12 @@ pub const CANCELLED_BY_HOST: &str = "plugin cancelled by the host";
 /// One registry per bridge/data provider; lock before registering, refreshing or removing watches.
 pub type WatchGenerations = Arc<Mutex<HashMap<yinz_types::internal_ids::DataWatchId, u64>>>;
 
+pub(crate) type ClientConfigurations = Arc<Mutex<HashMap<ClientId, (u64, PluginConfiguration)>>>;
+
 pub struct PluginEnv {
+    pub(crate) client_configurations: ClientConfigurations,
+    pub(crate) builtin_sdk: bool,
+    pub(crate) detached_callback_owner: Option<ClientId>,
     pub(crate) current_registry: crate::runner_registry::CurrentRegistry,
     pub(crate) fixed_grants: bool,
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
@@ -1112,6 +1143,33 @@ pub struct PluginEnv {
 }
 
 impl PluginEnv {
+    #[cfg(test)]
+    pub(crate) fn actor_settings(&self) -> (Keybinds, InputMode) {
+        self.with_client_settings(self.client_id, |keybinds, mode| (keybinds.clone(), mode))
+    }
+
+    pub(crate) fn actor_base_mode(&self) -> InputMode {
+        self.with_client_settings(self.client_id, |_, mode| mode)
+    }
+
+    pub(crate) fn with_client_settings<T>(
+        &self,
+        client: ClientId,
+        read: impl FnOnce(&Keybinds, InputMode) -> T,
+    ) -> T {
+        let attached = self.senders.session.owns_attachment(client);
+        let snapshots = self.client_configurations.lock().unwrap();
+        let (_, settings) = match attached
+            .then(|| snapshots.get(&client))
+            .flatten()
+            .or_else(|| snapshots.get(&ClientId::NONE))
+        {
+            Some(snapshot) => snapshot,
+            None => return read(&self.keybinds, self.default_mode),
+        };
+        read(&settings.keybinds, settings.default_mode)
+    }
+
     pub(crate) fn require_startup_capability(&self, cap: &str) -> Result<()> {
         // Manifest startup failures are published with the attempt's full source tag.
         // Runtime callers such as directed pipes still need their own source context.

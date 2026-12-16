@@ -977,7 +977,7 @@ fn a_headless_plugin_in_a_tab_hears_events_through_the_registry_and_acts_from_no
     )
     .unwrap();
     let registered = plugin_receiver.try_iter().any(|(instruction, _)| {
-        matches!(instruction, PluginInstruction::PluginSubscribedToEvents(_, _, _, Some(events), _)
+        matches!(instruction, PluginInstruction::PluginSubscribedToEvents(_, _, _, Some(events), _, ..)
             if events.contains(&yinz_types::data::EventType::PaneUpdate))
     });
     assert!(

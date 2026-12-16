@@ -194,6 +194,9 @@ pub(crate) struct Callback<'a> {
     host: HostEnv,
     pub(crate) client: crate::ClientId,
     pub(crate) entered: bool,
+    render_owners: Option<&'a std::collections::HashSet<crate::ClientId>>,
+    retired_clients: std::collections::HashSet<crate::ClientId>,
+    retirement_workers: Option<Arc<crate::background_worker::Workers>>,
     pub(crate) output: String,
     pub(crate) logs: LogBuffer,
 }
@@ -215,6 +218,9 @@ impl<'a> Callback<'a> {
             host,
             client,
             entered: false,
+            render_owners: None,
+            retired_clients: Default::default(),
+            retirement_workers: None,
             output: String::new(),
             logs: LogBuffer::default(),
         }
@@ -386,10 +392,16 @@ impl<'a> Callback<'a> {
         })?;
         self.collect(outcome)
     }
-    fn retire_client(&mut self, actor: Actor) -> Result<LifecycleResult> {
-        let outcome = self
-            .worker
-            .call(None, Op::RetireClient(v::Retire { client: actor }))?;
+    fn retire_client(&mut self, client: crate::ClientId) -> Result<LifecycleResult> {
+        if let Some(workers) = &self.retirement_workers {
+            workers.retire_permission_completions(client);
+        }
+        let outcome = self.worker.call(
+            None,
+            Op::RetireClient(v::Retire {
+                client: actor_context(client),
+            }),
+        )?;
         self.collect(outcome)
     }
     fn unload_status(&mut self) -> Result<LifecycleResult> {
@@ -479,6 +491,10 @@ impl PluginProcess {
             .unwrap_or_else(|| path.clone());
         #[cfg(test)]
         let stamp = preparation_observation::stamp(&recipe);
+        env.builtin_sdk = matches!((&recipe, &env.plugin_config.location),
+            (Recipe::BuiltinSdk { tag, .. }, yinz_types::input::layout::RunPluginLocation::Yinz(location))
+                if location.as_str() == *tag && yinz_runtime::builtins::lookup(tag)
+                    .is_some_and(|builtin| builtin.destination == yinz_runtime::builtins::Destination::Sdk));
         let (module, launch, role) = recipe.prepare(&path, &env, worker)?;
         env.generation = Some(generation);
         env.workers
@@ -743,6 +759,9 @@ impl PluginProcess {
                 .into()
             });
         let client = self.env().client_id;
+        let detached_owner = (client == self.env().owner_client_id
+            && !self.env().senders.session.owns_attachment(client))
+        .then_some(client);
         {
             let mut active = self
                 .active
@@ -751,7 +770,13 @@ impl PluginProcess {
             check_host_cancellation(self.env(), self.generation)?;
             *active = true;
         }
+        self.env_mut().detached_callback_owner = detached_owner;
         let session = self.env().senders.session.clone();
+        let retirement_workers = self
+            .env()
+            .builtin_sdk
+            .then(|| self.env().workers.clone())
+            .flatten();
         let retired: Vec<_> = self
             .render_owners
             .extract_if(|owner| !session.has_render_recipient(*owner))
@@ -772,6 +797,8 @@ impl PluginProcess {
                 self.host.clone(),
                 client,
             );
+            callback.render_owners = Some(&self.render_owners);
+            callback.retirement_workers = retirement_workers;
             #[cfg(test)]
             {
                 callback.probe = self.probe.clone();
@@ -779,12 +806,14 @@ impl PluginProcess {
             }
             let result = (|| {
                 for owner in retired {
-                    callback.retire_client(actor_context(owner))?;
+                    callback.retire_client(owner)?;
+                    callback.retired_clients.insert(owner);
                 }
                 call(&mut callback)
             })();
             callback.finish(&log_tag, result)
         });
+        self.env_mut().detached_callback_owner = None;
         drop(_scope);
         #[cfg(test)]
         self.probe.record(Report::Inactive);
@@ -888,8 +917,10 @@ impl PluginProcess {
             let mut result = runtime.update(event)?;
             let mut changed = result.render_requested;
             for completion in completions {
-                result = deliver_permission(runtime, completion)?;
-                changed |= result.render_requested;
+                if let Some(delivered) = deliver_permission(runtime, completion)? {
+                    changed |= delivered.render_requested;
+                    result = delivered;
+                }
             }
             result.render_requested = changed;
             Ok(result)
@@ -922,7 +953,9 @@ impl PluginProcess {
         self.try_lifecycle(|runtime| {
             let mut changed = false;
             for completion in completions {
-                changed |= deliver_permission(runtime, completion)?.render_requested;
+                if let Some(delivered) = deliver_permission(runtime, completion)? {
+                    changed |= delivered.render_requested;
+                }
             }
             let mut result = runtime.tick()?;
             result.render_requested |= changed;
@@ -937,7 +970,9 @@ impl PluginProcess {
         if completion.request.generation != self.generation {
             return Ok(None);
         }
-        self.try_lifecycle(|runtime| deliver_permission(runtime, completion))
+        self.try_lifecycle(|runtime| {
+            Ok(deliver_permission(runtime, completion)?.unwrap_or_default())
+        })
     }
 
     pub fn pipe(&mut self, message: &PipeMessage) -> Result<bool> {
@@ -981,7 +1016,7 @@ impl PluginProcess {
             && self.render_owners.remove(&client)
         {
             self.with_runtime(false, |runtime| {
-                runtime.retire_client(actor_context(client))?;
+                runtime.retire_client(client)?;
                 Ok(())
             })?;
         }
@@ -1065,6 +1100,8 @@ impl PluginProcess {
             });
             #[cfg(test)]
             let _callback = crate::reply_verifier::callback("Unload");
+            let owner = self.env().owner_client_id;
+            let previous = std::mem::replace(&mut self.env_mut().client_id, owner);
             #[cfg(test)]
             self.probe.record(Report::CleanupAttempt("Unload"));
             let tag = self.env().manifest_attempt.tag.get().cloned();
@@ -1100,6 +1137,7 @@ impl PluginProcess {
                     }
                 }
             });
+            self.env_mut().client_id = previous;
             let cleanup = cleanup.with_context(|| format!("unloading {label} plugin"));
             #[cfg(test)]
             if let Some(p) = &probe {
@@ -1260,12 +1298,13 @@ fn dispatch_command(
     let command_type = CommandType::from(&command);
     if let PluginCommand::RequestPluginPermissions(permissions) = command {
         let workers = env.workers.clone().context("missing Steel coordinator")?;
-        let request = crate::permissions::Request::new(
+        let mut request = crate::permissions::Request::new(
             env.generation.context("missing Steel generation")?,
             env.client_id,
             permissions,
             permission_id.unwrap_or_default(),
         );
+        request.detached_owner = env.detached_callback_owner == Some(env.client_id);
         #[cfg(test)]
         let key = (&request).into();
         workers.request_permissions(env, request)?;
@@ -1322,14 +1361,39 @@ fn dispatch_command(
 fn deliver_permission(
     runtime: &mut Callback<'_>,
     completion: crate::permissions::Completion,
-) -> Result<LifecycleResult> {
+) -> Result<Option<LifecycleResult>> {
+    if let Some(env) = runtime.env.as_deref().and_then(Option::as_ref)
+        && env.builtin_sdk
+        && (env.generation != Some(completion.request.generation)
+            || if completion.request.detached_owner {
+                env.owner_client_id != completion.request.client
+            } else {
+                !env.senders
+                    .session
+                    .owns_attachment(completion.request.client)
+            })
+    {
+        let client = completion.request.client;
+        let watched_frame = env.senders.session.watched_source() == Some(client)
+            && runtime
+                .render_owners
+                .as_ref()
+                .is_some_and(|owners| owners.contains(&client));
+        // The usual render retirement releases the wait when the watched viewport goes away.
+        if !watched_frame && runtime.retired_clients.insert(client) {
+            runtime.retire_client(client)?;
+        }
+        return Ok(None);
+    }
     #[cfg(test)]
     let _permission = crate::reply_verifier::request("Permission", (&completion.request).into());
-    runtime.permission_result(
-        completion.request.client,
-        completion.request.id,
-        completion.result,
-    )
+    runtime
+        .permission_result(
+            completion.request.client,
+            completion.request.id,
+            completion.result,
+        )
+        .map(Some)
 }
 
 #[cfg(test)]

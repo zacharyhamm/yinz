@@ -2256,6 +2256,10 @@ fn run_server(
                         .session_configuration
                         .get_client_configuration(&client_id);
                     let default_mode = effective.options.default_mode.unwrap_or_default();
+                    let effective_keybinds = session_data
+                        .session_configuration
+                        .with_plugin_defaults(effective.clone())
+                        .keybinds;
                     let restored_mode = restored_update
                         .as_ref()
                         .map(|(_, mode)| *mode)
@@ -2267,7 +2271,11 @@ fn run_server(
                     // and load a plugin for it, which must find its attachment token.
                     session_data
                         .senders
-                        .send_to_plugin(PluginInstruction::ReserveClient(client_id))
+                        .send_to_plugin(PluginInstruction::ReserveClient(
+                            client_id,
+                            effective_keybinds,
+                            default_mode,
+                        ))
                         .context("reserving the attaching client in the plugins")
                         .non_fatal();
                     session_state

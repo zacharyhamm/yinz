@@ -1565,7 +1565,7 @@ fn background_subscription_updates_preserve_other_events_and_remove_unsubscribed
         .receiver::<PluginInstruction>()
         .try_iter()
         .filter_map(|(instruction, _)| match instruction {
-            PluginInstruction::PluginSubscribedToEvents(_, _, requested, Some(current), _) => {
+            PluginInstruction::PluginSubscribedToEvents(_, _, requested, Some(current), _, ..) => {
                 Some((requested, current))
             },
             _ => None,
@@ -1612,11 +1612,14 @@ fn shared_background_subscriptions_follow_the_client_after_detach() {
             receiver
                 .try_iter()
                 .filter_map(|(instruction, _)| match instruction {
-                    PluginInstruction::PluginSubscribedToEvents(id, client, _, Some(events), _)
-                        if id == plugin =>
-                    {
-                        Some((client, events))
-                    },
+                    PluginInstruction::PluginSubscribedToEvents(
+                        id,
+                        client,
+                        _,
+                        Some(events),
+                        _,
+                        ..,
+                    ) if id == plugin => Some((client, events)),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -8141,14 +8144,11 @@ fn sent_initial_keybinds(
     instructions: &channels::Receiver<(PluginInstruction, yinz_types::diagnostics::ErrorContext)>,
     plugin: PluginId,
     client: ClientId,
-    keybinds: &Keybinds,
+    generation: u64,
 ) -> bool {
-    let expected = Event::InitialKeybinds(keybinds.to_keybinds_vec());
     instructions.try_iter().any(|(instruction, _)| {
-        matches!(instruction, PluginInstruction::Update(events)
-        if events.iter().any(|(p, c, event)| {
-            *p == Some(plugin) && *c == Some(client) && *event == expected
-        }))
+        matches!(instruction, PluginInstruction::InitialKeybinds(p, c, g, _)
+            if (p, c, g) == (plugin, client, generation))
     })
 }
 
@@ -8185,13 +8185,30 @@ fn a_reconfigure_without_a_client_moves_the_session_wide_keybinds() {
     assert_eq!(context.default_mode, InputMode::Locked);
     let instructions = test.receiver::<PluginInstruction>();
     instructions.try_iter().for_each(drop);
+    test.load(context).unwrap();
+    let plugin = PluginId::new(1);
+    let (generation, instance) = {
+        let running = test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(plugin, Some(departed))
+            .unwrap();
+        let running = running.lock().unwrap();
+        assert_eq!(
+            running.env().actor_settings(),
+            (keybinds, InputMode::Locked)
+        );
+        (running.generation().unwrap(), running.instance_id)
+    };
     test.bridge
-        .send_initial_keybinds_to_plugin(PluginId::new(1), departed);
+        .send_initial_keybinds_to_plugin(plugin, departed, instance, true);
     assert!(sent_initial_keybinds(
         &instructions,
-        PluginId::new(1),
+        plugin,
         departed,
-        &keybinds
+        generation
     ));
 }
 
@@ -8235,7 +8252,12 @@ fn orphaned_instances_follow_reconfigures_under_their_owner_id() {
         instance.lock().unwrap().env().default_mode,
         InputMode::Locked
     );
-    assert!(sent_initial_keybinds(&instructions, plugin, cli, &keybinds));
+    assert!(sent_initial_keybinds(
+        &instructions,
+        plugin,
+        cli,
+        instance.lock().unwrap().generation().unwrap()
+    ));
     test.bridge.unload_plugin(plugin).unwrap();
 }
 
@@ -8328,7 +8350,7 @@ fn a_rekeyed_shared_plugin_takes_its_new_owners_keybinds() {
         &instructions,
         plugin,
         remaining,
-        &keybinds
+        instance.lock().unwrap().generation().unwrap()
     ));
     assert!(!test
         .bridge
@@ -8336,6 +8358,8 @@ fn a_rekeyed_shared_plugin_takes_its_new_owners_keybinds() {
         .lock()
         .unwrap()
         .client_configurations
+        .lock()
+        .unwrap()
         .contains_key(&departing));
     test.bridge.unload_plugin(plugin).unwrap();
 }
@@ -8653,7 +8677,7 @@ fn a_retired_instances_late_background_subscription_is_not_forwarded() {
         .receiver::<PluginInstruction>()
         .try_iter()
         .find_map(|(instruction, _)| match instruction {
-            PluginInstruction::PluginSubscribedToEvents(id, _, _, Some(events), instance)
+            PluginInstruction::PluginSubscribedToEvents(id, _, _, Some(events), instance, ..)
                 if id == plugin =>
             {
                 Some((events, instance))
@@ -11260,7 +11284,7 @@ fn check_configuration(pane: bool, escapes: usize, owned_steel: bool) {
         .try_iter()
         .map(|(i, _)| i)
         .collect();
-    assert!(instructions.iter().any(|i| matches!(i, PluginInstruction::PluginSubscribedToEvents(plugin, owner, events, _, token)
+    assert!(instructions.iter().any(|i| matches!(i, PluginInstruction::PluginSubscribedToEvents(plugin, owner, events, _, token, ..)
         if (*plugin,*owner,*token)==(id,client,instance) && events.contains(&EventType::CustomMessage))));
     let generation = instructions
         .iter()
@@ -12306,7 +12330,6 @@ fn manifest_reset_updates_subscribed_plugins_and_future_loads() {
         .update_keybinds(client, Some(keys.clone()))
         .unwrap();
     test.settle(plugin);
-    assert!(sent_initial_keybinds(&instructions, plugin, client, &keys));
     let instance = test
         .bridge
         .plugin_map
@@ -12315,8 +12338,391 @@ fn manifest_reset_updates_subscribed_plugins_and_future_loads() {
         .get_running_plugin(plugin, Some(client))
         .unwrap();
     assert_eq!(instance.lock().unwrap().env().keybinds, keys);
+    assert!(sent_initial_keybinds(
+        &instructions,
+        plugin,
+        client,
+        instance.lock().unwrap().generation().unwrap()
+    ));
     let next = test.context(2, client.get(), "(void)");
     assert_eq!(next.keybinds, keys);
     assert_eq!(next.default_mode, InputMode::Locked);
     test.bridge.unload_plugin(plugin).unwrap();
+}
+
+#[test]
+fn shared_builtin_clients_keep_actor_settings() {
+    let mut test = TestBridge::new();
+    let id = PluginId::new(1);
+    let (owner, peer) = (ClientId::new(1), ClientId::new(2));
+    test.connect(&[owner, peer]);
+    for (client, key, mode) in [
+        (owner, 'a', InputMode::Locked),
+        (peer, 'b', InputMode::Pane),
+    ] {
+        test.bridge
+            .reconfigure(
+                client,
+                Some(keybinds_binding(key)),
+                Some(mode),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let mut context = test.context(
+        1,
+        owner.get(),
+        r#"
+        (yinz-declare-pane)
+        (define payload "")
+        (define (load _) (yinz-command (hash "Subscribe" '("ModeUpdate"))))
+        (define (update event)
+          (let ((mode (hash-ref event "ModeUpdate")))
+            (unless (equal? (hash-ref mode "base_mode") "Tab") (error "explicit base mode lost"))
+            (unless (pair? (hash-ref mode "keybinds")) (error "missing keybindings"))
+            (set! payload "peer-mode")
+            (yinz-command (hash "RunAction"
+              (list (hash "SwitchModeForAllClients" (hash "input_mode" "Normal")) (hash))))
+            #t))
+        (define (render rows cols) payload)
+    "#,
+    );
+    context
+        .plugin_config
+        .initial_userspace_configuration
+        .insert("shared", "true");
+    test.load(context).unwrap();
+    test.bridge.shared_plugin_ids.insert(id);
+    let running = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(owner))
+        .unwrap();
+    running.lock().unwrap().env_mut().set_permissions(
+        [
+            PermissionType::RunActionsAsUser,
+            PermissionType::ReadApplicationState,
+        ]
+        .into(),
+    );
+    let screen = test.receiver::<ScreenInstruction>();
+    let (shutdown, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+    test.bridge
+        .update_plugins(
+            vec![(
+                Some(id),
+                Some(peer),
+                Event::ModeUpdate(yinz_types::data::ModeInfo {
+                    base_mode: Some(InputMode::Tab),
+                    ..Default::default()
+                }),
+            )],
+            shutdown,
+        )
+        .unwrap();
+    let deadline = Instant::now() + rv::default_timeout();
+    let mut routed = false;
+    let mut rendered = false;
+    while !routed || !rendered {
+        let (instruction, _) = screen
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        match instruction {
+            ScreenInstruction::ChangeModeForAllClients(
+                InputMode::Normal,
+                Some(InputMode::Pane),
+                _,
+            ) => routed = true,
+            ScreenInstruction::PluginBytes(assets)
+                if assets
+                    .iter()
+                    .any(|asset| asset.client_id == peer && asset.bytes == b"peer-mode") =>
+            {
+                rendered = true
+            },
+            _ => {},
+        }
+    }
+    test.settle(id);
+    assert_eq!(running.lock().unwrap().env().client_id, owner);
+    let session = test.bridge.senders.session.clone();
+    session.register_attachment(owner);
+    session.register_attachment(peer);
+    let release = test.hold_executor(id);
+    let (shutdown, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+    test.bridge
+        .update_plugins(
+            vec![(
+                Some(id),
+                Some(peer),
+                Event::ModeUpdate(yinz_types::data::ModeInfo {
+                    base_mode: Some(InputMode::Normal),
+                    ..Default::default()
+                }),
+            )],
+            shutdown,
+        )
+        .unwrap();
+    session.retire_attachment(peer);
+    release.send(()).unwrap();
+    test.settle(id);
+    assert!(
+        !running.lock().unwrap().is_unavailable(),
+        "expired ModeUpdate entered the guest"
+    );
+    session.register_attachment(peer);
+    test.bridge.remove_client(owner);
+    test.settle(id);
+    assert_eq!(
+        running.lock().unwrap().env().actor_settings(),
+        (keybinds_binding('b'), InputMode::Pane)
+    );
+}
+
+#[test]
+fn shared_initial_keybinds_replay_respects_lifetimes() {
+    let mut test = TestBridge::new();
+    let id = PluginId::new(1);
+    let owner = ClientId::new(1);
+    let peer = ClientId::for_attachment(
+        2,
+        yinz_types::render_negotiation::AttachmentGeneration([1; 16]),
+    );
+    let replacement = ClientId::for_attachment(
+        2,
+        yinz_types::render_negotiation::AttachmentGeneration([2; 16]),
+    );
+    let session = test.bridge.senders.session.clone();
+    session.register_attachment(owner);
+    session.register_attachment(peer);
+    test.connect(&[owner, peer]);
+    let mut context = test.context(
+        1,
+        owner.get(),
+        r#"
+        (yinz-declare-pane)
+        (define (load _) (yinz-command (hash "Subscribe" '("InitialKeybinds"))))
+        (define (update _)
+          (yinz-command (hash "ShowCursor" '(1 1)))
+          #f)
+        (define (render _ __) "")
+    "#,
+    );
+    context
+        .plugin_config
+        .initial_userspace_configuration
+        .insert("shared", "true");
+    test.load(context).unwrap();
+    test.bridge.shared_plugin_ids.insert(id);
+    let running = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(owner))
+        .unwrap();
+    let generation = running.lock().unwrap().generation().unwrap();
+    let instance = running.lock().unwrap().instance_id;
+    let instructions = test.receiver::<PluginInstruction>();
+    instructions.try_iter().for_each(drop);
+    test.bridge
+        .send_initial_keybinds_to_plugin(id, owner, instance, false);
+    let requests: Vec<_> = instructions
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            PluginInstruction::InitialKeybinds(p, client, g, false)
+                if p == id && g == generation =>
+            {
+                Some(client)
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests, [owner, peer]);
+
+    let screen = test.receiver::<ScreenInstruction>();
+    let cursors = || {
+        screen
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                ScreenInstruction::ShowPluginCursor(plugin, client, _) if plugin == id => {
+                    Some(client)
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (shutdown, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+    let release = test.hold_executor(id);
+    test.bridge
+        .deliver_initial_keybinds(id, peer, generation, false, shutdown.clone());
+    session.retire_attachment(peer);
+    session.register_attachment(replacement);
+    test.connect(&[owner, replacement]);
+    test.bridge
+        .deliver_initial_keybinds(id, replacement, generation, false, shutdown.clone());
+    release.send(()).unwrap();
+    test.settle(id);
+    assert_eq!(cursors(), [replacement]);
+
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.bridge
+        .deliver_initial_keybinds(id, owner, generation, false, shutdown.clone());
+    test.bridge
+        .send_initial_keybinds_to_plugin(id, owner, instance, false);
+    assert!(!instructions
+        .try_iter()
+        .any(|(instruction, _)| matches!(instruction, PluginInstruction::InitialKeybinds(..))));
+    test.finish_reload(id);
+    let current = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(owner))
+        .unwrap();
+    let current_generation = current.lock().unwrap().generation().unwrap();
+    assert_ne!(current_generation, generation);
+    test.bridge
+        .deliver_initial_keybinds(id, owner, current_generation, false, shutdown);
+    test.settle(id);
+    assert_eq!(cursors(), [owner]);
+}
+
+#[test]
+fn shared_reload_reselects_detached_owner_before_load() {
+    let mut test = TestBridge::new();
+    let id = PluginId::new(1);
+    let (owner, peer) = (ClientId::new(1), ClientId::new(2));
+    let session = test.bridge.senders.session.clone();
+    session.register_attachment(owner);
+    session.register_attachment(peer);
+    test.connect(&[owner, peer]);
+    let mut context = test.context(
+        1,
+        owner.get(),
+        r#"
+        (define (load config)
+          (unless (equal? (hash-ref config "label") "startup") (error "lost startup config"))
+          (yinz-command (hash "Subscribe" '("InitialKeybinds"))))
+    "#,
+    );
+    context
+        .plugin_config
+        .initial_userspace_configuration
+        .insert("shared", "true");
+    context
+        .plugin_config
+        .initial_userspace_configuration
+        .insert("label", "startup");
+    test.load(context).unwrap();
+    test.bridge.shared_plugin_ids.insert(id);
+    let previous = test.instance_id(id, owner);
+    let release = test.hold_executor(id);
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    session.retire_attachment(owner);
+    test.bridge.remove_client(owner);
+    test.bridge
+        .reconfigure(
+            peer,
+            Some(keybinds_binding('b')),
+            Some(InputMode::Pane),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    release.send(()).unwrap();
+    test.finish_reload(id);
+    assert_ne!(test.instance_id(id, peer), previous);
+    let running = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(peer))
+        .unwrap();
+    assert_eq!(
+        running.lock().unwrap().env().actor_settings(),
+        (keybinds_binding('b'), InputMode::Pane)
+    );
+    assert_eq!(test.bridge.all_plugin_ids(), [(id, peer)]);
+
+    session.retire_attachment(peer);
+    test.bridge.remove_client(peer);
+    test.bridge
+        .reconfigure(
+            ClientId::NONE,
+            Some(keybinds_binding('d')),
+            Some(InputMode::Locked),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+    assert_eq!(test.bridge.all_plugin_ids(), [(id, peer)]);
+    let fallback = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, Some(peer))
+        .unwrap();
+    assert_eq!(
+        fallback.lock().unwrap().env().actor_settings(),
+        (keybinds_binding('d'), InputMode::Locked)
+    );
+
+    // Hold a replacement after Ready and declaration checking but before its map registration.
+    session.register_attachment(owner);
+    session.register_attachment(peer);
+    test.connect(&[owner, peer]);
+    test.bridge
+        .reserve_client_with_settings(peer, keybinds_binding('b'), InputMode::Pane);
+    let mut context = test.context(2, owner.get(), SUBSCRIBES_TO_INITIAL_KEYBINDS);
+    context
+        .plugin_config
+        .initial_userspace_configuration
+        .insert("shared", "true");
+    let (entered, observing) = std::sync::mpsc::sync_channel(1);
+    let (release, barrier) = std::sync::mpsc::sync_channel(1);
+    let (completed, loaded) = std::sync::mpsc::sync_channel(1);
+    let replacement = context.plugin_id;
+    test.bridge
+        .plugin_executor
+        .execute_for_plugin(replacement, move |senders, map, clients| {
+            let mut loader = PluginLoader::new(context, senders, map, clients);
+            loader.before_register = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                barrier
+                    .recv_timeout(yinz_test_support::default_timeout())
+                    .unwrap();
+            }));
+            completed.send(loader.start_replacement()).unwrap();
+        });
+    observing.recv_timeout(rv::default_timeout()).unwrap();
+    session.retire_attachment(owner);
+    release.send(()).unwrap();
+    let (actor, result) = loaded.recv_timeout(rv::default_timeout()).unwrap();
+    result.unwrap();
+    assert_eq!(actor, peer);
+    let received = test.receiver::<PluginInstruction>();
+    let load_actors: Vec<_> = received
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            PluginInstruction::PluginSubscribedToEvents(plugin, actor, _, _, _, _)
+                if plugin == replacement =>
+            {
+                Some(actor)
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(load_actors, [peer]);
 }

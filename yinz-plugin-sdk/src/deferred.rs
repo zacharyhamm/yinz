@@ -1057,7 +1057,13 @@ impl Tasks {
         }
     }
     pub fn retire(&mut self, actor: &Actor) {
-        let mut ids = vec![];
+        let mut ids: Vec<_> = self
+            .live
+            .iter()
+            .filter_map(|(id, task)| {
+                (task.actor == *actor && task.wait == Wait::Permission).then_some(*id)
+            })
+            .collect();
         self.frames.retain(|key, history| {
             if !key.belongs(actor) {
                 return true;

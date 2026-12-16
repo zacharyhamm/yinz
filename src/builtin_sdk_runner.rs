@@ -16,7 +16,9 @@ pub(crate) fn factory(identity: &OsStr) -> Option<Runner> {
 // Factories must construct inert plugins until the SDK claims the protocol pipes.
 static RUNNERS: &[(&str, Runner)] = &[
     #[cfg(feature = "builtin-sdk-fixture")]
-    ("test-fixture", fixture::run),
+    ("test-fixture", fixture::run::<false>),
+    #[cfg(feature = "builtin-sdk-fixture")]
+    ("test-fixture-conditional", fixture::run::<true>),
 ];
 
 pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {

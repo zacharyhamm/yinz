@@ -46,7 +46,7 @@ fn builtin_sdk_runner_default_cli() -> Result<()> {
             ARITY,
         );
     }
-    for tag in [FIXTURE, "test-fixture-unknown"] {
+    for tag in [FIXTURE, "test-fixture-unknown", "test-fixture-conditional"] {
         assert!(yinz_builtins::lookup(tag).is_none());
         let run =
             yinz_runtime::plugin_location::run_plugin_from_url(&format!("yinz:{tag}")).unwrap();
@@ -68,6 +68,7 @@ fn builtin_sdk_runner_default_cli() -> Result<()> {
     for identity in [
         OsStr::new("unknown"),
         OsStr::new("./test-fixture"),
+        OsStr::new("test-fixture-conditional"),
         OsStr::new("strider"),
         OsStr::new("repl"),
         OsStr::new(FIXTURE),

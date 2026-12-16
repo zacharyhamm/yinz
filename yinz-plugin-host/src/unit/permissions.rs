@@ -173,6 +173,7 @@ fn stopped_workers_keep_their_inflight_answer_and_disposal_clears_the_fifo() {
         permissions: vec![PermissionType::RunCommands],
         id: "1".into(),
         reservation: None,
+        detached_owner: false,
     };
     let mut permissions = Permissions::default();
     permissions.enqueue(request(2)).unwrap();
@@ -213,6 +214,7 @@ fn cancellation_leaves_answered_permissions_queued_for_ticks_and_events() {
         permissions: vec![PermissionType::RunCommands],
         id: "first".into(),
         reservation: None,
+        detached_owner: false,
     };
     let second = Request {
         id: "second".into(),

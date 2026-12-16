@@ -67,9 +67,9 @@ impl RunnerRegistry {
         if let RunPluginLocation::Yinz(tag) = &config.location {
             let builtin = lookup(tag.as_str()).with_context(|| format!("unknown builtin {tag}"))?;
             return Ok(match builtin.destination {
-                Destination::Sdk { pane } => Some(Arc::new(crate::builtin_sdk::Sdk {
+                Destination::Sdk => Some(Arc::new(crate::builtin_sdk::Sdk {
                     tag: builtin.tag,
-                    pane,
+                    pane: crate::builtin_sdk::pane_declaration(builtin.pane),
                 })),
                 Destination::Steel | Destination::Repl => None,
             });

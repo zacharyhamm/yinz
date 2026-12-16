@@ -320,6 +320,8 @@ impl LoadingContext {
                 plugin_map.pending_configuration(&plugin_bridge.plugin_map, client_id);
             plugin_map
                 .client_configurations
+                .lock()
+                .unwrap()
                 .entry(client_id)
                 .or_insert_with(|| (configuration_version, configuration.clone()));
             let previous = plugin_map.reload_metadata(plugin_id);
@@ -1440,15 +1442,16 @@ impl PluginBridge {
             // A replacement must opt in again, including when BeforeClose resubscribed.
             let _ =
                 senders.send_to_screen(ScreenInstruction::UnsubscribePaneOutput(plugin_id, None));
-            let loaded = loading_context.and_then(|loading_context| {
-                PluginLoader::new(
+            let (loading_client, loaded) = match loading_context {
+                Ok(loading_context) => PluginLoader::new(
                     loading_context,
                     senders.clone(),
                     plugin_map.clone(),
                     connected_clients.clone(),
                 )
-                .start_plugin()
-            });
+                .start_replacement(),
+                Err(error) => (first_client_id, Err(error)),
+            };
             let mut plugin_map = plugin_map.lock().unwrap();
             if !plugin_map.load_is_current(plugin_id, &cancel) {
                 return;
@@ -1485,7 +1488,7 @@ impl PluginBridge {
                     Some(load_id),
                     plugin_id,
                     e,
-                    Some(first_client_id),
+                    Some(loading_client),
                 ),
             }
             let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
@@ -1571,6 +1574,22 @@ impl PluginBridge {
         }
         result
     }
+    pub(crate) fn reserve_client_with_settings(
+        &mut self,
+        client: ClientId,
+        keybinds: Keybinds,
+        mode: InputMode,
+    ) {
+        self.reserve_client(client);
+        self.keybinds.insert(client, keybinds);
+        self.base_modes.insert(client, mode);
+        let map = self.plugin_map.lock().unwrap();
+        map.client_configurations.lock().unwrap().insert(
+            client,
+            (map.configuration_version, self.plugin_configuration(client)),
+        );
+    }
+
     pub fn add_client(&mut self, client_id: ClientId) -> Result<()> {
         if !self.senders.session.owns_attachment(client_id) {
             return Ok(());
@@ -1608,13 +1627,15 @@ impl PluginBridge {
         self.base_modes
             .entry(client_id)
             .or_insert(self.default_mode);
-        self.connected_clients.lock().unwrap().push(client_id);
         {
-            let mut map = self.plugin_map.lock().unwrap();
+            let map = self.plugin_map.lock().unwrap();
             let version = map.configuration_version;
             map.client_configurations
+                .lock()
+                .unwrap()
                 .insert(client_id, (version, self.plugin_configuration(client_id)));
         }
+        self.connected_clients.lock().unwrap().push(client_id);
         let mut new_plugins = HashSet::new();
         log::info!(
             "attach trace: PluginBridge::add_client client_id={client_id} waiting for plugin_map lock"
@@ -1629,7 +1650,7 @@ impl PluginBridge {
             if self.plugin_is_shared(&plugin_id) {
                 // a shared plugin has one instance for the whole session - we don't load another
                 // one for this client, we just make sure it's owned by a connected client
-                self.rekey_shared_plugin_if_owner_gone(plugin_id, client_id);
+                self.rekey_shared_plugin_if_owner_gone(plugin_id, client_id, true);
                 continue;
             }
             new_plugins.insert(plugin_id);
@@ -1909,7 +1930,7 @@ impl PluginBridge {
         }
         if let Some(new_owner) = self.get_first_client_id() {
             for plugin_id in self.shared_plugin_ids.clone() {
-                self.rekey_shared_plugin_if_owner_gone(plugin_id, new_owner);
+                self.rekey_shared_plugin_if_owner_gone(plugin_id, new_owner, false);
             }
         }
 
@@ -2255,14 +2276,15 @@ pub fn handle_plugin_crash(
 
 pub fn apply_before_close_event_to_plugin(
     plugin_id: PluginId,
-    _client_id: ClientId,
+    client_id: ClientId,
     running_plugin: &mut RunningPlugin,
     senders: ThreadSenders,
 ) -> Result<()> {
     let err_context = || format!("Failed to apply event to plugin {plugin_id}");
-    let _should_render = running_plugin
-        .update(&Event::BeforeClose)
-        .with_context(err_context)?;
+    let previous = std::mem::replace(&mut running_plugin.env_mut().client_id, client_id);
+    let result = running_plugin.update(&Event::BeforeClose);
+    running_plugin.env_mut().client_id = previous;
+    result.with_context(err_context)?;
     report_pipe_changes(running_plugin, HashMap::new(), None, &senders);
     Ok(())
 }
