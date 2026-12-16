@@ -481,6 +481,90 @@ fn preset_rebind_equal_leaders_keep_their_shape_after_refresh() {
 }
 
 #[test]
+fn preset_rebind_default_primary_uses_cross_mode_evidence() {
+    let source = generate(Preset::Default, &[Super].into(), &[Alt].into());
+    let mut config = Config::from_kdl(&source, None).unwrap();
+    let mut draft = RebindDraft::default();
+    config
+        .keybinds
+        .get_input_mode_mut(&Locked)
+        .insert(key("Ctrl g"), vec![switch(Normal)]);
+    refresh(&mut draft, &config, Normal);
+    assert_eq!(draft.primary(), Some(&[Super].into()));
+    draft.toggle_modifier(ModifierField::Primary, KeyModifier::Shift);
+    replay(&draft, &mut config.keybinds);
+    assert_binding(&config.keybinds, Locked, "Ctrl g", Some(switch(Normal)));
+    for (mode, target) in [(Normal, Locked), (Locked, Normal)] {
+        assert_binding(&config.keybinds, mode, "Super g", None);
+        assert_binding(
+            &config.keybinds,
+            mode,
+            "Super Shift g",
+            Some(switch(target)),
+        );
+    }
+
+    let mut config = Config::from_kdl(&source, None).unwrap();
+    config
+        .keybinds
+        .get_input_mode_mut(&Locked)
+        .insert(key("Super g"), vec![switch(Normal), Action::NoOp]);
+    let mut draft = RebindDraft::default();
+    refresh(&mut draft, &config, Normal);
+    assert_eq!(draft.primary(), None);
+    draft.toggle_modifier(ModifierField::Primary, Ctrl);
+    assert!(matches!(
+        edits(&draft, &config.keybinds),
+        Err(Conflict::Binding {
+            reason: BindingConflict::MissingPrimaryAnchor,
+            ..
+        })
+    ));
+    assert!(draft.is_dirty());
+    assert_binding(&config.keybinds, Normal, "Super q", Some(Action::Quit));
+    assert_binding(&config.keybinds, Normal, "Ctrl q", None);
+}
+
+#[test]
+fn preset_rebind_ordinary_primary_keeps_independent_resize_and_move_aliases() {
+    let mut config = parsed_preset(Preset::Default, &[Alt]);
+    for (alias, target) in [("Ctrl r", Resize), ("Ctrl m", Move)] {
+        config
+            .keybinds
+            .get_input_mode_mut(&Normal)
+            .insert(key(alias), vec![switch(target)]);
+    }
+    let mut draft = RebindDraft::default();
+    refresh(&mut draft, &config, Normal);
+    draft.toggle_modifier(ModifierField::Primary, Ctrl);
+    draft.toggle_modifier(ModifierField::Primary, Super);
+    replay(&draft, &mut config.keybinds);
+    for (ordinary, alternate, mode) in [("n", "r", Resize), ("h", "m", Move)] {
+        assert_binding(
+            &config.keybinds,
+            Normal,
+            &format!("Ctrl {alternate}"),
+            Some(switch(mode)),
+        );
+        assert_binding(
+            &config.keybinds,
+            Normal,
+            &format!("Super {alternate}"),
+            None,
+        );
+        for (source, target) in [(Normal, mode), (mode, Normal)] {
+            assert_binding(&config.keybinds, source, &format!("Ctrl {ordinary}"), None);
+            assert_binding(
+                &config.keybinds,
+                source,
+                &format!("Super {ordinary}"),
+                Some(switch(target)),
+            );
+        }
+    }
+}
+
+#[test]
 fn preset_rebind_choose_complete_toggle_and_preserve_independent_exits() {
     let mut config = parsed_preset(Preset::UnlockFirst, &[Alt]);
     for bindings in config.keybinds.0.values_mut() {
@@ -537,6 +621,52 @@ fn preset_rebind_choose_complete_toggle_and_preserve_independent_exits() {
         assert_binding(&config.keybinds, Normal, "Enter", Some(switch(Locked)));
         assert_binding(&config.keybinds, Normal, "Esc", Some(switch(Locked)));
         previous = next;
+    }
+}
+
+#[test]
+fn preset_rebind_ordinary_toggle_conflicts_and_modified_capture_recovery() {
+    let mut config = parsed_preset(Preset::UnlockFirst, &[Alt]);
+    config
+        .keybinds
+        .get_input_mode_mut(&Normal)
+        .insert(key("F12"), vec![switch(Locked)]);
+    let mut draft = RebindDraft::default();
+    refresh(&mut draft, &config, Locked);
+    draft.begin_capture();
+    assert_eq!(draft.key(key("F12")), Some(Intent::Captured));
+    assert_conflict(
+        edits(&draft, &config.keybinds),
+        Normal,
+        "F12",
+        BindingConflict::AlreadyBound,
+    );
+    assert!(draft.is_dirty());
+
+    config
+        .keybinds
+        .get_input_mode_mut(&Pane)
+        .remove(&key("Ctrl g"));
+    refresh(&mut draft, &config, Locked);
+    draft.begin_capture();
+    assert_eq!(draft.key(key("Super Enter")), Some(Intent::Captured));
+    assert_conflict(
+        edits(&draft, &config.keybinds),
+        Pane,
+        "Ctrl g",
+        BindingConflict::ModifiedExitNeedsCompleteToggle,
+    );
+    assert!(draft.is_dirty());
+    for chord in ["F11", "Super F12"] {
+        draft.begin_capture();
+        assert_eq!(draft.key(key(chord)), Some(Intent::Captured));
+        replay(&draft, &mut config.keybinds);
+        assert_binding(&config.keybinds, Normal, "F12", Some(switch(Locked)));
+        assert_binding(&config.keybinds, Pane, chord, None);
+        assert_binding(&config.keybinds, Normal, chord, Some(switch(Locked)));
+        assert_binding(&config.keybinds, Locked, chord, Some(switch(Normal)));
+        refresh(&mut draft, &config, Locked);
+        assert!(!draft.is_dirty());
     }
 }
 
@@ -649,7 +779,77 @@ fn preset_rebind_missing_base_anchor_blocks_moving_a_partial_secondary_family() 
 }
 
 #[test]
-fn preset_rebind_repeated_secondary_move_preserves_an_identical_destination() {
+fn preset_rebind_global_unbinds_block_moving_a_partial_secondary_family() {
+    let source = generate(Preset::Default, &[Ctrl].into(), &[Alt].into());
+    let source = source.replace(
+        "keybinds clear-defaults=true {",
+        "keybinds clear-defaults=true {\n    unbind \"Alt n\" \"Alt u\"",
+    );
+    let config = Config::from_kdl(&source, None).unwrap();
+    assert_binding(&config.keybinds, Normal, "Alt n", None);
+    assert_binding(&config.keybinds, RenamePane, "Alt u", None);
+    assert_binding(
+        &config.keybinds,
+        Normal,
+        "Alt a",
+        Some(Action::ActivateLastNotification),
+    );
+    assert_binding(
+        &config.keybinds,
+        Normal,
+        "Alt f",
+        Some(Action::ToggleFloatingPanes),
+    );
+    let mut draft = RebindDraft::default();
+    refresh(&mut draft, &config, Normal);
+    assert_eq!(draft.secondary(), None);
+    draft.toggle_modifier(ModifierField::Secondary, Super);
+    assert!(
+        matches!(edits(&draft, &config.keybinds), Err(Conflict::Binding {
+        mode: Normal, key: survivor, reason: BindingConflict::MissingSecondaryAnchor,
+    }) if survivor.key_modifiers == [Alt].into()
+        && config.keybinds.get_actions_for_key_in_mode(&Normal, &survivor).is_some())
+    );
+    assert!(draft.is_dirty());
+}
+
+#[test]
+fn preset_rebind_secondary_clear_leaves_independent_new_pane_and_finishes() {
+    let mut config = parsed_preset(Preset::Default, &[Alt]);
+    config
+        .keybinds
+        .get_input_mode_mut(&Normal)
+        .insert(key("Super n"), vec![NEW_PANE]);
+    let mut draft = RebindDraft::default();
+    refresh(&mut draft, &config, Normal);
+    draft.toggle_modifier(ModifierField::Secondary, Alt);
+    refresh(&mut draft, &config, Normal);
+    assert!(draft.is_dirty());
+    let mut without_anchor = config.clone();
+    without_anchor
+        .keybinds
+        .get_input_mode_mut(&Normal)
+        .remove(&key("Alt n"));
+    refresh(&mut draft, &without_anchor, Normal);
+    assert!(draft.is_dirty());
+    assert!(edits(&draft, &without_anchor.keybinds)
+        .unwrap()
+        .keys_to_unbind
+        .contains(&(Normal, key("Alt a"))));
+    refresh(&mut draft, &config, Normal);
+    replay(&draft, &mut config.keybinds);
+    for _ in 0..2 {
+        refresh(&mut draft, &config, Normal);
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.secondary(), None);
+        assert_eq!(edits(&draft, &config.keybinds), Ok(BindingEdits::default()));
+    }
+    assert_secondary(&config.keybinds, Preset::Default, "Alt", None);
+    assert_binding(&config.keybinds, Normal, "Super n", Some(NEW_PANE));
+}
+
+#[test]
+fn preset_rebind_repeated_secondary_move_rejects_an_identical_destination() {
     use KeyModifier::Shift;
 
     let mut config = parsed_preset(Preset::Default, &[Alt]);
@@ -661,16 +861,20 @@ fn preset_rebind_repeated_secondary_move_preserves_an_identical_destination() {
     refresh(&mut draft, &config, Normal);
     draft.toggle_modifier(ModifierField::Secondary, Alt);
     draft.toggle_modifier(ModifierField::Secondary, Super);
-    let first = edits(&draft, &config.keybinds).unwrap();
-    assert!(first
-        .keys_to_rebind
-        .iter()
-        .all(|(mode, chord, _)| *mode != Normal || *chord != key("Super f")));
+    assert_conflict(
+        edits(&draft, &config.keybinds),
+        Normal,
+        "Super f",
+        BindingConflict::AlreadyBound,
+    );
+    assert!(draft.is_dirty());
+    draft.toggle_modifier(ModifierField::Secondary, Shift);
     replay(&draft, &mut config.keybinds);
     refresh(&mut draft, &config, Normal);
     assert!(!draft.is_dirty());
-    // Shift by itself is occupied by the preset's Resize and Pane bindings.
-    draft.toggle_modifier(ModifierField::Secondary, Shift);
+    let mut draft = RebindDraft::default();
+    refresh(&mut draft, &config, Normal);
+    draft.toggle_modifier(ModifierField::Secondary, Alt);
     replay(&draft, &mut config.keybinds);
     assert_binding(&config.keybinds, Normal, "Alt f", None);
     assert_binding(
@@ -679,13 +883,20 @@ fn preset_rebind_repeated_secondary_move_preserves_an_identical_destination() {
         "Super f",
         Some(Action::ToggleFloatingPanes),
     );
-    assert_binding(&config.keybinds, Pane, "Super f", None);
+    for mode in [Normal, Pane] {
+        assert_binding(&config.keybinds, mode, "Super Shift f", None);
+        assert_binding(
+            &config.keybinds,
+            mode,
+            "Alt Super Shift f",
+            Some(Action::ToggleFloatingPanes),
+        );
+    }
+    assert_binding(&config.keybinds, Normal, "Super n", None);
     assert_binding(
         &config.keybinds,
-        Pane,
-        "Super Shift f",
-        Some(Action::ToggleFloatingPanes),
+        Normal,
+        "Alt Super Shift n",
+        Some(NEW_PANE),
     );
-    assert_binding(&config.keybinds, Normal, "Super n", None);
-    assert_binding(&config.keybinds, Normal, "Super Shift n", Some(NEW_PANE));
 }

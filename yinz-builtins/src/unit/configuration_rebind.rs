@@ -220,15 +220,14 @@ fn occupied_destinations_require_exact_actions_and_authority() {
     );
     assert!(draft.is_dirty());
     draft.refresh(&fixture(vec![Action::ToggleFloatingPanes]));
-    let edits = plan(&draft).unwrap();
     assert_eq!(
-        edits.keys_to_unbind,
-        [(Normal, key("Alt f")), (Normal, key("Alt n"))]
+        plan(&draft),
+        Err(binding_conflict(
+            (Normal, key("Super f")),
+            BindingConflict::AlreadyBound
+        ))
     );
-    assert_eq!(
-        edits.keys_to_rebind,
-        [(Normal, key("Super n"), vec![NEW_PANE])]
-    );
+    assert!(draft.is_dirty());
 }
 
 #[test]
@@ -256,14 +255,11 @@ fn competing_families_conflict_and_identical_proposals_collapse() {
         ))
     );
 
-    let mut changes = Changes {
-        bindings: &BTreeMap::new(),
-        removals: BTreeSet::new(),
-        destinations: BTreeMap::new(),
-    };
+    let bindings = BTreeMap::new();
+    let mut changes = Changes::new(&bindings);
     for chord in ["Super N", "Super Shift n"] {
         changes
-            .move_binding(Normal, None, Some(canonical(key(chord))), NEW_PANE)
+            .move_binding(Normal, None, Some(canonical(key(chord))), NEW_PANE, true)
             .unwrap();
     }
     assert_eq!(
