@@ -1,4 +1,4 @@
-//! Installation of provider-owned hook files. Scheme modules and manifest JSON supply the hook content.
+//! Installation of hooks supplied by embedded OpenCode metadata, Scheme, or manifest JSON.
 use std::{
     io::Write,
     path::{Path, PathBuf},

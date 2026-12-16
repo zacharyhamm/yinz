@@ -93,35 +93,98 @@ fn hooks_provider_custom_source_installs_checks_and_removes_owned_hooks() {
 }
 
 #[test]
-fn hooks_provider_aliases_and_all_commands_use_selected_installed_source() {
+fn hooks_provider_builtin_aliases_and_explicit_installed_source_select_distinct_hooks() {
+    use std::fs;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let source = root.join("data/plugins/builtins/agent-opencode.scm");
-    provider(&source, "selected/hook", "fixture-hook selected source\n");
-    let path = root.join("config/selected/hook");
+    let selected = root.join("config/selected/hook");
+    let selected_content = "fixture-hook selected source\n";
+    let path = root.join("config/opencode/plugin/yinz.js");
+    let worker = root.join("worker");
+    yinz_test_support::write_warm_script(&worker, "touch \"$0.called\"; exit 1");
+    let run = |args: &[&str]| {
+        success(
+            hook_command(root, args)
+                .env("YINZ_COMPILATION_WORKER", &worker)
+                .output()
+                .unwrap(),
+        )
+    };
+    let embedded = yinz_runtime::builtins::opencode::provider().unwrap();
+    let binary = fs::canonicalize(env!("CARGO_BIN_EXE_yinz")).unwrap();
+    let content = yinz_agent_runtime::hook_files::render(
+        &embedded.hooks[0],
+        &binary,
+        yinz_server::pty_host::remote::broker::PANE_TOKEN_ENV,
+    )
+    .unwrap();
+    assert!(content.starts_with("// yinz-opencode-plugin v6 "));
+
+    assert!(!source.parent().unwrap().exists());
+    run(&["install", "--agent", "opencode"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    run(&["uninstall", "--agent", "opencode"]);
+    assert!(!path.exists());
+
+    provider(&source, "selected/hook", selected_content);
     for name in ["opencode", "OpenCode", "OPENCODE", "yinz:agent-opencode"] {
-        success(hooks(root, &["install", "--agent", name]));
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "fixture-hook selected source\n"
+        let dry = run(&["install", "--agent", name, "--dry-run"]);
+        assert!(
+            dry.contains("would write") && dry.contains(path.to_str().unwrap()),
+            "{dry}"
         );
-        assert!(success(hooks(root, &["status", "--agent", name])).contains("current"));
-        success(hooks(root, &["uninstall", "--agent", name]));
+        assert!(!path.exists());
+        run(&["install", "--agent", name]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        assert!(run(&["status", "--agent", name]).contains("opencode/plugin/yinz.js (current)"));
+        fs::write(&path, "// yinz-opencode-plugin v5\n").unwrap();
+        run(&["install", "--agent", name]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        assert_eq!(
+            fs::read(path.with_extension("js.bak")).unwrap(),
+            b"// yinz-opencode-plugin v5\n"
+        );
+        assert!(!selected.exists());
+        run(&["uninstall", "--agent", name]);
         assert!(!path.exists());
     }
+
+    run(&["install", "--agent", "opencode"]);
+    let source = source.to_str().unwrap();
+    let dry = success(hooks(root, &["install", "--agent", source, "--dry-run"]));
+    assert!(
+        dry.contains("would write") && dry.contains(selected.to_str().unwrap()),
+        "{dry}"
+    );
+    assert!(!selected.exists());
+    success(hooks(root, &["install", "--agent", source]));
+    assert_eq!(fs::read_to_string(&selected).unwrap(), selected_content);
+    assert!(
+        success(hooks(root, &["status", "--agent", source])).contains("selected/hook (current)")
+    );
+    success(hooks(root, &["uninstall", "--agent", source]));
+    assert!(!selected.exists());
+    assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    run(&["uninstall", "--agent", "opencode"]);
+
     for selection in [&[][..], &["--agent", "all"][..]] {
         let mut args = vec!["install"];
         args.extend(selection);
-        success(hooks(root, &args));
-        assert!(path.exists());
+        run(&args);
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
         args[0] = "status";
-        let output = success(hooks(root, &args));
-        assert!(output.contains("selected/hook (current)"), "{output}");
+        let output = run(&args);
+        assert!(
+            output.contains("opencode/plugin/yinz.js (current)"),
+            "{output}"
+        );
         assert_eq!(output.matches("pane:").count(), 1);
         args[0] = "uninstall";
-        success(hooks(root, &args));
+        run(&args);
         assert!(!path.exists());
     }
+    assert!(!root.join("worker.called").exists());
 }
 
 #[test]
@@ -145,17 +208,13 @@ fn hooks_provider_project_rejection_and_all_failure_isolation_are_preserved() {
         }
     }
     assert!(!root.join("config").exists());
-    provider(
-        &root.join("data/plugins/builtins/agent-opencode.scm"),
-        "fixture/hook",
-        "fixture-hook\n",
-    );
     std::fs::create_dir_all(root.join("claude")).unwrap();
     std::fs::write(root.join("claude/settings.json"), "invalid json").unwrap();
     let output = hooks(root, &["install", "--agent", "all"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Claude Code"));
-    assert!(root.join("config/fixture/hook").exists());
+    let opencode_hook = root.join("config/opencode/plugin/yinz.js");
+    assert!(opencode_hook.exists());
     assert!(root.join("codex/hooks.json").exists());
     assert!(root
         .join("pi/extensions")
@@ -166,7 +225,7 @@ fn hooks_provider_project_rejection_and_all_failure_isolation_are_preserved() {
         "invalid json"
     );
     // Native status reports malformed settings as text; provider ownership errors fail.
-    std::fs::write(root.join("config/fixture/hook"), "foreign hook").unwrap();
+    std::fs::write(opencode_hook, "foreign hook").unwrap();
     let output = hooks(root, &["status", "--agent", "all"]);
     assert!(!output.status.success());
     assert!(

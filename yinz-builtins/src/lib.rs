@@ -7,6 +7,7 @@ pub mod file_finder;
 
 pub mod configuration_drafts;
 pub mod configuration_presets;
+pub mod opencode;
 
 /// Private first argument for running a registered SDK builtin in a child.
 pub const BUILTIN_SDK_RUNNER_ARG: &str = "--builtin-sdk-runner";

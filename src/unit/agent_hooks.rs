@@ -702,9 +702,12 @@ fn opencode_plugin_reports_in_order_and_tracks_turn_text() {
 /// or a quote in it must not write a plugin opencode cannot parse.
 #[test]
 fn the_opencode_plugin_bakes_a_json_quoted_binary_path() {
-    let plugin = opencode_plugin(Path::new("/opt/my yinz/yinz"));
+    let plugin = opencode_plugin(Path::new(r#"/opt/my "yinz"/yinz"#));
     assert!(plugin.contains(&format!("yinz-opencode-plugin v{OPENCODE_PLUGIN_VERSION}")));
-    assert!(plugin.contains("\"/opt/my yinz/yinz\""), "{plugin}");
+    assert!(
+        plugin.contains(r#"const YINZ_BIN = "/opt/my \"yinz\"/yinz""#),
+        "{plugin}"
+    );
 }
 
 /// pi's wiring is one extension file in pi's own extension directory, and it is the

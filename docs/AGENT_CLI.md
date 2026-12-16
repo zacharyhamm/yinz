@@ -1392,13 +1392,15 @@ yinz hooks status --agent ./my-agent.scm
 yinz hooks uninstall --agent ./my-agent.scm
 ```
 
-OpenCode uses the bundled [Scheme provider](../yinz-steel-builtins/assets/plugins/agent-opencode.scm).
-Yinz loads it before other background plugins. Its hook adapter uses JavaScript inside OpenCode and owns event
-translation, parent-session filtering, and ordered reporting. Existing
-`yinz hooks install --agent opencode` commands still work. Older installed
-hook files remain accepted until reinstallation. OpenCode supports launch,
-detection, restart, and lifecycle waits. It does not advertise reliable prompt
-submission yet.
+Live sessions load the installed [OpenCode Scheme provider](../yinz-steel-builtins/assets/plugins/agent-opencode.scm)
+before other background plugins. Offline hook commands with `--agent opencode`
+or `--agent yinz:agent-opencode` use the descriptor and JavaScript embedded in
+the Yinz binary. To use a local Scheme descriptor for hooks, pass its file path
+as `--agent`, including the installed `agent-opencode.scm` path. The hook adapter
+runs in OpenCode and handles event translation, parent-session filtering, and
+ordered reporting. Older installed hook files remain accepted until
+reinstallation. OpenCode supports launch, detection, restart, and lifecycle
+waits. It does not advertise reliable prompt submission yet.
 
 ## Test an agent plugin
 

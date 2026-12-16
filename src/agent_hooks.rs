@@ -81,7 +81,7 @@ fn provider_location(agent: HookAgent) -> Option<&'static str> {
     }
 }
 
-/// Read manifest JSON directly or evaluate Scheme in a worker with no host authority.
+/// Select embedded OpenCode metadata, manifest JSON, or Scheme in a worker with no host authority.
 /// The CLI, after explicit install/uninstall, performs only the declared file operations.
 fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<()> {
     if matches!(
@@ -513,11 +513,7 @@ exit 0
 
 #[cfg(test)]
 fn opencode_plugin(yinz: &Path) -> String {
-    let data = tempfile::tempdir().expect("provider fixture directory");
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path())
-        .expect("install provider fixture");
-    let provider = yinz_server::inspect_agent_provider("yinz:agent-opencode", data.path())
-        .expect("builtin Scheme provider evaluates");
+    let provider = yinz_runtime::builtins::opencode::provider().expect("valid OpenCode provider");
     yinz_agent_runtime::hook_files::render(
         &provider.hooks[0],
         yinz,

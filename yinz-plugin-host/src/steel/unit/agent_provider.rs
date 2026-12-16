@@ -22,14 +22,11 @@ fn provider_metadata_does_not_run_load_or_grant_host_authority() {
 }
 
 #[test]
-fn builtin_provider_preserves_opencode_launch_and_hook_metadata() {
+fn embedded_opencode_provider_matches_the_scheme_descriptor() {
     let source = &yinz_steel_builtins::fixture_source("agent-opencode").unwrap();
-    let provider = inspect(Path::new("agent-opencode.scm"), source).unwrap();
-    assert_eq!(provider.kind, "opencode");
-    assert_eq!(provider.launch.prompt_args, ["--prompt", "{value}"]);
-    assert!(provider.input.is_none());
-    assert_eq!(provider.hooks[0].path, "opencode/plugin/yinz.js");
-    assert!(provider.hooks[0]
-        .content
-        .contains("JSON.stringify(toHookEvent(payload))"));
+    let scheme = inspect(Path::new("agent-opencode.scm"), source).unwrap();
+    assert_eq!(
+        yinz_runtime::builtins::opencode::provider().unwrap(),
+        scheme
+    );
 }

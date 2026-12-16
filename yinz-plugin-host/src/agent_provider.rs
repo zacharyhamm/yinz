@@ -1,4 +1,4 @@
-//! Offline provider discovery from manifest JSON or a supervised Scheme worker.
+//! Offline provider discovery from builtin OpenCode metadata, manifest JSON, or Scheme.
 use std::path::Path;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::provider::AgentProvider;
@@ -21,8 +21,11 @@ fn manifest_provider(path: &Path) -> Result<AgentProvider> {
     )
 }
 
-/// Read metadata from the same source entrypoint used by the live plugin host.
+/// Inspect embedded OpenCode metadata, manifest JSON, or Scheme in a supervised worker.
 pub fn inspect_agent_provider(location: &str, data_dir: &Path) -> Result<AgentProvider> {
+    if location == "yinz:agent-opencode" {
+        return yinz_runtime::builtins::opencode::provider();
+    }
     let _source_generation = if let Some(tag) = location.strip_prefix("yinz:") {
         let path = yinz_steel_builtins::builtin_path(data_dir, tag)?;
         yinz_steel_builtins::source_read_guard(&path)?

@@ -486,9 +486,13 @@ The historical filename remains unchanged for compatibility.
 Both are available before `load`, including in named workers and mocked plugins.
 File locations are canonical file URLs. Git locations retain their repository and resolved revision.
 Steel builtin locations resolve only to installed sources in `<data-dir>/plugins/builtins/`.
-Offline Scheme provider inspection uses the same installed entry.
 Root escapes, symlinks, special files,
 and unsupported extensions are rejected. These functions do not grant filesystem access.
+
+For offline hook commands, `yinz:agent-opencode` uses the descriptor embedded in
+the binary. Other Steel builtin selectors use their installed entries. Pass a
+Scheme file path to inspect that source explicitly. Live OpenCode registration
+uses the installed Scheme entry.
 
 `(yinz-key-name bare-key)` returns names such as `"PageDown"`, `"Esc"`, `"F1"`, or a Unicode character.
 Pass the `"bare_key"` field of a key event. Malformed keys are rejected.
