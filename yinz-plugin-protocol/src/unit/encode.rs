@@ -428,21 +428,25 @@ macro_rules! predicate_tests {
     };
 }
 
+// Eq and In exercise scalar and list Blobs at the limit in every layout.
+// DataFetch covers the other scalar operators at the limit.
 macro_rules! root_and_nested_tests {
-    ($module:ident, $check:ident, $kind:literal) => {
+    ($module:ident, $check:ident, $kind:literal $(, $name:ident, $nested:ident: $op:literal)* $(,)?) => {
         predicate_tests!($module, $check, $kind,
             eq: "Eq", false; eq_nested: "Eq", true;
-            ne: "Ne", false; ne_nested: "Ne", true;
-            gt: "Gt", false; gt_nested: "Gt", true;
-            gte: "Gte", false; gte_nested: "Gte", true;
-            lt: "Lt", false; lt_nested: "Lt", true;
-            lte: "Lte", false; lte_nested: "Lte", true;
             in_list: "In", false; in_list_nested: "In", true;
+            $($name: $op, false; $nested: $op, true;)*
         );
     }
 }
 
-root_and_nested_tests!(large_blob_fetch, request_predicate, "DataFetch");
+root_and_nested_tests!(large_blob_fetch, request_predicate, "DataFetch",
+    ne, ne_nested: "Ne",
+    gt, gt_nested: "Gt",
+    gte, gte_nested: "Gte",
+    lt, lt_nested: "Lt",
+    lte, lte_nested: "Lte",
+);
 root_and_nested_tests!(large_blob_count, request_predicate, "DataCount");
 root_and_nested_tests!(large_blob_watch, request_predicate, "DataWatch");
 root_and_nested_tests!(large_blob_delete, mutation_predicate, "Delete");
@@ -451,8 +455,7 @@ root_and_nested_tests!(large_blob_assert_rows, mutation_predicate, "AssertRows")
 macro_rules! update_predicate_tests {
     ($module:ident, $nested:literal) => {
         predicate_tests!($module, mutation_predicate, "Update",
-            eq: "Eq", $nested; ne: "Ne", $nested; gt: "Gt", $nested; gte: "Gte", $nested;
-            lt: "Lt", $nested; lte: "Lte", $nested; in_list: "In", $nested;
+            eq: "Eq", $nested; in_list: "In", $nested;
         );
     };
 }
