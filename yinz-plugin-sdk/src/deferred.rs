@@ -888,9 +888,10 @@ impl Host<'_> {
     /// Like [`Self::sleep`], with an outcome for an accepted wait. A setup
     /// failure returns a [`WaitSetupError`] without calling `f`. Its variant
     /// distinguishes preparation (including subscription) from the initial
-    /// `SetTimeout` exchange. A later recoverable timer refusal calls `f` with
-    /// the error under the initiating actor. Cancellation revokes either queued
-    /// outcome. Transport failure ends the exchange.
+    /// `SetTimeout` exchange. A recoverable rearm refusal calls `f` with the
+    /// error under the initiating actor if no accepted wake is scheduled at or
+    /// before the deadline. Cancellation revokes either queued outcome.
+    /// Transport failure ends the exchange.
     pub fn sleep_with_result(
         &mut self,
         duration: Duration,
@@ -944,11 +945,20 @@ impl Host<'_> {
             let actor = self.tasks.live[&id].actor.clone();
             if let Err(e) = self.arm(&actor, deadline) {
                 let recoverable = matches!(e, Error::Host(_) | Error::Reply(_));
+                let next_wake = if recoverable {
+                    self.tasks.deadlines.iter().find_map(|&(deadline, id)| {
+                        matches!(self.tasks.live[&id].wait, Wait::Sleep { armed: true, .. })
+                            .then_some(deadline)
+                    })
+                } else {
+                    None
+                };
                 let unsupported: Vec<_> = self
                     .tasks
                     .deadlines
                     .iter()
                     .copied()
+                    .take_while(|(deadline, _)| next_wake.is_none_or(|wake| *deadline < wake))
                     .filter_map(|key| match self.tasks.live[&key.1].wait {
                         Wait::Sleep {
                             armed: false,

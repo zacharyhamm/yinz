@@ -189,8 +189,9 @@ Use `host.sleep_with_result` when an accepted wait needs a terminal outcome
 for a later host timer refusal. A `WaitSetupError` returns immediately without
 invoking the callback. Its variant identifies whether preparation (including
 subscription) or the initial `SetTimeout` exchange failed. A wake or a recoverable
-rearm error reaches the callback under the original actor. Canceling the handle
-revokes either queued outcome.
+rearm error reaches the callback under the original actor. An accepted wake
+at or before the deadline keeps the wait pending after a recoverable refusal.
+Canceling the handle revokes either queued outcome.
 Transport failure still ends the exchange.
 
 Register inert factories in `Plugin::register_workers` before Ready, e.g.

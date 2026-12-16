@@ -626,6 +626,52 @@ fn recoverable_rearm_succeeds_as_a_web_turn_and_preserves_armed_wait() {
 }
 
 #[test]
+fn recoverable_rearm_preserves_later_agents_refresh() {
+    let mut fx = Fixture::with_list_copies(false, Some(1));
+    let mut request = get("/api/prompts", &[]);
+    request.deadline_ms = 10_000;
+    fx.subscribe_timer();
+    fx.admit(actor(1), &request, Some(10.0));
+    request.id = 1;
+    request.deadline_ms = 2_000;
+    let early = fx.admit(actor(2), &request, Some(2.0));
+    request.id = 2;
+    request.deadline_ms = 5_000;
+    let failed = fx.admit(actor(3), &request, None);
+    let mut agents = get("/api/agents", &[]);
+    agents.id = 3;
+    agents.deadline_ms = 15_000;
+    let origin = attached(TOKEN);
+    let refresh = fx.admit(origin.clone(), &agents, None);
+
+    fx.unit(http(1, success(json!(null))));
+    fx.fail_command(timer_cmd(5.0));
+    fx.unit(http(2, internal()));
+    fx.update(actor(2), reply(&early, json!({"ok":null})));
+    fx.update(actor(3), reply(&failed, json!({"ok":true})));
+
+    fx.advance(10_000, 10);
+    fx.unit(timer_cmd(5.0));
+    fx.update(actor(1), Event::Timer(FractionalSeconds::new(10.0)));
+    assert_eq!(
+        fx.sdk.commands().last().unwrap().call.actor,
+        Some(Some(origin.clone()))
+    );
+
+    let row = json!({"id":"a","badge":"ready"});
+    fx.respond(
+        origin,
+        agents.id,
+        &refresh,
+        json!({"ok":{"agents":[row],"count":1,"next":"opaque"}}),
+        success(
+            json!({"agents":[{"id":"a","badge":"ready","html":"<row>"}],"count":1,"next":"opaque"}),
+        ),
+    );
+    fx.verify();
+}
+
+#[test]
 fn expiry_wins_without_timer_and_http_wins_ties() {
     let focus = || post("/api/agent/focus", json!({"agent":agent()}));
     for (deadline, epoch, elapsed, returns_503, timer_first) in [

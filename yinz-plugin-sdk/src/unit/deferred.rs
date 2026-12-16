@@ -1987,6 +1987,13 @@ fn sdk_sleep_rearm_failure_settles_original_actor() {
                     .unwrap();
             }
         });
+        act(&mut t, actor(4), |h| {
+            h.sleep_with_result(Duration::from_secs(15), |h, outcome| {
+                outcome?;
+                mark(h, 15)
+            })
+            .unwrap();
+        });
         t.expect_raw(
             protocol::encode_command(arm(5)).unwrap(),
             Err("fixture refusal".into()),
@@ -2003,10 +2010,16 @@ fn sdk_sleep_rearm_failure_settles_original_actor() {
             assert_eq!(entry.call.actor, Some(Some(actor(2))));
         }
         unit(&mut t, C::Write(vec![10]));
-        unit(&mut t, unsub(Timer));
+        unit(&mut t, arm(5));
         advance(&mut t, 10);
         assert_eq!(t.update(actor(1), timer()).unwrap().value, Ok(Value::Unit));
         assert_eq!(t.commands()[5].call.actor, Some(Some(actor(3))));
+        assert_eq!(t.commands()[6].call.actor, Some(Some(actor(4))));
+        unit(&mut t, C::Write(vec![15]));
+        unit(&mut t, unsub(Timer));
+        advance(&mut t, 5);
+        assert_eq!(t.update(actor(1), timer()).unwrap().value, Ok(Value::Unit));
+        assert_eq!(t.commands()[7].call.actor, Some(Some(actor(4))));
         empty(&t);
         t.verify_script().unwrap();
     }
