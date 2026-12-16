@@ -163,21 +163,28 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
 }
 
 fn check_opencode_hook_conflict(path: &Path, marker: &str) -> Result<()> {
+    use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt};
+
     let singular = path
         .parent()
         .context("OpenCode hook file has no directory")?;
     let plural = singular.with_file_name("plugins");
+    let mut scanned_identity = None;
     // shortcut: detect regular hooks with the bundled marker, extend if other adapters need detection.
     for directory in [singular, plural.as_path()] {
-        let entries = match std::fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("inspect OpenCode hook directory {}", directory.display())
-                })
-            },
+        let context = || format!("inspect OpenCode hook directory {}", directory.display());
+        let metadata = match fs::metadata(directory) {
+            Ok(metadata) if directory == plural && !metadata.is_dir() => continue,
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(context),
         };
+        let identity = (metadata.dev(), metadata.ino());
+        if scanned_identity == Some(identity) {
+            continue;
+        }
+        let entries = fs::read_dir(directory).with_context(context)?;
+        scanned_identity = Some(identity);
         for entry in entries {
             let other = entry.context("read OpenCode hook directory entry")?.path();
             if other != path

@@ -122,10 +122,20 @@ fn hooks_provider_builtin_aliases_and_explicit_installed_source_select_distinct_
     assert!(content.starts_with("// yinz-opencode-plugin v6 "));
 
     assert!(!source.parent().unwrap().exists());
+    let plural = root.join("config/opencode/plugins");
+    fs::create_dir_all(plural.parent().unwrap()).unwrap();
+    fs::write(&plural, "unrelated file").unwrap();
+    let dry = run(&["install", "--agent", "opencode", "--dry-run"]);
+    assert!(dry.starts_with("would write "), "{dry}");
+    assert!(!path.exists());
     run(&["install", "--agent", "opencode"]);
     assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    let repeated = run(&["install", "--agent", "opencode"]);
+    assert!(repeated.starts_with("already current "), "{repeated}");
     run(&["uninstall", "--agent", "opencode"]);
     assert!(!path.exists());
+    assert_eq!(fs::read_to_string(&plural).unwrap(), "unrelated file");
+    fs::remove_file(&plural).unwrap();
 
     provider(&source, "selected/hook", selected_content);
     for name in ["opencode", "OpenCode", "OPENCODE", "yinz:agent-opencode"] {
@@ -226,10 +236,20 @@ fn hooks_provider_opencode_upgrade_feedback_identifies_the_selected_hook() {
     let installed = fs::read(&bundled).unwrap();
     assert_ne!(installed, contents.as_bytes());
     assert_eq!(fs::read(&backup).unwrap(), contents.as_bytes());
+
+    let plural = root.join("config/opencode/plugins");
+    std::os::unix::fs::symlink("plugin", &plural).unwrap();
+    let dry = success(hooks(
+        root,
+        &["install", "--agent", "opencode", "--dry-run"],
+    ));
+    assert!(dry.starts_with("already current "), "{dry}");
     let repeated = success(hooks(root, &["install", "--agent", "opencode"]));
     assert!(repeated.starts_with("already current "), "{repeated}");
     assert_eq!(fs::read(&bundled).unwrap(), installed);
     assert_eq!(fs::read(&backup).unwrap(), contents.as_bytes());
+    assert_eq!(fs::read_link(&plural).unwrap(), Path::new("plugin"));
+    fs::remove_file(&plural).unwrap();
     let removed = success(hooks(root, &["uninstall", "--agent", "opencode"]));
     assert!(removed.starts_with("removed "), "{removed}");
     // The plural hook can exist before the singular directory is created.
