@@ -583,9 +583,9 @@ mod script {
             }),
         )
     }
-    pub(super) fn permit(n: u8) -> Ack {
+    pub(super) fn permit(a: u8, n: u8) -> Ack {
         Ack(
-            1,
+            a,
             C::RequestPluginPermissions(vec![PermissionType::ReadApplicationState]),
             Some(token(n)),
         )
@@ -794,7 +794,7 @@ fn sdk_deferred_delivery() -> Result<()> {
     p.step(
         1,
         message("permissions", ""),
-        (5..=8).map(permit).collect(),
+        (5..=8).map(|id| permit(1, id)).collect(),
         Value::Unit,
         false,
         "",
@@ -925,6 +925,58 @@ fn sdk_deferred_delivery() -> Result<()> {
         )?;
         p.finish();
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires retained SDK runner"]
+fn sdk_retirement_releases_permission_wait() -> Result<()> {
+    use script::*;
+    use yinz_types::data::PluginCommand;
+
+    let mut p = Script::start()?;
+    p.set("ready")?;
+    p.step(
+        2,
+        render(),
+        vec![],
+        Value::Frame("ready".into()),
+        false,
+        "render/ready",
+    )?;
+    for (a, id) in [(2, 1), (1, 2)] {
+        p.step(
+            a,
+            message("permission", "resumed"),
+            vec![permit(a, id)],
+            Value::Unit,
+            false,
+            "",
+        )?;
+    }
+    p.step(
+        0,
+        Operation::RetireClient(Retire { client: actor(2) }),
+        vec![],
+        Value::Unit,
+        false,
+        "",
+    )?;
+    let resumed = PluginCommand::CliPipeOutput("permission".into(), "resumed".into());
+    for (a, id, commands) in [(2, 1, vec![]), (1, 2, vec![ack(1, resumed)])] {
+        p.step(
+            a,
+            Operation::PermissionResult(Permission {
+                id: token(id),
+                outcome: Ok(PermissionStatus::Granted),
+            }),
+            commands,
+            Value::Unit,
+            false,
+            "private/",
+        )?;
+    }
+    p.finish();
     Ok(())
 }
 

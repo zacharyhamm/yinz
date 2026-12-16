@@ -8,7 +8,7 @@ use crate::{
         pick::{PickCommand, PickOptions},
         units::FractionalSeconds,
     },
-    v1::{Initialize, Operation, Role, Value},
+    v1::{Initialize, Operation, Role, Value, BUILTIN_PERMISSION_CANCELLATION},
     Actor, CommandType, Error, Event, Frame, Host, Json, Permission, PermissionStatus,
     PermissionType, PluginCommand as Command, TypedReply,
 };
@@ -167,6 +167,7 @@ pub(crate) struct Tasks {
     clock: Option<Instant>,
     frames: BTreeMap<Key, History>,
     publishing: Option<Key>,
+    pub(crate) builtin_permission_cancellation: bool,
     pub diagnostic: Option<String>,
 }
 
@@ -192,6 +193,8 @@ impl Tasks {
             clock: None,
             frames: BTreeMap::new(),
             publishing: None,
+            builtin_permission_cancellation: init.runner.as_str()
+                == Some(BUILTIN_PERMISSION_CANCELLATION),
             diagnostic: None,
         })
     }
@@ -1065,6 +1068,12 @@ impl Tasks {
     }
     pub fn retire(&mut self, actor: &Actor) {
         let mut ids = Vec::new();
+        // Builtins cancel by request because detached-owner work can share the actor.
+        if !self.builtin_permission_cancellation {
+            ids.extend(self.live.iter().filter_map(|(&id, task)| {
+                (task.actor == *actor && task.wait == Wait::Permission).then_some(id)
+            }));
+        }
         self.frames.retain(|key, history| {
             if !key.belongs(actor) {
                 return true;

@@ -203,7 +203,7 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
         }
         let actor = call.actor.ok_or("missing acting client")?;
         if let PermissionResult(permission) = &op
-            && self.init.runner.as_str() == Some(BUILTIN_PERMISSION_CANCELLATION)
+            && self.tasks.builtin_permission_cancellation
             && matches!(&permission.outcome, Err(error) if error == BUILTIN_PERMISSION_CANCELLATION)
         {
             self.tasks.cancel_permission(&permission.id, &actor);
