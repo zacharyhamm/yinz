@@ -60,8 +60,10 @@ fn wait_for_default_status_bar(yinz: &TestSession) -> GridSnapshot {
 
 #[track_caller]
 fn assert_status_bar_snapshot(name: &str, grid_snapshot: GridSnapshot) {
-    // Insta can remove pending files and append snapshot references even with updates disabled.
-    if std::env::var("INSTA_UPDATE").as_deref() != Ok("no") {
+    // Cargo Insta needs its reference bookkeeping even when checking snapshots in place.
+    if std::env::var("INSTA_UPDATE").as_deref() != Ok("no")
+        || std::env::var("INSTA_CARGO_INSTA").as_deref() == Ok("1")
+    {
         assert_snapshot!(name, normalized(&grid_snapshot));
         return;
     }
