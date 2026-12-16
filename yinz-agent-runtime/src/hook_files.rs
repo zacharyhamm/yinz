@@ -55,8 +55,13 @@ pub fn read_owned(path: &Path, marker: &str) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-pub fn install(path: &Path, hook: &AgentHookArtifact, content: &str) -> Result<()> {
-    let existing = read_owned(path, &hook.marker)?;
+/// Replace a hook after confirming that it still matches the caller's preflight read.
+pub fn install(
+    path: &Path,
+    hook: &AgentHookArtifact,
+    content: &str,
+    existing: Option<&str>,
+) -> Result<Option<PathBuf>> {
     let parent = path.parent().context("hook file has no directory")?;
     std::fs::create_dir_all(parent).context("create hook directory")?;
     let mut staged = tempfile::NamedTempFile::new_in(parent).context("stage hook file")?;
@@ -75,10 +80,10 @@ pub fn install(path: &Path, hook: &AgentHookArtifact, content: &str) -> Result<(
             }))
             .context("set hook permissions")?;
     }
-    if read_owned(path, &hook.marker)? != existing {
+    if read_owned(path, &hook.marker)?.as_deref() != existing {
         bail!("{} changed while installing the hook", path.display());
     }
-    if let Some(existing) = existing {
+    let backup = if let Some(existing) = existing {
         let mut backup_name = path
             .file_name()
             .context("hook file has no name")?
@@ -94,12 +99,15 @@ pub fn install(path: &Path, hook: &AgentHookArtifact, content: &str) -> Result<(
             .persist(&backup)
             .map_err(|error| error.error)
             .context("replace hook backup")?;
-    }
+        Some(backup)
+    } else {
+        None
+    };
     staged
         .persist(path)
         .map_err(|error| error.error)
         .context("replace hook file")?;
-    Ok(())
+    Ok(backup)
 }
 
 /// Return whether the owned hook file was removed.

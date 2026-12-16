@@ -126,13 +126,26 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
                     &binary,
                     yinz_server::pty_host::remote::broker::PANE_TOKEN_ENV,
                 )?;
-                hook_files::read_owned(&path, &hook.marker)?;
+                let existing = hook_files::read_owned(&path, &hook.marker)?;
+                if bundled_opencode {
+                    check_opencode_hook_conflict(&path, &hook.marker)?;
+                }
                 remove_legacy_opencode(&path, &hook.marker, *dry_run)?;
-                if *dry_run {
+                if bundled_opencode && existing.as_deref() == Some(content.as_str()) {
+                    println!("already current {}", path.display());
+                } else if *dry_run {
                     println!("would write {}:\n{content}", path.display());
                 } else {
-                    hook_files::install(&path, hook, &content)?;
-                    println!("wrote {}", path.display());
+                    let backup = hook_files::install(&path, hook, &content, existing.as_deref())?;
+                    if let Some(backup) = backup.filter(|_| bundled_opencode) {
+                        println!(
+                            "wrote {} (previous hook saved to {})",
+                            path.display(),
+                            backup.display()
+                        );
+                    } else {
+                        println!("wrote {}", path.display());
+                    }
                 }
             },
             Hooks::Uninstall { .. } => {
@@ -144,6 +157,36 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
                 println!("{outcome} {}", path.display());
             },
             Hooks::Status { .. } => provider_status(&path, hook, &binary, bundled_opencode)?,
+        }
+    }
+    Ok(())
+}
+
+fn check_opencode_hook_conflict(path: &Path, marker: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("OpenCode hook file has no directory")?;
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect OpenCode hook directory"),
+    };
+    // shortcut: detect marked sibling hooks, extend if Yinz supports other OpenCode hook locations.
+    for entry in entries {
+        let other = entry.context("read OpenCode hook directory entry")?.path();
+        if other != path
+            && matches!(
+                other.extension().and_then(|extension| extension.to_str()),
+                Some("js" | "ts")
+            )
+            && yinz_agent_runtime::hook_files::read_owned(&other, marker)
+                .is_ok_and(|text| text.is_some())
+        {
+            anyhow::bail!(
+                "OpenCode already has a Yinz reporting hook at {}. Installing {} would enable a second reporting hook. To keep using your custom hook, pass the path to your agent-opencode.scm with --agent.",
+                other.display(),
+                path.display()
+            );
         }
     }
     Ok(())

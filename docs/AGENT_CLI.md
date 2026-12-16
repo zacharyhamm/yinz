@@ -1242,6 +1242,12 @@ customized OpenCode Scheme provider, pass its file path, for example
 `yinz hooks install --agent /path/to/agent-opencode.scm`. Use that same
 path for `hooks status` and `hooks uninstall`.
 
+If another JavaScript or TypeScript file in the OpenCode plugin directory
+carries the Yinz hook marker, the bundled install stops and leaves it in
+place. Use the explicit Scheme path to reinstall that hook. When the bundled
+install replaces an older hook at `yinz.js`, it saves the previous file as
+`yinz.js.bak`.
+
 The history browser opens the newest 30 conversation entries. Tool traffic does not
 consume those slots. Load earlier messages fetches a preceding chronological page;
 source timestamps and revisions determine order, while a separate revision watermark
