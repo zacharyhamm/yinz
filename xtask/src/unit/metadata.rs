@@ -868,6 +868,13 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
             true,
             json!([]),
         ),
+        (
+            "yinz-tile-markdown",
+            Some("yinz-tile-markdown"),
+            Value::Null,
+            true,
+            json!([]),
+        ),
     ];
     assert_eq!(deps.len(), expected.len(), "{deps:?}");
     for (name, path, kind, defaults, features) in expected {
@@ -884,19 +891,28 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
                     && ["target", "rename", "registry"]
                         .iter()
                         .all(|k| d[*k].is_null())
-                    && d["optional"] == false
+                    && d["optional"] == (name == "yinz-tile-markdown")
                     && d["uses_default_features"] == defaults
                     && d["features"] == features
             }),
             "missing {kind} dependency {name} in {deps:?}"
         );
     }
-    assert_eq!(builtins["features"], json!({"builtin-sdk-fixture": []}));
+    assert_eq!(
+        builtins["features"],
+        json!({"builtin-sdk-fixture": [], "web-render": ["dep:yinz-tile-markdown"]})
+    );
 
-    for (edges, fixture) in [("normal,build", false), ("normal,build,dev", true)] {
-        let tree = dependency_tree_command(&sh, &cargo, root, edges)
-            .read()
-            .unwrap();
+    for (edges, fixture, web) in [
+        ("normal,build", false, false),
+        ("normal,build,dev", true, false),
+        ("normal,build", false, true),
+    ] {
+        let mut command = dependency_tree_command(&sh, &cargo, root, edges);
+        if web {
+            command = command.args(["--features", "web-render"]);
+        }
+        let tree = command.read().unwrap();
         assert!(tree
             .lines()
             .any(|line| line.starts_with("yinz-plugin-sdk ")));
@@ -913,16 +929,17 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
             root,
             &tree,
             edges,
-            &[
-                "agent-proto",
-                "yinz-storage",
-                "rusqlite",
-                "libsqlite3-sys",
-                "yinz-tile-markdown",
-                "pulldown-cmark",
-            ],
+            &["agent-proto", "yinz-storage", "rusqlite", "libsqlite3-sys"],
         )
         .unwrap();
+        for package in ["yinz-tile-markdown", "pulldown-cmark"] {
+            assert_eq!(
+                tree.lines()
+                    .any(|line| line.split_whitespace().next() == Some(package)),
+                web,
+                "{package} in {edges}"
+            );
+        }
     }
 }
 

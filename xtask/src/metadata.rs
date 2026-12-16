@@ -214,6 +214,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-errors",
             "yinz-plugin-sdk",
             "yinz-test-support",
+            "yinz-tile-markdown",
         ],
     ),
     (

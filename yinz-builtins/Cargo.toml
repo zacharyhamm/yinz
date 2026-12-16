@@ -10,12 +10,14 @@ workspace = true
 
 [features]
 builtin-sdk-fixture = []
+web-render = ["dep:yinz-tile-markdown"]
 
 [dependencies]
 project-data = { path = "../default-plugins/project-data" }
 serde_json = { workspace = true }
 yinz-errors = { path = "../yinz-errors" }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["ui"] }
+yinz-tile-markdown = { path = "../yinz-tile-markdown", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

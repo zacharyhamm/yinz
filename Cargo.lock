@@ -7257,6 +7257,7 @@ dependencies = [
  "yinz-errors",
  "yinz-plugin-sdk",
  "yinz-test-support",
+ "yinz-tile-markdown",
 ]
 
 [[package]]

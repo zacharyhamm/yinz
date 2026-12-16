@@ -11,6 +11,8 @@ pub mod configuration_drafts;
 pub mod configuration_presets;
 pub mod opencode;
 pub mod project_wizard;
+#[cfg(feature = "web-render")]
+pub mod web_render;
 
 /// Private first argument for running a registered SDK builtin in a child.
 pub const BUILTIN_SDK_RUNNER_ARG: &str = "--builtin-sdk-runner";
