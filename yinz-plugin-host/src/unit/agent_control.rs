@@ -1617,10 +1617,25 @@ fn new_project_request(destination: PathBuf) -> AgentRequest {
 }
 
 #[test]
-fn new_project_spawn_creates_unborn_main_remembers_root_and_launches_there() {
+fn new_projects_are_registered_and_spawn_launches_in_a_wide_registry() {
+    use yinz_types::plugin_data::DEFAULT_FETCH_LIMIT;
+
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("new-app");
     let data = new_project_data(temp.path());
+    let existing: Vec<_> = (0..=DEFAULT_FETCH_LIMIT)
+        .map(|index| {
+            let project = project_data::projects::validate(
+                &format!("project-{index}"),
+                &format!("/project/{index}"),
+            )
+            .unwrap();
+            project_data::projects::to_mutation(&project)
+        })
+        .collect();
+    data.plugin_data()
+        .apply(project_data::store::SHARED, &existing)
+        .unwrap();
     let (to_plugin, plugin_rx) = yinz_runtime::channels::unbounded();
     let mut host = Host::new(false, true, false);
     host.senders.to_plugin = Some(yinz_runtime::channels::SenderWithContext::new(to_plugin));
@@ -1641,17 +1656,35 @@ fn new_project_spawn_creates_unborn_main_remembers_root_and_launches_there() {
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].cwd, Some(root.clone()));
     assert!(!commands[0].hold_on_start);
+    drop(commands);
     let gate = host.senders.launches.gate(TerminalId::new(0)).unwrap();
     let state = gate.snapshot();
     assert!(state.registered && state.running && state.finished);
-    let projects = project_data::projects::from_rows(&projects(&data).unwrap());
-    assert_eq!(projects["new-app"].root, root.to_str().unwrap());
     assert_eq!(
         std::fs::read_to_string(root.join(".git/HEAD")).unwrap(),
         "ref: refs/heads/main\n"
     );
     assert!(!root.join(".git/refs/heads/main").exists());
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+
+    let create_only = root.with_file_name("create-only");
+    let response = control_agent(
+        AgentRequest::CreateProject {
+            name: "create-only".into(),
+            destination: create_only.clone(),
+        },
+        crate::ClientId::new(1),
+        &host.senders,
+        &data,
+    );
+    assert_eq!(response.outcome, AgentOutcome::Ok, "{response:?}");
+    assert_eq!(response.project.unwrap().root, create_only);
+    assert!(create_only.join(".git").is_dir());
+    assert_eq!(host.commands.lock().len(), 1);
+    let registry = project_data::projects::from_rows(&projects(&data).unwrap());
+    assert_eq!(registry.len(), existing.len() + 2);
+    assert_eq!(registry["new-app"].root, root.to_str().unwrap());
+    assert_eq!(registry["create-only"].root, create_only.to_str().unwrap());
 }
 
 #[test]

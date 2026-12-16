@@ -1,7 +1,7 @@
 use super::runtime_parity::json_reply;
 use super::{
     data_parity::DataHost,
-    runtime_parity::{default_reply, Pair, Responder},
+    runtime_parity::{default_reply, Pair, Responder, SteelReference},
 };
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
@@ -329,6 +329,55 @@ fn new_agent_actual_runtimes_match_project_probe_defaults_stale_replies_and_manu
     assert_eq!(spawn["source_directory"], "/work/beta");
     assert_eq!(spawn["spec"]["worktree_dir"], "/tmp/beta trees");
 }
+#[test]
+fn new_agent_reopens_with_saved_projects_on_older_bridge() {
+    let shipped = yinz_steel_builtins::fixture_source("new-agent").unwrap();
+    // The retained worker supports the legacy store operations but rejects the new one.
+    let source = format!(
+        r#"
+        (define current-agent-model yinz-agent-model)
+        (set! yinz-agent-model
+          (lambda (namespace operation args)
+            (if (and (equal? namespace "store") (equal? operation "ProjectListRequest"))
+                (error "unknown store operation ProjectListRequest")
+                (current-agent-model namespace operation args))))
+        {shipped}
+        "#
+    );
+    let responder = configured_responder(true, false);
+    for _ in 0..2 {
+        let mut modal = SteelReference::from_source(
+            "new-agent",
+            &source,
+            BTreeMap::from([("caller_cwd".into(), "/outside".into())]),
+            responder.clone(),
+        );
+        let commands = modal.take_commands();
+        let fetch = commands
+            .iter()
+            .find_map(|command| command.get("DataFetch"))
+            .expect("opening the modal should fetch projects");
+        assert_eq!(
+            fetch["request"],
+            json!(project_data::store::project_list_request()
+                .in_namespace(project_data::store::SHARED))
+        );
+        for key in ["Enter", "Down", "Down", "Enter"] {
+            modal.update(&Event::Key(key.parse().unwrap()));
+        }
+        assert_eq!(
+            modal.runtime.invoke("source-directory", vec![]).unwrap(),
+            "/work/beta"
+        );
+        assert_eq!(
+            modal.runtime.invoke("text", vec![json!("path")]).unwrap(),
+            "/tmp/beta trees"
+        );
+        modal.update(&Event::Key("Esc".parse().unwrap()));
+        assert!(modal.take_commands().contains(&json!("CloseSelf")));
+    }
+}
+
 #[test]
 fn new_agent_actual_runtimes_match_failed_fork_and_duplicate_open() {
     let _reference_trace = super::reference_trace::Scenario::new(

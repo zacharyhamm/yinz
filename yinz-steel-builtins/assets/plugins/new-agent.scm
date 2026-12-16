@@ -77,7 +77,12 @@
 (define (load-projects)
   (with-handler (lambda (failure) #f)
     (yinz-data-define-all "shared:yinz" (yinz-agent-model "store" "SharedDefs" json-null))
-    (define request (yinz-agent-model "store" "ProjectListRequest" json-null))
+    ;; A source reinstall can leave the running session on an older worker.
+    (define request
+      (with-handler (lambda (failure)
+          (hash-insert (yinz-agent-model "store" "EntityRequest" "project")
+            "limit" (yinz-agent-model "store" "FetchLimit" json-null)))
+        (yinz-agent-model "store" "ProjectListRequest" json-null)))
     (put "projects" (model "projects" "FromRows" (yinz-data-fetch "shared:yinz" request)))))
 (define (fill-projects)
   (define projects (project-values)) (define active (project-for (get "source")))
