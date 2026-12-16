@@ -6,6 +6,7 @@ use yinz_types::input::options::{
     Clipboard, HostNotificationProtocol, NestedSessionHandling, NotificationPosition,
 };
 use yinz_types::internal_ids::TabId;
+use yinz_types::keys::{BareKey, KeyWithModifier};
 use yinz_types::style::{default_palette, ThemeHue};
 use yinz_types::units::ElapsedSeconds;
 
@@ -151,6 +152,20 @@ fn all_client_mode_change_keeps_the_startup_clients_base_mode() {
     )
     .unwrap();
     assert!(started.is_continue());
+    assert_eq!(
+        screen.core.mode_info[&first].base_mode,
+        Some(InputMode::Normal)
+    );
+
+    let mut first_keybinds = Keybinds::default();
+    first_keybinds
+        .get_input_mode_mut(&InputMode::Normal)
+        .insert(KeyWithModifier::new(BareKey::Char('a')), vec![Action::NoOp]);
+    let mut startup_config = test_screen_config();
+    startup_config.default_mode = Some(InputMode::Normal);
+    screen
+        .reconfigure(startup_config, first_keybinds.clone(), first)
+        .unwrap();
     screen
         .apply_layout(
             TiledPaneLayout::default(),
@@ -187,14 +202,21 @@ fn all_client_mode_change_keeps_the_startup_clients_base_mode() {
         if let (Some(target), Some(client), Event::ModeUpdate(info)) = (target, client, event)
             && target == plugin
         {
-            delivered.insert(client, (info.mode, info.base_mode));
+            delivered.insert(client, (info.mode, info.base_mode, info.keybinds));
         }
     }
     assert_eq!(
         delivered,
         HashMap::from([
-            (first, (InputMode::Normal, Some(InputMode::Normal))),
-            (peer, (InputMode::Normal, Some(InputMode::Locked))),
+            (
+                first,
+                (
+                    InputMode::Normal,
+                    Some(InputMode::Normal),
+                    first_keybinds.to_keybinds_vec()
+                )
+            ),
+            (peer, (InputMode::Normal, Some(InputMode::Locked), vec![])),
         ])
     );
 }

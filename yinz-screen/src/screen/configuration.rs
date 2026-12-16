@@ -25,7 +25,9 @@ impl Screen {
         self.core
             .default_mode_info
             .update_keybinds(keybinds.clone());
-        if self.connected_clients_contains(&client_id) {
+        if self.connected_clients_contains(&client_id)
+            || self.core.mode_info.contains_key(&client_id)
+        {
             let mode_info = self
                 .core
                 .mode_info
@@ -304,8 +306,10 @@ impl Screen {
         if kitty_graphics_support_changed {
             self.reapply_kitty_graphics_support();
         }
-        // client specific configuration
-        if self.connected_clients_contains(&client_id) {
+        // Startup can seed the client's mode before the opening layout connects it.
+        if self.connected_clients_contains(&client_id)
+            || self.core.mode_info.contains_key(&client_id)
+        {
             let mode_info = self
                 .core
                 .mode_info
@@ -540,13 +544,14 @@ impl super::ScreenCore {
             tab.update_theme(theme);
             tab.set_force_render();
         }
-        let default_for_new = self.default_mode_info.clone();
+        for mode_info in self.mode_info.values_mut() {
+            mode_info.update_theme(theme);
+        }
         for client in self.active_tab_ids.keys().copied() {
             let mode_info = self
                 .mode_info
                 .entry(client)
-                .or_insert_with(|| default_for_new.clone());
-            mode_info.update_theme(theme);
+                .or_insert_with(|| self.default_mode_info.clone());
             for tab in self.tabs.values_mut() {
                 tab.change_mode_info(mode_info.clone(), client);
                 tab.mark_active_pane_for_rerender(client);
