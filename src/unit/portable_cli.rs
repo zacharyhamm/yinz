@@ -4027,8 +4027,8 @@ fn builtin_sdk_inspection_lifecycle() {
     let error = String::from_utf8_lossy(&ambiguous.stderr);
     for part in [
         "ambiguous plugin",
-        "yinz plugins log plugin_N",
-        "instance ID",
+        "`plugins log plugin_N` with a matching instance ID in the same session",
+        "keep any `--session NAME` before `plugins`",
         &first,
         &second,
         &initial["configuration"].to_string(),

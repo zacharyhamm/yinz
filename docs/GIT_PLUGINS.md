@@ -54,8 +54,9 @@ Remote plugins also install on first use. Installed plugins load without network
 `status` shows the source, selector, entrypoint, and selected commit without fetching.
 Explicit `status` operands can mix repository aliases with builtin targets and
 session instance IDs. A configured repository alias takes precedence when its
-name also spells a builtin tag or an instance ID. Use `yinz plugins log plugin_N`
-to inspect an instance whose ID shares a repository alias.
+name also spells a builtin tag or an instance ID. Use `plugins log plugin_N` with
+the same session selection to inspect an instance whose ID shares a repository
+alias. Keep any `--session NAME` before `plugins`.
 `yinz plugins check my-panel` checks installed Scheme source with the repository import boundary.
 For an explicit `plugin.kdl` entrypoint, `yinz plugins check panel` validates the
 local or installed pinned selection without fetching. The manifest directory is
