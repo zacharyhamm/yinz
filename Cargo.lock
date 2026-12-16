@@ -93,6 +93,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-service"
+version = "0.1.2-alpha.41"
+dependencies = [
+ "agent-proto",
+ "project-data",
+ "serde_json",
+ "yinz-tile",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

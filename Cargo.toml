@@ -115,6 +115,7 @@ x11rb = { version = "0.13", default-features = false, features = ["xtest"] }
 exclude = ["vendor/vte"]
 members = [
     "default-plugins/agent-proto",
+    "default-plugins/agent-service",
     "default-plugins/project-data",
     "default-plugins/project-store",
     "example-plugins/rust-clock",

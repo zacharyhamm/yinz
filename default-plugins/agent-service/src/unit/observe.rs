@@ -1,0 +1,382 @@
+use super::*;
+use crate::state::tests::{pane, payload, publish, report, settle, state, subscribe, tab, TERM};
+use agent_proto::wire::{AGENT_COUNTS, AGENT_SNAPSHOT};
+use serde_json::{json, Value};
+use yinz_tile::prelude::program_status::{ProgramState, ProgramStatusRecord};
+
+const INTERVAL: ElapsedMillis = ElapsedMillis::new(6000);
+
+fn hook(fields: Value) -> Observation {
+    let raw = fields.to_string();
+    let hook = serde_json::from_str::<AgentHook>(&raw).unwrap();
+    Observation::Hook(AgentEvent::from_hook("claude", TERM, &hook, raw))
+}
+
+fn question(conversation: &str, text: &str) -> Observation {
+    hook(json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": conversation,
+        "cwd": "/work/",
+        "tool_name": "AskUserQuestion",
+        "tool_input": {"questions":[{"question": text}]},
+    }))
+}
+
+fn notification(conversation: &str) -> Observation {
+    hook(json!({
+        "hook_event_name": "Notification",
+        "session_id": conversation,
+        "notification_type": "permission_prompt",
+        "message": "Generic permission prompt",
+    }))
+}
+
+fn command(argv: &[&str], is_foreground: bool) -> Observation {
+    Observation::Command {
+        pane: TERM,
+        argv: argv.iter().map(|arg| (*arg).into()).collect(),
+        is_foreground,
+    }
+}
+
+fn lookup(argv: Option<&[&str]>) -> Observation {
+    Observation::CommandLookup {
+        pane: TERM,
+        argv: argv.map(|argv| argv.iter().map(|arg| (*arg).into()).collect()),
+    }
+}
+
+#[test]
+fn fresh_command_lookup_confirms_shell_return_and_foreground_tools_preserve_latch() {
+    let mut state = state();
+    let agent = pane(TERM, "terminal", Some("codex"));
+    settle(&mut state, vec![agent]);
+    state.observe_event(command(&["git", "status"], true));
+    assert!(state
+        .observe_event(lookup(Some(&["git", "status"])))
+        .panes
+        .is_empty());
+    assert_eq!(
+        state.snapshot().panes.as_ref().unwrap()[0]
+            .detected
+            .as_deref(),
+        Some("codex")
+    );
+    assert!(!state.pending_release.contains(&TERM.get()));
+
+    for shell in [&[][..], &["/bin/bash", "-l"][..]] {
+        state.observe_event(command(shell, false));
+        assert!(state.pending_release.contains(&TERM.get()));
+        let expected = (!shell.is_empty()).then(|| shell.join(" "));
+        for evidence in [None, Some(&[][..])] {
+            assert!(state.observe_event(lookup(evidence)).panes.is_empty());
+            let terminal = &state.snapshot().panes.as_ref().unwrap()[0];
+            assert_eq!(terminal.command, expected);
+            assert_eq!(terminal.detected.as_deref(), Some("codex"));
+            assert!(state.pending_release.contains(&TERM.get()));
+        }
+        assert_eq!(
+            state.observe_event(lookup(Some(&["/bin/bash"]))).panes,
+            [(TERM, PaneChange::CommandReleased)]
+        );
+        let terminal = &state.snapshot().panes.as_ref().unwrap()[0];
+        assert!(terminal.detected.is_none());
+        assert!(!state.pending_release.contains(&TERM.get()));
+        assert!(agents::classify(terminal, &BTreeMap::new()).is_none());
+
+        state.observe_event(command(&["codex"], true));
+        state.observe_event(command(&[], false));
+        assert!(state
+            .observe_event(lookup(Some(&["codex"])))
+            .panes
+            .is_empty());
+        assert!(!state.pending_release.contains(&TERM.get()));
+        assert_eq!(
+            state.snapshot().panes.as_ref().unwrap()[0]
+                .detected
+                .as_deref(),
+            Some("codex")
+        );
+    }
+}
+
+#[test]
+fn hook_only_question_survives_notifications_and_duplicate_reports() {
+    let mut state = state();
+    let terminal = pane(TERM, "shell", Some("claude"));
+    settle(&mut state, vec![terminal.clone()]);
+    subscribe(&mut state);
+    let text = "Which worktree should I use?";
+    let effects = state.observe_event(question("one", text));
+    assert_eq!(effects.waiting.len(), 1);
+    assert_eq!(effects.waiting[0].pane, TERM);
+    assert_eq!(effects.waiting[0].text.lines().nth(1), Some(text));
+    let messages = publish(&mut state);
+    let snapshot = payload(&messages, AGENT_SNAPSHOT);
+    assert_eq!(snapshot["hooks"]["7"]["waiting_on"], text);
+    assert_eq!(snapshot["hooks"]["7"]["cwd"], "/work/");
+    assert_eq!(snapshot["panes"][0]["cwd"], "/work");
+    assert!(snapshot["panes"][0]["last_hook_at_ms"].is_null());
+    assert_eq!(payload(&messages, AGENT_COUNTS)["waiting"], 1);
+
+    settle(&mut state, vec![terminal.clone()]);
+    assert!(state.observe_event(notification("one")).waiting.is_empty());
+    assert!(state.observe_event(notification("one")).waiting.is_empty());
+    assert_eq!(
+        state.snapshot().hooks[&TERM.get()].waiting_on.as_deref(),
+        Some(text)
+    );
+    assert_eq!(
+        state
+            .observe_event(question("two", "Which branch?"))
+            .waiting
+            .len(),
+        1
+    );
+    assert_eq!(
+        state.snapshot().hooks[&TERM.get()].waiting_on.as_deref(),
+        Some("Which branch?")
+    );
+
+    assert!(state
+        .observe_event(hook(json!({
+            "hook_event_name": "SessionEnd", "session_id": "one"
+        })))
+        .waiting
+        .is_empty());
+    assert!(state.snapshot().hooks.contains_key(&TERM.get()));
+    state.observe_event(hook(
+        json!({"hook_event_name": "SessionEnd", "session_id": "two"}),
+    ));
+    assert!(state.snapshot().hooks.is_empty());
+
+    let mut focused = terminal;
+    focused.focus.is_focused = true;
+    settle(&mut state, vec![focused]);
+    assert!(state
+        .observe_event(question("three", text))
+        .waiting
+        .is_empty());
+    assert!(state
+        .observe_event(question("three", text))
+        .waiting
+        .is_empty());
+
+    let malformed = Observation::Hook(AgentEvent {
+        pane_id: TERM,
+        raw: "{".into(),
+        ..Default::default()
+    });
+    assert!(state.observe_event(malformed).waiting.is_empty());
+    state.observe_event(hook(json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": "three", "archive_only": true
+    })));
+    assert_eq!(
+        state.snapshot().hooks[&TERM.get()].phase,
+        HookPhase::Waiting
+    );
+    state.observe_event(hook(json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": "three"
+    })));
+    assert_eq!(state.snapshot().hooks[&TERM.get()].phase, HookPhase::Busy);
+    assert!(state.snapshot().hooks[&TERM.get()].waiting_on.is_none());
+
+    settle(&mut state, vec![]);
+    assert!(state
+        .observe_event(question("missing", text))
+        .waiting
+        .is_empty());
+    assert!(state.snapshot().hooks.is_empty());
+}
+
+#[test]
+fn provider_wait_survives_osc_duplicates_and_split_report_until_matching_hook() {
+    let mut state = state();
+    let mut terminal = pane(TERM, "shell", Some("claude"));
+    let mut provider = agents::registered_agent("claude", None);
+    provider.source = AgentSource::Reported;
+    provider.session_id = Some("live".into());
+    provider.state = AgentState::Waiting;
+    provider.waiting_on = Some("Accepted provider question".into());
+    terminal.process.agent = Some(provider.clone());
+    terminal.process.last_hook_at_ms = Some(2500);
+    terminal.process.program_status.current = Some(ProgramStatusRecord {
+        state: Some(ProgramState::Working),
+        msg: Some("OSC detail".into()),
+        ..Default::default()
+    });
+    subscribe(&mut state);
+    settle(&mut state, vec![terminal.clone()]);
+    publish(&mut state);
+    settle(&mut state, vec![terminal.clone()]);
+    assert!(publish(&mut state).is_empty());
+    assert!(state
+        .observe_event(notification("other"))
+        .waiting
+        .is_empty());
+
+    state.stage_panes(report([(0, vec![terminal.clone()])]));
+    assert!(state.observe_event(notification("live")).waiting.is_empty());
+    assert!(publish(&mut state).is_empty());
+    let effects = state.settle_tabs(&[tab(0, TabId::new(10), true)]);
+    assert_eq!(effects.waiting.len(), 1);
+    assert_eq!(
+        effects.waiting[0].text.lines().nth(1),
+        Some("Accepted provider question")
+    );
+    assert!(state.observe_event(notification("live")).waiting.is_empty());
+    assert!(publish(&mut state).is_empty());
+
+    terminal.process.last_hook_at_ms = Some(2600);
+    settle(&mut state, vec![terminal.clone()]);
+    assert!(state.observe_event(notification("live")).waiting.is_empty());
+    let messages = publish(&mut state);
+    assert_eq!(messages.len(), 1);
+    let snapshot = payload(&messages, AGENT_SNAPSHOT);
+    assert_eq!(snapshot["panes"][0]["last_hook_at_ms"], 2600);
+    let visible = &state.snapshot().panes.as_ref().unwrap()[0];
+    assert_eq!(visible.provider_agent.as_ref(), Some(&provider));
+    assert_eq!(visible.agent.as_ref().unwrap().state, AgentState::Busy);
+    assert_eq!(
+        state.snapshot().hooks[&TERM.get()].waiting_on.as_deref(),
+        Some("Accepted provider question")
+    );
+
+    terminal.process.program_status.current = None;
+    assert!(settle(&mut state, vec![terminal.clone()])
+        .waiting
+        .is_empty());
+    let visible = &state.snapshot().panes.as_ref().unwrap()[0];
+    assert_eq!(visible.agent.as_ref(), Some(&provider));
+    assert_eq!(visible.last_hook_at_ms, Some(2600));
+    assert_eq!(payload(&publish(&mut state), AGENT_COUNTS)["waiting"], 1);
+
+    terminal.process.exited = true;
+    settle(&mut state, vec![terminal]);
+    assert!(state.snapshot().hooks.is_empty());
+}
+
+#[test]
+fn same_layer_multiple_client_focus_cannot_suppress_a_wait_for_the_wrong_pane() {
+    let mut state = state();
+    let mut waiting = pane(TERM, "waiting", Some("claude"));
+    waiting.focus.is_focused = true;
+    let mut other = pane(TerminalId::new(8), "other", Some("codex"));
+    other.focus.is_focused = true;
+    settle(&mut state, vec![waiting.clone(), other.clone()]);
+    assert_eq!(state.snapshot().focused, None);
+    assert_eq!(state.snapshot().last_focused_agent, None);
+    assert!(state
+        .observe_event(question("wait", "Which tab?"))
+        .waiting
+        .is_empty());
+    assert!(state.waits[&TERM.get()].matched);
+
+    waiting.focus.is_focused = false;
+    let effects = settle(&mut state, vec![waiting.clone(), other.clone()]);
+    assert_eq!(state.snapshot().focused, Some(8));
+    assert_eq!(state.snapshot().last_focused_agent, Some(8));
+    assert_eq!(effects.waiting.len(), 1);
+    assert_eq!(effects.waiting[0].pane, TERM);
+    assert!(settle(&mut state, vec![waiting, other]).waiting.is_empty());
+}
+
+fn reading(text: &str, output_age: u64) -> BTreeMap<TerminalId, PaneContents> {
+    BTreeMap::from([(
+        TERM,
+        PaneContents {
+            viewport: vec![text.into(), "  ".into()],
+            last_output_ms_ago: Some(ElapsedMillis::new(output_age)),
+            ..Default::default()
+        },
+    )])
+}
+
+#[test]
+fn activity_uses_a_real_baseline_and_only_proposes_against_the_raw_record() {
+    let mut state = state();
+    let mut pane = pane(TERM, "shell", None);
+    let mut provider = agents::registered_agent("claude", None);
+    provider.state = AgentState::Idle;
+    pane.process.agent = Some(provider.clone());
+    pane.process.program_status.current = Some(ProgramStatusRecord {
+        state: Some(ProgramState::Blocked),
+        ..Default::default()
+    });
+    settle(&mut state, vec![pane]);
+    let mut scrolled = reading("old", 0);
+    scrolled.get_mut(&TERM).unwrap().is_scrolled = true;
+    for inputs in [&scrolled, &BTreeMap::new()] {
+        assert!(state.sample_activity(inputs, INTERVAL).is_empty());
+        assert!(state.snapshot().activity.is_empty());
+    }
+
+    let mut initial = reading("live", 9000);
+    let sample = initial.get_mut(&TERM).unwrap();
+    sample.viewport = vec!["live".into()];
+    sample.lines_above_viewport = vec!["above".into()];
+    sample.lines_below_viewport = vec!["below".into(), " ".into()];
+    let proposals = state.sample_activity(&initial, INTERVAL);
+    assert!(
+        matches!(proposals.as_slice(), [PluginCommand::SetPaneAgentActivity {
+        pane_id: PaneId::Terminal(TERM), expected, state: AgentState::Busy,
+    }] if expected == &provider)
+    );
+    let hash = agents::fingerprint("above\nlive\nbelow");
+    assert_eq!(state.snapshot().activity[&TERM.get()], (hash, 0));
+    assert!(state.sample_activity(&initial, INTERVAL).is_empty());
+    assert_eq!(state.snapshot().activity[&TERM.get()], (hash, 1));
+    assert!(state
+        .sample_activity(&reading("stale reflow", 9001), INTERVAL)
+        .is_empty());
+    assert_eq!(state.snapshot().activity[&TERM.get()], (hash, 2));
+    assert!(state.sample_activity(&scrolled, INTERVAL).is_empty());
+    assert!(state.sample_activity(&BTreeMap::new(), INTERVAL).is_empty());
+    assert_eq!(state.snapshot().activity[&TERM.get()], (hash, 4));
+    assert_eq!(
+        state
+            .sample_activity(&reading("genuinely changed", 9000), INTERVAL)
+            .len(),
+        1
+    );
+    assert_eq!(
+        state.snapshot().activity[&TERM.get()],
+        (agents::fingerprint("genuinely changed"), 0)
+    );
+    assert_eq!(
+        state.snapshot().panes.as_ref().unwrap()[0]
+            .provider_agent
+            .as_ref(),
+        Some(&provider)
+    );
+}
+
+#[test]
+fn suppression_drops_idle_baseline_and_idle_polls_change_only_the_snapshot() {
+    let mut state = state();
+    let mut terminal = pane(TERM, "shell", Some("codex"));
+    settle(&mut state, vec![terminal.clone()]);
+    subscribe(&mut state);
+    let sample = reading("output", 0);
+    state.sample_activity(&sample, INTERVAL);
+    assert_eq!(payload(&publish(&mut state), AGENT_COUNTS)["busy"], 1);
+    state.sample_activity(&sample, INTERVAL);
+    assert_eq!(payload(&publish(&mut state), AGENT_COUNTS)["idle"], 1);
+    state.sample_activity(&sample, INTERVAL);
+    let messages = publish(&mut state);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(payload(&messages, AGENT_SNAPSHOT)["activity"]["7"][1], 2);
+
+    terminal.focus.is_suppressed = true;
+    settle(&mut state, vec![terminal.clone()]);
+    state.sample_activity(&sample, INTERVAL);
+    assert!(state.snapshot().activity.is_empty());
+    assert_eq!(payload(&publish(&mut state), AGENT_COUNTS)["total"], 0);
+    terminal.focus.is_suppressed = false;
+    settle(&mut state, vec![terminal]);
+    state.sample_activity(&BTreeMap::new(), INTERVAL);
+    assert!(state.snapshot().activity.is_empty());
+    let counts = payload(&publish(&mut state), AGENT_COUNTS);
+    assert_eq!(counts["unknown"], 1);
+    assert_eq!(counts["idle"], 0);
+}

@@ -1,0 +1,709 @@
+use crate::observe::{Observation, PendingWait, WaitingNotification};
+use agent_proto::{
+    agents::{self, AgentPane, AgentStatus, HookFeed, HookPhase},
+    location::Location,
+    panes, paths, projects,
+    service_api::{self, AgentCounts, CountsReply, Subscribers, Subscription},
+    store::{self, Backend, Owner},
+    wire::PollReply,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use yinz_tile::prelude::provider::AgentProvider;
+use yinz_tile::prelude::*;
+
+const ASSIGNMENT: &str = "agent_assignment";
+
+#[derive(Default)]
+pub struct BootstrapLookup {
+    /// Empty or unsuccessful lookups supply no command evidence.
+    pub command: Option<Vec<String>>,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PaneChange {
+    Closed,
+    Replaced,
+    Exited,
+    CommandReleased,
+    Location {
+        tab: Option<TabId>,
+        checkout: Option<Location>,
+        bubblewrap: Option<String>,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct Effects {
+    pub panes: Vec<(TerminalId, PaneChange)>,
+    pub cleanup: Vec<Mutation>,
+    pub waiting: Vec<WaitingNotification>,
+}
+
+/// Complete enrichment supplied by the caller for the current owner.
+#[derive(Default)]
+pub struct Enrichment {
+    pub repositories: BTreeMap<Location, projects::Repository>,
+    pub summaries: agents::Summaries,
+    pub runs: Vec<agents::AgentRunHeader>,
+    pub weekly_remaining_by_pane: BTreeMap<u32, Option<u8>>,
+    pub weekly_stale_by_pane: BTreeMap<u32, bool>,
+}
+
+pub struct State {
+    owner: Owner,
+    pub(crate) providers: Vec<AgentProvider>,
+    pub(crate) view: PollReply,
+    pending_manifest: Option<PaneManifest>,
+    pub(crate) pending_observations: Vec<Observation>,
+    tabs: BTreeSet<TabId>,
+    focus_known: bool,
+    bootstrapped: bool,
+    // A delayed reply identifies terminals by number and cannot prove their incarnation.
+    bootstrap_blocked: BTreeSet<u32>,
+    pub(crate) commands: BTreeMap<u32, Option<String>>,
+    pub(crate) pending_release: BTreeSet<u32>,
+    pub(crate) waits: BTreeMap<u32, PendingWait>,
+    subscribers: Subscribers,
+    snapshot_seq: u64,
+    counts_seq: u64,
+    published_snapshot: Option<String>,
+    published_counts: Option<CountsReply>,
+    counts: CountsReply,
+}
+
+impl State {
+    pub fn new(host: HostId, providers: Vec<AgentProvider>) -> Self {
+        Self {
+            owner: Owner::new(host, SessionName::default()),
+            providers,
+            view: PollReply {
+                panes: None,
+                suppressed_panes: Vec::new(),
+                activity: BTreeMap::new(),
+                manual_kinds: BTreeMap::new(),
+                yinz_session_name: SessionName::default(),
+                repositories: BTreeMap::new(),
+                tab_projects: BTreeMap::new(),
+                focused: None,
+                last_focused_agent: None,
+                summaries: BTreeMap::new(),
+                hooks: BTreeMap::new(),
+                runs: Vec::new(),
+            },
+            pending_manifest: None,
+            pending_observations: Vec::new(),
+            tabs: BTreeSet::new(),
+            focus_known: false,
+            bootstrapped: false,
+            bootstrap_blocked: BTreeSet::new(),
+            commands: BTreeMap::new(),
+            pending_release: BTreeSet::new(),
+            waits: BTreeMap::new(),
+            subscribers: Subscribers::default(),
+            snapshot_seq: 0,
+            counts_seq: 0,
+            published_snapshot: None,
+            published_counts: None,
+            counts: CountsReply::default(),
+        }
+    }
+
+    pub fn owner(&self) -> &Owner {
+        &self.owner
+    }
+
+    pub fn snapshot(&self) -> &PollReply {
+        &self.view
+    }
+
+    pub fn bootstrapped(&self) -> bool {
+        self.bootstrapped
+    }
+
+    pub fn replace_providers(&mut self, providers: Vec<AgentProvider>) {
+        self.providers = providers;
+        self.update_classification();
+    }
+
+    /// Retry when the startup reply has no current session or a newer report is still settling.
+    /// The lookup results must belong to this bootstrap reply.
+    pub fn bootstrap(
+        &mut self,
+        current: Option<SessionInfo>,
+        mut lookups: BTreeMap<TerminalId, BootstrapLookup>,
+        backend: &impl Backend,
+    ) -> (Effects, Result<()>) {
+        let Some(session) = current.filter(|session| session.is_current_session) else {
+            return (Effects::default(), Ok(()));
+        };
+        if self.bootstrapped || self.is_settling() {
+            return (Effects::default(), Ok(()));
+        }
+
+        let older_owner = self.owner.is_known() && self.owner.yinz_session_name != session.name;
+        if !self.owner.is_known() {
+            self.set_owner(session.name);
+        }
+        let mut effects = Effects::default();
+        let mut manifest = session.panes;
+        if self.view.panes.is_none() && !older_owner {
+            for pane in manifest.panes.values_mut().flatten() {
+                if let PaneId::Terminal(id) = pane.id
+                    && let Some(lookup) = lookups.remove(&id)
+                {
+                    if let Some(argv) = lookup.command.filter(|argv| !argv.is_empty()) {
+                        pane.process.terminal_command = Some(argv.join(" "));
+                    }
+                    if lookup.cwd.is_some() {
+                        pane.process.cwd = lookup.cwd;
+                    }
+                }
+            }
+            effects = self.settle(&manifest, &session.tabs, false);
+        } else if !older_owner {
+            for fallback in manifest.panes.into_values().flatten() {
+                let PaneId::Terminal(id) = fallback.id else {
+                    continue;
+                };
+                if self.bootstrap_blocked.contains(&id.get()) {
+                    continue;
+                }
+                let cleared = self.commands.contains_key(&id.get());
+                let Some(pane) = self.pane_mut(id.get()) else {
+                    continue;
+                };
+                let previous = pane.clone();
+                let lookup = lookups.remove(&id).unwrap_or_default();
+                if !cleared && pane.command.is_none() {
+                    pane.command = lookup
+                        .command
+                        .filter(|argv| !argv.is_empty())
+                        .map(|argv| argv.join(" "))
+                        .or(fallback.process.terminal_command);
+                }
+                if pane.cwd.is_none() {
+                    pane.cwd = lookup.cwd.or(fallback.process.cwd).map(normalized);
+                }
+                if let Some(change) = location_change(pane, Some(&previous)) {
+                    effects.panes.push((id, change));
+                }
+            }
+        }
+        self.bootstrapped = self.view.panes.is_some();
+        if self.bootstrapped {
+            self.bootstrap_blocked.clear();
+        }
+        self.update_classification();
+        (effects, self.refresh_metadata(backend))
+    }
+
+    /// A bare pane report can answer liveness queries while its positional join is pending.
+    pub fn stage_panes(&mut self, manifest: PaneManifest) {
+        self.pending_manifest = Some(manifest);
+    }
+
+    pub fn live_terminals(&self) -> BTreeSet<u32> {
+        self.pending_manifest.as_ref().map_or_else(
+            || self.all_panes().map(|pane| pane.pane_id).collect(),
+            panes::manifest_pane_ids,
+        )
+    }
+
+    pub(crate) fn is_settling(&self) -> bool {
+        self.pending_manifest.is_some()
+    }
+
+    /// The caller pairs this tab report with the staged panes from the same screen report.
+    pub fn settle_tabs(&mut self, tabs: &[TabInfo]) -> Effects {
+        let Some(manifest) = self.pending_manifest.take() else {
+            return Effects::default();
+        };
+        self.settle(&manifest, tabs, true)
+    }
+
+    /// Current SessionInfo contains its own coherent pane/tab pair. Matching client tabs,
+    /// if supplied, carry the client's active tab and visible layer.
+    pub fn session_update(
+        &mut self,
+        current: Option<SessionInfo>,
+        client_tabs: Option<&[TabInfo]>,
+        backend: &impl Backend,
+    ) -> (Effects, Result<()>) {
+        let Some(session) = current.filter(|session| session.is_current_session) else {
+            return (Effects::default(), Ok(()));
+        };
+        let owner_changed = self.set_owner(session.name);
+        let effects = self.settle(
+            &session.panes,
+            client_tabs.unwrap_or(&session.tabs),
+            !owner_changed,
+        );
+        if owner_changed && self.is_settling() {
+            self.view.panes = None;
+            self.view.suppressed_panes.clear();
+            self.view.activity.clear();
+            self.view.hooks.clear();
+            self.commands.clear();
+            self.pending_release.clear();
+            self.waits.clear();
+            self.tabs.clear();
+        }
+        let metadata = if owner_changed {
+            self.refresh_metadata(backend)
+        } else {
+            Ok(())
+        };
+        (effects, metadata)
+    }
+
+    fn set_owner(&mut self, name: SessionName) -> bool {
+        if self.owner.yinz_session_name == name {
+            return false;
+        }
+        self.owner.yinz_session_name = name.clone();
+        self.view.yinz_session_name = name;
+        self.view.manual_kinds.clear();
+        self.view.tab_projects.clear();
+        self.view.repositories.clear();
+        self.view.summaries.clear();
+        self.view.runs.clear();
+        self.view.focused = None;
+        self.view.last_focused_agent = None;
+        self.focus_known = false;
+        self.counts = CountsReply::default();
+        true
+    }
+
+    fn settle(&mut self, manifest: &PaneManifest, tabs: &[TabInfo], same_owner: bool) -> Effects {
+        let positions: BTreeSet<_> = tabs.iter().map(|tab| tab.position).collect();
+        let tab_ids: BTreeSet<_> = tabs.iter().map(|tab| tab.tab_id).collect();
+        if positions.len() != tabs.len()
+            || tab_ids.len() != tabs.len()
+            || manifest
+                .panes
+                .keys()
+                .any(|position| !positions.contains(position))
+        {
+            self.stage_panes(manifest.clone());
+            return Effects::default();
+        }
+        self.pending_manifest = None;
+        let previous: BTreeMap<_, _> = self
+            .all_panes()
+            .map(|pane| (pane.pane_id, pane.clone()))
+            .collect();
+        let mut visible = panes::terminal_panes(manifest, tabs);
+        let mut suppressed = panes::suppressed_terminal_panes(manifest, tabs);
+        let live = panes::manifest_pane_ids(manifest);
+        let mut effects = Effects::default();
+        let mut gone = Vec::new();
+        for id in previous.keys().filter(|id| !live.contains(id)).copied() {
+            self.reset_incarnation(id);
+            if same_owner {
+                effects
+                    .panes
+                    .push((TerminalId::new(id), PaneChange::Closed));
+                if self.view.manual_kinds.remove(&id).is_some() {
+                    gone.push(id);
+                }
+            }
+        }
+        if same_owner && self.owner.is_known() {
+            if !gone.is_empty() {
+                effects
+                    .cleanup
+                    .push(agents::rows::latch_delete_mutation(&self.owner, gone));
+            }
+            let tabs_closed: Vec<_> = self.tabs.difference(&tab_ids).copied().collect();
+            if !tabs_closed.is_empty() {
+                for id in &tabs_closed {
+                    self.view.tab_projects.remove(id);
+                }
+                effects.cleanup.push(Mutation::delete(
+                    ASSIGNMENT,
+                    store::owned_by(&self.owner).and(Pred::is_in(
+                        "tab_id",
+                        tabs_closed
+                            .into_iter()
+                            .filter_map(|id| i64::try_from(id.get()).ok()),
+                    )),
+                ));
+            }
+        }
+        self.tabs = tab_ids;
+
+        for pane in visible.iter_mut().chain(&mut suppressed) {
+            let id = pane.pane_id;
+            let old = previous.get(&id);
+            if let Some(old) = old {
+                if old.status != AgentStatus::Running && pane.status == AgentStatus::Running {
+                    self.reset_incarnation(id);
+                    effects
+                        .panes
+                        .push((TerminalId::new(id), PaneChange::Replaced));
+                } else {
+                    pane.command = pane.command.take().or_else(|| old.command.clone());
+                    pane.cwd = pane.cwd.take().or_else(|| old.cwd.clone());
+                    pane.detected.clone_from(&old.detected);
+                }
+            }
+            if let Some(command) = self.commands.get(&id) {
+                pane.command.clone_from(command);
+            }
+            pane.cwd = pane.cwd.take().map(normalized);
+            let exited = |pane: &AgentPane| {
+                pane.status != AgentStatus::Running
+                    || pane
+                        .provider_agent
+                        .as_ref()
+                        .is_some_and(|a| a.state == AgentState::Exited)
+            };
+            if exited(pane) {
+                if old.is_none_or(|old| !exited(old)) {
+                    effects
+                        .panes
+                        .push((TerminalId::new(id), PaneChange::Exited));
+                }
+                self.forget_observations(id);
+            } else if let Some(feed) = pane.provider_agent.as_ref().and_then(HookFeed::from_agent) {
+                self.set_feed(id, feed, false);
+            } else if old
+                .and_then(|old| old.provider_agent.as_ref())
+                .and_then(HookFeed::from_agent)
+                .is_some()
+                || pane
+                    .provider_agent
+                    .as_ref()
+                    .and_then(|agent| agent.session_id.as_ref())
+                    .zip(self.view.hooks.get(&id))
+                    .is_some_and(|(session, feed)| *session != feed.session_id)
+            {
+                self.clear_feed(id);
+            }
+            if let Some(change) = location_change(pane, old) {
+                effects.panes.push((TerminalId::new(id), change));
+            }
+        }
+        self.view.panes = Some(visible);
+        self.view.suppressed_panes = suppressed;
+        let focus = settled_focus(manifest, tabs);
+        self.focus_known = focus.is_some();
+        self.view.focused = focus.flatten();
+        self.update_classification();
+
+        for input in std::mem::take(&mut self.pending_observations) {
+            self.apply_observation(input, &mut effects);
+        }
+        self.deliver_waits(&mut effects);
+        effects
+    }
+
+    fn reset_incarnation(&mut self, id: u32) {
+        if self.view.last_focused_agent == Some(id) {
+            self.view.last_focused_agent = None;
+        }
+        self.commands.remove(&id);
+        self.pending_release.remove(&id);
+        self.forget_observations(id);
+        if !self.bootstrapped {
+            self.bootstrap_blocked.insert(id);
+        }
+    }
+
+    pub(crate) fn forget_observations(&mut self, id: u32) {
+        self.view.activity.remove(&id);
+        self.view.summaries.remove(&id);
+        self.clear_feed(id);
+    }
+
+    pub(crate) fn all_panes(&self) -> impl Iterator<Item = &AgentPane> {
+        self.view
+            .panes
+            .iter()
+            .flatten()
+            .chain(&self.view.suppressed_panes)
+    }
+
+    pub(crate) fn pane_mut(&mut self, id: u32) -> Option<&mut AgentPane> {
+        self.view
+            .panes
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.view.suppressed_panes)
+            .find(|pane| pane.pane_id == id)
+    }
+
+    pub(crate) fn update_classification(&mut self) {
+        provider::with_snapshot(&self.providers, || {
+            for pane in self
+                .view
+                .panes
+                .iter_mut()
+                .flatten()
+                .chain(&mut self.view.suppressed_panes)
+            {
+                if let Some(kind) = pane.command.as_deref().and_then(agents::kind_from_command) {
+                    pane.detected = Some(kind);
+                    self.pending_release.remove(&pane.pane_id);
+                }
+            }
+            let visible = self.view.panes.as_deref().unwrap_or_default();
+            let known =
+                |pane: &AgentPane| agents::classify(pane, &self.view.manual_kinds).is_some();
+            if let Some(id) = self.view.focused
+                && visible.iter().any(|pane| pane.pane_id == id && known(pane))
+            {
+                self.view.last_focused_agent = Some(id);
+            }
+            if let Some(id) = self.view.last_focused_agent
+                && !visible.iter().any(|pane| pane.pane_id == id && known(pane))
+            {
+                self.view.last_focused_agent = None;
+            }
+            self.view.activity.retain(|id, _| {
+                visible
+                    .binary_search_by_key(id, |pane| pane.pane_id)
+                    .is_ok_and(|index| activity_candidate(&visible[index], &self.view.manual_kinds))
+            });
+        });
+    }
+
+    /// Refresh both owner-scoped maps atomically. A failed same-owner refresh retains them.
+    pub fn refresh_metadata(&mut self, backend: &impl Backend) -> Result<()> {
+        if !self.owner.is_known() {
+            return Ok(());
+        }
+        let latches = fetch(
+            backend,
+            store::owned_rows_request(agents::rows::LATCH_ENTITY, &self.owner)
+                .limit(store::LIST_FETCH_LIMIT),
+        )?;
+        let assignments = fetch(
+            backend,
+            store::owned_rows_request(ASSIGNMENT, &self.owner).limit(store::LIST_FETCH_LIMIT),
+        )?;
+        let projects = fetch(backend, store::project_list_request())?;
+
+        let registry = projects::from_rows(&projects);
+        let ids = projects::row_ids(&projects);
+        self.view.tab_projects = assignments
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let DataValue::Int(tab) = assignments.get(row, "tab_id")? else {
+                    return None;
+                };
+                let tab = TabId::new(usize::try_from(*tab).ok()?);
+                let DataValue::Int(project) = assignments.get(row, "project_id")? else {
+                    return None;
+                };
+                if *project <= 0 {
+                    return None;
+                }
+                let project = DataRowId::new(*project);
+                let mut matches = registry.iter().filter(|(name, entry)| {
+                    ids.get(*name) == Some(&project) || entry.replaced_ids.contains(&project)
+                });
+                let (name, _) = matches.next()?;
+                matches.next().is_none().then(|| (tab, name.clone()))
+            })
+            .collect();
+        self.view.manual_kinds = agents::rows::latches_from_rows(&latches);
+        self.update_classification();
+        Ok(())
+    }
+
+    pub(crate) fn clear_feed(&mut self, id: u32) {
+        self.view.hooks.remove(&id);
+        self.waits.remove(&id);
+    }
+
+    pub(crate) fn set_feed(&mut self, id: u32, feed: HookFeed, live_hook: bool) {
+        if feed.phase != HookPhase::Waiting {
+            self.waits.remove(&id);
+        } else {
+            let new_wait = self.view.hooks.get(&id).is_none_or(|old| {
+                old.phase != HookPhase::Waiting || old.session_id != feed.session_id
+            });
+            if new_wait {
+                self.waits.insert(
+                    id,
+                    PendingWait {
+                        conversation: feed.session_id.clone(),
+                        matched: false,
+                    },
+                );
+            }
+            if let Some(wait) = self.waits.get_mut(&id)
+                && live_hook
+                && wait.conversation == feed.session_id
+            {
+                wait.matched = true;
+            }
+        }
+        self.view.hooks.insert(id, feed);
+    }
+
+    pub(crate) fn deliver_waits(&mut self, effects: &mut Effects) {
+        if !self.focus_known {
+            return;
+        }
+        provider::with_snapshot(&self.providers, || {
+            self.waits.retain(|id, wait| {
+                if !wait.matched {
+                    return true;
+                }
+                if self.view.focused != Some(*id)
+                    && let Some(pane) = self.view.panes.iter().flatten().find(|p| p.pane_id == *id)
+                    && let Some(feed) = self.view.hooks.get(id)
+                {
+                    let kind = agents::classify(pane, &self.view.manual_kinds)
+                        .map(|(kind, _)| agents::kind_cell(&kind, None, true));
+                    effects.waiting.push(WaitingNotification {
+                        pane: TerminalId::new(*id),
+                        text: agents::waiting_toast(*id, kind.as_deref(), feed),
+                    });
+                }
+                false
+            });
+        });
+    }
+
+    /// Compare both streams after applying the complete enrichment. Explicit requests
+    /// can reply from the settled view even while an ordinary publication is deferred.
+    pub fn publish(
+        &mut self,
+        mut enrichment: Enrichment,
+        force_snapshot: bool,
+        subscription: Option<Subscription<'_>>,
+    ) -> Result<Vec<MessageToPlugin>> {
+        let requester = subscription.and_then(|request| self.subscribers.register(request));
+        let opening = match subscription {
+            Some(Subscription::Snapshot(request)) if requester.is_some() => Some(request),
+            _ => None,
+        };
+        let count_requester = match subscription {
+            Some(Subscription::Counts(_)) => requester,
+            _ => None,
+        };
+        let settling = self.is_settling();
+        if !settling {
+            enrichment.runs.sort_by(|a, b| a.id.cmp(&b.id));
+            self.view.repositories = enrichment.repositories;
+            self.view.summaries = enrichment.summaries;
+            self.view.runs = enrichment.runs;
+            self.counts.weekly_remaining_by_pane = enrichment.weekly_remaining_by_pane;
+            self.counts.weekly_stale_by_pane = enrichment.weekly_stale_by_pane;
+        }
+        self.counts.counts = provider::with_snapshot(&self.providers, || {
+            AgentCounts::from_rows(&agents::strip_rows(
+                self.view.panes.as_deref().unwrap_or_default(),
+                &self.view.manual_kinds,
+                &self.view.activity,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &self.view.summaries,
+                &self.view.hooks,
+            ))
+        });
+        let payload = serde_json::to_string(&self.view).context("serializing service state")?;
+        let snapshot_changed = !settling && self.published_snapshot.as_ref() != Some(&payload);
+        let counts_changed = !settling && self.published_counts.as_ref() != Some(&self.counts);
+        let send_snapshot = snapshot_changed || force_snapshot || opening.is_some();
+        let send_counts = counts_changed || count_requester.is_some();
+        let mut messages = Vec::new();
+        if send_snapshot {
+            for (recipient, token) in self.subscribers.snapshot_recipients(opening) {
+                messages.push(service_api::snapshot(
+                    recipient,
+                    self.snapshot_seq + 1,
+                    &self.view,
+                    token,
+                )?);
+            }
+        }
+        if send_counts {
+            for recipient in self
+                .subscribers
+                .count_recipients(counts_changed, count_requester)
+            {
+                messages.push(service_api::counts(
+                    recipient,
+                    self.counts_seq + 1,
+                    &self.counts,
+                )?);
+            }
+        }
+        self.snapshot_seq += u64::from(send_snapshot);
+        self.counts_seq += u64::from(send_counts);
+        if !settling {
+            self.published_snapshot = Some(payload);
+            self.published_counts = Some(self.counts.clone());
+        }
+        Ok(messages)
+    }
+}
+
+fn settled_focus(manifest: &PaneManifest, tabs: &[TabInfo]) -> Option<Option<u32>> {
+    let mut active = tabs.iter().filter(|tab| tab.active);
+    let tab = active.next()?;
+    if active.next().is_some() {
+        return None;
+    }
+    let mut focused = manifest
+        .panes
+        .get(&tab.position)
+        .into_iter()
+        .flatten()
+        .filter(|pane| {
+            pane.focus.is_focused
+                && pane.focus.is_floating == tab.are_floating_panes_visible
+                && (!pane.focus.is_suppressed || pane.focus.is_stack_list_member)
+        });
+    let pane = focused.next();
+    if focused.next().is_some() {
+        return None;
+    }
+    Some(
+        pane.filter(|pane| !pane.is_plugin())
+            .map(|pane| pane.id.legacy_parts().0),
+    )
+}
+
+pub(crate) fn activity_candidate(pane: &AgentPane, manual: &BTreeMap<u32, String>) -> bool {
+    pane.status == AgentStatus::Running
+        && pane
+            .provider_agent
+            .as_ref()
+            .is_none_or(|agent| agent.state != AgentState::Exited)
+        && agents::classify(pane, manual).is_some()
+}
+
+pub(crate) fn normalized(cwd: String) -> String {
+    paths::normalize(&cwd).unwrap_or(cwd)
+}
+
+pub(crate) fn location_change(pane: &AgentPane, old: Option<&AgentPane>) -> Option<PaneChange> {
+    let location = |pane: &AgentPane| PaneChange::Location {
+        tab: pane.tab.as_ref().map(|(id, _)| *id),
+        checkout: pane.checkout_location(),
+        bubblewrap: pane.bubblewrap.clone(),
+    };
+    let current = location(pane);
+    (old.map(location).as_ref() != Some(&current)).then_some(current)
+}
+
+fn fetch(backend: &impl Backend, request: FetchRequest) -> Result<DataRows> {
+    let rows = backend
+        .fetch(&request)
+        .map_err(|err| anyhow!("fetching {}: {err}", request.entity))?;
+    if rows.truncated {
+        return Err(anyhow!("incomplete metadata from {}", request.entity));
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+#[path = "unit/state.rs"]
+pub(crate) mod tests;
