@@ -94,6 +94,9 @@ pub fn lookup(tag: &str) -> Option<&'static Builtin> {
 #[path = "unit/harness.rs"]
 mod harness_tests;
 #[cfg(test)]
+#[path = "unit/models.rs"]
+mod model_tests;
+#[cfg(test)]
 #[path = "unit/parity.rs"]
 mod parity;
 #[cfg(test)]

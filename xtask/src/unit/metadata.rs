@@ -824,49 +824,109 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
         .find(|p| p["name"] == root)
         .unwrap();
     let deps = builtins["dependencies"].as_array().unwrap();
-    assert_eq!(deps.len(), 6, "{deps:?}");
-    for (name, kind, default_features, features) in [
-        ("yinz-plugin-sdk", None, false, &["ui"][..]),
-        ("yinz-plugin-sdk", Some("dev"), false, &["test-support"]),
-        ("yinz-errors", None, true, &[]),
-        ("yinz-test-support", Some("dev"), true, &[]),
-    ] {
+    let expected = [
+        (
+            "serde_json",
+            None,
+            Value::Null,
+            false,
+            json!(["std", "preserve_order", "float_roundtrip"]),
+        ),
+        (
+            "yinz-errors",
+            Some("yinz-errors"),
+            Value::Null,
+            true,
+            json!([]),
+        ),
+        (
+            "yinz-plugin-sdk",
+            Some("yinz-plugin-sdk"),
+            Value::Null,
+            false,
+            json!(["ui"]),
+        ),
+        (
+            "project-data",
+            Some("default-plugins/project-data"),
+            json!("dev"),
+            true,
+            json!([]),
+        ),
+        ("tempfile", None, json!("dev"), false, json!([])),
+        (
+            "yinz-plugin-sdk",
+            Some("yinz-plugin-sdk"),
+            json!("dev"),
+            false,
+            json!(["test-support"]),
+        ),
+        (
+            "yinz-test-support",
+            Some("yinz-test-support"),
+            json!("dev"),
+            true,
+            json!([]),
+        ),
+    ];
+    assert_eq!(deps.len(), expected.len(), "{deps:?}");
+    for (name, path, kind, defaults, features) in expected {
+        let source = path
+            .is_none()
+            .then_some("registry+https://github.com/rust-lang/crates.io-index");
+        let path = path.map(|p| crate::project_root().join(p));
         assert!(
-            deps.iter().any(|dep| workspace_edge(
-                dep,
-                name,
-                kind,
-                false,
-                default_features,
-                features
-            )),
-            "{deps:?}"
-        );
-    }
-    for (name, kind) in [("serde_json", None), ("tempfile", Some("dev"))] {
-        assert!(
-            deps.iter().any(|dep| dep["name"] == name
-                && dep["kind"] == json!(kind)
-                && ["path", "target", "rename", "registry"]
-                    .iter()
-                    .all(|key| dep[*key].is_null())
-                && dep["optional"] == false
-                && dep["uses_default_features"] == false),
-            "{deps:?}"
+            deps.iter().any(|d| {
+                d["name"] == name
+                    && d["kind"] == kind
+                    && d["path"].as_str().map(Path::new) == path.as_deref()
+                    && d["source"].as_str() == source
+                    && ["target", "rename", "registry"]
+                        .iter()
+                        .all(|k| d[*k].is_null())
+                    && d["optional"] == false
+                    && d["uses_default_features"] == defaults
+                    && d["features"] == features
+            }),
+            "missing {kind} dependency {name} in {deps:?}"
         );
     }
     assert_eq!(builtins["features"], json!({"builtin-sdk-fixture": []}));
 
-    let edges = "normal,build";
-    let tree = dependency_tree_command(&sh, &cargo, root, edges)
-        .read()
+    for (edges, fixture) in [("normal,build", false), ("normal,build,dev", true)] {
+        let tree = dependency_tree_command(&sh, &cargo, root, edges)
+            .read()
+            .unwrap();
+        assert!(tree
+            .lines()
+            .any(|line| line.starts_with("yinz-plugin-sdk ")));
+        assert_eq!(
+            tree.lines().any(|line| line.starts_with("project-data ")),
+            fixture
+        );
+        validate_resolved_graph(root, &tree, edges, ENGINES).unwrap();
+        validate_plugin_graph(root, &tree).unwrap();
+        let forbidden: Vec<_> = SDK_FORBIDDEN_PACKAGES
+            .iter()
+            .copied()
+            .filter(|package| !fixture || *package != "yinz-test-support")
+            .collect();
+        validate_resolved_graph(root, &tree, edges, &forbidden).unwrap();
+        validate_resolved_graph(
+            root,
+            &tree,
+            edges,
+            &[
+                "agent-proto",
+                "yinz-storage",
+                "rusqlite",
+                "libsqlite3-sys",
+                "yinz-tile-markdown",
+                "pulldown-cmark",
+            ],
+        )
         .unwrap();
-    assert!(tree
-        .lines()
-        .any(|line| line.starts_with("yinz-plugin-sdk ")));
-    validate_resolved_graph(root, &tree, edges, ENGINES).unwrap();
-    validate_plugin_graph(root, &tree).unwrap();
-    validate_resolved_graph(root, &tree, edges, SDK_FORBIDDEN_PACKAGES).unwrap();
+    }
 }
 
 #[test]

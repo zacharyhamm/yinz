@@ -12,6 +12,7 @@ pub(super) fn run(op: &str, args: Value) -> Result<Value> {
         "SharedDefs" => encode(store::shared_defs()),
         "FetchLimit" => encode(store::LIST_FETCH_LIMIT),
         "EntityRequest" => encode(FetchRequest::entity(decode::<String>(args)?)),
+        "ProjectListRequest" => encode(store::project_list_request()),
         "OwnedBy" => encode(store::owned_by(&owner(&args)?)),
         "OwnedRowsRequest" => encode(store::owned_rows_request(
             &decode::<String>(args["entity"].clone())?,

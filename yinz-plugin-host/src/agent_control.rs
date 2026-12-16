@@ -14,7 +14,7 @@ use yinz_types::agent::control::{
     AgentOutcome, AgentRequest, AgentResponse, WebAgentAction, MAX_TIMEOUT_MS,
 };
 use yinz_types::agent::{AgentSpawnSpec, SpawnedAgent};
-use yinz_types::data::{DataError, FetchRequest, SpawnAgentResponse};
+use yinz_types::data::{DataError, SpawnAgentResponse};
 use yinz_types::plugin_data::DataValue;
 
 /// Launch an agent for a direct CLI request, using the same planner and checkout policy as plugins.
@@ -301,7 +301,7 @@ pub(super) fn projects(data: &DataAccess) -> Result<yinz_types::data::DataRows, 
     data.plugin_data()
         .fetch(
             project_data::store::SHARED,
-            &FetchRequest::entity("project").limit(project_data::store::LIST_FETCH_LIMIT),
+            &project_data::store::project_list_request(),
         )
         .or_else(|error| match error {
             DataError::UnknownEntity(_) => Ok(Default::default()),
@@ -428,7 +428,7 @@ fn plan_new_project(
         .plugin_data()
         .fetch(
             project_data::store::SHARED,
-            &FetchRequest::entity("project").limit(project_data::store::LIST_FETCH_LIMIT),
+            &project_data::store::project_list_request(),
         )
         .map_err(|error| format!("project registry unavailable: {error}"))?;
     if rows

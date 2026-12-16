@@ -45,6 +45,67 @@ fn launch_failure_repository() -> (tempfile::TempDir, PathBuf, DataAccess) {
 }
 
 #[test]
+fn prepare_agent_uses_shared_project_worktree_default() {
+    use project_data::store::{project_def, SHARED};
+    use yinz_types::plugin_data::{Mutation, DEFAULT_FETCH_LIMIT};
+
+    let (_directory, root, data) = launch_failure_repository();
+    let store = data.plugin_data();
+    store
+        .define_entity(SHARED, "test", &project_def(), false)
+        .unwrap();
+    let mut mutations: Vec<_> = (0..DEFAULT_FETCH_LIMIT)
+        .map(|index| {
+            let name = format!("project-{index}");
+            Mutation::put("project")
+                .uid(&name)
+                .set("name", name)
+                .set("root", format!("/project/{index}"))
+                .build()
+        })
+        .collect();
+    mutations.push(
+        Mutation::put("project")
+            .uid("launch-project")
+            .set("name", "launch-project")
+            .set("root", root.to_str().unwrap())
+            .set("worktree_dir", "saved-trees")
+            .build(),
+    );
+    store.apply(SHARED, &mutations).unwrap();
+
+    let branch = "agent-branch";
+    let prepared = super::agent_launch::prepare_agent(
+        &crate::test_env::test_paths(),
+        &AgentSpawnSpec {
+            command: Some("/usr/bin/true".into()),
+            branch: Some(branch.into()),
+            ..Default::default()
+        },
+        root.clone(),
+        None,
+        &data,
+        &"test-session".into(),
+    )
+    .unwrap();
+    let checkout = root.join("saved-trees").join(branch);
+    assert_eq!(prepared.cwd, checkout);
+    assert_eq!(prepared.command.cwd.as_ref(), Some(&checkout));
+    let output = process::Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [checkout.to_str().unwrap(), branch]
+    );
+}
+
+#[test]
 fn checkout_hooks_receive_current_session_for_plugin_and_agent_launches() {
     let inherited_name = std::env::var_os("YINZ_SESSION_NAME");
     let (_directory, root, data) = launch_failure_repository();

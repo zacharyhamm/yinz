@@ -17,6 +17,7 @@ yinz-errors = { path = "../yinz-errors" }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["ui"] }
 
 [dev-dependencies]
+project-data = { path = "../default-plugins/project-data" }
 tempfile = { workspace = true }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["test-support"] }
 yinz-test-support = { path = "../yinz-test-support" }

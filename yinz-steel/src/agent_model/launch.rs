@@ -3,21 +3,22 @@ use super::{decode, encode};
 use agent_proto::launch;
 use anyhow::{bail, Result};
 use serde_json::Value;
+use yinz_types::agent::launch::options;
 use yinz_types::command::PaneTarget;
 
 pub(super) fn run(op: &str, args: Value) -> Result<Value> {
     match op {
-        "Offered" => encode(launch::offered()),
-        "BuiltinOffered" => encode(launch::OFFERED),
+        "Offered" => encode(options::offered()),
+        "BuiltinOffered" => encode(options::OFFERED),
         "Defaults" => encode(
-            serde_json::json!({"base":launch::DEFAULT_BASE,"worktree_prefix":launch::WORKTREE_PREFIX}),
+            serde_json::json!({"base":options::DEFAULT_BASE,"worktree_prefix":options::WORKTREE_PREFIX}),
         ),
         "EffortOptions" | "PermissionModes" => {
             let (kind,): (String,) = decode(args)?;
             encode(if op == "EffortOptions" {
-                launch::effort_options(&kind)
+                options::effort_options(&kind)
             } else {
-                launch::permission_modes(&kind)
+                options::permission_modes(&kind)
             })
         },
         "Plan" => {

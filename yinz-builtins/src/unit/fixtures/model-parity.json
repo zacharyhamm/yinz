@@ -1,0 +1,106 @@
+{
+  "defaults": {"base": "main", "worktree_prefix": ".worktrees/"},
+  "builtins": ["codex", "claude", "pi", "cursor", "muse", "agy"],
+  "builtin_options": {
+    "codex": {
+      "efforts": ["none", "minimal", "low", "medium", "high", "xhigh"],
+      "modes": ["untrusted", "on-failure", "on-request", "never", "full-auto", "skip"]
+    },
+    "antigravity": {
+      "efforts": ["low", "medium", "high", "max"],
+      "modes": ["accept-edits", "plan", "skip"]
+    }
+  },
+  "snapshots": [
+    {
+      "providers": [
+        {"kind": "custom", "executable": "custom-tool", "aliases": ["custom-alias"],
+         "launch": {"efforts": {"deep": ["--deep"], "brief": ["--brief"]},
+                    "permissions": {"review": ["--review"], "approve": ["--approve"]}}}
+      ],
+      "offered": ["codex", "claude", "pi", "cursor", "muse", "agy", "custom"],
+      "options": {
+        "CUSTOM-ALIAS": {"efforts": ["brief", "deep"], "modes": ["approve", "review"]},
+        "NEXT-ALIAS": {"efforts": [], "modes": []},
+        "OUTER-ALIAS": {"efforts": [], "modes": []}
+      }
+    },
+    {
+      "providers": [
+        {"kind": "next", "executable": "next-tool", "aliases": ["next-alias"],
+         "launch": {"efforts": {"fast": ["--fast"]}, "permissions": {"ask": ["--ask"]}}}
+      ],
+      "offered": ["codex", "claude", "pi", "cursor", "muse", "agy", "next"],
+      "options": {
+        "CUSTOM-ALIAS": {"efforts": [], "modes": []},
+        "NEXT-ALIAS": {"efforts": ["fast"], "modes": ["ask"]},
+        "OUTER-ALIAS": {"efforts": [], "modes": []}
+      }
+    },
+    {
+      "providers": [],
+      "offered": ["codex", "claude", "pi", "cursor", "muse", "agy"],
+      "options": {
+        "CUSTOM-ALIAS": {"efforts": [], "modes": []},
+        "NEXT-ALIAS": {"efforts": [], "modes": []},
+        "OUTER-ALIAS": {"efforts": [], "modes": []}
+      }
+    }
+  ],
+  "outer_provider": {
+    "kind": "outer", "executable": "outer-tool", "aliases": ["outer-alias"],
+    "launch": {"efforts": {"outer-effort": ["--outer-effort"]},
+               "permissions": {"outer-mode": ["--outer-mode"]}}
+  },
+  "project_rows": {
+    "columns": ["id", "rev", "name", "root", "worktree_dir", "provider_identity"],
+    "rows": [[{"Int": 17}, {"Int": 4}, {"Text": "app"}, {"Text": "/work/app"},
+              {"Text": "saved-trees"}, {"Text": "provider:app"}]],
+    "truncated": false,
+    "next_cursor": null
+  },
+  "project": {
+    "name": "app", "root": "/work/app", "worktree_dir": "saved-trees",
+    "provider_identity": "provider:app", "discovered": false
+  },
+  "project_request": {
+    "namespace": null, "entity": "project", "filter": null, "search": null,
+    "sort": [], "select": [], "limit": 1000, "offset": 0, "after_id": null
+  },
+  "project_fetch": {
+    "DataFetch": {"request": {
+      "namespace": "shared:yinz", "entity": "project", "filter": null, "search": null,
+      "sort": [], "select": [], "limit": 1000, "offset": 0, "after_id": null
+    }}
+  },
+  "owned_request": {
+    "namespace": null, "entity": "pane",
+    "filter": {"And": [
+      {"Eq": ["host_id", {"Text": "host-a"}]},
+      {"Eq": ["yinz_session_name", {"Text": "session-a"}]}
+    ]},
+    "search": null, "sort": [], "select": [], "limit": 100, "offset": 0, "after_id": null
+  },
+  "remember": {
+    "Ok": [
+      {"name": "app", "root": "/work/app", "worktree_dir": "next-trees",
+       "provider_identity": "provider:app", "discovered": false},
+      [
+        {"AssertRows": {"entity": "project", "filter": {"In": ["name", [{"Text": "app"}]]},
+                        "rows": [[17, 4]]}},
+        {"Put": {
+          "entity": "project", "uid": "app", "expect_rev": null,
+          "values": [
+            ["provider_identity", {"Text": "provider:app"}],
+            ["name", {"Text": "app"}], ["root", {"Text": "/work/app"}],
+            ["worktree_dir", {"Text": "next-trees"}], ["remote", "Null"],
+            ["worktree_status", "Null"], ["common_dir", "Null"],
+            ["discovered", {"Bool": false}], ["replaced_ids", {"Text": "[]"}]
+          ]
+        }}
+      ]
+    ]
+  },
+  "remember_incomplete": {"Err": "project list is incomplete; cannot change projects"},
+  "apply_report": {"rows_written": 1, "rows_deleted": 0, "ids": [17], "per_mutation": [0, 1]}
+}

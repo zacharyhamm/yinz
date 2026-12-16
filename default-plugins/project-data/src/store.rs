@@ -73,6 +73,11 @@ pub fn clipboard_history_def() -> EntityDef {
 /// The page size for list reads; lists may span any number of pages.
 pub const LIST_FETCH_LIMIT: u32 = MAX_FETCH_ROWS;
 
+/// Read one page of the project registry. The caller supplies the namespace.
+pub fn project_list_request() -> FetchRequest {
+    FetchRequest::entity("project").limit(LIST_FETCH_LIMIT)
+}
+
 // ---------------------------------------------------------------------------
 // Entities
 // ---------------------------------------------------------------------------

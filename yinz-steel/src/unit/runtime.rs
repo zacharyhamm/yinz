@@ -548,6 +548,134 @@ fn compile_only_diagnostics_include_the_failing_source() {
 }
 
 #[test]
+fn engine_free_builtin_models_match_steel() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../yinz-builtins/src/unit/fixtures/model-parity.json"
+    ))
+    .unwrap();
+    let rows = fixture["project_rows"].clone();
+    let report = fixture["apply_report"].clone();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let mut runtime = Runtime::new(move |_, _, command| {
+        let mut seen = seen.lock().unwrap();
+        seen.push(command);
+        match seen.len() {
+            1 => Ok(rows.clone()),
+            2 => Ok(report.clone()),
+            _ => panic!("unexpected host command"),
+        }
+    })
+    .unwrap();
+    let mut model = |ns: &str, op: &str, args: Value| {
+        runtime
+            .invoke("yinz-agent-model", vec![json!(ns), json!(op), args])
+            .unwrap()
+    };
+
+    assert_eq!(
+        model("launch", "BuiltinOffered", json!([])),
+        fixture["builtins"]
+    );
+    assert_eq!(model("launch", "Defaults", json!([])), fixture["defaults"]);
+    for (kind, options) in fixture["builtin_options"].as_object().unwrap() {
+        assert_eq!(
+            model("launch", "EffortOptions", json!([kind])),
+            options["efforts"]
+        );
+        assert_eq!(
+            model("launch", "PermissionModes", json!([kind])),
+            options["modes"]
+        );
+    }
+    for snapshot in fixture["snapshots"].as_array().unwrap() {
+        let mut launch = |op, args| {
+            model(
+                "providers",
+                "WithSnapshot",
+                json!([snapshot["providers"], "launch", op, args]),
+            )
+        };
+        assert_eq!(launch("Offered", json!([])), snapshot["offered"]);
+        for (alias, options) in snapshot["options"].as_object().unwrap() {
+            assert_eq!(launch("EffortOptions", json!([alias])), options["efforts"]);
+            assert_eq!(launch("PermissionModes", json!([alias])), options["modes"]);
+        }
+    }
+    let request = model("store", "ProjectListRequest", Value::Null);
+    assert_eq!(request, fixture["project_request"]);
+    assert_eq!(
+        model(
+            "store",
+            "OwnedRowsRequest",
+            json!({
+                "entity": "pane", "host_id": "host-a", "yinz_session_name": "session-a"
+            })
+        ),
+        fixture["owned_request"]
+    );
+
+    let mut rows = runtime
+        .invoke("yinz-data-fetch", vec![json!("shared:yinz"), request])
+        .unwrap();
+    assert_eq!(rows, fixture["project_rows"]);
+    let registry = runtime
+        .invoke(
+            "yinz-agent-model",
+            vec![json!("projects"), json!("FromRows"), json!([rows])],
+        )
+        .unwrap();
+    assert_eq!(registry, json!({"app": fixture["project"]}));
+    assert_eq!(
+        runtime
+            .invoke(
+                "yinz-agent-model",
+                vec![
+                    json!("projects"),
+                    json!("ForCwd"),
+                    json!([registry, "/work/app/src"])
+                ]
+            )
+            .unwrap(),
+        fixture["project"]
+    );
+    let plan = |runtime: &mut Runtime, rows| {
+        runtime
+            .invoke(
+                "yinz-agent-model",
+                vec![
+                    json!("projects"),
+                    json!("PlanRemember"),
+                    json!([rows, "app", null, "next-trees"]),
+                ],
+            )
+            .unwrap()
+    };
+    let remember = plan(&mut runtime, rows.clone());
+    assert_eq!(remember, fixture["remember"]);
+    let mutations = &remember["Ok"][1];
+    assert_eq!(
+        runtime
+            .invoke(
+                "yinz-data-apply",
+                vec![json!("shared:yinz"), mutations.clone()]
+            )
+            .unwrap(),
+        fixture["apply_report"]
+    );
+    rows["truncated"] = json!(true);
+    rows["next_cursor"] = json!(17);
+    assert_eq!(plan(&mut runtime, rows), fixture["remember_incomplete"]);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            fixture["project_fetch"].clone(),
+            json!({"DataApply": {"namespace": "shared:yinz", "mutations": fixture["remember"]["Ok"][1]}})
+        ]
+    );
+}
+
+#[test]
 fn agent_model_boundary_rejects_unknown_operations_and_invalid_arguments() {
     let mut runtime = Runtime::new(|_, _, _| panic!("pure models must not call the host")).unwrap();
     for (namespace, operation, args) in [

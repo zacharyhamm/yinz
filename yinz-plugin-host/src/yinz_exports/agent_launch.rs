@@ -21,9 +21,7 @@ use yinz_types::agent::control::{AgentOutcome, AgentResponse};
 use yinz_types::agent::launch::LaunchReason;
 use yinz_types::agent::{AgentLaunchResources, AgentSpawnSpec, SpawnedAgent};
 use yinz_types::command::{CommandToRun, GitCheckout, PaneTarget};
-use yinz_types::data::{
-    DataError, FetchRequest, NewPanePlacement, SpawnAgentResponse, AGENT_PANE_CONTEXT,
-};
+use yinz_types::data::{DataError, NewPanePlacement, SpawnAgentResponse, AGENT_PANE_CONTEXT};
 use yinz_types::input::command::{RunCommand, RunCommandAction, TerminalAction};
 use yinz_types::input::layout::Run;
 use yinz_types::internal_ids::SessionName;
@@ -265,7 +263,7 @@ pub(super) fn prepare_agent_with_plan(
     apply_project_worktree_dir(&mut checkout, spec.worktree_dir.as_deref(), &source, || {
         data_access.plugin_data().fetch(
             project_data::store::SHARED,
-            &FetchRequest::entity("project").limit(project_data::store::LIST_FETCH_LIMIT),
+            &project_data::store::project_list_request(),
         )
     })?;
     let requested_branch = match &checkout {

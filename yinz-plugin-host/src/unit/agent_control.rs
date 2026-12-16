@@ -11,7 +11,7 @@ use yinz_types::command::GitCheckout;
 use yinz_types::command::PaneTarget;
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TerminalId;
-use yinz_types::plugin_data::Mutation;
+use yinz_types::plugin_data::{FetchRequest, Mutation};
 
 #[test]
 fn provider_usage_replies_keep_the_request_client_and_generation_without_screen_work() {
@@ -1571,6 +1571,37 @@ fn new_project_data(directory: &std::path::Path) -> DataAccess {
             .unwrap();
     }
     data
+}
+
+#[test]
+fn project_registry_rejects_truncated_fetch() {
+    use project_data::store::{project_def, LIST_FETCH_LIMIT, SHARED};
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = DataAccess::sqlite(temp.path());
+    assert!(projects(&data).unwrap().is_empty());
+
+    let store = data.plugin_data();
+    store
+        .define_entity(SHARED, "test", &project_def(), false)
+        .unwrap();
+    let project = |index| {
+        let name = format!("project-{index}");
+        Mutation::put("project")
+            .uid(&name)
+            .set("name", name)
+            .set("root", format!("/project/{index}"))
+            .build()
+    };
+    let full_page: Vec<_> = (0..LIST_FETCH_LIMIT).map(project).collect();
+    store.apply(SHARED, &full_page).unwrap();
+    assert_eq!(projects(&data).unwrap().len(), LIST_FETCH_LIMIT as usize);
+
+    store.apply(SHARED, &[project(LIST_FETCH_LIMIT)]).unwrap();
+    assert_eq!(
+        projects(&data).unwrap_err(),
+        "project registry is incomplete"
+    );
 }
 
 fn new_project_request(destination: PathBuf) -> AgentRequest {

@@ -1,4 +1,6 @@
 //! Version two managed launches. Prompt acknowledgement is deliberately independent.
+pub mod options;
+
 use super::{control::AgentPlacement, AgentLaunchResources, AgentSpawnSpec, SpawnedAgent};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

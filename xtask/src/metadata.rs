@@ -207,7 +207,12 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-plugin-protocol", &["yinz-test-support", "yinz-types"]),
     (
         "yinz-builtins",
-        &["yinz-errors", "yinz-plugin-sdk", "yinz-test-support"],
+        &[
+            "project-data",
+            "yinz-errors",
+            "yinz-plugin-sdk",
+            "yinz-test-support",
+        ],
     ),
     (
         "yinz-plugin-sdk",
@@ -463,6 +468,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// Routing's production code needs only the error prelude; its tests build thread channels.
 /// Plugin host tests wrap failure toasts with the screen’s notification renderer.
 const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
+    ("yinz-builtins", &["project-data", "yinz-test-support"]),
     ("yinz-plugin-host", &["yinz-panes"]),
     ("yinz-routing", &["yinz-runtime"]),
     ("yinz-muse", &["yinz-test-support"]),
