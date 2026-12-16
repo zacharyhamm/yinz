@@ -22,7 +22,7 @@ use yinz_plugin_sdk::{
         data::{EventType, FileToOpen, PaneId},
         internal_ids::{DataRevision, DataRowId, TerminalId},
         pick::{PickKind, PickOptions},
-        plugin_data::{DataRows, DataValue, Mutation, Pred, REV_ABSENT},
+        plugin_data::{ApplyReport, DataRows, DataValue, Mutation, Pred, REV_ABSENT},
     },
     Actor, CommandResult, Error, Event, Host, PluginCommand as Command, TaskId, TypedReply,
 };
@@ -735,6 +735,7 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
         .context("Could not read the project registry")
     };
     let mut rows = fetch(request.clone())?;
+    let paged = infer_name && rows.truncated;
     while infer_name && rows.truncated {
         let cursor = rows
             .next_cursor
@@ -763,7 +764,54 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
             projects::assert_projects(&rows, "root", &[root]).map_err(|error| anyhow!(error))?,
         ]
     };
-    let matching = projects::from_rows(&rows);
+    if let Some(result) = reuse_project(&rows, infer_name, name, root) {
+        // Check all pages before using their result, including a duplicate name from a replaced row.
+        if paged {
+            let report = apply_projects(host, mutations).map_err(|error| match error {
+                Error::Host(message) if message.starts_with("data conflict: ") => {
+                    anyhow!("The project registry changed. Submit again to recheck it.")
+                },
+                error => anyhow!(error).context("Could not verify the project registry"),
+            })?;
+            if report.rows_written != 0
+                || report.rows_deleted != 0
+                || !report.ids.is_empty()
+                || report.per_mutation != [0]
+            {
+                return Err(anyhow!("The host did not confirm the project registry."));
+            }
+        }
+        return result;
+    }
+    let project = project(name, root)?;
+    let mut put = projects::to_mutation(&project);
+    if let Mutation::Put { expect_rev, .. } = &mut put {
+        *expect_rev = Some(REV_ABSENT);
+    } else {
+        return Err(anyhow!(
+            "Could not build an insert-only project registration."
+        ));
+    }
+    mutations.push(put);
+    let report = apply_projects(host, mutations).context("Could not save the project")?;
+    if report.rows_written != 1 || report.rows_deleted != 0 || report.ids.len() != 1 {
+        return Err(anyhow!(
+            "The host did not confirm the project registration. Check the project registry."
+        ));
+    }
+    Ok(CreatedProject {
+        name: project.name,
+        root: project.root.into(),
+    })
+}
+
+fn reuse_project(
+    rows: &DataRows,
+    infer_name: bool,
+    name: &str,
+    root: &str,
+) -> Option<Result<CreatedProject>> {
+    let matching = projects::from_rows(rows);
     if matching.len() != rows.len()
         || matching.values().any(|saved| {
             (!infer_name && saved.name != name && saved.root != root)
@@ -771,9 +819,9 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
                     .is_ok_and(|valid| valid.name == saved.name && valid.root == saved.root)
         })
     {
-        return Err(anyhow!(
+        return Some(Err(anyhow!(
             "The project registry returned invalid matching rows."
-        ));
+        )));
     }
     let same_folder = |saved: &projects::Project| {
         saved.root == root
@@ -787,48 +835,33 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
         matching.get(name).filter(|saved| same_folder(saved))
     };
     if let Some(saved) = candidate {
-        return Ok(CreatedProject {
+        return Some(Ok(CreatedProject {
             name: saved.name.clone(),
             root: root.into(),
-        });
+        }));
     }
-    if let Some(saved) = matching.get(name) {
-        return Err(anyhow!(
+    matching.get(name).map(|saved| {
+        Err(anyhow!(
             "The name is already registered at {}. Enter another name or use the stored project.",
             saved.root
-        ));
-    }
-    let project = project(name, root)?;
-    let mut put = projects::to_mutation(&project);
-    if let Mutation::Put { expect_rev, .. } = &mut put {
-        *expect_rev = Some(REV_ABSENT);
-    } else {
-        return Err(anyhow!(
-            "Could not build an insert-only project registration."
-        ));
-    }
-    mutations.push(put);
-    let report = host
-        .call(
-            Command::DataApply {
-                namespace: Some(store::SHARED.into()),
-                mutations,
-            },
-            |reply| match reply {
-                TypedReply::DataApply(report) => Some(report),
-                _ => None,
-            },
-        )
-        .context("Could not save the project")?;
-    if report.rows_written != 1 || report.rows_deleted != 0 || report.ids.len() != 1 {
-        return Err(anyhow!(
-            "The host did not confirm the project registration. Check the project registry."
-        ));
-    }
-    Ok(CreatedProject {
-        name: project.name,
-        root: project.root.into(),
+        ))
     })
+}
+
+fn apply_projects(
+    host: &mut Host<'_>,
+    mutations: Vec<Mutation>,
+) -> std::result::Result<ApplyReport, Error> {
+    host.call(
+        Command::DataApply {
+            namespace: Some(store::SHARED.into()),
+            mutations,
+        },
+        |reply| match reply {
+            TypedReply::DataApply(report) => Some(report),
+            _ => None,
+        },
+    )
 }
 
 fn registry_revisions(rows: &DataRows) -> Result<Vec<(DataRowId, DataRevision)>> {

@@ -268,6 +268,20 @@ fn fetch_project_page(test: &mut Test, after: DataRowId, result: DataRows) {
     .unwrap();
 }
 
+fn assert_registry(entries: &[(&str, &str, i64, i64)]) -> Command {
+    Command::DataApply {
+        namespace: Some("shared:yinz".into()),
+        mutations: vec![Mutation::AssertRows {
+            entity: "project".into(),
+            filter: Pred::not_null("root"),
+            rows: entries
+                .iter()
+                .map(|&(_, _, id, rev)| (DataRowId::new(id), DataRevision::new(rev)))
+                .collect(),
+        }],
+    }
+}
+
 fn expect_providers(test: &mut Test) {
     test.expect(
         Command::GetAgentProviders,
@@ -749,7 +763,7 @@ fn paged_registry_reuses_physical_root_in_name_order() {
     let link = link.to_str().unwrap();
     let other = base.to_str().unwrap();
 
-    for (first, second, expected) in [
+    for (mut first, second, expected) in [
         (
             vec![("a", link, 5, 7), ("z", real, 9, 10)],
             ("other", other, 11, 1),
@@ -770,6 +784,15 @@ fn paged_registry_reuses_physical_root_in_name_order() {
         };
         fetch(&mut test, "", real, first_page);
         fetch_project_page(&mut test, cursor, rows(&[second]));
+        first.push(second);
+        test.expect(
+            assert_registry(&first),
+            TypedReply::DataApply(ApplyReport {
+                per_mutation: vec![0],
+                ..ApplyReport::default()
+            }),
+        )
+        .unwrap();
         expect_providers(&mut test);
         release_probe(&mut test);
         deliver(&mut test, checked(context, real));
@@ -782,6 +805,47 @@ fn paged_registry_reuses_physical_root_in_name_order() {
         act(&mut test, Action::Finish);
         assert_eq!(view(&test).phase, Phase::Closed);
     }
+}
+
+#[test]
+fn paged_registry_changed_between_fetches_keeps_draft_for_retry() {
+    let mut test = setup("/work");
+    edit(&mut test, "src", "", " ");
+    let context = submit(&mut test, "/work/src");
+    define(&mut test);
+    // A writer swaps the matching root from a to b and replaces an unrelated row.
+    // The mixed pages could neither select a coherent alias nor form a name-keyed registry.
+    let first = [
+        ("other", "/elsewhere", 1, 1),
+        ("b", "/elsewhere", 2, 1),
+        ("z", "/real", 3, 1),
+    ];
+    let second = [("a", "/elsewhere", 4, 2), ("other", "/elsewhere", 5, 1)];
+    let cursor = DataRowId::new(3);
+    fetch(
+        &mut test,
+        "",
+        "/real",
+        DataRows {
+            truncated: true,
+            next_cursor: Some(cursor),
+            ..rows(&first)
+        },
+    );
+    fetch_project_page(&mut test, cursor, rows(&second));
+    deny(
+        &mut test,
+        assert_registry(&[first.as_slice(), second.as_slice()].concat()),
+        "data conflict: the rows of `project` changed; reload and retry",
+    );
+    release_probe(&mut test);
+    deliver(&mut test, checked(context, "/real"));
+    let current = view(&test);
+    assert_eq!(current.phase, Phase::Editing);
+    assert_eq!(current.draft, draft("src", "", " "));
+    assert_eq!(current.project, None);
+    assert!(current.status.contains("The project registry changed"));
+    assert!(current.status.contains("Submit again"));
 }
 
 #[test]
