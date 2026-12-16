@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use insta::assert_snapshot;
+use std::{fs, path::Path};
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, keys, normalized, start_yinz, GridSnapshot,
@@ -9,6 +10,10 @@ use yinz_integration_tests::{
 use yinz_types::data::InputMode;
 
 const ARROW_DOWN: &[u8] = b"\x1b[B";
+const UNLOCK_FIRST_SNAPSHOT: &str =
+    "switching_keybind_presets_updates_the_status_bar_without_a_new_tab";
+const DEFAULT_SNAPSHOT: &str =
+    "switching_keybind_presets_updates_the_status_bar_without_a_new_tab-2";
 
 fn open_presets_screen(yinz: &TestSession) {
     yinz.wait_until("configuration plugin opened", |grid_snapshot| {
@@ -53,6 +58,31 @@ fn wait_for_default_status_bar(yinz: &TestSession) -> GridSnapshot {
     })
 }
 
+#[track_caller]
+fn assert_status_bar_snapshot(name: &str, grid_snapshot: GridSnapshot) {
+    // Insta can remove pending files and append snapshot references even with updates disabled.
+    if std::env::var("INSTA_UPDATE").as_deref() != Ok("no") {
+        assert_snapshot!(name, normalized(&grid_snapshot));
+        return;
+    }
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/snapshots")
+        .join(format!("keybind_presets__{name}.snap"));
+    let snapshot = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+        .replace("\r\n", "\n");
+    let (_, expected) = snapshot
+        .strip_prefix("---\n")
+        .and_then(|snapshot| snapshot.split_once("\n---\n"))
+        .unwrap_or_else(|| panic!("missing snapshot header in {}", path.display()));
+    let actual = normalized(&grid_snapshot);
+    assert!(
+        actual.trim_end() == expected.trim_end(),
+        "{name}\n--- expected grid ---\n{expected}\n--- actual grid ---\n{actual}"
+    );
+}
+
 /// Switching keybinding presets reconfigures the running session: the status bar must pick up
 /// the new base mode and keybinds in the existing tab, without a new tab being opened to force a
 /// fresh ModeUpdate.
@@ -80,7 +110,7 @@ fn switching_keybind_presets_updates_the_status_bar_without_a_new_tab() {
     });
     assert_eq!(code, 0, "{output}");
     let grid_snapshot = wait_for_unlock_first_status_bar(&yinz);
-    assert_snapshot!(normalized(&grid_snapshot));
+    assert_status_bar_snapshot(UNLOCK_FIRST_SNAPSHOT, grid_snapshot);
 
     yinz.send_stdin(&keys::key('o'));
     yinz.send_stdin(&keys::key('c'));
@@ -88,7 +118,7 @@ fn switching_keybind_presets_updates_the_status_bar_without_a_new_tab() {
     apply_selected_preset_and_close(&yinz, 1, "Ctrl +");
 
     let grid_snapshot = wait_for_default_status_bar(&yinz);
-    assert_snapshot!(normalized(&grid_snapshot));
+    assert_status_bar_snapshot(DEFAULT_SNAPSHOT, grid_snapshot);
 
     yinz.quit();
 }
