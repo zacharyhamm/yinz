@@ -763,22 +763,41 @@ fn background_plugin_order_is_local_even_when_locations_repeat() {
 
 #[test]
 fn hooks_order_is_local_and_value_changes_stay_narrow() {
-    let hook = |name, plugin| node(name, vec![json!(plugin)], vec![]);
-    let state = snapshot(section(
+    let entry = |name, value| node(name, vec![json!(value)], vec![]);
+    let mut agent_exit = entry("agent_exit", "yinz:agent-exit");
+    agent_exit.children = vec![entry("alpha", "one"), entry("beta", "two")];
+    let mut state = snapshot(section(
         "hooks",
         vec![
-            hook("agent_exit", "yinz:agent-exit"),
-            hook("context_menu", ""),
-            hook("notification", ""),
+            agent_exit,
+            entry("context_menu", ""),
+            entry("notification", ""),
         ],
     ));
+    state.saved[0].children[0].children[0] = entry("alpha", "saved");
+    state.overrides.push(patch(
+        &["hooks", "agent_exit", "alpha"],
+        entry("alpha", "one"),
+    ));
     let mut draft = open_draft(&state, "hooks");
+    let agent_exit = at(&draft, &[0]);
+    let beta = at(&draft, &[0, 1]);
+    draft.move_child(agent_exit, beta, 0).unwrap();
+    let mut whole_hook = open_draft(&state, "hooks");
+    let replace = whole_hook
+        .stage_replace(
+            at(&whole_hook, &[0]),
+            draft.root().unwrap().children()[0].node(),
+        )
+        .unwrap();
+    whole_hook.apply(replace, false).unwrap();
     let menu = at(&draft, &[1]);
     draft.move_child(at(&draft, &[]), menu, 0).unwrap();
     let mut whole = open_draft(&state, "hooks");
     whole.replace_section(draft.root().unwrap().node()).unwrap();
     for destination in [Destination::Session, Destination::Permanent] {
         assert!(draft.edit(destination.clone()).unwrap().is_none());
+        assert!(whole_hook.edit(destination.clone()).unwrap().is_none());
         assert!(whole.edit(destination).unwrap().is_none());
     }
     draft
@@ -789,8 +808,23 @@ fn hooks_order_is_local_and_value_changes_stay_narrow() {
             wire(&draft, destination).patches,
             [patch(
                 &["hooks", "context_menu"],
-                hook("context_menu", "yinz:context-menu")
+                entry("context_menu", "yinz:context-menu")
             )]
+        );
+    }
+    draft
+        .set_argument(beta, 0, Scalar::Text, "changed")
+        .unwrap();
+    for destination in [Destination::Session, Destination::Permanent] {
+        assert_eq!(
+            wire(&draft, destination).patches,
+            [
+                patch(
+                    &["hooks", "context_menu"],
+                    entry("context_menu", "yinz:context-menu")
+                ),
+                patch(&["hooks", "agent_exit", "beta"], entry("beta", "changed")),
+            ]
         );
     }
 }

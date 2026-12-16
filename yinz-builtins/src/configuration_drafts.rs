@@ -757,11 +757,11 @@ impl Draft<'_> {
         {
             bail!("This configuration setting can only be saved permanently");
         }
-        let before = self.original.map(expand_keybinds);
-        let after = current.as_ref().map(expand_keybinds);
+        let before = self.original.map(diff_node);
+        let after = current.as_ref().map(diff_node);
         let documents = std::iter::once(self.snapshot.saved.as_slice())
             .chain(self.snapshot.clients.values().map(Vec::as_slice))
-            .map(|document| root(document, self.name).map(|node| node.map(expand_keybinds)))
+            .map(|document| root(document, self.name).map(|node| node.map(diff_node)))
             .collect::<Result<Vec<_>>>()?;
         let overrides = self
             .snapshot
@@ -832,7 +832,7 @@ impl Draft<'_> {
         if let Some(pair) = paths.windows(2).find(|pair| pair[1].starts_with(pair[0])) {
             bail!("Configuration edits overlap at {:?}", pair[0]);
         }
-        diff.check_replay_order(before.as_ref(), &paths)?;
+        diff.check_replay_order(before.as_ref(), &resets, &paths)?;
         Ok((!paths.is_empty()).then(|| Edit {
             revision: self.snapshot.revision.clone(),
             destination,
@@ -889,9 +889,13 @@ fn expanded_paths(path: &[String]) -> Result<Vec<Vec<String>>> {
     Ok(vec![path])
 }
 
-fn expand_keybinds(root: &Node) -> Node {
+fn diff_node(root: &Node) -> Node {
     let mut root = root.clone();
-    if root.name == "keybinds" {
+    if root.name == "hooks" {
+        for hook in &mut root.children {
+            hook.children.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+    } else if root.name == "keybinds" {
         for mode in root
             .children
             .iter_mut()
@@ -923,8 +927,8 @@ fn expand_keybinds(root: &Node) -> Node {
 fn ordered(parent: &[String]) -> bool {
     match parent.first().map(String::as_str) {
         None | Some("env" | "themes" | "plugins" | "ui" | "web") => false,
-        Some("hooks" | "load_plugins") if parent.len() == 1 => false,
-        Some("keybinds") => parent.len() > 2,
+        Some("load_plugins") if parent.len() == 1 => false,
+        Some("hooks" | "keybinds") => parent.len() > 2,
         _ => true,
     }
 }
@@ -1252,16 +1256,15 @@ impl Diff<'_> {
             bail!("Configuration normalization changes the edit path {path:?}");
         }
         let insertion = before.is_none() && after.is_some();
-        // A complete session replacement can supply a chord missing from the saved document.
-        let session_binding_replacement = !self.permanent
-            && whole
+        // A whole binding can supply a chord missing from another layer.
+        let whole_binding = whole
             && matches!(path, [root, mode, _] if root == "keybinds" && concrete_mode(mode))
             && after.is_some_and(|node| is_chord_node(&node.name));
         for root in &self.documents {
             let observed = lookup(
                 root.as_ref(),
                 path,
-                after.is_none() || insertion || self.scalar || session_binding_replacement,
+                after.is_none() || insertion || self.scalar || whole_binding,
             )?;
             // Scalar settings have explicit reconciliation intent even if the selected
             // client has no value. Insertion of a collection entry has no such intent.
@@ -1311,9 +1314,18 @@ impl Diff<'_> {
         Ok(())
     }
 
-    fn check_replay_order(&self, before: Option<&Node>, touched: &[&[String]]) -> Result<()> {
-        for patch in &self.patches {
-            let path = &patch.path;
+    fn check_replay_order(
+        &self,
+        before: Option<&Node>,
+        resets: &BTreeSet<Vec<String>>,
+        touched: &[&[String]],
+    ) -> Result<()> {
+        let operations = self
+            .patches
+            .iter()
+            .map(|patch| (patch.path.as_slice(), patch.node.is_some()))
+            .chain(resets.iter().map(|path| (path.as_slice(), false)));
+        for (path, writes_leaf) in operations {
             if !self.permanent
                 && !self
                     .overrides
@@ -1324,8 +1336,8 @@ impl Diff<'_> {
                 continue;
             }
             for (i, part) in path.iter().enumerate().skip(1) {
-                // A removal can move an ancestor that survives when its creating record is dropped.
-                if patch.node.is_none() && i + 1 == path.len() {
+                // Removing or resetting a record can move a surviving ordered ancestor.
+                if !writes_leaf && i + 1 == path.len() {
                     break;
                 }
                 let parent = &path[..i];
