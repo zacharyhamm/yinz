@@ -1311,7 +1311,7 @@ fn preset_rebind_restores_notification_only_secondary_after_clear() {
 }
 
 #[test]
-fn preset_rebind_missing_base_anchor_blocks_moving_a_partial_secondary_family() {
+fn preset_rebind_missing_base_anchor_requires_ownership_to_move_secondary() {
     let mut config = parsed_preset(Preset::Default, &[Alt]);
     config
         .keybinds
@@ -1326,20 +1326,35 @@ fn preset_rebind_missing_base_anchor_blocks_moving_a_partial_secondary_family() 
         Err(Conflict::OwnershipRequired(ModifierField::Secondary)),
     );
     assert!(draft.is_dirty());
-    assert_binding(
-        &config.keybinds,
-        Normal,
-        "Alt a",
-        Some(Action::ActivateLastNotification),
-    );
-    assert_binding(
-        &config.keybinds,
-        Normal,
-        "Alt u",
-        Some(Action::ReturnFromNotification),
-    );
-    assert_binding(&config.keybinds, RenamePane, "Alt u", Some(Action::NoOp));
-    assert_binding(&config.keybinds, Pane, "Alt n", Some(NEW_PANE));
+    let surviving = [
+        (Normal, "a", Action::ActivateLastNotification),
+        (Normal, "u", Action::ReturnFromNotification),
+        (RenamePane, "u", Action::NoOp),
+        (Pane, "n", NEW_PANE),
+    ];
+    for (mode, bare, action) in &surviving {
+        assert_binding(
+            &config.keybinds,
+            *mode,
+            &format!("Alt {bare}"),
+            Some(action.clone()),
+        );
+    }
+
+    open_preset(&mut draft, &config, Preset::Default, &[Alt]);
+    assert_eq!(draft.secondary(), Some(&[Super].into()));
+    replay(&mut draft, &mut config);
+    assert!(!draft.is_dirty());
+    assert_binding(&config.keybinds, Normal, "Super n", None);
+    for (mode, bare, action) in surviving {
+        assert_binding(&config.keybinds, mode, &format!("Alt {bare}"), None);
+        assert_binding(
+            &config.keybinds,
+            mode,
+            &format!("Super {bare}"),
+            Some(action),
+        );
+    }
 }
 
 #[test]
