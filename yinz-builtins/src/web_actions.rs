@@ -15,6 +15,7 @@ use yinz_plugin_sdk::{Actor, Event, Host, PluginCommand, TaskId};
 const MAX_ACTIVE: usize = 64;
 const MAX_RECENT: usize = 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+const MAX_JSON_ITEMS: usize = 100_000;
 const VIEW_CAP: Duration = Duration::from_secs(40);
 const VIEW_REPLY: &str = "agent-view-response";
 
@@ -643,6 +644,7 @@ fn member<'a>(value: &'a mut Value, key: &str) -> Result<&'a mut Value> {
 
 #[derive(Default)]
 struct JsonBudget {
+    projection_values: usize,
     visits: usize,
     bytes: usize,
 }
@@ -651,7 +653,7 @@ impl JsonBudget {
     fn visit(&mut self, bytes: usize) -> Result<()> {
         self.visits += 1;
         self.bytes = self.bytes.saturating_add(bytes);
-        if self.visits > 100_000 || self.bytes > 64 * 1024 * 1024 {
+        if self.visits > MAX_JSON_ITEMS || self.bytes > 64 * 1024 * 1024 {
             bail!("web action JSON exceeds traversal limits");
         }
         Ok(())
@@ -668,6 +670,18 @@ fn walk_json(
         bail!("web action JSON exceeds traversal limits");
     }
     budget.visit(0)?;
+    if strip_annotations {
+        budget.projection_values += 1;
+        let width = match value {
+            Value::Object(fields) => fields.len(),
+            Value::Array(values) => values.len(),
+            _ => 0,
+        };
+        // Steel checks container width before discarding annotations.
+        if budget.projection_values.saturating_add(width) > MAX_JSON_ITEMS {
+            bail!("web action JSON exceeds traversal limits");
+        }
+    }
     // Steel's public-row validation charges object keys and string bytes as additional visits.
     match value {
         Value::Object(fields) => {
@@ -702,3 +716,7 @@ fn send(id: u64, response: Response, host: &mut Host<'_>) {
         host.log("web response send failed");
     }
 }
+
+#[cfg(test)]
+#[path = "unit/web_actions.rs"]
+mod tests;
