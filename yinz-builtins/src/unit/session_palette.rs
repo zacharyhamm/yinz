@@ -403,6 +403,36 @@ fn long_discovery_status_labels_keep_distinguishing_host_text() {
     let matched = test.page(&format!("{prefix}-east"), after());
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0].id, rows[0].id);
+
+    let tail = "z".repeat(30);
+    let aliases = ["east", "west"]
+        .map(|region| ["a", "b"].map(|variant| format!("{prefix}-{region}-{tail}-{variant}.net")));
+    let mut mixed = Inventory {
+        entries: aliases
+            .iter()
+            .flatten()
+            .map(|alias| entry(Destination::Remote(alias.clone()), None, "Loading"))
+            .collect(),
+        ..refreshed
+    };
+    let loading = test.page("Loading", observation(&snapshot, Some(&mixed)));
+    for (pair, name) in mixed.entries.chunks_exact_mut(2).zip(["build", "deploy"]) {
+        pair[0].status = "Discovery failed".into();
+        pair[1].name = Some(name.into());
+        pair[1].status = "Running".into();
+    }
+    let obs = || observation(&snapshot, Some(&mixed));
+    let failed = test.page("Discovery failed", obs());
+    assert_eq!(failed.len(), 2);
+    for (index, region) in ["east", "west"].into_iter().enumerate() {
+        let row = &failed[index];
+        assert!(row.label.contains(region), "{}", row.label);
+        assert_eq!(row.id, loading[2 * index].id);
+        let matched = test.page(&aliases[index][0], obs());
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, row.id);
+        assert_eq!(test.resolve(row, obs()), Err("Discovery failed".into()));
+    }
 }
 
 #[test]
@@ -1048,9 +1078,11 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
     let rows = test.page("displayed name", observation(&snapshot, None));
     assert_eq!(rows.len(), 2);
     assert!(rows[0].label.contains("fallback shell title"));
-    assert!(rows[0].description.ends_with("… · Exited \\(6\\)"));
+    assert!(rows[0].description.starts_with("Tab 1 · Exited \\(6\\) · "));
+    assert!(rows[0].description.ends_with('…'));
     assert!(rows[1].label.contains("display plugin title"));
-    assert!(rows[1].description.ends_with("… · Running"));
+    assert!(rows[1].description.starts_with("Tab 1 · Running · "));
+    assert!(rows[1].description.ends_with('…'));
     let exited = test.page("displayed name Exited (6)", observation(&snapshot, None));
     assert_eq!(exited.len(), 1);
     assert_eq!(exited[0].id, rows[0].id);
@@ -1105,6 +1137,32 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
     assert!(test
         .resolve(&rows[1], observation(&snapshot, None))
         .is_err());
+
+    let local = &mut snapshot.live_sessions[0];
+    local.is_current_session = true;
+    let shared = "x".repeat(233);
+    for (index, id) in [terminal, plugin].into_iter().enumerate() {
+        let tab = &mut local.tabs[index];
+        tab.name.clone_from(&shared);
+        local
+            .panes
+            .panes
+            .insert(tab.position, vec![pane(id, "shell")]);
+    }
+    let obs = || observation(&snapshot, None);
+    let rows = test.page("shell", obs());
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].description, rows[1].description);
+    for (index, id) in [terminal, plugin].into_iter().enumerate() {
+        let number = index + 1;
+        assert!(rows[index]
+            .description
+            .starts_with(&format!("Tab {number} · Running · ")));
+        let matched = test.page(&format!("{shared} (tab {number})"), obs());
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, rows[index].id);
+        assert_eq!(test.resolve(&rows[index], obs()), Ok(Intent::FocusPane(id)));
+    }
 }
 
 #[test]
