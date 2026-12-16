@@ -93,12 +93,18 @@ pub enum FamilyOwnership {
         leader: Option<KeyWithModifier>,
         slots: BTreeSet<(InputMode, ManagedKey)>,
     },
+    /// Refresh lost a selected Locked exit. The surviving slots require reselection.
+    LostLockedExit {
+        leader: KeyWithModifier,
+        slots: BTreeSet<(InputMode, ManagedKey)>,
+    },
 }
 
 impl FamilyOwnership {
     fn leader(&self) -> Option<&KeyWithModifier> {
         match self {
             Self::Selected { leader, .. } => leader.as_ref(),
+            Self::LostLockedExit { leader, .. } => Some(leader),
             Self::Unknown | Self::Absent => None,
         }
     }
@@ -185,12 +191,12 @@ pub enum BindingConflict {
     },
     ProtectedExit,
     AmbiguousToggle,
-    /// Choose an ordinary chord or restore this old toggle slot before using
-    /// modified Escape or Enter, which requires a recognizable full toggle.
+    /// Choose an ordinary chord or select all toggle slots before using
+    /// modified Escape or Enter.
     ModifiedExitNeedsCompleteToggle,
-    /// Restore the Locked exit before editing the surviving primary shortcuts.
+    /// Reselect the primary shortcuts after losing the selected Locked exit.
     MissingPrimaryAnchor,
-    /// Restore the matching Locked exit before recapturing the toggle.
+    /// Reselect the toggle after losing the selected Locked exit.
     MissingToggleAnchor,
     LastLockedExit,
 }
@@ -371,9 +377,13 @@ impl RebindDraft {
         }
         if let Some(secondary) = &self.secondary {
             let active = ownership.base == Locked || !secondary.is_empty();
+            let bare = ownership
+                .secondary
+                .leader()
+                .map_or(BareKey::Char('n'), |key| key.bare_key);
             ownership.secondary = Family::Secondary(ownership.base).plan(
                 &ownership.secondary,
-                letter('n', active.then_some(secondary)),
+                chord(bare, active.then_some(secondary)),
                 false,
                 &mut changes,
             )?;
@@ -573,17 +583,24 @@ impl Family {
     }
 
     fn retain_owned(self, bindings: &Bindings, ownership: &mut FamilyOwnership) {
-        let FamilyOwnership::Selected { leader, slots } = ownership else {
-            return;
+        let (leader, slots) = match ownership {
+            FamilyOwnership::Selected { leader, slots } => (leader.as_mut(), slots),
+            FamilyOwnership::LostLockedExit { leader, slots } => (Some(leader), slots),
+            _ => return,
         };
-        *leader = leader.take().map(canonical);
+        let leader = leader.map(|key| {
+            *key = canonical(key.clone());
+            &*key
+        });
+        let exit = (Locked, ManagedKey::Leader);
+        let expected_exit = matches!(self, Self::Primary | Self::Unlock) && slots.contains(&exit);
         let catalog = self.catalog();
         let mut has_binding = false;
         slots.retain(|slot| {
             let Some(action) = catalog.get(slot) else {
                 return false;
             };
-            let Some(key) = self.key(leader.as_ref(), slot.1) else {
+            let Some(key) = self.key(leader, slot.1) else {
                 return true;
             };
             let retained = bindings
@@ -592,8 +609,15 @@ impl Family {
             has_binding |= retained;
             retained
         });
-        if leader.is_some() && !has_binding {
-            *ownership = FamilyOwnership::Unknown;
+        if let Some(leader) = leader {
+            if !has_binding {
+                *ownership = FamilyOwnership::Unknown;
+            } else if expected_exit && !slots.contains(&exit) {
+                *ownership = FamilyOwnership::LostLockedExit {
+                    leader: leader.clone(),
+                    slots: std::mem::take(slots),
+                };
+            }
         }
     }
 
@@ -618,29 +642,31 @@ impl Family {
             },
             FamilyOwnership::Absent => (None, self.preset_slots(has_secondary, false)),
             FamilyOwnership::Selected { leader, slots } => (leader.as_ref(), slots.clone()),
-        };
-        if let Some(old) = old {
-            if matches!(self, Self::Primary | Self::Unlock) && !slots.contains(&(Locked, Leader)) {
-                let reason = if self == Self::Primary {
-                    BindingConflict::MissingPrimaryAnchor
-                } else {
-                    BindingConflict::MissingToggleAnchor
+            FamilyOwnership::LostLockedExit { leader, .. } => {
+                let reason = match self {
+                    Self::Primary => BindingConflict::MissingPrimaryAnchor,
+                    Self::Unlock => BindingConflict::MissingToggleAnchor,
+                    Self::Secondary(_) => {
+                        return Err(Conflict::OwnershipRequired(ModifierField::Secondary))
+                    },
                 };
-                return Err(binding_conflict((Locked, old.clone()), reason));
-            }
-            if self == Self::Unlock
-                && (exit_key(old) || leader.as_ref().is_some_and(exit_key))
+                return Err(binding_conflict((Locked, leader.clone()), reason));
+            },
+        };
+        if self == Self::Unlock {
+            let old_exit = old.filter(|key| exit_key(key));
+            let new_exit = leader.as_ref().filter(|key| exit_key(key));
+            if let Some(key) = old_exit.or(new_exit)
                 && let Some(mode) = MODES
                     .into_iter()
-                    .filter(|mode| toggle_mode(*mode))
-                    .find(|mode| !slots.contains(&(*mode, Leader)))
+                    .find(|mode| toggle_mode(*mode) && !slots.contains(&(*mode, Leader)))
             {
-                let (mode, reason) = if exit_key(old) {
+                let (mode, reason) = if old_exit.is_some() {
                     (Locked, BindingConflict::AmbiguousToggle)
                 } else {
                     (mode, BindingConflict::ModifiedExitNeedsCompleteToggle)
                 };
-                return Err(binding_conflict((mode, old.clone()), reason));
+                return Err(binding_conflict((mode, old.unwrap_or(key).clone()), reason));
             }
         }
         if matches!(self, Self::Primary | Self::Unlock)
@@ -785,19 +811,28 @@ impl<'a> Changes<'a> {
     fn check_locked_exit(&self, live: InputMode, key: &KeyWithModifier) -> Result<(), Conflict> {
         let mut locked_reachable = live == Locked;
         let mut has_exit = false;
-        let final_modes = self
+        let final_bindings = self
             .bindings
             .iter()
             .filter(|(slot, _)| {
                 !self.removals.contains(*slot) && !self.destinations.contains_key(*slot)
             })
-            .map(|((mode, _), actions)| (*mode, resulting_mode(*mode, actions)))
-            .chain(self.destinations.iter().map(|((mode, _), action)| {
-                (*mode, resulting_mode(*mode, std::slice::from_ref(action)))
-            }));
-        for (mode, after) in final_modes {
+            .map(|((mode, _), actions)| (*mode, actions.as_slice()))
+            .chain(
+                self.destinations
+                    .iter()
+                    .map(|((mode, _), action)| (*mode, std::slice::from_ref(action))),
+            );
+        for (mode, actions) in final_bindings {
+            let after = resulting_mode(mode, actions);
             locked_reachable |= mode != Locked && after == Locked;
-            has_exit |= mode == Locked && after != Locked;
+            has_exit |= mode == Locked
+                && after != Locked
+                && !actions.iter().any(|action| match action {
+                    Action::Detach | Action::SwitchSession { .. } => true,
+                    Action::SkipConfirm { action } => **action == Action::Quit,
+                    _ => false,
+                });
         }
         if locked_reachable && !has_exit {
             return Err(binding_conflict(

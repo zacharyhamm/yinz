@@ -469,6 +469,36 @@ fn partial_modified_exit_cannot_be_removed_as_a_toggle() {
 }
 
 #[test]
+fn enabling_a_partial_toggle_rejects_modified_exit_keys() {
+    let mut draft = RebindDraft::default();
+    draft.refresh(
+        &info(Locked, &[(Locked, "F10", vec![switch(Normal)])]),
+        Some(ManagedOwnership {
+            base: Locked,
+            primary: FamilyOwnership::Selected {
+                leader: None,
+                slots: [(Normal, ManagedKey::Leader), (Locked, ManagedKey::Leader)].into(),
+            },
+            secondary: FamilyOwnership::Unknown,
+        }),
+    );
+
+    for chord in ["Super Enter", "Super Esc"] {
+        let chord = key(chord);
+        draft.begin_capture();
+        assert_eq!(draft.key(chord.clone()), Some(Intent::Captured));
+        assert_eq!(
+            plan(&draft),
+            Err(binding_conflict(
+                (Resize, chord),
+                BindingConflict::ModifiedExitNeedsCompleteToggle,
+            ))
+        );
+        assert!(draft.is_dirty());
+    }
+}
+
+#[test]
 fn enabling_an_inactive_selection_requires_a_locked_exit() {
     for (base, proposed) in [(Normal, "Alt g"), (Locked, "F10")] {
         let mut draft = RebindDraft::default();

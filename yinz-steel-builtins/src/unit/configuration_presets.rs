@@ -408,6 +408,41 @@ fn preset_rebind_clear_default_primary_checks_the_final_locked_routes() {
     );
     assert!(draft.is_dirty());
 
+    for actions in [
+        vec![Action::Detach, switch(Normal)],
+        vec![switch(Normal), Action::Detach],
+        vec![
+            Action::SwitchSession {
+                name: "another-session".into(),
+                tab_position: None,
+                pane_id: None,
+                layout: None,
+                cwd: None,
+            },
+            switch(Normal),
+        ],
+        vec![
+            Action::SkipConfirm {
+                action: Box::new(Action::Quit),
+            },
+            switch(Normal),
+        ],
+    ] {
+        let mut detached = config.clone();
+        detached
+            .keybinds
+            .get_input_mode_mut(&Locked)
+            .insert(key("F11"), actions);
+        refresh(&mut draft, &detached, Normal);
+        assert_conflict(
+            edits(&draft, &detached.keybinds),
+            Locked,
+            "Ctrl g",
+            BindingConflict::LastLockedExit,
+        );
+        assert!(draft.is_dirty());
+    }
+
     // The opposite order leaves Locked, so the preserved entry is safe.
     let mut with_exit = config.clone();
     with_exit
@@ -929,6 +964,10 @@ fn preset_rebind_missing_unlock_exit_blocks_a_parallel_toggle() {
         .insert(key("Ctrl g"), vec![switch(Normal), Action::NoOp]);
     let mut draft = RebindDraft::default();
     open_preset(&mut draft, &config, Preset::UnlockFirst, &[Alt]);
+    let ownership = plan(&draft, &config.keybinds).unwrap().ownership;
+    let mut draft = RebindDraft::default();
+    refresh_with(&mut draft, &config, Locked, ownership);
+    refresh(&mut draft, &config, Locked);
     assert_eq!(draft.unlock(), Some(&key("Ctrl g")));
     draft.begin_capture();
     assert_eq!(draft.key(key("F11")), Some(Intent::Captured));
@@ -976,6 +1015,69 @@ fn preset_rebind_installs_an_absent_unlock_toggle_with_select_cancel_intact() {
     assert_binding(&config.keybinds, Locked, "F10", Some(switch(Normal)));
     refresh(&mut draft, &config, Locked);
     assert!(!draft.is_dirty());
+}
+
+#[test]
+fn preset_rebind_repeats_a_limited_lock_entry_activation() {
+    for (preset, base, first, second) in [
+        (Preset::Default, Normal, "Alt g", "Super g"),
+        (Preset::UnlockFirst, Locked, "F11", "F12"),
+    ] {
+        let mut config = parsed_preset(preset, &[Alt]);
+        for bindings in config.keybinds.0.values_mut() {
+            bindings.remove(&key("Ctrl g"));
+        }
+        config
+            .keybinds
+            .get_input_mode_mut(&Locked)
+            .insert(key("F10"), vec![switch(Normal)]);
+        let mut draft = RebindDraft::default();
+        refresh_with(
+            &mut draft,
+            &config,
+            base,
+            Some(ManagedOwnership {
+                base,
+                primary: FamilyOwnership::Selected {
+                    leader: None,
+                    slots: [(Normal, ManagedKey::Leader)].into(),
+                },
+                secondary: FamilyOwnership::Unknown,
+            }),
+        );
+        if base == Locked {
+            draft.begin_capture();
+            assert_eq!(draft.key(key(first)), Some(Intent::Captured));
+        } else {
+            draft.toggle_modifier(ModifierField::Primary, Alt);
+        }
+        let ownership = replay(&mut draft, &mut config);
+        assert!(!draft.is_dirty());
+        assert_binding(&config.keybinds, Normal, first, Some(switch(Locked)));
+
+        let mut reopened = RebindDraft::default();
+        refresh_with(&mut reopened, &config, base, Some(ownership));
+        refresh(&mut reopened, &config, base);
+        if base == Locked {
+            reopened.begin_capture();
+            assert_eq!(reopened.key(key(second)), Some(Intent::Captured));
+        } else {
+            reopened.toggle_modifier(ModifierField::Primary, Alt);
+            reopened.toggle_modifier(ModifierField::Primary, Super);
+        }
+        replay(&mut reopened, &mut config);
+        assert!(!reopened.is_dirty());
+        for mode in MODES {
+            assert_binding(&config.keybinds, mode, first, None);
+            assert_binding(
+                &config.keybinds,
+                mode,
+                second,
+                (mode == Normal).then(|| switch(Locked)),
+            );
+        }
+        assert_binding(&config.keybinds, Locked, "F10", Some(switch(Normal)));
+    }
 }
 
 fn assert_secondary(keys: &Keybinds, preset: Preset, former: &str, current: Option<&str>) {
@@ -1269,6 +1371,66 @@ fn preset_rebind_moves_a_known_secondary_reduced_to_one_binding() {
         "Super f",
         Some(Action::ToggleFloatingPanes),
     );
+    assert_binding(&config.keybinds, Pane, "Super Shift n", None);
+}
+
+#[test]
+fn preset_rebind_secondary_modifier_moves_keep_the_selected_new_pane_key() {
+    let mut config = parsed_preset(Preset::Default, &[Alt]);
+    let normal = config.keybinds.get_input_mode_mut(&Normal);
+    normal.remove(&key("Alt n"));
+    normal.insert(key("Alt F10"), vec![NEW_PANE]);
+    normal.insert(key("Super n"), vec![NEW_PANE]);
+    let mut draft = RebindDraft::default();
+    refresh_with(
+        &mut draft,
+        &config,
+        Normal,
+        Some(ManagedOwnership {
+            base: Normal,
+            primary: FamilyOwnership::Unknown,
+            secondary: FamilyOwnership::Selected {
+                leader: Some(key("Alt F10")),
+                slots: [
+                    (Normal, ManagedKey::Leader),
+                    (Normal, ManagedKey::Shortcut(BareKey::Char('f'))),
+                ]
+                .into(),
+            },
+        }),
+    );
+
+    draft.toggle_modifier(ModifierField::Secondary, Alt);
+    draft.toggle_modifier(ModifierField::Secondary, Super);
+    let ownership = replay(&mut draft, &mut config);
+    assert!(!draft.is_dirty());
+    assert_binding(&config.keybinds, Normal, "Alt F10", None);
+    assert_binding(&config.keybinds, Normal, "Alt f", None);
+    assert_binding(&config.keybinds, Normal, "Super F10", Some(NEW_PANE));
+    assert_binding(
+        &config.keybinds,
+        Normal,
+        "Super f",
+        Some(Action::ToggleFloatingPanes),
+    );
+
+    let mut reopened = RebindDraft::default();
+    refresh_with(&mut reopened, &config, Normal, Some(ownership));
+    reopened.toggle_modifier(ModifierField::Secondary, KeyModifier::Shift);
+    replay(&mut reopened, &mut config);
+    assert!(!reopened.is_dirty());
+    assert_binding(&config.keybinds, Normal, "Super F10", None);
+    assert_binding(&config.keybinds, Normal, "Super f", None);
+    assert_binding(&config.keybinds, Normal, "Super n", Some(NEW_PANE));
+    assert_binding(&config.keybinds, Normal, "Super Shift F10", Some(NEW_PANE));
+    assert_binding(&config.keybinds, Normal, "Super Shift n", None);
+    assert_binding(
+        &config.keybinds,
+        Normal,
+        "Super Shift f",
+        Some(Action::ToggleFloatingPanes),
+    );
+    assert_binding(&config.keybinds, Pane, "Alt n", Some(NEW_PANE));
     assert_binding(&config.keybinds, Pane, "Super Shift n", None);
 }
 
