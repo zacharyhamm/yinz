@@ -89,10 +89,13 @@ pub enum FamilyOwnership {
     /// Enabling it uses the ordinary preset layout.
     Absent,
     /// The slots are an allowlist. Omitted slots stay excluded across moves.
-    /// A cleared modifier selection retains its bare leader key with empty modifiers.
-    /// Only Unlock First activates ordinary secondary slots with bare keys.
     Selected {
         leader: Option<KeyWithModifier>,
+        slots: BTreeSet<(InputMode, ManagedKey)>,
+    },
+    /// A cleared family retains its leader key and slot allowlist for reactivation.
+    Inactive {
+        bare_key: BareKey,
         slots: BTreeSet<(InputMode, ManagedKey)>,
     },
     /// Refresh lost a selected Locked exit. The surviving slots require reselection.
@@ -107,7 +110,16 @@ impl FamilyOwnership {
         match self {
             Self::Selected { leader, .. } => leader.as_ref(),
             Self::LostLockedExit { leader, .. } => Some(leader),
-            Self::Unknown | Self::Absent => None,
+            Self::Unknown | Self::Absent | Self::Inactive { .. } => None,
+        }
+    }
+
+    fn bare_key(&self) -> Option<BareKey> {
+        match self {
+            Self::Inactive { bare_key, .. } => {
+                Some(canonical(KeyWithModifier::new(*bare_key)).bare_key)
+            },
+            _ => self.leader().map(|key| key.bare_key),
         }
     }
 }
@@ -131,8 +143,11 @@ impl ManagedOwnership {
         };
         let has_secondary = !secondary.is_empty();
         let equal = has_secondary && primary == secondary;
-        let select = |family: Family, bare, modifiers| FamilyOwnership::Selected {
-            leader: letter(bare, Some(modifiers)),
+        let select = |family: Family, bare, modifiers: &Modifiers| FamilyOwnership::Selected {
+            leader: Some(KeyWithModifier::new_with_modifiers(
+                BareKey::Char(bare),
+                modifiers.clone(),
+            )),
             slots: family.preset_slots(has_secondary, equal),
         };
         let primary = if base == Normal && primary.is_empty() {
@@ -206,10 +221,16 @@ pub enum BindingConflict {
 #[derive(Default)]
 pub struct RebindDraft {
     snapshot: Option<Snapshot>,
-    primary: Option<Modifiers>,
-    secondary: Option<Modifiers>,
+    primary: Option<ModifierChoice>,
+    secondary: Option<ModifierChoice>,
     unlock: Option<KeyWithModifier>,
     capturing: bool,
+}
+
+struct ModifierChoice {
+    modifiers: Modifiers,
+    // Keep the comparison value if a refresh loses ownership while this edit is pending.
+    baseline: Modifiers,
 }
 
 struct Snapshot {
@@ -245,12 +266,14 @@ impl RebindDraft {
     pub fn primary(&self) -> Option<&BTreeSet<KeyModifier>> {
         self.primary
             .as_ref()
+            .map(|choice| &choice.modifiers)
             .or_else(|| self.current_modifiers(ModifierField::Primary))
     }
 
     pub fn secondary(&self) -> Option<&BTreeSet<KeyModifier>> {
         self.secondary
             .as_ref()
+            .map(|choice| &choice.modifiers)
             .or_else(|| self.current_modifiers(ModifierField::Secondary))
     }
 
@@ -279,20 +302,16 @@ impl RebindDraft {
         if self.capturing || (field == ModifierField::Primary && self.unlock_first()) {
             return;
         }
-        let mut modifiers = match field {
-            ModifierField::Primary => self.primary(),
-            ModifierField::Secondary => self.secondary(),
+        let baseline = self.current_modifiers(field).cloned().unwrap_or_default();
+        let pending = self.pending_modifier(field);
+        let mut choice = pending.take().unwrap_or_else(|| ModifierChoice {
+            modifiers: baseline.clone(),
+            baseline,
+        });
+        if !choice.modifiers.remove(&modifier) {
+            choice.modifiers.insert(modifier);
         }
-        .cloned()
-        .unwrap_or_default();
-        if !modifiers.remove(&modifier) {
-            modifiers.insert(modifier);
-        }
-        match field {
-            ModifierField::Primary => self.primary = Some(modifiers),
-            ModifierField::Secondary => self.secondary = Some(modifiers),
-        }
-        self.clear_matching_choices();
+        *pending = (choice.modifiers != choice.baseline).then_some(choice);
     }
 
     pub fn begin_capture(&mut self) {
@@ -359,11 +378,8 @@ impl RebindDraft {
         let mut ownership = snapshot.ownership.clone();
         let mut changes = Changes::new(&snapshot.bindings);
         if let Some(primary) = &self.primary {
-            let bare = ownership
-                .primary
-                .leader()
-                .map_or(BareKey::Char('g'), |key| key.bare_key);
-            let leader = chord(bare, Some(primary));
+            let bare = ownership.primary.bare_key().unwrap_or(BareKey::Char('g'));
+            let leader = KeyWithModifier::new_with_modifiers(bare, primary.modifiers.clone());
             // Include Select in a new preset layout only when secondary is known empty.
             let exclude_select = matches!(ownership.secondary, FamilyOwnership::Unknown)
                 || self.secondary().is_some_and(|mods| !mods.is_empty());
@@ -371,21 +387,14 @@ impl RebindDraft {
                 Family::Primary.plan(&ownership.primary, leader, exclude_select, &mut changes)?;
         }
         if let Some(unlock) = &self.unlock {
-            ownership.primary = Family::Unlock.plan(
-                &ownership.primary,
-                Some(unlock.clone()),
-                false,
-                &mut changes,
-            )?;
+            ownership.primary =
+                Family::Unlock.plan(&ownership.primary, unlock.clone(), false, &mut changes)?;
         }
         if let Some(secondary) = &self.secondary {
-            let bare = ownership
-                .secondary
-                .leader()
-                .map_or(BareKey::Char('n'), |key| key.bare_key);
+            let bare = ownership.secondary.bare_key().unwrap_or(BareKey::Char('n'));
             ownership.secondary = Family::Secondary(ownership.base).plan(
                 &ownership.secondary,
-                chord(bare, Some(secondary)),
+                KeyWithModifier::new_with_modifiers(bare, secondary.modifiers.clone()),
                 false,
                 &mut changes,
             )?;
@@ -425,34 +434,34 @@ impl RebindDraft {
             ModifierField::Primary => snapshot.ownership.primary.leader(),
             ModifierField::Secondary => snapshot.ownership.secondary.leader(),
         };
-        key.filter(|key| base == Locked || !key.key_modifiers.is_empty())
-            .map(|key| &key.key_modifiers)
+        key.map(|key| &key.key_modifiers)
+    }
+
+    fn pending_modifier(&mut self, field: ModifierField) -> &mut Option<ModifierChoice> {
+        match field {
+            ModifierField::Primary => &mut self.primary,
+            ModifierField::Secondary => &mut self.secondary,
+        }
     }
 
     fn clear_matching_choices(&mut self) {
-        let matches = |draft: &Self, pending: &Modifiers, field| {
-            let ownership = draft.snapshot.as_ref().map(|snapshot| match field {
+        for field in [ModifierField::Primary, ModifierField::Secondary] {
+            let ownership = self.snapshot.as_ref().map(|snapshot| match field {
                 ModifierField::Primary => &snapshot.ownership.primary,
                 ModifierField::Secondary => &snapshot.ownership.secondary,
             });
-            !matches!(ownership, Some(FamilyOwnership::Unknown))
-                && draft
-                    .current_modifiers(field)
-                    .map_or_else(|| pending.is_empty(), |current| pending == current)
-        };
-        if self
-            .primary
-            .as_ref()
-            .is_some_and(|pending| matches(self, pending, ModifierField::Primary))
-        {
-            self.primary = None;
-        }
-        if self
-            .secondary
-            .as_ref()
-            .is_some_and(|pending| matches(self, pending, ModifierField::Secondary))
-        {
-            self.secondary = None;
+            if matches!(ownership, Some(FamilyOwnership::Unknown)) {
+                continue;
+            }
+            let baseline = self.current_modifiers(field).cloned().unwrap_or_default();
+            let pending = self.pending_modifier(field);
+            if let Some(choice) = pending {
+                if choice.modifiers == baseline {
+                    *pending = None;
+                } else {
+                    choice.baseline = baseline;
+                }
+            }
         }
         if self.unlock.as_ref().is_some_and(|pending| {
             self.snapshot
@@ -580,11 +589,6 @@ impl Family {
 
     fn key(self, leader: Option<&KeyWithModifier>, key: ManagedKey) -> Option<KeyWithModifier> {
         let leader = leader?;
-        if leader.key_modifiers.is_empty()
-            && !matches!(self, Self::Unlock | Self::Secondary(Locked))
-        {
-            return None;
-        }
         match key {
             ManagedKey::Leader => Some(leader.clone()),
             ManagedKey::Shortcut(bare_key) => {
@@ -645,7 +649,7 @@ impl Family {
     fn plan(
         self,
         ownership: &FamilyOwnership,
-        leader: Option<KeyWithModifier>,
+        leader: KeyWithModifier,
         has_secondary: bool,
         changes: &mut Changes<'_>,
     ) -> Result<FamilyOwnership, Conflict> {
@@ -663,6 +667,7 @@ impl Family {
             },
             FamilyOwnership::Absent => (None, self.preset_slots(has_secondary, false)),
             FamilyOwnership::Selected { leader, slots } => (leader.as_ref(), slots.clone()),
+            FamilyOwnership::Inactive { slots, .. } => (None, slots.clone()),
             FamilyOwnership::LostLockedExit { leader, .. } => {
                 let reason = match self {
                     Self::Primary => BindingConflict::MissingPrimaryAnchor,
@@ -674,9 +679,12 @@ impl Family {
                 return Err(binding_conflict((Locked, leader.clone()), reason));
             },
         };
+        let new = (!leader.key_modifiers.is_empty()
+            || matches!(self, Self::Unlock | Self::Secondary(Locked)))
+        .then_some(&leader);
         if self == Self::Unlock {
             let old_exit = old.filter(|key| exit_key(key));
-            let new_exit = leader.as_ref().filter(|key| exit_key(key));
+            let new_exit = new.filter(|key| exit_key(key));
             if let Some(key) = old_exit.or(new_exit)
                 && let Some(mode) = MODES
                     .into_iter()
@@ -704,12 +712,22 @@ impl Family {
                 changes.move_binding(
                     slot.0,
                     self.key(old, slot.1),
-                    self.key(leader.as_ref(), slot.1),
+                    self.key(new, slot.1),
                     action.clone(),
                 )?;
             }
         }
-        Ok(FamilyOwnership::Selected { leader, slots })
+        Ok(if new.is_some() {
+            FamilyOwnership::Selected {
+                leader: Some(leader),
+                slots,
+            }
+        } else {
+            FamilyOwnership::Inactive {
+                bare_key: leader.bare_key,
+                slots,
+            }
+        })
     }
 }
 
@@ -930,17 +948,6 @@ fn exit_key(key: &KeyWithModifier) -> bool {
 
 fn plain_exit(key: &KeyWithModifier) -> bool {
     exit_key(key) && key.key_modifiers.is_empty()
-}
-
-fn chord(bare_key: BareKey, modifiers: Option<&Modifiers>) -> Option<KeyWithModifier> {
-    modifiers.map(|modifiers| KeyWithModifier {
-        bare_key,
-        key_modifiers: modifiers.clone(),
-    })
-}
-
-fn letter(bare: char, modifiers: Option<&Modifiers>) -> Option<KeyWithModifier> {
-    chord(BareKey::Char(bare), modifiers)
 }
 
 fn switch(input_mode: InputMode) -> Action {

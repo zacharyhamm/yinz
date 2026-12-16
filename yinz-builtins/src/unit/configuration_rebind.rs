@@ -57,6 +57,24 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
     draft.toggle_modifier(ModifierField::Secondary, Alt);
     assert!(!draft.is_dirty());
 
+    draft.refresh(&info(Normal, &[]), None);
+    for field in [ModifierField::Primary, ModifierField::Secondary] {
+        draft.toggle_modifier(field, Alt);
+        assert_eq!(
+            draft.plan(|_, _| panic!("unknown ownership needs selection")),
+            Err(Conflict::OwnershipRequired(field))
+        );
+        draft.toggle_modifier(field, Alt);
+        assert!(!draft.is_dirty());
+        assert_eq!(
+            draft
+                .plan(|_, _| panic!("clean draft needs no authority"))
+                .unwrap()
+                .edits,
+            BindingEdits::default()
+        );
+    }
+
     let mut normal = info(
         Normal,
         &[
