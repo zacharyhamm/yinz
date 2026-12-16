@@ -58,7 +58,7 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
             (Locked, "Ctrl g", vec![switch(Normal)]),
             (Normal, "Ctrl g", vec![switch(Locked)]),
             (Normal, "Alt n", vec![NEW_PANE]),
-            (Pane, "Alt n", vec![NEW_PANE]),
+            (Pane, "Alt f", vec![Action::ToggleFloatingPanes]),
         ],
     );
     draft.refresh(&normal);
@@ -72,7 +72,7 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
             (Locked, "Shift g", vec![switch(Normal)]),
             (Normal, "Shift g", vec![switch(Locked)]),
             (Normal, "Ctrl n", vec![NEW_PANE]),
-            (Pane, "Ctrl n", vec![NEW_PANE]),
+            (Pane, "Ctrl f", vec![Action::ToggleFloatingPanes]),
         ],
     );
     normal.mode = Pane;
@@ -85,7 +85,7 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
         Normal,
         &[
             (Normal, "Super n", vec![NEW_PANE]),
-            (Pane, "Super n", vec![NEW_PANE]),
+            (Pane, "Super f", vec![Action::ToggleFloatingPanes]),
         ],
     ));
     assert_eq!(draft.primary(), None);
@@ -93,7 +93,13 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
     assert!(!draft.is_dirty());
 
     draft.toggle_modifier(ModifierField::Primary, Shift);
-    draft.refresh(&info(Locked, &[(Locked, "Alt g", vec![switch(Normal)])]));
+    draft.refresh(&info(
+        Locked,
+        &[
+            (Locked, "Alt g", vec![switch(Normal)]),
+            (Normal, "Alt g", vec![switch(Locked)]),
+        ],
+    ));
     assert!(!draft.is_dirty());
     assert_eq!(draft.unlock(), Some(&key("Alt g")));
     draft.begin_capture();
@@ -105,7 +111,13 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
 #[test]
 fn capture_and_editor_intents_use_exact_modifiers() {
     let mut draft = RebindDraft::default();
-    draft.refresh(&info(Locked, &[(Locked, "Ctrl g", vec![switch(Normal)])]));
+    draft.refresh(&info(
+        Locked,
+        &[
+            (Locked, "Ctrl g", vec![switch(Normal)]),
+            (Normal, "Ctrl g", vec![switch(Locked)]),
+        ],
+    ));
     assert_eq!(draft.key(key("Enter")), Some(Intent::Apply));
     assert_eq!(draft.key(key("Ctrl a")), Some(Intent::Save));
     assert_eq!(draft.key(key("Ctrl c")), Some(Intent::Reset));
@@ -250,7 +262,7 @@ fn competing_families_conflict_and_identical_proposals_collapse() {
             (Normal, "Ctrl G", vec![switch(Locked)]),
             (Normal, "Ctrl Shift n", vec![switch(Resize)]),
             (Normal, "Alt N", vec![NEW_PANE]),
-            (Pane, "Alt N", vec![NEW_PANE]),
+            (Pane, "Alt Shift f", vec![Action::ToggleFloatingPanes]),
         ],
     ));
     draft.toggle_modifier(ModifierField::Primary, Ctrl);
@@ -268,7 +280,8 @@ fn competing_families_conflict_and_identical_proposals_collapse() {
     );
 
     let bindings = BTreeMap::new();
-    let mut changes = Changes::new(&bindings);
+    let independent = BTreeSet::new();
+    let mut changes = Changes::new(&bindings, &independent);
     for chord in ["Super N", "Super Shift n"] {
         changes
             .move_binding(Normal, None, Some(canonical(key(chord))), NEW_PANE)
@@ -290,7 +303,7 @@ fn unknown_masked_and_mismatching_targets_reject_the_whole_delta() {
         Normal,
         &[
             (Normal, "Alt n", vec![NEW_PANE]),
-            (Pane, "Alt n", vec![NEW_PANE]),
+            (Pane, "Alt f", vec![Action::ToggleFloatingPanes]),
         ],
     ));
     to_super(&mut draft);
@@ -324,10 +337,11 @@ fn unknown_masked_and_mismatching_targets_reject_the_whole_delta() {
             draft.plan(|mode, candidate| {
                 if mode == Normal && *candidate == key(chord) {
                     target
-                } else if *candidate == key("Alt n") {
-                    WriteTarget::Unlayered(Some(&[NEW_PANE]))
                 } else {
-                    WriteTarget::Unlayered(None)
+                    let bindings = &draft.snapshot.as_ref().unwrap().bindings;
+                    WriteTarget::Unlayered(
+                        bindings.get(&(mode, candidate.clone())).map(Vec::as_slice),
+                    )
                 }
             }),
             Err(binding_conflict((Normal, key(chord)), reason))
@@ -337,13 +351,13 @@ fn unknown_masked_and_mismatching_targets_reject_the_whole_delta() {
     let edits = plan(&draft).unwrap();
     assert_eq!(
         edits.keys_to_unbind,
-        [(Normal, key("Alt n")), (Pane, key("Alt n"))]
+        [(Normal, key("Alt n")), (Pane, key("Alt f"))]
     );
     assert_eq!(
         edits.keys_to_rebind,
         [
             (Normal, key("Super n"), vec![NEW_PANE]),
-            (Pane, key("Super n"), vec![NEW_PANE])
+            (Pane, key("Super f"), vec![Action::ToggleFloatingPanes])
         ]
     );
 }
@@ -353,7 +367,10 @@ fn partial_modified_exit_cannot_be_removed_as_a_toggle() {
     let mut draft = RebindDraft::default();
     draft.refresh(&info(
         Locked,
-        &[(Locked, "Alt Enter", vec![switch(Normal)])],
+        &[
+            (Locked, "Alt Enter", vec![switch(Normal)]),
+            (Normal, "Alt Enter", vec![switch(Locked)]),
+        ],
     ));
     draft.begin_capture();
     assert_eq!(draft.key(key("F12")), Some(Intent::Captured));
