@@ -97,6 +97,15 @@ fn finder_waits_for_host_mount_then_replaces_the_overlay_and_retires_the_editor(
         Some(&json!("CloseSelf"))
     );
     assert_eq!(runtime.render(10, 80).unwrap(), "");
+
+    let (mut runtime, host) = plugin(json!({"open_pdf":"viewer --input={}" }));
+    mount(&mut runtime);
+    let file = "/tmp/a '雪.PDF";
+    selected(&mut runtime, &host, &format!("{file}\n"));
+    assert_eq!(
+        last(&host, "OpenCommandPaneInPlaceOfPaneId"),
+        json!([{"Terminal":10},{"path":"viewer","args":[format!("--input={file}")],"cwd":"/host/tmp"},true,{}])
+    );
 }
 
 #[test]
@@ -134,6 +143,16 @@ fn finder_openers_validate_every_entry_and_preserve_literal_arguments() {
             json!({"command":{"path":"bat","args":["/p/.gitignore"]}}),
         ),
         (
+            json!({"open_default":"bat","open_pdf":"viewer"}),
+            "/tmp/.profile.PDF",
+            json!({"command":{"path":"viewer","args":["/tmp/.profile.PDF"]}}),
+        ),
+        (
+            json!({"open_default":"bat","openers_json":"{\"pdf\":{\"argv\":[\"viewer\"]}}"}),
+            "/tmp/.profile.PDF",
+            json!({"command":{"path":"viewer","args":["/tmp/.profile.PDF"]}}),
+        ),
+        (
             json!({"open_pdf":"   ","open_default":"bat"}),
             "/a.pdf",
             json!("editor"),
@@ -146,6 +165,59 @@ fn finder_openers_validate_every_entry_and_preserve_literal_arguments() {
                 vec![configuration, json!(file), json!(file)]
             ),
             expected
+        );
+    }
+    assert_eq!(
+        call(
+            &mut runtime,
+            "ff-opener",
+            vec![
+                json!({"open_pdf":"viewer","open_default":"bat"}),
+                json!("/"),
+                json!("/tmp/folder.PDF")
+            ],
+        ),
+        json!({"command":{"path":"bat","args":["/tmp/folder.PDF"]}})
+    );
+    let error = runtime
+        .invoke(
+            "ff-opener",
+            vec![
+                json!({"open_pdf":"viewer bad\0"}),
+                json!("/a.pdf"),
+                json!("/a.pdf"),
+            ],
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("argv must not contain NUL"));
+
+    for id in ["7", "7.0", "7e0"] {
+        let configuration = json!({"openers_json":format!(r#"{{"pdf":{{"plugin_id":{id}}}}}"#)});
+        let result = call(
+            &mut runtime,
+            "ff-opener",
+            vec![configuration.clone(), json!("/a.pdf"), json!("/a.pdf")],
+        );
+        assert_eq!(
+            result["plugin_id"],
+            serde_json::from_str::<Value>(id).unwrap()
+        );
+        let decoded =
+            yinz_steel::binary::decode_command(json!({"GetPluginInfo":result["plugin_id"]}));
+        if id == "7" {
+            assert!(
+                matches!(decoded.unwrap(), yinz_types::data::PluginCommand::GetPluginInfo(Some(id)) if id == yinz_types::internal_ids::PluginId::new(7))
+            );
+        } else {
+            assert!(decoded.is_err(), "{id}");
+        }
+        assert_eq!(
+            call(
+                &mut runtime,
+                "ff-opener",
+                vec![configuration, json!("/a.txt"), json!("/a.txt")]
+            ),
+            json!("editor")
         );
     }
     for invalid in [
@@ -165,6 +237,10 @@ fn finder_openers_validate_every_entry_and_preserve_literal_arguments() {
         r#"{"pdf":{"plugin_id":7,"config":null}}"#,
         r#"{"pdf":{"plugin_id":null,"plugin":"reader"}}"#,
         r#"{"pdf":{"plugin_id":-1}}"#,
+        r#"{"pdf":{"plugin_id":null}}"#,
+        r#"{"pdf":{"plugin_id":1.2}}"#,
+        r#"{"pdf":{"plugin_id":4294967296}}"#,
+        r#"{"pdf":{"plugin_id":"7"}}"#,
         r#"{"pdf":{"plugin":"reader","delivery":"focus"}}"#,
     ] {
         let error = runtime
@@ -357,7 +433,7 @@ fn finder_script_and_selection_rules_preserve_paths_and_validate_options() {
         &mut runtime,
         "ff-script",
         vec![
-            json!({"file_command":"rg --files --hidden","fzf_args":"--preview 'head -50 {}'"}),
+            json!({"file_command":"  rg --files --hidden\n","fzf_args":"  --preview 'head -50 {}' \t\n"}),
             json!("/tmp/it's"),
         ],
     );
@@ -366,6 +442,16 @@ fn finder_script_and_selection_rules_preserve_paths_and_validate_options() {
     assert!(script.contains("fzf --prompt 'file> ' --preview 'head -50 {}'"));
     assert!(script.contains("esac > '/tmp/it'\\''s'"));
     assert!(!script.contains("git ls-files"));
+    let legacy = |runtime: &mut Runtime, config| {
+        call(runtime, "ff-script", vec![config, json!("/tmp/result")])
+    };
+    assert_eq!(
+        legacy(
+            &mut runtime,
+            json!({"file_command":" \t\n","fzf_args":" \n"})
+        ),
+        legacy(&mut runtime, json!({}))
+    );
     for (contents, structured, expected) in [
         ("/a\r\n/b", false, json!("/a\r")),
         ("\n", false, Value::Null),

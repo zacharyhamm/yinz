@@ -7243,7 +7243,11 @@ dependencies = [
 name = "yinz-builtins"
 version = "0.1.2-alpha.41"
 dependencies = [
+ "serde_json",
+ "tempfile",
+ "yinz-errors",
  "yinz-plugin-sdk",
+ "yinz-test-support",
 ]
 
 [[package]]

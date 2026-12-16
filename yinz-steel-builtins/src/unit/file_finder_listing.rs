@@ -51,6 +51,37 @@ fn options(kind: PickKind) -> ListingOptions {
 }
 
 #[test]
+fn standalone_listing_json_keeps_numeric_timeout_and_raw_fzf_args() {
+    let script = |raw: &str| {
+        let (mut runtime, host) = plugin(json!({
+            "listing_json":raw, "file_command":"exit 77", "fzf_args":"  --multi\t "
+        }));
+        runtime.update(json!({"HostFolderChanged":"/"})).unwrap();
+        let host = host.lock().unwrap();
+        host.commands
+            .iter()
+            .find_map(|command| command.get("OpenCommandPaneOverlay"))
+            .map(|command| command[0].clone())
+    };
+    let expected = script(r#"{"kind":"file"}"#).unwrap();
+    assert_eq!(expected["path"], "/bin/sh");
+    assert_eq!(expected["cwd"], "/host/work/project/src");
+    assert_eq!(expected["args"][0], "-c");
+    let command = expected["args"][1].as_str().unwrap();
+    assert!(command
+        .contains("fzf   --multi\t  --no-multi --read0 --print0 --no-print-query --no-expect"));
+    assert!(!command.contains("exit 77"));
+    for timeout in ["null", "false", "7", "1.0", "1e20", "18446744073709551615"] {
+        let raw = format!(r#"{{"kind":"file","timeoutMs":{timeout},"recursive":null}}"#);
+        assert_eq!(script(&raw), Some(expected.clone()), "{raw}");
+    }
+    for timeout in ["true", "0.5", "-1", "\"1\"", "[]"] {
+        let raw = format!(r#"{{"kind":"file","timeoutMs":{timeout}}}"#);
+        assert!(script(&raw).is_none(), "{raw}");
+    }
+}
+
+#[test]
 fn structured_scripts_preserve_paths_and_obey_traversal_options() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root '雪$()[*?]\\\n");
@@ -74,7 +105,7 @@ fn structured_scripts_preserve_paths_and_obey_traversal_options() {
         &bin.join("fzf"),
         "#!/bin/sh\nfor arg do\n  [ \"$arg\" != '--expect=' ] || exit 2\ndone\ncat\n",
     );
-    let out = temp.path().join("result");
+    let out = temp.path().join("result.sel");
     let run = |options: &ListingOptions| {
         let config = BTreeMap::from([("file_command".into(), "exit 77".into())]);
         let script = build_structured(&config, options, &root, out.to_str().unwrap()).unwrap();
@@ -84,7 +115,7 @@ fn structured_scripts_preserve_paths_and_obey_traversal_options() {
             .status()
             .unwrap();
         assert!(status.success());
-        assert!(!out.with_extension("candidates").exists());
+        assert!(!temp.path().join("result.sel.candidates").exists());
         let bytes = fs::read_to_string(&out).unwrap();
         bytes
             .split_terminator('\0')
@@ -112,36 +143,46 @@ fn structured_scripts_preserve_paths_and_obey_traversal_options() {
 
 #[test]
 fn structured_picker_keeps_accessible_folders_after_traversal_errors() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("root");
-    let blocked = root.join("blocked");
-    fs::create_dir_all(&blocked).unwrap();
-    fs::create_dir(root.join("accessible")).unwrap();
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for dir in ["accessible", "blocked", "partial"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
     let bin = temp.path().join("bin");
     fs::create_dir(&bin).unwrap();
     yinz_test_support::write_warm_script(&bin.join("fzf"), "cat");
-    let out = temp.path().join("selection");
-    let script = build_structured(
-        &BTreeMap::new(),
-        &options(PickKind::Directory),
-        &root,
-        out.to_str().unwrap(),
-    )
-    .unwrap();
-    let result = Command::new("/bin/sh")
-        .args(["-c", &script])
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .output()
-        .unwrap();
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(result.status.success(), "{result:?}");
-    let candidates = fs::read_to_string(&out).unwrap();
-    assert!(candidates
-        .split_terminator('\0')
-        .any(|path| path.ends_with("/accessible")));
+    yinz_test_support::write_warm_script(
+        &bin.join("find"),
+        r#"case "$PWD" in
+  */accessible) printf '%s\000' "$PWD";;
+  */partial) printf '%s\000' "$PWD"; exit 1;;
+  *) exit 1;;
+esac"#,
+    );
+    let out = temp.path().join("selection.sel");
+    for (roots, code, selected) in [
+        (vec!["accessible", "blocked"], 0, Some("accessible")),
+        (vec!["partial"], 0, Some("partial")),
+        (vec!["blocked", "accessible"], 10, None),
+        (vec!["accessible", "missing"], 10, None),
+    ] {
+        let mut request = options(PickKind::Directory);
+        request.roots = Some(roots.iter().map(|dir| (*dir).into()).collect());
+        let script =
+            build_structured(&BTreeMap::new(), &request, &root, out.to_str().unwrap()).unwrap();
+        let result = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code), "{roots:?}: {result:?}");
+        let output = fs::read_to_string(&out).unwrap();
+        let expected = selected
+            .map(|dir| format!("{}/{dir}\0", root.display()))
+            .unwrap_or_default();
+        assert_eq!(output, expected, "{roots:?}");
+        assert!(!temp.path().join("selection.sel.candidates").exists());
+    }
 }
 
 #[test]
@@ -205,14 +246,14 @@ fn listing_and_fzf_failures_are_not_cancellation() {
     let temp = tempfile::tempdir().unwrap();
     let bin = temp.path().join("bin");
     fs::create_dir(&bin).unwrap();
-    let out = temp.path().join("selection");
+    let out = temp.path().join("selection.sel");
     let mut request = options(PickKind::File);
     request.roots = Some(vec![temp
         .path()
         .join("missing")
         .to_string_lossy()
         .into_owned()]);
-    yinz_test_support::write_warm_script(&bin.join("fzf"), "#!/bin/sh\nexit 130\n");
+    yinz_test_support::write_warm_script(&bin.join("fzf"), "exit 130");
     let run = |request: &ListingOptions, path: String| {
         let script = build_structured(
             &BTreeMap::new(),
@@ -227,16 +268,20 @@ fn listing_and_fzf_failures_are_not_cancellation() {
             .status()
             .unwrap()
             .code();
-        assert!(!out.with_extension("candidates").exists());
+        assert!(!temp.path().join("selection.sel.candidates").exists());
         status
     };
     let path = format!("{}:/usr/bin:/bin", bin.display());
     assert_eq!(run(&request, path.clone()), Some(10));
     request.roots = None;
-    assert_eq!(run(&request, path.clone()), Some(0));
-    assert_eq!(fs::read(&out).unwrap(), Vec::<u8>::new());
-    yinz_test_support::write_warm_script(&bin.join("fzf"), "#!/bin/sh\nexit 2\n");
-    assert_eq!(run(&request, path), Some(12));
+    for (fzf_status, status) in [(1, 0), (130, 0), (2, 12)] {
+        yinz_test_support::write_warm_script(
+            &bin.join("fzf"),
+            &format!("printf '/already-selected\\000'\nexit {fzf_status}"),
+        );
+        assert_eq!(run(&request, path.clone()), Some(status));
+        assert!(fs::read(&out).unwrap().is_empty());
+    }
     fs::remove_file(bin.join("fzf")).unwrap();
     assert_eq!(run(&request, bin.to_string_lossy().into_owned()), Some(11));
 }
@@ -250,7 +295,7 @@ fn termination_signals_remove_candidates() {
         &bin.join("fzf"),
         "cat >/dev/null\nkill -\"$PICKER_SIGNAL\" \"$PPID\"\n",
     );
-    let out = temp.path().join("selection");
+    let out = temp.path().join("selection.sel");
     let script = build_structured(
         &BTreeMap::new(),
         &options(PickKind::File),
@@ -277,7 +322,10 @@ fn termination_signals_remove_candidates() {
         );
         waiter.join().unwrap();
         assert_eq!(status.code(), Some(code), "{signal}");
-        assert!(!out.with_extension("candidates").exists(), "{signal}");
+        assert!(
+            !temp.path().join("selection.sel.candidates").exists(),
+            "{signal}"
+        );
     }
 }
 
@@ -286,8 +334,20 @@ fn git_listing_preserves_literal_filenames() {
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("repo");
     fs::create_dir(&repo).unwrap();
-    assert!(Command::new("git")
+    let isolate_git = |command: &mut Command| {
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.excludesFile")
+            .env("GIT_CONFIG_VALUE_0", "/dev/null")
+            .env_remove("GIT_CONFIG_PARAMETERS");
+    };
+    let mut git = Command::new("git");
+    isolate_git(&mut git);
+    assert!(git
         .arg("init")
+        .arg("--template=")
         .arg(&repo)
         .output()
         .unwrap()
@@ -301,7 +361,9 @@ fn git_listing_preserves_literal_filenames() {
         .unwrap();
     for name in [" leading and trailing ", "a'\"雪,#?%2C.pdf", "a\r"] {
         fs::write(repo.join(name), "").unwrap();
-        let result = Command::new("/bin/sh")
+        let mut shell = Command::new("/bin/sh");
+        isolate_git(&mut shell);
+        let result = shell
             .args(["-c", script.as_str().unwrap()])
             .current_dir(&repo)
             .env(
@@ -323,5 +385,6 @@ fn git_listing_preserves_literal_filenames() {
             json!(repo.join(name).canonicalize().unwrap())
         );
         fs::remove_file(repo.join(name)).unwrap();
+        fs::remove_file(&output).unwrap();
     }
 }

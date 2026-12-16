@@ -12,7 +12,11 @@ workspace = true
 builtin-sdk-fixture = []
 
 [dependencies]
+serde_json = { workspace = true }
+yinz-errors = { path = "../yinz-errors" }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["test-support"] }
+yinz-test-support = { path = "../yinz-test-support" }

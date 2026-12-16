@@ -1,5 +1,7 @@
 //! Supported builtin tags and their migration destinations.
 
+pub mod file_finder;
+
 /// Private first argument for running a registered SDK builtin in a child.
 pub const BUILTIN_SDK_RUNNER_ARG: &str = "--builtin-sdk-runner";
 
