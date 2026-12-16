@@ -3565,6 +3565,126 @@ plugins {{ my-tools location="{}"; }}
     }
 }
 
+#[test]
+fn plugin_status_session_discovery() {
+    let root = tempfile::tempdir().unwrap();
+    let socket_file = root.path().join("socket-file");
+    std::fs::write(&socket_file, "").unwrap();
+    let status = |target: &str| {
+        command(root.path())
+            .env("YINZ_SOCKET_DIR", &socket_file)
+            .args(["plugins", "status", target])
+            .output()
+            .unwrap()
+    };
+    let declared = output_text(status("strider"));
+    for text in [
+        "yinz:strider declared runner: steel (runtime status unknown:",
+        socket_file.to_str().unwrap(),
+        "check YINZ_SOCKET_DIR",
+    ] {
+        assert!(declared.contains(text), "{declared}");
+    }
+    failure(status("plugin_42"), "check YINZ_SOCKET_DIR");
+
+    let session = Session::start(
+        |dir| {
+            std::fs::write(
+                dir.join("config.kdl"),
+                "load_plugins clear-defaults=true {}",
+            )
+            .unwrap()
+        },
+        false,
+    );
+    let mut second = command(session.0.path());
+    second.args([
+        "--config",
+        "config.kdl",
+        "attach",
+        "--create-background",
+        "another-session",
+    ]);
+    output_text(second.output().unwrap());
+    let status = |target: &str| {
+        command(session.0.path())
+            .args(["--config", "config.kdl", "plugins", "status", target])
+            .output()
+            .unwrap()
+    };
+    let builtin = status("strider");
+    let id = status("plugin_42");
+    output_text(
+        command(session.0.path())
+            .args(["kill-session", "another-session"])
+            .output()
+            .unwrap(),
+    );
+    let reason = "multiple sessions available; pass --session NAME";
+    assert_eq!(
+        output_text(builtin).trim(),
+        format!("yinz:strider declared runner: steel (runtime status unknown: {reason})")
+    );
+    failure(id, reason);
+}
+
+#[test]
+fn plugin_status_interrupts_inspect() {
+    use nix::{
+        poll::{poll, PollFd, PollFlags, PollTimeout},
+        sys::signal::{kill, Signal},
+        unistd::Pid,
+    };
+    use std::{
+        io,
+        os::{
+            fd::AsFd,
+            unix::{net::UnixListener, process::ExitStatusExt},
+        },
+        time::Duration,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let sockets = root
+        .path()
+        .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR);
+    std::fs::create_dir(&sockets).unwrap();
+    let listener = UnixListener::bind(sockets.join("blocked")).unwrap();
+    let timeout = Duration::from_secs(10);
+    for signal in [Signal::SIGINT, Signal::SIGTERM] {
+        let mut child = command(root.path())
+            .args([
+                "--session",
+                "blocked",
+                "plugins",
+                "status",
+                "strider",
+                "repl",
+            ])
+            .spawn()
+            .unwrap();
+        let result = (|| -> io::Result<()> {
+            let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+            if poll(&mut fds, PollTimeout::try_from(timeout).unwrap())? == 0 {
+                return Err(io::Error::other("Status did not connect"));
+            }
+            let (mut peer, _) = listener.accept()?;
+            peer.set_read_timeout(Some(timeout))?;
+            // Wait for the request and hold its reply while interrupting Status.
+            peer.read_exact(&mut [0])?;
+            kill(Pid::from_raw(child.id() as i32), signal)?;
+            io::copy(&mut peer, &mut io::sink())?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        result.expect("Status must close the Inspect connection when interrupted");
+        assert_eq!(status.signal(), Some(signal as i32));
+    }
+}
+
 #[cfg(feature = "builtin-sdk-fixture")]
 #[test]
 fn builtin_sdk_inspection_offline() {
@@ -3892,11 +4012,22 @@ fn builtin_sdk_inspection_lifecycle() {
         plugins.contains(&initial) && plugins.contains(&other),
         "{list}"
     );
+    let repository = root.join("repo");
+    fs::create_dir(&repository).unwrap();
+    fs::write(repository.join("main.scm"), "(void)").unwrap();
+    fs::create_dir(root.join("config.d")).unwrap();
+    let alias_config = root.join("config.d/status.kdl");
+    fs::write(
+        &alias_config,
+        format!("plugins {{ {first} repo={repository:?} entrypoint=\"main.scm\"; }}\n"),
+    )
+    .unwrap();
     let ambiguous = session.run(&["plugins", "status", TAG], None);
     assert!(!ambiguous.status.success());
     let error = String::from_utf8_lossy(&ambiguous.stderr);
     for part in [
         "ambiguous plugin",
+        "yinz plugins log plugin_N",
         "instance ID",
         &first,
         &second,
@@ -3906,6 +4037,11 @@ fn builtin_sdk_inspection_lifecycle() {
         assert!(error.contains(part), "{error}");
     }
     assert!(!error.contains("--configuration-json"), "{error}");
+    let shadowed = status(&first);
+    assert!(shadowed.starts_with(&format!("{first}:")), "{shadowed}");
+    assert!(shadowed.contains("user-managed"), "{shadowed}");
+    assert_eq!(log(&first, None)["plugins"], json!([initial]));
+    fs::remove_file(alias_config).unwrap();
 
     fs::write(&control, "reloaded").unwrap();
     success(session.run(&["plugins", "reload", &first, "--json"], None));

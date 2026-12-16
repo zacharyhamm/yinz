@@ -661,7 +661,7 @@ impl PluginBridge {
                     .as_ref()
                     .is_some_and(|run| matches!(run.location, RunPluginLocation::Yinz(_)))
             {
-                "select a matching plugin_N instance ID"
+                "use `yinz plugins log plugin_N` with a matching instance ID"
             } else {
                 "specify --configuration-json"
             };

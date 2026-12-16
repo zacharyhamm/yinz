@@ -1771,10 +1771,14 @@ fn run_plugins(
                 .clone()
                 .unwrap_or_else(|| paths.data_dir().to_path_buf());
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let signals = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM]
-                .map(|signal| signal_hook::flag::register(signal, cancel.clone()))
-                .into_iter()
-                .collect::<std::io::Result<Vec<_>>>()?;
+            let signals = if repository_status {
+                Vec::new()
+            } else {
+                [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM]
+                    .map(|signal| signal_hook::flag::register(signal, cancel.clone()))
+                    .into_iter()
+                    .collect::<std::io::Result<Vec<_>>>()?
+            };
             let result = (|| -> anyhow::Result<()> {
                 let mut completed = std::collections::BTreeSet::new();
                 for name in selected {
@@ -2215,12 +2219,30 @@ fn inspect_plugin(
         Ok(target) => target,
         Err(error) => return Ok((None, Some(format!("{error:#}")))),
     };
-    let session = requested.or_else(|| match get_active_session(paths) {
-        ActiveSession::One(session) => Some(session),
-        _ => None,
-    });
-    let Some(session) = session else {
-        return Ok((None, None));
+    let session = match requested {
+        Some(session) => session,
+        None => match get_sessions(paths) {
+            Ok(sessions) => match sessions.as_slice() {
+                [(session, _)] => session.clone(),
+                [] => return Ok((None, None)),
+                _ => {
+                    return Ok((
+                        None,
+                        Some("multiple sessions available; pass --session NAME".into()),
+                    ))
+                },
+            },
+            Err(error) => {
+                return Ok((
+                    None,
+                    Some(format!(
+                        "could not discover sessions in {}: {}; check YINZ_SOCKET_DIR",
+                        paths.socket_dir().display(),
+                        std::io::Error::from(error)
+                    )),
+                ));
+            },
+        },
     };
     let request = plugin_lifecycle_request(
         yinz_types::cli::PluginOperation::Inspect,

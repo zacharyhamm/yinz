@@ -421,7 +421,9 @@ Use `plugins list --running --json` to inspect locations, configurations, backgr
 Use `plugins status TAG` for a builtin, or pass a builtin alias, a `yinz:` URL, or
 an instance ID in the selected local session. A cold builtin shows its local
 declaration and whether runtime status is unknown or the plugin is not loaded.
-When configurations are ambiguous, use one of the reported instance IDs.
+When several local sessions are available, select one with `--session NAME`
+before `plugins`. When configurations are ambiguous, run `yinz plugins log plugin_N`
+with one of the reported instance IDs and the same session selection.
 For a remote session, inspect the runtime with `plugins list --running` or `plugins log`
 and the global `--remote` option.
 Plain listings and each runtime entry in `plugins log` show the software
