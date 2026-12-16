@@ -1,5 +1,7 @@
 //! Supported builtin tags, their migration destinations and shared UI helpers.
 
+pub mod bar_hints;
+pub mod bar_tips;
 pub mod common_ui;
 pub mod file_finder;
 

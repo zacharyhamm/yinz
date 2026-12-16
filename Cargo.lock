@@ -8079,6 +8079,7 @@ dependencies = [
  "tempfile",
  "yinz-builtins",
  "yinz-config",
+ "yinz-plugin-sdk",
  "yinz-runtime",
  "yinz-steel",
  "yinz-test-support",

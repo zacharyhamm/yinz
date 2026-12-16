@@ -21,7 +21,10 @@ const NAMES: [&str; 10] = [
 ];
 
 fn tips(cache: Option<String>) -> (Runtime, Arc<Mutex<Host>>) {
-    let mut replies = BTreeMap::from([("GetYinzVersion".into(), json!("test"))]);
+    let mut replies = BTreeMap::from([
+        ("GetYinzVersion".into(), json!("test")),
+        ("FsWrite".into(), json!(true)),
+    ]);
     if let Some(cache) = cache {
         replies.insert("FsMetadata".into(), json!({}));
         replies.insert("FsRead".into(), json!(cache.as_bytes()));
@@ -164,5 +167,276 @@ fn every_tip_uses_a_fitting_form_and_short_viewports_render_nothing() {
                 assert_eq!(line["part"], "");
             }
         }
+    }
+}
+
+#[test]
+fn rust_tip_forms_match_steel() {
+    use yinz_builtins::bar_tips::render_tip;
+    use yinz_types::{
+        data::{InputMode, PaletteColor},
+        geometry::{Direction, Resize},
+        input::actions::Action,
+        keys::{BareKey, KeyWithModifier},
+    };
+
+    let (mut runtime, _) = tips(None);
+    let key = KeyWithModifier::new;
+    let custom = ModeInfo {
+        keybinds: vec![
+            (
+                InputMode::Normal,
+                vec![
+                    (
+                        key(BareKey::Char('界')).with_ctrl_modifier(),
+                        vec![Action::NewPane {
+                            direction: None,
+                            pane_name: None,
+                            start_suppressed: false,
+                        }],
+                    ),
+                    (
+                        key(BareKey::Char('h')),
+                        vec![Action::MoveFocus {
+                            direction: Direction::Left,
+                        }],
+                    ),
+                    (
+                        key(BareKey::Char('←')),
+                        vec![Action::MoveFocus {
+                            direction: Direction::Left,
+                        }],
+                    ),
+                    (
+                        key(BareKey::Right),
+                        vec![Action::MoveFocus {
+                            direction: Direction::Right,
+                        }],
+                    ),
+                    (
+                        key(BareKey::Char('+')).with_alt_modifier(),
+                        vec![Action::Resize {
+                            resize: Resize::Increase,
+                            direction: None,
+                        }],
+                    ),
+                    (
+                        key(BareKey::Char('=')).with_alt_modifier(),
+                        vec![Action::Resize {
+                            resize: Resize::Increase,
+                            direction: None,
+                        }],
+                    ),
+                    (
+                        key(BareKey::Char('p'))
+                            .with_ctrl_modifier()
+                            .with_alt_modifier(),
+                        vec![Action::SwitchToMode {
+                            input_mode: InputMode::Pane,
+                        }],
+                    ),
+                ],
+            ),
+            (
+                InputMode::Pane,
+                vec![
+                    (
+                        key(BareKey::Char('←')),
+                        vec![Action::MoveFocusOrTab {
+                            direction: Direction::Left,
+                        }],
+                    ),
+                    (
+                        key(BareKey::Char('l')),
+                        vec![Action::MoveFocusOrTab {
+                            direction: Direction::Right,
+                        }],
+                    ),
+                    (
+                        key(BareKey::Char('λ')),
+                        vec![
+                            Action::ToggleFloatingPanes,
+                            Action::SwitchToMode {
+                                input_mode: InputMode::Normal,
+                            },
+                        ],
+                    ),
+                    (
+                        key(BareKey::Char('f')),
+                        vec![
+                            Action::TogglePaneFrames,
+                            Action::SwitchToMode {
+                                input_mode: InputMode::Normal,
+                            },
+                        ],
+                    ),
+                ],
+            ),
+            (
+                InputMode::Tab,
+                vec![(
+                    key(BareKey::Char('s')),
+                    vec![
+                        Action::ToggleActiveSyncTab,
+                        Action::SwitchToMode {
+                            input_mode: InputMode::Normal,
+                        },
+                    ],
+                )],
+            ),
+        ],
+        ..Default::default()
+    };
+    let mut custom = custom;
+    custom.style.colors.text_unselected.base = PaletteColor::EightBit(14);
+    custom.style.colors.text_unselected.emphasis_2 = PaletteColor::Rgb((1, 2, 3));
+    for mode in [ModeInfo::default(), custom] {
+        let wire = json!(&mode);
+        for name in NAMES.into_iter().chain(["unknown"]) {
+            let compare = |runtime: &mut Runtime, width| {
+                let result = runtime
+                    .invoke("bar-tip", vec![wire.clone(), json!(name), json!(width)])
+                    .unwrap();
+                let (part, len) = render_tip(&mode, name, width);
+                assert_eq!(
+                    json!({"part":part,"len":len}),
+                    result,
+                    "{name}, width {width}"
+                );
+                len
+            };
+            compare(&mut runtime, 0);
+            let mut width = 1000;
+            for _ in 0..3 {
+                let len = compare(&mut runtime, width);
+                assert!(len > 0, "{name}, width {width}");
+                assert_eq!(compare(&mut runtime, len), len);
+                width = len - 1;
+            }
+            assert_eq!(compare(&mut runtime, width), 0);
+        }
+    }
+}
+
+#[test]
+fn rust_tip_cache_matches_steel_bridge_fallback() {
+    use yinz_builtins::bar_tips::cached_tip;
+    use yinz_plugin_sdk::{
+        testing::{parent, Harness},
+        types::data::FileMetadata,
+        Actor, Event, Host as SdkHost, Plugin, PluginCommand, TypedReply,
+    };
+
+    #[derive(Default)]
+    struct Tip {
+        expected_candidates: Option<usize>,
+        selected: String,
+    }
+    impl Plugin for Tip {
+        fn update(&mut self, _: Event, host: &mut SdkHost<'_>) -> bool {
+            self.selected = cached_tip(host, |len| {
+                assert_eq!(self.expected_candidates.take(), Some(len));
+                // The lexical first name is an extra entry, so rejection must change the result.
+                0
+            });
+            false
+        }
+    }
+
+    let counts = |extra, quicknav| {
+        let mut counts: serde_json::Map<_, _> = (0..extra)
+            .map(|i| (format!("extra{i:05}"), json!(1)))
+            .collect();
+        counts.insert("quicknav".into(), json!(quicknav));
+        counts
+    };
+    let exact = json!({"yinz_version":"test","cached_data":counts(49_996, 20)});
+    let over = json!({"yinz_version":"test","cached_data":counts(50_001, 21)});
+    let deep = format!(
+        r#"{{"yinz_version":"test","cached_data":{{"quicknav":20}},"ignored":{}0{}}}"#,
+        "[".repeat(64),
+        "]".repeat(64)
+    );
+    let expected = json!({"yinz_version":"test","cached_data":counts(49_996, 21)});
+    let path = "/tmp/status-bar-tips.cache";
+
+    for (source, updated, expected_candidates) in [
+        (exact.to_string(), Some(expected), None),
+        (over.to_string(), None, Some(50_002)),
+        (deep, None, None),
+    ] {
+        assert!(source.len() < 8 * 1024 * 1024);
+        let (mut runtime, host) = tips(Some(source.clone()));
+        let selected = runtime.invoke("bar-cached-tip", vec![]).unwrap();
+        assert_eq!(selected, "quicknav");
+        assert_eq!(written(&host), updated);
+        let metadata = PluginCommand::FsMetadata {
+            path: path.into(),
+            follow_symlinks: false,
+        };
+        let read = PluginCommand::FsRead {
+            path: path.into(),
+            max_bytes: None,
+            offset: None,
+        };
+        let commands = &host.lock().unwrap().commands;
+        assert_eq!(commands.len(), if updated.is_some() { 4 } else { 3 });
+        for (command, expected) in
+            commands
+                .iter()
+                .zip([&metadata, &read, &PluginCommand::GetYinzVersion])
+        {
+            assert_eq!(
+                &yinz_steel::binary::decode_command(command.clone()).unwrap(),
+                expected
+            );
+        }
+
+        let mut harness = Harness::start(
+            Tip {
+                expected_candidates,
+                ..Default::default()
+            },
+            parent(),
+        )
+        .unwrap();
+        let file = FileMetadata {
+            is_file: true,
+            len: source.len() as u64,
+            ..Default::default()
+        };
+        harness
+            .expect(metadata, TypedReply::FsMetadata(Some(file)))
+            .unwrap();
+        harness
+            .expect(read, TypedReply::FsRead(source.into_bytes()))
+            .unwrap();
+        harness
+            .expect(
+                PluginCommand::GetYinzVersion,
+                TypedReply::String("test".into()),
+            )
+            .unwrap();
+        if let Some(updated) = updated {
+            let expected = PluginCommand::FsWrite {
+                path: path.into(),
+                contents: serde_json::to_vec(&updated).unwrap(),
+                append: false,
+                create_dirs: false,
+            };
+            harness.expect(expected, TypedReply::Boolean(true)).unwrap();
+        }
+        harness
+            .update(
+                Actor {
+                    id: 1,
+                    generation: None,
+                },
+                Event::InputReceived,
+            )
+            .unwrap();
+        harness.verify().unwrap();
+        assert!(harness.plugin().expected_candidates.is_none());
+        assert_eq!(selected, harness.plugin().selected);
     }
 }
