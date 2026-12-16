@@ -1,7 +1,34 @@
 //! Pure KDL generators for the Configuration plugin's keybinding presets.
 
 use std::collections::BTreeSet;
-use yinz_plugin_sdk::types::data::KeyModifier;
+use yinz_plugin_sdk::types::data::{InputMode, InputMode::*, KeyModifier};
+
+pub(crate) const LOCKED_ONLY: &[InputMode] = &[Locked];
+pub(crate) const DEFAULT_SECONDARY_EXCEPT: &[InputMode] = &[Locked, Select];
+pub(crate) const UNLOCK_SECONDARY_AMONG: &[InputMode] = &[Normal, Locked];
+pub(crate) const UNLOCK_ENTRY_EXCEPT: &[InputMode] = &[Locked, RenameTab, RenamePane];
+pub(crate) const NOTIFICATION_ACTIVATE_EXCEPT: &[InputMode] = &[Locked, Select];
+pub(crate) const NOTIFICATION_RETURN_EXCEPT: &[InputMode] =
+    &[Locked, Select, Notifications, RenameTab, RenamePane];
+pub(crate) const NOTIFICATION_GUARD_AMONG: &[InputMode] = &[RenameTab, RenamePane];
+pub(crate) const NOTIFICATION_ACTIVATE_KEY: char = 'a';
+pub(crate) const NOTIFICATION_RETURN_KEY: char = 'u';
+
+pub(crate) fn default_lock_except(has_secondary: bool) -> &'static [InputMode] {
+    if has_secondary {
+        DEFAULT_SECONDARY_EXCEPT
+    } else {
+        LOCKED_ONLY
+    }
+}
+
+fn kdl_modes(modes: &[InputMode]) -> String {
+    modes
+        .iter()
+        .map(|mode| format!("\"{mode:?}\"").to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Preset {
@@ -97,16 +124,19 @@ fn notification_bindings(exit_mode: &str, secondary: &str) -> String {
     let shortcuts = if secondary.is_empty() {
         String::new()
     } else {
+        let activate_except = kdl_modes(NOTIFICATION_ACTIVATE_EXCEPT);
+        let return_except = kdl_modes(NOTIFICATION_RETURN_EXCEPT);
+        let guard_among = kdl_modes(NOTIFICATION_GUARD_AMONG);
         format!(
             r#"
-    shared_except "locked" "select" {{
-        bind "{secondary} a" {{ ActivateLastNotification; }}
+    shared_except {activate_except} {{
+        bind "{secondary} {NOTIFICATION_ACTIVATE_KEY}" {{ ActivateLastNotification; }}
     }}
-    shared_except "locked" "select" "notifications" "renametab" "renamepane" {{
-        bind "{secondary} u" {{ ReturnFromNotification; }}
+    shared_except {return_except} {{
+        bind "{secondary} {NOTIFICATION_RETURN_KEY}" {{ ReturnFromNotification; }}
     }}
-    shared_among "renametab" "renamepane" {{
-        bind "{secondary} u" {{ NoOp; }}
+    shared_among {guard_among} {{
+        bind "{secondary} {NOTIFICATION_RETURN_KEY}" {{ NoOp; }}
     }}
 "#
         )
@@ -163,6 +193,8 @@ fn unlock_first(
         r#""agent" "locked" "renametab" "renamepane" "entersearch""#,
     );
     let notifications = notification_bindings("Locked", secondary);
+    let lock_except = kdl_modes(UNLOCK_ENTRY_EXCEPT);
+    let secondary_among = kdl_modes(UNLOCK_SECONDARY_AMONG);
     // Empty leaders retain the bare chords emitted by the Steel preset.
     format!(
         r#"
@@ -333,14 +365,14 @@ keybinds clear-defaults=true {{
             ToggleCommandPalette
         }}
     }}
-    shared_except "locked" "renametab" "renamepane" {{
+    shared_except {lock_except} {{
         bind "{primary} g" {{ SwitchToMode "Locked"; }}
         bind "{primary} q" {{ Quit; }}
     }}
     shared_except "renamepane" "renametab" "entersearch" "locked" "notifications" {{
         bind "esc" {{ SwitchToMode "locked"; }}
     }}
-    shared_among "normal" "locked" {{
+    shared_among {secondary_among} {{
         bind "{secondary} n" {{ NewPane; }}
         bind "{secondary} f" {{ ToggleFloatingPanes; }}
 {secondary_navigation}    }}
@@ -505,20 +537,22 @@ fn default_keybinds(
         bind "{primary} q" {{ Quit; }}
 "#
     );
+    let secondary_except = kdl_modes(DEFAULT_SECONDARY_EXCEPT);
+    let lock_except = kdl_modes(default_lock_except(!secondary.is_empty()));
     let shared_shortcuts = match (primary, secondary) {
         ("", "") => String::new(),
         ("", _) => format!(
-            r#"    shared_except "locked" "select" {{
+            r#"    shared_except {secondary_except} {{
 {new_pane}{toggle_floating}{secondary_navigation}    }}
 "#
         ),
         (_, "") => format!(
-            r#"    shared_except "locked" {{
+            r#"    shared_except {lock_except} {{
 {shared_primary}    }}
 "#
         ),
         _ => format!(
-            r#"    shared_except "locked" "select" {{
+            r#"    shared_except {lock_except} {{
 {shared_primary}{toggle_floating}{new_pane}{secondary_navigation}    }}
 "#
         ),

@@ -1,0 +1,349 @@
+use super::*;
+use KeyModifier::{Alt, Ctrl, Shift, Super};
+
+fn key(text: &str) -> KeyWithModifier {
+    text.parse().unwrap()
+}
+
+fn info(base: InputMode, bindings: &[(InputMode, &str, Vec<Action>)]) -> ModeInfo {
+    let mut by_mode = BTreeMap::<_, Vec<_>>::new();
+    for (mode, text, actions) in bindings {
+        by_mode
+            .entry(*mode)
+            .or_default()
+            .push((key(text), actions.clone()));
+    }
+    ModeInfo {
+        base_mode: Some(base),
+        mode: base,
+        keybinds: by_mode.into_iter().collect(),
+        ..ModeInfo::default()
+    }
+}
+
+fn plan(draft: &RebindDraft) -> Result<BindingEdits, Conflict> {
+    let bindings = &draft.snapshot.as_ref().unwrap().bindings;
+    draft.plan(|mode, key| {
+        WriteTarget::Unlayered(bindings.get(&(mode, key.clone())).map(Vec::as_slice))
+    })
+}
+
+fn to_super(draft: &mut RebindDraft) {
+    draft.toggle_modifier(ModifierField::Secondary, Alt);
+    draft.toggle_modifier(ModifierField::Secondary, Super);
+}
+
+#[test]
+fn refresh_tracks_values_and_resets_for_a_new_base() {
+    let mut draft = RebindDraft::default();
+    assert_eq!(
+        (draft.primary(), draft.secondary(), draft.unlock()),
+        (None, None, None)
+    );
+    assert_eq!(
+        draft.plan(|_, _| panic!("clean draft needs no authority")),
+        Ok(BindingEdits::default())
+    );
+    draft.toggle_modifier(ModifierField::Secondary, Alt);
+    assert_eq!(
+        draft.plan(|_, _| WriteTarget::Unknown),
+        Err(Conflict::SnapshotUnavailable)
+    );
+    draft.toggle_modifier(ModifierField::Secondary, Alt);
+    assert!(!draft.is_dirty());
+
+    let mut normal = info(
+        Normal,
+        &[
+            (Locked, "Ctrl g", vec![switch(Normal)]),
+            (Normal, "Alt n", vec![NEW_PANE]),
+        ],
+    );
+    draft.refresh(&normal);
+    assert_eq!(draft.primary(), Some(&[Ctrl].into()));
+    assert_eq!(draft.secondary(), Some(&[Alt].into()));
+    to_super(&mut draft);
+
+    normal = info(
+        Normal,
+        &[
+            (Locked, "Shift g", vec![switch(Normal)]),
+            (Normal, "Ctrl n", vec![NEW_PANE]),
+        ],
+    );
+    normal.mode = Pane;
+    draft.refresh(&normal);
+    assert!(draft.is_dirty());
+    assert_eq!(draft.primary(), Some(&[Shift].into()));
+    assert_eq!(draft.secondary(), Some(&[Super].into()));
+
+    draft.refresh(&info(Normal, &[(Normal, "Super n", vec![NEW_PANE])]));
+    assert_eq!(draft.primary(), None);
+    assert_eq!(draft.secondary(), Some(&[Super].into()));
+    assert!(!draft.is_dirty());
+
+    draft.toggle_modifier(ModifierField::Primary, Shift);
+    draft.refresh(&info(Locked, &[(Locked, "Alt g", vec![switch(Normal)])]));
+    assert!(!draft.is_dirty());
+    assert_eq!(draft.unlock(), Some(&key("Alt g")));
+    draft.begin_capture();
+    draft.refresh(&normal);
+    assert!(!draft.is_capturing());
+    assert_eq!(draft.secondary(), Some(&[Ctrl].into()));
+}
+
+#[test]
+fn capture_and_editor_intents_use_exact_modifiers() {
+    let mut draft = RebindDraft::default();
+    draft.refresh(&info(Locked, &[(Locked, "Ctrl g", vec![switch(Normal)])]));
+    assert_eq!(draft.key(key("Enter")), Some(Intent::Apply));
+    assert_eq!(draft.key(key("Ctrl a")), Some(Intent::Save));
+    assert_eq!(draft.key(key("Ctrl c")), Some(Intent::Reset));
+    assert_eq!(draft.key(key("Esc")), Some(Intent::Close));
+    for chord in [
+        "Ctrl Shift a",
+        "Ctrl A",
+        "Ctrl Alt c",
+        "Shift Esc",
+        "Alt Enter",
+        "a",
+    ] {
+        assert_eq!(draft.key(key(chord)), None, "{chord}");
+    }
+
+    draft.begin_capture();
+    assert_eq!(draft.key(key("Enter")), Some(Intent::ReservedExit));
+    assert!(draft.is_capturing());
+    assert!(!draft.is_dirty());
+    assert_eq!(draft.key(key("Esc")), Some(Intent::CaptureCancelled));
+    assert!(!draft.is_capturing());
+    assert!(!draft.is_dirty());
+
+    for chord in ["Alt Esc", "Alt Enter", "Ctrl a", "Ctrl c", "Down"] {
+        draft.begin_capture();
+        assert_eq!(draft.key(key(chord)), Some(Intent::Captured));
+        assert!(!draft.is_capturing());
+        assert_eq!(draft.unlock(), Some(&key(chord)));
+        assert!(draft.is_dirty());
+    }
+    draft.begin_capture();
+    draft.reset();
+    assert!(!draft.is_capturing());
+    assert!(!draft.is_dirty());
+    assert_eq!(draft.unlock(), Some(&key("Ctrl g")));
+    draft.begin_capture();
+    assert_eq!(draft.key(key("Ctrl g")), Some(Intent::Captured));
+    assert!(!draft.is_dirty());
+}
+
+#[test]
+fn canonical_refresh_and_delta_preserve_independent_and_ordered_actions() {
+    let mut draft = RebindDraft::default();
+    let fixture = |anchor| {
+        info(
+            Normal,
+            &[
+                (Normal, anchor, vec![NEW_PANE]),
+                (
+                    Normal,
+                    "Alt Shift a",
+                    vec![Action::ActivateLastNotification],
+                ),
+                (Normal, "Alt U", vec![Action::ReturnFromNotification]),
+                (
+                    Normal,
+                    "Alt Shift f",
+                    vec![Action::ToggleFloatingPanes, Action::NoOp],
+                ),
+                (Normal, "Alt Shift i", vec![Action::Quit]),
+                (RenamePane, "Alt Shift u", vec![Action::NoOp]),
+                (RenamePane, "Alt u", vec![Action::NoOp]),
+                (Normal, "Alt a", vec![Action::ActivateLastNotification]),
+            ],
+        )
+    };
+    draft.refresh(&fixture("Alt N"));
+    assert_eq!(draft.secondary(), Some(&[Alt, Shift].into()));
+    draft.refresh(&fixture("Alt Shift n"));
+    assert!(!draft.is_dirty());
+
+    draft.toggle_modifier(ModifierField::Secondary, Alt);
+    let edits = plan(&draft).unwrap();
+    assert_eq!(
+        edits.keys_to_unbind,
+        vec![
+            (Normal, key("Alt Shift a")),
+            (Normal, key("Alt Shift n")),
+            (Normal, key("Alt Shift u")),
+            (RenamePane, key("Alt Shift u")),
+        ]
+    );
+    assert_eq!(
+        edits.keys_to_rebind,
+        vec![
+            (
+                Normal,
+                key("Shift a"),
+                vec![Action::ActivateLastNotification]
+            ),
+            (Normal, key("Shift n"), vec![NEW_PANE]),
+            (Normal, key("Shift u"), vec![Action::ReturnFromNotification]),
+            (RenamePane, key("Shift u"), vec![Action::NoOp]),
+        ]
+    );
+}
+
+#[test]
+fn occupied_destinations_require_exact_actions_and_authority() {
+    let mut draft = RebindDraft::default();
+    let fixture = |actions| {
+        info(
+            Normal,
+            &[
+                (Normal, "Alt n", vec![NEW_PANE]),
+                (Normal, "Alt f", vec![Action::ToggleFloatingPanes]),
+                (Normal, "Super f", actions),
+            ],
+        )
+    };
+    draft.refresh(&fixture(vec![Action::ToggleFloatingPanes, Action::NoOp]));
+    to_super(&mut draft);
+    assert_eq!(
+        plan(&draft),
+        Err(binding_conflict(
+            (Normal, key("Super f")),
+            BindingConflict::Occupied {
+                existing: vec![Action::ToggleFloatingPanes, Action::NoOp],
+                proposed: Action::ToggleFloatingPanes,
+            },
+        ))
+    );
+    assert!(draft.is_dirty());
+    draft.refresh(&fixture(vec![Action::ToggleFloatingPanes]));
+    let edits = plan(&draft).unwrap();
+    assert_eq!(
+        edits.keys_to_unbind,
+        [(Normal, key("Alt f")), (Normal, key("Alt n"))]
+    );
+    assert_eq!(
+        edits.keys_to_rebind,
+        [(Normal, key("Super n"), vec![NEW_PANE])]
+    );
+}
+
+#[test]
+fn competing_families_conflict_and_identical_proposals_collapse() {
+    let mut draft = RebindDraft::default();
+    draft.refresh(&info(
+        Normal,
+        &[
+            (Locked, "Ctrl G", vec![switch(Normal)]),
+            (Normal, "Ctrl Shift n", vec![switch(Resize)]),
+            (Normal, "Alt N", vec![NEW_PANE]),
+        ],
+    ));
+    draft.toggle_modifier(ModifierField::Primary, Ctrl);
+    draft.toggle_modifier(ModifierField::Primary, Super);
+    to_super(&mut draft);
+    assert_eq!(
+        plan(&draft),
+        Err(binding_conflict(
+            (Normal, key("Super N")),
+            BindingConflict::CompetingDestinations {
+                first: switch(Resize),
+                second: NEW_PANE
+            },
+        ))
+    );
+
+    let mut changes = Changes {
+        bindings: &BTreeMap::new(),
+        removals: BTreeSet::new(),
+        destinations: BTreeMap::new(),
+    };
+    for chord in ["Super N", "Super Shift n"] {
+        changes
+            .move_binding(Normal, None, Some(canonical(key(chord))), NEW_PANE)
+            .unwrap();
+    }
+    assert_eq!(
+        changes
+            .validate(|_, _| WriteTarget::Unlayered(None))
+            .unwrap()
+            .keys_to_rebind,
+        [(Normal, key("Super Shift n"), vec![NEW_PANE])]
+    );
+}
+
+#[test]
+fn unknown_masked_and_mismatching_targets_reject_the_whole_delta() {
+    let mut draft = RebindDraft::default();
+    draft.refresh(&info(Normal, &[(Normal, "Alt n", vec![NEW_PANE])]));
+    to_super(&mut draft);
+    let runtime = [Action::TogglePaneFrames];
+    for (chord, target, reason) in [
+        (
+            "Alt n",
+            WriteTarget::Unknown,
+            BindingConflict::WriteTargetUnavailable,
+        ),
+        ("Alt n", WriteTarget::Layered, BindingConflict::Layered),
+        ("Super n", WriteTarget::Layered, BindingConflict::Layered),
+        (
+            "Alt n",
+            WriteTarget::Unlayered(Some(&runtime)),
+            BindingConflict::UnderlayMismatch {
+                effective: Some(vec![NEW_PANE]),
+                underlay: Some(runtime.to_vec()),
+            },
+        ),
+        (
+            "Super n",
+            WriteTarget::Unlayered(Some(&runtime)),
+            BindingConflict::UnderlayMismatch {
+                effective: None,
+                underlay: Some(runtime.to_vec()),
+            },
+        ),
+    ] {
+        assert_eq!(
+            draft.plan(|mode, candidate| {
+                assert_eq!(mode, Normal);
+                if *candidate == key(chord) {
+                    target
+                } else if *candidate == key("Alt n") {
+                    WriteTarget::Unlayered(Some(&[NEW_PANE]))
+                } else {
+                    WriteTarget::Unlayered(None)
+                }
+            }),
+            Err(binding_conflict((Normal, key(chord)), reason))
+        );
+        assert!(draft.is_dirty());
+    }
+    let edits = plan(&draft).unwrap();
+    assert_eq!(edits.keys_to_unbind, [(Normal, key("Alt n"))]);
+    assert_eq!(
+        edits.keys_to_rebind,
+        [(Normal, key("Super n"), vec![NEW_PANE])]
+    );
+}
+
+#[test]
+fn partial_modified_exit_cannot_be_removed_as_a_toggle() {
+    let mut draft = RebindDraft::default();
+    draft.refresh(&info(
+        Locked,
+        &[(Locked, "Alt Enter", vec![switch(Normal)])],
+    ));
+    draft.begin_capture();
+    assert_eq!(draft.key(key("F12")), Some(Intent::Captured));
+    assert_eq!(
+        plan(&draft),
+        Err(binding_conflict(
+            (Locked, key("Alt Enter")),
+            BindingConflict::AmbiguousToggle,
+        ))
+    );
+    assert!(draft.is_dirty());
+}

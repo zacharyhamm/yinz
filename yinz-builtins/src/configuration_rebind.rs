@@ -1,0 +1,812 @@
+//! Draft and per-binding edits for the Configuration leader editor.
+
+use crate::{
+    common_ui::effective_default_mode,
+    configuration_presets::{
+        default_lock_except, DEFAULT_SECONDARY_EXCEPT, NOTIFICATION_ACTIVATE_EXCEPT,
+        NOTIFICATION_ACTIVATE_KEY, NOTIFICATION_GUARD_AMONG, NOTIFICATION_RETURN_EXCEPT,
+        NOTIFICATION_RETURN_KEY, UNLOCK_ENTRY_EXCEPT, UNLOCK_SECONDARY_AMONG,
+    },
+};
+use std::collections::{BTreeMap, BTreeSet};
+use yinz_plugin_sdk::types::{
+    data::{BareKey, InputMode, InputMode::*, KeyModifier, KeyWithModifier, ModeInfo},
+    geometry::{Direction, Resize},
+    input::actions::Action,
+};
+
+const MODES: [InputMode; 17] = [
+    Normal,
+    Locked,
+    Resize,
+    Pane,
+    Tab,
+    Scroll,
+    EnterSearch,
+    Search,
+    RenameTab,
+    RenamePane,
+    Session,
+    Move,
+    Prompt,
+    Tmux,
+    Agent,
+    Select,
+    Notifications,
+];
+
+type Modifiers = BTreeSet<KeyModifier>;
+type Slot = (InputMode, KeyWithModifier);
+type Bindings = BTreeMap<Slot, Vec<Action>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModifierField {
+    Primary,
+    Secondary,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Intent {
+    Apply,
+    Save,
+    Reset,
+    Close,
+    Captured,
+    CaptureCancelled,
+    ReservedExit,
+}
+
+/// The actual mutation target for one canonical mode/key pair.
+#[derive(Clone, Copy, Debug)]
+pub enum WriteTarget<'a> {
+    Unknown,
+    Layered,
+    /// Current runtime actions, or confirmed absence. The caller also confirms
+    /// that editor overrides and plugin defaults cannot mask or refill this slot.
+    Unlayered(Option<&'a [Action]>),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BindingEdits {
+    pub keys_to_unbind: Vec<(InputMode, KeyWithModifier)>,
+    pub keys_to_rebind: Vec<(InputMode, KeyWithModifier, Vec<Action>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Conflict {
+    SnapshotUnavailable,
+    Binding {
+        mode: InputMode,
+        key: KeyWithModifier,
+        reason: BindingConflict,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BindingConflict {
+    WriteTargetUnavailable,
+    Layered,
+    UnderlayMismatch {
+        effective: Option<Vec<Action>>,
+        underlay: Option<Vec<Action>>,
+    },
+    Occupied {
+        existing: Vec<Action>,
+        proposed: Action,
+    },
+    CompetingDestinations {
+        first: Action,
+        second: Action,
+    },
+    ProtectedExit,
+    AmbiguousToggle,
+    MissingSecondaryAnchor,
+    LastLockedExit,
+}
+
+#[derive(Default)]
+pub struct RebindDraft {
+    snapshot: Option<Snapshot>,
+    primary: Option<Modifiers>,
+    secondary: Option<Modifiers>,
+    unlock: Option<KeyWithModifier>,
+    capturing: bool,
+}
+
+struct Snapshot {
+    base: InputMode,
+    live: InputMode,
+    bindings: Bindings,
+    toggle: Option<KeyWithModifier>,
+    secondary: Option<KeyWithModifier>,
+    secondary_aliases: BTreeSet<Slot>,
+}
+
+impl RebindDraft {
+    /// Refresh the full effective keymap, retaining pending choices for the same base mode.
+    pub fn refresh(&mut self, info: &ModeInfo) {
+        let mut snapshot = Snapshot::new(info);
+        if self.snapshot.as_ref().map_or(Normal, |old| old.base) != snapshot.base {
+            self.reset();
+        } else if let Some(previous) = &self.snapshot {
+            snapshot.retain_secondary_aliases(previous, self.secondary.as_ref());
+        }
+        self.snapshot = Some(snapshot);
+        self.clear_matching_choices();
+    }
+
+    pub fn primary(&self) -> Option<&BTreeSet<KeyModifier>> {
+        self.primary
+            .as_ref()
+            .or_else(|| self.inferred_modifiers(ModifierField::Primary))
+    }
+
+    pub fn secondary(&self) -> Option<&BTreeSet<KeyModifier>> {
+        self.secondary
+            .as_ref()
+            .or_else(|| self.inferred_modifiers(ModifierField::Secondary))
+    }
+
+    pub fn unlock(&self) -> Option<&KeyWithModifier> {
+        if self.unlock_first() {
+            self.unlock
+                .as_ref()
+                .or_else(|| self.snapshot.as_ref()?.toggle.as_ref())
+        } else {
+            None
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.primary.is_some() || self.secondary.is_some() || self.unlock.is_some()
+    }
+
+    pub fn reset(&mut self) {
+        self.primary = None;
+        self.secondary = None;
+        self.unlock = None;
+        self.capturing = false;
+    }
+
+    pub fn toggle_modifier(&mut self, field: ModifierField, modifier: KeyModifier) {
+        if self.capturing || (field == ModifierField::Primary && self.unlock_first()) {
+            return;
+        }
+        let mut modifiers = match field {
+            ModifierField::Primary => self.primary(),
+            ModifierField::Secondary => self.secondary(),
+        }
+        .cloned()
+        .unwrap_or_default();
+        if !modifiers.remove(&modifier) {
+            modifiers.insert(modifier);
+        }
+        match field {
+            ModifierField::Primary => self.primary = Some(modifiers),
+            ModifierField::Secondary => self.secondary = Some(modifiers),
+        }
+        self.clear_matching_choices();
+    }
+
+    pub fn begin_capture(&mut self) {
+        self.capturing = self.unlock_first();
+    }
+
+    pub fn is_capturing(&self) -> bool {
+        self.capturing
+    }
+
+    /// Produce an intent for the caller. Reset intents can be enacted with [Self::reset].
+    pub fn key(&mut self, key: KeyWithModifier) -> Option<Intent> {
+        let key = canonical(key);
+        if self.capturing {
+            if plain_exit(&key) {
+                return Some(if key.bare_key == BareKey::Esc {
+                    self.capturing = false;
+                    Intent::CaptureCancelled
+                } else {
+                    Intent::ReservedExit
+                });
+            }
+            self.capturing = false;
+            self.unlock = Some(key);
+            self.clear_matching_choices();
+            return Some(Intent::Captured);
+        }
+
+        let ctrl_only =
+            key.key_modifiers.len() == 1 && key.key_modifiers.contains(&KeyModifier::Ctrl);
+        match key.bare_key {
+            BareKey::Char('a') if ctrl_only => Some(Intent::Save),
+            BareKey::Char('c') if ctrl_only => Some(Intent::Reset),
+            BareKey::Enter if key.key_modifiers.is_empty() => Some(Intent::Apply),
+            BareKey::Esc if key.key_modifiers.is_empty() => Some(Intent::Close),
+            _ => None,
+        }
+    }
+
+    /// Compute an all-or-nothing delta from the latest effective snapshot.
+    ///
+    /// At dispatch, the owning server must revalidate the effective bindings,
+    /// writable slots, client, live mode and base mode in the same serialized
+    /// operation as the mutation. Queuing a bare RebindKeys cannot provide
+    /// those guarantees. The caller also owns persistence, including wider
+    /// save targets, earlier unsaved edits and deliberate saves of empty deltas.
+    pub fn plan<'a>(
+        &self,
+        lookup: impl FnMut(InputMode, &KeyWithModifier) -> WriteTarget<'a>,
+    ) -> Result<BindingEdits, Conflict> {
+        if !self.is_dirty() {
+            return Ok(BindingEdits::default());
+        }
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or(Conflict::SnapshotUnavailable)?;
+        let mut changes = Changes {
+            bindings: &snapshot.bindings,
+            removals: BTreeSet::new(),
+            destinations: BTreeMap::new(),
+        };
+        if let Some(primary) = &self.primary {
+            snapshot.plan_primary(primary, self.secondary(), &mut changes)?;
+        }
+        if let Some(unlock) = &self.unlock {
+            snapshot.plan_toggle(unlock, &mut changes)?;
+        }
+        if let Some(secondary) = &self.secondary {
+            snapshot.plan_secondary(secondary, &mut changes)?;
+        }
+        let edits = changes.validate(lookup)?;
+        if let Some(old) = &snapshot.toggle
+            && self.primary.as_ref().is_some_and(Modifiers::is_empty)
+            && changes.removals.contains(&(Locked, old.clone()))
+        {
+            changes.check_locked_exit(snapshot.live, old)?;
+        }
+        Ok(edits)
+    }
+
+    fn unlock_first(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.base == Locked)
+    }
+
+    fn inferred_modifiers(&self, field: ModifierField) -> Option<&Modifiers> {
+        let snapshot = self.snapshot.as_ref()?;
+        let key = match field {
+            ModifierField::Primary if snapshot.base == Locked => None,
+            ModifierField::Primary => snapshot.toggle.as_ref(),
+            ModifierField::Secondary => snapshot.secondary.as_ref(),
+        };
+        key.map(|key| &key.key_modifiers)
+    }
+
+    fn clear_matching_choices(&mut self) {
+        let matches = |pending: &Modifiers, inferred: Option<&Modifiers>| {
+            inferred.map_or_else(|| pending.is_empty(), |inferred| pending == inferred)
+        };
+        if self.primary.as_ref().is_some_and(|pending| {
+            matches(pending, self.inferred_modifiers(ModifierField::Primary))
+        }) {
+            self.primary = None;
+        }
+        if self.secondary.as_ref().is_some_and(|pending| {
+            matches(pending, self.inferred_modifiers(ModifierField::Secondary))
+        }) {
+            self.secondary = None;
+        }
+        if self.unlock.as_ref().is_some_and(|pending| {
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.toggle.as_ref())
+                == Some(pending)
+        }) {
+            self.unlock = None;
+        }
+    }
+}
+
+impl Snapshot {
+    fn new(info: &ModeInfo) -> Self {
+        let base = effective_default_mode(info);
+        let bindings: Bindings = info
+            .keybinds
+            .iter()
+            .flat_map(|(mode, bindings)| {
+                bindings
+                    .iter()
+                    .map(move |(key, actions)| ((*mode, canonical(key.clone())), actions.clone()))
+            })
+            .collect();
+        let toggle = bindings
+            .iter()
+            .filter(|((mode, key), actions)| {
+                *mode == Locked && !plain_exit(key) && actions.as_slice() == [switch(Normal)]
+            })
+            .min_by_key(|((_, key), _)| {
+                (
+                    base == Locked && !complete_toggle(&bindings, key),
+                    key.bare_key != BareKey::Char('g'),
+                )
+            })
+            .map(|((_, key), _)| key.clone());
+        let mut snapshot = Self {
+            base,
+            live: info.mode,
+            bindings,
+            toggle,
+            secondary: None,
+            secondary_aliases: BTreeSet::new(),
+        };
+        snapshot.infer_secondary();
+        snapshot
+    }
+
+    fn infer_secondary(&mut self) {
+        self.secondary = self
+            .bindings
+            .iter()
+            .filter(|((mode, _), actions)| *mode == self.base && actions.as_slice() == [NEW_PANE])
+            .min_by_key(|(slot, _)| {
+                (
+                    self.secondary_aliases.contains(*slot),
+                    slot.1.bare_key != BareKey::Char('n'),
+                )
+            })
+            .map(|((_, key), _)| key.clone());
+    }
+
+    fn retain_secondary_aliases(&mut self, previous: &Self, staged: Option<&Modifiers>) {
+        // Across an observed move, slots that already had identical actions
+        // stay independent. A fresh draft has no before-image for this check.
+        let applied = staged.filter(|modifiers| {
+            self.secondary
+                .as_ref()
+                .is_some_and(|key| &key.key_modifiers == *modifiers)
+        });
+        self.secondary_aliases = previous
+            .bindings
+            .iter()
+            .filter_map(|(slot, actions)| {
+                let preexisting = applied == Some(&slot.1.key_modifiers);
+                ((preexisting || previous.secondary_aliases.contains(slot))
+                    && self.bindings.get(slot) == Some(actions))
+                .then(|| slot.clone())
+            })
+            .collect();
+        self.infer_secondary();
+    }
+
+    fn plan_primary(
+        &self,
+        modifiers: &Modifiers,
+        secondary: Option<&Modifiers>,
+        changes: &mut Changes,
+    ) -> Result<(), Conflict> {
+        let old = self.toggle.as_ref();
+        let old_modifiers = old.map(|key| &key.key_modifiers);
+        let new = (!modifiers.is_empty()).then_some(modifiers);
+        let toggle_key = old.map_or(BareKey::Char('g'), |key| key.bare_key);
+        let lock_except = default_lock_except(secondary.is_some_and(|mods| !mods.is_empty()));
+        for mode in MODES {
+            if mode == Locked || !lock_except.contains(&mode) || (mode == Select && old.is_some()) {
+                changes.move_binding(
+                    mode,
+                    chord(toggle_key, old_modifiers),
+                    chord(toggle_key, new),
+                    switch(if mode == Locked { Normal } else { Locked }),
+                )?;
+                if mode != Locked {
+                    changes.move_binding(
+                        mode,
+                        letter('q', old_modifiers),
+                        letter('q', new),
+                        Action::Quit,
+                    )?;
+                }
+            }
+        }
+        for (target, ordinary, alternate) in [
+            (Pane, 'p', None),
+            (Tab, 't', None),
+            (Resize, 'n', Some('r')),
+            (Move, 'h', Some('m')),
+            (Scroll, 's', None),
+            (Session, 'o', None),
+            (Agent, 'e', None),
+        ] {
+            // The configured r/m chords can outlive the equality of the two leaders.
+            let key = alternate
+                .filter(|alternate| {
+                    let Some(key) = letter(*alternate, old_modifiers) else {
+                        return false;
+                    };
+                    MODES
+                        .into_iter()
+                        .filter(|mode| *mode != Locked)
+                        .any(|mode| {
+                            self.bindings
+                                .get(&(mode, key.clone()))
+                                .is_some_and(|actions| {
+                                    actions.as_slice() == [primary_action(target, mode)]
+                                })
+                        })
+                })
+                .unwrap_or(ordinary);
+            for mode in MODES.into_iter().filter(|mode| *mode != Locked) {
+                changes.move_binding(
+                    mode,
+                    letter(key, old_modifiers),
+                    letter(key, new),
+                    primary_action(target, mode),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_toggle(&self, key: &KeyWithModifier, changes: &mut Changes) -> Result<(), Conflict> {
+        if let Some(previous) = &self.toggle
+            && (exit_key(previous) || exit_key(key))
+            && !complete_toggle(&self.bindings, previous)
+        {
+            return Err(binding_conflict(
+                (Locked, previous.clone()),
+                BindingConflict::AmbiguousToggle,
+            ));
+        }
+        for mode in MODES.into_iter().filter(|mode| toggle_mode(*mode)) {
+            changes.move_binding(
+                mode,
+                self.toggle.clone(),
+                Some(key.clone()),
+                toggle_action(mode),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn plan_secondary(&self, modifiers: &Modifiers, changes: &mut Changes) -> Result<(), Conflict> {
+        let old = self.secondary.as_ref().map(|key| &key.key_modifiers);
+        let has_new_modifiers = !modifiers.is_empty();
+        let new = (self.base == Locked || has_new_modifiers).then_some(modifiers);
+        if old.is_none() {
+            // A surviving preset chord or notification pair points to a partial family,
+            // but only the base-mode NewPane anchor identifies the editable leader.
+            if let Some((slot, _)) = self.bindings.iter().find(|((mode, key), actions)| {
+                (self.secondary_mode(*mode)
+                    && key.bare_key == BareKey::Char('n')
+                    && actions.as_slice() == [NEW_PANE])
+                    || (!key.key_modifiers.is_empty()
+                        && !NOTIFICATION_RETURN_EXCEPT.contains(mode)
+                        && key.bare_key == BareKey::Char(NOTIFICATION_ACTIVATE_KEY)
+                        && actions.as_slice() == [Action::ActivateLastNotification]
+                        && self
+                            .bindings
+                            .get(&(
+                                *mode,
+                                KeyWithModifier {
+                                    bare_key: BareKey::Char(NOTIFICATION_RETURN_KEY),
+                                    key_modifiers: key.key_modifiers.clone(),
+                                },
+                            ))
+                            .is_some_and(|actions| {
+                                actions.as_slice() == [Action::ReturnFromNotification]
+                            }))
+            }) {
+                return Err(binding_conflict(
+                    slot.clone(),
+                    BindingConflict::MissingSecondaryAnchor,
+                ));
+            }
+        }
+        let mut move_secondary = |mode, old: Option<KeyWithModifier>, new, action| {
+            if old
+                .as_ref()
+                .is_some_and(|key| self.secondary_aliases.contains(&(mode, key.clone())))
+            {
+                return Ok(());
+            }
+            changes.move_binding(mode, old, new, action)
+        };
+        for mode in MODES {
+            if self.secondary_mode(mode) {
+                for (bare, action) in ordinary_secondary() {
+                    let old_key = if mode == self.base && action == NEW_PANE {
+                        self.secondary.clone()
+                    } else {
+                        chord(bare, old)
+                    };
+                    move_secondary(mode, old_key, chord(bare, new), action)?;
+                }
+            }
+            let old = old.filter(|modifiers| !modifiers.is_empty());
+            let new = has_new_modifiers.then_some(modifiers);
+            if !NOTIFICATION_ACTIVATE_EXCEPT.contains(&mode) {
+                move_secondary(
+                    mode,
+                    letter(NOTIFICATION_ACTIVATE_KEY, old),
+                    letter(NOTIFICATION_ACTIVATE_KEY, new),
+                    Action::ActivateLastNotification,
+                )?;
+            }
+            let action = if NOTIFICATION_GUARD_AMONG.contains(&mode) {
+                Action::NoOp
+            } else if !NOTIFICATION_RETURN_EXCEPT.contains(&mode) {
+                Action::ReturnFromNotification
+            } else {
+                continue;
+            };
+            move_secondary(
+                mode,
+                letter(NOTIFICATION_RETURN_KEY, old),
+                letter(NOTIFICATION_RETURN_KEY, new),
+                action,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn secondary_mode(&self, mode: InputMode) -> bool {
+        if self.base == Locked {
+            UNLOCK_SECONDARY_AMONG.contains(&mode)
+        } else {
+            !DEFAULT_SECONDARY_EXCEPT.contains(&mode)
+        }
+    }
+}
+
+struct Changes<'a> {
+    bindings: &'a Bindings,
+    removals: BTreeSet<Slot>,
+    destinations: BTreeMap<Slot, Action>,
+}
+
+impl Changes<'_> {
+    fn move_binding(
+        &mut self,
+        mode: InputMode,
+        old: Option<KeyWithModifier>,
+        new: Option<KeyWithModifier>,
+        action: Action,
+    ) -> Result<(), Conflict> {
+        if let Some(old) = old {
+            let slot = (mode, old);
+            if !self
+                .bindings
+                .get(&slot)
+                .is_some_and(|actions| actions.as_slice() == std::slice::from_ref(&action))
+            {
+                return Ok(());
+            }
+            self.removals.insert(slot);
+        }
+        if let Some(new) = new {
+            let slot = (mode, new);
+            if let Some(first) = self.destinations.get(&slot) {
+                if *first != action {
+                    return Err(binding_conflict(
+                        slot,
+                        BindingConflict::CompetingDestinations {
+                            first: first.clone(),
+                            second: action,
+                        },
+                    ));
+                }
+            } else {
+                self.destinations.insert(slot, action);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate<'a>(
+        &self,
+        mut lookup: impl FnMut(InputMode, &KeyWithModifier) -> WriteTarget<'a>,
+    ) -> Result<BindingEdits, Conflict> {
+        let mut edits = BindingEdits::default();
+        for slot in self.removals.iter().chain(
+            self.destinations
+                .keys()
+                .filter(|slot| !self.removals.contains(*slot)),
+        ) {
+            let (mode, key) = slot;
+            let effective = self.bindings.get(slot).map(Vec::as_slice);
+            let underlay = match lookup(*mode, key) {
+                WriteTarget::Unlayered(actions) => actions,
+                WriteTarget::Unknown => {
+                    return Err(binding_conflict(
+                        slot.clone(),
+                        BindingConflict::WriteTargetUnavailable,
+                    ))
+                },
+                WriteTarget::Layered => {
+                    return Err(binding_conflict(slot.clone(), BindingConflict::Layered))
+                },
+            };
+            if effective != underlay {
+                return Err(binding_conflict(
+                    slot.clone(),
+                    BindingConflict::UnderlayMismatch {
+                        effective: effective.map(<[Action]>::to_vec),
+                        underlay: underlay.map(<[Action]>::to_vec),
+                    },
+                ));
+            }
+            let remove = self.removals.contains(slot);
+            if let Some(action) = self.destinations.get(slot) {
+                if let Some(actions) = effective {
+                    if exit_key(key) {
+                        return Err(binding_conflict(
+                            slot.clone(),
+                            BindingConflict::ProtectedExit,
+                        ));
+                    }
+                    if actions == std::slice::from_ref(action) {
+                        continue;
+                    }
+                    if !remove {
+                        return Err(binding_conflict(
+                            slot.clone(),
+                            BindingConflict::Occupied {
+                                existing: actions.to_vec(),
+                                proposed: action.clone(),
+                            },
+                        ));
+                    }
+                }
+                edits
+                    .keys_to_rebind
+                    .push((*mode, key.clone(), vec![action.clone()]));
+            }
+            if remove {
+                edits.keys_to_unbind.push(slot.clone());
+            }
+        }
+        Ok(edits)
+    }
+
+    fn check_locked_exit(&self, live: InputMode, old: &KeyWithModifier) -> Result<(), Conflict> {
+        let mut locked_reachable = live == Locked;
+        let mut has_exit = false;
+        let final_modes = self
+            .bindings
+            .iter()
+            .filter(|(slot, _)| {
+                !self.removals.contains(*slot) && !self.destinations.contains_key(*slot)
+            })
+            .map(|((mode, _), actions)| (*mode, resulting_mode(*mode, actions)))
+            .chain(self.destinations.iter().map(|((mode, _), action)| {
+                (*mode, resulting_mode(*mode, std::slice::from_ref(action)))
+            }));
+        for (mode, after) in final_modes {
+            locked_reachable |= mode != Locked && after == Locked;
+            has_exit |= mode == Locked && after != Locked;
+        }
+        if locked_reachable && !has_exit {
+            return Err(binding_conflict(
+                (Locked, old.clone()),
+                BindingConflict::LastLockedExit,
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn resulting_mode(mode: InputMode, actions: &[Action]) -> InputMode {
+    actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            Action::SwitchToMode { input_mode }
+            | Action::SwitchModeForAllClients { input_mode } => Some(*input_mode),
+            _ => None,
+        })
+        .unwrap_or(mode)
+}
+
+fn binding_conflict((mode, key): Slot, reason: BindingConflict) -> Conflict {
+    Conflict::Binding { mode, key, reason }
+}
+
+fn canonical(mut key: KeyWithModifier) -> KeyWithModifier {
+    if let BareKey::Char(character) = key.bare_key
+        && character.is_ascii_uppercase()
+    {
+        key.bare_key = BareKey::Char(character.to_ascii_lowercase());
+        key.key_modifiers.insert(KeyModifier::Shift);
+    }
+    key
+}
+
+fn exit_key(key: &KeyWithModifier) -> bool {
+    matches!(key.bare_key, BareKey::Esc | BareKey::Enter)
+}
+
+fn plain_exit(key: &KeyWithModifier) -> bool {
+    exit_key(key) && key.key_modifiers.is_empty()
+}
+
+fn chord(bare_key: BareKey, modifiers: Option<&Modifiers>) -> Option<KeyWithModifier> {
+    modifiers.map(|modifiers| KeyWithModifier {
+        bare_key,
+        key_modifiers: modifiers.clone(),
+    })
+}
+
+fn letter(bare: char, modifiers: Option<&Modifiers>) -> Option<KeyWithModifier> {
+    chord(BareKey::Char(bare), modifiers)
+}
+
+fn switch(input_mode: InputMode) -> Action {
+    Action::SwitchToMode { input_mode }
+}
+
+fn primary_action(target: InputMode, mode: InputMode) -> Action {
+    switch(if mode == target || (target == Scroll && mode == Search) {
+        Normal
+    } else {
+        target
+    })
+}
+
+fn toggle_mode(mode: InputMode) -> bool {
+    mode == Locked || !UNLOCK_ENTRY_EXCEPT.contains(&mode)
+}
+
+fn toggle_action(mode: InputMode) -> Action {
+    switch(if mode == Locked { Normal } else { Locked })
+}
+
+fn complete_toggle(bindings: &Bindings, key: &KeyWithModifier) -> bool {
+    MODES
+        .into_iter()
+        .filter(|mode| toggle_mode(*mode))
+        .all(|mode| {
+            bindings
+                .get(&(mode, key.clone()))
+                .is_some_and(|actions| actions.as_slice() == [toggle_action(mode)])
+        })
+}
+
+const NEW_PANE: Action = Action::NewPane {
+    direction: None,
+    pane_name: None,
+    start_suppressed: false,
+};
+
+fn ordinary_secondary() -> [(BareKey, Action); 17] {
+    use BareKey::{Char, Down, Left, Right, Up};
+    let move_tab = |direction| Action::MoveTab { direction };
+    let focus_or_tab = |direction| Action::MoveFocusOrTab { direction };
+    let focus = |direction| Action::MoveFocus { direction };
+    let resize = |resize| Action::Resize {
+        resize,
+        direction: None,
+    };
+    [
+        (Char('n'), NEW_PANE),
+        (Char('f'), Action::ToggleFloatingPanes),
+        (Char('i'), move_tab(Direction::Left)),
+        (Char('o'), move_tab(Direction::Right)),
+        (Char('h'), focus_or_tab(Direction::Left)),
+        (Left, focus_or_tab(Direction::Left)),
+        (Char('l'), focus_or_tab(Direction::Right)),
+        (Right, focus_or_tab(Direction::Right)),
+        (Char('j'), focus(Direction::Down)),
+        (Down, focus(Direction::Down)),
+        (Char('k'), focus(Direction::Up)),
+        (Up, focus(Direction::Up)),
+        (Char('+'), resize(Resize::Increase)),
+        (Char('='), resize(Resize::Increase)),
+        (Char('-'), resize(Resize::Decrease)),
+        (Char('['), Action::PreviousSwapLayout),
+        (Char(']'), Action::NextSwapLayout),
+    ]
+}
+
+#[cfg(test)]
+#[path = "unit/configuration_rebind.rs"]
+mod tests;
