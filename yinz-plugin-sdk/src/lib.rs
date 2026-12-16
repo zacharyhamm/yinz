@@ -272,6 +272,16 @@
 //! prevents further guest entry. Transport failures end the exchange.
 //! The supervisor handles aborts and hangs. Enable `test-support` for
 //! session-free tests with `testing::Harness`.
+#![cfg_attr(
+    not(feature = "test-support"),
+    doc = "
+Importing the Harness requires `test-support`.
+
+```compile_fail,E0432
+use yinz_plugin_sdk::testing::Harness;
+```
+"
+)]
 
 mod capture;
 mod deferred;

@@ -238,6 +238,13 @@ yinz-plugin-sdk = { path = "../yinz/yinz-plugin-sdk", features = ["test-support"
 For a Git dependency, use the same Git URL and revision as your normal
 dependency. The historical revision above exports the Harness by default.
 
+For the form example in the `yinz_plugin_sdk::ui` rustdoc, enable `ui` on
+the normal SDK dependency and `test-support` on the SDK dev-dependency.
+Copy the rendered example into a `#[test]` function that returns
+`Result<(), yinz_plugin_sdk::Error>` and ends with `Ok(())`. The SDK's
+doctest hides its own feature guard so the copied assertions run with
+the dependency features alone.
+
 ```rust
 #[test]
 fn delivers_input() -> Result<(), yinz_plugin_sdk::Error> {

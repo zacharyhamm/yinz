@@ -13,7 +13,10 @@
 //! reconnect. Position and emit [image_row] placeholders on every frame.
 //!
 //! This example uses one draft. Enable `test-support` to run its Harness
-//! assertions without a session.
+//! assertions without a session. In a standalone plugin, enable the feature
+//! on the SDK dev-dependency and copy the rendered example as written.
+//! The SDK's own doctest uses a hidden guard so it can also compile with
+//! `ui` alone.
 //!
 //! ```
 //! use std::collections::BTreeMap;
@@ -52,23 +55,23 @@
 //! }
 //!
 //! let plugin = Editor(Form::new().field("name", "Name", TextInput::empty()));
-//! #[cfg(feature = "test-support")]
-//! {
-//!     use yinz_plugin_sdk::{
-//!         testing::{Harness, parent}, types::data::{BareKey, KeyWithModifier},
-//!         Actor, TypedReply, v1,
-//!     };
-//!     let mut test = Harness::start(plugin, parent())?;
-//!     let actor = Actor { id: 1, generation: None };
-//!     test.expect(subscribe(), TypedReply::Unit(()))?;
-//!     assert!(test.load(actor.clone(), BTreeMap::new(), false)?.loaded);
-//!     let enter = Event::Key(KeyWithModifier::new(BareKey::Enter));
-//!     assert!(test.update(actor.clone(), enter)?.render_requested);
-//!     test.expect(PluginCommand::ShowCursor(Some((6, 0))), TypedReply::Unit(()))?;
-//!     let turn = test.render(actor, 2, 30)?;
-//!     assert!(matches!(turn.value, Ok(v1::Value::Frame(s)) if !s.is_empty()));
-//!     test.verify()?;
-//! }
+//! # #[cfg(feature = "test-support")]
+//! # {
+//! use yinz_plugin_sdk::{
+//!     testing::{Harness, parent}, types::data::{BareKey, KeyWithModifier},
+//!     Actor, TypedReply, v1,
+//! };
+//! let mut test = Harness::start(plugin, parent())?;
+//! let actor = Actor { id: 1, generation: None };
+//! test.expect(subscribe(), TypedReply::Unit(()))?;
+//! assert!(test.load(actor.clone(), BTreeMap::new(), false)?.loaded);
+//! let enter = Event::Key(KeyWithModifier::new(BareKey::Enter));
+//! assert!(test.update(actor.clone(), enter)?.render_requested);
+//! test.expect(PluginCommand::ShowCursor(Some((6, 0))), TypedReply::Unit(()))?;
+//! let turn = test.render(actor, 2, 30)?;
+//! assert!(matches!(turn.value, Ok(v1::Value::Frame(s)) if !s.is_empty()));
+//! test.verify()?;
+//! # }
 //! # Ok::<(), yinz_plugin_sdk::Error>(())
 //! ```
 
