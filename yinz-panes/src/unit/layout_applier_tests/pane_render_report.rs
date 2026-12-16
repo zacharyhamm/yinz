@@ -151,12 +151,16 @@ impl Managers {
     /// Render every manager into one frame and return how many pane contents were read.
     fn render(&mut self, output: &mut Output) -> usize {
         PANE_CONTENTS_READS.set(0);
-        let (hover, help, worktree) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let hover = crate::ui::pane_contents_and_ui::PaneHover {
+            panes: &HashMap::new(),
+            effects: yinz_types::input::options::Options::default().resolved_mouse_hover_effects(),
+        };
+        let (help, worktree) = (HashMap::new(), HashMap::new());
         self.tiled
             .render(
                 output,
                 true,
-                &hover,
+                hover,
                 HashMap::new(),
                 None,
                 &help,
@@ -168,7 +172,7 @@ impl Managers {
         self.floating
             .render(
                 output,
-                &hover,
+                hover,
                 HashMap::new(),
                 None,
                 &help,
@@ -181,7 +185,7 @@ impl Managers {
         self.overlays
             .render(
                 output,
-                &hover,
+                hover,
                 HashMap::new(),
                 None,
                 &help,

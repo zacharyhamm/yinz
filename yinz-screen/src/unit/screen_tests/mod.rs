@@ -539,7 +539,12 @@ fn create_new_screen_with_capture(
     let debug = false;
     let mut screen_config = test_screen_config();
     screen_config.advanced_mouse_actions = advanced_mouse_actions;
-    screen_config.mouse_hover_effects = mouse_hover_effects;
+    screen_config.mouse_hover_effects = yinz_types::input::options::MouseHoverEffects {
+        pane_highlight: mouse_hover_effects,
+        tips: mouse_hover_effects,
+        bars: mouse_hover_effects,
+        plugins: mouse_hover_effects,
+    };
     screen_config.support_kitty_graphics_protocol = support_kitty_graphics_protocol;
     screen_config.session_is_mirrored = session_is_mirrored;
     bus.senders.session = yinz_runtime::envs::SessionState::new("yinz-test".into());

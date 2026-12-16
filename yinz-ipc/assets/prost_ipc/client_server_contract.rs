@@ -2631,6 +2631,14 @@ pub struct Options {
     pub screensaver: ::core::option::Option<bool>,
     #[prost(uint32, optional, tag="85")]
     pub screensaver_idle_timeout: ::core::option::Option<u32>,
+    #[prost(bool, optional, tag="86")]
+    pub mouse_hover_pane_highlight: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag="87")]
+    pub mouse_hover_tips: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag="88")]
+    pub mouse_hover_bars: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag="89")]
+    pub mouse_hover_plugins: ::core::option::Option<bool>,
 }
 /// Pane-targeting action messages
 #[allow(clippy::derive_partial_eq_without_eq)]

@@ -203,7 +203,15 @@ fn defaults_match_the_documented_fallbacks() {
     assert!(!agent_double_escape);
     assert!(advanced_mouse_actions);
     assert!(mouse_scroll_resize);
-    assert!(mouse_hover_effects);
+    assert_eq!(
+        mouse_hover_effects,
+        yinz_types::input::options::MouseHoverEffects {
+            pane_highlight: true,
+            tips: true,
+            bars: true,
+            plugins: true,
+        }
+    );
     assert!(!focus_follows_mouse);
     assert!(!mouse_click_through);
     assert!(context_menu_on_right_click);
@@ -336,7 +344,15 @@ fn every_option_reaches_its_field() {
     assert!(agent_double_escape);
     assert!(!advanced_mouse_actions);
     assert!(!mouse_scroll_resize);
-    assert!(!mouse_hover_effects);
+    assert_eq!(
+        mouse_hover_effects,
+        yinz_types::input::options::MouseHoverEffects {
+            pane_highlight: false,
+            tips: false,
+            bars: false,
+            plugins: false,
+        }
+    );
     assert!(focus_follows_mouse);
     assert!(mouse_click_through);
     assert!(context_menu_on_right_click);

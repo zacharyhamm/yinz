@@ -55,7 +55,12 @@ impl TestTab {
                 mouse: TabMouseOptions {
                     advanced_mouse_actions: true,
                     mouse_scroll_resize: true,
-                    mouse_hover_effects: true,
+                    mouse_hover_effects: yinz_types::input::options::MouseHoverEffects {
+                        pane_highlight: true,
+                        tips: true,
+                        bars: true,
+                        plugins: true,
+                    },
                     focus_follows_mouse: false,
                     mouse_click_through: false,
                     context_menu_on_right_click: false,

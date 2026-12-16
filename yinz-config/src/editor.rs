@@ -328,7 +328,11 @@ pub fn catalog() -> Vec<Setting> {
                         "stacked_pane_list" => "Display stacked panes as a list with the expanded pane pinned to the bottom.",
                         "advanced_mouse_actions" => "Enable mouse hover effects and pane grouping.",
                         "mouse_scroll_resize" => "Resize panes with Ctrl and the mouse scroll wheel.",
-                        "mouse_hover_effects" => "Highlight pane frames and show help when the pointer hovers over them.",
+                        "mouse_hover_effects" => "Set the default for individual mouse hover effects.",
+                        "mouse_hover_pane_highlight" => "Highlight pane frames and stack entries on hover. Inherits mouse_hover_effects.",
+                        "mouse_hover_tips" => "Show resize and grouping tips on hover. Inherits mouse_hover_effects.",
+                        "mouse_hover_bars" => "Enable hover interactions on the built-in tab and status bars. Inherits mouse_hover_effects.",
+                        "mouse_hover_plugins" => "Send hover events to other unfocused plugins. Inherits mouse_hover_effects.",
                         "visual_bell" => "Show pane and tab indicators when a program rings the terminal bell.",
                         "focus_follows_mouse" => "Focus a pane when the pointer moves over it.",
                         "mouse_click_through" => "Send the click used to focus a pane to the program inside it.",
@@ -481,9 +485,19 @@ pub fn effective_document(config: &Config) -> Result<Vec<Node>, String> {
     options
         .mouse_scroll_resize
         .get_or_insert(screen.mouse_scroll_resize);
+    options.mouse_hover_effects.get_or_insert(true);
     options
-        .mouse_hover_effects
-        .get_or_insert(screen.mouse_hover_effects);
+        .mouse_hover_pane_highlight
+        .get_or_insert(screen.mouse_hover_effects.pane_highlight);
+    options
+        .mouse_hover_tips
+        .get_or_insert(screen.mouse_hover_effects.tips);
+    options
+        .mouse_hover_bars
+        .get_or_insert(screen.mouse_hover_effects.bars);
+    options
+        .mouse_hover_plugins
+        .get_or_insert(screen.mouse_hover_effects.plugins);
     options
         .focus_follows_mouse
         .get_or_insert(screen.focus_follows_mouse);

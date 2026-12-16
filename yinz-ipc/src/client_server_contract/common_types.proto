@@ -1622,6 +1622,10 @@ message Options {
   optional bool disable_splash_screen = 83;
   optional bool screensaver = 84;
   optional uint32 screensaver_idle_timeout = 85;
+  optional bool mouse_hover_pane_highlight = 86;
+  optional bool mouse_hover_tips = 87;
+  optional bool mouse_hover_bars = 88;
+  optional bool mouse_hover_plugins = 89;
 }
 
 enum OnForceClose {

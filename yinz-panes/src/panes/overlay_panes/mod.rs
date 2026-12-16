@@ -34,7 +34,7 @@ use crate::{
         PaneManagerContext,
     },
     plugins::PluginInstruction,
-    ui::pane_contents_and_ui::PaneContentsAndUi,
+    ui::pane_contents_and_ui::{PaneContentsAndUi, PaneHover},
     ClientId,
 };
 
@@ -1803,7 +1803,7 @@ impl OverlayPanes {
     pub fn render(
         &mut self,
         output: &mut Output,
-        mouse_hover_pane_id: &HashMap<ClientId, PaneId>,
+        hover: PaneHover<'_>,
         current_pane_group: HashMap<ClientId, Vec<PaneId>>,
         client_id_override: Option<ClientId>,
         help_text_visible: &HashMap<ClientId, bool>,
@@ -1906,7 +1906,7 @@ impl OverlayPanes {
                     false,
                     false,
                     true,
-                    mouse_hover_pane_id,
+                    hover,
                     current_pane_group.clone(),
                     show_help_text,
                     false,

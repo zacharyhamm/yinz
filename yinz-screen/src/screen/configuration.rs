@@ -304,13 +304,6 @@ impl Screen {
         if kitty_graphics_support_changed {
             self.reapply_kitty_graphics_support();
         }
-        // Clear hover state when disabled
-        if !mouse_hover_effects {
-            for tab in self.core.tabs.values_mut() {
-                tab.clear_mouse_hover_state();
-            }
-        }
-
         // client specific configuration
         if self.connected_clients_contains(&client_id) {
             let mode_info = self

@@ -524,7 +524,10 @@ impl Tab {
                 .render(
                     output,
                     self.floating_panes.panes_are_visible(),
-                    &self.mouse_hover_pane_id,
+                    crate::ui::pane_contents_and_ui::PaneHover {
+                        panes: &self.mouse_hover_pane_id,
+                        effects: self.mouse_options.mouse_hover_effects,
+                    },
                     current_pane_group,
                     client_id_override,
                     &self.mouse_help_text_visible,
@@ -582,7 +585,10 @@ impl Tab {
                 .collect();
             self.floating_panes.render(
                 output,
-                &self.mouse_hover_pane_id,
+                crate::ui::pane_contents_and_ui::PaneHover {
+                    panes: &self.mouse_hover_pane_id,
+                    effects: self.mouse_options.mouse_hover_effects,
+                },
                 self.current_pane_group.borrow().clone_inner(),
                 client_id_override,
                 &self.mouse_help_text_visible,
@@ -599,7 +605,10 @@ impl Tab {
             let z_index_offset = self.floating_layer_count();
             self.overlay_panes.render(
                 output,
-                &self.mouse_hover_pane_id,
+                crate::ui::pane_contents_and_ui::PaneHover {
+                    panes: &self.mouse_hover_pane_id,
+                    effects: self.mouse_options.mouse_hover_effects,
+                },
                 self.current_pane_group.borrow().clone_inner(),
                 client_id_override,
                 &self.mouse_help_text_visible,

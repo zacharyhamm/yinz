@@ -172,7 +172,12 @@ fn mouse_click_floating_ribbon_in_status_bar_opens_a_floating_pane() {
 
 #[test]
 fn the_status_bar_buttons_go_away_again_when_the_pointer_leaves() {
-    let mut yinz = start_yinz(STATUS_BAR_TEST_COLS);
+    let mut yinz = TestRunner::new(Size {
+        cols: STATUS_BAR_TEST_COLS,
+        rows: 24,
+    })
+    .with_config("mouse_mode true\npane_frame_style \"titles\"\nmouse_hover_effects false\nmouse_hover_bars true")
+    .start();
     claim_first_terminal_and_wait_for_prompt(&yinz);
 
     hover_status_bar(&yinz);

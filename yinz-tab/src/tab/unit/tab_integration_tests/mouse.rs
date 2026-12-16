@@ -117,7 +117,7 @@ fn fullscreen_overlay_divider_drags_with_complete_borders_under_title_only_frame
 
 #[test]
 fn plugin_wheel_receives_its_relative_position_before_each_scroll() {
-    use yinz_types::data::{Event, Mouse};
+    use yinz_types::data::Mouse;
 
     for overlay in [false, true] {
         let client_id = ClientId::new(1);
@@ -168,9 +168,15 @@ fn plugin_wheel_receives_its_relative_position_before_each_scroll() {
         );
         let next_point = Position::new((point.line() + 1) as i32, (point.column() + 1) as u16);
         let focused = tab.get_active_pane_id(client_id);
+        assert_eq!(focused, Some(pane_id));
+        let mut effects = tab.mouse_options.mouse_hover_effects;
+        effects.plugins = false;
+        tab.update_mouse_hover_effects(effects);
         // No preceding hover, then a second wheel at a different position without motion.
         tab.handle_scrollwheel_up(&point, 3, client_id).unwrap();
         tab.handle_scrollwheel_down(&next_point, 2, client_id)
+            .unwrap();
+        tab.handle_mouse_event(&MouseEvent::new_buttonless_motion(point), client_id)
             .unwrap();
         for right in [false, true] {
             tab.handle_mouse_event(
@@ -184,29 +190,41 @@ fn plugin_wheel_receives_its_relative_position_before_each_scroll() {
             .unwrap();
         }
         assert_eq!(tab.get_active_pane_id(client_id), focused);
-        let events: Vec<_> = receiver
-            .try_iter()
-            .flat_map(|(instruction, _)| match instruction {
-                PluginInstruction::Update(events) => events,
-                _ => Vec::new(),
-            })
-            .filter_map(|(pid, client, event)| match event {
-                Event::Mouse(mouse) => Some((pid, client, mouse)),
-                _ => None,
-            })
-            .collect();
         assert_eq!(
-            events,
+            plugin_mouse_events(&receiver),
             vec![
                 (Some(plugin_id), Some(client_id), Mouse::Hover(2, 3)),
                 (Some(plugin_id), Some(client_id), Mouse::ScrollUp(3)),
                 (Some(plugin_id), Some(client_id), Mouse::Hover(3, 4)),
                 (Some(plugin_id), Some(client_id), Mouse::ScrollDown(2)),
+                (Some(plugin_id), Some(client_id), Mouse::Hover(2, 3)),
                 (Some(plugin_id), Some(client_id), Mouse::ScrollLeft(4)),
                 (Some(plugin_id), Some(client_id), Mouse::ScrollRight(4)),
             ],
             "overlay={overlay}"
         );
+        if !overlay {
+            // The last motion was at (2, 3). Scroll elsewhere after focus moves away.
+            let terminal = PaneId::Terminal(TerminalId::new(1));
+            tab.focus_pane_with_id(terminal, false, false, client_id)
+                .unwrap();
+            tab.handle_scrollwheel_down(&next_point, 2, client_id)
+                .unwrap();
+            tab.handle_scrollwheel_up(&point, 3, client_id).unwrap();
+            assert_eq!(tab.get_active_pane_id(client_id), Some(terminal));
+            let leave = Mouse::Hover(0, usize::from(u16::MAX));
+            assert_eq!(
+                plugin_mouse_events(&receiver),
+                [
+                    (Some(plugin_id), Some(client_id), Mouse::Hover(3, 4)),
+                    (Some(plugin_id), Some(client_id), Mouse::ScrollDown(2)),
+                    (Some(plugin_id), Some(client_id), leave),
+                    (Some(plugin_id), Some(client_id), Mouse::Hover(2, 3)),
+                    (Some(plugin_id), Some(client_id), Mouse::ScrollUp(3)),
+                    (Some(plugin_id), Some(client_id), leave),
+                ]
+            );
+        }
     }
 }
 
@@ -4575,4 +4593,220 @@ fn osc133_copy_uses_the_terminal_capability() {
     tab.select_command_at_scroll_position(client);
     tab.copy_last_command_output(client).unwrap();
     assert!(copies().is_empty() && jobs.try_recv().is_err());
+}
+
+#[test]
+fn hover_highlights_and_tips_can_be_switched_independently() {
+    use super::stack_list_headers::{host_grid, render_into};
+    let size = Size {
+        cols: 160,
+        rows: 20,
+    };
+    let client = TEST_TAB_CLIENT;
+    for style in [PaneFrameStyle::Titles, PaneFrameStyle::Full] {
+        let mut tab = create_new_tab(size, ModeInfo::default());
+        tab.set_pane_frames(style);
+        tab.vertical_split(
+            PaneId::Terminal(TerminalId::new(2)),
+            None,
+            None,
+            client,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut grid = host_grid(size);
+        let mut effects = tab.mouse_options.mouse_hover_effects;
+        let mut theme = tab.style.colors;
+        theme.ribbon_unselected.emphasis_1 = yinz_types::colors::PaletteColor::EightBit(183);
+        tab.update_theme(theme);
+        let hover_color = Some(theme.ribbon_unselected.emphasis_1.into());
+        tab.handle_mouse_event(
+            &MouseEvent::new_buttonless_motion(Position::new(5, 20)),
+            client,
+        )
+        .unwrap();
+        for (highlight, tips) in [(true, false), (false, true), (false, false)] {
+            effects.pane_highlight = highlight;
+            effects.tips = tips;
+            tab.update_mouse_hover_effects(effects);
+            render_into(&mut tab, &mut grid);
+            let title_highlighted = (0..70).any(|x| {
+                grid.get_character_at(x, 0)
+                    .is_some_and(|cell| cell.styles.foreground == hover_color)
+            });
+            assert_eq!(title_highlighted, highlight, "{style:?}");
+            assert_eq!(
+                tab.resolve_hint_text(client)
+                    .values()
+                    .any(|hint| hint.text.contains("group")),
+                tips
+            );
+            assert_eq!(
+                format!("{grid:?}").contains("group"),
+                tips && style == PaneFrameStyle::Full
+            );
+        }
+        let motion = MouseEvent::new_buttonless_motion(Position::new(5, 120));
+        for (tips, moving) in [(false, true), (true, true), (false, false)] {
+            effects.tips = tips;
+            tab.update_mouse_hover_effects(effects);
+            if moving {
+                tab.handle_mouse_event(&motion, client).unwrap();
+            }
+            assert_eq!(
+                tab.resolve_hint_text(client)
+                    .values()
+                    .any(|hint| hint.text.contains("resize")),
+                tips
+            );
+        }
+    }
+}
+
+fn add_hover_plugin(tab: &mut Tab, tag: &str) -> (crate::PluginId, MouseEvent) {
+    use yinz_types::input::layout::{Run, RunPlugin, RunPluginLocation};
+    use yinz_types::input::plugins::PluginTag;
+    let pid = crate::PluginId::new(7);
+    let id = PaneId::Plugin(pid);
+    let plugin = RunPlugin {
+        location: RunPluginLocation::Yinz(PluginTag::new(tag)),
+        ..Default::default()
+    };
+    tab.new_pane(
+        id,
+        None,
+        Some(Run::Plugin(RunPluginOrAlias::RunPlugin(plugin))),
+        false,
+        false,
+        NewPanePlacement::Tiled {
+            direction: None,
+            borderless: None,
+        },
+        Some(TEST_TAB_CLIENT),
+        None,
+    )
+    .unwrap();
+    tab.set_pane_selectable(id, false);
+    let pane = tab.get_pane_with_id(id).unwrap();
+    let motion = MouseEvent::new_buttonless_motion(Position::new(
+        pane.get_content_y() as i32,
+        pane.get_content_x() as u16 + 1,
+    ));
+    (pid, motion)
+}
+
+#[test]
+fn hover_bars_and_other_plugins_receive_independent_motion_wheel_and_leave() {
+    use yinz_types::data::Mouse;
+    let client = TEST_TAB_CLIENT;
+    for (tag, bar) in [("tab-bar", true), ("status-bar", true), ("strider", false)] {
+        let (mut tab, rx) = create_new_tab_with_plugin_receiver(
+            Size {
+                cols: 120,
+                rows: 20,
+            },
+            ModeInfo::default(),
+        );
+        let (pid, motion) = add_hover_plugin(&mut tab, tag);
+        let mut effects = tab.mouse_options.mouse_hover_effects;
+        effects.bars = bar;
+        effects.plugins = !bar;
+        tab.update_mouse_hover_effects(effects);
+        tab.handle_scrollwheel_up(&motion.position, 3, client)
+            .unwrap();
+        tab.handle_scrollwheel_down(&motion.position, 2, client)
+            .unwrap();
+        tab.mouse_leave(client);
+        assert_eq!(
+            plugin_mouse_events(&rx),
+            [
+                (Some(pid), Some(client), Mouse::Hover(0, 1)),
+                (Some(pid), Some(client), Mouse::ScrollUp(3)),
+                (Some(pid), Some(client), Mouse::Hover(0, 1)),
+                (Some(pid), Some(client), Mouse::ScrollDown(2)),
+                (
+                    Some(pid),
+                    Some(client),
+                    Mouse::Hover(0, usize::from(u16::MAX))
+                ),
+            ],
+            "{tag}"
+        );
+        tab.handle_mouse_event(&motion, client).unwrap();
+        assert_eq!(
+            plugin_mouse_events(&rx),
+            vec![(Some(pid), Some(client), Mouse::Hover(0, 1))],
+            "{tag}"
+        );
+        effects.bars = !bar;
+        effects.plugins = bar;
+        tab.update_mouse_hover_effects(effects);
+        assert_eq!(
+            plugin_mouse_events(&rx),
+            vec![(
+                Some(pid),
+                Some(client),
+                Mouse::Hover(0, usize::from(u16::MAX))
+            )],
+            "{tag}"
+        );
+        tab.handle_mouse_event(&motion, client).unwrap();
+        assert!(plugin_mouse_events(&rx).is_empty(), "{tag}");
+        tab.handle_scrollwheel_up(&motion.position, 3, client)
+            .unwrap();
+        tab.handle_scrollwheel_down(&motion.position, 2, client)
+            .unwrap();
+        let event = |mouse| (Some(pid), Some(client), mouse);
+        let position = event(Mouse::Hover(0, 1));
+        let leave = event(Mouse::Hover(0, usize::from(u16::MAX)));
+        let up = event(Mouse::ScrollUp(3));
+        let down = event(Mouse::ScrollDown(2));
+        let expected = if bar {
+            vec![up, down]
+        } else {
+            vec![position, up, leave, position, down, leave]
+        };
+        assert_eq!(plugin_mouse_events(&rx), expected, "{tag}");
+        tab.mouse_leave(client);
+        assert!(plugin_mouse_events(&rx).is_empty(), "{tag}");
+    }
+}
+
+#[test]
+fn hiding_a_tab_clears_plugin_hover_once_per_client() {
+    use yinz_types::data::Mouse;
+    let client = TEST_TAB_CLIENT;
+    let other = ClientId::new(2);
+    let (mut tab, rx) = create_new_tab_with_plugin_receiver(
+        Size {
+            cols: 120,
+            rows: 20,
+        },
+        ModeInfo::default(),
+    );
+    let (pid, motion) = add_hover_plugin(&mut tab, "tab-bar");
+    tab.add_client(other, None).unwrap();
+    for viewer in [client, other] {
+        tab.handle_mouse_event(&motion, viewer).unwrap();
+    }
+    assert_eq!(plugin_mouse_events(&rx).len(), 2);
+    tab.drain_connected_clients(None);
+    tab.visible(false).unwrap();
+    let leaves = plugin_mouse_events(&rx);
+    assert_eq!(leaves.len(), 2);
+    for viewer in [client, other] {
+        assert!(leaves.contains(&(
+            Some(pid),
+            Some(viewer),
+            Mouse::Hover(0, usize::from(u16::MAX)),
+        )));
+    }
+    let mut effects = tab.mouse_options.mouse_hover_effects;
+    effects.bars = false;
+    tab.update_mouse_hover_effects(effects);
+    tab.add_client(client, None).unwrap();
+    tab.visible(true).unwrap();
+    tab.handle_mouse_event(&motion, client).unwrap();
+    assert!(plugin_mouse_events(&rx).is_empty());
 }

@@ -223,6 +223,16 @@ pub fn from_kdl(kdl_options: &KdlDocument) -> Result<Options, ConfigError> {
     let mouse_hover_effects =
         kdl_property_first_arg_as_bool_or_error!(kdl_options, "mouse_hover_effects")
             .map(|(v, _)| v);
+    let mouse_hover_pane_highlight =
+        kdl_property_first_arg_as_bool_or_error!(kdl_options, "mouse_hover_pane_highlight")
+            .map(|(v, _)| v);
+    let mouse_hover_tips =
+        kdl_property_first_arg_as_bool_or_error!(kdl_options, "mouse_hover_tips").map(|(v, _)| v);
+    let mouse_hover_bars =
+        kdl_property_first_arg_as_bool_or_error!(kdl_options, "mouse_hover_bars").map(|(v, _)| v);
+    let mouse_hover_plugins =
+        kdl_property_first_arg_as_bool_or_error!(kdl_options, "mouse_hover_plugins")
+            .map(|(v, _)| v);
     let post_command_discovery_hook =
         kdl_property_first_arg_as_string_or_error!(kdl_options, "post_command_discovery_hook")
             .map(|(hook, _entry)| hook.to_string());
@@ -338,6 +348,10 @@ pub fn from_kdl(kdl_options: &KdlDocument) -> Result<Options, ConfigError> {
         advanced_mouse_actions,
         mouse_scroll_resize,
         mouse_hover_effects,
+        mouse_hover_pane_highlight,
+        mouse_hover_tips,
+        mouse_hover_bars,
+        mouse_hover_plugins,
         visual_bell,
         focus_follows_mouse,
         mouse_click_through,
@@ -1053,9 +1067,33 @@ pub fn to_kdl(value: &Options, add_comments: bool) -> Vec<KdlNode> {
         Some(false.into()),
         concat!(
             " \n",
-            "// Whether to enable mouse hover visual effects (frame highlight and help text)\n",
+            "// Default for mouse hover effects unless individually overridden\n",
             "// default is true\n",
         ),
+    );
+    add_option(
+        "mouse_hover_pane_highlight",
+        value.mouse_hover_pane_highlight.map(KdlValue::Bool),
+        Some(false.into()),
+        "\n// Highlight pane frames and stack entries on hover\n// Inherits mouse_hover_effects\n",
+    );
+    add_option(
+        "mouse_hover_tips",
+        value.mouse_hover_tips.map(KdlValue::Bool),
+        Some(false.into()),
+        "\n// Show resize and grouping tips on hover\n// Inherits mouse_hover_effects\n",
+    );
+    add_option(
+        "mouse_hover_bars",
+        value.mouse_hover_bars.map(KdlValue::Bool),
+        Some(false.into()),
+        "\n// Enable hover interactions on the built-in tab and status bars\n// Inherits mouse_hover_effects\n",
+    );
+    add_option(
+        "mouse_hover_plugins",
+        value.mouse_hover_plugins.map(KdlValue::Bool),
+        Some(false.into()),
+        "\n// Send hover events to other unfocused plugins\n// Inherits mouse_hover_effects\n",
     );
     add_option(
         "visual_bell",

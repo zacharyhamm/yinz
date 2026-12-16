@@ -88,9 +88,10 @@ use {
     yinz_types::input::layout::SwapTiledLayout, yinz_types::input::layout::TiledPaneLayout,
 };
 use {
-    yinz_types::input::options::HostNotificationProtocol,
     yinz_types::input::options::NestedSessionHandling,
-    yinz_types::input::options::NotificationPosition, yinz_types::input::options::PaneFrameStyle,
+    yinz_types::input::options::NotificationPosition,
+    yinz_types::input::options::PaneFrameStyle,
+    yinz_types::input::options::{HostNotificationProtocol, MouseHoverEffects},
 };
 
 use crate::background_jobs::BackgroundJob;
@@ -869,7 +870,7 @@ struct ScreenCore {
     osc133_command_selection: bool,
     word_separators: String,
     mouse_scroll_resize: bool,
-    mouse_hover_effects: bool,
+    mouse_hover_effects: MouseHoverEffects,
     visual_bell: bool,
     pane_animations: bool,
     focus_follows_mouse: bool,

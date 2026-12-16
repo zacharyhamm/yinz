@@ -859,10 +859,30 @@ background_opacity "85%"
 //
 // mouse_scroll_resize false
 
-// Whether to enable mouse hover visual effects (frame highlight and help text)
+// Default for mouse hover effects unless individually overridden
 // Default: true
 //
 // mouse_hover_effects false
+
+// Highlight pane frames and stack entries on hover
+// Default: mouse_hover_effects
+//
+// mouse_hover_pane_highlight false
+
+// Show resize and grouping tips on hover
+// Default: mouse_hover_effects
+//
+// mouse_hover_tips false
+
+// Enable hover interactions on the built-in tab and status bars
+// Default: mouse_hover_effects
+//
+// mouse_hover_bars false
+
+// Send hover events to other unfocused plugins
+// Default: mouse_hover_effects
+//
+// mouse_hover_plugins false
 
 // Whether triple-clicking inside command output marked by the shell (OSC 133) selects
 // the command and its output instead of the logical line

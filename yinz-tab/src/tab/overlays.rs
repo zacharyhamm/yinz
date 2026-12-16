@@ -566,9 +566,10 @@ impl Tab {
                                     .get(&client_id)
                                     .is_some_and(|group| group.contains(id)),
                                 mouse_is_hovering_over_pane: self
-                                    .mouse_hover_pane_id
-                                    .get(&client_id)
-                                    == Some(id),
+                                    .mouse_options
+                                    .mouse_hover_effects
+                                    .pane_highlight
+                                    && self.mouse_hover_pane_id.get(&client_id) == Some(id),
                                 multiple_users_exist_in_session: self
                                     .connected_clients_in_app
                                     .borrow()

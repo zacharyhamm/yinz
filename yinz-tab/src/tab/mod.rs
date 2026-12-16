@@ -115,7 +115,7 @@ use yinz_types::input::layout::Run;
 use yinz_types::input::layout::RunPluginOrAlias;
 use yinz_types::input::layout::SwapFloatingLayout;
 use yinz_types::input::layout::SwapTiledLayout;
-use yinz_types::input::options::PaneFrameStyle;
+use yinz_types::input::options::{MouseHoverEffects, PaneFrameStyle};
 use yinz_types::pane_size::Offset;
 use yinz_types::pane_size::PaneGeom;
 use yinz_types::pane_size::Size;
@@ -339,7 +339,7 @@ pub struct TabIdentity {
 pub struct TabMouseOptions {
     pub advanced_mouse_actions: bool,
     pub mouse_scroll_resize: bool,
-    pub mouse_hover_effects: bool,
+    pub mouse_hover_effects: MouseHoverEffects,
     pub focus_follows_mouse: bool,
     pub mouse_click_through: bool,
     pub context_menu_on_right_click: bool,
@@ -927,7 +927,8 @@ impl Tab {
     fn resolve_hint_text(&self, client_id: ClientId) -> BTreeMap<usize, StyledText> {
         let focused_pane_id = self.get_active_pane_id(client_id);
         let hovered_pane_id = self.mouse_hover_pane_id.get(&client_id).copied();
-        if let Some(hovered_pane_id) = hovered_pane_id
+        if self.mouse_options.mouse_hover_effects.tips
+            && let Some(hovered_pane_id) = hovered_pane_id
             && Some(hovered_pane_id) != focused_pane_id
         {
             return hover_hint_variants();
@@ -3310,6 +3311,16 @@ impl Tab {
         // replaced left behind, so it places the cursor from scratch on its first frame.
         if visible {
             self.host_cursor_state.clear();
+        } else {
+            self.mouse_hover_pane_id.clear();
+            for client_id in self
+                .plugin_hover_pane_id
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                self.clear_plugin_hover(client_id);
+            }
         }
         let floating_panes_are_shown = self.floating_panes.panes_are_shown();
         let visible_overlays: Vec<PaneId> = self.overlay_panes.stack_layer_ids();
@@ -3335,10 +3346,6 @@ impl Tab {
             .send_to_plugin(PluginInstruction::Update(plugin_updates))
             .with_context(|| format!("failed to set visibility of tab to {visible}"))?;
         self.sync_pane_tabs()?;
-        if !visible {
-            self.mouse_hover_pane_id.clear();
-            self.plugin_hover_pane_id.clear();
-        }
         Ok(())
     }
 
@@ -4056,9 +4063,6 @@ impl Tab {
     pub fn update_mouse_scroll_resize(&mut self, mouse_scroll_resize: bool) {
         self.mouse_options.mouse_scroll_resize = mouse_scroll_resize;
     }
-    pub fn update_mouse_hover_effects(&mut self, mouse_hover_effects: bool) {
-        self.mouse_options.mouse_hover_effects = mouse_hover_effects;
-    }
     pub fn update_focus_follows_mouse(&mut self, focus_follows_mouse: bool) {
         self.mouse_options.focus_follows_mouse = focus_follows_mouse;
     }
@@ -4086,12 +4090,6 @@ impl Tab {
     ) {
         self.osc133_command_selection = osc133_command_selection;
         self.word_separators = word_separators;
-    }
-    pub fn clear_mouse_hover_state(&mut self) {
-        self.mouse_hover_pane_id.clear();
-        self.plugin_hover_pane_id.clear();
-        self.mouse_last_pane_id.clear();
-        self.mouse_help_text_visible.clear();
     }
 
     pub fn toggle_pane_pinned(&mut self, client_id: ClientId) {

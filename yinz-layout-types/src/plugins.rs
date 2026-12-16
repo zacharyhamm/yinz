@@ -74,6 +74,7 @@ impl fmt::Display for PluginTag {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PluginPresentation {
     pub tab_bar: bool,
+    pub status_bar: bool,
     pub opening_ripple: bool,
 }
 
@@ -93,6 +94,10 @@ impl RunPluginOrAlias {
         match tag.as_str() {
             "tab-bar" => PluginPresentation {
                 tab_bar: true,
+                ..Default::default()
+            },
+            "status-bar" => PluginPresentation {
+                status_bar: true,
                 ..Default::default()
             },
             "agents" => PluginPresentation {

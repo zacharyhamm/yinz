@@ -344,7 +344,7 @@ fn stack_tab(size: Size, floating: bool, frames: PaneFrameStyle) -> Tab {
     tab
 }
 
-fn host_grid(size: Size) -> Grid {
+pub(super) fn host_grid(size: Size) -> Grid {
     Grid::new(
         size.rows,
         size.cols,
@@ -363,7 +363,7 @@ fn host_grid(size: Size) -> Grid {
     )
 }
 
-fn render_into(tab: &mut Tab, grid: &mut Grid) {
+pub(super) fn render_into(tab: &mut Tab, grid: &mut Grid) {
     let mut output = Output::default();
     tab.render(&mut output, None).unwrap();
     vte::Parser::new().advance(grid, output.serialize().unwrap()[&CLIENT].as_bytes());

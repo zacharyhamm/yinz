@@ -220,8 +220,28 @@ Options:
           [possible values: true, false]
 
       --mouse-hover-effects <MOUSE_HOVER_EFFECTS>
-          Whether to enable mouse hover visual effects (frame highlight and help text) default is
-          true
+          Default for mouse hover effects unless individually overridden default is true
+
+          [possible values: true, false]
+
+      --mouse-hover-pane-highlight <MOUSE_HOVER_PANE_HIGHLIGHT>
+          Highlight pane frames and stack entries on hover (inherits mouse_hover_effects)
+
+          [possible values: true, false]
+
+      --mouse-hover-tips <MOUSE_HOVER_TIPS>
+          Show resize and grouping tips on hover (inherits mouse_hover_effects)
+
+          [possible values: true, false]
+
+      --mouse-hover-bars <MOUSE_HOVER_BARS>
+          Enable hover interactions on the built-in tab and status bars (inherits
+          mouse_hover_effects)
+
+          [possible values: true, false]
+
+      --mouse-hover-plugins <MOUSE_HOVER_PLUGINS>
+          Send hover events to other unfocused plugins (inherits mouse_hover_effects)
 
           [possible values: true, false]
 

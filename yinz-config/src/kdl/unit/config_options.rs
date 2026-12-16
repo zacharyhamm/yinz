@@ -821,3 +821,22 @@ fn screensaver_options_validate_merge_and_round_trip() {
     }
     assert!(crate::kdl::options::from_string("screensaver 1").is_err());
 }
+
+#[test]
+fn hover_overrides_inherit_only_when_unset_after_merging() {
+    let base =
+        crate::kdl::options::from_string("mouse_hover_tips false\nmouse_hover_bars true").unwrap();
+    for enabled in [false, true] {
+        let fallback = Options {
+            mouse_hover_effects: Some(enabled),
+            ..Default::default()
+        };
+        let merged = base.merge(fallback);
+        let hover = merged.resolved_mouse_hover_effects();
+        assert_eq!(hover.pane_highlight, enabled);
+        assert_eq!(hover.plugins, enabled);
+        assert!(!hover.tips);
+        assert!(hover.bars);
+        assert_eq!(merged.mouse_hover_plugins, None);
+    }
+}

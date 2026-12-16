@@ -69,7 +69,12 @@ fn every_field_changed() -> ScreenConfig {
         agent_double_escape: true,
         advanced_mouse_actions: false,
         mouse_scroll_resize: false,
-        mouse_hover_effects: false,
+        mouse_hover_effects: yinz_types::input::options::MouseHoverEffects {
+            pane_highlight: false,
+            tips: false,
+            bars: false,
+            plugins: false,
+        },
         focus_follows_mouse: true,
         mouse_click_through: true,
         context_menu_on_right_click: true,

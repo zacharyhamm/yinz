@@ -2698,7 +2698,6 @@ fn centered_mouse_test_screen() -> Screen {
     )
     .unwrap();
     tab.update_advanced_mouse_actions(true);
-    tab.update_mouse_hover_effects(true);
     let receiver = screen_wired_to_server(&mut screen);
     client_frame_bytes(&mut screen, &receiver);
     assert_eq!(

@@ -28,6 +28,7 @@ fn presentation_uses_the_resolved_location_not_the_alias_name() {
         };
         let expected = PluginPresentation {
             tab_bar,
+            status_bar: matches!(&plugin.location, RunPluginLocation::Yinz(tag) if tag.as_str() == "status-bar"),
             opening_ripple,
         };
         assert_eq!(

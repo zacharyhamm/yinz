@@ -2072,3 +2072,19 @@ mod keybinding_saves {
         assert_eq!(std::fs::read(&managed).unwrap(), before);
     }
 }
+
+#[test]
+fn hover_defaults_are_visible_without_saving_implicit_overrides() {
+    let mut config = Config::default();
+    config.options.mouse_hover_effects = Some(false);
+    let edited = apply(&config, &[patch(&["mouse_hover_bars"], json!(true))]).unwrap();
+    assert_eq!(edited.options.mouse_hover_bars, Some(true));
+    assert_eq!(edited.options.mouse_hover_tips, None);
+    let effective = effective_document(&edited).unwrap();
+    assert_eq!(
+        find_node(&effective, &["mouse_hover_tips".into()])
+            .unwrap()
+            .arguments,
+        [json!(false)]
+    );
+}

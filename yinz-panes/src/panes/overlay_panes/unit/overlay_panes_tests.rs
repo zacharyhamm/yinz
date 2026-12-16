@@ -3426,7 +3426,11 @@ fn multipane_renders_each_clients_focused_title_and_keeps_chrome_on_tiny_surface
             panes
                 .render(
                     &mut output,
-                    &HashMap::new(),
+                    crate::ui::pane_contents_and_ui::PaneHover {
+                        panes: &HashMap::new(),
+                        effects: yinz_types::input::options::Options::default()
+                            .resolved_mouse_hover_effects(),
+                    },
                     HashMap::new(),
                     None,
                     &HashMap::new(),

@@ -26,7 +26,7 @@ use crate::{
     plugins::PluginInstruction,
     thread_bus::ThreadSenders,
     ui::boundaries::Boundaries,
-    ui::pane_contents_and_ui::PaneContentsAndUi,
+    ui::pane_contents_and_ui::{PaneContentsAndUi, PaneHover},
     ClientId,
 };
 pub(crate) use stacked_panes::stack_member_geoms;
@@ -1527,7 +1527,7 @@ impl TiledPanes {
         &mut self,
         output: &mut Output,
         floating_panes_are_visible: bool,
-        mouse_hover_pane_id: &HashMap<ClientId, PaneId>,
+        hover: PaneHover<'_>,
         current_pane_group: HashMap<ClientId, Vec<PaneId>>,
         client_id_override: Option<ClientId>,
         help_text_visible: &HashMap<ClientId, bool>,
@@ -1634,7 +1634,7 @@ impl TiledPanes {
                     pane_is_stacked_under,
                     pane_is_stacked_over,
                     should_draw_pane_frames,
-                    mouse_hover_pane_id,
+                    hover,
                     current_pane_group.clone(),
                     show_help_text,
                     false,

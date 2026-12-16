@@ -266,11 +266,31 @@ pub struct CliOptions {
     #[serde(default)]
     pub mouse_scroll_resize: Option<bool>,
 
-    /// Whether to enable mouse hover visual effects (frame highlight and help text)
+    /// Default for mouse hover effects unless individually overridden
     /// default is true
     #[clap(long, value_parser)]
     #[serde(default)]
     pub mouse_hover_effects: Option<bool>,
+
+    /// Highlight pane frames and stack entries on hover (inherits mouse_hover_effects)
+    #[clap(long, value_parser)]
+    #[serde(default)]
+    pub mouse_hover_pane_highlight: Option<bool>,
+
+    /// Show resize and grouping tips on hover (inherits mouse_hover_effects)
+    #[clap(long, value_parser)]
+    #[serde(default)]
+    pub mouse_hover_tips: Option<bool>,
+
+    /// Enable hover interactions on the built-in tab and status bars (inherits mouse_hover_effects)
+    #[clap(long, value_parser)]
+    #[serde(default)]
+    pub mouse_hover_bars: Option<bool>,
+
+    /// Send hover events to other unfocused plugins (inherits mouse_hover_effects)
+    #[clap(long, value_parser)]
+    #[serde(default)]
+    pub mouse_hover_plugins: Option<bool>,
 
     /// Whether to show visual bell indicators (pane/tab frame flash and [!] suffix)
     /// default is true
@@ -449,6 +469,10 @@ impl From<CliOptions> for Options {
             advanced_mouse_actions: value.advanced_mouse_actions,
             mouse_scroll_resize: value.mouse_scroll_resize,
             mouse_hover_effects: value.mouse_hover_effects,
+            mouse_hover_pane_highlight: value.mouse_hover_pane_highlight,
+            mouse_hover_tips: value.mouse_hover_tips,
+            mouse_hover_bars: value.mouse_hover_bars,
+            mouse_hover_plugins: value.mouse_hover_plugins,
             visual_bell: value.visual_bell,
             focus_follows_mouse: value.focus_follows_mouse,
             mouse_click_through: value.mouse_click_through,
@@ -526,6 +550,10 @@ impl From<Options> for CliOptions {
             advanced_mouse_actions: value.advanced_mouse_actions,
             mouse_scroll_resize: value.mouse_scroll_resize,
             mouse_hover_effects: value.mouse_hover_effects,
+            mouse_hover_pane_highlight: value.mouse_hover_pane_highlight,
+            mouse_hover_tips: value.mouse_hover_tips,
+            mouse_hover_bars: value.mouse_hover_bars,
+            mouse_hover_plugins: value.mouse_hover_plugins,
             visual_bell: value.visual_bell,
             focus_follows_mouse: value.focus_follows_mouse,
             mouse_click_through: value.mouse_click_through,

@@ -6,8 +6,9 @@ use yinz_types::colors::PaletteColor;
 use yinz_types::data::InputMode;
 use yinz_types::input::context_menu::ContextMenu;
 use yinz_types::input::options::{
-    Clipboard, HostNotificationProtocol, NestedSessionHandling, NotificationPosition, Options,
-    PaneFrameStyle, DEFAULT_NOTIFICATION_TIMEOUT_SECS, DEFAULT_WORD_SEPARATORS,
+    Clipboard, HostNotificationProtocol, MouseHoverEffects, NestedSessionHandling,
+    NotificationPosition, Options, PaneFrameStyle, DEFAULT_NOTIFICATION_TIMEOUT_SECS,
+    DEFAULT_WORD_SEPARATORS,
 };
 use yinz_types::style::{default_palette, Styling, TerminalTheme, ThemeHue};
 use yinz_types::units::ElapsedSeconds;
@@ -124,7 +125,7 @@ pub struct ScreenConfig {
     // mouse, selection and the context menu
     pub advanced_mouse_actions: bool,
     pub mouse_scroll_resize: bool,
-    pub mouse_hover_effects: bool,
+    pub mouse_hover_effects: MouseHoverEffects,
     pub focus_follows_mouse: bool,
     pub mouse_click_through: bool,
     pub context_menu_on_right_click: bool,
@@ -237,7 +238,7 @@ impl ScreenConfig {
             agent_double_escape: options.agent_double_escape.unwrap_or(false),
             advanced_mouse_actions: options.advanced_mouse_actions.unwrap_or(true),
             mouse_scroll_resize: options.mouse_scroll_resize.unwrap_or(true),
-            mouse_hover_effects: options.mouse_hover_effects.unwrap_or(true),
+            mouse_hover_effects: options.resolved_mouse_hover_effects(),
             focus_follows_mouse: options.focus_follows_mouse.unwrap_or(false),
             mouse_click_through: options.mouse_click_through.unwrap_or(false),
             context_menu_on_right_click: options.context_menu_on_right_click.unwrap_or(true),

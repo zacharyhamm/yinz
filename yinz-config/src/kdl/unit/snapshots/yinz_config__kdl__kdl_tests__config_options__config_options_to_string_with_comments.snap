@@ -306,9 +306,25 @@ support_kitty_keyboard_protocol false
 // default is true
 // mouse_scroll_resize false
  
-// Whether to enable mouse hover visual effects (frame highlight and help text)
+// Default for mouse hover effects unless individually overridden
 // default is true
 // mouse_hover_effects false
+
+// Highlight pane frames and stack entries on hover
+// Inherits mouse_hover_effects
+// mouse_hover_pane_highlight false
+
+// Show resize and grouping tips on hover
+// Inherits mouse_hover_effects
+// mouse_hover_tips false
+
+// Enable hover interactions on the built-in tab and status bars
+// Inherits mouse_hover_effects
+// mouse_hover_bars false
+
+// Send hover events to other unfocused plugins
+// Inherits mouse_hover_effects
+// mouse_hover_plugins false
  
 // Whether to show visual bell indicators (pane/tab frame flash and [!] suffix)
 // default is true

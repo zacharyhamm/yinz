@@ -422,10 +422,26 @@ pub struct Options {
     #[serde(default)]
     pub mouse_scroll_resize: Option<bool>,
 
-    /// Whether to enable mouse hover visual effects (frame highlight and help text)
+    /// Default for mouse hover effects unless individually overridden
     /// default is true
     #[serde(default)]
     pub mouse_hover_effects: Option<bool>,
+
+    /// Highlight pane frames and stack entries on hover (inherits mouse_hover_effects)
+    #[serde(default)]
+    pub mouse_hover_pane_highlight: Option<bool>,
+
+    /// Show resize and grouping tips on hover (inherits mouse_hover_effects)
+    #[serde(default)]
+    pub mouse_hover_tips: Option<bool>,
+
+    /// Enable hover interactions on the built-in tab and status bars (inherits mouse_hover_effects)
+    #[serde(default)]
+    pub mouse_hover_bars: Option<bool>,
+
+    /// Send hover events to other unfocused plugins (inherits mouse_hover_effects)
+    #[serde(default)]
+    pub mouse_hover_plugins: Option<bool>,
 
     /// Whether to show visual bell indicators (pane/tab frame flash and [!] suffix)
     /// default is true
@@ -510,7 +526,25 @@ impl FromStr for Clipboard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseHoverEffects {
+    pub pane_highlight: bool,
+    pub tips: bool,
+    pub bars: bool,
+    pub plugins: bool,
+}
+
 impl Options {
+    pub fn resolved_mouse_hover_effects(&self) -> MouseHoverEffects {
+        let enabled = self.mouse_hover_effects.unwrap_or(true);
+        MouseHoverEffects {
+            pane_highlight: self.mouse_hover_pane_highlight.unwrap_or(enabled),
+            tips: self.mouse_hover_tips.unwrap_or(enabled),
+            bars: self.mouse_hover_bars.unwrap_or(enabled),
+            plugins: self.mouse_hover_plugins.unwrap_or(enabled),
+        }
+    }
+
     pub fn from_yaml(from_yaml: Option<Options>) -> Options {
         from_yaml.unwrap_or_default()
     }
@@ -591,6 +625,12 @@ impl Options {
         let advanced_mouse_actions = other.advanced_mouse_actions.or(self.advanced_mouse_actions);
         let mouse_scroll_resize = other.mouse_scroll_resize.or(self.mouse_scroll_resize);
         let mouse_hover_effects = other.mouse_hover_effects.or(self.mouse_hover_effects);
+        let mouse_hover_pane_highlight = other
+            .mouse_hover_pane_highlight
+            .or(self.mouse_hover_pane_highlight);
+        let mouse_hover_tips = other.mouse_hover_tips.or(self.mouse_hover_tips);
+        let mouse_hover_bars = other.mouse_hover_bars.or(self.mouse_hover_bars);
+        let mouse_hover_plugins = other.mouse_hover_plugins.or(self.mouse_hover_plugins);
         let visual_bell = other.visual_bell.or(self.visual_bell);
         let focus_follows_mouse = other.focus_follows_mouse.or(self.focus_follows_mouse);
         let mouse_click_through = other.mouse_click_through.or(self.mouse_click_through);
@@ -676,6 +716,10 @@ impl Options {
             advanced_mouse_actions,
             mouse_scroll_resize,
             mouse_hover_effects,
+            mouse_hover_pane_highlight,
+            mouse_hover_tips,
+            mouse_hover_bars,
+            mouse_hover_plugins,
             visual_bell,
             focus_follows_mouse,
             mouse_click_through,

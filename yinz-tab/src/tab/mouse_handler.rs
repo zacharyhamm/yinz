@@ -3,6 +3,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::data::Mouse;
 use yinz_types::geometry::{Direction, Resize, ResizeStrategy};
 use yinz_types::input::layout::Run;
+use yinz_types::input::options::MouseHoverEffects;
 use yinz_types::internal_ids::ContextMenuRequestId;
 #[cfg(test)]
 use yinz_types::internal_ids::{PluginId, TerminalId};
@@ -43,13 +44,97 @@ fn clear_hover_for_client_except(tab: &mut Tab, client_id: ClientId, keep: Optio
     if tab.plugin_hover_pane_id.get(&client_id).copied() == keep {
         return cleared;
     }
-    if let Some(prev_plugin_pid) = tab.plugin_hover_pane_id.remove(&client_id) {
-        if let Some(pane) = tab.get_pane_with_id(prev_plugin_pid) {
-            send_plugin_mouse(pane, Mouse::Hover(0, usize::from(u16::MAX)), client_id);
+    tab.clear_plugin_hover(client_id) || cleared
+}
+
+fn is_plugin_bar(pane: &dyn Pane) -> bool {
+    let Some(Run::Plugin(plugin)) = pane.invoked_with() else {
+        return false;
+    };
+    let presentation = plugin.presentation();
+    presentation.tab_bar || presentation.status_bar
+}
+
+impl Tab {
+    pub(super) fn clear_plugin_hover(&mut self, client_id: ClientId) -> bool {
+        if let Some(prev_plugin_pid) = self.plugin_hover_pane_id.remove(&client_id) {
+            if let Some(pane) = self.get_pane_with_id(prev_plugin_pid) {
+                send_plugin_mouse(pane, Mouse::Hover(0, usize::from(u16::MAX)), client_id);
+            }
+            return true;
         }
-        cleared = true;
+        false
     }
-    cleared
+
+    fn track_plugin_hover(&mut self, client_id: ClientId, plugin_id: Option<PaneId>) {
+        if self.plugin_hover_pane_id.get(&client_id).copied() != plugin_id {
+            self.clear_plugin_hover(client_id);
+            if let Some(pid) = plugin_id {
+                self.plugin_hover_pane_id.insert(client_id, pid);
+            }
+        }
+    }
+
+    fn plugin_hover_enabled(&self, pane: &dyn Pane, client_id: ClientId) -> bool {
+        let effects = self.mouse_options.mouse_hover_effects;
+        if is_plugin_bar(pane) {
+            return effects.bars;
+        }
+        effects.plugins || self.get_active_pane_id(client_id) == Some(pane.pid())
+    }
+
+    fn send_plugin_scroll(
+        &mut self,
+        pane_id: PaneId,
+        relative: Position,
+        scroll: Mouse,
+        client_id: ClientId,
+    ) -> Result<MouseEffect> {
+        let pane = self
+            .get_pane_with_id(pane_id)
+            .context("missing wheel target")?;
+        // Scroll carries only a count, so even unfocused forms need a fresh position.
+        let keep_hover = self.plugin_hover_enabled(pane, client_id);
+        let send_position = keep_hover || !is_plugin_bar(pane);
+        if send_position {
+            send_plugin_mouse(
+                pane,
+                Mouse::Hover(relative.line(), relative.column()),
+                client_id,
+            );
+        }
+        send_plugin_mouse(pane, scroll, client_id);
+        self.track_plugin_hover(client_id, send_position.then_some(pane_id));
+        if !keep_hover {
+            self.clear_plugin_hover(client_id);
+        }
+        Ok(MouseEffect::default())
+    }
+
+    pub fn update_mouse_hover_effects(&mut self, effects: MouseHoverEffects) {
+        let previous = self.mouse_options.mouse_hover_effects;
+        self.mouse_options.mouse_hover_effects = effects;
+        if !self.mouse_options.advanced_mouse_actions || !(effects.pane_highlight || effects.tips) {
+            self.mouse_hover_pane_id.clear();
+        }
+        if !effects.tips {
+            self.mouse_last_pane_id.clear();
+            self.mouse_help_text_visible.clear();
+        }
+        if previous.bars != effects.bars || previous.plugins != effects.plugins {
+            for (client_id, pid) in self.plugin_hover_pane_id.clone() {
+                if !self
+                    .get_pane_with_id(pid)
+                    .is_some_and(|pane| self.plugin_hover_enabled(pane, client_id))
+                {
+                    self.clear_plugin_hover(client_id);
+                }
+            }
+        }
+        if previous != effects {
+            self.set_force_render();
+        }
+    }
 }
 
 /// What the tab did with a mouse event that the screen has to finish.
@@ -1637,59 +1722,35 @@ impl MouseHandler {
     ) -> Result<MouseEffect> {
         let previous_hover_pane_id = tab.mouse_hover_pane_id.get(&client_id).copied();
 
-        if tab.mouse_options.mouse_hover_effects {
-            let previous_plugin_hover_pane_id = tab.plugin_hover_pane_id.get(&client_id).copied();
-            let current_plugin_hover_pane_id = match pane_id {
-                Some(pid) if matches!(pid, PaneId::Plugin(_)) => Some(pid),
-                _ => None,
-            };
-            if let (Some(pid), Some(position)) = (current_plugin_hover_pane_id, position)
-                && let Some(pane) = tab.get_pane_with_id(pid)
-            {
-                let relative_position = pane.relative_position(&position);
-                send_plugin_mouse(
-                    pane,
-                    Mouse::Hover(relative_position.line(), relative_position.column()),
-                    client_id,
-                );
-            }
-            if previous_plugin_hover_pane_id != current_plugin_hover_pane_id {
-                if let Some(previous_pid) = previous_plugin_hover_pane_id
-                    && let Some(pane) = tab.get_pane_with_id(previous_pid)
-                {
-                    send_plugin_mouse(pane, Mouse::Hover(0, usize::from(u16::MAX)), client_id);
-                }
-                match current_plugin_hover_pane_id {
-                    Some(pid) => {
-                        tab.plugin_hover_pane_id.insert(client_id, pid);
-                    },
-                    None => {
-                        tab.plugin_hover_pane_id.remove(&client_id);
-                    },
-                }
-            }
+        let pane = pane_id.and_then(|pid| tab.get_pane_with_id(pid));
+        let selectable = pane.is_some_and(|pane| pane.selectable());
+        let plugin = pane.filter(|pane| {
+            matches!(pane.pid(), PaneId::Plugin(_)) && tab.plugin_hover_enabled(*pane, client_id)
+        });
+        let plugin_id = plugin.map(|pane| pane.pid());
+        if let (Some(pane), Some(position)) = (plugin, position) {
+            let relative = pane.relative_position(&position);
+            send_plugin_mouse(
+                pane,
+                Mouse::Hover(relative.line(), relative.column()),
+                client_id,
+            );
         }
-        match pane_id {
-            Some(pid) => {
-                if let Some(pane) = tab.get_pane_with_id(pid) {
-                    let pane_is_selectable = pane.selectable();
-                    if tab.mouse_options.advanced_mouse_actions
-                        && tab.mouse_options.mouse_hover_effects
-                        && pane_is_selectable
-                    {
-                        tab.mouse_hover_pane_id.insert(client_id, pid);
-                    } else if tab.mouse_options.advanced_mouse_actions
-                        || !tab.mouse_options.mouse_hover_effects
-                    {
-                        tab.mouse_hover_pane_id.remove(&client_id);
-                    }
-                    tab.mouse_last_pane_id.insert(client_id, pid);
-                }
-            },
-            None => {
-                tab.mouse_last_pane_id.remove(&client_id);
-                tab.mouse_hover_pane_id.remove(&client_id);
-            },
+        tab.track_plugin_hover(client_id, plugin_id);
+        let effects = tab.mouse_options.mouse_hover_effects;
+        if let Some(pid) = pane_id
+            && selectable
+            && tab.mouse_options.advanced_mouse_actions
+            && (effects.pane_highlight || effects.tips)
+        {
+            tab.mouse_hover_pane_id.insert(client_id, pid);
+        } else {
+            tab.mouse_hover_pane_id.remove(&client_id);
+        }
+        if let Some(pid) = pane_id {
+            tab.mouse_last_pane_id.insert(client_id, pid);
+        } else {
+            tab.mouse_last_pane_id.remove(&client_id);
         }
         let mut should_render =
             previous_hover_pane_id != tab.mouse_hover_pane_id.get(&client_id).copied();
@@ -1773,7 +1834,7 @@ impl MouseHandler {
                 Self::write_to_pane(tab, mouse_event.into_bytes(), pane_id, client_id)
                     .with_context(err_context)?;
             }
-            if clear_hover_for_client(tab, client_id) {
+            if clear_hover_for_client_except(tab, client_id, Some(pane_id)) {
                 should_render = true;
             }
             if event.event_type == MouseEventType::Motion
@@ -1791,7 +1852,9 @@ impl MouseHandler {
                 }
             }
 
-            if event.event_type == MouseEventType::Motion && tab.mouse_options.mouse_hover_effects {
+            if event.event_type == MouseEventType::Motion
+                && tab.mouse_options.mouse_hover_effects.tips
+            {
                 tab.last_mouse_activity_time
                     .insert(client_id, Instant::now());
                 let entered_pane = tab.mouse_last_pane_id.get(&client_id) != Some(&pane_id);
@@ -2369,19 +2432,13 @@ impl MouseHandler {
             // by id rather than resolving the position a second time
             let pane_id = pane.pid();
             let relative_position = pane.relative_position(point);
-            // Plugin wheel events carry only a count. Supply their actual position first,
-            // including when the terminal has not sent any preceding pointer motion.
-            if let Some(plugin) = pane.plugin_control() {
-                plugin
-                    .send_mouse(
-                        Mouse::Hover(relative_position.line(), relative_position.column()),
-                        Some(client_id),
-                    )
-                    .non_fatal();
-                plugin
-                    .send_mouse(Mouse::ScrollUp(lines), Some(client_id))
-                    .non_fatal();
-                return Ok(MouseEffect::default());
+            if pane.plugin_control().is_some() {
+                return tab.send_plugin_scroll(
+                    pane_id,
+                    relative_position,
+                    Mouse::ScrollUp(lines),
+                    client_id,
+                );
             }
             let terminal = pane
                 .terminal_mut()
@@ -2424,19 +2481,13 @@ impl MouseHandler {
         if let Some(pane) = Self::get_pane_at(tab, point, false).with_context(err_context)? {
             let pane_id = pane.pid();
             let relative_position = pane.relative_position(point);
-            // Plugin wheel events carry only a count. Supply their actual position first,
-            // including when the terminal has not sent any preceding pointer motion.
-            if let Some(plugin) = pane.plugin_control() {
-                plugin
-                    .send_mouse(
-                        Mouse::Hover(relative_position.line(), relative_position.column()),
-                        Some(client_id),
-                    )
-                    .non_fatal();
-                plugin
-                    .send_mouse(Mouse::ScrollDown(lines), Some(client_id))
-                    .non_fatal();
-                return Ok(MouseEffect::default());
+            if pane.plugin_control().is_some() {
+                return tab.send_plugin_scroll(
+                    pane_id,
+                    relative_position,
+                    Mouse::ScrollDown(lines),
+                    client_id,
+                );
             }
             let terminal = pane
                 .terminal_mut()

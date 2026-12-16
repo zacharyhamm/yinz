@@ -32,6 +32,12 @@ fn rendered_anything((character_chunks, raw_vte_output, sixel, kitty): &Rendered
         || raw_vte_output.as_ref().is_some_and(|s| !s.is_empty())
 }
 
+#[derive(Clone, Copy)]
+pub struct PaneHover<'a> {
+    pub panes: &'a HashMap<ClientId, PaneId>,
+    pub effects: yinz_types::input::options::MouseHoverEffects,
+}
+
 pub struct PaneContentsAndUi<'a> {
     pane: &'a mut Box<dyn Pane>,
     output: &'a mut Output,
@@ -43,7 +49,7 @@ pub struct PaneContentsAndUi<'a> {
     pane_is_stacked_over: bool,
     should_draw_pane_frames: bool,
     titles_style: bool,
-    mouse_is_hovering_over_pane_for_clients: HashSet<ClientId>,
+    hover: PaneHover<'a>,
     current_pane_group: HashMap<ClientId, Vec<PaneId>>,
     show_help_text: bool,
     omit_title: bool,
@@ -69,7 +75,7 @@ impl<'a> PaneContentsAndUi<'a> {
         pane_is_stacked_under: bool,
         pane_is_stacked_over: bool,
         should_draw_pane_frames: bool,
-        mouse_hover_pane_id: &HashMap<ClientId, PaneId>,
+        hover: PaneHover<'a>,
         current_pane_group: HashMap<ClientId, Vec<PaneId>>,
         show_help_text: bool,
         omit_title: bool,
@@ -82,16 +88,6 @@ impl<'a> PaneContentsAndUi<'a> {
             .map(|(c_id, _p_id)| *c_id)
             .collect();
         focused_clients.sort_unstable();
-        let mouse_is_hovering_over_pane_for_clients = mouse_hover_pane_id
-            .iter()
-            .filter_map(|(client_id, pane_id)| {
-                if pane_id == &pane.pid() {
-                    Some(*client_id)
-                } else {
-                    None
-                }
-            })
-            .collect();
         PaneContentsAndUi {
             pane,
             output,
@@ -103,7 +99,7 @@ impl<'a> PaneContentsAndUi<'a> {
             pane_is_stacked_over,
             should_draw_pane_frames,
             titles_style: false,
-            mouse_is_hovering_over_pane_for_clients,
+            hover,
             current_pane_group,
             show_help_text,
             omit_title,
@@ -432,6 +428,7 @@ impl<'a> PaneContentsAndUi<'a> {
         let color_state = self.frame_color_state(client_id);
         let use_frame_color_for_title =
             color_state.has_title_color_effect(client_mode, session_is_mirrored);
+        let highlight_hover = color_state.mouse_is_hovering_over_pane;
         let frame_color = frame_color(&self.style, color_state, client_mode, session_is_mirrored);
         let highlight_tooltip = self
             .pane
@@ -459,17 +456,15 @@ impl<'a> PaneContentsAndUi<'a> {
                 .pane
                 .waiting_pulse()
                 .and_then(|_| frame_color.map(|(color, _)| color)),
-            is_emphasized: pane_is_in_group
-                || (self
-                    .mouse_is_hovering_over_pane_for_clients
-                    .contains(&client_id)
-                    && !pane_focused_for_client_id),
+            is_emphasized: pane_is_in_group || (highlight_hover && !pane_focused_for_client_id),
         });
         let frame_is_dimmed = self.frame_is_dimmed_for_client(client_id);
         let guest_choice_indicator = self
             .pane
             .terminal()
             .and_then(|term| term.guest_choice_indicator(client_id));
+        let show_group_tip =
+            self.hover.effects.tips && self.hover.panes.get(&client_id) == Some(&self.pane.pid());
         let frame_params = if session_is_mirrored {
             FrameParams {
                 focused_client,
@@ -488,9 +483,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 show_pinned_indication,
                 show_scroll_indication,
                 content_offset: self.pane.get_content_offset(),
-                mouse_is_hovering_over_pane: self
-                    .mouse_is_hovering_over_pane_for_clients
-                    .contains(&client_id),
+                mouse_is_hovering_over_pane: show_group_tip,
                 pane_is_selectable,
                 show_help_text: self.show_help_text,
                 highlight_tooltip: highlight_tooltip.clone(),
@@ -522,9 +515,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 show_pinned_indication,
                 show_scroll_indication,
                 content_offset: self.pane.get_content_offset(),
-                mouse_is_hovering_over_pane: self
-                    .mouse_is_hovering_over_pane_for_clients
-                    .contains(&client_id),
+                mouse_is_hovering_over_pane: show_group_tip,
                 pane_is_selectable,
                 show_help_text: self.show_help_text,
                 highlight_tooltip,
@@ -673,9 +664,8 @@ impl<'a> PaneContentsAndUi<'a> {
                 .get(&client_id)
                 .map(|p| p.contains(&self.pane.pid()))
                 .unwrap_or(false),
-            mouse_is_hovering_over_pane: self
-                .mouse_is_hovering_over_pane_for_clients
-                .contains(&client_id),
+            mouse_is_hovering_over_pane: self.hover.effects.pane_highlight
+                && self.hover.panes.get(&client_id) == Some(&self.pane.pid()),
             multiple_users_exist_in_session: self.multiplayer.multiple_users(),
             color_slot: self.multiplayer.color_slot(client_id),
         }

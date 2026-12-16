@@ -775,7 +775,11 @@ fn multiplayer_cursors_are_painted_after_shared_pane_contents() {
                 false,
                 false,
                 false,
-                &HashMap::new(),
+                crate::ui::pane_contents_and_ui::PaneHover {
+                    panes: &HashMap::new(),
+                    effects: yinz_types::input::options::Options::default()
+                        .resolved_mouse_hover_effects(),
+                },
                 HashMap::new(),
                 false,
                 false,

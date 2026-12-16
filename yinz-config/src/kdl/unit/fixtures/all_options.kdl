@@ -53,6 +53,10 @@ stacked_pane_list true
 advanced_mouse_actions true
 mouse_scroll_resize true
 mouse_hover_effects true
+mouse_hover_pane_highlight true
+mouse_hover_tips true
+mouse_hover_bars true
+mouse_hover_plugins true
 visual_bell true
 focus_follows_mouse true
 mouse_click_through true

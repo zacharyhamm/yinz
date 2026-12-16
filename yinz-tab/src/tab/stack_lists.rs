@@ -896,7 +896,10 @@ impl Tab {
                     false,
                     false,
                     should_draw_pane_frames,
-                    &self.mouse_hover_pane_id,
+                    crate::ui::pane_contents_and_ui::PaneHover {
+                        panes: &self.mouse_hover_pane_id,
+                        effects: self.mouse_options.mouse_hover_effects,
+                    },
                     current_pane_group.clone(),
                     false,
                     false,
