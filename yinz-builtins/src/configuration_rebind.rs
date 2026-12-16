@@ -13,6 +13,7 @@ use yinz_plugin_sdk::types::{
     data::{BareKey, InputMode, InputMode::*, KeyModifier, KeyWithModifier, ModeInfo},
     geometry::{Direction, Resize},
     input::actions::Action,
+    internal_ids::SessionName,
 };
 
 const MODES: [InputMode; 17] = [
@@ -212,6 +213,7 @@ pub struct RebindDraft {
 
 struct Snapshot {
     live: InputMode,
+    session_name: Option<SessionName>,
     bindings: Bindings,
     ownership: ManagedOwnership,
 }
@@ -332,10 +334,10 @@ impl RebindDraft {
     /// Compute an all-or-nothing delta from the latest effective snapshot.
     ///
     /// At dispatch, the owning server must revalidate the effective bindings,
-    /// writable slots, client, live mode and base mode in the same serialized
-    /// operation as the mutation. Queuing a bare RebindKeys cannot provide
-    /// those guarantees. The caller also owns persistence, including wider
-    /// save targets, earlier unsaved edits and deliberate saves of empty deltas.
+    /// writable slots, client, session name, live mode and base mode in the same
+    /// serialized operation as the mutation. Queuing a bare RebindKeys cannot
+    /// provide those guarantees. The caller also owns persistence, including
+    /// wider save targets, earlier unsaved edits and deliberate saves of empty deltas.
     pub fn plan<'a>(
         &self,
         lookup: impl FnMut(InputMode, &KeyWithModifier) -> WriteTarget<'a>,
@@ -401,7 +403,7 @@ impl RebindDraft {
                 (*mode != Locked && resulting_mode(*mode, actions) == Locked).then_some(key)
             });
         if let Some(key) = removed_exit.or(added_entry) {
-            changes.check_locked_exit(snapshot.live, key)?;
+            changes.check_locked_exit(snapshot.live, snapshot.session_name.as_ref(), key)?;
         }
         Ok(RebindPlan {
             edits,
@@ -472,6 +474,7 @@ impl Snapshot {
         Family::Secondary(ownership.base).retain_owned(&bindings, &mut ownership.secondary);
         Self {
             live: info.mode,
+            session_name: info.session_name.clone(),
             bindings,
             ownership,
         }
@@ -808,7 +811,12 @@ impl<'a> Changes<'a> {
         Ok(edits)
     }
 
-    fn check_locked_exit(&self, live: InputMode, key: &KeyWithModifier) -> Result<(), Conflict> {
+    fn check_locked_exit(
+        &self,
+        live: InputMode,
+        session_name: Option<&SessionName>,
+        key: &KeyWithModifier,
+    ) -> Result<(), Conflict> {
         let mut locked_reachable = live == Locked;
         let mut has_exit = false;
         let final_bindings = self
@@ -829,7 +837,9 @@ impl<'a> Changes<'a> {
             has_exit |= mode == Locked
                 && after != Locked
                 && !actions.iter().any(|action| match action {
-                    Action::Detach | Action::SwitchSession { .. } => true,
+                    Action::Detach => true,
+                    // The router skips a switch to the current session.
+                    Action::SwitchSession { name, .. } => Some(name) != session_name,
                     Action::SkipConfirm { action } => **action == Action::Quit,
                     _ => false,
                 });

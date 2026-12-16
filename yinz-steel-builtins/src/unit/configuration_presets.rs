@@ -412,16 +412,6 @@ fn preset_rebind_clear_default_primary_checks_the_final_locked_routes() {
         vec![Action::Detach, switch(Normal)],
         vec![switch(Normal), Action::Detach],
         vec![
-            Action::SwitchSession {
-                name: "another-session".into(),
-                tab_position: None,
-                pane_id: None,
-                layout: None,
-                cwd: None,
-            },
-            switch(Normal),
-        ],
-        vec![
             Action::SkipConfirm {
                 action: Box::new(Action::Quit),
             },
@@ -443,19 +433,45 @@ fn preset_rebind_clear_default_primary_checks_the_final_locked_routes() {
         assert!(draft.is_dirty());
     }
 
-    // The opposite order leaves Locked, so the preserved entry is safe.
     let mut with_exit = config.clone();
+    let actions = vec![
+        Action::SwitchSession {
+            name: "review-session".into(),
+            tab_position: None,
+            pane_id: None,
+            layout: None,
+            cwd: None,
+        },
+        switch(Locked),
+        switch(Normal),
+    ];
     with_exit
         .keybinds
         .get_input_mode_mut(&Locked)
-        .insert(key("F11"), vec![switch(Locked), switch(Normal)]);
-    refresh(&mut draft, &with_exit, Normal);
+        .insert(key("F11"), actions.clone());
+    let mut info = ModeInfo {
+        mode: Normal,
+        base_mode: with_exit.options.default_mode,
+        keybinds: with_exit.keybinds.to_keybinds_vec(),
+        ..ModeInfo::default()
+    };
+    for session_name in [None, Some("another-session".into())] {
+        info.session_name = session_name;
+        draft.refresh(&info, None);
+        assert_conflict(
+            edits(&draft, &with_exit.keybinds),
+            Locked,
+            "Ctrl g",
+            BindingConflict::LastLockedExit,
+        );
+        assert!(draft.is_dirty());
+    }
+
+    info.session_name = Some("review-session".into());
+    draft.refresh(&info, None);
     replay(&mut draft, &mut with_exit);
     assert_binding(&with_exit.keybinds, Normal, "F12", Some(switch(Locked)));
-    assert_eq!(
-        with_exit.keybinds.0[&Locked][&key("F11")],
-        [switch(Locked), switch(Normal)]
-    );
+    assert_eq!(with_exit.keybinds.0[&Locked][&key("F11")], actions);
     assert_binding(&with_exit.keybinds, Locked, "Ctrl g", None);
 
     config
