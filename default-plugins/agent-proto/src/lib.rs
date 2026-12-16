@@ -13,6 +13,7 @@ pub mod llm;
 pub mod markdown;
 pub mod panes;
 pub mod run_history;
+pub mod service_api;
 pub mod tabs;
 pub mod text;
 pub mod wire;
@@ -30,3 +31,7 @@ pub mod conversation;
 #[cfg(test)]
 #[path = "unit/hook_fixtures.rs"]
 mod hook_fixtures;
+
+#[cfg(test)]
+#[path = "unit/service_api.rs"]
+mod service_api_tests;

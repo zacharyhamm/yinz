@@ -24,6 +24,10 @@ pub const AGENT_SUBSCRIBE: &str = "agent_subscribe";
 pub const AGENT_HELLO: &str = "agent_hello";
 /// agentd → agent and agentd → store: a fresh pane snapshot.
 pub const AGENT_SNAPSHOT: &str = "agent_snapshot";
+/// status bar → agentd: subscribe to aggregate status and quota.
+pub const AGENT_COUNTS_SUBSCRIBE: &str = "agent_counts_subscribe";
+/// agentd → status bar: aggregate status and per-pane quota.
+pub const AGENT_COUNTS: &str = "agent_counts";
 /// agent → agentd: "read the Git checkouts again".
 ///
 /// The one thing no host event reports: a `git checkout` in a folder the daemon

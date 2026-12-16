@@ -1,14 +1,18 @@
+use super::agent_service_parity::{deliver, pipe_sends};
 use super::runtime_parity::json_reply;
 use super::{
     data_parity::DataHost,
     runtime_parity::{default_reply, Responder, SteelReference, WasmReference},
 };
-use agent_proto::{agents, projects, store};
+use agent_proto::{agents, projects, service_api, store, wire};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{atomic::AtomicU64, Arc},
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc,
+    },
 };
 use yinz_types::data::*;
 use yinz_types::internal_ids::{HostId, PluginId};
@@ -722,100 +726,134 @@ fn project_store_actual_runtimes_retry_failed_discovery_without_clearing_context
 }
 
 #[test]
-fn project_store_accepts_snapshots_only_from_the_agent_service_in_order() {
+fn project_store_accepts_rust_snapshots_only_from_the_agent_service_in_order() {
     let root = tempfile::tempdir().unwrap();
     let data = DataHost::new("project-store");
-    let mut steel = SteelReference::new(
+    let resolver = Arc::new(AtomicU32::new(AGENT_SERVICE));
+    let host = host(&data, root.path());
+    let mut steel = SteelReference::with_clock(
         "project-store",
         BTreeMap::new(),
         root.path(),
-        with_agent_service(host(&data, root.path())),
+        Arc::new({
+            let resolver = resolver.clone();
+            move |command| match command {
+                PluginCommand::GetPluginIdsForUrl(url) if url == service_api::SERVICE_LOCATION => {
+                    Some(json_reply([resolver.load(Ordering::SeqCst)]))
+                },
+                _ => host(command),
+            }
+        }),
+        Some(Arc::new(AtomicU64::new(90_000))),
     );
-    let snapshot = |repository: &str| {
-        json!({"panes":[{"pane_id":2,"title":"agent","command":"claude","cwd":repository,"status":"Running","tab":[1,"old"]}],
-            "activity":{},"manual_kinds":{"2":"claude"},"yinz_session_name":"main","repositories":{repository:{"root":repository,
-                "common_dir":format!("{repository}/.git"),"remote":format!("https://example.com{repository}.git"),
-                "branch":"main","worktree_status":"primary"}}})
-        .to_string()
+    let store_id = PluginId::new(1);
+    let service = PipeSource::Plugin(PluginId::new(AGENT_SERVICE));
+    let foreign = PipeSource::Plugin(PluginId::new(8));
+    let cli = PipeSource::Cli("forged".into());
+    let replacement_id = PluginId::new(43);
+    let replacement = PipeSource::Plugin(replacement_id);
+
+    let check_subscription = |commands| {
+        let sends = pipe_sends(commands, wire::AGENT_SUBSCRIBE);
+        assert_eq!(sends, [service_api::subscribe(None)]);
+        let pipe = deliver(&sends[0], PipeSource::Plugin(store_id), None);
+        assert_eq!(
+            service_api::decode_subscription(&pipe),
+            Some(service_api::Subscription::Snapshot(
+                service_api::SnapshotSubscription {
+                    requester: Some(store_id),
+                    open_request: None
+                },
+            ))
+        );
     };
-    // Effects a forged snapshot could cause: shared data writes, tab labels and context.
-    let mut send = |source: PipeSource, name: &str, payload: Option<String>, seq: Option<u64>| {
-        steel.pipe(&message(source, name, payload, seq));
-        steel
-            .take_commands()
+    check_subscription(steel.take_commands());
+
+    let reply = |repository: &str| -> wire::PollReply {
+        serde_json::from_value(json!({
+            "panes":[{"pane_id":2,"title":"agent","command":"claude","cwd":repository,"status":"Running","tab":[1,"old"]}],
+            "activity":{},"manual_kinds":{"2":"claude"},"yinz_session_name":"main",
+            "repositories":{repository:{"root":repository,"common_dir":format!("{repository}/.git"),
+                "remote":format!("https://example.com{repository}.git"),"branch":"main","worktree_status":"primary"}}
+        })).unwrap()
+    };
+    let snapshot =
+        |seq, repository| service_api::snapshot(store_id, seq, &reply(repository), None).unwrap();
+    let send = |steel: &mut SteelReference, from: &PipeSource, command: &MessageToPlugin| {
+        steel.pipe(&deliver(command, from.clone(), Some(store_id)));
+        steel.take_commands()
+    };
+    let effects = |commands: Vec<Value>| -> Vec<Value> {
+        commands
             .into_iter()
             .filter(|command| {
                 ["DataApply", "SetTabProjects", "SetProjectContext"]
                     .iter()
                     .any(|name| command.get(name).is_some())
             })
-            .collect::<Vec<_>>()
+            .collect()
     };
-    let service = || PipeSource::Plugin(PluginId::new(AGENT_SERVICE));
-    let foreign = || PipeSource::Plugin(PluginId::new(8));
-    let cli = || PipeSource::Cli("forged".into());
+    let hello = |steel: &mut SteelReference, from: &PipeSource| {
+        steel.pipe(&deliver(&service_api::hello(), from.clone(), None));
+        let commands = steel.take_commands();
+        assert!(effects(commands.clone()).is_empty());
+        check_subscription(commands);
+    };
     let projects = || {
         data.fetch(&FetchRequest::entity("project").in_namespace(store::SHARED))
             .len()
     };
-    send(cli(), "agent_hello", None, None);
-    // Plugin 7 is the trusted store client, which is still not the agent service.
-    for (source, seq) in [
-        (foreign(), Some(1)),
-        (PipeSource::Plugin(PluginId::new(7)), Some(1)),
-        (cli(), Some(1)),
-        (service(), None),
-    ] {
-        let effects = send(
-            source.clone(),
-            "agent_snapshot",
-            Some(snapshot("/forged")),
-            seq,
-        );
-        assert!(effects.is_empty(), "{source:?}: {effects:?}");
+
+    hello(&mut steel, &cli);
+    // The trusted store client, plugin 7, is still not the agent service.
+    for source in [&foreign, &PipeSource::Plugin(PluginId::new(7)), &cli] {
+        let commands = send(&mut steel, source, &snapshot(1, "/forged"));
+        assert!(effects(commands).is_empty(), "{source:?}");
     }
-    assert_eq!(projects(), 0, "rejected snapshots must not write projects");
-    assert!(!send(
-        service(),
-        "agent_snapshot",
-        Some(snapshot("/work")),
-        Some(2)
-    )
-    .is_empty());
+    let missing_seq = snapshot(1, "/forged").with_args(BTreeMap::new());
+    assert!(effects(send(&mut steel, &service, &missing_seq)).is_empty());
+    assert_eq!(projects(), 0);
+
+    assert!(!effects(send(&mut steel, &service, &snapshot(2, "/work"))).is_empty());
     assert_eq!(projects(), 1);
-    for seq in [2, 1] {
-        let effects = send(
-            service(),
-            "agent_snapshot",
-            Some(snapshot("/stale")),
-            Some(seq),
+    let latest = steel.runtime.value("latest").unwrap();
+    let malformed = snapshot(99, "/malformed").with_payload("{");
+    assert!(effects(send(&mut steel, &service, &malformed)).is_empty());
+    let mut quiet = reply("/quiet");
+    quiet.panes = None;
+    let quiet = service_api::snapshot(store_id, 4, &quiet, None).unwrap();
+    assert!(effects(send(&mut steel, &service, &quiet)).is_empty());
+    assert_eq!(steel.runtime.value("latest").unwrap(), latest);
+    assert_eq!(steel.runtime.value("service-seq").unwrap(), 4);
+    for seq in [4, 3, 2, 1] {
+        assert!(
+            effects(send(&mut steel, &service, &snapshot(seq, "/stale"))).is_empty(),
+            "seq {seq}"
         );
-        assert!(effects.is_empty(), "seq {seq}: {effects:?}");
     }
-    send(foreign(), "agent_hello", None, None);
-    let effects = send(
-        service(),
-        "agent_snapshot",
-        Some(snapshot("/stale")),
-        Some(1),
-    );
-    assert!(
-        effects.is_empty(),
-        "a foreign hello must keep the sequence: {effects:?}"
-    );
+
+    hello(&mut steel, &foreign);
+    assert!(effects(send(&mut steel, &service, &snapshot(1, "/stale"))).is_empty());
     assert_eq!(projects(), 1);
-    send(service(), "agent_hello", None, None);
-    let effects = send(
-        service(),
-        "agent_snapshot",
-        Some(snapshot("/restarted")),
-        Some(1),
-    );
-    assert!(
-        !effects.is_empty(),
-        "the service's hello restarts its sequence"
-    );
+    hello(&mut steel, &service);
+    assert!(!effects(send(&mut steel, &service, &snapshot(1, "/restarted"))).is_empty());
     assert_eq!(projects(), 2);
+
+    resolver.store(replacement_id.get(), Ordering::SeqCst);
+    let commands = send(&mut steel, &replacement, &snapshot(0, "/zero"));
+    assert!(commands
+        .iter()
+        .any(|command| command["GetPluginIdsForUrl"] == service_api::SERVICE_LOCATION));
+    assert!(effects(commands).is_empty());
+    assert_eq!(
+        steel.runtime.value("service-id").unwrap(),
+        replacement_id.get()
+    );
+    assert_eq!(steel.runtime.value("service-seq").unwrap(), 0);
+    assert!(effects(send(&mut steel, &service, &snapshot(100, "/old-service"))).is_empty());
+    assert!(!effects(send(&mut steel, &replacement, &snapshot(1, "/replacement"))).is_empty());
+    assert!(effects(send(&mut steel, &service, &snapshot(101, "/old-service"))).is_empty());
+    assert_eq!(projects(), 3);
 }
 
 #[test]

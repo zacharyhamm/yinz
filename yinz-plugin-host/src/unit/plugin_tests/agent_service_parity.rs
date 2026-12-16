@@ -1,8 +1,9 @@
 use super::runtime_parity::json_reply;
 use super::{
     data_parity::DataHost,
-    runtime_parity::{default_reply, Pair, Responder},
+    runtime_parity::{default_reply, Pair, Responder, SteelReference},
 };
+use agent_proto::{agents, service_api, wire};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -138,6 +139,387 @@ fn message(name: &str, source: PipeSource, payload: Option<String>) -> PipeMessa
         is_private: false,
         pane_id: None,
     }
+}
+
+pub(super) fn pipe_sends(commands: Vec<Value>, name: &str) -> Vec<MessageToPlugin> {
+    commands
+        .into_iter()
+        .filter_map(|mut command| {
+            let send = command.get_mut("MessageToPlugin")?;
+            (send["message_name"] == name).then(|| serde_json::from_value(send.take()).unwrap())
+        })
+        .collect()
+}
+
+pub(super) fn deliver(
+    send: &MessageToPlugin,
+    source: PipeSource,
+    target: Option<PluginId>,
+) -> PipeMessage {
+    assert_eq!(send.destination_plugin_id, target);
+    assert_eq!(send.plugin_url, None);
+    assert!(send.plugin_config.is_empty());
+    assert_eq!(send.new_plugin_args, None);
+    assert_eq!(send.floating_pane_coordinates, None);
+    let pipe = PipeMessage::new(
+        source,
+        &send.message_name,
+        &send.message_payload,
+        &Some(send.message_args.clone()),
+        target.is_some(),
+    );
+    assert_eq!(pipe.is_private, target.is_some());
+    pipe
+}
+
+#[test]
+fn agent_service_api_round_trips_with_scheme() {
+    use service_api::{AgentCounts, ReplySequence, Subscribers, Subscription};
+    use yinz_types::agent::{AgentSource, AgentState};
+
+    let service_id = PluginId::new(42);
+    let bar_id = PluginId::new(1);
+    let store_id = PluginId::new(8);
+    let source = PipeSource::Plugin(service_id);
+    let clock = Arc::new(AtomicU64::new(90_000));
+    let root = std::path::Path::new("/work");
+    let mut session = session(true);
+    session.plugins.insert(
+        service_id,
+        PluginInfo {
+            location: service_api::SERVICE_LOCATION.into(),
+            ..Default::default()
+        },
+    );
+    let template = session.panes.panes[&TabPosition::new(0)][0].clone();
+    let panes: Vec<_> = (0..6)
+        .map(|offset| {
+            let mut pane = template.clone();
+            let id = if offset == 0 { 10 } else { offset };
+            pane.id = PaneId::Terminal(TerminalId::new(id));
+            pane.focus.is_focused = id == 1;
+            pane.process.exited = matches!(offset, 2 | 3);
+            pane.process.is_held = offset == 2;
+            if let Some(state) = match offset {
+                0 => Some(AgentState::Busy),
+                1 => Some(AgentState::Waiting),
+                5 => Some(AgentState::Idle),
+                _ => None,
+            } {
+                let mut agent = agents::registered_agent("claude", pane.process.cwd.clone());
+                agent.state = state;
+                agent.source = AgentSource::Reported;
+                agent.session_id = Some("conversation-1".into());
+                pane.process.agent = Some(agent);
+            }
+            pane
+        })
+        .collect();
+    session.panes.panes.insert(TabPosition::new(0), panes);
+    let (_, responder) = host(clock.clone(), session.clone(), false);
+    let service_responder = responder.clone();
+    let mut service = SteelReference::with_clock(
+        "agent-service",
+        BTreeMap::new(),
+        root,
+        Arc::new(move |command| {
+            let reply = service_responder(command);
+            if matches!(command, PluginCommand::GetPluginIds) {
+                let mut ids = reply.unwrap().unwrap().expect_json();
+                ids["plugin_id"] = json!(service_id);
+                Some(json_reply(ids))
+            } else {
+                reply
+            }
+        }),
+        Some(clock.clone()),
+    );
+    let hellos = pipe_sends(service.take_commands(), wire::AGENT_HELLO);
+    assert_eq!(hellos, [service_api::hello()]);
+    let scheme_hello = deliver(&hellos[0], source.clone(), None);
+    let mut counts_sequence = ReplySequence::default();
+    counts_sequence.select(service_api::service_from_sessions(std::slice::from_ref(
+        &session,
+    )));
+    assert!(counts_sequence.accept_hello(&scheme_hello));
+
+    // A stale hook and screen sample must not override the provider's Busy state.
+    service
+        .runtime
+        .invoke(
+            "as-set!",
+            vec![json!("hooks"), json!({"10":{"phase":"Idle"}})],
+        )
+        .unwrap();
+    service
+        .runtime
+        .invoke("as-set!", vec![json!("activity"), json!({"10":[1,10]})])
+        .unwrap();
+    service.take_commands();
+
+    let mut snapshots = ReplySequence::default();
+    snapshots.select(Some(service_id));
+    let mut subscribers = Subscribers::default();
+    for (requester, token) in [
+        (PipeSource::Plugin(bar_id), None),
+        (PipeSource::Plugin(store_id), Some("second")),
+        (PipeSource::Plugin(bar_id), Some("")),
+        (PipeSource::Cli("force".into()), Some("ignore")),
+        (PipeSource::Keybind, Some("ignore")),
+    ] {
+        let request = deliver(&service_api::subscribe(token), requester, None);
+        let Subscription::Snapshot(decoded) = service_api::decode_subscription(&request).unwrap()
+        else {
+            panic!("expected snapshot subscription")
+        };
+        subscribers.register(Subscription::Snapshot(decoded));
+        service.pipe(&request);
+        let sends = pipe_sends(service.take_commands(), wire::AGENT_SNAPSHOT);
+        let recipients: Vec<_> = subscribers.snapshot_recipients(Some(decoded)).collect();
+        assert_eq!(sends.len(), recipients.len());
+        let seq = sends[0].message_args["seq"].parse().unwrap();
+        for (send, (id, token)) in sends.iter().zip(recipients) {
+            let message = deliver(send, source.clone(), Some(id));
+            assert_eq!(service_api::sequence(&message), Some(seq));
+            assert_eq!(message.args.get("open_request").map(String::as_str), token);
+            if id == bar_id {
+                let reply = snapshots
+                    .accept_snapshot(&message, || unreachable!())
+                    .unwrap();
+                let encoded = service_api::snapshot(id, seq, &reply, token).unwrap();
+                let json_body = |send: &MessageToPlugin| {
+                    serde_json::from_str::<Value>(send.message_payload.as_deref().unwrap()).unwrap()
+                };
+                assert_eq!(json_body(send), json_body(&encoded));
+            }
+        }
+    }
+
+    let request = deliver(&service_api::subscribe(None), PipeSource::Keybind, None);
+    service.pipe(&request);
+    let sends = pipe_sends(service.take_commands(), wire::AGENT_SNAPSHOT);
+    let reply = snapshots
+        .accept_snapshot(
+            &deliver(&sends[0], source.clone(), Some(bar_id)),
+            || unreachable!(),
+        )
+        .unwrap();
+    assert_eq!(reply.activity.get(&10), Some(&(1, 10)));
+    assert_eq!(reply.hooks[&10].phase, agents::HookPhase::Idle);
+    let rows = agents::strip_rows(
+        reply.panes.as_deref().unwrap(),
+        &reply.manual_kinds,
+        &reply.activity,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &reply.summaries,
+        &reply.hooks,
+    );
+    assert!(rows
+        .iter()
+        .any(|row| matches!(row, agents::StripRow::Project(_))));
+    let expected = AgentCounts {
+        total: 6,
+        busy: 1,
+        waiting: 1,
+        idle: 1,
+        held: 1,
+        exited: 1,
+        unknown: 1,
+    };
+    assert_eq!(AgentCounts::from_rows(&rows), expected);
+
+    let count_request = service_api::subscribe_counts(Some(service_id)).unwrap();
+    for id in [bar_id, store_id, bar_id] {
+        let request = deliver(&count_request, PipeSource::Plugin(id), Some(service_id));
+        let decoded = service_api::decode_subscription(&request).unwrap();
+        assert_eq!(subscribers.register(decoded), Some(id));
+        service.pipe(&request);
+        let sends = pipe_sends(service.take_commands(), wire::AGENT_COUNTS);
+        assert_eq!(
+            sends.len(),
+            1,
+            "unchanged counts reply only to the requester"
+        );
+        let pipe = deliver(&sends[0], source.clone(), Some(id));
+        let reply = counts_sequence.accept_counts(&pipe).unwrap();
+        assert_eq!(reply.counts, expected);
+    }
+    service.pipe(&deliver(
+        &count_request,
+        PipeSource::Cli("ignore".into()),
+        Some(service_id),
+    ));
+    assert!(pipe_sends(service.take_commands(), wire::AGENT_COUNTS).is_empty());
+    let mut changed = session.panes.clone();
+    changed.panes.get_mut(&TabPosition::new(0)).unwrap()[0]
+        .process
+        .agent
+        .as_mut()
+        .unwrap()
+        .state = AgentState::Idle;
+    service.update(&Event::PaneUpdate(changed));
+    let sends = pipe_sends(service.take_commands(), wire::AGENT_COUNTS);
+    let recipients: Vec<_> = subscribers.count_recipients(true, None).collect();
+    assert_eq!(sends.len(), recipients.len());
+    for (send, id) in sends.iter().zip(recipients) {
+        let pipe = deliver(send, source.clone(), Some(id));
+        let mut sequence = ReplySequence::default();
+        sequence.select(Some(service_id));
+        let reply = sequence.accept_counts(&pipe).unwrap();
+        assert_eq!(
+            reply.counts,
+            AgentCounts {
+                busy: 0,
+                idle: 2,
+                ..expected.clone()
+            }
+        );
+    }
+
+    let mut bar =
+        SteelReference::with_clock("status-bar", BTreeMap::new(), root, responder, Some(clock));
+    status_bar_service_api(&mut bar, session, service_id, bar_id);
+}
+
+fn status_bar_service_api(
+    bar: &mut SteelReference,
+    mut session: SessionInfo,
+    service: PluginId,
+    bar_id: PluginId,
+) {
+    use service_api::{AgentCounts, CountsReply, Quota, ReplySequence, Subscription};
+
+    let source = PipeSource::Plugin(service);
+    let replacement = PluginId::new(43);
+    let mut sequence = ReplySequence::default();
+    sequence.select(Some(service));
+    let check_subscription = |bar: &SteelReference, id| {
+        let sends = pipe_sends(bar.take_commands(), wire::AGENT_COUNTS_SUBSCRIBE);
+        assert_eq!(sends, [service_api::subscribe_counts(Some(id)).unwrap()]);
+        let pipe = deliver(&sends[0], PipeSource::Plugin(bar_id), Some(id));
+        assert_eq!(
+            service_api::decode_subscription(&pipe),
+            Some(Subscription::Counts(bar_id))
+        );
+    };
+    check_subscription(bar, service);
+    bar.update(&Event::TabUpdate(session.tabs.clone()));
+    bar.update(&Event::PaneUpdate(session.panes.clone()));
+
+    let reply = CountsReply {
+        counts: AgentCounts {
+            total: 1,
+            busy: 1,
+            ..AgentCounts::default()
+        },
+        weekly_remaining_by_pane: [(1, Some(72))].into(),
+        weekly_stale_by_pane: [(1, true)].into(),
+    };
+    let send = service_api::counts(bar_id, 1, &reply).unwrap();
+    let check_state = |bar: &SteelReference, busy, usage: Value, stale| {
+        let state = bar.runtime.value("state").unwrap();
+        assert_eq!(state["counts"], json!({"busy":busy,"waiting":0,"idle":0}));
+        assert_eq!(state["usage"], usage);
+        assert_eq!(state["usage-stale"], stale);
+    };
+    let pipe = deliver(&send, source.clone(), Some(bar_id));
+    assert_eq!(sequence.accept_counts(&pipe), Some(reply.clone()));
+    assert_eq!(bar.pipe(&pipe), Some(true));
+    check_state(bar, 1, json!(72), true);
+    assert_eq!(bar.pipe(&pipe), Some(false));
+    assert!(sequence.accept_counts(&pipe).is_none());
+    let foreign_send = service_api::counts(bar_id, 99, &CountsReply::default()).unwrap();
+    let foreign = deliver(&foreign_send, PipeSource::Plugin(replacement), Some(bar_id));
+    assert_eq!(bar.pipe(&foreign), Some(false));
+    assert!(sequence.accept_counts(&foreign).is_none());
+    check_state(bar, 1, json!(72), true);
+
+    let hello = deliver(&service_api::hello(), source.clone(), None);
+    assert!(sequence.accept_hello(&hello));
+    assert_eq!(bar.pipe(&hello), Some(true));
+    check_state(bar, 0, Value::Null, false);
+    check_subscription(bar, service);
+
+    let raw_reply = |seq, busy: &str, quota: &str, stale: &str| {
+        let payload = format!(
+            r#"{{"total":4,"busy":{busy},"waiting":0,"idle":0,"held":0,"exited":0,
+            "unknown":0,"weekly_remaining_by_pane":{quota},"weekly_stale_by_pane":{stale}}}"#
+        );
+        let send = service_api::counts(bar_id, seq, &reply)
+            .unwrap()
+            .with_payload(payload);
+        deliver(&send, source.clone(), Some(bar_id))
+    };
+    let nested = format!(r#"{{"1":{}0{}}}"#, "[".repeat(65), "]".repeat(65));
+    for invalid in [
+        raw_reply(99, "4", &nested, "{}"),
+        raw_reply(1, "1.0", r#"{"1":72}"#, "{}"),
+    ] {
+        assert!(sequence.accept_counts(&invalid).is_none());
+        assert_eq!(bar.pipe(&invalid), Some(false));
+        check_state(bar, 0, Value::Null, false);
+    }
+    for (seq, quota, stale, expected, usage) in [
+        (
+            1,
+            r#"{"1":72.0}"#,
+            "{}",
+            Some(Quota::Remaining {
+                percent: 72,
+                stale: false,
+            }),
+            json!(72.0),
+        ),
+        (2, r#"{"1":72.5}"#, "{}", None, Value::Null),
+        (3, r#"{"01":72}"#, "{}", None, Value::Null),
+        (
+            4,
+            r#"{"1":72}"#,
+            r#"{"01":true}"#,
+            Some(Quota::Remaining {
+                percent: 72,
+                stale: false,
+            }),
+            json!(72),
+        ),
+    ] {
+        let pipe = raw_reply(seq, &seq.to_string(), quota, stale);
+        let reply = sequence.accept_counts(&pipe).unwrap();
+        assert_eq!(reply.counts.busy, seq);
+        assert_eq!(reply.quota(1), expected);
+        assert_eq!(bar.pipe(&pipe), Some(true));
+        check_state(bar, seq, usage, false);
+    }
+
+    let mut ambiguous = session.clone();
+    ambiguous
+        .plugins
+        .insert(replacement, session.plugins[&service].clone());
+    for sessions in [vec![ambiguous], vec![]] {
+        let id = service_api::service_from_sessions(&sessions);
+        assert!(service_api::subscribe_counts(id).is_none());
+        sequence.select(id);
+        bar.update(&Event::SessionUpdate(sessions, vec![]));
+        assert!(pipe_sends(bar.take_commands(), wire::AGENT_COUNTS_SUBSCRIBE).is_empty());
+        check_state(bar, 0, Value::Null, false);
+        assert_eq!(bar.pipe(&hello), Some(false));
+        assert!(!sequence.accept_hello(&hello));
+    }
+    let plugin = session.plugins.remove(&service).unwrap();
+    session.plugins.insert(replacement, plugin);
+    sequence.select(service_api::service_from_sessions(std::slice::from_ref(
+        &session,
+    )));
+    bar.update(&Event::SessionUpdate(vec![session], vec![]));
+    check_subscription(bar, replacement);
+    let old = raw_reply(100, "4", "{}", "{}");
+    assert!(sequence.accept_counts(&old).is_none());
+    assert_eq!(bar.pipe(&old), Some(false));
+    let restarted = deliver(&send, PipeSource::Plugin(replacement), Some(bar_id));
+    assert_eq!(sequence.accept_counts(&restarted), Some(reply));
+    assert_eq!(bar.pipe(&restarted), Some(true));
+    check_state(bar, 1, json!(72), true);
 }
 #[test]
 fn agent_service_actual_runtimes_match_empty_startup_subscriptions_and_heartbeat() {
