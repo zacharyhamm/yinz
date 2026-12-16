@@ -60,7 +60,10 @@ impl State {
             }
         } else if first_view && let Observation::Cwd { pane, cwd } = input {
             // Keep PTY CWDs received before a screen report to replay against.
-            self.pty_cwds.insert(pane.get(), normalized(cwd));
+            self.checkouts
+                .entry(pane.get())
+                .or_default()
+                .observe_pty(normalized(cwd));
         } else {
             self.apply_observation(input, &mut effects);
             self.deliver_waits(&mut effects);
@@ -114,8 +117,8 @@ impl State {
             Observation::Cwd { cwd, .. } => {
                 if let Some(pane) = self.pane_mut(id) {
                     let cwd = normalized(cwd);
-                    update_pane_cwd(pane, cwd.clone(), effects);
-                    self.pty_cwds.insert(id, cwd);
+                    update_pane_cwd(pane, Some(cwd.clone()), effects);
+                    self.checkouts.entry(id).or_default().observe_pty(cwd);
                 }
             },
             Observation::Hook(event) => self.hook(event, effects),
@@ -137,13 +140,14 @@ impl State {
 
         let id = event.pane_id.get();
         let session_end = event.hook == agents::HOOK_SESSION_END;
-        let Some(pane) = self
+        let Some((pane, visible)) = self
             .view
             .panes
             .iter()
             .flatten()
-            .chain(self.view.suppressed_panes.iter().filter(|_| session_end))
-            .find(|pane| pane.pane_id == id && pane.status == AgentStatus::Running)
+            .map(|pane| (pane, true))
+            .chain(self.view.suppressed_panes.iter().map(|pane| (pane, false)))
+            .find(|(pane, _)| pane.pane_id == id && pane.status == AgentStatus::Running)
         else {
             return;
         };
@@ -159,15 +163,21 @@ impl State {
             return;
         }
 
+        let matching_feed = self
+            .view
+            .hooks
+            .get(&id)
+            .filter(|feed| feed.session_id == hook.session_id());
         if session_end {
-            if self
-                .view
-                .hooks
-                .get(&id)
-                .is_some_and(|feed| feed.session_id == hook.session_id())
-            {
+            if matching_feed.is_some() {
                 self.clear_feed(id);
             }
+            return;
+        }
+        if !visible
+            && (matching_feed.is_none()
+                || (raw.is_none() && pane.detected.as_deref() != Some(event.kind.as_str())))
+        {
             return;
         }
         let Some(phase) =
@@ -179,9 +189,7 @@ impl State {
             .filter(|agent| agent.session_id.as_deref() == Some(hook.session_id()))
             .and_then(HookFeed::from_agent)
             .unwrap_or_else(|| {
-                let previous_wait = self.view.hooks.get(&id).filter(|old| {
-                    old.session_id == hook.session_id() && old.phase == HookPhase::Waiting
-                });
+                let previous_wait = matching_feed.filter(|old| old.phase == HookPhase::Waiting);
                 let waiting_on = if phase == HookPhase::Waiting {
                     previous_wait
                         .filter(|_| event.hook == "Notification")
@@ -198,14 +206,17 @@ impl State {
                     cwd: hook.cwd().map(str::to_owned),
                 }
             });
+        self.set_feed(id, feed, visible);
+        let checkout = self.checkouts.entry(id).or_default();
+        if let Some(cwd) = hook.cwd() {
+            checkout.hook = Some(normalized(cwd.to_owned()));
+        }
+        let cwd = checkout.current();
         if let Some(pane) = self.pane_mut(id) {
             pane.detected = Some(event.kind);
-            if let Some(cwd) = hook.cwd() {
-                update_pane_cwd(pane, normalized(cwd.to_owned()), effects);
-            }
+            update_pane_cwd(pane, cwd, effects);
         }
         self.pending_release.remove(&id);
-        self.set_feed(id, feed, true);
     }
 
     /// Sample eligible panes at the supplied poll interval. Missing readings are unavailable.
@@ -273,9 +284,9 @@ impl State {
     }
 }
 
-fn update_pane_cwd(pane: &mut AgentPane, cwd: String, effects: &mut Effects) {
+fn update_pane_cwd(pane: &mut AgentPane, cwd: Option<String>, effects: &mut Effects) {
     let previous = pane.clone();
-    pane.cwd = Some(cwd);
+    pane.cwd = cwd;
     if let Some(change) = location_change(pane, Some(&previous)) {
         effects.panes.push((TerminalId::new(pane.pane_id), change));
     }

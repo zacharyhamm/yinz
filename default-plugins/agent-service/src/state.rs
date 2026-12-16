@@ -50,9 +50,49 @@ pub struct Enrichment {
     pub weekly_stale_by_pane: BTreeMap<u32, bool>,
 }
 
-struct ScreenCheckout {
-    cwd: String,
-    deferred: bool,
+#[derive(Default)]
+pub(crate) struct Checkout {
+    screen: Option<String>,
+    screen_deferred: bool,
+    bootstrap: Option<String>,
+    pty: Option<String>,
+    pub(crate) hook: Option<String>,
+}
+
+impl Checkout {
+    fn observe_screen(&mut self, cwd: Option<String>, replaced: bool) {
+        if replaced {
+            // Screen can still be reporting the retired process's cached CWD.
+            self.screen_deferred = true;
+            self.screen = self
+                .screen
+                .take()
+                .or(self.pty.take())
+                .or(self.bootstrap.take());
+            self.hook = None;
+        }
+        if let Some(cwd) = cwd {
+            if self.screen.as_ref() != Some(&cwd) {
+                self.screen_deferred = replaced;
+            }
+            self.screen = Some(cwd);
+            self.bootstrap = None;
+        }
+    }
+
+    pub(crate) fn observe_pty(&mut self, cwd: String) {
+        self.pty = Some(cwd);
+        self.hook = None;
+    }
+
+    pub(crate) fn current(&self) -> Option<String> {
+        self.hook
+            .as_ref()
+            .or(self.pty.as_ref())
+            .or(self.bootstrap.as_ref())
+            .or(self.screen.as_ref().filter(|_| !self.screen_deferred))
+            .cloned()
+    }
 }
 
 pub struct State {
@@ -70,8 +110,7 @@ pub struct State {
     // shortcut: a same-command rerun needs an observed status edge, use a host incarnation ID when available.
     launch_commands: BTreeMap<u32, String>,
     pub(crate) commands: BTreeMap<u32, Option<String>>,
-    pub(crate) pty_cwds: BTreeMap<u32, String>,
-    screen_checkouts: BTreeMap<u32, ScreenCheckout>,
+    pub(crate) checkouts: BTreeMap<u32, Checkout>,
     pub(crate) pending_release: BTreeSet<u32>,
     pub(crate) waits: BTreeMap<u32, PendingWait>,
     subscribers: Subscribers,
@@ -109,8 +148,7 @@ impl State {
             bootstrap_blocked: BTreeSet::new(),
             launch_commands: BTreeMap::new(),
             commands: BTreeMap::new(),
-            pty_cwds: BTreeMap::new(),
-            screen_checkouts: BTreeMap::new(),
+            checkouts: BTreeMap::new(),
             pending_release: BTreeSet::new(),
             waits: BTreeMap::new(),
             subscribers: Subscribers::default(),
@@ -182,11 +220,19 @@ impl State {
                         .map(|argv| argv.join(" "))
                         .or(fallback.process.terminal_command);
                 }
-                if pane.cwd.is_none() && pane.host == fallback.process.host {
-                    pane.cwd = lookup.cwd.or(fallback.process.cwd).map(normalized);
+                let cwd = if pane.cwd.is_none() && pane.host == fallback.process.host {
+                    lookup.cwd.or(fallback.process.cwd).map(normalized)
+                } else {
+                    None
+                };
+                if cwd.is_some() {
+                    pane.cwd.clone_from(&cwd);
                 }
                 if let Some(change) = location_change(pane, Some(&previous)) {
                     effects.panes.push((id, change));
+                }
+                if cwd.is_some() {
+                    self.checkouts.entry(id.get()).or_default().bootstrap = cwd;
                 }
             }
         }
@@ -247,8 +293,7 @@ impl State {
             self.view.hooks.clear();
             self.launch_commands.clear();
             self.commands.clear();
-            self.pty_cwds.clear();
-            self.screen_checkouts.clear();
+            self.checkouts.clear();
             self.pending_release.clear();
             self.waits.clear();
             self.tabs.clear();
@@ -308,8 +353,7 @@ impl State {
         let mut suppressed = panes::suppressed_terminal_panes(manifest, tabs);
         let live = panes::manifest_pane_ids(manifest);
         self.commands.retain(|id, _| live.contains(id));
-        self.pty_cwds.retain(|id, _| live.contains(id));
-        self.screen_checkouts.retain(|id, _| live.contains(id));
+        self.checkouts.retain(|id, _| live.contains(id));
         let mut effects = Effects::default();
         let mut gone = Vec::new();
         for id in previous.keys().filter(|id| !live.contains(id)).copied() {
@@ -383,28 +427,9 @@ impl State {
                 pane.status == AgentStatus::Running
                     && (old.status != AgentStatus::Running || launch_changed)
             });
-            let same_host = old.is_some_and(|old| pane.host == old.host);
-            if !same_host {
-                self.screen_checkouts.remove(&id);
+            if old.is_some_and(|old| pane.host != old.host) {
+                self.checkouts.remove(&id);
             }
-            pane.cwd = pane.cwd.take().map(normalized).filter(|cwd| {
-                // Screen can repeat the retired checkout while a different PTY sample is
-                // already here. Neither sample identifies the new process in that interval.
-                if let Some(screen) = self.screen_checkouts.get_mut(&id).filter(|s| s.cwd == *cwd) {
-                    screen.deferred |=
-                        replaced && self.pty_cwds.get(&id).is_some_and(|pty| pty != cwd);
-                    !screen.deferred
-                } else {
-                    self.screen_checkouts.insert(
-                        id,
-                        ScreenCheckout {
-                            cwd: cwd.clone(),
-                            deferred: false,
-                        },
-                    );
-                    true
-                }
-            });
             if let Some(old) = old {
                 if replaced {
                     self.reset_incarnation(id);
@@ -413,28 +438,24 @@ impl State {
                         .push((TerminalId::new(id), PaneChange::Replaced));
                 } else {
                     pane.command = pane.command.take().or_else(|| old.command.clone());
-                    if same_host {
-                        pane.cwd = pane.cwd.take().or_else(|| old.cwd.clone());
-                    } else {
-                        self.pty_cwds.remove(&id);
-                    }
                     pane.detected.clone_from(&old.detected);
                 }
             }
+            let checkout = self.checkouts.entry(id).or_default();
+            checkout.observe_screen(pane.cwd.take().map(normalized), replaced);
             if !self.bootstrap_blocked.contains(&id)
                 && let Some(lookup) = lookups.remove(&TerminalId::new(id))
             {
                 if let Some(argv) = lookup.command.filter(|argv| !argv.is_empty()) {
                     pane.command = Some(argv.join(" "));
                 }
-                if lookup.cwd.is_some() {
-                    pane.cwd = lookup.cwd.map(normalized);
+                if let Some(cwd) = lookup.cwd {
+                    checkout.bootstrap = Some(normalized(cwd));
                 }
             }
             if let Some(command) = self.commands.get(&id) {
                 pane.command.clone_from(command);
             }
-            pane.cwd = self.pty_cwds.get(&id).cloned().or_else(|| pane.cwd.take());
             let exited = |pane: &AgentPane| {
                 pane.status != AgentStatus::Running
                     || pane
@@ -464,6 +485,7 @@ impl State {
             {
                 self.clear_feed(id);
             }
+            pane.cwd = self.checkouts.get(&id).and_then(Checkout::current);
             if !first_replay && let Some(change) = location_change(pane, old) {
                 effects.panes.push((TerminalId::new(id), change));
             }
@@ -496,7 +518,6 @@ impl State {
             self.view.last_focused_agent = None;
         }
         self.commands.remove(&id);
-        self.pty_cwds.remove(&id);
         self.pending_release.remove(&id);
         self.forget_observations(id);
         if !self.bootstrapped {
@@ -613,9 +634,21 @@ impl State {
     pub(crate) fn clear_feed(&mut self, id: u32) {
         self.view.hooks.remove(&id);
         self.waits.remove(&id);
+        if let Some(checkout) = self.checkouts.get_mut(&id) {
+            checkout.hook = None;
+        }
     }
 
     pub(crate) fn set_feed(&mut self, id: u32, feed: HookFeed, live_hook: bool) {
+        if self
+            .view
+            .hooks
+            .get(&id)
+            .is_some_and(|old| old.session_id != feed.session_id)
+            && let Some(checkout) = self.checkouts.get_mut(&id)
+        {
+            checkout.hook = None;
+        }
         if feed.phase != HookPhase::Waiting {
             self.waits.remove(&id);
         } else {

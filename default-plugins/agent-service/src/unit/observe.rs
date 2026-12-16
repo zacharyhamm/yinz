@@ -225,8 +225,44 @@ fn matching_session_end_clears_waiting_while_the_terminal_is_hidden() {
 }
 
 #[test]
+fn matching_answer_clears_waiting_while_the_terminal_is_hidden() {
+    let mut state = state();
+    let mut terminal = pane(TERM, "shell", Some("claude"));
+    settle(&mut state, vec![terminal.clone()]);
+    subscribe(&mut state);
+    state.observe_event(question("waiting", "Which branch?"));
+    assert_eq!(payload(&publish(&mut state), AGENT_COUNTS)["waiting"], 1);
+
+    terminal.focus.is_suppressed = true;
+    settle(&mut state, vec![terminal.clone()]);
+    let answer = |session_id| {
+        hook(json!({
+            "hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "session_id": session_id,
+        }))
+    };
+    state.observe_event(answer("different"));
+    assert_eq!(
+        state.snapshot().hooks[&TERM.get()].phase,
+        HookPhase::Waiting
+    );
+    assert!(state.observe_event(answer("waiting")).waiting.is_empty());
+    let feed = &state.snapshot().hooks[&TERM.get()];
+    assert_eq!(feed.phase, HookPhase::Busy);
+    assert!(feed.waiting_on.is_none());
+    assert!(state.waits.is_empty());
+
+    terminal.focus.is_suppressed = false;
+    assert!(settle(&mut state, vec![terminal]).waiting.is_empty());
+    let messages = publish(&mut state);
+    assert!(payload(&messages, AGENT_SNAPSHOT)["hooks"]["7"]["waiting_on"].is_null());
+    let counts = payload(&messages, AGENT_COUNTS);
+    assert_eq!(counts["busy"], 1);
+    assert_eq!(counts["waiting"], 0);
+}
+
+#[test]
 fn screen_checkout_recovers_after_hook_session_end() {
-    for pty_update in [false, true] {
+    for (pty_update, newer_pty) in [(false, false), (true, false), (true, true)] {
         let mut state = state();
         let mut terminal = pane(TERM, "shell", Some("claude"));
         terminal.process.cwd = Some("/shell".into());
@@ -246,21 +282,43 @@ fn screen_checkout_recovers_after_hook_session_end() {
             payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
             "/work"
         );
+        assert!(settle(&mut state, vec![terminal.clone()]).panes.is_empty());
+        let duplicate = state.observe_event(question("one", "Which checkout?"));
+        assert!(duplicate.panes.is_empty());
+        assert!(duplicate.waiting.is_empty());
+        assert!(publish(&mut state).is_empty());
+        if newer_pty {
+            state.observe_event(Observation::Cwd {
+                pane: TERM,
+                cwd: "/newer/".into(),
+            });
+            assert!(settle(&mut state, vec![terminal.clone()]).panes.is_empty());
+            assert_eq!(
+                payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
+                "/newer"
+            );
+            terminal.process.cwd = Some("/newer".into());
+        }
         state.observe_event(hook(
             json!({"hook_event_name": "SessionEnd", "session_id": "one"}),
         ));
         let cwd = terminal.process.cwd.as_deref().unwrap();
-        assert_eq!(
-            settle(&mut state, vec![terminal.clone()]).panes,
-            [(
-                TERM,
-                PaneChange::Location {
-                    tab: Some(TabId::new(10)),
-                    checkout: Some(Location::new(None::<&str>, cwd)),
-                    bubblewrap: None,
-                },
-            )]
-        );
+        let effects = settle(&mut state, vec![terminal.clone()]);
+        if newer_pty {
+            assert!(effects.panes.is_empty());
+        } else {
+            assert_eq!(
+                effects.panes,
+                [(
+                    TERM,
+                    PaneChange::Location {
+                        tab: Some(TabId::new(10)),
+                        checkout: Some(Location::new(None::<&str>, cwd)),
+                        bubblewrap: None,
+                    },
+                )]
+            );
+        }
         let messages = publish(&mut state);
         let snapshot = payload(&messages, AGENT_SNAPSHOT);
         assert_eq!(snapshot["panes"][0]["cwd"], cwd);

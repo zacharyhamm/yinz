@@ -535,6 +535,12 @@ fn held_to_running_replacement_rejects_late_same_id_bootstrap_facts() {
 
 #[test]
 fn queued_replacement_resets_live_state_and_rejects_old_bootstrap() {
+    for pty_first in [false, true] {
+        check_queued_replacement(pty_first);
+    }
+}
+
+fn check_queued_replacement(pty_first: bool) {
     let db = backend();
     let mut state = state();
     let mut agent = pane(TERM, "command", Some("codex"));
@@ -586,19 +592,20 @@ fn queued_replacement_resets_live_state_and_rejects_old_bootstrap() {
             bubblewrap: None,
         },
     );
-    assert_eq!(
-        state
-            .observe_event(Observation::Cwd {
-                pane: TERM,
-                cwd: "/new//checkout/".into(),
-            })
-            .panes,
-        std::slice::from_ref(&new_location),
-    );
-    assert_eq!(
-        payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
-        "/new/checkout"
-    );
+    let fresh_cwd = || Observation::Cwd {
+        pane: TERM,
+        cwd: "/new//checkout/".into(),
+    };
+    if pty_first {
+        assert_eq!(
+            state.observe_event(fresh_cwd()).panes,
+            std::slice::from_ref(&new_location),
+        );
+        assert_eq!(
+            payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
+            "/new/checkout"
+        );
+    }
     let effects = settle(&mut state, vec![shell.clone()]);
     assert_eq!(
         effects.panes,
@@ -639,11 +646,17 @@ fn queued_replacement_resets_live_state_and_rejects_old_bootstrap() {
     assert!(effects.panes.is_empty());
     assert!(publish(&mut state).is_empty());
 
-    shell.process.cwd = Some("/new/checkout".into());
-    assert_eq!(
-        settle(&mut state, vec![shell.clone()]).panes,
-        [new_location]
-    );
+    if pty_first {
+        shell.process.cwd = Some("/new/checkout".into());
+        assert_eq!(
+            settle(&mut state, vec![shell.clone()]).panes,
+            [new_location]
+        );
+    } else {
+        assert_eq!(state.observe_event(fresh_cwd()).panes, [new_location]);
+        assert!(settle(&mut state, vec![shell.clone()]).panes.is_empty());
+        shell.process.cwd = Some("/new/checkout".into());
+    }
     assert_eq!(
         payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
         "/new/checkout"
