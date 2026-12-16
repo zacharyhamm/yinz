@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{hash_map::Entry as MapEntry, HashMap, HashSet},
+    collections::{hash_map::Entry as MapEntry, BTreeMap, HashMap, HashSet},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -262,10 +262,11 @@ impl Pickers {
             Kind::Tabs | Kind::Panes => local_rows(observation.sessions, source.picker.kind),
         };
 
+        let mut labels = disambiguate_remote_labels(&rows);
         let mut previous = std::mem::take(&mut active.ids);
         let query_lower = query.to_lowercase();
         let mut matches = Vec::new();
-        for row in rows {
+        for (index, row) in rows.into_iter().enumerate() {
             let MapEntry::Vacant(slot) = active.ids.entry(row.key) else {
                 continue;
             };
@@ -296,16 +297,7 @@ impl Pickers {
             if matches_query(&description)
                 || changed_from.is_some_and(|(_, summary)| matches_query(summary))
             {
-                let label = match &target {
-                    Target::Named {
-                        target: named,
-                        machine: Destination::Remote(alias),
-                        ..
-                    } if label.trim().len() > TEXT_BYTES => {
-                        compact_remote_label(alias, &named.name).unwrap_or(label)
-                    },
-                    _ => label,
-                };
+                let label = labels.remove(&index).unwrap_or(label);
                 if changed_from.is_some() {
                     description = format!("{CHANGED_KIND} · {description}");
                     target = Target::Status(CHANGED_KIND.into());
@@ -521,23 +513,63 @@ fn clip_line(clean: &str, fallback: &str) -> String {
     format!("{}…", &clean[..end])
 }
 
-fn compact_remote_label(alias: &str, name: &str) -> Option<String> {
-    const ALIAS_EDGE_BYTES: usize = 14;
-    const NAME_START_LIMIT: usize = TEXT_BYTES - '…'.len_utf8() - " / ".len();
-    let alias = single_line(alias);
-    let alias = alias.trim();
-    if alias.len() < NAME_START_LIMIT {
-        return None;
+fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Target::Named {
+            target,
+            machine: Destination::Remote(alias),
+            ..
+        } = &row.target
+            && row.label.trim().len() > TEXT_BYTES
+        {
+            let clipped = display(&row.label, "Unnamed destination");
+            groups
+                .entry((target.name.as_str(), clipped))
+                .or_default()
+                .push((alias.as_str(), index));
+        }
     }
-    // shortcut: aliases with the same visible ends can still collide, use a distinguishing span if needed.
-    let head = alias.floor_char_boundary(ALIAS_EDGE_BYTES);
-    let tail = alias.ceil_char_boundary(alias.len() - ALIAS_EDGE_BYTES);
-    Some(format!(
-        "{}…{} / {}",
-        &alias[..head],
-        &alias[tail..],
-        single_line(name)
-    ))
+    let mut labels = HashMap::new();
+    let mut used = HashSet::new();
+    for ((name, _), mut group) in groups {
+        // Inventory order puts the longest shared prefixes next to each alias.
+        group.dedup_by_key(|row| row.0);
+        if group.len() < 2 {
+            continue;
+        }
+        let name = single_line(name);
+        for (i, &(alias, index)) in group.iter().enumerate() {
+            let shared = group
+                .get(i + 1)
+                .into_iter()
+                .chain(i.checked_sub(1).and_then(|prev| group.get(prev)))
+                .map(|&(other, _)| {
+                    alias
+                        .bytes()
+                        .zip(other.bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                })
+                .max()
+                .unwrap_or_default();
+            let difference = alias.floor_char_boundary(shared);
+            let start = alias.ceil_char_boundary(difference.saturating_sub(8));
+            let end = alias.floor_char_boundary((difference + 24).min(alias.len()));
+            let before = if start > 0 { "…" } else { "" };
+            let after = if end < alias.len() { "…" } else { "" };
+            let excerpt = single_line(&alias[start..end]);
+            let label = format!("{before}{excerpt}{after} / {name}");
+            let label = if used.insert(clip_line(&label, "Unnamed destination")) {
+                label
+            } else {
+                // Different collisions can repeat the same excerpt.
+                format!("{}: {label}", index + 1)
+            };
+            labels.insert(index, label);
+        }
+    }
+    labels
 }
 
 fn subsequence(query: &str, text: &str) -> bool {

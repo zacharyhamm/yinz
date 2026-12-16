@@ -414,32 +414,105 @@ fn same_name_on_local_and_ssh_alias_local_has_distinct_visible_routes() {
 }
 
 #[test]
-fn same_name_on_long_ssh_aliases_keeps_visible_suffixes_and_exact_routes() {
+fn same_name_on_long_ssh_aliases_repairs_only_clipped_label_collisions() {
     let snapshot = SessionListSnapshot::default();
     let prefix = "common".repeat(43);
-    let aliases = [format!("{prefix}-a"), format!("{prefix}-b")];
+    let padding = "x".repeat(245);
+    let interior = "z".repeat(235);
+    for (aliases, differences, clipped_labels_collide) in [
+        (
+            [format!("{prefix}-a"), format!("{prefix}-b")],
+            ["-a", "-b"],
+            true,
+        ),
+        (
+            [
+                format!("{prefix}a-same-host-tail"),
+                format!("{prefix}b-same-host-tail"),
+            ],
+            ["a-same", "b-same"],
+            true,
+        ),
+        (
+            [
+                format!("same-host-head-a-{padding}-same-host-tail"),
+                format!("same-host-head-b-{padding}-same-host-tail"),
+            ],
+            ["head-a", "head-b"],
+            false,
+        ),
+        (
+            [
+                format!("shared-prefix-east-{interior}-shared-suffix"),
+                format!("shared-prefix-west-{interior}-shared-suffix"),
+            ],
+            ["east", "west"],
+            false,
+        ),
+    ] {
+        let inventory = inventory(
+            aliases
+                .iter()
+                .map(|alias| entry(Destination::Remote(alias.clone()), Some("work"), "Running"))
+                .collect(),
+        );
+        let ordinary = aliases
+            .each_ref()
+            .map(|alias| display(&format!("{alias} / work"), ""));
+        assert_eq!(ordinary[0] == ordinary[1], clipped_labels_collide);
+        let obs = || observation(&snapshot, Some(&inventory));
+        let mut test = PickerTest::new(Kind::Sessions);
+        let rows = test.page("work", obs());
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].label, rows[1].label);
+        for (i, (row, alias)) in rows.iter().zip(&aliases).enumerate() {
+            if clipped_labels_collide {
+                assert!(row.label.contains(&escape_literal(differences[i])));
+                assert!(row.label.ends_with("work"));
+            } else {
+                assert_eq!(row.label, escape_literal(&ordinary[i]));
+            }
+            assert_eq!(row.description, "Running");
+            assert_eq!(
+                test.resolve(row, obs()),
+                Ok(candidate(Destination::Remote(alias.clone()), "work", false))
+            );
+            let matched = test.page(alias, obs());
+            assert_eq!(matched.len(), 1);
+            assert_eq!(matched[0].id, row.id);
+            assert_eq!(matched[0].label, row.label);
+        }
+    }
+}
+
+#[test]
+fn disambiguates_repeated_excerpts_at_multibyte_alias_differences() {
+    let snapshot = SessionListSnapshot::default();
+    let prefix = "common".repeat(43);
+    let middle = "z".repeat(32);
+    let differences = ['é', 'ê', 'é', 'ê'];
+    let aliases = ["a", "a", "b", "b"]
+        .into_iter()
+        .zip(differences)
+        .map(|(group, ch)| format!("{prefix}{group}{middle}{ch}-same-host-tail"));
     let inventory = inventory(
         aliases
-            .iter()
-            .map(|alias| entry(Destination::Remote(alias.clone()), Some("work"), "Running"))
+            .map(|alias| entry(Destination::Remote(alias), Some("work"), "Running"))
             .collect(),
     );
     let obs = || observation(&snapshot, Some(&inventory));
     let mut test = PickerTest::new(Kind::Sessions);
     let rows = test.page("work", obs());
-    assert_eq!(rows.len(), 2);
-    assert_ne!(rows[0].label, rows[1].label);
-    for ((row, alias), suffix) in rows.iter().zip(&aliases).zip(["\\-a", "\\-b"]) {
-        assert!(row.label.contains(suffix) && row.label.ends_with("work"));
-        assert_eq!(row.description, "Running");
+    assert_eq!(rows.len(), differences.len());
+    let mut labels = HashSet::new();
+    for ((row, entry), ch) in rows.iter().zip(&inventory.entries).zip(differences) {
+        assert!(labels.insert(&row.label));
+        assert!(row.label.contains(ch) && row.label.ends_with("work"));
         assert_eq!(
             test.resolve(row, obs()),
-            Ok(candidate(Destination::Remote(alias.clone()), "work", false))
+            Ok(candidate(entry.destination.clone(), "work", false))
         );
     }
-    let matched = test.page(&aliases[1], obs());
-    assert_eq!(matched.len(), 1);
-    assert_eq!(matched[0].id, rows[1].id);
 }
 
 #[test]
