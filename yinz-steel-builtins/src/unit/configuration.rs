@@ -762,6 +762,61 @@ overlay_tab_plugins { "yinz:configuration" label="Settings"; }
 }
 
 #[test]
+fn configuration_draft_repairs_reset_existing_session_menu_action() {
+    use yinz_builtins::configuration_drafts::Draft;
+
+    let base = Config::from_kdl(
+        r#"
+context_menu {
+    A { NoOp; }
+    B { WriteChars "saved"; NoOp; }
+    C { WriteChars "c"; }
+}
+"#,
+        None,
+    )
+    .unwrap();
+    let action = |item, text| Patch {
+        path: ["context_menu", item, "WriteChars"]
+            .map(str::to_owned)
+            .to_vec(),
+        node: Some(serde_json::from_value(node("WriteChars", json!([text]), vec![])).unwrap()),
+        reset: false,
+    };
+    let target = action("B", "temporary");
+    let unrelated = action("C", "keep this override");
+    let mut overrides = vec![target.clone(), unrelated.clone()];
+    let effective = editor::apply(&base, &overrides).unwrap();
+    let state = draft_snapshot(&base, &effective, overrides.clone());
+    let mut draft = Draft::open(&state, "1", "context_menu").unwrap();
+    let write = draft.root().unwrap().children()[1].children()[0].id();
+    draft.reset(write, true).unwrap();
+    let edit = draft.edit(Destination::Session).unwrap().unwrap();
+    assert_eq!(edit.reset, [target.path]);
+    assert!(edit.patches.is_empty());
+
+    // Session staging drops the exact record and leaves no covering override to reset.
+    overrides.retain(|record| !record.path.starts_with(&edit.reset[0]));
+    assert_eq!(overrides, [unrelated]);
+    let replayed = editor::apply(&base, &overrides).unwrap();
+    let expected = Config::from_kdl(
+        r#"
+context_menu {
+    A { NoOp; }
+    B { WriteChars "saved"; NoOp; }
+    C { WriteChars "keep this override"; }
+}
+"#,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        editor::inspection_document(&replayed, None, true).unwrap(),
+        editor::inspection_document(&expected, None, true).unwrap()
+    );
+}
+
+#[test]
 fn configuration_draft_repairs_round_trip_repeated_menu_actions() {
     use yinz_builtins::configuration_drafts::Draft;
 

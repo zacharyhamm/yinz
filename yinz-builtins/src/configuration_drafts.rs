@@ -1325,14 +1325,9 @@ impl Diff<'_> {
             .iter()
             .map(|patch| (patch.path.as_slice(), patch.node.is_some()))
             .chain(resets.iter().map(|path| (path.as_slice(), false)));
+        let overrides = self.overrides.iter().flat_map(|(_, paths)| paths);
         for (path, writes_leaf) in operations {
-            if !self.permanent
-                && !self
-                    .overrides
-                    .iter()
-                    .flat_map(|(_, paths)| paths)
-                    .any(|other| intersects(path, other))
-            {
+            if !self.permanent && !overrides.clone().any(|other| intersects(path, other)) {
                 continue;
             }
             for (i, part) in path.iter().enumerate().skip(1) {
@@ -1344,8 +1339,23 @@ impl Diff<'_> {
                 if !ordered(parent) {
                     continue;
                 }
+                let entry = &path[..=i];
+                // Dropping an exact session record cannot move a saved entry when no other edit
+                // record can rebuild it or cover the reset.
+                if !self.permanent
+                    && resets.contains(path)
+                    && lookup(self.documents[0].as_ref(), entry, true)?.is_some()
+                    && !overrides
+                        .clone()
+                        .any(|other| other != path && intersects(entry, other))
+                    && !touched
+                        .iter()
+                        .any(|other| *other != path && intersects(entry, other))
+                {
+                    continue;
+                }
                 // A replayed record can create any missing ancestor at the end of its siblings.
-                if lookup(before, &path[..=i], true)?.is_some() {
+                if lookup(before, entry, true)?.is_some() {
                     for root in &self.documents {
                         let parent = lookup(root.as_ref(), parent, false)?
                             .context("Missing ordered parent")?;
