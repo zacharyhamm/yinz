@@ -12516,6 +12516,20 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
     session.register_attachment(owner);
     session.register_attachment(peer);
     test.connect(&[owner, peer]);
+    for (client, key) in [(owner, 'a'), (peer, 'b')] {
+        test.bridge
+            .reserve_client_with_settings(client, keybinds_binding(key), InputMode::Normal);
+    }
+    test.bridge
+        .reconfigure(
+            ClientId::NONE,
+            Some(keybinds_binding('s')),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
     let mut context = test.context(
         1,
         owner.get(),
@@ -12533,7 +12547,14 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
                            (equal? (hash-ref (hash-ref (caar (cadr (car maps))) "bare_key") "Char") "r"))
                 (error "cached ModeUpdate lost the actor's bindings"))
               (yinz-command (hash "ShowCursor" '(3 3))))
-            (else (yinz-command (hash "ShowCursor" '(1 1)))))
+            (else
+              (define maps (hash-ref event "InitialKeybinds"))
+              (define key (hash-ref (hash-ref (caar (cadr (car maps))) "bare_key") "Char"))
+              (yinz-command (hash "ShowCursor"
+                (cond ((equal? key "a") '(1 1))
+                      ((equal? key "r") '(4 4))
+                      ((equal? key "s") '(5 5))
+                      (else (error "unexpected initial keybindings")))))))
           #f)
         (define (render _ __) "")
     "#,
@@ -12583,6 +12604,38 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
             .collect::<Vec<_>>()
     };
     let (shutdown, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+
+    // Select the peer's real snapshot while it is attached, then retire it before Update.
+    let selected = running.clone();
+    let (completed, delivery) = std::sync::mpsc::sync_channel(1);
+    test.bridge
+        .plugin_executor
+        .execute_for_plugin(id, move |senders, _, _| {
+            let mut plugin = selected.lock().unwrap();
+            let message = EventOrPipeMessage::InitialKeybinds(peer, generation, false);
+            let (event, detached) = message.keybinds_event(plugin.env()).unwrap();
+            assert_eq!(
+                event,
+                Event::InitialKeybinds(keybinds_binding('b').to_keybinds_vec())
+            );
+            senders.session.retire_attachment(peer);
+            let result = apply_events_to_plugin(
+                id,
+                &[owner],
+                &mut plugin,
+                &[(peer, event, detached)],
+                &mut vec![],
+                senders.clone(),
+            );
+            completed.send(result).unwrap();
+        });
+    delivery
+        .recv_timeout(rv::default_timeout())
+        .unwrap()
+        .unwrap();
+    assert!(cursors().is_empty());
+    session.register_attachment(peer);
+
     let release = test.hold_executor(id);
     test.bridge
         .deliver_initial_keybinds(id, peer, generation, false, shutdown.clone());
@@ -12590,10 +12643,17 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
     session.register_attachment(replacement);
     test.connect(&[owner, replacement]);
     test.bridge
+        .reserve_client_with_settings(replacement, keybinds_binding('r'), InputMode::Normal);
+    test.bridge
         .deliver_initial_keybinds(id, replacement, generation, false, shutdown.clone());
+    test.bridge
+        .deliver_initial_keybinds(id, owner, generation, false, shutdown.clone());
     release.send(()).unwrap();
     test.settle(id);
-    assert_eq!(cursors(), [(replacement, Some((1, 1)))]);
+    assert_eq!(
+        cursors(),
+        [(replacement, Some((4, 4))), (owner, Some((1, 1)))]
+    );
 
     test.bridge.reload_plugin_with_id(id).unwrap();
     test.bridge
@@ -12617,6 +12677,19 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
         .deliver_initial_keybinds(id, owner, current_generation, false, shutdown.clone());
     test.settle(id);
     assert_eq!(cursors(), [(owner, Some((1, 1)))]);
+
+    session.retire_attachment(owner);
+    test.bridge
+        .deliver_initial_keybinds(id, owner, current_generation, true, shutdown.clone());
+    test.bridge.cache_plugin_events(id);
+    test.bridge
+        .deliver_initial_keybinds(id, owner, current_generation, true, shutdown.clone());
+    test.bridge
+        .apply_cached_events(vec![id], true, shutdown.clone())
+        .unwrap();
+    test.settle(id);
+    assert_eq!(cursors(), [(owner, Some((5, 5))), (owner, Some((5, 5)))]);
+    session.register_attachment(owner);
 
     test.bridge
         .reconfigure(

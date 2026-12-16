@@ -340,7 +340,7 @@ impl PluginBridge {
                         plugin_id,
                         &clients,
                         &mut runtime,
-                        &[(client, Event::PermissionRequestResult(status))],
+                        &[(client, Event::PermissionRequestResult(status), false)],
                         &mut assets,
                         senders.clone(),
                     );

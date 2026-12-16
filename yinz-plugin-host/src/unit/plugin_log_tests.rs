@@ -1043,7 +1043,8 @@ fn steel_output_limit_stops_batch() {
                 &vec![
                     (
                         client,
-                        Event::Timer(yinz_types::units::FractionalSeconds::new(0.0))
+                        Event::Timer(yinz_types::units::FractionalSeconds::new(0.0)),
+                        false
                     );
                     3
                 ],

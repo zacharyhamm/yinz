@@ -876,6 +876,14 @@ impl PluginProcess {
     }
 
     pub fn update(&mut self, event: &Event) -> Result<bool> {
+        self.update_with_keybinds_admission(event, false)
+    }
+
+    pub(crate) fn update_with_keybinds_admission(
+        &mut self,
+        event: &Event,
+        detached_keybinds: bool,
+    ) -> Result<bool> {
         #[cfg(test)]
         if matches!(event, Event::BeforeClose) {
             self.probe.record(Report::CleanupAttempt("BeforeClose"));
@@ -895,19 +903,32 @@ impl PluginProcess {
         } else {
             vec![]
         };
-        let requires_attachment = matches!(event, Event::InputReceived | Event::ModeUpdate(_))
+        let initial_keybinds = matches!(event, Event::InitialKeybinds(_));
+        let requires_attachment = (initial_keybinds && !detached_keybinds)
+            || matches!(event, Event::InputReceived | Event::ModeUpdate(_))
             || (self.env().builtin_sdk && matches!(event, Event::Key(_) | Event::Mouse(_)));
         let event = crate::event::event_to_json(event)?;
         self.call_for_redraw(|runtime| {
-            if requires_attachment {
+            if initial_keybinds || requires_attachment {
                 let env = runtime
                     .env
                     .as_deref()
                     .and_then(Option::as_ref)
                     .context("missing attachment event delivery environment")?;
+                if initial_keybinds
+                    && ((detached_keybinds && env.owner_client_id != env.client_id)
+                        || !env
+                            .subscriptions
+                            .lock()
+                            .unwrap()
+                            .contains(&yinz_types::data::EventType::InitialKeybinds))
+                {
+                    return Ok(LifecycleResult::default());
+                }
                 // Events from a live attachment cannot enter as detached-owner work.
-                if env.detached_callback_owner.is_some()
-                    || !env.senders.session.owns_attachment(env.client_id)
+                if requires_attachment
+                    && (env.detached_callback_owner.is_some()
+                        || !env.senders.session.owns_attachment(env.client_id))
                 {
                     return Ok(LifecycleResult::default());
                 }

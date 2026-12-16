@@ -1153,17 +1153,43 @@ impl PluginEnv {
         client: ClientId,
         read: impl FnOnce(&Keybinds, InputMode) -> T,
     ) -> T {
-        let attached = self.senders.session.owns_attachment(client);
+        let attached = self
+            .senders
+            .session
+            .owns_attachment(client)
+            .then_some(client);
+        self.read_client_settings(attached, read)
+    }
+
+    fn read_client_settings<T>(
+        &self,
+        client: Option<ClientId>,
+        read: impl FnOnce(&Keybinds, InputMode) -> T,
+    ) -> T {
         let snapshots = self.client_configurations.lock().unwrap();
-        let (_, settings) = match attached
-            .then(|| snapshots.get(&client))
-            .flatten()
+        let (_, settings) = match client
+            .and_then(|client| snapshots.get(&client))
             .or_else(|| snapshots.get(&ClientId::NONE))
         {
             Some(snapshot) => snapshot,
             None => return read(&self.keybinds, self.default_mode),
         };
         read(&settings.keybinds, settings.default_mode)
+    }
+
+    pub(crate) fn initial_keybinds(&self, client: ClientId, detached: bool) -> Option<Event> {
+        let snapshot = |client| {
+            self.read_client_settings(client, |keybinds, _| {
+                Event::InitialKeybinds(keybinds.to_keybinds_vec())
+            })
+        };
+        if detached {
+            (self.owner_client_id == client).then(|| snapshot(None))
+        } else {
+            self.senders
+                .session
+                .with_attachment(client, || snapshot(Some(client)))
+        }
     }
 
     pub(crate) fn require_startup_capability(&self, cap: &str) -> Result<()> {
@@ -1585,6 +1611,15 @@ impl RunningPlugin {
     /// crash and the plugin is not the thing that failed.
     pub fn update(&mut self, event: &Event) -> Result<bool> {
         self.runtime.update(event)
+    }
+
+    pub(crate) fn update_with_keybinds_admission(
+        &mut self,
+        event: &Event,
+        detached_keybinds: bool,
+    ) -> Result<bool> {
+        self.runtime
+            .update_with_keybinds_admission(event, detached_keybinds)
     }
 
     /// Call the plugin's `pipe` entrypoint, returning whether it asked to be re-rendered.

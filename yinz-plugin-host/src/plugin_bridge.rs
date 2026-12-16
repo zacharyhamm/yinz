@@ -169,20 +169,12 @@ impl EventOrPipeMessage {
         }
     }
 
-    fn keybinds_event(&self, env: &crate::plugin_map::PluginEnv) -> Option<Event> {
+    fn keybinds_event(&self, env: &crate::plugin_map::PluginEnv) -> Option<(Event, bool)> {
         let Self::InitialKeybinds(client, _, detached) = self else {
             return None;
         };
-        let eligible = if *detached {
-            env.owner_client_id == *client
-        } else {
-            env.senders.session.owns_attachment(*client)
-        };
-        eligible.then(|| {
-            env.with_client_settings(*client, |keybinds, _| {
-                Event::InitialKeybinds(keybinds.to_keybinds_vec())
-            })
-        })
+        env.initial_keybinds(*client, *detached)
+            .map(|event| (event, *detached))
     }
 }
 
@@ -947,7 +939,7 @@ impl PluginBridge {
                                         .contains(&EventType::InitialKeybinds)
                                         .then(|| message.keybinds_event(plugin.env()))
                                         .flatten()
-                                        .map(|event| (client, event));
+                                        .map(|(event, detached)| (client, event, detached));
                                 };
                                 if let Some(reply) = reply {
                                     reply.claim()?;
@@ -955,7 +947,7 @@ impl PluginBridge {
                                 let event_type = EventType::from(event);
                                 (subs.contains(&event_type)
                                     || event_type == EventType::PermissionRequestResult)
-                                    .then(|| (client, event.clone()))
+                                    .then(|| (client, event.clone(), false))
                             })
                             .collect();
                         if events.is_empty() {
@@ -1066,7 +1058,7 @@ impl PluginBridge {
         for (plugin_id, client_id, running_plugin, subscriptions) in &plugins_to_update {
             let subs = subscriptions.lock().unwrap().clone();
             let plugin_is_shared = self.plugin_is_shared(plugin_id);
-            let events: Vec<(ClientId, Event)> = updates
+            let events: Vec<_> = updates
                 .iter()
                 .filter_map(|(pid, cid, event)| {
                     let event_type = EventType::from(event);
@@ -1089,7 +1081,7 @@ impl PluginBridge {
                     } else {
                         *client_id
                     };
-                    Some((acting_client_id, event.clone()))
+                    Some((acting_client_id, event.clone(), false))
                 })
                 .collect();
             if events.is_empty() {
@@ -1101,7 +1093,7 @@ impl PluginBridge {
                 vec![*client_id]
             };
             let (batch_label, batch_has_input) =
-                summarize_batch_for_stats(events.iter().map(|(_, event)| event));
+                summarize_batch_for_stats(events.iter().map(|(_, event, _)| event));
             // Execute directly on pinned thread (no async I/O needed for event processing)
             plugin_executor.execute_for_plugin_tagged(*plugin_id, batch_label, batch_has_input, {
                 let plugin_id = *plugin_id;
@@ -2515,19 +2507,19 @@ impl PluginBridge {
                         };
                         let tagged_keybinds =
                             matches!(message, EventOrPipeMessage::InitialKeybinds(..));
-                        let event = match message {
-                            EventOrPipeMessage::Event(_, event) => event,
+                        let (event, detached_keybinds) = match message {
+                            EventOrPipeMessage::Event(_, event) => (event, false),
                             EventOrPipeMessage::PluginEvent(_, _, event, reply) => {
                                 if reply.is_some_and(|reply| reply.claim().is_none()) {
                                     continue;
                                 }
-                                event
+                                (event, false)
                             },
                             EventOrPipeMessage::InitialKeybinds(..) => {
-                                let Some(event) = message.keybinds_event(plugin.env()) else {
+                                let Some(keybinds) = message.keybinds_event(plugin.env()) else {
                                     continue;
                                 };
-                                event
+                                keybinds
                             },
                             EventOrPipeMessage::PipeMessage(..) => continue,
                         };
@@ -2550,7 +2542,7 @@ impl PluginBridge {
                             plugin_id,
                             &clients,
                             &mut plugin,
-                            &[(client, event)],
+                            &[(client, event, detached_keybinds)],
                             &mut assets,
                             senders.clone(),
                         );
@@ -3463,7 +3455,7 @@ fn queue_initial_keybinds(
 
 /// Deliver a batch of events to one plugin instance, in order, then render it once if any of
 /// them asked for it. Each event carries the client it acts for, which for a shared plugin
-/// differs from the instance's owner.
+/// differs from the instance's owner. The flag admits a keybinding snapshot for a detached owner.
 ///
 /// Rendering once per batch rather than once per event is what keeps a flood of wheel notches
 /// from costing a guest `render()` per client per notch; the plugin still sees every event. A
@@ -3474,7 +3466,7 @@ pub fn apply_events_to_plugin(
     plugin_id: PluginId,
     render_clients: &[ClientId],
     running_plugin: &mut RunningPlugin,
-    events: &[(ClientId, Event)],
+    events: &[(ClientId, Event, bool)],
     plugin_render_assets: &mut Vec<PluginRenderAsset>,
     senders: ThreadSenders,
 ) -> Result<()> {
@@ -3492,7 +3484,7 @@ pub fn apply_events_to_plugin(
     // to a pipe wins, as it did when every event was its own job.
     let mut pipe_changes: HashMap<String, PipeStateChange> = HashMap::new();
     let previous = running_plugin.env().client_id;
-    for (client_id, event) in events {
+    for (client_id, event, detached_keybinds) in events {
         if matches!(
             event,
             Event::ModifiersHeld { .. } | Event::PermissionRequestResult(_) | Event::ModeUpdate(_)
@@ -3544,7 +3536,9 @@ pub fn apply_events_to_plugin(
                         .non_fatal();
                 }
                 handled_any = true;
-                let updated = running_plugin.update(&event).with_context(err_context);
+                let updated = running_plugin
+                    .update_with_keybinds_admission(&event, *detached_keybinds)
+                    .with_context(err_context);
                 let changes = pipes_to_block_or_unblock(running_plugin);
                 match updated {
                     Ok(rendered) => {
