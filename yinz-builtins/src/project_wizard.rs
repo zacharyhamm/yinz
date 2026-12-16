@@ -709,6 +709,9 @@ fn define_projects(host: &mut Host<'_>) -> Result<()> {
     Ok(())
 }
 
+const INCOMPLETE_REGISTRY: &str =
+    "The project list is incomplete. Enter a project name to look it up directly.";
+
 fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedProject> {
     define_projects(host)?;
     let infer_name = entered.is_empty();
@@ -724,24 +727,39 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
     } else {
         request.filter(Pred::eq("name", name).or(Pred::eq("root", root)))
     };
-    let rows = host
-        .call(Command::DataFetch { request }, |reply| match reply {
+    let mut fetch = |request| {
+        host.call(Command::DataFetch { request }, |reply| match reply {
             TypedReply::DataFetch(rows) => Some(rows),
             _ => None,
         })
-        .context("Could not read the project registry")?;
-    let mut mutations = if infer_name {
-        vec![assert_registry(&rows)?]
+        .context("Could not read the project registry")
+    };
+    let mut rows = fetch(request.clone())?;
+    let exact_root_only = infer_name && (rows.truncated || rows.next_cursor.is_some());
+    if exact_root_only {
+        rows = fetch(request.filter(Pred::eq("root", root)))?;
+    }
+    let mutations = if infer_name {
+        let revisions = registry_revisions(&rows)?;
+        // A filtered read can confirm reuse but cannot rule out a stored symlink for an insert.
+        (!exact_root_only).then(|| {
+            vec![Mutation::AssertRows {
+                entity: "project".into(),
+                filter: Pred::not_null("root"),
+                rows: revisions,
+            }]
+        })
     } else {
-        vec![
+        Some(vec![
             projects::assert_projects(&rows, "name", &[name]).map_err(|error| anyhow!(error))?,
             projects::assert_projects(&rows, "root", &[root]).map_err(|error| anyhow!(error))?,
-        ]
+        ])
     };
     let matching = projects::from_rows(&rows);
     if matching.len() != rows.len()
         || matching.values().any(|saved| {
-            (!infer_name && saved.name != name && saved.root != root)
+            (exact_root_only && saved.root != root)
+                || (!infer_name && saved.name != name && saved.root != root)
                 || !project(&saved.name, &saved.root)
                     .is_ok_and(|valid| valid.name == saved.name && valid.root == saved.root)
         })
@@ -767,6 +785,7 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
             root: root.into(),
         });
     }
+    let mut mutations = mutations.context(INCOMPLETE_REGISTRY)?;
     if let Some(saved) = matching.get(name) {
         return Err(anyhow!(
             "The name is already registered at {}. Enter another name or use the stored project.",
@@ -806,14 +825,11 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
     })
 }
 
-fn assert_registry(rows: &DataRows) -> Result<Mutation> {
+fn registry_revisions(rows: &DataRows) -> Result<Vec<(DataRowId, DataRevision)>> {
     if rows.truncated || rows.next_cursor.is_some() {
-        return Err(anyhow!(
-            "The project list is incomplete. Enter a project name to look it up directly."
-        ));
+        return Err(anyhow!(INCOMPLETE_REGISTRY));
     }
-    let revisions = rows
-        .rows
+    rows.rows
         .iter()
         .map(|row| match (rows.get(row, "id"), rows.get(row, "rev")) {
             (Some(DataValue::Int(id)), Some(DataValue::Int(rev))) if *id > 0 && *rev > 0 => {
@@ -823,12 +839,7 @@ fn assert_registry(rows: &DataRows) -> Result<Mutation> {
                 "Project rows are missing revisions. Reload and retry."
             )),
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Mutation::AssertRows {
-        entity: "project".into(),
-        filter: Pred::not_null("root"),
-        rows: revisions,
-    })
+        .collect()
 }
 
 fn pre_dispatch(error: &Error, command: &str) -> bool {

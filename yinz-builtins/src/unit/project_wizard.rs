@@ -255,6 +255,19 @@ fn fetch(test: &mut Test, name: &str, root: &str, result: DataRows) {
     .unwrap();
 }
 
+fn fetch_exact_root(test: &mut Test, root: &str, result: DataRows) {
+    test.expect(
+        Command::DataFetch {
+            request: store::project_list_request()
+                .in_namespace("shared:yinz")
+                .select(["id", "rev", "name", "root"])
+                .filter(Pred::eq("root", root)),
+        },
+        TypedReply::DataFetch(result),
+    )
+    .unwrap();
+}
+
 fn expect_providers(test: &mut Test) {
     test.expect(
         Command::GetAgentProviders,
@@ -725,6 +738,46 @@ fn stored_symlink_root_reuses_project_for_blank_or_matching_name() {
 }
 
 #[test]
+fn paged_registry_reuses_exact_root_only_after_a_complete_filtered_read() {
+    for truncated in [false, true] {
+        let mut test = setup("/real");
+        let context = submit(&mut test, "/real");
+        define(&mut test);
+        let first_page = DataRows {
+            truncated: true,
+            next_cursor: Some(DataRowId::new(5)),
+            ..rows(&[("z", "/real", 5, 7)])
+        };
+        fetch(&mut test, "", "/real", first_page);
+        let exact_matches = DataRows {
+            truncated,
+            ..rows(&[("z", "/real", 5, 7), ("a", "/real", 9, 10)])
+        };
+        fetch_exact_root(&mut test, "/real", exact_matches);
+        if !truncated {
+            expect_providers(&mut test);
+        }
+        release_probe(&mut test);
+        deliver(&mut test, checked(context, "/real"));
+        let current = view(&test);
+        if truncated {
+            assert_eq!(current.phase, Phase::Editing);
+            assert_eq!(current.draft, draft("/real", "", ""));
+            assert!(current.status.contains("Enter a project name"));
+        } else {
+            assert_eq!(current.phase, Phase::LaunchChoice);
+            let saved = current.project.unwrap();
+            assert_eq!(saved.name, "a");
+            assert_eq!(saved.root, Path::new("/real"));
+            shell(&mut test, Some(8));
+            close_and_focus(&mut test, 8);
+            act(&mut test, Action::OpenTerminal);
+            assert_eq!(view(&test).phase, Phase::Closed);
+        }
+    }
+}
+
+#[test]
 fn inferred_registration_requires_a_complete_guarded_registry() {
     use yinz_plugin_sdk::types::internal_ids::{DataRevision, DataRowId};
 
@@ -747,7 +800,9 @@ fn inferred_registration_requires_a_complete_guarded_registry() {
                 ..rows(&[("other", other, 5, 7)])
             },
         );
-        if !truncated {
+        if truncated {
+            fetch_exact_root(&mut test, real, rows(&[]));
+        } else {
             let mut put = projects::to_mutation(&projects::validate("real", real).unwrap());
             let Mutation::Put { expect_rev, .. } = &mut put else {
                 panic!("expected put")
