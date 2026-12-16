@@ -56,7 +56,9 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
         Normal,
         &[
             (Locked, "Ctrl g", vec![switch(Normal)]),
+            (Normal, "Ctrl g", vec![switch(Locked)]),
             (Normal, "Alt n", vec![NEW_PANE]),
+            (Pane, "Alt n", vec![NEW_PANE]),
         ],
     );
     draft.refresh(&normal);
@@ -68,7 +70,9 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
         Normal,
         &[
             (Locked, "Shift g", vec![switch(Normal)]),
+            (Normal, "Shift g", vec![switch(Locked)]),
             (Normal, "Ctrl n", vec![NEW_PANE]),
+            (Pane, "Ctrl n", vec![NEW_PANE]),
         ],
     );
     normal.mode = Pane;
@@ -77,7 +81,13 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
     assert_eq!(draft.primary(), Some(&[Shift].into()));
     assert_eq!(draft.secondary(), Some(&[Super].into()));
 
-    draft.refresh(&info(Normal, &[(Normal, "Super n", vec![NEW_PANE])]));
+    draft.refresh(&info(
+        Normal,
+        &[
+            (Normal, "Super n", vec![NEW_PANE]),
+            (Pane, "Super n", vec![NEW_PANE]),
+        ],
+    ));
     assert_eq!(draft.primary(), None);
     assert_eq!(draft.secondary(), Some(&[Super].into()));
     assert!(!draft.is_dirty());
@@ -237,8 +247,10 @@ fn competing_families_conflict_and_identical_proposals_collapse() {
         Normal,
         &[
             (Locked, "Ctrl G", vec![switch(Normal)]),
+            (Normal, "Ctrl G", vec![switch(Locked)]),
             (Normal, "Ctrl Shift n", vec![switch(Resize)]),
             (Normal, "Alt N", vec![NEW_PANE]),
+            (Pane, "Alt N", vec![NEW_PANE]),
         ],
     ));
     draft.toggle_modifier(ModifierField::Primary, Ctrl);
@@ -259,7 +271,7 @@ fn competing_families_conflict_and_identical_proposals_collapse() {
     let mut changes = Changes::new(&bindings);
     for chord in ["Super N", "Super Shift n"] {
         changes
-            .move_binding(Normal, None, Some(canonical(key(chord))), NEW_PANE, true)
+            .move_binding(Normal, None, Some(canonical(key(chord))), NEW_PANE)
             .unwrap();
     }
     assert_eq!(
@@ -274,7 +286,13 @@ fn competing_families_conflict_and_identical_proposals_collapse() {
 #[test]
 fn unknown_masked_and_mismatching_targets_reject_the_whole_delta() {
     let mut draft = RebindDraft::default();
-    draft.refresh(&info(Normal, &[(Normal, "Alt n", vec![NEW_PANE])]));
+    draft.refresh(&info(
+        Normal,
+        &[
+            (Normal, "Alt n", vec![NEW_PANE]),
+            (Pane, "Alt n", vec![NEW_PANE]),
+        ],
+    ));
     to_super(&mut draft);
     let runtime = [Action::TogglePaneFrames];
     for (chord, target, reason) in [
@@ -304,8 +322,7 @@ fn unknown_masked_and_mismatching_targets_reject_the_whole_delta() {
     ] {
         assert_eq!(
             draft.plan(|mode, candidate| {
-                assert_eq!(mode, Normal);
-                if *candidate == key(chord) {
+                if mode == Normal && *candidate == key(chord) {
                     target
                 } else if *candidate == key("Alt n") {
                     WriteTarget::Unlayered(Some(&[NEW_PANE]))
@@ -318,10 +335,16 @@ fn unknown_masked_and_mismatching_targets_reject_the_whole_delta() {
         assert!(draft.is_dirty());
     }
     let edits = plan(&draft).unwrap();
-    assert_eq!(edits.keys_to_unbind, [(Normal, key("Alt n"))]);
+    assert_eq!(
+        edits.keys_to_unbind,
+        [(Normal, key("Alt n")), (Pane, key("Alt n"))]
+    );
     assert_eq!(
         edits.keys_to_rebind,
-        [(Normal, key("Super n"), vec![NEW_PANE])]
+        [
+            (Normal, key("Super n"), vec![NEW_PANE]),
+            (Pane, key("Super n"), vec![NEW_PANE])
+        ]
     );
 }
 
