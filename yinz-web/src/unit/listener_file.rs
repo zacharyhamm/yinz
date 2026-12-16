@@ -202,6 +202,7 @@ fn web_startup_private_readiness_roundtrip_legacy_and_replacement_guard() {
         Some(status.clone()),
     )
     .unwrap();
+    assert!(record.reservation.is_none());
     let path = record.dir.join(&record.name);
     let (observed, _) = read_record(&path).unwrap();
     assert_eq!(observed.application, Some(status.clone()));

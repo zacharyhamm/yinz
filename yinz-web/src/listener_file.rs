@@ -26,7 +26,7 @@ pub(crate) struct OwnedRecord {
     name: String,
     instance: String,
     address: SocketAddr,
-    reservation: (u64, u64),
+    reservation: Option<(u64, u64)>,
     startup_config: Option<yinz_types::input::web::WebConfig>,
 }
 impl OwnedRecord {
@@ -63,19 +63,20 @@ impl OwnedRecord {
             .open(dir.join(&name))
             .context("reserve listener record")?;
         let metadata = file.metadata().context("inspect listener reservation")?;
-        let reservation = (metadata.dev(), metadata.ino());
-        drop(file);
-        let owned = Self {
+        let mut owned = Self {
             dir,
             name,
             instance,
             address,
-            reservation,
+            reservation: Some((metadata.dev(), metadata.ino())),
             startup_config,
         };
         let published = owned.refresh_locked(session, application);
         drop(_lock);
         published?;
+        // After publication the reservation inode can be reused.
+        owned.reservation = None;
+        drop(file);
         Ok(owned)
     }
     pub(crate) fn instance(&self) -> &str {
@@ -104,7 +105,7 @@ impl OwnedRecord {
     ) -> Result<()> {
         let path = self.dir.join(&self.name);
         let metadata = std::fs::symlink_metadata(&path).context("inspect listener ownership")?;
-        if (metadata.dev(), metadata.ino()) != self.reservation {
+        if Some((metadata.dev(), metadata.ino())) != self.reservation {
             let (current, _) = read_record(&path)?;
             if current.instance != self.instance {
                 bail!("listener record ownership changed");
@@ -145,7 +146,7 @@ impl Drop for OwnedRecord {
             crate::auth::password::validate_private(&file)?;
             let metadata = file.metadata().context("inspect listener record")?;
             // An unsuccessful first write still owns its empty reservation inode.
-            if (metadata.dev(), metadata.ino()) != self.reservation {
+            if Some((metadata.dev(), metadata.ino())) != self.reservation {
                 if metadata.size() > 65536 {
                     bail!("listener record is too large");
                 }
