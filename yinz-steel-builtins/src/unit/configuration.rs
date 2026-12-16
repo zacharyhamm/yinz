@@ -443,3 +443,159 @@ fn configuration_sections_explain_themselves_in_nested_lists_and_forms() {
         assert!(editor.writes().is_empty());
     }
 }
+
+#[test]
+fn configuration_draft_reorder_round_trips_through_host_editor() {
+    use yinz_builtins::configuration_drafts::{Draft, Scalar};
+    use yinz_config::{config::Config, editor};
+    use yinz_types::configuration::{ConfigurationSnapshot, Destination, Patch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.kdl");
+    std::fs::write(
+        &config_path,
+        r#"
+pane_frames true
+overlay_tab_plugins {
+    "yinz:configuration" label="Settings"
+    "yinz:strider" label="Files"
+}
+"#,
+    )
+    .unwrap();
+    let search = yinz_runtime::ConfigSearch::empty();
+    let disk = editor::Disk::read(Some(&config_path), Some(dir.path()), &search).unwrap();
+    let (_, saved, _) = disk.preview(&[], &[]).unwrap();
+    let frames = Patch {
+        path: vec!["pane_frames".into()],
+        node: Some(serde_json::from_value(node("pane_frames", json!([false]), vec![])).unwrap()),
+        reset: false,
+    };
+    let effective = editor::apply(&saved, std::slice::from_ref(&frames)).unwrap();
+    let inspect = |saved: &Config, effective: &Config, overrides| {
+        let mut snapshot: ConfigurationSnapshot = serde_json::from_value(snapshot()).unwrap();
+        snapshot.saved = editor::inspection_document(saved, None, false).unwrap();
+        snapshot.clients = BTreeMap::from([(
+            "1".into(),
+            editor::inspection_document(effective, None, true).unwrap(),
+        )]);
+        snapshot.overrides = overrides;
+        snapshot.sections = editor::SECTIONS
+            .iter()
+            .map(|section| (*section).into())
+            .collect();
+        snapshot
+    };
+    let state = inspect(&saved, &effective, vec![frames.clone()]);
+    let mut draft = Draft::open(&state, "1", "overlay_tab_plugins").unwrap();
+    let root = draft.root().unwrap();
+    draft
+        .move_child(root.id(), root.children()[1].id(), 0)
+        .unwrap();
+    let expect_order = |config: &Config| {
+        assert_eq!(
+            config
+                .overlay_tab_plugin_declarations()
+                .into_iter()
+                .map(|tab| (tab.location, tab.label))
+                .collect::<Vec<_>>(),
+            [
+                ("yinz:strider".into(), "Files".into()),
+                ("yinz:configuration".into(), "Settings".into())
+            ]
+        );
+    };
+    for destination in [Destination::Session, Destination::Permanent] {
+        let edit = draft.edit(destination.clone()).unwrap().unwrap();
+        assert_eq!(edit.revision, state.revision);
+        assert_eq!(edit.patches.len(), 1);
+        assert_eq!(edit.patches[0].path, ["overlay_tab_plugins"]);
+        assert!(edit.patches[0].node.is_some());
+        assert!(edit.reset.is_empty());
+        if destination == Destination::Session {
+            let mut overrides = vec![frames.clone()];
+            overrides.extend(edit.patches);
+            let effective = editor::apply(&saved, &overrides).unwrap();
+            expect_order(&effective);
+            assert_eq!(effective.options.pane_frames, Some(false));
+        } else {
+            let (_, preview, _) = disk.preview(&edit.patches, &edit.reset).unwrap();
+            expect_order(&preview);
+            assert_eq!(preview.options.pane_frames, Some(true));
+            let effective = editor::apply(&preview, std::slice::from_ref(&frames)).unwrap();
+            expect_order(&effective);
+            assert_eq!(effective.options.pane_frames, Some(false));
+        }
+    }
+
+    // The same effective order can come from queued session or managed edits.
+    std::fs::write(
+        &config_path,
+        r#"
+overlay_tab_plugins {
+    "yinz:configuration" label="Settings"
+}
+"#,
+    )
+    .unwrap();
+    let disk = editor::Disk::read(Some(&config_path), Some(dir.path()), &search).unwrap();
+    let (_, base, _) = disk.preview(&[], &[]).unwrap();
+    let entry = |location: &str, label: &str| Patch {
+        path: vec!["overlay_tab_plugins".into(), location.into()],
+        node: Some(
+            serde_json::from_value(json!({"name": location, "properties": {"label": label}}))
+                .unwrap(),
+        ),
+        reset: false,
+    };
+    let older = entry("yinz:strider", "Files");
+    let later = entry("yinz:file-finder", "Find Files");
+    let records = [older.clone(), later.clone()];
+    let applied = editor::apply(&base, &records).unwrap();
+    let (fragment, saved, underlay) = disk.preview(&records, &[]).unwrap();
+    Config::try_write_editor_fragment(&disk.overlay, &fragment, underlay, || Ok(())).unwrap();
+    let disk = editor::Disk::read(Some(&config_path), Some(dir.path()), &search).unwrap();
+    let order = |config: &Config| {
+        config
+            .overlay_tab_plugin_declarations()
+            .into_iter()
+            .map(|tab| tab.location)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        order(&applied),
+        ["yinz:configuration", "yinz:strider", "yinz:file-finder"]
+    );
+    assert_eq!(order(&saved), order(&applied));
+    let replacement = entry("yinz:strider", "Browse");
+    let (_, replayed, _) = disk
+        .preview(std::slice::from_ref(&replacement), &[])
+        .unwrap();
+    assert_eq!(
+        order(&replayed),
+        ["yinz:configuration", "yinz:file-finder", "yinz:strider"]
+    );
+    assert_eq!(
+        order(&editor::apply(&base, &[later, replacement]).unwrap()),
+        order(&replayed)
+    );
+    for (destination, state) in [
+        (
+            Destination::Session,
+            inspect(&base, &applied, records.to_vec()),
+        ),
+        (Destination::Permanent, inspect(&saved, &saved, vec![])),
+    ] {
+        let mut draft = Draft::open(&state, "1", "overlay_tab_plugins").unwrap();
+        let id = draft.root().unwrap().children()[1].id();
+        draft
+            .set_property(id, "label", Scalar::Text, "Browse")
+            .unwrap();
+        let error = draft.edit(destination.clone()).unwrap_err().to_string();
+        let expected = match destination {
+            Destination::Session => "Missing configuration entry",
+            Destination::Permanent => "Cannot preserve order",
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+}

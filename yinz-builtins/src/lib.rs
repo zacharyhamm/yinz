@@ -5,6 +5,7 @@ pub mod bar_tips;
 pub mod common_ui;
 pub mod file_finder;
 
+pub mod configuration_drafts;
 pub mod configuration_presets;
 
 /// Private first argument for running a registered SDK builtin in a child.
