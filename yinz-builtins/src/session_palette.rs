@@ -286,19 +286,12 @@ impl Pickers {
                     .filter(|_| full_label.trim().len() > TEXT_BYTES)
                     .map(|number| format!("Tab {number} · {full_label}"))
             });
-            let label = clip_line(
-                label.as_deref().unwrap_or(&full_label),
-                "Unnamed destination",
-                TEXT_BYTES,
-            );
+            let display_label = label.as_deref().unwrap_or(&full_label);
+            let label = clip_line(display_label, "Unnamed destination", TEXT_BYTES);
             let description = single_line(&row.description);
             let (mut description, pane_search) = if let Some((tab, status)) = row.pane_status {
                 (
-                    clip_line(
-                        &format!("Tab {tab} · {status} · {description}"),
-                        "",
-                        TEXT_BYTES,
-                    ),
+                    format!("Tab {tab} · {status} · {description}"),
                     Some(format!("{description} (tab {tab}) · {status}")),
                 )
             } else {
@@ -323,6 +316,7 @@ impl Pickers {
             };
             if matches_query(&full_label, &description)
                 || pane_search.is_some_and(|summary| matches_query(&full_label, &summary))
+                || (display_label != full_label && matches_query(display_label, &description))
                 || matches_query(&label, &clip_line(&description, "", TEXT_BYTES))
                 || changed_from.is_some_and(|(_, summary)| {
                     matches_query(&full_label, summary)

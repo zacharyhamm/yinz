@@ -423,10 +423,11 @@ fn long_discovery_status_labels_keep_distinguishing_host_text() {
     };
     let loading = test.page("Loading", observation(&snapshot, Some(&mixed)));
     let failure = "discovery failed; check SSH and Yinz versions";
-    for (group, name) in mixed.entries.chunks_exact_mut(3).zip(["build", "deploy"]) {
-        group[0].status = failure.into();
-        group[1].name = Some(name.into());
-        group[1].status = "Running".into();
+    let (groups, _) = mixed.entries.as_chunks_mut::<3>();
+    for ([failed, ready, _], name) in groups.iter_mut().zip(["build", "deploy"]) {
+        failed.status = failure.into();
+        ready.name = Some(name.into());
+        ready.status = "Running".into();
     }
     let obs = || observation(&snapshot, Some(&mixed));
     let failed = test.page("Discovery failed", obs());
@@ -1010,6 +1011,7 @@ fn long_find_tab_labels_keep_distinct_positions() {
         for query in [
             format!("Tab {number} current"),
             format!("Tab {number} · current"),
+            format!("Tab {number} current shared title"),
             format!("shared title (tab {number})"),
         ] {
             let matched = test.page(&query, obs());
@@ -1096,9 +1098,13 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
     assert!(rows[1].label.contains("display plugin title"));
     assert!(rows[1].description.starts_with("Tab 1 · Running · "));
     assert!(rows[1].description.ends_with('…'));
-    for query in ["displayed name Exited (6)", "Tab 1 · Exited (6) · local"] {
+    for query in [
+        "displayed name Exited (6)",
+        "Tab 1 · Exited (6) · local",
+        "Tab 1 · Exited (6) · local displayed name",
+    ] {
         let exited = test.page(query, observation(&snapshot, None));
-        assert_eq!(exited.len(), 1);
+        assert_eq!(exited.len(), 1, "{query}");
         assert_eq!(exited[0].id, rows[0].id);
     }
     assert_eq!(
