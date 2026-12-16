@@ -291,6 +291,7 @@ impl State {
             return Effects::default();
         }
         self.pending_manifest = None;
+        let first_replay = self.view.panes.is_none() && !self.pending_observations.is_empty();
         let previous: BTreeMap<_, _> = self
             .all_panes()
             .map(|pane| (pane.pane_id, pane.clone()))
@@ -434,7 +435,7 @@ impl State {
             {
                 self.clear_feed(id);
             }
-            if let Some(change) = location_change(pane, old) {
+            if !first_replay && let Some(change) = location_change(pane, old) {
                 effects.panes.push((TerminalId::new(id), change));
             }
         }
@@ -447,6 +448,15 @@ impl State {
 
         for input in std::mem::take(&mut self.pending_observations) {
             self.apply_observation(input, &mut effects);
+        }
+        if first_replay {
+            // Publish the first checkout only after all queued observations are applied.
+            effects
+                .panes
+                .retain(|(_, change)| !matches!(change, PaneChange::Location { .. }));
+            effects.panes.extend(self.all_panes().filter_map(|pane| {
+                location_change(pane, None).map(|change| (TerminalId::new(pane.pane_id), change))
+            }));
         }
         self.deliver_waits(&mut effects);
         effects

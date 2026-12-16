@@ -1,7 +1,7 @@
 use super::*;
 use agent_proto::{
     service_api::SnapshotSubscription,
-    wire::{AGENT_COUNTS, AGENT_SNAPSHOT},
+    wire::{AgentEvent, AgentHook, AGENT_COUNTS, AGENT_SNAPSHOT},
 };
 use project_data::store::Local;
 use serde_json::Value;
@@ -272,25 +272,45 @@ fn live_commands_before_the_first_view_take_precedence_over_bootstrap() {
 #[test]
 fn live_cwd_before_the_first_view_takes_precedence_over_bootstrap() {
     let db = backend();
-    for panes_staged in [false, true] {
+    for (panes_staged, hook_index, checkout) in [
+        (false, None, "/new/checkout"),
+        (true, None, "/new/checkout"),
+        (true, Some(0), "/new/checkout"),
+        (true, Some(1), "/hook"),
+    ] {
         let mut state = state();
         subscribe(&mut state);
         let missing = TerminalId::new(8);
-        let mut terminal = pane(TERM, "agent", Some("codex"));
+        let mut terminal = pane(TERM, "agent", Some("claude"));
         terminal.process.cwd = Some("/old".into());
         let manifest = report([(0, vec![terminal.clone()])]);
         let tabs = vec![tab(0, FIRST, true)];
         if panes_staged {
             state.stage_panes(manifest.clone());
         }
-        for pane in [TERM, missing] {
-            assert!(state
-                .observe_event(Observation::Cwd {
-                    pane,
-                    cwd: "/new//checkout/".into(),
-                })
-                .panes
-                .is_empty());
+        let mut observations = Vec::from([TERM, missing].map(|pane| Observation::Cwd {
+            pane,
+            cwd: "/new//checkout/".into(),
+        }));
+        if let Some(index) = hook_index {
+            let raw = serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "startup",
+                "cwd": "/hook/",
+                "tool_name": "AskUserQuestion",
+                "tool_input": {"questions": [{"question": "Which checkout?"}]},
+            })
+            .to_string();
+            let hook: AgentHook = serde_json::from_str(&raw).unwrap();
+            observations.insert(
+                index,
+                Observation::Hook(AgentEvent::from_hook("claude", TERM, &hook, raw)),
+            );
+        }
+        for input in observations {
+            let effects = state.observe_event(input);
+            assert!(effects.panes.is_empty());
+            assert!(effects.waiting.is_empty());
         }
         assert!(state.snapshot().panes.is_none());
 
@@ -311,22 +331,41 @@ fn live_cwd_before_the_first_view_takes_precedence_over_bootstrap() {
             TERM,
             PaneChange::Location {
                 tab: Some(FIRST),
-                checkout: Some(Location::local("/new/checkout")),
+                checkout: Some(Location::local(checkout)),
                 bubblewrap: None,
             },
         )];
         if let Some(layout_effects) = layout_effects {
             assert_eq!(layout_effects.panes, expected);
+            if hook_index.is_some() {
+                assert_eq!(layout_effects.waiting.len(), 1);
+                assert_eq!(layout_effects.waiting[0].pane, TERM);
+                assert_eq!(
+                    layout_effects.waiting[0].text.lines().nth(1),
+                    Some("Which checkout?")
+                );
+            }
             assert!(bootstrap_effects.panes.is_empty());
         } else {
             assert_eq!(bootstrap_effects.panes, expected);
         }
         let snapshot = payload(&publish(&mut state), AGENT_SNAPSHOT);
-        assert_eq!(snapshot["panes"][0]["cwd"], "/new/checkout");
+        assert_eq!(snapshot["panes"][0]["cwd"], checkout);
 
-        settle(&mut state, vec![terminal, pane(missing, "new pane", None)]);
+        let next_pane = if hook_index.is_some() {
+            pane(TERM, "replacement", Some("/bin/sh"))
+        } else {
+            terminal
+        };
+        let effects = settle(&mut state, vec![next_pane, pane(missing, "new pane", None)]);
         let snapshot = payload(&publish(&mut state), AGENT_SNAPSHOT);
-        assert_eq!(snapshot["panes"][0]["cwd"], "/new/checkout");
+        if hook_index.is_some() {
+            assert!(effects.panes.contains(&(TERM, PaneChange::Replaced)));
+            assert!(snapshot["panes"][0]["cwd"].is_null());
+            assert_eq!(snapshot["hooks"], serde_json::json!({}));
+        } else {
+            assert_eq!(snapshot["panes"][0]["cwd"], "/new/checkout");
+        }
         assert!(snapshot["panes"][1]["cwd"].is_null());
     }
 }

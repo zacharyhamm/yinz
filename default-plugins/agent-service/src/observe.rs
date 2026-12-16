@@ -50,19 +50,17 @@ pub(crate) struct PendingWait {
 impl State {
     pub fn observe_event(&mut self, input: Observation) -> Effects {
         let mut effects = Effects::default();
-        // Apply early PTY CWDs before the first projection emits its location effects.
-        if self.view.panes.is_none()
-            && let Observation::Cwd { pane, cwd } = input
-        {
-            self.pty_cwds.insert(pane.get(), normalized(cwd));
-            return effects;
-        }
+        let first_view = self.view.panes.is_none();
         if self.is_settling() {
             if self.live_terminals().contains(&input.pane().get())
-                || (self.view.panes.is_none() && matches!(input, Observation::Command { .. }))
+                || (first_view
+                    && matches!(input, Observation::Command { .. } | Observation::Cwd { .. }))
             {
                 self.pending_observations.push(input);
             }
+        } else if first_view && let Observation::Cwd { pane, cwd } = input {
+            // Keep PTY CWDs received before a screen report to replay against.
+            self.pty_cwds.insert(pane.get(), normalized(cwd));
         } else {
             self.apply_observation(input, &mut effects);
             self.deliver_waits(&mut effects);
