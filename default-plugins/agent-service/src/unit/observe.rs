@@ -1,5 +1,6 @@
 use super::*;
 use crate::state::tests::{pane, payload, publish, report, settle, state, subscribe, tab, TERM};
+use agent_proto::location::Location;
 use agent_proto::wire::{AGENT_COUNTS, AGENT_SNAPSHOT};
 use serde_json::{json, Value};
 use yinz_tile::prelude::program_status::{ProgramState, ProgramStatusRecord};
@@ -50,7 +51,7 @@ fn lookup(argv: Option<&[&str]>) -> Observation {
 fn fresh_command_lookup_confirms_shell_return_and_foreground_tools_preserve_latch() {
     let mut state = state();
     let agent = pane(TERM, "terminal", Some("codex"));
-    settle(&mut state, vec![agent]);
+    settle(&mut state, vec![agent.clone()]);
     state.observe_event(command(&["git", "status"], true));
     assert!(state
         .observe_event(lookup(Some(&["git", "status"])))
@@ -65,7 +66,9 @@ fn fresh_command_lookup_confirms_shell_return_and_foreground_tools_preserve_latc
     assert!(!state.pending_release.contains(&TERM.get()));
 
     for shell in [&[][..], &["/bin/bash", "-l"][..]] {
+        state.stage_panes(report([(0, vec![agent.clone()])]));
         state.observe_event(command(shell, false));
+        state.settle_tabs(&[tab(0, TabId::new(10), true)]);
         assert!(state.pending_release.contains(&TERM.get()));
         let expected = (!shell.is_empty()).then(|| shell.join(" "));
         for evidence in [None, Some(&[][..])] {
@@ -187,6 +190,58 @@ fn hook_only_question_survives_notifications_and_duplicate_reports() {
         .waiting
         .is_empty());
     assert!(state.snapshot().hooks.is_empty());
+}
+
+#[test]
+fn screen_checkout_recovers_after_hook_session_end() {
+    for pty_update in [false, true] {
+        let mut state = state();
+        let mut terminal = pane(TERM, "shell", Some("claude"));
+        terminal.process.cwd = Some("/shell".into());
+        settle(&mut state, vec![terminal.clone()]);
+        subscribe(&mut state);
+        if pty_update {
+            state.observe_event(Observation::Cwd {
+                pane: TERM,
+                cwd: "/current/".into(),
+            });
+            terminal.process.cwd = Some("/current".into());
+            assert!(settle(&mut state, vec![terminal.clone()]).panes.is_empty());
+        }
+
+        state.observe_event(question("one", "Which checkout?"));
+        assert_eq!(
+            payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
+            "/work"
+        );
+        state.observe_event(hook(
+            json!({"hook_event_name": "SessionEnd", "session_id": "one"}),
+        ));
+        let cwd = terminal.process.cwd.as_deref().unwrap();
+        assert_eq!(
+            settle(&mut state, vec![terminal.clone()]).panes,
+            [(
+                TERM,
+                PaneChange::Location {
+                    tab: Some(TabId::new(10)),
+                    checkout: Some(Location::new(None::<&str>, cwd)),
+                    bubblewrap: None,
+                },
+            )]
+        );
+        let messages = publish(&mut state);
+        let snapshot = payload(&messages, AGENT_SNAPSHOT);
+        assert_eq!(snapshot["panes"][0]["cwd"], cwd);
+        assert!(snapshot["panes"][0]["provider_agent"].is_null());
+        assert_eq!(snapshot["hooks"], json!({}));
+        assert!(settle(&mut state, vec![terminal.clone()]).panes.is_empty());
+        assert!(publish(&mut state).is_empty());
+        if pty_update {
+            terminal.process.cwd = Some("/shell".into());
+            assert!(settle(&mut state, vec![terminal]).panes.is_empty());
+            assert!(publish(&mut state).is_empty());
+        }
+    }
 }
 
 #[test]

@@ -65,7 +65,7 @@ pub struct State {
     // shortcut: a same-command rerun needs an observed status edge, use a host incarnation ID when available.
     launch_commands: BTreeMap<u32, String>,
     pub(crate) commands: BTreeMap<u32, Option<String>>,
-    pub(crate) live_cwds: BTreeMap<u32, String>,
+    pub(crate) pty_cwds: BTreeMap<u32, String>,
     pub(crate) pending_release: BTreeSet<u32>,
     pub(crate) waits: BTreeMap<u32, PendingWait>,
     subscribers: Subscribers,
@@ -103,7 +103,7 @@ impl State {
             bootstrap_blocked: BTreeSet::new(),
             launch_commands: BTreeMap::new(),
             commands: BTreeMap::new(),
-            live_cwds: BTreeMap::new(),
+            pty_cwds: BTreeMap::new(),
             pending_release: BTreeSet::new(),
             waits: BTreeMap::new(),
             subscribers: Subscribers::default(),
@@ -240,7 +240,7 @@ impl State {
             self.view.hooks.clear();
             self.launch_commands.clear();
             self.commands.clear();
-            self.live_cwds.clear();
+            self.pty_cwds.clear();
             self.pending_release.clear();
             self.waits.clear();
             self.tabs.clear();
@@ -336,6 +336,14 @@ impl State {
         }
         self.tabs = tab_ids;
 
+        let pending_commands: BTreeSet<_> = self
+            .pending_observations
+            .iter()
+            .filter_map(|input| match input {
+                Observation::Command { pane, .. } => Some(pane.get()),
+                _ => None,
+            })
+            .collect();
         for pane in visible.iter_mut().chain(&mut suppressed) {
             let id = pane.pane_id;
             let old = previous.get(&id);
@@ -349,6 +357,17 @@ impl State {
                     false
                 },
             };
+            // Defer detection from a launch command when a newer live command is queued.
+            if pending_commands.contains(&id)
+                && provider::with_snapshot(&self.providers, || {
+                    pane.command
+                        .as_deref()
+                        .and_then(agents::kind_from_command)
+                        .is_some()
+                })
+            {
+                pane.command = None;
+            }
             if let Some(old) = old {
                 if pane.status == AgentStatus::Running
                     && (old.status != AgentStatus::Running || launch_changed)
@@ -362,7 +381,7 @@ impl State {
                     if pane.host == old.host {
                         pane.cwd = pane.cwd.take().or_else(|| old.cwd.clone());
                     } else {
-                        self.live_cwds.remove(&id);
+                        self.pty_cwds.remove(&id);
                     }
                     pane.detected.clone_from(&old.detected);
                 }
@@ -381,7 +400,7 @@ impl State {
                 pane.command.clone_from(command);
             }
             pane.cwd = self
-                .live_cwds
+                .pty_cwds
                 .get(&id)
                 .cloned()
                 .or_else(|| pane.cwd.take().map(normalized));
@@ -437,7 +456,7 @@ impl State {
             self.view.last_focused_agent = None;
         }
         self.commands.remove(&id);
-        self.live_cwds.remove(&id);
+        self.pty_cwds.remove(&id);
         self.pending_release.remove(&id);
         self.forget_observations(id);
         if !self.bootstrapped {

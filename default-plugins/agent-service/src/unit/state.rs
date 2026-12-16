@@ -270,6 +270,58 @@ fn live_commands_before_the_first_view_take_precedence_over_bootstrap() {
 }
 
 #[test]
+fn live_clear_during_the_first_split_report_prevents_a_stale_latch() {
+    let db = backend();
+    let mut state = state();
+    subscribe(&mut state);
+    let terminal = pane(TERM, "shell", Some("codex"));
+    let manifest = report([(0, vec![terminal.clone()])]);
+    let tabs = vec![tab(0, FIRST, true)];
+    state.stage_panes(manifest.clone());
+    state.observe_event(Observation::Cwd {
+        pane: TERM,
+        cwd: "/checkout".into(),
+    });
+    state.observe_event(Observation::Command {
+        pane: TERM,
+        argv: vec![],
+        is_foreground: false,
+    });
+    assert!(state.snapshot().panes.is_none());
+    assert!(publish(&mut state).is_empty());
+    state.settle_tabs(&tabs);
+
+    let messages = publish(&mut state);
+    let snapshot = payload(&messages, AGENT_SNAPSHOT);
+    assert_eq!(snapshot["panes"][0]["cwd"], "/checkout");
+    assert!(snapshot["panes"][0]["command"].is_null());
+    assert!(snapshot["panes"][0]["detected"].is_null());
+    assert!(!state.pending_release.contains(&TERM.get()));
+    assert_eq!(state.published_counts.as_ref().unwrap().counts.total, 0);
+
+    state
+        .bootstrap(
+            Some(session("A", manifest, tabs)),
+            BTreeMap::from([(
+                TERM,
+                BootstrapLookup {
+                    command: Some(vec!["codex".into()]),
+                    ..Default::default()
+                },
+            )]),
+            &db,
+        )
+        .1
+        .unwrap();
+    let terminal_after_retry = state.all_panes().next().unwrap();
+    assert!(terminal_after_retry.command.is_none());
+    assert!(terminal_after_retry.detected.is_none());
+    assert!(settle(&mut state, vec![terminal]).panes.is_empty());
+    let messages = publish(&mut state);
+    assert!(messages.iter().all(|m| m.message_name != AGENT_COUNTS));
+}
+
+#[test]
 fn bootstrap_from_an_older_session_cannot_seed_the_live_owner() {
     let db = backend();
     let mut state = state();

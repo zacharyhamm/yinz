@@ -1,7 +1,7 @@
 use crate::state::{activity_candidate, location_change, normalized};
 use crate::{Effects, PaneChange, State};
 use agent_proto::{
-    agents::{self, AgentStatus, HookFeed, HookPhase, Sample},
+    agents::{self, AgentPane, AgentStatus, HookFeed, HookPhase, Sample},
     wire::{AgentEvent, AgentHook},
 };
 use std::collections::BTreeMap;
@@ -106,22 +106,16 @@ impl State {
                     }
                 }
             },
-            Observation::Cwd { pane, cwd } => self.record_cwd(pane, cwd, effects),
+            Observation::Cwd { cwd, .. } => {
+                if let Some(pane) = self.pane_mut(id) {
+                    let cwd = normalized(cwd);
+                    update_pane_cwd(pane, cwd.clone(), effects);
+                    self.pty_cwds.insert(id, cwd);
+                }
+            },
             Observation::Hook(event) => self.hook(event, effects),
         }
         self.update_classification();
-    }
-
-    fn record_cwd(&mut self, id: TerminalId, cwd: String, effects: &mut Effects) {
-        let cwd = normalized(cwd);
-        if let Some(pane) = self.pane_mut(id.get()) {
-            let previous = pane.clone();
-            pane.cwd = Some(cwd.clone());
-            if let Some(change) = location_change(pane, Some(&previous)) {
-                effects.panes.push((id, change));
-            }
-            self.live_cwds.insert(id.get(), cwd);
-        }
     }
 
     fn hook(&mut self, event: AgentEvent, effects: &mut Effects) {
@@ -199,11 +193,11 @@ impl State {
             });
         if let Some(pane) = self.pane_mut(id) {
             pane.detected = Some(event.kind);
+            if let Some(cwd) = hook.cwd() {
+                update_pane_cwd(pane, normalized(cwd.to_owned()), effects);
+            }
         }
         self.pending_release.remove(&id);
-        if let Some(cwd) = hook.cwd() {
-            self.record_cwd(event.pane_id, cwd.to_owned(), effects);
-        }
         self.set_feed(id, feed, true);
     }
 
@@ -269,6 +263,14 @@ impl State {
             }
         });
         proposals
+    }
+}
+
+fn update_pane_cwd(pane: &mut AgentPane, cwd: String, effects: &mut Effects) {
+    let previous = pane.clone();
+    pane.cwd = Some(cwd);
+    if let Some(change) = location_change(pane, Some(&previous)) {
+        effects.panes.push((TerminalId::new(pane.pane_id), change));
     }
 }
 
