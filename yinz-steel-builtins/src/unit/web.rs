@@ -1243,6 +1243,16 @@ fn rust_render_agent_rows_badges_headers_and_details() {
         );
     }
 
+    let row = json!({"provider": "Codex", "project": null, "branch": "main"});
+    let html = rust::row(&row).unwrap();
+    assert_eq!(
+        html.as_str(),
+        steel_piece(&mut steel, "agent-row", &row).as_str().unwrap()
+    );
+    assert!(html
+        .as_str()
+        .contains("<div class=\"agent-meta\">Codex · main</div>"));
+
     for (live, header, id) in [
         (
             json!({"host": " target<& ", "provider": "\u{00a0}", "activity": " now ",
