@@ -89,7 +89,7 @@ pub enum FamilyOwnership {
     /// Enabling it uses the ordinary preset layout.
     Absent,
     /// The slots are an allowlist. Omitted slots stay excluded across moves.
-    /// A cleared secondary retains its bare leader key with empty modifiers.
+    /// A cleared modifier selection retains its bare leader key with empty modifiers.
     /// Only Unlock First activates ordinary secondary slots with bare keys.
     Selected {
         leader: Option<KeyWithModifier>,
@@ -363,7 +363,7 @@ impl RebindDraft {
                 .primary
                 .leader()
                 .map_or(BareKey::Char('g'), |key| key.bare_key);
-            let leader = chord(bare, (!primary.is_empty()).then_some(primary));
+            let leader = chord(bare, Some(primary));
             // Include Select in a new preset layout only when secondary is known empty.
             let exclude_select = matches!(ownership.secondary, FamilyOwnership::Unknown)
                 || self.secondary().is_some_and(|mods| !mods.is_empty());
@@ -400,7 +400,7 @@ impl RebindDraft {
             .keys_to_rebind
             .iter()
             .find_map(|(mode, key, actions)| {
-                (*mode != Locked && resulting_mode(*mode, actions) == Locked).then_some(key)
+                (*mode != Locked && requests_locked(actions)).then_some(key)
             });
         if let Some(key) = removed_exit.or(added_entry) {
             changes.check_locked_exit(snapshot.live, snapshot.session_name.as_ref(), key)?;
@@ -423,29 +423,35 @@ impl RebindDraft {
         let key = match field {
             ModifierField::Primary if base == Locked => None,
             ModifierField::Primary => snapshot.ownership.primary.leader(),
-            ModifierField::Secondary => snapshot
-                .ownership
-                .secondary
-                .leader()
-                .filter(|key| base == Locked || !key.key_modifiers.is_empty()),
+            ModifierField::Secondary => snapshot.ownership.secondary.leader(),
         };
-        key.map(|key| &key.key_modifiers)
+        key.filter(|key| base == Locked || !key.key_modifiers.is_empty())
+            .map(|key| &key.key_modifiers)
     }
 
     fn clear_matching_choices(&mut self) {
-        let matches = |pending: &Modifiers, current: Option<&Modifiers>| {
-            current.map_or_else(|| pending.is_empty(), |current| pending == current)
+        let matches = |draft: &Self, pending: &Modifiers, field| {
+            let ownership = draft.snapshot.as_ref().map(|snapshot| match field {
+                ModifierField::Primary => &snapshot.ownership.primary,
+                ModifierField::Secondary => &snapshot.ownership.secondary,
+            });
+            !matches!(ownership, Some(FamilyOwnership::Unknown))
+                && draft
+                    .current_modifiers(field)
+                    .map_or_else(|| pending.is_empty(), |current| pending == current)
         };
         if self
             .primary
             .as_ref()
-            .is_some_and(|pending| matches(pending, self.current_modifiers(ModifierField::Primary)))
+            .is_some_and(|pending| matches(self, pending, ModifierField::Primary))
         {
             self.primary = None;
         }
-        if self.secondary.as_ref().is_some_and(|pending| {
-            matches(pending, self.current_modifiers(ModifierField::Secondary))
-        }) {
+        if self
+            .secondary
+            .as_ref()
+            .is_some_and(|pending| matches(self, pending, ModifierField::Secondary))
+        {
             self.secondary = None;
         }
         if self.unlock.as_ref().is_some_and(|pending| {
@@ -575,7 +581,7 @@ impl Family {
     fn key(self, leader: Option<&KeyWithModifier>, key: ManagedKey) -> Option<KeyWithModifier> {
         let leader = leader?;
         if leader.key_modifiers.is_empty()
-            && matches!(self, Self::Secondary(base) if base != Locked)
+            && !matches!(self, Self::Unlock | Self::Secondary(Locked))
         {
             return None;
         }
@@ -685,10 +691,10 @@ impl Family {
             }
         }
         if matches!(self, Self::Primary | Self::Unlock)
-            && let Some(key) = old.filter(|key| plain_exit(key))
+            && let Some(key) = self.key(old, Leader).filter(plain_exit)
         {
             return Err(binding_conflict(
-                (Locked, key.clone()),
+                (Locked, key),
                 BindingConflict::ProtectedExit,
             ));
         }
@@ -844,26 +850,11 @@ impl<'a> Changes<'a> {
                     .map(|((mode, _), action)| (*mode, std::slice::from_ref(action))),
             );
         for (mode, actions) in final_bindings {
-            let after = resulting_mode(mode, actions);
-            locked_reachable |= mode != Locked && after == Locked;
-            let mut may_hold_palette_input = false;
-            has_exit |= mode == Locked
-                && after != Locked
-                && !actions.iter().any(|action| match action {
-                    Action::ToggleCommandPalette | Action::OpenAgents => {
-                        may_hold_palette_input = true;
-                        false
-                    },
-                    // The palette can suppress mode switches later in the batch.
-                    Action::SwitchToMode { .. } | Action::SwitchModeForAllClients { .. } => {
-                        may_hold_palette_input
-                    },
-                    Action::Detach => true,
-                    // The router skips a switch to the current session.
-                    Action::SwitchSession { name, .. } => Some(name) != session_name,
-                    Action::SkipConfirm { action } => **action == Action::Quit,
-                    _ => false,
-                });
+            if mode == Locked {
+                has_exit |= has_attached_exit(actions, session_name);
+            } else {
+                locked_reachable |= requests_locked(actions);
+            }
         }
         if locked_reachable && !has_exit {
             return Err(binding_conflict(
@@ -875,16 +866,48 @@ impl<'a> Changes<'a> {
     }
 }
 
-fn resulting_mode(mode: InputMode, actions: &[Action]) -> InputMode {
+fn requested_mode(action: &Action) -> Option<InputMode> {
+    match action {
+        Action::SwitchToMode { input_mode } | Action::SwitchModeForAllClients { input_mode } => {
+            Some(*input_mode)
+        },
+        _ => None,
+    }
+}
+
+fn requests_locked(actions: &[Action]) -> bool {
     actions
         .iter()
-        .rev()
-        .find_map(|action| match action {
-            Action::SwitchToMode { input_mode }
-            | Action::SwitchModeForAllClients { input_mode } => Some(*input_mode),
-            _ => None,
-        })
-        .unwrap_or(mode)
+        .any(|action| requested_mode(action) == Some(Locked))
+}
+
+fn has_attached_exit(actions: &[Action], session_name: Option<&SessionName>) -> bool {
+    let mut mode = Locked;
+    let mut may_hold_palette_input = false;
+    for action in actions {
+        match action {
+            Action::ToggleCommandPalette | Action::OpenAgents => {
+                // Dismissal can restore the mode in effect when the palette opened.
+                if mode == Locked {
+                    return false;
+                }
+                may_hold_palette_input = true;
+            },
+            Action::Detach => return false,
+            Action::SwitchSession { name, .. } if Some(name) != session_name => return false,
+            Action::SkipConfirm { action } if **action == Action::Quit => return false,
+            _ => {
+                if let Some(requested) = requested_mode(action) {
+                    // A later Locked request can take effect if the palette did not open.
+                    if may_hold_palette_input && requested == Locked {
+                        return false;
+                    }
+                    mode = requested;
+                }
+            },
+        }
+    }
+    mode != Locked
 }
 
 fn binding_conflict((mode, key): Slot, reason: BindingConflict) -> Conflict {
