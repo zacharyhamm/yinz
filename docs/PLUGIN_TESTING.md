@@ -65,7 +65,8 @@ Builtin names take precedence, followed by existing Scheme entries such as
 `demo.scm`, then `demo/plugin.kdl`. Explicit Scheme filenames keep their usual
 selection rules. For a manifest, `all` runs integration tests only. Unit tests
 are Steel-only. Use your runner's native test tools for units. Rust plugins
-can use `yinz_plugin_sdk::testing::Harness`. Yinz never invokes native tests.
+can use `yinz_plugin_sdk::testing::Harness`. See [the SDK test setup](PLUGIN_SDK.md#test-without-a-session)
+for the `test-support` dev-dependency. Yinz never invokes native tests.
 
 A directory always selects recursively. For example, both commands below
 include a nested `other.test.scm` even when `demo/plugin.kdl` exists.

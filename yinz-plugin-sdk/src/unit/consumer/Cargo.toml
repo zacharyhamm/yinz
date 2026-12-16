@@ -8,6 +8,9 @@ edition = "2024"
 [dependencies]
 yinz-plugin-sdk = { path = "../../.." }
 
+[dev-dependencies]
+yinz-plugin-sdk = { path = "../../..", features = ["test-support"] }
+
 [features]
 ui = ["yinz-plugin-sdk/ui"]
 markdown = ["yinz-plugin-sdk/markdown"]

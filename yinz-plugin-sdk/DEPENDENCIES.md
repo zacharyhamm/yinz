@@ -26,13 +26,18 @@ cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer
 env CARGO_NET_OFFLINE=true cargo x test -p yinz-plugin-sdk
 env CARGO_NET_OFFLINE=true cargo x test -- -p yinz-plugin-sdk --no-default-features --features ui --no-tests fail -E 'test(sdk_ui_)'
 env CARGO_NET_OFFLINE=true cargo x test -- -p yinz-plugin-sdk --no-default-features --features markdown --no-tests fail -E 'test(sdk_markdown_)'
+env RUSTDOCFLAGS=-Drustdoc::broken_intra_doc_links cargo doc --locked --offline -p yinz-plugin-sdk --lib --no-deps
+cargo test --locked --offline --doc -p yinz-plugin-sdk --no-default-features --features ui
+cargo test --locked --offline --doc -p yinz-plugin-sdk --features ui,test-support
 cargo test --locked --offline --doc -p yinz-plugin-sdk --no-default-features --features markdown
 ```
 
 The package-only test command runs the unit tests and then
-`cargo test --doc -p yinz-plugin-sdk`. Look for the compiled `src/lib.rs`
-main and the executed `src/testing.rs` harness example. A name filter
-skips the doc phase.
+`cargo test --doc -p yinz-plugin-sdk`. A name filter skips the doc phase.
+Default and UI-only library builds omit the testing module. The default
+rustdoc pass checks links, the UI-only doctest compiles the guest example,
+and the `ui,test-support` pass executes the `src/testing.rs` and UI Harness
+examples.
 
 The separate consumer builds check the default Hello and palette plugins, the UI-only
 public API and the Markdown API with its implied UI feature. Each uses

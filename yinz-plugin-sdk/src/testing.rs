@@ -91,7 +91,9 @@
 
 use crate::{
     capture::Buffer,
+    deferred::KEY,
     dispatch::Driver,
+    json,
     palette::{self, Context, Scope, Values},
     protocol,
     v1::{
@@ -99,10 +101,10 @@ use crate::{
         RunnerMessage, CODEC,
     },
     wire::Transport,
-    Actor, CommandType, Error, Event, Json, Plugin, PluginCommand, TypedReply,
+    Actor, CommandType, Error, Event, Json, PipeMessage, Plugin, PluginCommand, TypedReply,
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io::{self, Read, Write},
 };
 
@@ -211,6 +213,40 @@ impl<P: Plugin> Harness<P> {
         self.driver.wire.io.script.push_back((expected, Ok(reply)));
         Ok(())
     }
+
+    /// Expect a deferred RunCommand with ordinary arguments and context.
+    /// Adds the SDK's reserved context and scripts a unit acknowledgement.
+    /// An invalid command, reserved context key or zero serial leaves the script unchanged.
+    ///
+    /// A fresh harness starts at serial 1. Each SDK task reservation advances
+    /// the serial, including other kinds of tasks and attempts that reserve
+    /// before a host acknowledgement fails. This helper only queues a reply.
+    ///
+    /// For two command waits on a fresh parent, first expect a unit reply to
+    /// Subscribe(RunCommandResult) if membership is unconfirmed. Then expect
+    /// the two commands with serials 1 and 2. After each run, echo its full
+    /// context from [Recorded::decoded] in the corresponding result event.
+    /// Script any Unsubscribe separately when the last interest is released.
+    pub fn expect_run_command(
+        &mut self,
+        mut command: PluginCommand,
+        task_serial: u64,
+    ) -> Result<(), Error> {
+        let PluginCommand::RunCommand(argv, _, _, context, ..) = &mut command else {
+            return Err(Error::local("expected RunCommand"));
+        };
+        if argv.is_empty() {
+            return Err(Error::local("empty RunCommand argv"));
+        }
+        if context.contains_key(KEY) {
+            return Err(Error::local("reserved request context"));
+        }
+        if task_serial == 0 {
+            return Err(Error::local("expected a positive task serial"));
+        }
+        context.insert(KEY.into(), self.driver.tasks.token(task_serial));
+        self.expect(command, TypedReply::Unit(()))
+    }
     /// Match exact command JSON, including array order, and return a bare
     /// success or host diagnostic.
     pub fn expect_raw(&mut self, command: Json, reply: Result<Json, String>) {
@@ -249,13 +285,7 @@ impl<P: Plugin> Harness<P> {
 
     /// Run the plugin's registration hook and return the acknowledged registration.
     pub fn register_provider(&mut self, actor: Actor, id: &str) -> Result<String, Error> {
-        let terminal = self.call(
-            Some(actor),
-            Operation::Load(v1::Load {
-                configuration: crate::json!({}),
-                initial_render: false,
-            }),
-        )?;
+        let terminal = self.load(actor, BTreeMap::new(), false)?;
         terminal.value.map_err(|e| Error::local(format!("{e:?}")))?;
         self.driver
             .tasks
@@ -370,11 +400,40 @@ impl<P: Plugin> Harness<P> {
         )
     }
 
+    /// Load with an explicit configuration and initial redraw request.
+    /// Check [Finished::value] or [Self::verify] for hook success.
+    pub fn load(
+        &mut self,
+        actor: Actor,
+        configuration: BTreeMap<String, String>,
+        initial_render: bool,
+    ) -> Result<Finished, Error> {
+        self.call(
+            Some(actor),
+            Operation::Load(v1::Load {
+                configuration: json!(configuration),
+                initial_render,
+            }),
+        )
+    }
+
     /// Deliver a typed event. `Ok` means the exchange completed. Check
     /// [Finished::value] or call [Self::verify] to catch a failed update.
     pub fn update(&mut self, actor: Actor, event: Event) -> Result<Finished, Error> {
         let event = protocol::encode_event(&event).map_err(Error::local)?;
         self.call(Some(actor), Operation::Update(v1::Event { event }))
+    }
+
+    /// Deliver a typed pipe message. Check [Finished::value] or [Self::verify]
+    /// for hook success.
+    pub fn pipe(&mut self, actor: Actor, message: PipeMessage) -> Result<Finished, Error> {
+        let message = json!(message);
+        self.call(Some(actor), Operation::Pipe(v1::Delivery { message }))
+    }
+
+    /// Deliver a render request. Read the frame or hook error in [Finished::value].
+    pub fn render(&mut self, actor: Actor, rows: usize, columns: usize) -> Result<Finished, Error> {
+        self.call(Some(actor), Operation::Render(v1::Render { rows, columns }))
     }
 
     /// Start a new group with this operation. `Ok` means the exchange completed.

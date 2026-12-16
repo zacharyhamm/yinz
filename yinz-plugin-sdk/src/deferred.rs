@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const KEY: &str = "yinz.sdk.request";
+pub(crate) const KEY: &str = "yinz.sdk.request";
 const PREFIX: &str = "yinz.sdk:";
 const MAX_READY: usize = 4096;
 
@@ -118,6 +118,7 @@ pub(crate) struct Tasks {
     parent: bool,
     interests: HashMap<EventType, Interest>,
     cancel_picks: Vec<(Actor, String)>,
+    #[cfg(any(test, feature = "test-support"))]
     clock: Option<Instant>,
     frames: BTreeMap<Key, History>,
     publishing: Option<Key>,
@@ -142,6 +143,7 @@ impl Tasks {
             deadlines: BTreeSet::new(),
             interests: HashMap::new(),
             cancel_picks: vec![],
+            #[cfg(any(test, feature = "test-support"))]
             clock: None,
             frames: BTreeMap::new(),
             publishing: None,
@@ -178,7 +180,7 @@ impl Tasks {
         }
         Ok(id.serial)
     }
-    fn token(&self, serial: u64) -> String {
+    pub(crate) fn token(&self, serial: u64) -> String {
         format!("{}{serial}", self.prefix)
     }
     fn lookup(&self, token: &str, wait: Wait) -> Option<u64> {
@@ -691,11 +693,17 @@ fn seconds(duration: Duration) -> Result<FractionalSeconds, Error> {
 
 impl Tasks {
     fn now(&self) -> Instant {
-        self.clock.unwrap_or_else(Instant::now)
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(clock) = self.clock {
+            return clock;
+        }
+        Instant::now()
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn freeze(&mut self) {
         self.clock = Some(Instant::now());
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn advance(&mut self, by: Duration) -> Result<(), Error> {
         self.clock = Some(
             self.now()

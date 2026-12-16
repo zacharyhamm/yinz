@@ -1,0 +1,18 @@
+{
+  "capture": "yinz-plugin-host/src/unit/plugin_tests/fixtures/reference/deno/agent_policy_deno_steel_runtime_parity.agent-policy.0.json.gz",
+  "capture_sha256": "7a04f79707814ca57ad66bae8d98fdf93085d2e2efbe11199bccc909ea2578fe",
+  "source_sha256": "2f2dff68265a7b1e07c142e4aca28fc8c3578680be66cb5ee94c0b33fdfb355f",
+  "mapping": [
+    "Zero-based steps 0\u20134. Commands and acting client IDs come from result.commands; Subscribe and Notify get unit acknowledgements.",
+    "Update booleans map to redraw flags. Hook diagnostics keep their point and parsed legacy JSON payload in order, with display bytes checked separately.",
+    "Add agent.state=Waiting to waiting event inputs for the current typed HookPayload; compare the diagnostic projection using the captured fields.",
+    "The empty legacy render in step 4 maps to pre-load Describe returning false and no render capability."
+  ],
+  "steps": [
+    {"step": 0, "input": {"load": {}}, "result": null, "commands": [[{"Subscribe": ["Hook"]}, 1]], "diagnostics": []},
+    {"step": 1, "input": {"update": {"Hook": {"point": "session_start", "payload": {"session_name": "test", "client_id": 1}}}}, "result": false, "commands": [], "diagnostics": [["session_start", {"session_name": "test", "client_id": 1}]]},
+    {"step": 2, "input": {"update": {"Hook": {"point": "agent_waiting", "payload": {"pane_id": 7, "agent": {"kind": "codex", "detail": "needs an answer"}}}}}, "result": false, "commands": [[{"Notify": ["codex in pane 7: needs an answer", {"Terminal": 7}, null]}, 1]], "diagnostics": [["agent_waiting", {"pane_id": 7, "agent": {"kind": "codex", "detail": "needs an answer"}}]]},
+    {"step": 3, "input": {"update": {"Hook": {"point": "agent_waiting", "payload": {"pane_id": 9, "agent": {"kind": "", "detail": ""}}}}}, "result": false, "commands": [[{"Notify": ["agent in pane 9: is waiting for you", {"Terminal": 9}, null]}, 1]], "diagnostics": [["agent_waiting", {"pane_id": 9, "agent": {"kind": "", "detail": ""}}]]},
+    {"step": 4, "input": {"render": [1, 80]}, "result": "", "commands": [], "diagnostics": []}
+  ]
+}

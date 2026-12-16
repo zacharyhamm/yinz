@@ -1,5 +1,6 @@
 use crate::{
     testing::{parent, Harness},
+    types::data::PipeSource,
     v1::{Entry, Finished, Group, Operation as Op, Port, Value},
     *,
 };
@@ -126,35 +127,48 @@ impl Plugin for Guest {
 
 #[test]
 fn sdk_every_hook_and_flags() {
+    fn turns(test: &mut Harness<impl Plugin>, actor: Actor) -> [Finished; 9] {
+        let scope = Some(actor.clone());
+        let message = PipeMessage::new(PipeSource::Keybind, "hello", &None, &None, false);
+        [
+            test.load(actor.clone(), configuration(), false).unwrap(),
+            test.update(actor.clone(), Event::InputReceived).unwrap(),
+            test.pipe(actor.clone(), message).unwrap(),
+            test.call(scope.clone(), palette()).unwrap(),
+            test.call(scope.clone(), web()).unwrap(),
+            test.render(actor.clone(), 1, 2).unwrap(),
+            test.call(
+                scope.clone(),
+                permission("x", Ok(PermissionStatus::Granted)),
+            )
+            .unwrap(),
+            test.call(None, retire(actor)).unwrap(),
+            test.call(scope, Op::Unload).unwrap(),
+        ]
+    }
+
     let mut t = Harness::start(Guest::default(), parent()).unwrap();
     let mut defaults = Harness::start(Empty, parent()).unwrap();
-    let a = Some(actor(1));
-    let update = Op::Update(v1::Event {
-        event: json!("InputReceived"),
-    });
-    for (op, name, dirty) in [
-        (load(false), "load", false),
-        (update, "update", true),
-        (pipe(), "pipe", true),
-        (palette(), "palette", true),
-        (web(), "web", true),
-        (render(), "render", false),
-        (
-            permission("x", Ok(PermissionStatus::Granted)),
-            "permission",
-            false,
-        ),
-        (retire(actor(1)), "retire", false),
-        (Op::Unload, "unload", false),
-    ] {
-        let scope = if name == "retire" { None } else { a.clone() };
-        let d = defaults.call(scope.clone(), op.clone()).unwrap();
+    let expected = [
+        ("load", false),
+        ("update", true),
+        ("pipe", true),
+        ("palette", true),
+        ("web", true),
+        ("render", false),
+        ("permission", false),
+        ("retire", false),
+        ("unload", false),
+    ];
+    for (((name, dirty), d), f) in expected
+        .into_iter()
+        .zip(turns(&mut defaults, actor(1)))
+        .zip(turns(&mut t, actor(1)))
+    {
         assert!(d.loaded && !d.render_requested);
-        let f = t.call(scope, op).unwrap();
         assert!(f.loaded);
-        assert_eq!(f.render_requested, dirty);
+        assert_eq!(f.render_requested, dirty, "{name}");
         ports(&f, "", "");
-        assert_eq!(t.plugin().calls.last(), Some(&(name, actor(1))));
         if name == "render" {
             assert_eq!(d.value, Ok(Value::Frame(String::new())));
             assert_eq!(f.value, Ok(Value::Frame("contents".into())));
@@ -163,6 +177,11 @@ fn sdk_every_hook_and_flags() {
             assert_eq!(f.value, Ok(Value::Unit));
         }
     }
+    assert_eq!(t.plugin().calls, expected.map(|(name, _)| (name, actor(1))));
+}
+
+fn configuration() -> BTreeMap<String, String> {
+    BTreeMap::from([("option".into(), "test".into())])
 }
 
 #[test]
@@ -171,10 +190,12 @@ fn sdk_initial_tick_once() {
         let mut t = Harness::start(Empty, parent()).unwrap();
         let a = Some(actor(0));
         assert_eq!(
-            t.call(a.clone(), load(dirty)).unwrap().render_requested,
+            t.load(actor(0), configuration(), dirty)
+                .unwrap()
+                .render_requested,
             dirty
         );
-        error(t.call(a.clone(), load(true)).unwrap());
+        error(t.load(actor(0), configuration(), true).unwrap());
         assert!(!t.call(a.clone(), render()).unwrap().render_requested);
         for expected in [dirty, false, false] {
             let f = t.call(a.clone(), Op::Tick).unwrap();
@@ -190,13 +211,16 @@ fn sdk_initial_tick_once() {
         }
     }
     let mut t = Harness::start(Headless, parent()).unwrap();
-    let reason = error(t.call(Some(actor(1)), load(true)).unwrap());
+    let reason = error(t.load(actor(1), configuration(), true).unwrap());
     for s in ["plugin 1", "yinz-plugin-sdk", "render"] {
         assert!(reason.contains(s))
     }
-    for op in [load(false), Op::Tick] {
-        assert!(t.call(Some(actor(2)), op).unwrap().render_requested);
-    }
+    assert!(
+        t.load(actor(2), configuration(), false)
+            .unwrap()
+            .render_requested
+    );
+    assert!(t.call(Some(actor(2)), Op::Tick).unwrap().render_requested);
 }
 
 #[test]

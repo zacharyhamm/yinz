@@ -12,14 +12,15 @@
 //! each PNG and its virtual placement once per attachment, including on
 //! reconnect. Position and emit [image_row] placeholders on every frame.
 //!
-//! This example uses one draft and runs without a session.
+//! This example uses one draft. Enable `test-support` to run its Harness
+//! assertions without a session.
 //!
 //! ```
 //! use std::collections::BTreeMap;
 //! use yinz_plugin_sdk::{
-//!     testing::{Harness, parent}, types::data::{BareKey, EventType, KeyWithModifier},
+//!     types::data::EventType,
 //!     ui::{Form, TextInput, finish_frame, form_event},
-//!     Actor, Capabilities, Event, Host, Plugin, PluginCommand, TypedReply, json, v1,
+//!     Capabilities, Event, Host, Plugin, PluginCommand,
 //! };
 //!
 //! struct Editor(Form);
@@ -51,18 +52,23 @@
 //! }
 //!
 //! let plugin = Editor(Form::new().field("name", "Name", TextInput::empty()));
-//! let mut test = Harness::start(plugin, parent())?;
-//! let actor = Actor { id: 1, generation: None };
-//! test.expect(subscribe(), TypedReply::Unit(()))?;
-//! test.call(Some(actor.clone()), v1::Operation::Load(v1::Load {
-//!     configuration: json!({}), initial_render: false,
-//! }))?;
-//! let enter = Event::Key(KeyWithModifier::new(BareKey::Enter));
-//! assert!(test.update(actor.clone(), enter)?.render_requested);
-//! test.expect(PluginCommand::ShowCursor(Some((6, 0))), TypedReply::Unit(()))?;
-//! let turn = test.call(Some(actor), v1::Operation::Render(v1::Render { rows: 2, columns: 30 }))?;
-//! assert!(matches!(turn.value, Ok(v1::Value::Frame(s)) if !s.is_empty()));
-//! test.verify()?;
+//! #[cfg(feature = "test-support")]
+//! {
+//!     use yinz_plugin_sdk::{
+//!         testing::{Harness, parent}, types::data::{BareKey, KeyWithModifier},
+//!         Actor, TypedReply, v1,
+//!     };
+//!     let mut test = Harness::start(plugin, parent())?;
+//!     let actor = Actor { id: 1, generation: None };
+//!     test.expect(subscribe(), TypedReply::Unit(()))?;
+//!     assert!(test.load(actor.clone(), BTreeMap::new(), false)?.loaded);
+//!     let enter = Event::Key(KeyWithModifier::new(BareKey::Enter));
+//!     assert!(test.update(actor.clone(), enter)?.render_requested);
+//!     test.expect(PluginCommand::ShowCursor(Some((6, 0))), TypedReply::Unit(()))?;
+//!     let turn = test.render(actor, 2, 30)?;
+//!     assert!(matches!(turn.value, Ok(v1::Value::Frame(s)) if !s.is_empty()));
+//!     test.verify()?;
+//! }
 //! # Ok::<(), yinz_plugin_sdk::Error>(())
 //! ```
 

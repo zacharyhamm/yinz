@@ -165,7 +165,8 @@
 //! The host schedules no picker deadline. Cancel explicitly if needed.
 //! Timer events have no identity. The SDK uses monotonic deadlines and
 //! retains confirmed sleeps through early hints, arming the earliest
-//! uncovered head. Test with [testing::Harness::advance] and a Timer event.
+//! uncovered head. With `test-support`, test with `testing::Harness::advance`
+//! and a Timer event.
 //!
 //! # Named workers
 //!
@@ -269,7 +270,8 @@
 //! host keeps the connection. No report is guaranteed after disposal.
 //! A hook or callback panic (with unwinding enabled) or failed capture
 //! prevents further guest entry. Transport failures end the exchange.
-//! The supervisor handles aborts and hangs. See [testing] for session-free tests.
+//! The supervisor handles aborts and hangs. Enable `test-support` for
+//! session-free tests with `testing::Harness`.
 
 mod capture;
 mod deferred;
@@ -279,6 +281,7 @@ pub mod palette;
 mod plugin;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod stdio;
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 #[cfg(feature = "ui")]
 pub mod ui;

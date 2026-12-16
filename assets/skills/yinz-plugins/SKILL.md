@@ -26,8 +26,9 @@ Use trusted programs only. Set `runner` to `exec` with a command or a
 configured name with an entrypoint. Declare `pane` for a visible plugin
 and grant only required permissions. Grants are fixed without a prompt.
 Edit directly and use the language's own unit tests. For Rust start with
-`testing::Harness` without a session, then build and stage the clock as
-shown in guide. Static checks run no build. Probe only a built runner
+`testing::Harness` without a session. See **Test without a session** in
+`yinz plugins docs sdk` for the `test-support` dev-dependency. Then build and
+stage the clock as shown in guide. Static checks run no build. Probe only a built runner
 supporting `describe`. If multiple configurations share a URL, use the
 exact configuration for start and stop. Before stopping by ID, confirm
 that the ID returned by `start` matches the intended location and

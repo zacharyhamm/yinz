@@ -10,3 +10,6 @@ workspace = true
 
 [dependencies]
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false }
+
+[dev-dependencies]
+yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["test-support"] }

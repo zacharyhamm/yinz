@@ -1,0 +1,28 @@
+{
+  "capture": "yinz-plugin-host/src/unit/plugin_tests/fixtures/reference/wasm/shared_test_actual_wasm_steel_acting_clients_render_sweeps_and_actions.shared-test.0.json.gz",
+  "capture_sha256": "d469ad2c299f6f2ca294283f17346836ad08fa5fc044ee7f11fb84b02e743354",
+  "source_sha256": "31f5b1bd632839a9fac7759008a2a3ca82e0510612e86aeefdacb4a4bd0a2d9d",
+  "mapping": [
+    "Zero-based steps 0\u20135. Client 1 comes from the reference scenario and GetPluginIds.",
+    "Load maps to a unit turn without initial redraw; update booleans map to redraw flags; render strings preserve ANSI and whitespace.",
+    "Commands stay ordered per turn; subscription lists are compared by membership. Legacy absent replies map to unit only for the recorded Subscribe, RequestPluginPermissions, RenamePluginPane and SwitchToMode.",
+    "The permission acknowledgement gives no grant. Repeated identical GetPluginIds replies are stored once. The legacy slice has no diagnostic or display output."
+  ],
+  "plugin_ids": {
+    "plugin_id": 42,
+    "yinz_pid": 0,
+    "initial_cwd": "",
+    "client_id": 1,
+    "hostname": "",
+    "host_id": "",
+    "max_session_name_bytes": null
+  },
+  "steps": [
+    {"step": 0, "input": ["load"], "result": null, "commands": [[{"Subscribe": ["Key"]}, 1], [{"RequestPluginPermissions": ["ChangeApplicationState"]}, 1], ["GetPluginIds", 1], [{"RenamePluginPane": [42, "shared-test"]}, 1]]},
+    {"step": 1, "input": ["render", 10, 120], "result": "\u001b[1mshared-test\u001b[0m   plugin_id=42\nyou are client 1\towner: 1\trendered for: [ClientId(1)]\nyour presses: 0\ttotal: 0\tlast presser: -\nper client: \n[m] locked mode   [f] floating pane   [Esc] close\n", "commands": [["GetPluginIds", 1]]},
+    {"step": 2, "input": ["update", {"Key": {"bare_key": {"Char": "x"}, "key_modifiers": []}}], "result": true, "commands": [["GetPluginIds", 1]]},
+    {"step": 3, "input": ["render", 10, 120], "result": "\u001b[1mshared-test\u001b[0m   plugin_id=42\nyou are client 1\towner: 1\trendered for: [ClientId(1)]\nyour presses: 1\ttotal: 1\tlast presser: 1\nper client: 1 -> 1\n[m] locked mode   [f] floating pane   [Esc] close\n", "commands": [["GetPluginIds", 1]]},
+    {"step": 4, "input": ["update", {"Key": {"bare_key": {"Char": "m"}, "key_modifiers": []}}], "result": true, "commands": [["GetPluginIds", 1], [{"SwitchToMode": "Locked"}, 1]]},
+    {"step": 5, "input": ["render", 10, 120], "result": "\u001b[1mshared-test\u001b[0m   plugin_id=42\nyou are client 1\towner: 1\trendered for: [ClientId(1)]\nyour presses: 2\ttotal: 2\tlast presser: 1\nper client: 1 -> 2\n[m] locked mode   [f] floating pane   [Esc] close\n", "commands": [["GetPluginIds", 1]]}
+  ]
+}

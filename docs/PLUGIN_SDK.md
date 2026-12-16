@@ -227,6 +227,17 @@ pending work except an open picker. Save its selection for a fresh render.
 Use `cargo test` in a standalone package. This test needs no installed
 runner, terminal or Yinz server.
 
+On SDK revisions with a feature-gated Harness, add the same SDK source to
+`[dev-dependencies]` with `features = ["test-support"]`. This example uses a local checkout.
+
+```toml
+[dev-dependencies]
+yinz-plugin-sdk = { path = "../yinz/yinz-plugin-sdk", features = ["test-support"] }
+```
+
+For a Git dependency, use the same Git URL and revision as your normal
+dependency. The historical revision above exports the Harness by default.
+
 ```rust
 #[test]
 fn delivers_input() -> Result<(), yinz_plugin_sdk::Error> {
