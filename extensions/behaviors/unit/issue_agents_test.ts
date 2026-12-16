@@ -4351,6 +4351,44 @@ Deno.test("interrupted restart adoption preserves the newer controller through r
   equal(saved().agent?.session, restart.session);
 });
 
+Deno.test("restart preserves the selected controller when the review task write fails", async () => {
+  const h = harness();
+  h.controls.evidenceForRole = driverEvidence;
+  await h.drive.execute({ agent: options }, h.context);
+  await h.methods.restart_agent.execute({
+    ...options,
+    control: { ...options.control, paneRef: "123456abcdef" },
+    role: "plan",
+    request: "Restart planning",
+    taskId: result(h).assignmentRef!.id,
+  }, h.context);
+  const replacement = taskView(h.resources);
+  const control = {
+    session: options.session,
+    paneId: "terminal_2",
+    paneRef: "abcdef123456",
+  };
+  const calls = h.calls.length;
+  h.controls.failWrite = (spec, _name, value) =>
+    spec === "agent-task" && value.role === "review_plan";
+  await h.drive.execute({ control }, h.context);
+  equal(result(h).decision, "blocked");
+  equal(taskView(h.resources).id, replacement.id);
+  const blocked = DriverSchema.parse(h.resources.get("driver"));
+  assert(blocked.assignmentId !== replacement.id);
+  equal(blocked.control, control);
+  equal(blocked.controlRecoveryId, result(h).recoveryId);
+
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "approve_plan");
+  equal(h.calls.length, calls + 1);
+  equal(h.calls[calls].arguments?.control, control);
+  equal(
+    DriverSchema.parse(h.resources.get("driver")).controlRecoveryId,
+    undefined,
+  );
+});
+
 Deno.test("driver waits on the original acknowledged submission across timeouts and blocks dialogs, uncertain delivery and provider failures", async () => {
   for (
     const scenario of [

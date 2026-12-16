@@ -1248,8 +1248,7 @@ async function drive(
       // Persist the selection before recovery or assignment adoption can be interrupted.
       const controlRecoveryId = recovery?.replacement &&
           (recovery.status === "pending" ||
-            currentTask?.id === recovery.replacement.id) &&
-          (!driver.agent || driver.assignmentId !== recovery.replacement.id)
+            currentTask?.id === recovery.replacement.id)
         ? recovery.id
         : undefined;
       if (
@@ -1366,7 +1365,6 @@ async function drive(
         driver.control = control;
       }
     }
-    delete driver.controlRecoveryId;
     if (!driver.agent && state.workerAgent) {
       const session = control?.session;
       if (!session) {
@@ -1469,6 +1467,15 @@ async function drive(
     while (true) {
       context.signal.throwIfAborted();
       const assignment = await task();
+      // The driver can reserve the next assignment before its task write succeeds.
+      if (
+        driver.controlRecoveryId &&
+        (driver.controlRecoveryId !== recovery?.id ||
+          assignment?.id !== recovery.replacement?.id)
+      ) {
+        delete driver.controlRecoveryId;
+        handles.push(await context.writeResource("driver", "driver", driver));
+      }
       const stall = driver.backgroundStall;
       if (stall) {
         // Re-present the bounded stall only while nothing has observed the child
