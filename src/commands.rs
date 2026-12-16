@@ -2111,7 +2111,7 @@ fn run_plugins(
                 println!("{}", serde_json::json!({"error": format!("{error:#}")}));
             }
             let status = status?;
-            let runtime = inspector.runtime(status.as_ref(), json);
+            let runtime = inspector.runtime(status.as_ref(), json, false);
             let output = plugin_log_output(
                 &name,
                 status.as_ref(),
@@ -2207,37 +2207,46 @@ enum PluginInspector {
         yinz_client::session_target::SessionTarget,
         Option<TerminalId>,
     ),
-    // Take the reason when reporting it so a batch shows the detail once.
-    Unavailable(Option<String>),
+    Unavailable {
+        reason: String,
+        reported: bool,
+    },
 }
 
 impl PluginInspector {
+    fn unavailable(reason: String) -> Self {
+        Self::Unavailable {
+            reason,
+            reported: false,
+        }
+    }
+
     fn select(paths: &yinz_runtime::RuntimePaths, opts: &CliArgs) -> Self {
         let (requested, caller) = match yinz_process::pane_context::target(
             opts.session.clone().map(SessionName::new),
             paths.socket_dir(),
         ) {
             Ok(target) => target,
-            Err(error) => return Self::Unavailable(Some(format!("{error:#}"))),
+            Err(error) => return Self::unavailable(format!("{error:#}")),
         };
         let session = match requested {
             Some(session) => session,
             None => match get_sessions(paths) {
                 Ok(sessions) => match sessions.as_slice() {
                     [(session, _)] => session.clone(),
-                    [] => return Self::Unavailable(Some("no available session".into())),
+                    [] => return Self::unavailable("no available session".into()),
                     _ => {
-                        return Self::Unavailable(Some(
+                        return Self::unavailable(
                             "multiple sessions available; pass --session NAME".into(),
-                        ))
+                        )
                     },
                 },
                 Err(error) => {
-                    return Self::Unavailable(Some(format!(
+                    return Self::unavailable(format!(
                         "could not discover sessions in {}: {}; check YINZ_SOCKET_DIR",
                         paths.socket_dir().display(),
                         std::io::Error::from(error)
-                    )))
+                    ))
                 },
             },
         };
@@ -2271,7 +2280,7 @@ impl PluginInspector {
             Ok(response) => Ok(Some(response)),
             Err(error) if error.is::<PluginRequestRejected>() => Err(error),
             Err(error) => {
-                *self = Self::Unavailable(Some(format!("{error:#}")));
+                *self = Self::unavailable(format!("{error:#}"));
                 Ok(None)
             },
         }
@@ -2281,12 +2290,16 @@ impl PluginInspector {
         &mut self,
         response: Option<&yinz_types::cli::PluginResponse>,
         json: bool,
+        repeat_reason: bool,
     ) -> String {
         let reason = match self {
-            Self::Unavailable(reason) => reason.take(),
-            Self::Selected(..) => None,
+            Self::Unavailable { reason, reported } if repeat_reason || !*reported => {
+                *reported = true;
+                Some(reason.as_str())
+            },
+            _ => None,
         };
-        plugin_log_runtime(response, reason.as_deref(), json)
+        plugin_log_runtime(response, reason, json)
     }
 }
 
@@ -2319,7 +2332,7 @@ fn print_plugin_status(
             }
         },
         status => {
-            let runtime = inspector.runtime(status.as_ref(), false);
+            let runtime = inspector.runtime(status.as_ref(), false, id);
             if id {
                 anyhow::bail!("{name}: {runtime}");
             }

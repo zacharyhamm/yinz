@@ -3781,7 +3781,7 @@ fn plugin_status_pins_session_and_transport_failure() {
     );
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(
-        error.contains("plugin_42: runtime status unknown"),
+        error.contains("plugin_42: runtime status unknown: session disconnected"),
         "{error}"
     );
 }
