@@ -123,7 +123,7 @@ enum LoadFailure {
     /// The plugin failed to load, for every client.
     Plugin,
     /// Only a new client's instance failed: the plugin still runs for the others.
-    Attach,
+    Attach { pane_client: Option<ClientId> },
 }
 
 impl LoadFailure {
@@ -139,9 +139,9 @@ impl LoadFailure {
             Self::Plugin => {
                 handle_plugin_loading_failure(senders, Some(load_id), plugin_id, error, client_id)
             },
-            Self::Attach => {
+            Self::Attach { pane_client } => {
                 log::error!("{:?}", error);
-                finish_failed_attach(senders, load_id, plugin_id);
+                finish_failed_attach(senders, load_id, plugin_id, pane_client);
             },
         }
     }
@@ -1744,7 +1744,10 @@ impl PluginBridge {
         // show it in this client's view alone: the plugin still runs for the clients already
         // attached, and wiping their views would leave them blank until their own instances
         // happened to render again - a state update that changes nothing for them does not.
-        if self.panes.lock().unwrap().surface(plugin_id) != Some(Surface::Headless) {
+        let pane_client = (self.panes.lock().unwrap().surface(plugin_id)
+            != Some(Surface::Headless))
+        .then_some(client_id);
+        if let Some(client_id) = pane_client {
             let loading_indication = LoadingIndication::new(run_plugin.location.to_string());
             self.start_client_plugin_loading_indication(plugin_id, client_id, &loading_indication);
         }
@@ -1777,7 +1780,7 @@ impl PluginBridge {
                         format!("prepare plugin {plugin_id} for new client {client_id}")
                     })
                     .non_fatal();
-                finish_failed_attach(&self.senders, load_id, plugin_id);
+                finish_failed_attach(&self.senders, load_id, plugin_id, pane_client);
                 return;
             },
         };
@@ -1791,7 +1794,7 @@ impl PluginBridge {
                 "attach trace: PluginBridge::add_client client_id={client_id} plugin_id={plugin_id} executor enqueue begin"
             );
         let accepted = loading_context.execute_prepared(
-                plugin_executor, self.senders.clone(), load_id, selection, LoadFailure::Attach,
+                plugin_executor, self.senders.clone(), load_id, selection, LoadFailure::Attach { pane_client },
                 move |loading_context, senders, plugin_map, connected_clients| {
                     let load_started_at = std::time::Instant::now();
                     log::info!(
@@ -1837,15 +1840,19 @@ impl PluginBridge {
                                 "attach trace: plugin executor client_id={client_id} plugin_id={plugin_id} plugin load failed after {:?}",
                                 load_started_at.elapsed()
                             );
-                            if let Some(message) = crate::plugin_loader::report_peer_failure(plugin_id, Some(load_id), client_id, &e)
-                                && let Some(attempt) = attempt
-                            {
-                                let map = plugin_map.lock().unwrap();
-                                if map.load_is_current(plugin_id, &cancel) && !map.has_available_instance(plugin_id) {
+                            let message = crate::plugin_loader::report_peer_failure(plugin_id, Some(load_id), client_id, &e);
+                            let map = plugin_map.lock().unwrap();
+                            if map.load_is_current(plugin_id, &cancel) {
+                                if let (Some(message), Some(attempt)) = (message, attempt)
+                                    && !map.has_available_instance(plugin_id)
+                                {
                                     *attempt.attachment.lock().unwrap() = crate::plugin_loader::AttachmentFailure::Pending(message);
                                 }
+                                finish_failed_attach(
+                                    &senders, load_id, plugin_id,
+                                    pane_client.filter(|_| !client_cancel.load(Ordering::Acquire)),
+                                );
                             }
-                            finish_failed_attach(&senders, load_id, plugin_id);
                         },
                     }
                     cleanup_disconnected_instances(plugin_id, &connected_clients, &plugin_map, senders);
@@ -2071,9 +2078,25 @@ fn report_before_close(plugin: &crate::plugin_map::RunningPlugin, error: &anyhow
     }
 }
 
-/// End a new client's load of a plugin that still runs for the other clients: the loading
-/// animation stops and the cached events replay to the instances that exist.
-fn finish_failed_attach(senders: &ThreadSenders, load_id: u64, plugin_id: PluginId) {
+/// Show the failed attachment in its own pane view and replay events to the surviving instances.
+fn finish_failed_attach(
+    senders: &ThreadSenders,
+    load_id: u64,
+    plugin_id: PluginId,
+    pane_client: Option<ClientId>,
+) {
+    if let Some(client_id) = pane_client {
+        let mut indication = LoadingIndication::new(format!("plugin_{plugin_id}"));
+        indication.indicate_loading_error(format!(
+            "Plugin failed to load for this client\nRetry with yinz plugins reload plugin_{plugin_id}"
+        ));
+        senders
+            .send_to_screen(ScreenInstruction::StartClientPluginLoadingIndication(
+                plugin_id, client_id, indication,
+            ))
+            .context("show plugin attachment failure")
+            .non_fatal();
+    }
     let _ = senders.send_to_background_jobs(BackgroundJob::StopPluginLoadingAnimation(plugin_id));
     let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
         load_id,

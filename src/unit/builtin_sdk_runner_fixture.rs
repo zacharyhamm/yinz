@@ -33,6 +33,11 @@ impl Plugin for Fixture {
                 plugin.generation
             );
             if self.attempt.starts_with("fail-") {
+                if self.attempt == "fail-reload" {
+                    // Hold Load until the live fixture admits its directed pipe.
+                    let gate = std::fs::File::open(control).expect("open SDK fixture gate");
+                    gate.lock_shared().expect("wait for SDK fixture gate");
+                }
                 eprintln!("{identity} pid={}", std::process::id());
                 std::process::exit(73);
             }

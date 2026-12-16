@@ -5,8 +5,8 @@ use std::{
     os::unix::process::CommandExt,
     path::Path,
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex},
 };
+use yinz_test_support::Watched;
 use yinz_types::plugin_data::{DataRows, DataValue, FetchRequest, Mutation, Pred};
 
 fn integer(value: Option<&DataValue>) -> i64 {
@@ -479,13 +479,13 @@ fn underline_metrics_reconfigure_reaches_session_lookup_with_a_fifo_main() {
 struct Session(tempfile::TempDir, String, Option<AttachedClient>);
 const ATTACH_OUTPUT_LIMIT: usize = 32 * 1024;
 
-fn capture_tail(mut reader: impl Read, output: &Mutex<Vec<u8>>) {
+fn capture_tail(mut reader: impl Read, output: &Watched<Vec<u8>>) {
     let mut buffer = [0; 4096];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
-                let mut output = output.lock().unwrap();
+                let mut output = output.lock();
                 let excess = (output.len() + count).saturating_sub(ATTACH_OUTPUT_LIMIT);
                 output.drain(..excess);
                 output.extend_from_slice(&buffer[..count]);
@@ -511,9 +511,9 @@ fn attachment_logs(root: &Path, output: &mut Vec<u8>) {
             use std::io::{Seek, SeekFrom};
             if let Ok(mut file) = std::fs::File::open(&path) {
                 let _ = file.seek(SeekFrom::End(-(ATTACH_OUTPUT_LIMIT as i64)));
-                let tail = Mutex::new(std::mem::take(output));
+                let tail = Watched::new(std::mem::take(output));
                 capture_tail(file, &tail);
-                *output = tail.into_inner().unwrap();
+                *output = std::mem::take(&mut *tail.lock());
             }
         }
     }
@@ -522,7 +522,7 @@ fn attachment_logs(root: &Path, output: &mut Vec<u8>) {
 struct AttachedClient(
     std::process::Child,
     Option<std::thread::JoinHandle<()>>,
-    Arc<Mutex<Vec<u8>>>,
+    Watched<Vec<u8>>,
 );
 impl AttachedClient {
     fn new(dir: &Path) -> Self {
@@ -550,7 +550,7 @@ impl AttachedClient {
             .stderr(slave)
             .spawn()
             .unwrap();
-        let output = Arc::new(Mutex::new(Vec::new()));
+        let output = Watched::default();
         let captured = output.clone();
         let reader = std::thread::spawn(move || {
             capture_tail(std::fs::File::from(pty.master), &captured);
@@ -661,7 +661,7 @@ impl Session {
                     attachment_logs(session.0.path(), &mut logs);
                     panic!(
                         "terminal client failed to attach: {final_status}; observed exit: {status:?}\nterminal output:\n{}\nlist-clients: {}\nstdout: {}\nstderr: {}\nserver logs:\n{}",
-                        String::from_utf8_lossy(&client.2.lock().unwrap()),
+                        String::from_utf8_lossy(&client.2.lock()),
                         response.status,
                         String::from_utf8_lossy(&response.stdout),
                         String::from_utf8_lossy(&response.stderr),
@@ -2255,14 +2255,11 @@ mod agent_theme_launch;
 
 #[test]
 fn attached_client_capture_keeps_only_the_byte_tail() {
-    let output = Mutex::new(Vec::new());
+    let output = Watched::default();
     let mut input = vec![b'x'; ATTACH_OUTPUT_LIMIT + 1024];
     input.extend_from_slice(b"last bytes");
     capture_tail(input.as_slice(), &output);
-    assert_eq!(
-        *output.lock().unwrap(),
-        input[input.len() - ATTACH_OUTPUT_LIMIT..]
-    );
+    assert_eq!(*output.lock(), input[input.len() - ATTACH_OUTPUT_LIMIT..]);
 }
 
 #[test]
@@ -2272,14 +2269,14 @@ fn attached_client_capture_retains_early_exit_output() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let output = Arc::new(Mutex::new(Vec::new()));
+    let output = Watched::default();
     let captured = output.clone();
     let stdout = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || capture_tail(stdout, &captured));
     let mut client = AttachedClient(child, Some(reader), output);
     assert_eq!(client.0.wait().unwrap().code(), Some(23));
     client.1.take().unwrap().join().unwrap();
-    assert_eq!(*client.2.lock().unwrap(), b"attachment failed");
+    assert_eq!(*client.2.lock(), b"attachment failed");
 }
 
 #[path = "terminal_startup_size.rs"]
@@ -3537,6 +3534,11 @@ plugins {{ my-tools location="{}"; }}
 #[test]
 fn builtin_sdk_resolution_live() {
     use std::{collections::BTreeSet, fs, time::Instant};
+    use yinz_ipc::ipc::{ClientToServerMsg, IpcSenderWithContext, ServerToClientMsg};
+    use yinz_types::{
+        cli::{PluginOperation, PluginRequest, PluginState},
+        input::actions::Action,
+    };
 
     const ALIAS: &str = "sdk-pane";
     const URL: &str = "yinz:test-fixture";
@@ -3775,9 +3777,21 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
                     && line.contains("ok=false")
             })
     });
+    let retry_hint = format!("yinz plugins reload {pane}");
+    fourth_client.2.wait_until_described(
+        "the joining client's attachment error and reload hint",
+        yinz_test_support::default_timeout(),
+        |output| {
+            let output = String::from_utf8_lossy(output);
+            (output.contains("Plugin failed to load for this client")
+                && output.contains(&retry_hint))
+            .then_some(())
+        },
+        |output| String::from_utf8_lossy(output).into_owned(),
+    );
+    session.rendered(&pane, "id:");
     drop(fourth_client);
     assert_eq!(clients(3), established);
-    session.rendered(&pane, "id:");
     let pipe = session.run(
         &["pipe", "--plugin", ALIAS, "--name", "probe", "payload"],
         None,
@@ -3785,7 +3799,76 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
     failure(pipe, &format!("selected runner \"{SDK}\""));
     assert_eq!(log(ALIAS)["plugins"][0]["state"], "running");
 
+    let gate = fs::OpenOptions::new().write(true).open(&control).unwrap();
+    gate.lock().unwrap();
     reload(&pane, "fail-reload");
+    let socket = root
+        .join(yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR.as_str())
+        .join("portable-test");
+    let stream = yinz_ipc::consts::ipc_connect(&socket).unwrap();
+    let mut pipe = IpcSenderWithContext::<ClientToServerMsg>::new(stream);
+    let mut replies = pipe.get_receiver::<ServerToClientMsg>().unwrap();
+    let mut receive = || {
+        let deadline = deadline();
+        loop {
+            let (message, _) = replies
+                .recv_server_msg_until(deadline)
+                .msg()
+                .expect("expected a reply on the queued pipe connection");
+            if !matches!(message, ServerToClientMsg::UnblockInputThread) {
+                return message;
+            }
+        }
+    };
+    pipe.send_client_msg(ClientToServerMsg::Action {
+        action: Action::CliPipe {
+            focus_plugin: false,
+            pipe_id: "sdk-replacement".into(),
+            name: Some("probe".into()),
+            payload: Some("payload".into()),
+            plugin: Some(pane.clone()),
+            args: None,
+            configuration: None,
+            floating: None,
+            in_place: None,
+            launch_new: false,
+            skip_cache: false,
+            cwd: None,
+            pane_title: None,
+        },
+        terminal_id: None,
+        client_id: None,
+        is_cli_client: true,
+    })
+    .unwrap();
+    // Inspect goes through the same connection and plugin thread as the pipe. Its reply
+    // confirms the pipe was handled while the replacement was still held in Load.
+    pipe.send_client_msg(ClientToServerMsg::PluginRequest {
+        request_id: "replacement-status".into(),
+        request: PluginRequest {
+            operation: PluginOperation::Inspect,
+            target: Some(pane.clone()),
+            configuration: None,
+            fallback: None,
+            candidates: vec![],
+            caller: None,
+        },
+    })
+    .unwrap();
+    let reply = receive();
+    let ServerToClientMsg::PluginResponse { result, .. } = reply else {
+        panic!("expected status while the pipe is queued, got {reply:?}");
+    };
+    assert_eq!(result.unwrap().plugins[0].state, PluginState::Loading);
+    gate.unlock().unwrap();
+    let reply = receive();
+    let ServerToClientMsg::LogError { lines } = reply else {
+        panic!("expected the queued pipe's terminal error, got {reply:?}");
+    };
+    assert!(
+        lines.join("\n").contains("sdk-load fail-reload"),
+        "{lines:?}"
+    );
     let failed = wait_status(&pane, "failed", &|status, output| {
         status["clients"] == json!([])
             && output.contains(&format!("sdk-load fail-reload {URL} plugin={id}"))
