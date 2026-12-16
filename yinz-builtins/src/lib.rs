@@ -102,39 +102,43 @@ const fn builtin_names() -> [&'static str; BUILTINS.len()] {
     names
 }
 
-pub fn lookup(tag: &str) -> Option<&'static Builtin> {
+pub fn registrations() -> impl Iterator<Item = &'static Builtin> {
     #[cfg(feature = "builtin-sdk-fixture")]
-    {
-        const FIXTURES: &[Builtin] = &[
-            Builtin {
-                tag: "test-fixture",
-                destination: Destination::Sdk,
-                pane: PanePolicy::Always,
+    const FIXTURES: &[Builtin] = &[
+        Builtin {
+            tag: "test-fixture",
+            destination: Destination::Sdk,
+            pane: PanePolicy::Always,
+        },
+        Builtin {
+            tag: "test-fixture-unknown",
+            destination: Destination::Sdk,
+            pane: PanePolicy::Always,
+        },
+        Builtin {
+            tag: "test-fixture-conditional",
+            destination: Destination::Sdk,
+            pane: PanePolicy::Unless {
+                key: "duplicate_focused",
+                value: "true",
             },
-            Builtin {
-                tag: "test-fixture-unknown",
-                destination: Destination::Sdk,
-                pane: PanePolicy::Always,
-            },
-            Builtin {
-                tag: "test-fixture-conditional",
-                destination: Destination::Sdk,
-                pane: PanePolicy::Unless {
-                    key: "duplicate_focused",
-                    value: "true",
-                },
-            },
-        ];
-        if let Some(builtin) = FIXTURES.iter().find(|builtin| builtin.tag == tag) {
-            return Some(builtin);
-        }
-    }
-    BUILTINS.iter().find(|builtin| builtin.tag == tag)
+        },
+    ];
+    #[cfg(not(feature = "builtin-sdk-fixture"))]
+    const FIXTURES: &[Builtin] = &[];
+    BUILTINS.iter().chain(FIXTURES)
+}
+
+pub fn lookup(tag: &str) -> Option<&'static Builtin> {
+    registrations().find(|builtin| builtin.tag == tag)
 }
 
 #[cfg(test)]
 #[path = "unit/harness.rs"]
 mod harness_tests;
+#[cfg(test)]
+#[path = "unit/models.rs"]
+mod model_tests;
 #[cfg(test)]
 #[path = "unit/parity.rs"]
 mod parity;

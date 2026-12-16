@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc},
 };
-use yinz_builtins::{Builtin, Destination};
+use yinz_builtins::{Builtin, Destination, PanePolicy};
 use yinz_config::{
     config::Config,
     plugins::{FileSelection, ManifestSelection, NonManifestFile, PluginConfig},
@@ -234,7 +234,7 @@ impl Targets<'_> {
     pub fn guard_sdk_source(&self, name: &str, operation: &str) -> Result<()> {
         if let Some(tag) = super::builtin_target(name, self.config)?
             && yinz_builtins::lookup(&tag)
-                .is_some_and(|builtin| matches!(builtin.destination, Destination::Sdk { .. }))
+                .is_some_and(|builtin| matches!(builtin.destination, Destination::Sdk))
         {
             anyhow::bail!("cannot {operation} yinz:{tag}: SDK builtin has no Scheme source");
         }
@@ -344,8 +344,15 @@ impl Targets<'_> {
         };
         let mut report = PluginCheckReport::default();
         match builtin.destination {
-            Destination::Sdk { pane } => {
-                report.pane = Some(super::plugin_pane_column(Some(pane)).to_owned());
+            Destination::Sdk => {
+                report.pane = Some(
+                    match builtin.pane {
+                        PanePolicy::None => super::plugin_pane_column(Some(false)),
+                        PanePolicy::Always => super::plugin_pane_column(Some(true)),
+                        PanePolicy::Unless { .. } => "conditional",
+                    }
+                    .to_owned(),
+                );
                 if handshake {
                     report.diagnostics.push("--handshake requires a plugin.kdl manifest; SDK builtins support registration checks".into());
                 } else if crate::builtin_sdk_runner::factory(tag.as_ref()).is_none() {
@@ -399,7 +406,7 @@ fn print_report(
         println!("{report}");
     } else {
         if let Some(builtin) = builtin
-            && matches!(builtin.destination, Destination::Sdk { .. })
+            && matches!(builtin.destination, Destination::Sdk)
         {
             let verdict = if report.diagnostics.is_empty() {
                 " registration verified"

@@ -2190,7 +2190,7 @@ fn builtin_target(target: &str, config: Option<&Config>) -> anyhow::Result<Optio
 fn builtin_runner_kind(builtin: &Builtin) -> &'static str {
     match builtin.destination {
         Destination::Steel => "steel",
-        Destination::Sdk { .. } => "sdk",
+        Destination::Sdk => "sdk",
         Destination::Repl => "repl",
     }
 }
