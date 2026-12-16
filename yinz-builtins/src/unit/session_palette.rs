@@ -566,6 +566,42 @@ fn refreshed_kind_transition_requires_reopening() {
 }
 
 #[test]
+fn running_filter_keeps_shown_session_after_it_becomes_saved() {
+    let mut snapshot = SessionListSnapshot {
+        live_sessions: vec![session("archive", false), session("work", false)],
+        ..Default::default()
+    };
+    let mut inventory = inventory(vec![
+        entry(Destination::CurrentServer, Some("archive"), "Running"),
+        entry(Destination::CurrentServer, Some("work"), "Running"),
+    ]);
+    let mut test = PickerTest::new(Kind::Sessions);
+    let before = test.page("running", observation(&snapshot, Some(&inventory)));
+    assert_eq!(before.len(), 2);
+    assert!(before[0].label.ends_with("archive"));
+
+    snapshot.live_sessions.remove(0);
+    snapshot
+        .resurrectable_sessions
+        .push((SessionName::new("archive"), Duration::ZERO));
+    inventory.entries[0].saved = true;
+    inventory.entries[0].status = "Saved".into();
+    let after = || observation(&snapshot, Some(&inventory));
+    let refreshed = test.page("running", after());
+    let archive = refreshed
+        .iter()
+        .find(|row| row.id == before[0].id)
+        .expect("the highlighted row must survive the status filter");
+    assert!(archive.description.contains("Reopen Switch session"));
+    assert_eq!(test.resolve(archive, after()), Err(CHANGED_KIND.into()));
+    let work = refreshed.iter().find(|row| row.id == before[1].id).unwrap();
+    assert_eq!(
+        test.resolve(work, after()),
+        Ok(candidate(Destination::CurrentServer, "work", false))
+    );
+}
+
+#[test]
 fn decodes_inventory_modes_and_preserves_successful_legacy_and_saved_routes() {
     let snapshot = SessionListSnapshot {
         live_sessions: vec![session("running", false)],

@@ -276,10 +276,22 @@ impl Pickers {
             });
             slot.insert(id);
             let label = single_line(&row.label);
-            let description = single_line(&row.description);
+            let mut description = single_line(&row.description);
+            let mut target = row.target;
+            // Keep a shown row searchable by its old kind after it changes.
+            if let Target::Named { target: named, .. } = &target
+                && named.destination == Destination::CurrentServer
+                && active
+                    .shown_server_kinds
+                    .get(&named.name)
+                    .is_some_and(|&saved| saved != named.saved)
+            {
+                description = format!("{CHANGED_KIND} · {description}");
+                target = Target::Status(CHANGED_KIND.into());
+            }
             let search = format!("{label} {description}").to_lowercase();
             if subsequence(&query_lower, &search) {
-                matches.push((id, label, description, row.target));
+                matches.push((id, label, description, target));
             }
         }
 
@@ -295,18 +307,14 @@ impl Pickers {
             .into_iter()
             .skip(page * PAGE_SIZE)
             .take(PAGE_SIZE)
-            .map(|(id, label, mut description, mut target)| {
-                // Enter can invoke a replacement immediately after refreshing a shown row.
+            .map(|(id, label, description, target)| {
                 if let Target::Named { target: named, .. } = &target
                     && named.destination == Destination::CurrentServer
-                    && *active
+                {
+                    active
                         .shown_server_kinds
                         .entry(named.name.clone())
-                        .or_insert(named.saved)
-                        != named.saved
-                {
-                    description = format!("{CHANGED_KIND} · {description}");
-                    target = Target::Status(CHANGED_KIND.into());
+                        .or_insert(named.saved);
                 }
                 Choice {
                     id: format!("row:{id}"),
