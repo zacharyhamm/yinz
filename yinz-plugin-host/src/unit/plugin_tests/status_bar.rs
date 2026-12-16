@@ -1135,6 +1135,57 @@ fn rust_status_cells_and_hit_regions_match_steel() {
 }
 
 #[test]
+fn rust_classic_fullscreen_keeps_hidden_pane_count_whole() {
+    use yinz_runtime::builtins::status_render::render;
+    use yinz_types::data::PaletteColor::EightBit;
+
+    let tabs = [TabInfo {
+        active: true,
+        is_fullscreen_active: true,
+        panes_to_hide: 12,
+        ..Default::default()
+    }];
+    for (input_mode, rows, locked) in [
+        (InputMode::Normal, 2, ""),
+        (InputMode::Locked, 1, " -- INTERFACE LOCKED -- "),
+    ] {
+        let mut mode = shipped(input_mode);
+        mode.capabilities.arrow_fonts = true;
+        mode.style.colors.text_unselected.base = EightBit(55);
+        mode.style.colors.text_unselected.emphasis_0 = EightBit(66);
+        mode.style.colors.text_unselected.emphasis_2 = EightBit(77);
+        let mut state = status_snapshot(&mode, &tabs);
+        state.classic = true;
+        let count = "\x1b[1;38;5;55m): + \x1b[1;38;5;77m12";
+        let full = format!("{count}\x1b[1;38;5;55m hidden panes");
+        for (width, suffix) in [
+            (18, "\x1b[1;38;5;55m)"),
+            (12, ""),
+            (13, "\x1b[1;38;5;55m)"),
+            (17, "\x1b[1;38;5;55m)"),
+            (19, count),
+            (32, &full),
+            (33, &full),
+        ] {
+            let cols = locked.len() + width;
+            let frame = render(&state, rows, cols);
+            assert_eq!(frame.rows.len(), rows);
+            let (cells, wrapped) = status_row_cells(&mode, &frame.rows[rows - 1], cols);
+            assert!(!wrapped, "{input_mode:?}, {cols} columns");
+            let expected =
+                format!("\x1b[1;38;5;55m{locked} (\x1b[1;38;5;66mFULLSCREEN{suffix}\x1b[0m\x1b[0K");
+            let expected = status_row_cells(&mode, &expected, cols).0;
+            assert!(
+                cells == expected,
+                "{input_mode:?}, {cols} columns: got {:?}, expected {:?}",
+                status_cell_text(&cells),
+                status_cell_text(&expected),
+            );
+        }
+    }
+}
+
+#[test]
 fn rust_classic_floating_guidance_keeps_shortcuts_whole() {
     use yinz_runtime::builtins::status_render::render;
     use yinz_types::{data::PaletteColor::EightBit, geometry::Direction};

@@ -1161,11 +1161,18 @@ impl Bar<'_> {
             return line;
         }
         if tab.is_fullscreen_active {
-            if add("FULLSCREEN", colors.emphasis_0)
-                && add("): + ", base)
-                && add(&tab.panes_to_hide.to_string(), colors.emphasis_2)
-            {
-                add(" hidden panes", base);
+            if !add("FULLSCREEN", colors.emphasis_0) {
+                return line;
+            }
+            let count = tab.panes_to_hide.to_string();
+            let count_prefix = "): + ";
+            if count_prefix.len() + count.len() <= cols - line.cols {
+                line.add(paint(count_prefix, Some(base), None, "1"));
+                line.add(paint(&count, Some(colors.emphasis_2), None, "1"));
+                let suffix = prefix(" hidden panes", cols - line.cols);
+                line.add(paint(suffix, Some(base), None, "1"));
+            } else {
+                line.add(paint(prefix(")", cols - line.cols), Some(base), None, "1"));
             }
         } else if add("FLOATING PANES VISIBLE", colors.emphasis_0) {
             if mode == InputMode::Normal {
