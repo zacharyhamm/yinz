@@ -81,11 +81,11 @@ struct State {
 struct Snapshot {
     _directory: tempfile::TempDir,
     root: PathBuf,
-    unreadable_web_assets: Vec<PathBuf>,
+    web_asset_issues: Vec<(PathBuf, WebAssetIssue)>,
 }
 
 type FileFingerprint = (u64, u64, i64, i64, i64, i64);
-type Fingerprint = Vec<(PathBuf, Option<FileFingerprint>)>;
+type Fingerprint = Vec<(PathBuf, std::result::Result<FileFingerprint, WebAssetIssue>)>;
 
 /// Held for the entire plugin-host lifetime, including worker cleanup.
 pub struct SessionGeneration {
@@ -186,7 +186,7 @@ pub fn source_path(source: &Path) -> Result<PathBuf> {
     Ok(state.snapshot.root.join(relative))
 }
 
-/// Report denied reads from the selected snapshot even if the host can bypass file modes.
+/// Refuse a retained site if the snapshot omitted an entry it needs to serve or validate.
 pub fn check_retained_web_assets(directory: &Path, opened: Option<&File>) -> Result<()> {
     let registry = GENERATIONS
         .lock()
@@ -200,22 +200,18 @@ pub fn check_retained_web_assets(directory: &Path, opened: Option<&File>) -> Res
         let Ok(relative) = directory.strip_prefix(&state.snapshot.root) else {
             continue;
         };
-        let assets = &state.snapshot.unreadable_web_assets;
+        let assets = &state.snapshot.web_asset_issues;
         if assets.is_empty() {
             break;
         }
-        let deny = |path: &Path| {
-            Err(std::io::Error::from(ErrorKind::PermissionDenied))
-                .with_context(|| format!("open asset {}", path.display()))
-        };
         let identity = directory_identity(opened)?;
         let root = opened
             .map(|_| open_root(&state.snapshot.root))
             .transpose()?;
         let depth = relative.components().count();
-        for asset in assets {
+        for (asset, issue) in assets {
             if relative.starts_with(asset) {
-                return deny(asset);
+                return issue.refuse(asset);
             }
             let Some(root) = &root else {
                 continue;
@@ -228,7 +224,7 @@ pub fn check_retained_web_assets(directory: &Path, opened: Option<&File>) -> Res
             if !path.as_os_str().is_empty()
                 && directory_identity(Some(&open_beneath(root, &ancestor)?))? == identity
             {
-                return deny(path);
+                return issue.refuse(path);
             }
         }
         break;
@@ -275,17 +271,42 @@ pub fn web_asset_mime(path: &Path) -> Option<&'static str> {
         _ => return None,
     })
 }
-fn retained_source(path: &Path) -> bool {
+fn scheme_source(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|extension| extension.to_str()),
         Some("scm" | "ss" | "sld")
-    ) || web_asset_mime(path).is_some()
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WebAssetIssue {
+    Open(ErrorKind),
+    InvalidName,
+    SpecialFile,
+    OutsideStatic,
+}
+
+impl WebAssetIssue {
+    fn refuse(self, path: &Path) -> Result<()> {
+        match self {
+            Self::Open(kind) => Err(std::io::Error::from(kind))
+                .with_context(|| format!("open asset {}", path.display())),
+            Self::InvalidName => anyhow::bail!("asset filename must be UTF-8: {}", path.display()),
+            Self::SpecialFile => {
+                anyhow::bail!("asset entry is not a regular file: {}", path.display())
+            },
+            Self::OutsideStatic => anyhow::bail!(
+                "asset {} is outside the retained builtin static directories",
+                path.display()
+            ),
+        }
+    }
 }
 
 enum SourceEntry {
     Directory,
     File(File, fs::Metadata),
-    UnreadableWebAsset,
+    WebAssetIssue(WebAssetIssue),
 }
 
 fn walk_sources(
@@ -313,35 +334,65 @@ fn walk_sources(
         ) & SFlag::S_IFMT;
         let name = Path::new(&name);
         let path = relative.join(name);
-        if kind == SFlag::S_IFDIR {
-            let child = openat(
+        let is_static = path.iter().any(|part| part == "static");
+        let is_directory = kind == SFlag::S_IFDIR;
+        let is_regular = kind == SFlag::S_IFREG;
+        let is_scheme = is_regular && scheme_source(name);
+        let is_web_asset = is_regular && web_asset_mime(name).is_some();
+        let issue = if is_static && name.to_str().is_none() {
+            Some(WebAssetIssue::InvalidName)
+        } else if is_static && !is_directory && !is_regular {
+            Some(WebAssetIssue::SpecialFile)
+        } else if !is_static && is_web_asset {
+            Some(WebAssetIssue::OutsideStatic)
+        } else {
+            None
+        };
+        if let Some(issue) = issue {
+            visit(&path, SourceEntry::WebAssetIssue(issue))?;
+            continue;
+        }
+        if !(is_directory || is_scheme || is_static) {
+            continue;
+        }
+        let input = if is_directory {
+            openat(
                 directory,
                 name,
                 OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                 Mode::empty(),
             )
-            .context("open builtin generation directory")?;
-            walk_sources(&File::from(child), &path, depth + 1, visited, visit)?;
-        } else if kind == SFlag::S_IFREG && retained_source(name) {
-            let input = match open_beneath(directory, name) {
-                Ok(input) => input,
-                Err(error)
-                    if web_asset_mime(name).is_some()
-                        && error
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|error| error.kind() == ErrorKind::PermissionDenied) =>
-                {
-                    visit(&path, SourceEntry::UnreadableWebAsset)?;
-                    continue;
-                },
-                Err(error) => return Err(error),
-            };
-            let metadata = input.metadata().context("inspect opened builtin source")?;
-            anyhow::ensure!(
-                metadata.is_file(),
-                "builtin source changed into a special file"
-            );
-            visit(&path, SourceEntry::File(input, metadata))?;
+            .map(File::from)
+            .map_err(std::io::Error::from)
+            .context("open builtin generation directory")
+        } else {
+            open_beneath(directory, name)
+        };
+        let input = match input {
+            Ok(input) => input,
+            Err(error) if is_static && !is_scheme => {
+                let kind = error
+                    .downcast_ref::<std::io::Error>()
+                    .map_or(ErrorKind::Other, std::io::Error::kind);
+                visit(&path, SourceEntry::WebAssetIssue(WebAssetIssue::Open(kind)))?;
+                continue;
+            },
+            Err(error) => return Err(error),
+        };
+        let metadata = input.metadata().context("inspect opened builtin source")?;
+        if is_directory && metadata.is_dir() {
+            walk_sources(&input, &path, depth + 1, visited, visit)?;
+        } else if !is_directory && metadata.is_file() {
+            if is_scheme || is_web_asset {
+                visit(&path, SourceEntry::File(input, metadata))?;
+            }
+        } else if is_static && !is_scheme {
+            visit(
+                &path,
+                SourceEntry::WebAssetIssue(WebAssetIssue::SpecialFile),
+            )?;
+        } else {
+            anyhow::bail!("builtin source changed type at {}", path.display());
         }
     }
     Ok(())
@@ -352,8 +403,8 @@ fn fingerprint(source: &File) -> Result<Fingerprint> {
     walk_sources(source, Path::new(""), 0, &mut 0, &mut |path, entry| {
         let metadata = match entry {
             SourceEntry::Directory => return Ok(()),
-            SourceEntry::UnreadableWebAsset => None,
-            SourceEntry::File(_, metadata) => Some((
+            SourceEntry::WebAssetIssue(issue) => Err(issue),
+            SourceEntry::File(_, metadata) => Ok((
                 metadata.ino(),
                 metadata.len(),
                 metadata.mtime(),
@@ -383,7 +434,7 @@ fn snapshot(source: Option<&File>, installed: &Path) -> Result<Snapshot> {
     let mut snapshot = Snapshot {
         _directory: directory,
         root,
-        unreadable_web_assets: Vec::new(),
+        web_asset_issues: Vec::new(),
     };
     if let Some(source) = source {
         let mut bytes = 0;
@@ -393,8 +444,8 @@ fn snapshot(source: Option<&File>, installed: &Path) -> Result<Snapshot> {
                 SourceEntry::Directory => {
                     return fs::create_dir_all(path).context("create builtin generation directory");
                 },
-                SourceEntry::UnreadableWebAsset => {
-                    snapshot.unreadable_web_assets.push(relative.to_owned());
+                SourceEntry::WebAssetIssue(issue) => {
+                    snapshot.web_asset_issues.push((relative.to_owned(), issue));
                     return Ok(());
                 },
                 SourceEntry::File(input, metadata) => (input, metadata),

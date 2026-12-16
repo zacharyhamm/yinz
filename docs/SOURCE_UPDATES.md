@@ -130,8 +130,11 @@ the server removes its operation-owned source checkout and staged archives while
 retaining the build record and log.
 
 A new server can start only from a coherent executable and builtin generation
-while an update claim is active. If it refuses to start, use the executable
-identified as the claim's owner and the original data directory:
+while an update claim is active. If startup reports a missing journal for the
+active claim, ask the installation owner to inspect both reported paths before
+retrying. Recovery exits unsuccessfully in this case. For an interrupted exchange
+with its journal in place, use the executable identified as the claim's owner
+and the original data directory:
 
 ```sh
 '/path/to/installed/yinz' --data-dir '/path/to/original/data' update --recover
@@ -139,7 +142,7 @@ identified as the claim's owner and the original data directory:
 
 Follow the [installation and session recovery instructions](../README.md#publishing-a-release).
 Keep the update records for the installation owner to inspect if startup reports
-that they are missing, malformed, or unreadable.
+that they are malformed or unreadable.
 
 Source updates currently support Linux only. Cross-compilation and artifact-header
 validation do not establish execution on a different CPU; physical aarch64 and

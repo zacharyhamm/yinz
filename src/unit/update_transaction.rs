@@ -350,10 +350,32 @@ fn update_transaction_startup_refuses_unverifiable_records_without_editing_them(
     drop(guard);
 
     for path in [&journal, &claim] {
+        let recover = || {
+            recover_standalone(
+                &yinz_runtime::RuntimePaths::from_process().unwrap(),
+                &installation.binary,
+                &installation.data,
+            )
+        };
         let saved = path.with_extension("saved");
         fs::rename(path, &saved).unwrap();
         if path == &journal {
-            assert!(installation.admit().is_err());
+            let startup = format!("{:#}", installation.admit().unwrap_err());
+            let Err(recovery) = recover() else {
+                panic!("recovery reported success for a matching claim with no journal");
+            };
+            for error in [startup, format!("{recovery:#}")] {
+                assert!(error.contains(claim.to_str().unwrap()), "{error}");
+                assert!(error.contains(journal.to_str().unwrap()), "{error}");
+                assert!(error.contains("inspect the update records"), "{error}");
+                assert!(!error.contains("update --recover"), "{error}");
+            }
+            assert_eq!(fs::read(&claim).unwrap(), claim_bytes);
+            assert!(!journal.exists());
+
+            fs::remove_file(&claim).unwrap();
+            assert!(matches!(recover().unwrap(), RecoveryOutcome::NoJournal));
+            fs::write(&claim, &claim_bytes).unwrap();
         } else {
             installation.admit().unwrap();
         }

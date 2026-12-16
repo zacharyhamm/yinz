@@ -15,7 +15,7 @@ use std::{
 use yinz_runtime::errors::prelude::*;
 
 use yinz_runtime::install_transaction::{
-    identity, sidecar, Claim, Identity, Journal, CLAIM_NAME, JOURNAL_SUFFIX,
+    identity, missing_journal, sidecar, Claim, Identity, Journal, CLAIM_NAME, JOURNAL_SUFFIX,
 };
 pub(crate) use yinz_runtime::install_transaction::{read_json, Status};
 
@@ -818,6 +818,11 @@ pub(crate) fn recover_standalone(
 ) -> Result<RecoveryOutcome> {
     let location = Location::lock(executable, data_dir)?;
     let Some(journal) = location.read_journal()? else {
+        let claim = read_json::<Claim>(&location.claim)?;
+        anyhow::ensure!(
+            !claim.is_some_and(|claim| claim.executable == location.executable),
+            missing_journal(&location.claim, &location.journal)
+        );
         return Ok(RecoveryOutcome::NoJournal);
     };
     let operation = journal.operation.clone();

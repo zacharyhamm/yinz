@@ -43,36 +43,66 @@ fn asset_file_tree_and_depth_limits() {
 
 #[test]
 fn builtin_assets_remain_in_the_retained_generation_after_exchange() {
+    use std::fs;
+
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
+    let custom = data.path().join("custom");
+    fs::create_dir_all(custom.join("frontend")).unwrap();
+    fs::write(custom.join("frontend/app.js"), "custom bytes").unwrap();
     let install = |bytes| {
-        for directory in ["web/static", "frontend"] {
-            std::fs::create_dir_all(root.join(directory)).unwrap();
-            std::fs::write(root.join(directory).join("app.js"), bytes).unwrap();
+        for directory in ["web/static", "static/invalid", "static/sibling", "frontend"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+            fs::write(root.join(directory).join("app.js"), bytes).unwrap();
         }
-        std::fs::write(root.join("tab-bar.scm"), bytes).unwrap();
+        fs::write(root.join("tab-bar.scm"), bytes).unwrap();
     };
     let source = root.join("tab-bar.scm");
     let assert_assets = |expected: &[u8]| {
-        for directory in ["builtin:web/static", "frontend"] {
+        for directory in ["builtin:web/static", "static/sibling"] {
             let files = load_directory(data.path(), &source, directory).unwrap();
             assert_eq!(&*files["app.js"].bytes, expected);
         }
+        let files = load_directory(data.path(), &custom.join("site.scm"), "frontend").unwrap();
+        assert_eq!(&*files["app.js"].bytes, b"custom bytes");
+    };
+    let assert_invalid_site = || {
+        let error = load_directory(data.path(), &source, "static/invalid").unwrap_err();
+        assert!(format!("{error:#}").contains("alias.txt"), "{error:#}");
     };
     for rollback in [true, false] {
         install("old bytes");
+        let alias = root.join("static/invalid/alias.txt");
+        std::os::unix::fs::symlink("app.js", &alias).unwrap();
         let _generation =
             yinz_runtime::builtin_generation::pin_session_generation(data.path()).unwrap();
+        assert_invalid_site();
+        let live_frontend = load_directory(data.path(), &source, "frontend").unwrap();
+        assert_eq!(&*live_frontend["app.js"].bytes, b"old bytes");
+
         let backup = data.path().join("backup");
-        std::fs::rename(&root, &backup).unwrap();
+        fs::rename(&root, &backup).unwrap();
         install("new bytes");
         assert_assets(b"old bytes");
+        assert_invalid_site();
+        let retained = yinz_runtime::builtin_generation::source_path(&source).unwrap();
+        assert!(!retained
+            .with_file_name("static/invalid/alias.txt")
+            .is_symlink());
+        assert!(!retained.with_file_name("static/invalid/alias.txt").exists());
+        assert!(format!(
+            "{:#}",
+            load_directory(data.path(), &source, "frontend").unwrap_err()
+        )
+        .contains("outside the retained builtin static directories"));
         if rollback {
-            std::fs::remove_dir_all(&root).unwrap();
-            std::fs::rename(&backup, &root).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+            fs::rename(&backup, &root).unwrap();
+            fs::remove_file(alias).unwrap();
         } else {
-            std::fs::remove_dir_all(backup).unwrap();
+            fs::remove_dir_all(backup).unwrap();
         }
+        assert_invalid_site();
         assert_assets(b"old bytes");
     }
     assert_assets(b"new bytes");
@@ -121,10 +151,10 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
     let source = root.join("tab-bar.scm");
-    let custom = root.join("private/custom.json");
+    let custom = root.join("static/private/custom.json");
     fs::create_dir_all(custom.parent().unwrap()).unwrap();
-    fs::create_dir(root.join("public")).unwrap();
-    fs::write(root.join("public/empty.js"), "").unwrap();
+    fs::create_dir(root.join("static/public")).unwrap();
+    fs::write(root.join("static/public/empty.js"), "").unwrap();
     fs::write(&source, "old").unwrap();
     File::create(&custom)
         .unwrap()
@@ -145,30 +175,32 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
     {
         let _generation = pin_session_generation(data.path()).unwrap();
         assert_eq!(source_path(&source).unwrap(), source);
-        assert_invalid_site(&source, "private");
+        assert_invalid_site(&source, "static/private");
     }
     set_mode(0o600);
     let _generation = pin_session_generation(data.path()).unwrap();
     set_mode(0o000);
     fs::write(&source, "edited").unwrap();
     assert_eq!(source_path(&source).unwrap(), source);
-    assert_invalid_site(&source, "private");
+    assert_invalid_site(&source, "static/private");
 
     fs::rename(&root, data.path().join("backup")).unwrap();
     fs::create_dir(&root).unwrap();
     let retained = source_path(&source).unwrap();
     assert_eq!(fs::read(&retained).unwrap(), b"edited");
-    let retained_asset = retained.with_file_name("private").join("custom.json");
+    let retained_asset = retained
+        .with_file_name("static/private")
+        .join("custom.json");
     assert!(!retained_asset.exists());
     // A readable path in the snapshot cannot override the recorded denial.
     fs::write(&retained_asset, "").unwrap();
-    assert_invalid_site(&source, "private");
-    assert_invalid_site(&retained, "private");
+    assert_invalid_site(&source, "static/private");
+    assert_invalid_site(&retained, "static/private");
     // The alternate spelling resolves on case-insensitive snapshot volumes.
-    if retained.with_file_name("Private").is_dir() {
-        assert_invalid_site(&retained, "Private");
+    if retained.with_file_name("static/Private").is_dir() {
+        assert_invalid_site(&retained, "static/Private");
     }
-    let files = load_directory(data.path(), &retained, "public").unwrap();
+    let files = load_directory(data.path(), &retained, "static/public").unwrap();
     assert!(files["empty.js"].bytes.is_empty());
 }
 

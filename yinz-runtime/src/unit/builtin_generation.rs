@@ -130,10 +130,7 @@ fn static_assets_track_edits_and_survive_exchange() {
         "edited old"
     );
     let retained_root = retained.parent().unwrap();
-    assert_eq!(
-        fs::read(retained_root.join("frontend/app.js")).unwrap(),
-        b"relative old"
-    );
+    assert!(!retained_root.join("frontend/app.js").exists());
     assert!(!retained_root.join("frontend/ignored.exe").exists());
     assert!(!retained_root.join("frontend/linked.js").exists());
 }
@@ -142,25 +139,25 @@ fn static_assets_track_edits_and_survive_exchange() {
 fn retained_web_denial_does_not_depend_on_file_permissions() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
-    fs::create_dir_all(root.join("site")).unwrap();
-    fs::write(root.join("site/custom.json"), "").unwrap();
+    fs::create_dir_all(root.join("static/site")).unwrap();
+    fs::write(root.join("static/site/custom.json"), "").unwrap();
     let pin = pin_session_generation(data.path()).unwrap();
     let retained = {
         let mut state = pin._generation.as_ref().unwrap().state.lock().unwrap();
         // Model a recorded denial with a readable file at the same snapshot path.
-        state
-            .snapshot
-            .unreadable_web_assets
-            .push("site/custom.json".into());
+        state.snapshot.web_asset_issues.push((
+            "static/site/custom.json".into(),
+            WebAssetIssue::Open(ErrorKind::PermissionDenied),
+        ));
         state.snapshot.root.clone()
     };
-    assert!(fs::read(retained.join("site/custom.json"))
+    assert!(fs::read(retained.join("static/site/custom.json"))
         .unwrap()
         .is_empty());
-    for path in [root.join("site"), retained.join("other")] {
+    for path in [root.join("static/site"), retained.join("other")] {
         check_retained_web_assets(&path, open_root(&path).as_ref().ok()).unwrap();
     }
-    let site = retained.join("site");
+    let site = retained.join("static/site");
     let directory = open_root(&site).unwrap();
     let error = check_retained_web_assets(&site, Some(&directory)).unwrap_err();
     assert_eq!(
@@ -264,7 +261,7 @@ fn replaced_directory_path_cannot_redirect_snapshot_descent() {
     let outside = temp.path().join("outside");
     fs::create_dir_all(root.join("frontend")).unwrap();
     fs::create_dir(&outside).unwrap();
-    fs::write(root.join("frontend/app.js"), "confined").unwrap();
+    fs::write(root.join("frontend/source.scm"), "confined").unwrap();
     fs::write(outside.join("app.js"), "outside").unwrap();
     fs::write(outside.join("escape.scm"), "outside").unwrap();
 
@@ -285,7 +282,7 @@ fn replaced_directory_path_cannot_redirect_snapshot_descent() {
     .unwrap();
     assert_eq!(
         retained,
-        vec![(PathBuf::from("frontend/app.js"), "confined".into())]
+        vec![(PathBuf::from("frontend/source.scm"), "confined".into())]
     );
     assert!(fingerprint(&directory).unwrap().is_empty());
     let retained = snapshot(Some(&directory), &root).unwrap();
@@ -307,7 +304,16 @@ fn session_generation_distinguishes_invalid_roots_and_retains_servable_bytes() {
     let entry = root.join("tab-bar.scm");
     fs::write(&entry, "old").unwrap();
     let pin = pin_session_generation(data.path()).unwrap();
-    let custom = root.join("custom.json");
+    let records = root.join("private-records");
+    fs::create_dir(&records).unwrap();
+    for index in 0..33 {
+        File::create(records.join(format!("{index:02}.json")))
+            .unwrap()
+            .set_len(WEB_ASSET_FILE_LIMIT)
+            .unwrap();
+    }
+    let custom = root.join("static/custom.json");
+    fs::create_dir(custom.parent().unwrap()).unwrap();
     File::create(&custom)
         .unwrap()
         .set_len(9 * 1024 * 1024)

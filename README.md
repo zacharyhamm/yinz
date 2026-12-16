@@ -194,14 +194,17 @@ names the installation update. If it was already committed or rolled back, the
 command reports whether it removed staging directories or released the installation claim.
 
 A new server refuses to start while an active claim describes a split or
-unverifiable executable and builtin installation. Use the executable that owns
-the claim and the original data directory:
+unverifiable executable and builtin installation. If startup identifies a
+missing journal for an active claim, ask the installation owner to inspect the
+reported claim and journal paths before retrying. Recovery exits unsuccessfully
+in this case. For an interrupted exchange with its journal in place, use the
+executable that owns the claim and the original data directory:
 
 ```sh
 '/path/to/installed/yinz' --data-dir '/path/to/original/data' update --recover
 ```
 
-If the claim or journal is missing, unreadable, or malformed, ask the installation owner to
+If the claim or journal is unreadable or malformed, ask the installation owner to
 check the records and permissions before retrying. Existing servers keep using
 their pinned executable and builtin generation during recovery.
 

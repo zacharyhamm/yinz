@@ -1524,7 +1524,9 @@ An uncaught rejection still returns generic 500; explicit catches opt into
 expected-error mapping without exposing arbitrary exception text.
 
 `yinz-web-assets prefix directory` freezes plugin-relative or approved builtin
-assets through HttpAssets (four prefixes). `yinz-web-page path mime thunk`
+assets through HttpAssets (four prefixes). For plugins installed under
+`plugins/builtins/`, keep web assets under a `static` directory to retain them
+across installation exchanges. `yinz-web-page path mime thunk`
 retains a render thunk and immediately publishes; replacement uses the same
 slot (16 pages, 512 KiB each). Public canonical paths cannot claim `/api`.
 HTML MIME `text/html; charset=utf-8` renders safe values; plain text

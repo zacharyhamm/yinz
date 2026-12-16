@@ -152,6 +152,14 @@ fn recovery_command(executable: &Path, data_dir: &Path) -> String {
     )
 }
 
+pub fn missing_journal(claim: &Path, journal: &Path) -> String {
+    format!(
+        "active installation update claim {} has no update journal at {}; ask the installation owner to inspect the update records before retrying",
+        claim.display(),
+        journal.display()
+    )
+}
+
 /// Check the installed tuple while the caller holds the shared plugins directory lock.
 pub fn verify_startup(data_dir: &Path, executable: impl FnOnce() -> Result<PathBuf>) -> Result<()> {
     let plugins = data_dir.join("plugins");
@@ -185,13 +193,20 @@ pub fn verify_startup(data_dir: &Path, executable: impl FnOnce() -> Result<PathB
         recovery_command(&claim.executable, data_dir)
     );
 
-    let verify = || -> Result<()> {
+    let recover = || {
+        format!(
+            "cannot start with an unverifiable builtin installation update; run {} (ask the installation owner to inspect missing, malformed, or unreadable records)",
+            recovery_command(&executable, data_dir)
+        )
+    };
+    let path = sidecar(&executable, JOURNAL_SUFFIX)?;
+    let journal = read_json::<Journal<RecordedOldBuiltins>>(&path)
+        .with_context(recover)?
+        .with_context(|| missing_journal(&claim_path, &path))?;
+    (|| {
         let plugins = plugins
             .canonicalize()
             .context("resolve builtin parent directory")?;
-        let path = sidecar(&executable, JOURNAL_SUFFIX)?;
-        let journal = read_json::<Journal<RecordedOldBuiltins>>(&path)?
-            .with_context(|| format!("missing update journal {}", path.display()))?;
         anyhow::ensure!(
             journal.format == 1
                 && journal.operation == claim.operation
@@ -220,11 +235,6 @@ pub fn verify_startup(data_dir: &Path, executable: impl FnOnce() -> Result<PathB
             journal.status
         );
         Ok(())
-    };
-    verify().with_context(|| {
-        format!(
-            "cannot start with an unverifiable builtin installation update; run {} (ask the installation owner to inspect missing, malformed, or unreadable records)",
-            recovery_command(&executable, data_dir)
-        )
-    })
+    })()
+    .with_context(recover)
 }
