@@ -12631,7 +12631,7 @@ fn shared_reload_reselects_detached_owner_before_load() {
     let session = test.bridge.senders.session.clone();
     session.register_attachment(owner);
     session.register_attachment(peer);
-    test.connect(&[owner, peer]);
+    test.connect(&[peer, owner]);
     let mut context = test.context(
         1,
         owner.get(),
@@ -12651,6 +12651,24 @@ fn shared_reload_reselects_detached_owner_before_load() {
         .insert("label", "startup");
     test.load(context).unwrap();
     test.bridge.shared_plugin_ids.insert(id);
+    let received = test.receiver::<PluginInstruction>();
+    let load_actors = |id| {
+        received
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                PluginInstruction::PluginSubscribedToEvents(plugin, actor, ..) if plugin == id => {
+                    Some(actor)
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(load_actors(id), [owner]);
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+    assert_eq!(load_actors(id), [owner]);
+    assert_eq!(test.bridge.all_plugin_ids(), [(id, owner)]);
+
     let previous = test.instance_id(id, owner);
     let release = test.hold_executor(id);
     test.bridge.reload_plugin_with_id(id).unwrap();
@@ -12755,18 +12773,6 @@ fn shared_reload_reselects_detached_owner_before_load() {
         let (actor, result) = loaded.recv_timeout(rv::default_timeout()).unwrap();
         result.unwrap();
         assert_eq!(actor, peer);
-        let received = test.receiver::<PluginInstruction>();
-        let load_actors: Vec<_> = received
-            .try_iter()
-            .filter_map(|(instruction, _)| match instruction {
-                PluginInstruction::PluginSubscribedToEvents(plugin, actor, _, _, _, _)
-                    if plugin == replacement =>
-                {
-                    Some(actor)
-                },
-                _ => None,
-            })
-            .collect();
-        assert_eq!(load_actors, [peer]);
+        assert_eq!(load_actors(replacement), [peer]);
     }
 }

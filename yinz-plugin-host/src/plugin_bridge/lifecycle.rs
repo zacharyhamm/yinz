@@ -1209,13 +1209,20 @@ impl PluginBridge {
             log::error!("Failed to find plugin with id: {}", plugin_id);
             return Ok(());
         };
-        let Some(first_client_id) = self.get_first_client_id().or_else(|| {
+        let recorded_owner = || {
             self.plugin_map
                 .lock()
                 .unwrap()
                 .reload_metadata(plugin_id)
                 .map(|metadata| metadata.owner_client_id)
-        }) else {
+        };
+        let first_connected = self.get_first_client_id();
+        let reload_client = if plugin_config.is_shared() {
+            recorded_owner().or(first_connected)
+        } else {
+            first_connected.or_else(recorded_owner)
+        };
+        let Some(reload_client) = reload_client else {
             log::error!("No instance owner, cannot reload plugin.");
             return Ok(());
         };
@@ -1324,7 +1331,7 @@ impl PluginBridge {
             cwd,
             plugin_config,
             plugin_id,
-            first_client_id,
+            reload_client,
             tab_index,
             size,
         );
@@ -1385,7 +1392,7 @@ impl PluginBridge {
                         running_plugin.env().cancel.load(Ordering::Acquire),
                         running_plugin.env().cancel_tripped.load(Ordering::Acquire),
                     );
-                let retained_directory = if client_id == first_client_id
+                let retained_directory = if client_id == reload_client
                     || running_plugin.env().plugin_config.is_shared()
                 {
                     running_plugin.env().temporary_data_dir.clone()
@@ -1450,7 +1457,7 @@ impl PluginBridge {
                     connected_clients.clone(),
                 )
                 .start_replacement(),
-                Err(error) => (first_client_id, Err(error)),
+                Err(error) => (reload_client, Err(error)),
             };
             let mut plugin_map = plugin_map.lock().unwrap();
             if !plugin_map.load_is_current(plugin_id, &cancel) {
