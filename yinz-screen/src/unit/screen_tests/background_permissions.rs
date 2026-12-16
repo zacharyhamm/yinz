@@ -151,6 +151,7 @@ fn background_permission_clients_and_inactive_tab() {
             SIZE,
             Some(yinz_types::internal_ids::TabNumber::new(2)),
             None,
+            None,
         ))
         .unwrap();
     request(&mock);
@@ -181,6 +182,7 @@ fn background_permission_clients_and_inactive_tab() {
             arriving,
             SIZE,
             Some(yinz_types::internal_ids::TabNumber::new(2)),
+            None,
             None,
         ))
         .unwrap();
@@ -857,7 +859,7 @@ fn background_permission_waits_for_client_and_pane_in_either_order() {
             assert!(pane_info(&mock, PaneId::Plugin(PLUGIN)).is_some());
         }
         mock.to_screen
-            .send(ScreenInstruction::AddClient(CLIENT, SIZE, None, None))
+            .send(ScreenInstruction::AddClient(CLIENT, SIZE, None, None, None))
             .unwrap();
         assert_prompt(&renders);
         if !pane_first {
@@ -920,6 +922,7 @@ fn permission_press_resize_round_trip(pin_size: bool) {
             .send(ScreenInstruction::AddClient(
                 ClientId::new(2),
                 Size { cols: 80, ..SIZE },
+                None,
                 None,
                 None,
             ))

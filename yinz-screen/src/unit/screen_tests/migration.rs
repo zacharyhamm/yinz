@@ -1875,7 +1875,11 @@ mod admission {
             ),
             (I::ReportCellPixelSize(PLUGIN, CLIENT), true, EVERY_STAGE),
             // A destination attachment sizing and repainting the adopted session.
-            (I::AddClient(CLIENT, SIZE, None, None), true, ONCE_ADOPTED),
+            (
+                I::AddClient(CLIENT, SIZE, None, None, None),
+                true,
+                ONCE_ADOPTED,
+            ),
             (I::RecomputeTabSize(CLIENT, SIZE), false, ONCE_ADOPTED),
             (I::RequestRepaint(CLIENT), false, ONCE_ADOPTED),
             // Placement of panes and plugins.

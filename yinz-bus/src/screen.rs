@@ -70,6 +70,13 @@ pub struct InitialTab {
     pub floating: Vec<FloatingPaneLayout>,
 }
 
+#[derive(Debug, Clone)]
+pub struct InitialClientMode {
+    pub mode: InputMode,
+    pub base_mode: InputMode,
+    pub keybinds: Keybinds,
+}
+
 /// Instructions that can be sent to the [`Screen`].
 ///
 /// `IntoStaticStr` yields the variant name, which panic and error reports use as the
@@ -542,6 +549,7 @@ pub enum ScreenInstruction {
         Size,              // client viewport size
         Option<TabNumber>, // tab number to focus
         Option<PaneId>,    // pane to focus
+        Option<InitialClientMode>,
     ),
     RemoveClient(ClientId),
     UpdateSearch(Vec<u8>, ClientId, Option<NotificationEnd>),

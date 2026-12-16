@@ -91,7 +91,7 @@ fn manifest_reload_returns_shared_clients_to_terminal_until_fresh_intercept() {
     let writer = mock.pty_writer_receiver.take().unwrap();
     let thread = mock.run(None, vec![]);
     for instruction in [
-        ScreenInstruction::AddClient(second, size, None, None),
+        ScreenInstruction::AddClient(second, size, None, None, None),
         ScreenInstruction::InterceptKeyPresses(plugin, first),
         ScreenInstruction::InterceptKeyPresses(plugin, second),
         typed('a', first),

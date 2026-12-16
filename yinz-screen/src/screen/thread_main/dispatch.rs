@@ -1180,6 +1180,7 @@ pub(super) fn dispatch(
             client_size,
             tab_number_to_focus,
             pane_id_to_focus,
+            initial_mode,
         ) => clients::add_client(
             state,
             screen,
@@ -1187,6 +1188,7 @@ pub(super) fn dispatch(
             client_size,
             tab_number_to_focus,
             pane_id_to_focus,
+            initial_mode,
         )?,
         ScreenInstruction::SealNativePrefix(client_id, high) => {
             clients::seal_native_prefix(state, screen, client_id, high)?

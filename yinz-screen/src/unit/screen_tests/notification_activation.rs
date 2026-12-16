@@ -747,6 +747,7 @@ fn assert_return_after_pending_layout(cancel_layout: bool) {
         Size { cols: 80, rows: 24 },
         None,
         None,
+        None,
     ));
     send(ScreenInstruction::Notify(
         "targeted".into(),

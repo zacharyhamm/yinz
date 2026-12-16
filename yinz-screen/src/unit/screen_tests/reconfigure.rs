@@ -221,6 +221,78 @@ fn all_client_mode_change_keeps_the_startup_clients_base_mode() {
     );
 }
 
+#[test]
+fn joining_client_mode_is_set_before_restoring_focus() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_bus::screen::InitialClientMode;
+    use yinz_types::internal_ids::{PluginId, TabNumber};
+
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let (mut screen, capture) = create_new_screen_with_theme_capture(size);
+    let first = ClientId::new(1);
+    let peer = ClientId::new(2);
+    let destination = TabId::new(1);
+    let plugin = PluginId::new(77);
+    new_tab(&mut screen, 1, TabId::new(0));
+    new_tab(&mut screen, 2, destination);
+    screen.go_to_tab(TabNumber::new(1), first).unwrap();
+    let mut config = test_screen_config();
+    config.default_mode = Some(InputMode::Normal);
+    config.session_is_mirrored = false;
+    screen
+        .reconfigure(config, Keybinds::default(), first)
+        .unwrap();
+    add_pane_to_tab(&mut screen, destination, PaneId::Plugin(plugin), false);
+    capture.drain_plugin_updates();
+
+    let mut keys = Keybinds::default();
+    keys.get_input_mode_mut(&InputMode::Locked)
+        .insert(KeyWithModifier::new(BareKey::Char('b')), vec![Action::NoOp]);
+    let continue_loop = process_instruction(
+        &mut screen,
+        &mut EventLoopState::default(),
+        ScreenInstruction::AddClient(
+            peer,
+            size,
+            Some(TabNumber::new(2)),
+            None,
+            Some(InitialClientMode {
+                mode: InputMode::Tab,
+                base_mode: InputMode::Locked,
+                keybinds: keys.clone(),
+            }),
+        ),
+    )
+    .unwrap();
+    assert!(continue_loop.is_continue());
+    assert_eq!(screen.core.active_tab_ids[&peer], destination);
+    assert_ne!(screen.core.active_tab_ids[&first], destination);
+    let expected = keys.to_keybinds_vec();
+    let updates: Vec<_> = capture
+        .drain_plugin_updates()
+        .into_iter()
+        .filter_map(|(target, actor, event)| match event {
+            Event::ModeUpdate(info) if target == Some(plugin) && actor == Some(peer) => {
+                Some((info.mode, info.base_mode, info.keybinds))
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !updates.is_empty(),
+        "focused attach did not publish a mode update"
+    );
+    for update in updates {
+        assert_eq!(
+            update,
+            (InputMode::Tab, Some(InputMode::Locked), expected.clone())
+        );
+    }
+}
+
 fn active_pane_replies(screen: &mut Screen, bytes: &[u8]) -> Vec<Vec<u8>> {
     let client_id = crate::ClientId::new(1);
     let pane = screen

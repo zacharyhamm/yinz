@@ -1546,6 +1546,7 @@ fn agent_double_escape_screen_resets_and_menu_dismissal() {
                         Size { cols: 80, rows: 20 },
                         None,
                         None,
+                        None,
                     ))
                     .unwrap();
             },

@@ -1017,6 +1017,7 @@ fn failed_attach_preserves_retained_plugin_state_until_successful_commit() {
                 attaching_size,
                 None,
                 None,
+                None,
                 &mut traces,
                 &mut pending,
             )
@@ -1046,7 +1047,7 @@ fn failed_attach_preserves_retained_plugin_state_until_successful_commit() {
         watcher_frame(&mut screen, &receiver, watcher, &mut grid);
         assert!(format!("{grid:?}").contains("retained-content"));
         screen
-            .attach_client(returning, size, None, None, &mut traces, &mut pending)
+            .attach_client(returning, size, None, None, None, &mut traces, &mut pending)
             .unwrap();
         assert_eq!(screen.core.followed_client_id, Some(returning));
         assert_eq!(screen.core.departed_followed_tab_id, None);
@@ -1304,6 +1305,7 @@ fn reattach_registers_plugins_before_updates_and_preserves_immediate_output() {
                     size,
                     None,
                     None,
+                    None,
                     &mut HashMap::new(),
                     &mut PendingEvents::default(),
                 )
@@ -1353,6 +1355,7 @@ fn failed_plugin_registration_rejects_attachment_once() {
         .attach_client(
             client,
             size,
+            None,
             None,
             None,
             &mut traces,
@@ -1433,6 +1436,7 @@ fn registration_preserves_reused_source_state_in_every_tab() {
                     .attach_client(
                         returning,
                         size,
+                        None,
                         None,
                         None,
                         &mut HashMap::new(),
@@ -1850,6 +1854,7 @@ fn failed_destination_sizing_preserves_committed_follow_state_and_retires_source
             Size { cols: 79, rows: 24 },
             Some(TabNumber::new(1)),
             None,
+            None,
             &mut traces,
             &mut pending,
         )
@@ -2066,7 +2071,7 @@ fn attachment_reports(client: ClientId) -> Vec<ScreenInstruction> {
         I::PasteFromClient(String::new(), client, None),
         I::AddRedPaneFrameColorOverride(Some(client), vec![], None),
         I::ClearPaneFrameColorOverride(Some(client), vec![]),
-        I::AddClient(client, size, None, None),
+        I::AddClient(client, size, None, None, None),
         I::AddWatcherClient(client, size),
         I::WatcherTerminalResize(client, size),
         I::RecomputeTabSize(client, size),

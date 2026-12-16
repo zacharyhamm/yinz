@@ -245,6 +245,16 @@ impl Screen {
         base_mode: Option<InputMode>,
         client_id: ClientId,
     ) -> Result<()> {
+        self.change_mode_from(new_mode, base_mode, client_id, None)
+    }
+
+    pub(super) fn change_mode_from(
+        &mut self,
+        new_mode: InputMode,
+        base_mode: Option<InputMode>,
+        client_id: ClientId,
+        previous_mode: Option<InputMode>,
+    ) -> Result<()> {
         let browser_owned_input = self.notification_browser_owns_input(client_id);
         let new_mode = if self.palette.command_palette_is_open(client_id) {
             InputMode::Locked
@@ -257,7 +267,7 @@ impl Screen {
             .get(&client_id)
             .cloned()
             .unwrap_or_else(|| self.core.default_mode_info.clone());
-        let previous_mode = mode_info.mode;
+        let previous_mode = previous_mode.unwrap_or(mode_info.mode);
         mode_info.mode = new_mode;
         mode_info.base_mode = base_mode;
         if mode_info.session_name.as_ref() != Some(&self.core.session_name) {
@@ -359,7 +369,9 @@ impl Screen {
     // default, Locked under unlock-first), so a client in another mode (Pane, Tab, Search,
     // ...) is never pulled out of it.
     pub(super) fn sync_scroll_mode_on_focus(&mut self, client_id: ClientId) -> Result<()> {
-        if self.core.focus_before_web_mutation.contains_key(&client_id) {
+        if self.core.restoring_attachment_mode == Some(client_id)
+            || self.core.focus_before_web_mutation.contains_key(&client_id)
+        {
             return Ok(());
         }
         let default_mode = self.base_input_mode();

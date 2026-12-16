@@ -949,6 +949,8 @@ fn manifest_reset_without_defaults_preserves_pending_unlock() {
 
 #[test]
 fn manifest_reset_only_sends_changed_keymaps_during_background_reload() {
+    use yinz_bus::thread_bus::native_update_test_observer::{observe, Sent};
+
     let mut session = session();
     let client = ClientId::new(2);
     let bindings = |action| {
@@ -978,9 +980,20 @@ fn manifest_reset_only_sends_changed_keymaps_during_background_reload() {
     let (screen_tx, screen_rx) = channels::unbounded();
     session.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
     session.senders.to_screen = Some(SenderWithContext::new(screen_tx));
+    let (order_tx, order_rx) = channels::unbounded();
+    let _observed = observe(&session.senders, move |sent| match sent {
+        Sent::Plugin(PluginInstruction::UpdateKeybinds(..)) => order_tx.send("plugin").unwrap(),
+        Sent::Screen(ScreenInstruction::UpdateKeybinds(..)) => order_tx.send("screen").unwrap(),
+        _ => {},
+    })
+    .unwrap();
 
     session.reset_manifest_keybinds(id);
 
+    assert_eq!(
+        order_rx.try_iter().collect::<Vec<_>>(),
+        ["plugin", "screen"]
+    );
     let expected = bindings(Action::ToggleFocusFullscreen);
     assert_eq!(
         session.session_configuration.get_client_keybinds(&client),

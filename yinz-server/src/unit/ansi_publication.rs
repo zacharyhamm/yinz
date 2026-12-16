@@ -223,7 +223,9 @@ fn attachment_generation_held_screen_output_cannot_ready_ansi_replacement() {
     let (mut watcher_reader, _watcher_socket) = connect(&mut os, watcher);
     let _old_watcher_socket = connect(&mut os, old_watcher);
     let screen = PublicationScreen::new(state.read().unwrap().attachments.clone(), old);
-    screen.send(ScreenInstruction::AddClient(sibling, SIZE, None, None));
+    screen.send(ScreenInstruction::AddClient(
+        sibling, SIZE, None, None, None,
+    ));
     screen.send(ScreenInstruction::SetFollowedClient(old));
     for id in [watcher, old_watcher] {
         screen.send(ScreenInstruction::AddWatcherClient(id, WATCH_SIZE));
@@ -324,7 +326,13 @@ fn attachment_generation_held_screen_output_cannot_ready_ansi_replacement() {
 
     screen.send(ScreenInstruction::RemoveWatcherClient(old_watcher));
     screen.send(ScreenInstruction::AddWatcherClient(new_watcher, WATCH_SIZE));
-    screen.send(ScreenInstruction::AddClient(replacement, SIZE, None, None));
+    screen.send(ScreenInstruction::AddClient(
+        replacement,
+        SIZE,
+        None,
+        None,
+        None,
+    ));
     screen.send(ScreenInstruction::SetClientHostTerminalEnv(
         replacement,
         BTreeMap::from([("TERM".into(), "xterm-kitty".into())]),

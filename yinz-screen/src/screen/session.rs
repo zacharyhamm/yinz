@@ -14,6 +14,7 @@ use crate::ClientId;
 use crate::ServerInstruction;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use yinz_bus::screen::InitialClientMode;
 use yinz_ipc::ipc::ServerToClientMsg;
 use yinz_types::data::SessionInfo;
 use yinz_types::pane_size::Size;
@@ -251,6 +252,7 @@ impl Screen {
         client_size: Size,
         tab_number_to_focus: Option<TabNumber>,
         pane_id_to_focus: Option<PaneId>,
+        initial_mode: Option<InitialClientMode>,
         attach_traces_waiting_for_first_render: &mut HashMap<ClientId, Instant>,
         pending: &mut PendingEvents,
     ) -> Result<()> {
@@ -272,6 +274,19 @@ impl Screen {
             .remove(&client_id)
             .unwrap_or(client_size);
         let size_at_registration = (!passing_through).then_some(client_size);
+        // Registration and focus restoration both carry this record into plugin ModeUpdates.
+        let mode_change = initial_mode.map(|initial| {
+            let mode_info = self
+                .core
+                .mode_info
+                .entry(client_id)
+                .or_insert_with(|| self.core.default_mode_info.clone());
+            let previous_mode = mode_info.mode;
+            mode_info.mode = initial.mode;
+            mode_info.update_default_mode(initial.base_mode);
+            mode_info.update_keybinds(initial.keybinds);
+            (previous_mode, initial.mode, initial.base_mode)
+        });
         let retired_source =
             match self.register_client_transaction(client_id, departed, size_at_registration, true)
             {
@@ -295,6 +310,7 @@ impl Screen {
         } else {
             Ok(())
         };
+        self.core.restoring_attachment_mode = mode_change.map(|_| client_id);
         let focused = sized.and_then(|()| {
             if let Some(pane_id) = pane_id_to_focus {
                 log::info!(
@@ -310,6 +326,7 @@ impl Screen {
                 Ok(())
             }
         });
+        self.core.restoring_attachment_mode = None;
         if passing_through
             && let Err(error) = focused.and_then(|()| self.reflow_tabs_for_arrival(client_id))
         {
@@ -334,8 +351,15 @@ impl Screen {
         if let Some(focused) = focused_pane_id {
             self.report_key_passthrough_state(client_id, focused, focused);
         }
-        log::info!("attach trace: screen client_id={client_id} sync_scroll_mode_on_focus begin");
-        self.sync_scroll_mode_on_focus(client_id)?;
+        if let Some((previous, mode, base_mode)) = mode_change {
+            // Apply mode-entry effects to the destination pane, once its focus is restored.
+            self.change_mode_from(mode, Some(base_mode), client_id, Some(previous))?;
+        } else {
+            log::info!(
+                "attach trace: screen client_id={client_id} sync_scroll_mode_on_focus begin"
+            );
+            self.sync_scroll_mode_on_focus(client_id)?;
+        }
         log::info!(
             "attach trace: screen client_id={client_id} pending events drain begin after {:?}",
             attach_started_at.elapsed()

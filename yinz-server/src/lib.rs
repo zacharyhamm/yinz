@@ -2273,7 +2273,7 @@ fn run_server(
                         .senders
                         .send_to_plugin(PluginInstruction::ReserveClient(
                             client_id,
-                            effective_keybinds,
+                            effective_keybinds.clone(),
                             default_mode,
                         ))
                         .context("reserving the attaching client in the plugins")
@@ -2316,28 +2316,16 @@ fn run_server(
                             client_attributes.size,
                             tab_number_to_focus,
                             pane_id_to_focus,
+                            Some(screen::InitialClientMode {
+                                mode: restored_mode,
+                                base_mode: default_mode,
+                                keybinds: effective_keybinds,
+                            }),
                         ))
                         .context("adding the attaching client to the screen")
                         .non_fatal();
-                    session_data.propagate_configuration_changes(
-                        vec![(client_id, effective.clone())],
-                        false,
-                    );
-                    // ModeUpdate broadcast is handled by the screen thread via
-                    // change_mode() -> update_input_modes()
-                    log::info!(
-                        "attach trace: server main client_id={client_id} enqueue ChangeMode"
-                    );
                     session_data
-                        .senders
-                        .send_to_screen(ScreenInstruction::ChangeMode(
-                            restored_mode,
-                            Some(default_mode),
-                            client_id,
-                            None,
-                        ))
-                        .context("setting the attaching client's mode")
-                        .non_fatal();
+                        .propagate_configuration_changes(vec![(client_id, effective)], false);
                     if let Some((operation, source_client)) = &cli_assets.update_resume
                         && restored_update.is_some()
                     {

@@ -2396,6 +2396,7 @@ fn attaching_to_a_parked_tab_judges_room_at_the_attaching_clients_size() {
             Size { cols: 80, rows: 24 },
             Some(yinz_types::internal_ids::TabNumber::new(1)),
             None,
+            None,
             &mut HashMap::new(),
             &mut crate::screen::thread_main::PendingEvents::default(),
         )

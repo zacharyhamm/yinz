@@ -2157,13 +2157,14 @@ impl SessionMetaData {
                 continue;
             }
             self.locked_escapes.remove(&client);
-            self.senders
-                .send_to_screen(ScreenInstruction::UpdateKeybinds(client, keys.clone()))
-                .context("updating screen keybindings after manifest retirement")
-                .non_fatal();
+            // The screen refreshes ModeUpdate using the plugin thread's keybind snapshot.
             self.senders
                 .send_to_plugin(PluginInstruction::UpdateKeybinds(client, keys.clone()))
                 .context("updating plugin keybindings after manifest retirement")
+                .non_fatal();
+            self.senders
+                .send_to_screen(ScreenInstruction::UpdateKeybinds(client, keys.clone()))
+                .context("updating screen keybindings after manifest retirement")
                 .non_fatal();
         }
     }

@@ -62,12 +62,16 @@ fn queued_plugin_output_follows_the_retained_source_through_disconnects() {
                 send(ScreenInstruction::SetFollowedClient(followed));
             },
             "replace" => {
-                send(ScreenInstruction::AddClient(other, size, None, None));
-                send(ScreenInstruction::AddClient(followed, size, None, None));
+                send(ScreenInstruction::AddClient(other, size, None, None, None));
+                send(ScreenInstruction::AddClient(
+                    followed, size, None, None, None,
+                ));
                 send(ScreenInstruction::SetFollowedClient(followed));
             },
             "reuse" | "ordinary" => {
-                send(ScreenInstruction::AddClient(followed, size, None, None));
+                send(ScreenInstruction::AddClient(
+                    followed, size, None, None, None,
+                ));
             },
             _ => {},
         }

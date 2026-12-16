@@ -776,6 +776,7 @@ fn assert_deferred_reload_preserves_initialization_and_errors(
             SIZE,
             None,
             None,
+            None,
         ))
         .unwrap();
     renders.wait_until(
@@ -871,6 +872,7 @@ fn a_deferred_reload_is_cancelled_when_the_plugin_becomes_headless_again() {
         .attach_client(
             CLIENT,
             SIZE,
+            None,
             None,
             None,
             &mut HashMap::new(),

@@ -429,6 +429,7 @@ fn native_update_provisional_frame_isolation() {
             },
             None,
             None,
+            None,
             &mut HashMap::new(),
             pending,
         )

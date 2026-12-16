@@ -820,6 +820,8 @@ struct ScreenCore {
     next_tab_group_id: u64,
     pane_history: BTreeMap<ClientId, Vec<PaneId>>,
     mode_info: BTreeMap<ClientId, ModeInfo>,
+    // Initial focus must not replace the mode restored by the server with Scroll or the fallback.
+    restoring_attachment_mode: Option<ClientId>,
     // Defaults for new clients and readers without a per-client mode entry.
     default_mode_info: ModeInfo,
     style: Style,
@@ -1607,6 +1609,7 @@ impl Screen {
                 next_tab_group_id: 1,
                 pane_history: BTreeMap::new(),
                 mode_info: BTreeMap::new(),
+                restoring_attachment_mode: None,
                 default_mode_info: mode_info,
                 pane_frame_style,
                 max_agent_width,

@@ -33,7 +33,7 @@ fn two_client_screen() -> (
     let ptys = mock.pty_receiver.take().unwrap();
     let thread = mock.run(None, vec![]);
     mock.to_screen
-        .send(ScreenInstruction::AddClient(SECOND, size, None, None))
+        .send(ScreenInstruction::AddClient(SECOND, size, None, None, None))
         .unwrap();
     mock.to_screen
         .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {

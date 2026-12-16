@@ -2,6 +2,7 @@ use super::*;
 use std::path::PathBuf;
 use yinz_bus::plugins::PluginId;
 use yinz_bus::route::NotificationEnd;
+use yinz_bus::screen::InitialClientMode;
 use yinz_bus::ClientId;
 use yinz_bus::PaneId;
 use yinz_types::internal_ids::TabNumber;
@@ -129,12 +130,14 @@ pub(super) fn add_client(
     client_size: Size,
     tab_number_to_focus: Option<TabNumber>,
     pane_id_to_focus: Option<PaneId>,
+    initial_mode: Option<InitialClientMode>,
 ) -> Result<()> {
     screen.attach_client(
         client_id,
         client_size,
         tab_number_to_focus,
         pane_id_to_focus,
+        initial_mode,
         &mut state.attach_traces_waiting_for_first_render,
         &mut state.pending,
     )?;
