@@ -83,6 +83,7 @@ function fixture() {
   };
   const deps = {
     git: (_context: unknown, args: Record<string, unknown>) => {
+      if (args.action === "bootstrap-fence") return Promise.resolve({});
       equal(args.action, "closeout-cleanup");
       events.push("git");
       return Promise.resolve({
@@ -160,6 +161,7 @@ Deno.test("partial and unconfirmed Git failures keep cleanup authorized for resu
           ...h.deps,
           git: async (context, args) => {
             const result = await h.deps.git(context, args);
+            if (args.action === "bootstrap-fence") return result;
             throw new GitOperationError(
               "removal interrupted",
               partial

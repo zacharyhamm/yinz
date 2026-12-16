@@ -4,6 +4,8 @@
  */
 import {
   activeFollowUps,
+  AUTO_REPAIR_ROUNDS,
+  automaticRepairCount,
   blockingPlanFindings,
   displayCommand,
   effectivePlanFindings,
@@ -98,9 +100,9 @@ export function nextStep(
       return `Next: ${run} implement ${worktreeInput} (legacy issue without a recorded worker worktree), then ${run} drive`;
     case "address_review_findings": {
       // Findings the user already ignored, directly or carried, need no choice.
-      const findings = pendingReviewFindings(state).map((f) =>
-        `${f.role}/${f.findingId}`
-      );
+      const pending = pendingReviewFindings(state);
+      const remaining = AUTO_REPAIR_ROUNDS - automaticRepairCount(state);
+      const findings = pending.map((f) => `${f.role}/${f.findingId}`);
       // Only follow-ups in the current reviews are valid --repair selections.
       const followUps = activeFollowUps(state).filter((f) =>
         selectableFollowUp(state, f)
@@ -111,7 +113,13 @@ export function nextStep(
         followUps.length
           ? `. Follow-ups (deferred unless selected): ${followUps.join(", ")}`
           : ""
-      }. To stop asking for this plan, ${run} drive --auto-repair --request '<the standing user instruction to repair every blocking finding>'`;
+      }.${
+        remaining <= 0 || pending.some((f) => f.finding.reopening)
+          ? " Explicit selection is required."
+          : ` For up to ${remaining} more automatic round${
+            remaining === 1 ? "" : "s"
+          }, ${run} drive --auto-repair --request '<the standing user instruction to repair every blocking finding>'`
+      }`;
     }
     case "approve_review_fixes":
       return `Next: ${run} drive (dispatches the repair worker; legacy plan approval is no longer required), or ${run} approve-review-fixes --handoff ${h.id} --request '<the user approval of this repair plan>' to keep the saved plan as guidance`;

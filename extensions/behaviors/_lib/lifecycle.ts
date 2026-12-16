@@ -733,6 +733,7 @@ export const StateSchema = z.object({
   codeReview: CodeReviewSchema.optional(),
   uxReview: UxReviewSchema.optional(),
   reviewDecisions: z.array(ReviewFixSchema).optional(),
+  automaticRepairRounds: z.number().int().nonnegative().optional(),
   reviewFollowUps: z.array(ReviewFollowUpSchema).optional(),
   reviewHistory: z.array(
     z.object({
@@ -1054,6 +1055,9 @@ export function priorFindingObligations(
     p.ref.role === role && !p.fixed && !deferred.has(identityKey(p.ref))
   );
 }
+// Reviewers often cite "./path" or "path:line".
+export const repositoryPath = (path: string) =>
+  path.trim().replace(/^\.\//, "").replace(/:\d+(?:[-:]\d+)?$/, "");
 export function validateImplementationReview(
   state: LifecycleState,
   role: "review_code" | "review_ux",
@@ -1096,9 +1100,6 @@ export function validateImplementationReview(
   const scope = review.scope;
   if (scope?.kind === "delta") {
     const paths = new Set(scope.paths);
-    // Reviewers often cite "./path" or "path:line"; compare the repository path.
-    const repositoryPath = (path: string) =>
-      path.trim().replace(/^\.\//, "").replace(/:\d+(?:[-:]\d+)?$/, "");
     for (const finding of review.findings) {
       if (
         !finding.origin &&
@@ -1292,6 +1293,24 @@ export function previousPlanFindings(state: LifecycleState) {
     )
     : [];
 }
+/** Applied to new evidence only. Historical submissions retain their contract. */
+export function validateFindingEvidence(
+  findings: z.infer<typeof FindingsSchema>,
+  delta = false,
+) {
+  for (const f of findings) {
+    if (delta && !f.origin && (!f.mechanism || !f.evidence?.length)) {
+      throw new Error(
+        `Delta regression ${f.id} needs the before/after failure mechanism and comparison evidence`,
+      );
+    }
+    if (f.severity === "medium" && (!f.mechanism || !f.evidence?.length)) {
+      throw new Error(
+        `Medium defect ${f.id} needs a trigger in mechanism, consequence in description and supporting evidence. Record optional improvements as low.`,
+      );
+    }
+  }
+}
 export function validatePlanReview(
   state: LifecycleState,
   review: z.infer<typeof PlanReviewSchema>,
@@ -1393,8 +1412,8 @@ export function rollbackState(
   const index = LifecycleStepSchema.options.indexOf(
     LifecycleStepSchema.parse(step),
   );
+  delete state.automaticRepairRounds;
   const required = [
-    state.classification,
     state.plan,
     state.planReview,
     state.approval,
@@ -1414,11 +1433,11 @@ export function rollbackState(
     state.phase = "merged";
     return state;
   }
-  for (let previous = 0; previous < index; previous++) {
+  for (let previous = 0; previous < index - 1; previous++) {
     if (!required[previous]) {
       throw new Error(
         `Cannot restart ${step}: missing ${
-          LifecycleStepSchema.options[previous]
+          LifecycleStepSchema.options[previous + 1]
         } evidence`,
       );
     }
@@ -1464,8 +1483,8 @@ export function rollbackState(
   if (index === 0) delete state.classification;
   // Keep the worktree/branch binding, including dirty work, for subsequent attempts.
   const phases = [
-    "triaging",
-    "classified",
+    "planning",
+    "planning",
     "planning",
     "planning",
     "approved",
@@ -1518,7 +1537,7 @@ export function createState(
     issue,
     workerWorktree,
     workerAgent,
-    phase: "triaging",
+    phase: "planning",
     planVersion: 0,
   });
 }
@@ -1548,7 +1567,9 @@ export function blockingPlanFindings(
   findings: z.infer<typeof FindingsSchema>,
 ) {
   return findings.filter((finding) =>
-    ["critical", "high"].includes(finding.severity) && !finding.resolution
+    !finding.resolution && (["critical", "high"].includes(finding.severity) ||
+      (finding.severity === "medium" && finding.mechanism &&
+        finding.evidence?.length))
   );
 }
 
@@ -1561,7 +1582,7 @@ export function deferredPlanFindings(state: LifecycleState) {
 
 /**
  * The code review of the current implementation. A UX review, when present,
- * must cover the same commit; UX review runs only after code findings settle.
+ * must cover the same commit.
  */
 export function requireCurrentCodeReview(
   state: LifecycleState,
@@ -1632,6 +1653,14 @@ export function blockingReviewFindings(state: LifecycleState) {
   return outstandingReviewFindings(state).filter((f) =>
     !isFollowUpSeverity(f.finding.severity)
   );
+}
+export const AUTO_REPAIR_ROUNDS = 2;
+export function automaticRepairCount(state: LifecycleState) {
+  return state.automaticRepairRounds ??
+    (state.reviewDecisions ?? []).filter((d) =>
+      d.source === "auto_repair" && d.planVersion === state.planVersion &&
+      d.rollbackId === state.rollbackId
+    ).length;
 }
 export function activeReviewFix(state: LifecycleState) {
   const decision = state.reviewDecisions?.at(-1);
@@ -1807,6 +1836,7 @@ export function reviewScope(
   state: LifecycleState,
   role: "review_code" | "review_ux",
   baseline: z.infer<typeof GitBaseline> | undefined,
+  legacy = false,
 ): z.infer<typeof ReviewScope> {
   const full = { kind: "full" as const };
   const plan = state.plan;
@@ -1816,11 +1846,11 @@ export function reviewScope(
   ) return full;
   const generation = planningGeneration(state);
   const current = role === "review_code" ? state.codeReview : state.uxReview;
-  const prior = current ??
-    state.reviewHistory?.findLast((h) =>
-      h.role === role && h.issueDigest === state.issue.digest &&
-      h.generation === generation && h.rollbackId === state.rollbackId
-    )?.review;
+  const archived = state.reviewHistory?.findLast((h) =>
+    h.role === role && h.issueDigest === state.issue.digest &&
+    h.generation === generation && h.rollbackId === state.rollbackId
+  );
+  const prior = current ?? archived?.review;
   const fix = state.reviewDecisions?.at(-1);
   if (
     !prior || prior.planVersion !== plan.version ||
@@ -1828,6 +1858,35 @@ export function reviewScope(
     !fix?.result || fix.planVersion !== plan.version ||
     fix.result.commit !== baseline.head
   ) return full;
+  // Unmarked assignments replay the scope rules in force at dispatch.
+  if (!legacy) {
+    const source = role === "review_code" ? fix.codeReview : fix.uxReview;
+    if (
+      current || !source || !archived || !prior.baseline ||
+      state.approval?.planVersion !== plan.version ||
+      state.planVersion !== plan.version ||
+      state.implementation?.head !== baseline.head ||
+      fix.generation !== generation || fix.rollbackId !== state.rollbackId ||
+      fix.commit !== prior.commit || prior.baseline.head !== prior.commit ||
+      baseline.baselineChanged || baseline.baselineComparison !== "same" ||
+      prior.baseline.main !== baseline.main ||
+      prior.baseline.mergeBase !== baseline.mergeBase ||
+      (!baseline.delta && !baseline.deltaRef?.bytes) ||
+      archived.fingerprint !==
+        implementationReviewFingerprint(state, role, prior) ||
+      archived.fingerprint !==
+        implementationReviewFingerprint(state, role, source) ||
+      fix.reviewFingerprint !==
+        aliasedFingerprint(
+          state,
+          codeReviewDigest({
+            ...state,
+            codeReview: fix.codeReview,
+            uxReview: fix.uxReview,
+          }),
+        )
+    ) return full;
+  }
   return {
     kind: "delta",
     base: prior.commit,
@@ -2010,9 +2069,10 @@ export function refreshIssue(
   context.generation += 1;
   context.initialPlanVersion = state.planVersion;
   context.automaticRevisionConsumed = false;
+  delete state.automaticRepairRounds;
   if (state.closeout) state.closeout.decision = "invalidated";
   state.issue = next;
-  state.phase = "triaging";
+  state.phase = "planning";
   delete state.classification;
   delete state.plan;
   delete state.planReview;
@@ -2115,13 +2175,19 @@ export function transition(
   }
   switch (action) {
     case "triage": {
-      requirePhase(state, ["triaging", "classified"]);
+      requirePhase(
+        state,
+        state.plan
+          ? ["triaging", "classified"]
+          : ["triaging", "classified", "planning"],
+      );
       state.classification = ActionSchemas.triage.parse(args);
       state.phase = "classified";
       break;
     }
     case "plan": {
       requirePhase(state, [
+        "triaging",
         "classified",
         "planning",
         "approved",
@@ -2141,6 +2207,7 @@ export function transition(
           ]),
         ];
       }
+      delete state.automaticRepairRounds;
       state.planVersion += 1;
       state.plan = { ...content, version: state.planVersion };
       state.phase = "planning";
@@ -2228,7 +2295,7 @@ export function transition(
       );
       if (undecided.length) {
         throw new Error(
-          `Resolve high/critical findings first: ${
+          `Resolve blocking findings first: ${
             undecided.map((f) => f.id).join(", ")
           }. Only the user can decide the plan is sufficient anyway: approve --handoff <id> --request '<their direction>' with --ignore review_plan/<id> for each finding (or --ignore-remaining) defers them, unresolved, to implementation review`,
         );
@@ -2370,6 +2437,7 @@ export function transition(
         ) throw new Error("Review decision ID already used");
         break;
       }
+      requireCurrentReviews(state);
       if (activeReviewFix(state)) {
         throw new Error(
           "Finish or roll back the selected review repairs first",
@@ -2388,6 +2456,16 @@ export function transition(
           )
         )
       ) throw new Error("Unknown or resolved review finding");
+      if (decision.source === "auto_repair") {
+        const rounds = automaticRepairCount(state);
+        if (
+          rounds >= AUTO_REPAIR_ROUNDS ||
+          pendingReviewFindings(state).some((f) => f.finding.reopening)
+        ) {
+          throw new Error("Explicit review selection required");
+        }
+        state.automaticRepairRounds = rounds + 1;
+      }
       state.reviewDecisions = [...(state.reviewDecisions ?? []), {
         ...decision,
         planVersion: state.plan!.version,

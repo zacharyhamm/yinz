@@ -15,24 +15,22 @@ instruction reorganization and the determinism revision against their baselines.
 
 ```mermaid
 flowchart LR
-    A[Agenda issue] --> T[Triage]
-    T --> P[Plan and review]
-    P --> I[Approved implementation]
+    A[Agenda issue] --> P[Investigate and plan]
+    P --> PR[Review plan]
+    PR -->|Explicit approval| I[Implement]
     I --> R[Technical code review]
-    R -->|Medium or higher findings| D[User selects repairs or accepts findings]
-    R -->|Clean or accepted| U[UX review, once]
-    U -->|Medium or higher findings| D
-    U -->|Clean or accepted| C[Deterministic approved checks]
-    D -->|Repair selected findings| RF[Repair worker]
-    RF --> DR[Delta re-review of the repair diff]
-    DR --> R
+    R --> U[UX review on the same commit]
+    U --> D[Consolidate findings]
+    D -->|Clean or accepted| C[Deterministic approved checks]
+    D -->|Authorized repairs| RF[One repair worker]
+    RF -->|Review repair delta| R
     C --> M[Merge authorization]
     M --> Q[Wait for integration lock]
     Q --> B[Rebase onto local main]
     B --> V[Full CI gate]
     V --> F[Local fast-forward merge]
     F --> S[Outcome and Agenda completion]
-    P -->|Revise| P
+    PR -->|Revise| P
     C -->|Failure| I
     B -->|Conflict| I
     V -->|Failure| I
@@ -279,7 +277,7 @@ Status JSON and readable handoffs show the saved choice. Direct start workflow
 calls accept an already resolved `agent` object; they do not read the launcher
 configuration or apply partial overrides.
 
-Start captures the choice without launching triage. In a controlling Yinz pane:
+Start captures the choice. Drive launches the planner. In a controlling Yinz pane:
 
 ```sh
 scripts/issue-lifecycle --control <control> --item <id> start --input-file /tmp/issue-<id>-start.json
@@ -301,8 +299,10 @@ configuration. No model or effort is hardcoded.
 
 `@yinz/issue-lifecycle` implements the lifecycle. Entry workflows are
 `yinz-issue-start`, `yinz-issue-drive`, `yinz-issue-verify` and `yinz-issue-merge`.
-State phases are `triaging`, `classified`, `planning`, `approved`, `implementing`,
-`ready`, `merged` and `done`. The skill routes phases using current evidence and
+New issues start in `planning`, followed by `approved`, `implementing`,
+`ready`, `merged` and `done`. Historical `triaging` and `classified` states
+resume pending work before planning. The `triage` rollback target restarts
+planning and clears classification. No rollback requires classification. The skill routes phases using current evidence and
 pending work, rather than treating a phase alone as permission to advance.
 
 The repository skill at
@@ -367,14 +367,17 @@ A completed provider turn alone does not establish code correctness.
 
 ### Planning generations and adjudication
 
-Initial triage, planning and review are automatic. One targeted revision and
+The initial planner investigates source, reproduces bugs when practical and
+records acceptance criteria and uncertainty in the summary and assumptions.
+Plan review is automatic. Revision reviews focus on changed steps, earlier
+findings and consequential regressions. One targeted revision and
 review is available per requirements generation, atomically reserved with its
 complete assignment before launch. Resume, rollback, restart, manual planning
 and reinvocation do not replenish it. Only refresh with genuinely changed
 requirements begins a new generation with initial planning and one automatic
 revision; plan versions remain monotonic.
 
-After that allowance, unresolved high/critical findings produce
+After that allowance, unresolved blocking findings produce
 `authorize_plan_revision` with the current plan, original review, effective
 findings, history, revision responses and proposed next version. Repeated drive
 calls reuse the handoff without launching workers. Explicit authorization binds
@@ -390,7 +393,7 @@ review and requirements-generation changes. Stale adjudication and mutations
 during unresolved workers or saved reservations are rejected. Rollback retaining
 a review retains its applicable dispositions; removed or changed reviews cannot
 use them. Supported dispositions require source inspection and an explained
-judgment. Accepting unresolved high/critical risk is user direction, never a
+judgment. Accepting unresolved blocking risk is user direction, never a
 controller disposition, and never becomes a resolution.
 
 ### User-directed plan approval
@@ -402,12 +405,12 @@ findings. At the current `authorize_plan_revision` or `approve_plan` handoff,
 scripts/issue-lifecycle --item <id> approve --handoff <handoff-id> \
   --request '<the user's approval and decision to defer the findings>' \
   --ignore review_plan/<finding-id> [--ignore review_plan/<finding-id> ...]
-# or --ignore-remaining for every unresolved high/critical plan finding
+# or --ignore-remaining for every unresolved blocking plan finding
 ```
 
 records that decision and continues with `drive`. The behavior derives the
 plan version and review fingerprint from the handoff, rejects a stale or
-mismatched one, and requires every unresolved high/critical finding to be
+mismatched one, and requires every unresolved blocking finding to be
 resolved, adjudicated or named; `--ignore` may also name unresolved lower
 findings so reviewers see them. Bare `approve` with blocking findings is still
 refused, and its error names the findings and this decision. Legacy
@@ -574,12 +577,12 @@ branch names or abbreviations.
 
 | Contract | Fields |
 | --- | --- |
-| Triage result | `classification`: `bug`, `feature`, `maintenance` or `security`; `summary`: investigation and acceptance criteria. |
+| Legacy triage result | `classification`: `bug`, `feature`, `maintenance` or `security`; `summary`: investigation and acceptance criteria. |
 | Plan result | `summary`; nonempty `steps` with unique `id`, `description` (including risks) and `files`; `testingStrategy`; nonempty `checks`; optional `assumptions`. Revisions add `revision`: `summary`, `responses` (`findingId`, `status`, `rationale`, nonempty `evidence`) and `acceptedDecisions`. Response status is `addressed`, `disputed` or `unresolved`. |
 | Plan review result | `planVersion`; `findings` with unique `id`, `severity`, `description`, optional `resolution`. Blockers require `requirement`, `mechanism`, nonempty source `evidence`; reopening requires `reopening: {rationale, evidence}` with new evidence. |
 | `start` | Optional `agent` override; launcher flag `--new-worktree` creates or adopts the canonical issue worktree. |
 | `adjudicate-plan` | `handoffId` of the current `authorize_plan_revision` or `approve_plan` handoff (plan version and review fingerprint are derived from it); nonempty `dispositions`: `findingId`, `disposition` (`resolved`, `rejected`, `downgraded`), `rationale`, nonempty `evidence`; lower corrected `severity` required only for downgrade. |
-| `approve` | `handoffId` of the current `approve_plan` handoff (plan version derived); `request`: actual user authorization and scope. To approve despite findings, `ignore` (plan finding IDs, from `--ignore review_plan/<id>`) and/or `ignoreRemaining` (every unresolved high/critical finding) at the current `approve_plan` or `authorize_plan_revision` handoff; see [User-directed plan approval](#user-directed-plan-approval). |
+| `approve` | `handoffId` of the current `approve_plan` handoff (plan version derived); `request`: actual user authorization and scope. To approve despite findings, `ignore` (plan finding IDs, from `--ignore review_plan/<id>`) and/or `ignoreRemaining` (every unresolved blocking finding) at the current `approve_plan` or `authorize_plan_revision` handoff; see [User-directed plan approval](#user-directed-plan-approval). |
 | `drive` | Optional `agent` and `control`; `revisionApproval: {handoffId, request}` from `--handoff` with `--request` authorizes one targeted revision; `autoRepair: {request}` from `--auto-repair --request` records a standing instruction to repair blocking review findings, and `autoRepair: {withdraw: true}` from `--no-auto-repair` withdraws it. |
 | `implement` | Normally run by `drive`. Explicitly, a deliberately selected absolute `worktree` and existing feature `branch`; omitted values default to the recorded worker worktree and its branch. |
 | Implementation result | `summary`; full `commit` of clean issue worktree. |
@@ -597,8 +600,9 @@ branch names or abbreviations.
 | `accept-submission` | Current running pane task's `taskId`; `request`: actual user authorization to import its accepted evidence without waiting for the pane. |
 | `summarize` | `outcomeMet: true`; `summary`: original problem, delivered outcome and limits. Needed only to correct a rolled-back outcome; drive completes a landed merge itself. |
 
-Finding severities are `low`, `medium`, `high`, `critical`. Unresolved high/critical
-plan findings block planning approval unless the user explicitly defers them.
+Finding severities are `low`, `medium`, `high`, `critical`. High and critical findings and demonstrated medium defects block plan approval
+unless explicitly deferred. For medium, give the trigger in `mechanism`, the
+consequence in `description` and supporting `evidence`. Optional improvements are low.
 Implementation review findings of medium
 or higher severity require user direction; users may accept any of them for
 merge. Low implementation findings are follow-ups (`FOLLOW_UP_SEVERITIES`): they
@@ -623,10 +627,8 @@ plans with checks. Approval of the presented plan approves running its checks.
 
 ### Separate implementation reviews
 
-Normal drive runs implement -> technical code review -> (repair rounds) -> one
-UX review -> (repair rounds) -> approved checks -> merge authorization. UX review
-runs only once the code review has no pending finding of medium or higher
-severity. Both visible workers review the same full commit, issue requirements
+Drive runs technical review followed by independent UX review even when
+technical findings remain. Both reviews precede repair selection. Both visible workers review the same full commit, issue requirements
 and current approved plan. Technical review independently challenges behavior
 and design assumptions, traces affected callers and lifecycle paths, and inspects
 weak assertions while reporting every plan step. UX review traces affected
@@ -654,26 +656,29 @@ and accepted receipts resume without duplicate reviewers.
 #### Review rounds
 
 The `address_review_findings` handoff presents the current reviews' blocking
-findings: the code review's alone before UX review runs, both afterwards. It asks
-which to repair or ignore. Selection authorizes an `implement_review_fixes`
+findings together with prior repair attempts. It distinguishes persistent
+defects, reopened concerns and new repair regressions and asks which to
+repair or ignore. Selection authorizes an `implement_review_fixes`
 worker in the existing worktree directly, with no repair plan or approval step.
 The worker repairs only the selected findings from their recorded evidence and
 the user's request, returns a response per finding, and may add focused argv
 `checks` under the check policy. Repairs preserve the original approved plan.
 
-A repair invalidates both reviews. The next code review, and the UX review once it
-has run, are **delta re-reviews**:
+A repair invalidates both reviews. Each role then reviews the delta when
+the following conditions hold.
 
 - Drive binds `scope: {kind: "delta", base, paths, findings}` into the assignment
   when the role has a prior review in the same requirements generation, rollback
   and plan version, the last decision's repair commit is the reviewed HEAD, and
-  history descends from that review's commit. `base` is that commit, `paths` the
+  history descends from that review's commit. Approval, source review fingerprints,
+  captured main and merge base must match. Missing or unknown baselines,
+  ancestry, delta or review identity require full review. `base` is that commit, `paths` the
   repair diff's changed paths (`git_ops.py review-context` returns `deltaPaths`),
   and `findings` the role's prior-finding obligations.
 - The reviewer verifies each listed finding (`priorFindings` outcome) and reports
   only regressions the repair diff introduced. A new finding without `origin`
-  must name an affected path the repair changed; otherwise the import is
-  rejected. A delta code review's template carries plan-step conformance from
+  must name an affected path the repair changed, explain the before/after
+  failure mechanism and give comparison evidence. A delta code review's template carries plan-step conformance from
   its base review.
 - The controller stamps the assignment's `scope` on the review, so the next round
   knows its base. A worker-supplied scope that differs is rejected.
@@ -689,8 +694,8 @@ base is the last UX-reviewed commit, so it covers any intervening code repairs.
 Optional `reviewDecisions` retains selections, actual requests, source reviews,
 legacy repair plans and approvals, and committed results. Decisions bind
 requirements, rollback, plan and the exact current reviews through
-`codeReviewFingerprint`; before UX review runs that is the code review alone, and
-code findings ignored then stay ignored once UX review runs. New decisions record
+`codeReviewFingerprint`. Saved code-only repair selections still run and
+prior code-only ignores still apply after UX review. New decisions record
 their planning `generation` and `rollbackId`. Stale handoffs, reused IDs with
 different input and unknown/duplicate finding references are rejected. Ignored
 findings keep their original severity and unresolved status. In a delta
@@ -756,8 +761,11 @@ it: a merged issue may already be completed in Agenda.
 Where drive would present `address_review_findings`, it records a
 `decide_review` instead: every pending blocking finding is repaired, none
 ignored, with the saved request and `source: "auto_repair"`. It still hands off
-when a pending finding has `reopening`, after three auto-repair rounds under one
-request, or when the scope no longer matches. `drive --no-auto-repair` withdraws
+when a pending finding has `reopening`, after two automatic rounds per plan
+and rollback, or when the scope no longer matches. The count is saved with
+the decision and derived from earlier decisions on legacy issues. Restarting a
+worker or renewing the instruction never resets it. Select each subsequent
+repair explicitly. `drive --no-auto-repair` withdraws
 the instruction.
 
 Existing records need no bulk rewrite. Already-landed receipts remain
@@ -1056,9 +1064,10 @@ guarded procedure retains the issue worktree for inspection through completion.
 
 Installed smoke selectors use disposable Git, Swamp and Agenda state. Use
 `YINZ_SMOKE_REQUIRE_TOOLS=1` so missing Git, Python, Swamp or Agenda fails
-qualification. An installed Swamp that requires account configuration needs
-a separately provisioned fixture configuration directory supplied as
-`YINZ_SMOKE_SWAMP_CONFIG`. Use `YINZ_SMOKE_DENO_DIR` for the offline module
+qualification. The fixture copies the installed Swamp configuration into its
+temporary directory so existing sign-in works and configuration writes stay
+local to the test. Set `YINZ_SMOKE_SWAMP_CONFIG` to copy a separately provisioned
+test config instead. Use `YINZ_SMOKE_DENO_DIR` for the offline module
 cache when it differs from the local Deno cache and `YINZ_SMOKE_DENO_BIN`
 when the installed embedded Deno executable is outside its default location.
 Fixture success establishes
@@ -1075,7 +1084,12 @@ version, and dispatched technical/UX review commit. `status` includes the task's
 submission resource, with its embedded lifecycle states replaced by `beforeDigest`
 and `nextDigest`, as well as the lifecycle and provider records.
 
-New tasks use assignment contract 3. Before the prompt is sent, the controller
+New tasks use assignment contract 3 and bind `evidencePolicy: "medium-defects"`
+into the assignment digest. Submission and receipt replay use the same policy.
+Older assignments keep their original review evidence and revision response
+requirements, including while a worker is still running.
+
+Before the prompt is sent, the controller
 publishes the assignment's files in a private directory outside every worktree,
 `<git-common-dir>/yinz-lifecycle/assignments/<task UUID>/` (mode `0700`, files
 `0400`), and binds its manifest into the prompt:
@@ -1514,8 +1528,13 @@ plan change, review replacement, requirements refresh and rollback clear them.
 Archives retain requirements/generation, rollback, role and fingerprint. A UX-only
 rollback archives only UX and retains matching technical evidence. Archives never
 satisfy current gates. Concern identity includes issue, role, origin fingerprint
-and stable finding ID. Cross-role links preserve independent obligations. The
-packet carries complete saved planning/review decisions, user authorizations,
+and stable finding ID. Cross-role links preserve independent obligations. New delta assignments carry `continuity.packetFormat: "delta"`. Their bound
+packet contains the requirements, approved plan summary, relevant steps and
+checks, outstanding role findings and evidence, applicable decisions, repair
+responses, paths, endpoints and a reference to the authoritative snapshot.
+The complete snapshot and feature diff remain available on demand. The same
+function generates and validates these bytes. Unmarked assignments retain their
+original digests. The full packet carries complete saved planning/review decisions, user authorizations,
 selected findings, legacy repair plans, repair responses, approved and repair checks and failure log
 references; it distinguishes worker-proposed tradeoffs from dispositions and
 actual approvals. Changed requirements retain archives as context without

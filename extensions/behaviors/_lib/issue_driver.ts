@@ -32,11 +32,13 @@ import {
   activeFollowUps,
   activeMergeFailure,
   activeReviewFix,
+  AUTO_REPAIR_ROUNDS,
+  automaticRepairCount,
+  blockingPlanFindings,
   codeReviewFingerprint,
   deferredPlanFindings,
   describeMergeFailure,
   effectivePlanFindings,
-  FindingSchema,
   implementationMergeGate,
   initialPlanning,
   type LifecycleState,
@@ -112,8 +114,6 @@ export const DriveInputSchema = z.object({
   ]).optional(),
 })
   .strip();
-/** Auto-repair rounds per authorization before drive asks the user again. */
-export const AUTO_REPAIR_ROUNDS = 3;
 const AutoRepairSchema = z.object({
   request: UserRequestSchema,
   createdAt: z.iso.datetime(),
@@ -246,12 +246,6 @@ function reviewDecisionReady(state: LifecycleState) {
   }
 }
 
-function blockedFindings(findings: z.infer<typeof FindingSchema>[] = []) {
-  return findings.some((finding) =>
-    ["high", "critical"].includes(finding.severity) && !finding.resolution
-  );
-}
-
 /** Every failed merge attempt, so a later pass cannot hide a flake. */
 function mergeAttemptLines(state: LifecycleState, issueName: string) {
   const failures = state.mergeFailures ?? [];
@@ -339,7 +333,7 @@ function present(
       "Revision authorization does not approve implementation or merge.",
       ...(state.planReview && state.plan
         ? [
-          "Alternatively, inspect cited code and adjudicate supported findings. Accepted unresolved high/critical risks still require user direction.",
+          "Alternatively, inspect cited code and adjudicate supported findings. Accepted unresolved blocking risks still require user direction.",
           "The user may instead decide this plan is sufficient: approving with --ignore defers the named findings, unresolved, to implementation review. Only the user's explicit direction can do this; pending workers, stale handoffs and invalid evidence still block.",
         ]
         : []),
@@ -361,9 +355,32 @@ function present(
     lines.push(
       "Which findings would you like addressed? You may ignore any findings or sign off on merge with findings outstanding.",
       "Selected findings go straight to a repair worker; the next review checks only the repair diff against them.",
-      ...(state.uxReview
-        ? []
-        : ["UX review runs once the code review's findings are settled."]),
+      ...pendingReviewFindings(state).map(({ role, findingId, finding }) => {
+        const review = role === "review_code"
+          ? state.codeReview
+          : state.uxReview;
+        const kind = finding.reopening
+          ? "Reopened"
+          : finding.origin
+          ? "Persistent"
+          : review?.scope?.kind === "delta"
+          ? "Repair regression"
+          : "Pending";
+        const attempts = (state.reviewDecisions ?? []).flatMap((d) =>
+          d.planVersion === state.planVersion &&
+            d.rollbackId === state.rollbackId &&
+            d.result && d.repair.some((r) =>
+              r.role === role && r.findingId === findingId
+            )
+            ? [d.result.commit]
+            : []
+        );
+        return `${kind} ${role}/${findingId} (${finding.severity}): ${finding.description}${
+          attempts.length
+            ? ` Previous repair attempts: ${attempts.join(", ")}`
+            : ""
+        }`;
+      }),
     );
   }
   if (handoff.decision === "approve_review_fixes") {
@@ -932,7 +949,7 @@ function requirementsChangedReason(
   const when = ["approved", "implementing", "ready"].includes(state.phase)
     ? "after plan approval"
     : `during ${state.phase}`;
-  return `Agenda requirements changed ${when}. Refresh returns to triage and invalidates: ${
+  return `Agenda requirements changed ${when}. Refresh restarts planning and invalidates: ${
     impact.invalidates.join("; ") || "no recorded authorizations"
   }. Present the changes and the invalidated approvals; with the user's direction run refresh then drive, or restore the previous Agenda text.`;
 }
@@ -984,7 +1001,7 @@ async function drive(
   const rawDriver = await context.readResource("driver");
   let driver = DriverSchema.parse(rawDriver ?? {});
   // Recovery and worker selection can themselves yield an actionable blocker.
-  const control = input.control ?? input.agent?.control ?? driver.control;
+  let control = input.control ?? input.agent?.control ?? driver.control;
   if (
     control && (driver.control?.session !== control.session ||
       driver.control.paneId !== control.paneId ||
@@ -1018,10 +1035,12 @@ async function drive(
           "The auto-repair request covered earlier requirements, plan or rollback; renew it with drive --auto-repair",
       };
     }
-    if (auto.rounds >= AUTO_REPAIR_ROUNDS) {
+    if (
+      Math.max(auto.rounds, automaticRepairCount(state)) >= AUTO_REPAIR_ROUNDS
+    ) {
       return {
         reason:
-          `Auto-repair stopped after ${AUTO_REPAIR_ROUNDS} rounds; renew it with drive --auto-repair to continue`,
+          `Auto-repair stopped after ${AUTO_REPAIR_ROUNDS} rounds. Select repairs or ignore findings explicitly for each further round`,
       };
     }
     const pending = pendingReviewFindings(state);
@@ -1279,6 +1298,13 @@ async function drive(
         ...original
       } = currentTask.config;
       driver.agent = Settings.parse(original);
+      if (
+        !input.control && recovery?.replacement?.id === currentTask.id &&
+        original.control
+      ) {
+        // An explicit restart can move the worker and controller to a new session.
+        control = driver.control = original.control;
+      }
       driver.assignmentId = currentTask.id;
     }
     if (!driver.agent && state.workerAgent) {
@@ -1375,7 +1401,7 @@ async function drive(
           issueDigest: state.issue.digest,
           planVersion: state.planVersion,
           ...(state.rollbackId ? { rollbackId: state.rollbackId } : {}),
-          rounds: 0,
+          rounds: automaticRepairCount(state),
         },
       };
     }
@@ -1495,15 +1521,15 @@ async function drive(
         );
       }
       let role: z.infer<typeof AgentInputSchema>["role"];
-      if (state.phase === "triaging") role = "triage";
-      else if (state.phase === "classified") role = "plan";
-      else if (state.phase === "planning") {
-        if (!state.plan) throw new Error("Planning has no persisted plan");
-        if (
+      if (state.phase === "triaging" || state.phase === "classified") {
+        role = "plan";
+      } else if (state.phase === "planning") {
+        if (!state.plan) role = "plan";
+        else if (
           !state.planReview ||
           state.planReview.planVersion !== state.plan.version
         ) role = "review_plan";
-        else if (blockedFindings(effectivePlanFindings(state))) {
+        else if (blockingPlanFindings(effectivePlanFindings(state)).length) {
           role = "plan";
         } else {
           return await handoff(
@@ -1575,6 +1601,8 @@ async function drive(
           // approved or not, are guidance only.
           if (activeReviewFix(state)) {
             role = "implement_review_fixes";
+          } else if (!state.uxReview) {
+            role = "review_ux";
           } else if (pendingReviewFindings(state).length) {
             const auto = autoRepairDecision(state);
             if (auto.decision) {
@@ -1584,27 +1612,21 @@ async function drive(
                 ...driver,
                 autoRepair: {
                   ...driver.autoRepair!,
-                  rounds: driver.autoRepair!.rounds + 1,
+                  rounds: automaticRepairCount(decided),
                 },
               };
               handles.push(
-                await context.writeResource("driver", "driver", driver),
-              );
-              handles.push(
                 ...(await saveState(context, "decide_review", decided))
                   .dataHandles,
+                await context.writeResource("driver", "driver", driver),
               );
               continue;
             }
             return await handoff(
               "address_review_findings",
-              (state.uxReview
-                ? "Present technical and UX findings and ask which to repair or ignore before continuing"
-                : "Present the code review's findings and ask which to repair or ignore; UX review runs after code findings are settled") +
+              "Present technical and UX findings together and ask which to repair or ignore before continuing" +
                 (auto.reason ? `. ${auto.reason}` : ""),
             );
-          } else if (!state.uxReview) {
-            role = "review_ux";
           } else {
             requireCurrentReviews(
               state,
@@ -1836,7 +1858,8 @@ async function drive(
         if (applicable(authorization)) next = authorization!.assignment;
         else if (applicable(automatic)) next = automatic!.assignment;
         else if (
-          state.planReview && blockedFindings(effectivePlanFindings(state)) &&
+          state.planReview &&
+          blockingPlanFindings(effectivePlanFindings(state)).length &&
           !(state.planningContext?.automaticRevisionConsumed ??
             state.planVersion > 1) &&
           automatic?.generation !== planningGeneration(state)

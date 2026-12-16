@@ -17,6 +17,7 @@ import {
 import { AgentKindSchema } from "./worker_selection.ts";
 import {
   activeReviewFix,
+  automaticRepairCount,
   codeReviewFingerprint,
   deferredPlanFindings,
   describeMergeFailure,
@@ -38,6 +39,7 @@ import {
 } from "./lifecycle.ts";
 import {
   assignmentCore,
+  assignmentPacket,
   AssignmentSchema,
   canonical,
   evidenceDigest,
@@ -46,7 +48,6 @@ import {
   EvidenceTargetSchema,
   hasContinuityContract,
   ImplementationResult,
-  reviewPacket,
   RoleSchema,
   shellQuote,
   submissionInstructions,
@@ -164,6 +165,7 @@ export const AgentTaskSchema = z.object({
   request: z.string().min(1).optional(),
   // 3 adds private assignment files; tasks saved as 1 or 2 replay unchanged.
   contractVersion: z.literal([2, 3]).optional(),
+  evidencePolicy: AssignmentSchema.shape.evidencePolicy,
   assignmentFiles: AssignmentFilesSchema.optional(),
   continuity: ContinuityContext.optional(),
   round: RoundRecord.optional(),
@@ -495,7 +497,7 @@ function reviewScopeInstructions(
       delta ? `, decoded in ${delta}` : ""
     }. It changes: ${scope.paths.join(", ")}. ${
       files ? "" : `${encoding} `
-    }Verify each prior finding listed in continuity.scope.findings: return priorFindings with an outcome (persists, verified_fixed or reopened), rationale and evidence for each; ${persistence} Report a new finding only for a regression this repair diff introduced; its affectedPaths must include a path the repair changed. Do not re-audit unchanged code or raise unrelated or pre-existing concerns. ${
+    }Verify each prior finding listed in continuity.scope.findings: return priorFindings with an outcome (persists, verified_fixed or reopened), rationale and evidence for each; ${persistence} Report a new finding only for a regression this repair diff introduced; its affectedPaths must include a path the repair changed. Explain the before/after failure mechanism in mechanism and cite comparison evidence in evidence. Do not re-audit unchanged code or raise unrelated or pre-existing concerns. ${
       featureDiff
         ? `The complete feature diff in ${featureDiff} is context only.`
         : "The complete feature diff is context only."
@@ -542,7 +544,7 @@ export function taskPrompt(
     triage:
       "Investigate the issue against the source. Reproduce a bug when practical. Return its classification and an evidence-based summary, including acceptance criteria and uncertainties.",
     plan:
-      "Develop or revise a concrete implementation plan from the issue and investigation. Address existing review findings. Include affected files, risks in step descriptions, assumptions, and a testingStrategy explaining the test selection. Return checks: focused development checks selected per AGENTS.md (never unfiltered full suites), each with a short id, an argv array run verbatim without a shell in the issue worktree, and the plan step IDs it covers. The lifecycle runs every check at the reviewed commit and requires them to pass before merge authorization. Full cargo x ci check is mandatory later in the merge gate unless the user explicitly waives it.",
+      "Develop or revise a concrete implementation plan. Address existing review findings. Include affected files, risks in step descriptions, assumptions, and a testingStrategy explaining the test selection. Return checks: focused development checks selected per AGENTS.md (never unfiltered full suites), each with a short id, an argv array run verbatim without a shell in the issue worktree, and the plan step IDs it covers. The lifecycle runs every check at the reviewed commit and requires them to pass before merge authorization. Full cargo x ci check is mandatory later in the merge gate unless the user explicitly waives it.",
     review_plan:
       "Adversarially review the current plan against the actual code, including whether its checks are valid command argument arrays that execute directly without a shell, use supported flags, are focused and safe to run unattended, and cover the changed behavior and affected callers. Return planVersion and every actionable finding. Do not approve the plan or invent resolutions. An empty findings array is appropriate only after a real review found none.",
     implement:
@@ -564,19 +566,15 @@ export function taskPrompt(
       ? "Only this task may edit the issue worktree."
       : "This is investigation or review: do not edit source files, Git refs, or configuration.",
     "Run every command and check in the foreground. Do not use run_in_background, Monitor, background subagents or any other background job. If a check exceeds the tool timeout, split it into smaller checks rather than backgrounding it.",
-    continuity && role === "review_code"
-      ? continuity.scope?.kind === "delta"
-        ? instructions.replace(
-          "Review the committed diff against local main, issue requirements and the approved plan.",
-          "Review the committed repair diff against the prior findings, issue requirements and the approved plan.",
-        ).replace(
-          "Cover each plan step exactly once and justify deviations.",
-          "Cover each plan step exactly once; the evidence template carries each step's status from the prior review, so change one only when the repair diff changes it, and justify deviations.",
-        )
-        : instructions.replace(
-          "against local main",
-          "from the captured merge base to reviewed HEAD",
-        )
+    continuity?.scope?.kind === "delta"
+      ? role === "review_code"
+        ? "Check technical correctness of the repair and its effects on callers and tests. Cover each step once because the evidence template carries each step's status from the prior review. Update only changed statuses and justify deviations."
+        : "Trace the interactions affected by the repair. Submit a UX assessment with impact, summary, assessedPaths and limitations, including a source-based rationale for no_material_impact."
+      : continuity && role === "review_code"
+      ? instructions.replace(
+        "against local main",
+        "from the captured merge base to reviewed HEAD",
+      )
       : instructions,
     ...logAccess,
     ...(continuity
@@ -617,7 +615,7 @@ export function taskPrompt(
           : [
             `Bound review continuity: ${JSON.stringify(continuity)}`,
             `Authoritative repair/review packet (complete saved snapshot references): ${
-              JSON.stringify(reviewPacket(state))
+              JSON.stringify(assignmentPacket(state, role, continuity))
             }`,
           ]),
       ]
@@ -628,12 +626,17 @@ export function taskPrompt(
           join(references, "review.md")
         } before working.`,
         "Preserve unaffected steps, accepted decisions and tradeoffs. Historical context is not current approval evidence. Reuse finding IDs for persistent concerns; reopening a disposed concern requires new source evidence and an explanation of why its prior disposition no longer holds.",
+        ...(role === "plan" && initialPlanning(state)
+          ? [
+            "Investigate the issue against source and reproduce bugs when practical. Include the investigation, reproduction or limitations and acceptance criteria in the plan summary. Record uncertainties in assumptions.",
+          ]
+          : []),
         role === "plan" && !initialPlanning(state)
           ? "This is a targeted revision. Include revision.summary, acceptedDecisions and a response (addressed, disputed with evidence, or unresolved) to each blocking finding."
           : "Check correctness, scope and unnecessary complexity. Every blocker needs an affected requirement, concrete failure mechanism and source evidence. Missing implementation details, preferences or speculative concerns alone are not high severity.",
         ...(role === "review_plan"
           ? [
-            "Compare the previous plan, review findings, revision responses and current plan in planningContext. Verify fixes and inspect for new defects. Do not invent resolutions or discard prior accepted tradeoffs.",
+            "For revisions, focus on changed steps, prior findings, revision responses and consequential regressions. Verify fixes against source. Do not invent resolutions or discard prior accepted tradeoffs.",
           ]
           : []),
         CHECK_POLICY_SUMMARY,
@@ -650,7 +653,7 @@ export function taskPrompt(
         `Read ${join(references, "review.md")} and ${
           join(references, "dimensions.md")
         } before reviewing.`,
-        "Follow the shared evidence and severity standards. Leave resolution unset for a newly reported defect: a proposed fix is not a resolution. Use resolution only for a concern verified fixed or otherwise supported as resolved. Preserve finding IDs and supported dispositions; reopening a disposed concern requires new evidence and an explanation of why its disposition no longer holds. Historical evidence is not current approval. Follow AGENTS.md focused-test selection; do not run unfiltered full suites.",
+        "Follow the shared evidence and severity standards. Medium requires a demonstrated defect: give the concrete trigger in mechanism, consequence in description and supporting evidence in evidence. Optional improvements are low. Leave resolution unset for a newly reported defect: a proposed fix is not a resolution. Use resolution only for a concern verified fixed or otherwise supported as resolved. Preserve finding IDs and supported dispositions; reopening a disposed concern requires new evidence and an explanation of why its disposition no longer holds. Historical evidence is not current approval. Follow AGENTS.md focused-test selection; do not run unfiltered full suites.",
         role === "review_plan"
           ? "Apply relevant Yinz review dimensions to the proposed behavior and verification coverage against source."
           : "Apply relevant Yinz review dimensions to the committed implementation and affected callers.",
@@ -667,7 +670,9 @@ export function taskPrompt(
         phase: state.phase,
         planVersion: state.planVersion,
         rollbackId: state.rollbackId,
-        classification: state.classification,
+        classification: continuity.packetFormat === "delta"
+          ? undefined
+          : state.classification,
         implementation: state.implementation,
         sourceRef: "assignment.before",
         note: files
@@ -1131,8 +1136,11 @@ export async function prepareTask(
     );
   }
   const phases = {
-    triage: ["triaging", "classified"],
+    triage: state.plan
+      ? ["triaging", "classified"]
+      : ["triaging", "classified", "planning"],
     plan: [
+      "triaging",
       "classified",
       "planning",
       "approved",
@@ -1146,7 +1154,10 @@ export async function prepareTask(
     plan_review_fixes: ["implementing"],
     implement_review_fixes: ["implementing"],
   };
-  if (!phases[args.role].includes(state.phase)) {
+  if (
+    !phases[args.role].includes(state.phase) ||
+    (args.role === "review_plan" && !state.plan)
+  ) {
     throw new Error(`Cannot run ${args.role} in ${state.phase}`);
   }
   if (state.attempt) {
@@ -1249,6 +1260,7 @@ export async function prepareTask(
     beforeDigest: await saveSnapshot(context, state),
     ...(commit ? { reviewCommit: commit } : {}),
     contractVersion: 3 as const,
+    evidencePolicy: "medium-defects" as const,
     createdAt: dependencies.now(),
     round: undefined as z.infer<typeof RoundRecord> | undefined,
     continuity: undefined as z.infer<typeof ContinuityContext> | undefined,
@@ -1304,6 +1316,14 @@ export async function prepareTask(
     assignmentDiffs = await baselineBytes(undefined, baseline);
     baseline = await compactBaseline(diffs(context, dependencies), baseline);
   }
+  const scope = args.role === "review_code" || args.role === "review_ux"
+    ? reviewScope(state, args.role, baseline)
+    : undefined;
+  const packet = {
+    baseline,
+    scope,
+    ...(scope?.kind === "delta" ? { packetFormat: "delta" as const } : {}),
+  };
   identity.continuity = ContinuityContext.parse({
     version: 1,
     assignmentId: identity.id,
@@ -1311,7 +1331,7 @@ export async function prepareTask(
     generation: planningGeneration(state),
     rollbackId: state.rollbackId,
     planVersion: state.planVersion,
-    packetDigest: evidenceDigest(reviewPacket(state)),
+    packetDigest: evidenceDigest(assignmentPacket(state, args.role, packet)),
     reviewFingerprints: (["review_code", "review_ux"] as const).flatMap((
       role,
     ) =>
@@ -1319,10 +1339,7 @@ export async function prepareTask(
         ? [implementationReviewFingerprint(state, role)]
         : []
     ),
-    baseline,
-    ...(baseline && (args.role === "review_code" || args.role === "review_ux")
-      ? { scope: reviewScope(state, args.role, baseline) }
-      : {}),
+    ...packet,
   });
   identity.round = await createRound(context, identity);
   const controlDir = await dependencies.realPath(context.repoDir);
@@ -1391,7 +1408,10 @@ async function createRound(
       : undefined);
   const causes: z.infer<typeof RoundRecord>["launchCauses"] = [];
   const state = task.before;
-  if (!predecessor && task.role === "triage" && state.phase === "triaging") {
+  if (
+    !predecessor &&
+    (task.role === "triage" || (task.role === "plan" && initialPlanning(state)))
+  ) {
     causes.push({
       kind: "initial_work",
       explanation: "First recorded assignment under the new contract",
@@ -1789,6 +1809,10 @@ async function beginRecovery(
   let next = repairRestart
     ? structuredClone(source)
     : rollbackState(source, input.step, id);
+  // Worker restart fences the old assignment with a new rollback ID but spends no new round.
+  if (restart && automaticRepairCount(source)) {
+    next.automaticRepairRounds = automaticRepairCount(source);
+  }
   if (repairRestart && selected) {
     // Import clears the reviews and advances the head before pane cleanup. An
     // explicit restart restores that scope while retaining the imported outcome

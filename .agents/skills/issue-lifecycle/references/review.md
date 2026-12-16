@@ -2,8 +2,8 @@
 
 Inspect source and requirements, not just the plan's prose. Review correctness,
 scope and unnecessary complexity. For revisions, compare the previous plan,
-findings, planner responses, controller dispositions and current plan. Verify
-claimed fixes and look for new defects while preserving supported tradeoffs.
+findings, planner responses, controller dispositions and current plan. Focus on changed steps, prior findings and consequential regressions. Verify
+claimed fixes while preserving supported tradeoffs.
 
 For plan, technical code and UX review, read the [Yinz review dimensions](dimensions.md) and
 apply those relevant to the change. Findings may cite a dimension name in
@@ -16,7 +16,9 @@ A high or critical blocker must identify an affected `requirement`, a concrete
 failure `mechanism`, and nonempty source `evidence` with paths and relevant code
 locations. Explain the trigger and consequence. Missing implementation detail,
 style preferences, speculative concerns and unrelated improvements do not alone
-justify high severity. Use medium or low for nonblocking improvements. Remove
+justify high severity. Reserve medium for demonstrated defects. Record the concrete
+trigger in `mechanism`, consequence in `description` and supporting source or
+behavior in `evidence`. Only low is for optional improvements. Remove
 unsupported findings rather than escalating uncertainty into a blocker.
 
 Reuse a finding's ID when the same concern persists; don't rename it to avoid its
@@ -32,7 +34,7 @@ history nor stale review evidence can approve a new plan.
 The controller owns adjudication. Workers supply evidence and disagreements;
 they do not invoke `adjudicate-plan` or approve implementation. The controller may
 resolve, reject or downgrade a finding only after inspecting its cited code and
-explaining its judgment. Accepting an unresolved high/critical risk is user
+explaining its judgment. Accepting an unresolved blocking risk is user
 direction, not a resolution. Plan blockers remain blocked; implementation review
 findings may be accepted for merge by the user. Keep the original review
 and record dispositions separately against its exact fingerprint.
@@ -74,8 +76,8 @@ nonempty `assessedPaths` describing user tasks/workflows and source paths, and
 `limitations` (possibly empty). No-impact conclusions require tracing affected
 paths; absence of UI-file changes is insufficient.
 
-Technical review comes first; UX review runs once code findings are settled, and
-both must be current at merge. Present the current reviews' pending findings and
+Technical review comes first. UX reviews the same commit even when technical
+findings remain. Both must be current at merge. Present the current reviews' pending findings and
 let the user choose which to repair or ignore. Medium or higher findings need
 that decision; low findings are recorded as follow-ups and start no repair round
 (the user may still select one). Ignored findings remain unresolved, with user
@@ -84,7 +86,8 @@ authorize merge with outstanding findings. Selected repairs go straight to a
 repair worker; repairs require fresh, delta-scoped technical and UX reviews and
 verification. No reviewer or controller may infer permission to fix or ignore a
 finding; only the user's own standing `drive --auto-repair` instruction lets
-drive select every blocking finding for repair. Checks actually performed by either
+drive select every blocking finding for repair for up to two rounds per plan and
+rollback. Reopened findings require explicit direction. Checks actually performed by either
 reviewer remain advisory for structured plans; the lifecycle runs approved checks.
 Follow AGENTS.md's focused-test policy; review never authorizes full suites.
 Plan checks are valid command argument arrays executed directly without a shell;
@@ -101,7 +104,7 @@ review packet. Contract 3 delivers them as read-only files bound by the
 assignment manifest: `packet.json`, `snapshot.json` (which packet `sourceRef`
 paths resolve against), `baseline.json`, and the decoded `feature.diff` and
 `delta.diff`. Contract-2 prompts inline the packet and base64 diffs. Read the
-saved packet, source reviews and referenced failure logs.
+saved packet. For full reviews also consult source reviews and referenced failure logs.
 The captured `baseline.main`, `mergeBase` and `head` are full object IDs. A full
 review (`continuity.scope.kind` is `full` or absent) covers the feature diff
 across the complete merge-base-to-HEAD scope; the delta is optional endpoint
@@ -141,13 +144,19 @@ repairs remain reportable.
 
 ### Delta re-review
 
+When `continuity.packetFormat` is `delta`, read `packet.json`, the evidence
+template and `delta.diff`. The packet includes requirements, the approved plan
+summary, relevant steps and checks, outstanding findings, dispositions, responses
+and endpoints. Consult `snapshot.json` and `feature.diff` on demand. Unmarked
+assignments retain the original packet and digest.
+
 After a repair pass, the assignment's `continuity.scope` is
 `{kind: "delta", base, paths, findings}`: `base` is the last commit your role
 reviewed, `paths` the files the repair diff (`delta.diff`) changes, and
 `findings` the prior findings you must account for. Verify each listed finding
 with a `priorFindings` outcome. Report a new finding only for a regression the
-repair diff introduced; its `affectedPaths` must include a changed path, or the
-submission is rejected. Do not re-audit unchanged code or raise unrelated or
+repair diff introduced. Explain the before/after change in `mechanism`, cite
+comparison `evidence` and include a changed path in `affectedPaths`. Do not re-audit unchanged code or raise unrelated or
 pre-existing concerns; the complete feature diff is context only. A delta code
 review's template carries each plan step's status from the base review: change
 one only if the repair changed it. The controller stamps the assigned `scope` on

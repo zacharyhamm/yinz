@@ -1096,7 +1096,7 @@ Deno.test("start with newWorktree records the created canonical worktree; repeat
     const started = await loadState(fixture.context);
     equal(started.workerWorktree, canonical);
     equal(started.workerAgent, { kind: "claude" });
-    equal(started.phase, "triaging");
+    equal(started.phase, "planning");
     assert(logged.includes("Created {worktree} on {branch} from local main"));
     await git(canonical, "symbolic-ref", "--quiet", "HEAD");
     const branch = await new Deno.Command("git", {
@@ -1502,6 +1502,19 @@ Deno.test("verify runs approved checks at the reviewed commit and refuses a move
     await stubAgenda(repo, false, bin);
     Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
     const { fixture, worktree, head } = await reviewedMarker(repo);
+    await rejects(() =>
+      behavior.methods.review_code.execute({
+        planVersion: 1,
+        commit: head,
+        findings: [],
+        steps: [{ id: "marker", status: "implemented" }],
+        scope: {
+          kind: "delta",
+          base: "b".repeat(40),
+          paths: ["m.txt"],
+          findings: [],
+        },
+      }, fixture.context), "matching repair baseline");
     await behavior.methods.verify.execute({}, fixture.context);
     const verification = (await loadState(fixture.context)).verification!;
     equal(verification.commit, head);
@@ -2530,6 +2543,9 @@ if request["action"] == "inspect":
           JSON.stringify(repo)
         },"branch":"fixture","head":"${head}","main":"${head}","clean":True}))
  sys.exit(0)
+if request["action"] == "bootstrap-fence":
+ print("{}")
+ sys.exit(0)
 assert request["action"] == "receipt", request
 if ${JSON.stringify(status)} == "unreadable":
  print(json.dumps({"error":"cannot read receipt"}))
@@ -2565,7 +2581,7 @@ print(${JSON.stringify(JSON.stringify(status === "malformed" ? {} : raw))})\n`,
       }
       equal(
         await Deno.readTextFile(log),
-        "agenda-workspace\ninspect\nreceipt\n",
+        "agenda-workspace\ninspect\nbootstrap-fence\nreceipt\n",
       );
     }
   } finally {

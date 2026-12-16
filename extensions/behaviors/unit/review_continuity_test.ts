@@ -1,3 +1,4 @@
+import { codeOnlyDecision } from "./fixtures/issue_review/legacy.ts";
 import {
   activeReviewFix,
   archiveReviews,
@@ -19,7 +20,9 @@ import {
 } from "../_lib/lifecycle.ts";
 import {
   assignmentCore,
+  assignmentPacket,
   AssignmentSchema,
+  canonical,
   evidenceDigest,
   reviewPacket,
   validateAssignment,
@@ -279,6 +282,7 @@ Deno.test("continuity: delta scope is controller-bound and stamped on review evi
     head: repairedHead,
     previousHead: head,
     delta: "repair diff",
+    baselineComparison: "same" as const,
     ancestry: "descendant" as const,
     deltaPaths: ["check.ts"],
   };
@@ -752,7 +756,7 @@ function goldenPacketStates() {
   // A decision on code findings before UX review runs.
   const codeOnly = reviewed();
   delete codeOnly.uxReview;
-  const codeStage = transition(codeOnly, "decide_review", {
+  const codeStage = codeOnlyDecision(codeOnly, {
     id,
     reviewFingerprint: codeReviewFingerprint(codeOnly),
     request: "Repair the code finding",
@@ -792,4 +796,154 @@ Deno.test("reviewPacket output is byte-stable for bound assignments", () => {
   assert(
     Object.keys(actual).length === Object.keys(GOLDEN_PACKET_DIGESTS).length,
   );
+});
+
+Deno.test("compact delta packets bind outstanding evidence and cut multi-round reading by at least 80%", () => {
+  let state = selected();
+  for (const commit of ["d".repeat(40), "e".repeat(40), "f".repeat(40)]) {
+    const previous = state.codeReview!.commit;
+    const responses = selectedRepairFindings(state).map((p) => ({
+      finding: p.ref,
+      status: "addressed",
+      rationale: "Preserved earlier failures",
+      affectedPaths: ["check.ts"],
+      evidence: ["check.ts:4", "probe.log"],
+      checkIds: ["check"],
+    }));
+    state = transition(state, "implement_review_fixes", {
+      commit,
+      summary: "Repaired",
+      responses,
+    });
+    const endpoint = {
+      ...baseline,
+      previousHead: previous,
+      head: commit,
+      ancestry: "descendant" as const,
+      baselineComparison: "same" as const,
+      delta: "repair diff",
+      deltaPaths: ["check.ts"],
+    };
+    const scope = reviewScope(state, "review_code", endpoint);
+    assert(scope.kind === "delta");
+    if (commit === "f".repeat(40)) {
+      const c = { packetFormat: "delta" as const, scope, baseline: endpoint };
+      const packet = assignmentPacket(state, "review_code", c);
+      assert("dispositions" in packet);
+      equal(packet.requirements.digest, issue.digest);
+      equal(packet.approvedPlan.summary, plan.summary);
+      equal(packet.approvedPlan.steps[0].id, "check");
+      equal(packet.checks[0].id, "check");
+      equal(packet.responses[0].evidence[1], "probe.log");
+      equal(packet.priorFindings.length, 1);
+      equal(packet.priorFindings[0].ref.role, "review_code");
+      assert(packet.priorFindings[0].evidence.includes("check.ts:3"));
+      equal(packet.dispositions.length, 3);
+      equal(packet.sourceRef, "assignment.before");
+      equal(packet.base, previous);
+      equal(packet.head, commit);
+      for (
+        const field of [
+          "currentPlan",
+          "planningContext",
+          "reviewArchives",
+          "currentReviews",
+          "userReviewAuthorizations",
+        ]
+      ) {
+        assert(!(field in packet));
+      }
+      const bytes = (x: unknown) =>
+        new TextEncoder().encode(canonical(x)).length;
+      const compact = bytes(packet), full = bytes(reviewPacket(state));
+      console.log(`Delta packet: ${compact} bytes vs ${full} full`);
+      assert(compact <= full * 0.2);
+      const task = assignment(state, "review_code", true, 3, {
+        reviewCommit: commit,
+        baseline: endpoint,
+        scope,
+      });
+      validateAssignment(task); // Unmarked historical delta, full packet.
+      const { digest: _digest, promptDigest, ...core } = task;
+      const marked = {
+        ...core,
+        continuity: {
+          ...task.continuity!,
+          ...c,
+          packetDigest: evidenceDigest(packet),
+        },
+      };
+      const current = {
+        ...marked,
+        promptDigest,
+        digest: evidenceDigest(marked),
+      };
+      validateAssignment(current);
+      const outcomes = scope.findings.map((finding) => ({
+        finding,
+        outcome: "verified_fixed",
+        rationale: "Confirmed",
+        evidence: ["probe.log"],
+      }));
+      const regression = { ...finding, id: "new", mechanism: undefined };
+      rejects(() =>
+        validateEvidence(current, {
+          role: "review_code",
+          evidence: {
+            steps: [{ id: "check", status: "implemented" }],
+            priorFindings: outcomes,
+            findings: [regression],
+          },
+        }), "before/after");
+      current.continuity.packetDigest = task.continuity!.packetDigest;
+      rejects(() => validateAssignment(current), "continuity");
+      for (
+        const change of [
+          { baselineChanged: true },
+          { baselineComparison: "unknown" as const },
+          { delta: undefined },
+          { mergeBase: head },
+        ]
+      ) {
+        equal(
+          reviewScope(state, "review_code", { ...endpoint, ...change }).kind,
+          "full",
+        );
+      }
+      equal(
+        reviewScope({ ...state, approval: undefined }, "review_code", endpoint)
+          .kind,
+        "full",
+      );
+      state.reviewHistory!.findLast((h) => h.role === "review_code")!
+        .fingerprint = "0".repeat(64);
+      equal(reviewScope(state, "review_code", endpoint).kind, "full");
+      return;
+    }
+    const fix = state.reviewDecisions!.at(-1)!;
+    for (const role of ["review_code", "review_ux"] as const) {
+      const review = role === "review_code" ? fix.codeReview : fix.uxReview!;
+      const origin = responses.find((r) => r.finding.role === role)!.finding;
+      state = transition(state, role, {
+        ...review,
+        commit,
+        baseline: endpoint,
+        scope: reviewScope(state, role, endpoint),
+        findings: [{ ...review.findings[0], origin }],
+        priorFindings: [{
+          finding: origin,
+          outcome: "persists",
+          rationale: "Still fails on second check",
+          evidence: ["probe.log"],
+        }],
+      });
+    }
+    state = transition(state, "decide_review", {
+      id: crypto.randomUUID(),
+      reviewFingerprint: codeReviewFingerprint(state),
+      request: "Repair both failures",
+      repair: fix.repair,
+      ignore: [],
+    });
+  }
 });

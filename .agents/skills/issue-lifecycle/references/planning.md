@@ -1,7 +1,10 @@
 # Planning standards
 
-Read the issue requirements, investigation, exact user assignment, and recorded
-planning context before planning. Inspect relevant source. State the intended
+Read the issue requirements, exact user assignment and recorded planning context.
+The initial planner investigates relevant source and reproduces bugs when practical.
+Record the investigation, reproduction or limitations and acceptance criteria in
+the plan summary. Put unresolved uncertainties in assumptions. Use any saved
+triage evidence as context. No classification is required. State the intended
 behavior, affected files, concrete steps, risks, assumptions and focused checks.
 Keep scope proportional to the requirement; avoid unnecessary abstractions,
 configuration, migrations and unrelated improvements.
@@ -9,7 +12,7 @@ configuration, migrations and unrelated improvements.
 Use the applicable [Yinz review dimensions](dimensions.md) to check proposed
 behavior, affected callers and verification coverage against repository rules.
 
-For a revision, compare the previous plan with its review and applicable
+For a targeted revision, compare the previous plan with its review and applicable
 controller dispositions. Preserve unaffected steps, step IDs and accepted
 tradeoffs. Change only what the findings or new user instructions justify.
 Return the whole updated plan plus `revision` containing:

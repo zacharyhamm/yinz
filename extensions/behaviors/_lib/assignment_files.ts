@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { z } from "npm:zod@4.6.7";
 import {
+  blockingPlanFindings,
   initialPlanning,
   type LifecycleState,
   previousPlanFindings,
@@ -15,10 +16,10 @@ import {
   selectedRepairFindings,
 } from "./lifecycle.ts";
 import {
+  assignmentPacket,
   type AssignmentTask,
   canonical,
   type EvidenceTargetSchema,
-  reviewPacket,
   type RoleSchema,
   SubmitRoleSchemas,
 } from "./issue_evidence.ts";
@@ -136,6 +137,7 @@ export function evidenceTemplate(
   task:
     & Pick<AssignmentSource, "role" | "before" | "reviewCommit">
     & Partial<Pick<AssignmentSource, "continuity">>,
+  legacyPlan = false,
 ): { role: Role; evidence: Record<string, unknown> } {
   const state: LifecycleState = task.before;
   const plan = state.plan;
@@ -161,23 +163,29 @@ export function evidenceTemplate(
       case "triage":
         return { classification: "", summary: "" };
       case "plan": {
-        if (initialPlanning(state) || !plan) return planSkeleton();
+        if (initialPlanning(state) || (legacyPlan && !plan)) {
+          return planSkeleton();
+        }
         return {
-          summary: plan.summary,
-          steps: plan.steps,
-          testingStrategy: plan.testingStrategy,
-          ...(plan.assumptions ? { assumptions: plan.assumptions } : {}),
-          checks: plan.checks ?? planSkeleton().checks,
+          ...(plan
+            ? {
+              summary: plan.summary,
+              steps: plan.steps,
+              testingStrategy: plan.testingStrategy,
+              ...(plan.assumptions ? { assumptions: plan.assumptions } : {}),
+              checks: plan.checks ?? planSkeleton().checks,
+            }
+            : planSkeleton()),
           revision: {
             summary: "",
-            responses: previousPlanFindings(state).filter((f) =>
-              ["high", "critical"].includes(f.severity) && !f.resolution
-            ).map((f) => ({
-              findingId: f.id,
-              status: "",
-              rationale: "",
-              evidence: [],
-            })),
+            responses: blockingPlanFindings(previousPlanFindings(state))
+              .filter((f) => !legacyPlan || f.severity !== "medium")
+              .map((f) => ({
+                findingId: f.id,
+                status: "",
+                rationale: "",
+                evidence: [],
+              })),
             acceptedDecisions: [],
           },
         };
@@ -257,7 +265,9 @@ export function assignmentFileContents(
     ),
   );
   contents.set("snapshot", encoder.encode(canonical(task.before)));
-  const packet = canonical(reviewPacket(task.before));
+  const packet = canonical(
+    assignmentPacket(task.before, task.role, continuity),
+  );
   // evidenceDigest is sha256(canonical(...)), so these bytes hash to packetDigest.
   if (sha256(encoder.encode(packet)) !== continuity.packetDigest) {
     throw new Error(
@@ -470,7 +480,15 @@ export async function publishAssignmentFiles(
           ? await baselineBytes(diffs, baseline)
           : undefined,
       );
-      return contents.get(key);
+      const bytes = contents.get(key);
+      // A pending planner may have a pre-revision template. publishFile still checks its saved digest.
+      if (
+        key === "template" && task.role === "plan" && bytes &&
+        sha256(bytes) !== file.sha256
+      ) {
+        return pretty(evidenceTemplate(task, true));
+      }
+      return bytes;
     });
   }
   const manifest = manifestBytes(files);

@@ -1,3 +1,4 @@
+import { codeOnlyDecision } from "./fixtures/issue_review/legacy.ts";
 /** Review diffs out of line, preserved fingerprints and one-time compaction. */
 import { Buffer } from "node:buffer";
 import { join } from "node:path";
@@ -175,7 +176,7 @@ function legacyIssue(): LifecycleState {
     state,
     "review_code",
   );
-  state = transition(state, "decide_review", {
+  state = codeOnlyDecision(state, {
     id: "a6da10b0-c980-4b82-b920-000000000001",
     reviewFingerprint: codeReviewFingerprint(state),
     request: "Repair the race",
@@ -208,7 +209,7 @@ function legacyIssue(): LifecycleState {
       ancestry: "descendant",
     }),
   });
-  state = transition(state, "decide_review", {
+  state = codeOnlyDecision(state, {
     id: "a6da10b0-c980-4b82-b920-000000000002",
     reviewFingerprint: codeReviewFingerprint(state),
     request: "Accept both for now",

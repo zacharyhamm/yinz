@@ -490,7 +490,7 @@ Deno.test("ignoreRemaining expands to every blocking finding not selected for re
   equal(all.ignore, [{ role: "review_code", findingId: "race" }]);
 });
 
-Deno.test("decide-review binds a code-stage handoff before UX review runs", () => {
+Deno.test("a legacy code-only handoff cannot select new repairs before UX review", () => {
   const state = withFindings();
   delete state.uxReview;
   const current = handoff(state, "address_review_findings");
@@ -513,16 +513,9 @@ Deno.test("decide-review binds a code-stage handoff before UX review runs", () =
     repair: [{ role: "review_code", findingId: "race" }],
     ignore: [],
   });
-  const next = transition(state, "decide_review", decision);
-  equal(next.reviewDecisions![0].uxReview, undefined);
-  // UX findings are not selectable before UX review runs.
   rejects(
-    () =>
-      transition(state, "decide_review", {
-        ...(decision as object),
-        repair: [{ role: "review_ux", findingId: "copy" }],
-      }),
-    "Unknown or resolved review finding",
+    () => transition(state, "decide_review", decision),
+    "Current UX review",
   );
 });
 
@@ -686,7 +679,7 @@ Deno.test("plan approval with unresolved blocking findings is refused by default
   rejects(
     () =>
       transition(state, "approve", { planVersion: 1, request: "Implement" }),
-    "Resolve high/critical findings first: gap, scope",
+    "Resolve blocking findings first: gap, scope",
   );
   rejects(
     () =>
@@ -699,7 +692,7 @@ Deno.test("plan approval with unresolved blocking findings is refused by default
           findingIds: ["gap"],
         },
       }),
-    "Resolve high/critical findings first: scope",
+    "Resolve blocking findings first: scope",
   );
 });
 

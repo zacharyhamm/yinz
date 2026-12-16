@@ -4,18 +4,22 @@ import { z } from "npm:zod@4.6.7";
 import {
   ActionSchemas,
   activeReviewFix,
+  blockingPlanFindings,
   implementationReviewFingerprint,
   initialPlanning,
   planningGeneration,
   previousPlanFindings,
+  priorFindingObligations,
   priorImplementationFindings,
   recordFeedback,
   RepairResultSchema,
+  repositoryPath,
   reviewScope,
   RevisionPlanSchema,
   selectedRepairFindings,
   StateSchema,
   transition,
+  validateFindingEvidence,
   validateImplementationReview,
   validatePlanReview,
   validateRepairMappings,
@@ -165,6 +169,7 @@ const AssignmentCoreSchema = z.object({
   reviewCommit: Commit.optional(),
   // 3 is contract 2 plus private assignment files; the digest core is the same.
   contractVersion: z.literal([2, 3]).optional(),
+  evidencePolicy: z.literal("medium-defects").optional(),
   continuity: ContinuityContext.optional(),
   round: RoundRecord.optional(),
 }).strict();
@@ -212,6 +217,7 @@ export type AssignmentTask = {
   request?: string;
   reviewCommit?: string;
   contractVersion?: 2 | 3;
+  evidencePolicy?: Assignment["evidencePolicy"];
   continuity?: z.infer<typeof ContinuityContext>;
   round?: z.infer<typeof RoundRecord>;
 };
@@ -234,6 +240,7 @@ export function assignmentCore(
     request: task.request,
     reviewCommit: task.reviewCommit,
     contractVersion: task.contractVersion,
+    evidencePolicy: task.evidencePolicy,
     continuity: task.continuity,
     round: task.round,
   });
@@ -328,6 +335,90 @@ export function reviewPacket(state: z.infer<typeof StateSchema>) {
     ],
   };
 }
+/** Only marked re-reviews use the compact form. Unmarked packet bytes are immutable. */
+export function assignmentPacket(
+  state: z.infer<typeof StateSchema>,
+  role: z.infer<typeof RoleSchema>,
+  { packetFormat, scope, baseline }: Pick<
+    z.infer<typeof ContinuityContext>,
+    "packetFormat" | "scope" | "baseline"
+  >,
+) {
+  if (!packetFormat) return reviewPacket(state);
+  const fix = state.reviewDecisions?.at(-1);
+  const plan = state.plan;
+  if (
+    (role !== "review_code" && role !== "review_ux") ||
+    scope?.kind !== "delta" ||
+    !plan || !fix?.result || !baseline
+  ) throw new Error("Invalid delta packet assignment");
+  const priorFindings = priorFindingObligations(state, role);
+  const ids = new Set(priorFindings.map((p) => p.ref.findingId));
+  const responses = fix.result.responses ?? [];
+  const paths = new Set(
+    [
+      ...scope.paths,
+      ...priorFindings.flatMap((p) => p.finding.affectedPaths ?? []),
+      ...responses.flatMap((r) => r.affectedPaths),
+    ].map(repositoryPath),
+  );
+  const checkIds = new Set([
+    ...priorFindings.flatMap((p) => p.finding.checkIds ?? []),
+    ...responses.flatMap((r) => r.checkIds),
+  ]);
+  const checks = [
+    ...(plan.checks ?? []),
+    ...state.reviewDecisions!.flatMap((d) =>
+      d.planVersion === plan.version && d.result
+        ? [
+          ...(d.approval ? d.plan?.checks ?? [] : []),
+          ...(d.result.checks ?? []),
+        ]
+        : []
+    ),
+  ];
+  const covered = new Set(
+    checks.filter((c) => checkIds.has(c.id)).flatMap((c) => c.covers),
+  );
+  const steps = plan.steps.filter((s) =>
+    covered.has(s.id) || s.files.some((f) => paths.has(repositoryPath(f)))
+  );
+  const dispositions = state.reviewDecisions!.flatMap((d, index) => {
+    if (
+      d.generation !== fix.generation || d.rollbackId !== fix.rollbackId ||
+      d.planVersion !== plan.version
+    ) return [];
+    const relevant = (r: typeof d.repair[number]) =>
+      r.role === role && ids.has(r.findingId);
+    const repair = d.repair.filter(relevant);
+    const ignore = d.ignore.filter(relevant);
+    return repair.length || ignore.length
+      ? [{
+        sourceRef: `assignment.before.reviewDecisions[${index}]`,
+        commit: d.commit,
+        request: d.request,
+        repair,
+        ignore,
+      }]
+      : [];
+  });
+  return {
+    requirements: state.issue,
+    approvedPlan: { version: plan.version, summary: plan.summary, steps },
+    checks: checks.filter((c) =>
+      checkIds.has(c.id) || c.covers.some((id) =>
+        steps.some((s) => s.id === id)
+      ) || fix.result?.checks?.includes(c)
+    ),
+    priorFindings,
+    dispositions,
+    responses,
+    base: scope.base,
+    head: baseline.head,
+    paths: scope.paths,
+    sourceRef: "assignment.before",
+  };
+}
 export function validateAssignment(assignment: Assignment) {
   const { digest, promptDigest: _prompt, ...core } = assignment;
   if (hasContinuityContract(assignment.contractVersion)) {
@@ -352,7 +443,10 @@ export function validateAssignment(assignment: Assignment) {
       c.generation !== assignment.generation ||
       c.rollbackId !== assignment.before.rollbackId ||
       c.planVersion !== assignment.before.planVersion ||
-      c.packetDigest !== evidenceDigest(reviewPacket(assignment.before)) ||
+      c.packetDigest !==
+        evidenceDigest(
+          assignmentPacket(assignment.before, assignment.role, c),
+        ) ||
       canonical(c.reviewFingerprints) !== canonical(fingerprints) ||
       (assignment.reviewCommit &&
         c.baseline?.head !== assignment.reviewCommit) ||
@@ -368,7 +462,12 @@ export function validateAssignment(assignment: Assignment) {
           assignment.role === "review_ux") ||
           canonical(c.scope) !==
             canonical(
-              reviewScope(assignment.before, assignment.role, c.baseline),
+              reviewScope(
+                assignment.before,
+                assignment.role,
+                c.baseline,
+                !c.packetFormat && c.scope.kind === "delta",
+              ),
             )))
     ) {
       throw new Error(
@@ -509,13 +608,16 @@ export function validateEvidence(assignment: Assignment, raw: unknown) {
       }
     }
   }
+  // Pending assignments and accepted receipts share the policy saved at dispatch.
+  const mediumDefects = assignment.evidencePolicy === "medium-defects";
+  const delta = assignment.continuity?.packetFormat === "delta";
+  if ((mediumDefects || delta) && "findings" in payload.evidence) {
+    validateFindingEvidence(payload.evidence.findings, delta);
+  }
   if (payload.role === "plan" && !initialPlanning(state)) {
     const { revision } = RevisionPlanSchema.parse(payload.evidence);
-    for (
-      const finding of previousPlanFindings(state).filter((f) =>
-        ["high", "critical"].includes(f.severity) && !f.resolution
-      )
-    ) {
+    for (const finding of blockingPlanFindings(previousPlanFindings(state))) {
+      if (!mediumDefects && finding.severity === "medium") continue;
       if (!revision.responses.some((r) => r.findingId === finding.id)) {
         throw new Error(
           `Revision must respond to blocking finding ${finding.id}`,

@@ -197,6 +197,7 @@ function source(
   state: LifecycleState,
   role: Role,
   override: Partial<NonNullable<AssignmentSource["continuity"]>> = {},
+  evidencePolicy?: AssignmentTask["evidencePolicy"],
 ) {
   const reviewCommit = role === "implement" || role === "triage" ||
       role === "plan" || role === "review_plan"
@@ -214,6 +215,7 @@ function source(
       cwd: "/repo",
     }),
     contractVersion: 3 as const,
+    evidencePolicy,
     round: {
       assignmentId: id,
       role,
@@ -371,6 +373,7 @@ Deno.test("delta code re-review templates carry step conformance and omit follow
     }],
     baseline,
   });
+  s = transition(s, "review_ux", { ...reviewed().uxReview, findings: [] });
   s = transition(s, "decide_review", {
     id,
     reviewFingerprint: codeReviewFingerprint(s),
@@ -581,6 +584,40 @@ const filled = (role: Role, e: Evidence): Evidence => {
   }
 };
 
+Deno.test("revision responses follow the evidence policy saved at dispatch", () => {
+  const state = revising();
+  state.planReview!.findings.push({ ...finding, severity: "medium" });
+  const legacy = source(state, "plan");
+  const current = source(state, "plan", {}, "medium-defects");
+  const completed = {
+    role: "plan",
+    evidence: filled("plan", evidenceTemplate(legacy.task, true).evidence),
+  };
+  validateEvidence(legacy.assignment, completed);
+  throws(
+    () => validateEvidence(current.assignment, completed),
+    "Revision must respond to blocking finding same",
+  );
+  validateEvidence(current.assignment, {
+    role: "plan",
+    evidence: filled("plan", evidenceTemplate(current.task).evidence),
+  });
+  throws(
+    () =>
+      validateEvidence(legacy.assignment, {
+        ...completed,
+        evidence: {
+          ...completed.evidence,
+          revision: {
+            ...completed.evidence.revision as Evidence,
+            responses: [],
+          },
+        },
+      }),
+    "Revision must respond to blocking finding blocking",
+  );
+});
+
 Deno.test("an unedited template is rejected and filling only placeholders is accepted", () => {
   const cases: [Role, LifecycleState][] = [
     ["triage", createState(issue)],
@@ -659,6 +696,28 @@ async function listing(directory: string) {
   }
   return entries.sort();
 }
+
+Deno.test("missing plan templates regenerate with the saved contract after rollback", async () => {
+  const state = planned();
+  delete state.plan;
+  const { task } = source(state, "plan");
+  const files = assignmentFileContents(task);
+  assert("revision" in evidenceTemplate(task).evidence);
+  const original = assignmentFileContents(source(classified(), "plan").task)
+    .get("template")!;
+  files.set("template", original);
+  const root = await Deno.makeTempDir();
+  try {
+    const assignmentFiles = assignmentManifest(join(root, id), files);
+    await publishAssignmentFiles({ ...task, assignmentFiles });
+    equal(
+      await Deno.readTextFile(assignmentFiles.files.template.path),
+      decode(original),
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
 
 Deno.test("publication is private, immutable and idempotent", async () => {
   const { root, directory, task } = await tempTask();

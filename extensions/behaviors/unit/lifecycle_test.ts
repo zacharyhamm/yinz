@@ -271,9 +271,10 @@ Deno.test("every lifecycle step can be restarted while retaining only prerequisi
 Deno.test("rollback cannot skip missing prerequisites and permits retrying the initial step", () => {
   const initial = createState(issue);
   const id = "a6da10b0-c980-4b82-b920-640238095f1b";
-  equal(rollbackState(initial, "triage", id).phase, "triaging");
-  for (const step of LifecycleStepSchema.options.slice(1)) {
-    rejects(() => rollbackState(initial, step, id), "missing triage evidence");
+  equal(rollbackState(initial, "triage", id).phase, "planning");
+  equal(rollbackState(initial, "plan", id).phase, "planning");
+  for (const step of LifecycleStepSchema.options.slice(2)) {
+    rejects(() => rollbackState(initial, step, id), "missing plan evidence");
   }
   equal(rollbackState(ready(), "merge", id).phase, "ready");
   rejects(
@@ -353,7 +354,7 @@ Deno.test("approval requires review and resolution of high or critical findings"
   rejects(
     () =>
       transition(state, "approve", { planVersion: 1, request: "Implement" }),
-    "Resolve high/critical",
+    "Resolve blocking",
   );
   state = transition(state, "review_plan", {
     planVersion: 1,
@@ -965,20 +966,14 @@ Deno.test("Agenda description change invalidates decisions but preserves plan nu
     note: "Changed acceptance criteria",
     digest: "d".repeat(64),
   });
-  equal(state.phase, "triaging");
+  equal(state.phase, "planning");
   equal(state.implementation?.worktree, "/tmp/issue-85");
   assert(
     !state.plan && !state.classification && !state.approval &&
       !state.codeReview && !state.mergeAuthorization,
   );
-  const next = transition(
-    transition(state, "triage", {
-      classification: "bug",
-      summary: "Updated reproduction",
-    }),
-    "plan",
-    plan,
-  );
+  const next = transition(state, "plan", plan);
+  equal(next.classification, undefined);
   equal(next.plan?.version, 2);
   rejects(
     () => refreshIssue(state, { ...issue, itemId: 86 }),
@@ -1542,14 +1537,14 @@ Deno.test("adjudications preserve the review, gate by effective severity and rej
       disposition: f.id,
       rationale: "Inspected the guarded caller",
       evidence: ["src/caller.rs:20 checks the input"],
-      ...(f.id === "downgraded" ? { severity: "medium" } : {}),
+      ...(f.id === "downgraded" ? { severity: "low" } : {}),
     })),
   };
   const state = transition(original, "adjudicate_plan", input);
   equal(state.planReview, original.planReview);
   equal(
     effectivePlanFindings(state).map((f) =>
-      !!f.resolution || f.severity === "medium"
+      !!f.resolution || f.severity === "low"
     ),
     [true, true, true],
   );
@@ -1561,7 +1556,7 @@ Deno.test("adjudications preserve the review, gate by effective severity and rej
   rejects(
     () =>
       transition(original, "approve", { planVersion: 1, request: "Implement" }),
-    "Resolve high/critical",
+    "Resolve blocking",
   );
   for (
     const stale of [
@@ -2051,22 +2046,16 @@ Deno.test("low findings become follow-ups that need no decision and stay unresol
   equal(pendingReviewFindings(raised).map((f) => f.findingId), ["nit"]);
 
   // Selecting a follow-up for repair takes it out of the deferred list.
-  const selected = transition(
+  const withNit = withUx(
     transition(implementing(), "review_code", { ...review, findings: [nit] }),
-    "decide_review",
-    {
-      id: decisionId,
-      reviewFingerprint: codeReviewFingerprint(
-        transition(implementing(), "review_code", {
-          ...review,
-          findings: [nit],
-        }),
-      ),
-      request: "Fix the nit too",
-      repair: [{ role: "review_code", findingId: "nit" }],
-      ignore: [],
-    },
   );
+  const selected = transition(withNit, "decide_review", {
+    id: decisionId,
+    reviewFingerprint: codeReviewFingerprint(withNit),
+    request: "Fix the nit too",
+    repair: [{ role: "review_code", findingId: "nit" }],
+    ignore: [],
+  });
   equal(activeFollowUps(selected), []);
   // A review after that repair that reports it again defers it again.
   const reported = structuredClone(selected);
@@ -2253,7 +2242,19 @@ const style = {
   affectedPaths: ["src/lib.rs"],
 };
 function codeStage(findings = [bug, style]) {
-  return transition(implementing(), "review_code", { ...review, findings });
+  return transition(implementing(), "review_code", {
+    ...review,
+    findings,
+    baseline: {
+      head,
+      main: "d".repeat(40),
+      mergeBase: "d".repeat(40),
+      featureDiff: "feature",
+      ancestry: "initial",
+      baselineChanged: false,
+      limitations: [],
+    },
+  });
 }
 function decide(
   state: LifecycleState,
@@ -2275,21 +2276,23 @@ const deltaBaseline = {
   head: changedHead,
   featureDiff: "",
   previousHead: head,
-  delta: "",
+  delta: "repair",
+  baselineComparison: "same" as const,
   ancestry: "descendant" as const,
   baselineChanged: false,
   limitations: [],
   deltaPaths: ["src/lib.rs"],
 };
-Deno.test("code findings are decided and repaired before UX review runs", () => {
+Deno.test("code findings require UX before repair selection", () => {
   let state = codeStage();
   rejects(
     () => transition(state, "verify", verification(state)),
     "Current UX review",
   );
   equal(pendingReviewFindings(state).map((f) => f.findingId), ["bug", "style"]);
-  state = decide(state, ["bug", "style"]);
-  equal(state.reviewDecisions![0].uxReview, undefined);
+  rejects(() => decide(state, ["bug"]), "Current UX review");
+  state = decide(withUx(state), ["bug", "style"]);
+  equal(state.reviewDecisions![0].uxReview?.commit, head);
   equal(state.reviewDecisions![0].generation, `${issue.digest}:0`);
   equal(activeReviewFix(state)?.id, decisionId);
   state = transition(state, "implement_review_fixes", {
@@ -2302,36 +2305,9 @@ Deno.test("code findings are decided and repaired before UX review runs", () => 
   state = transition(state, "verify", passedChecks(state, changedHead));
   equal(state.verification!.status, "passed");
 });
-Deno.test("code findings ignored before UX review stay ignored once it runs", () => {
-  let state = decide(codeStage([style]), [], ["style"]);
-  equal(pendingReviewFindings(state), []);
-  state = withUx(state);
-  equal(pendingReviewFindings(state), []);
-  state = transition(state, "verify", verification(state));
-  equal(state.verification!.status, "passed");
-  // A UX finding still needs its own decision.
-  const ux = transition(
-    decide(codeStage([style]), [], ["style"]),
-    "review_ux",
-    {
-      planVersion: 1,
-      commit: head,
-      findings: [{ ...style, id: "copy" }],
-      assessment: {
-        impact: "material",
-        summary: "Error wording misleads",
-        assessedPaths: ["src/lib.rs"],
-        limitations: [],
-      },
-    },
-  );
-  equal(pendingReviewFindings(ux).map((f) => f.role + "/" + f.findingId), [
-    "review_ux/copy",
-  ]);
-});
 Deno.test("re-reviews after a repair pass are delta-scoped to the repair diff", () => {
   const repaired = transition(
-    decide(codeStage(), ["bug", "style"]),
+    decide(withUx(codeStage()), ["bug", "style"]),
     "implement_review_fixes",
     {
       commit: changedHead,
@@ -2343,7 +2319,7 @@ Deno.test("re-reviews after a repair pass are delta-scoped to the repair diff", 
   equal(scope.base, head);
   equal(scope.paths, ["src/lib.rs"]);
   equal(scope.findings.map((f) => f.findingId), ["bug", "style"]);
-  // First UX review, divergent history, missing paths and rollback are full.
+  // Missing UX baseline, divergent history, missing paths and rollback are full.
   equal(reviewScope(repaired, "review_ux", deltaBaseline), { kind: "full" });
   equal(
     reviewScope(repaired, "review_code", {
@@ -2428,7 +2404,7 @@ Deno.test("re-reviews after a repair pass are delta-scoped to the repair diff", 
   ]);
 });
 Deno.test("an ignored finding carries forward through delta re-reviews until it changes", () => {
-  const first = codeStage();
+  const first = withUx(codeStage());
   const refs = priorImplementationFindings(first).map((p) => p.ref);
   const [bugRef, styleRef] = refs;
   const repaired = transition(
@@ -2601,7 +2577,7 @@ Deno.test("refreshImpact is automatic only before any approval and lists invalid
     "plan",
     "a6da10b0-c980-4b82-b920-640238095f1b",
   );
-  equal(rolledBack.phase, "classified");
+  equal(rolledBack.phase, "planning");
   equal(refreshImpact(rolledBack, changed).invalidates, []);
   equal(refreshImpact(rolledBack, changed).automatic, true);
   // Re-approving the same plan version would reuse its repair decisions.

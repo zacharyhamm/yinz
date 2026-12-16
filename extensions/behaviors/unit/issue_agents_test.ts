@@ -1,3 +1,4 @@
+import { codeOnlyDecision } from "./fixtures/issue_review/legacy.ts";
 import { launchReply, launchSupport } from "./launch_fixtures.ts";
 import { assignmentFileContents } from "../_lib/assignment_files.ts";
 import {
@@ -34,12 +35,14 @@ import { closeout } from "../_lib/issue_closeout.ts";
 import { resolveDecisionArgs } from "../_lib/decisions.ts";
 import { RECOVERY_DEADLINE_MS } from "../_lib/worker_recovery.ts";
 import {
+  blockingPlanFindings,
   codeReviewFingerprint,
   createState,
   effectivePlanFindings,
   initialPlanning,
   type Issue,
   type LifecycleState,
+  previousPlanFindings,
   priorFindingObligations,
   priorImplementationFindings,
   recordMergeFailure,
@@ -698,6 +701,7 @@ function harness(
               deltaPaths: controls.deltaPaths,
             }
             : {}),
+          baselineComparison: delta ? "same" : "initial",
           ancestry: delta ? "descendant" : "initial",
           baselineChanged: false,
           limitations: [],
@@ -856,7 +860,7 @@ function observedHarness(
 }
 
 Deno.test("issue agent dispatch persists prompt and configuration then imports correlated triage evidence", async () => {
-  const h = harness();
+  const h = harness({ ...createState(issue), phase: "triaging" });
   const input = h.methods.run_agent.arguments.parse({
     ...options,
     role: "triage",
@@ -908,7 +912,7 @@ Deno.test("issue agent rejects result identity mismatches and incomplete child s
         h.methods.run_agent.execute({ ...options, role: "triage" }, h.context),
       "Pane",
     );
-    equal((h.resources.get("state") as LifecycleState).phase, "triaging");
+    equal((h.resources.get("state") as LifecycleState).phase, "planning");
     await rejects(() => assertNoPendingAgent(h.context), "unresolved");
   }
 });
@@ -943,7 +947,7 @@ Deno.test("provider completion without accepted evidence stays unresolved even w
     "submission_required",
   );
   equal(AgentTaskSchema.parse(h.resources.get("agent-task")).status, "running");
-  equal((await loadState(h.context)).phase, "triaging");
+  equal((await loadState(h.context)).phase, "planning");
   await rejects(
     () => h.methods.resume_agent.execute({}, h.context),
     "submission_required",
@@ -1110,7 +1114,7 @@ for (const continuing of [false, true]) {
           );
         h.turns.push({ response: new Error("Observation response lost") });
         await rejects(retry, "Observation response lost");
-        equal((await loadState(h.context)).phase, "triaging");
+        equal((await loadState(h.context)).phase, "planning");
         equal(
           AgentTaskSchema.parse(h.resources.get("agent-task")).continuation,
           task.continuation,
@@ -1446,7 +1450,7 @@ Deno.test("resuming an applied transition after Agenda changes completes once an
     refreshIssue(await loadState(h.context), h.controls.agenda),
   );
   equal((await loadState(h.context)).issue, h.controls.agenda);
-  equal((await loadState(h.context)).phase, "triaging");
+  equal((await loadState(h.context)).phase, "planning");
   equal((await loadState(h.context)).classification, undefined);
 });
 
@@ -1560,7 +1564,7 @@ Deno.test("changed Agenda requirements reject pane evidence but permit discardin
     confirmedStopped: true,
   }, h.context);
   await assertNoPendingAgent(h.context);
-  equal((h.resources.get("state") as LifecycleState).phase, "triaging");
+  equal((h.resources.get("state") as LifecycleState).phase, "planning");
 });
 
 Deno.test("lifecycle changes during a pane assignment are not overwritten", async () => {
@@ -2275,7 +2279,7 @@ Deno.test("rollback fences old results even when returning to the same lifecycle
     request: "Restart triage",
   }, h.context);
   const state = await loadState(h.context);
-  equal(state.phase, "triaging");
+  equal(state.phase, "planning");
   assert(state.rollbackId !== undefined);
   await h.methods.resume_agent.execute({}, h.context);
   equal(h.calls.length, 1);
@@ -2656,13 +2660,7 @@ function driverEvidence(task: TaskView): unknown {
         ...driverPlan,
         revision: {
           summary: "Targeted caller coverage changes",
-          responses: (task.before.planReview?.findings ??
-            task.before.planningContext?.history.findLast((h) => h.review)
-              ?.review?.findings ??
-            [])
-            .filter((f) =>
-              ["high", "critical"].includes(f.severity) && !f.resolution
-            )
+          responses: blockingPlanFindings(previousPlanFindings(task.before))
             .map((f) => ({
               findingId: f.id,
               status: "disputed",
@@ -2821,7 +2819,7 @@ for (
       assert(task.prompt.includes("Reuse finding IDs for persistent concerns"));
       assert(
         task.prompt.includes(
-          "Compare the previous plan, review findings, revision responses and current plan in planningContext",
+          "focus on changed steps, prior findings, revision responses and consequential regressions",
         ),
       );
     } else {
@@ -2947,21 +2945,21 @@ for (
   });
 }
 
-for (const phase of ["triaging", "implementing"] as const) {
+for (const phase of ["planning", "implementing"] as const) {
   Deno.test(`driver uses the saved worker choice for ${phase} roles and resumes`, async () => {
-    const initial = phase === "triaging" ? createState(issue) : implementing();
+    const initial = phase === "planning" ? createState(issue) : implementing();
     initial.workerAgent = savedChoice;
     const h = harness(initial);
     h.controls.evidenceForRole = driverEvidence;
     await h.drive.execute({ control: options.control }, h.context);
     equal(
       result(h).decision,
-      phase === "triaging" ? "approve_plan" : "authorize_merge",
+      phase === "planning" ? "approve_plan" : "authorize_merge",
     );
     equal(
       dispatchedRoles(h),
-      phase === "triaging"
-        ? ["triage", "plan", "review_plan"]
+      phase === "planning"
+        ? ["plan", "review_plan"]
         : ["implement", "review_code", "review_ux"],
     );
     for (const call of h.calls) {
@@ -3047,7 +3045,7 @@ Deno.test("pending workers retain their saved choice across interrupted controll
   equal(result(h).decision, "approve_plan");
   equal(h.calls[0].name, pending.behaviorName);
   equal(h.calls[0].method, "recover");
-  equal(h.calls.length, 3);
+  equal(h.calls.length, 2);
   const resumed = AgentTaskSchema.parse(h.resources.get("agent-task"));
   equal(resumed.config.kind, savedChoice.kind);
   equal(resumed.config.model, savedChoice.model);
@@ -3061,7 +3059,7 @@ Deno.test("driver takes planning through fresh review to a reusable approval han
     new Set(output.dataHandles.map((handle) => handle.name)).size,
     output.dataHandles.length,
   );
-  equal(dispatchedRoles(h), ["triage", "plan", "review_plan"]);
+  equal(dispatchedRoles(h), ["plan", "review_plan"]);
   const handoff = result(h);
   equal(handoff.decision, "approve_plan");
   equal(handoff.planVersion, 1);
@@ -3085,7 +3083,7 @@ Deno.test("driver takes planning through fresh review to a reusable approval han
   }
   equal((h.resources.get("driver") as { agent: unknown }).agent, options);
   await h.drive.execute({}, h.context);
-  equal(h.calls.length, 3);
+  equal(h.calls.length, 2);
   equal(result(h).id, handoff.id);
   const control = { session: "development", paneId: "terminal_99" };
   await h.drive.execute({ control }, h.context);
@@ -3151,7 +3149,6 @@ Deno.test("driver automatically revises once then stops at a stable revision pro
     proposal.presentation.includes("does not approve implementation or merge"),
   );
   equal(dispatchedRoles(h), [
-    "triage",
     "plan",
     "review_plan",
     "plan",
@@ -3159,11 +3156,10 @@ Deno.test("driver automatically revises once then stops at a stable revision pro
   ]);
   await h.drive.execute({}, h.context);
   equal(result(h).id, proposal.id);
-  equal(h.calls.length, 5);
+  equal(h.calls.length, 4);
   const approval = revisionApproval(h);
   await h.drive.execute({ revisionApproval: approval }, h.context);
   equal(dispatchedRoles(h), [
-    "triage",
     "plan",
     "review_plan",
     "plan",
@@ -3176,7 +3172,7 @@ Deno.test("driver automatically revises once then stops at a stable revision pro
   equal(result(h).proposedPlanVersion, 4);
   assert(result(h).id !== proposal.id);
   assert(
-    workerMaterial(h, taskOfCall(h, h.calls[3])).includes("Cover the caller"),
+    workerMaterial(h, taskOfCall(h, h.calls[2])).includes("Cover the caller"),
   );
   const authorization = DriverSchema.parse(h.resources.get("driver"))
     .revisionAuthorization!;
@@ -3199,11 +3195,11 @@ Deno.test("driver automatically revises once then stops at a stable revision pro
   const nextProposal = result(h);
   await h.drive.execute({}, h.context);
   equal(result(h).id, nextProposal.id);
-  equal(h.calls.length, 7);
+  equal(h.calls.length, 6);
   await h.drive.execute({ revisionApproval: approval }, h.context);
   equal(result(h).decision, "blocked");
   assert(result(h).reason.includes("stale"));
-  equal(h.calls.length, 7);
+  equal(h.calls.length, 6);
   await h.drive.execute({}, h.context);
   h.controls.evidenceForRole = driverEvidence;
   await h.drive.execute({ revisionApproval: revisionApproval(h) }, h.context);
@@ -3230,7 +3226,7 @@ Deno.test("revision approval rejects blank requests and other handoff types with
   await h.drive.execute({ revisionApproval: approval }, h.context);
   equal(result(h).decision, "blocked");
   assert(result(h).reason.includes("wrong handoff type"));
-  equal(h.calls.length, 3);
+  equal(h.calls.length, 2);
 });
 
 for (const fault of ["dispatch", "worker", "event", "completion"]) {
@@ -3274,11 +3270,11 @@ for (const fault of ["dispatch", "worker", "event", "completion"]) {
     equal(result(h).decision, "authorize_plan_revision");
     equal(result(h).planVersion, 3);
     assert(
-      h.calls.slice(5).every((call) =>
+      h.calls.slice(4).every((call) =>
         call.arguments?.model === "revision-model"
       ),
     );
-    const planners = h.calls.slice(5).filter((call) =>
+    const planners = h.calls.slice(4).filter((call) =>
       call.name === authorization.assignment.behaviorName
     );
     equal(planners.filter((call) => call.method === "run").length, 1);
@@ -3336,7 +3332,7 @@ for (const change of ["requirements", "rollback", "manual_plan"]) {
       }
       await h.drive.execute({ revisionApproval: approval }, h.context);
       equal(result(h).decision, "blocked");
-      equal(h.calls.length, 5);
+      equal(h.calls.length, 4);
       await h.drive.execute({}, h.context);
       equal(result(h).decision, "authorize_plan_revision");
       equal(
@@ -3416,7 +3412,7 @@ Deno.test("driver requires legacy worktree preparation after explicit approval, 
   equal(h.calls.length, 3);
 });
 
-Deno.test("driver asks about code findings before UX review runs and before running checks", async () => {
+Deno.test("driver completes UX before asking about code findings and before running checks", async () => {
   const h = harness(implementing());
   h.controls.evidenceForRole = (task) =>
     task.role === "review_code"
@@ -3433,13 +3429,9 @@ Deno.test("driver asks about code findings before UX review runs and before runn
       : driverEvidence(task);
   await h.drive.execute({ agent: options }, h.context);
   equal(result(h).decision, "address_review_findings");
-  equal((await loadState(h.context)).uxReview, undefined);
-  assert(!dispatchedRoles(h).includes("review_ux"));
-  assert(
-    result(h).presentation.includes(
-      "UX review runs once the code review's findings are settled.",
-    ),
-  );
+  equal((await loadState(h.context)).uxReview?.commit, head);
+  equal(dispatchedRoles(h), ["implement", "review_code", "review_ux"]);
+  assert(result(h).presentation.includes("Pending review_code/bug"));
   equal(
     result(h).codeReviewFingerprint,
     codeReviewFingerprint(
@@ -4087,7 +4079,7 @@ Deno.test("driver stops on stale requirements, invalid evidence and changed work
   h.controls.agenda = { ...issue, digest: "e".repeat(64) };
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "approve_plan");
-  equal(h.calls.length, 6);
+  equal(h.calls.length, 4);
   assert(refreshEvents(h).length === 1);
 });
 
@@ -4110,7 +4102,7 @@ Deno.test("driver refreshes changed requirements before approval and re-plans", 
     `event-refresh-${"d".repeat(16)}-${"e".repeat(16)}-g1`,
   ]);
   equal(events[0].value.action, "refresh");
-  equal((events[0].value.state as LifecycleState).phase, "triaging");
+  equal((events[0].value.state as LifecycleState).phase, "planning");
   const state = await loadState(h.context);
   equal(state.issue, h.controls.agenda);
   equal(state.planningContext!.generation, 1);
@@ -4121,10 +4113,8 @@ Deno.test("driver refreshes changed requirements before approval and re-plans", 
   equal(previous.map((entry) => entry.plan.version), [1]);
   assert(previous[0].review);
   equal(dispatchedRoles(h), [
-    "triage",
     "plan",
     "review_plan",
-    "triage",
     "plan",
     "review_plan",
   ]);
@@ -4144,7 +4134,7 @@ Deno.test("driver refreshes changed requirements before approval and re-plans", 
   await retry.drive.execute({ agent: options }, retry.context);
   retry.controls.agenda = h.controls.agenda;
   retry.controls.failWrite = (spec, _name, value) =>
-    spec === "state" && value.phase === "triaging";
+    spec === "state" && value.phase === "planning";
   await retry.drive.execute({}, retry.context);
   equal(result(retry).decision, "blocked");
   equal(refreshEvents(retry).length, 1);
@@ -4170,14 +4160,14 @@ Deno.test("driver refreshes changed requirements before approval and re-plans", 
 for (const phase of ["triaging", "classified"] as const) {
   Deno.test(`driver refreshes changed requirements while ${phase} before dispatching`, async () => {
     const initial = phase === "triaging"
-      ? createState(issue)
+      ? { ...createState(issue), phase }
       : transition(createState(issue), "triage", triage);
     const h = harness(initial);
     h.controls.evidenceForRole = driverEvidence;
     h.controls.agenda = { ...issue, digest: "e".repeat(64), note: "Changed" };
     await h.drive.execute({ agent: options }, h.context);
     equal(refreshEvents(h).length, 1);
-    equal(dispatchedRoles(h), ["triage", "plan", "review_plan"]);
+    equal(dispatchedRoles(h), ["plan", "review_plan"]);
     equal(result(h).decision, "approve_plan");
     equal((await loadState(h.context)).issue, h.controls.agenda);
   });
@@ -4254,7 +4244,7 @@ Deno.test("driver will not auto-refresh changed requirements over an unspent rev
     request: "Re-plan against the changed requirements",
   }, h.context);
   const rolledBack = await loadState(h.context);
-  equal(rolledBack.phase, "triaging");
+  equal(rolledBack.phase, "planning");
   equal(rolledBack.issue.digest, "e".repeat(64));
   assert(
     rolledBack.planningContext!.userFeedback.some((f) =>
@@ -4285,7 +4275,7 @@ Deno.test("restart invalidates an old approval handoff and driver follows the re
   }, h.context);
   equal(result(h).status, "invalidated");
   await h.drive.execute({}, h.context);
-  equal(result(h).decision, "approve_plan");
+  assert(result(h).decision === "approve_plan", result(h).reason);
   assert(result(h).id !== previous.id);
   equal(result(h).planVersion, 2);
   equal(
@@ -4296,9 +4286,9 @@ Deno.test("restart invalidates an old approval handoff and driver follows the re
     AgentTaskSchema.parse(h.resources.get("agent-task")).config.session,
     "replacement",
   );
-  equal(h.calls.length, 5);
+  equal(h.calls.length, 4);
   await h.drive.execute({}, h.context);
-  equal(h.calls.length, 5);
+  equal(h.calls.length, 4);
 });
 
 Deno.test("driver waits on the original acknowledged submission across timeouts and blocks dialogs, uncertain delivery and provider failures", async () => {
@@ -4351,7 +4341,7 @@ Deno.test("driver waits on the original acknowledged submission across timeouts 
           }
           : { outcome: "ok", agents: [agent] };
       } else {
-        const shouldTimeout = task.role === "triage" &&
+        const shouldTimeout = task.role === "plan" &&
           (args[3] === "prompt" || ++waits < 3);
         if (scenario === "transport-after-timeout" && args[3] === "wait") {
           return Promise.reject(new Error("Session disappeared"));
@@ -4409,8 +4399,8 @@ Deno.test("driver waits on the original acknowledged submission across timeouts 
       )
     ) {
       equal(result(h).decision, "approve_plan");
-      equal(cli.filter((args) => args[3] === "spawn").length, 3);
-      equal(cli.filter((args) => args[3] === "prompt").length, 3);
+      equal(cli.filter((args) => args[3] === "spawn").length, 2);
+      equal(cli.filter((args) => args[3] === "prompt").length, 2);
       const observations = cli.filter((args) =>
         args[3] === "wait" && args.includes("--submission")
       );
@@ -4420,7 +4410,7 @@ Deno.test("driver waits on the original acknowledged submission across timeouts 
         equal(args[args.indexOf("--conversation") + 1], "conversation-1");
       }
       await h.drive.execute({}, h.context);
-      equal(cli.filter((args) => args[3] === "prompt").length, 3);
+      equal(cli.filter((args) => args[3] === "prompt").length, 2);
     } else {
       equal(result(h).decision, "blocked");
       assert(
@@ -4479,10 +4469,10 @@ function recoveryLogs(h: ReturnType<typeof harness>) {
   };
   return logs;
 }
-function triageTask(h: ReturnType<typeof harness>) {
+function planTask(h: ReturnType<typeof harness>) {
   return AgentTaskSchema.parse(
     h.writes.find((write) =>
-      write.spec === "agent-task" && write.value.role === "triage"
+      write.spec === "agent-task" && write.value.role === "plan"
     )!.value,
   );
 }
@@ -4514,7 +4504,7 @@ Deno.test("driver resumes a lost prompt response from the submitting phase on it
       abort.abort(new Error("Controller lost the prompt response"));
       throw new Error("Prompt response lost");
     }
-    if (args[3] === "wait" && task.role === "triage" && !timedOut) {
+    if (args[3] === "wait" && task.role === "plan" && !timedOut) {
       timedOut = true;
       return reply({
         outcome: "timed_out",
@@ -4544,11 +4534,11 @@ Deno.test("driver resumes a lost prompt response from the submitting phase on it
   assert(timedOut);
   assert(logs.some((line) => line.includes('"class":"long_wait"')));
   equal(h.controls.sleeps, []);
-  equal(cli.filter((args) => args[3] === "spawn").length, 3);
-  equal(cli.filter((args) => args[3] === "prompt").length, 3);
-  const triage = triageTask(h);
+  equal(cli.filter((args) => args[3] === "spawn").length, 2);
+  equal(cli.filter((args) => args[3] === "prompt").length, 2);
+  const planner = planTask(h);
   equal(
-    h.calls.filter((call) => call.name === triage.behaviorName)
+    h.calls.filter((call) => call.name === planner.behaviorName)
       .map((call) => call.method),
     ["run", "recover", "recover"],
   );
@@ -4571,7 +4561,7 @@ Deno.test("driver keeps observing background work while unconsumed input is repo
         });
       }
       if (args.includes("--until")) {
-        if (task.role === "triage" && prompted) {
+        if (task.role === "plan" && prompted) {
           backgroundWaits++;
           if (backgroundWaits <= timeoutRounds) {
             return reply({ outcome: "timed_out", agents: [busyAgent(task)] });
@@ -4586,7 +4576,7 @@ Deno.test("driver keeps observing background work while unconsumed input is repo
         acknowledged: true,
         prompt_delivery: "started",
         agents: [idleAgent(task)],
-        ...(task.role === "triage" ? { background_tasks: ["worker"] } : {}),
+        ...(task.role === "plan" ? { background_tasks: ["worker"] } : {}),
       });
     };
     await h.drive.execute({ agent: options }, h.context);
@@ -4604,8 +4594,8 @@ Deno.test("driver keeps observing background work while unconsumed input is repo
     equal(result(h).decision, "approve_plan");
     equal(backgroundWaits, timeoutRounds + 1);
     equal(h.controls.sleeps, []);
-    equal(cli.filter((args) => args[3] === "spawn").length, 3);
-    equal(cli.filter((args) => args[3] === "prompt").length, 3);
+    equal(cli.filter((args) => args[3] === "spawn").length, 2);
+    equal(cli.filter((args) => args[3] === "prompt").length, 2);
   }
 });
 
@@ -4675,14 +4665,14 @@ Deno.test("driver reconciles a lost child response from durable completion witho
     ),
   );
   equal(h.controls.workStatuses.at(-1), "waiting");
-  const triage = triageTask(h);
+  const planner = planTask(h);
   equal(
-    h.calls.filter((call) => call.name === triage.behaviorName)
+    h.calls.filter((call) => call.name === planner.behaviorName)
       .map((call) => call.method),
     ["run"],
   );
   equal(h.controls.sleeps, [1000]);
-  equal(dispatchedRoles(h), ["triage", "plan", "review_plan"]);
+  equal(dispatchedRoles(h), ["plan", "review_plan"]);
 });
 
 Deno.test("driver re-observes a submission wait whose CLI stderr ends in a newline", async () => {
@@ -4702,7 +4692,7 @@ Deno.test("driver re-observes a submission wait whose CLI stderr ends in a newli
     if (args.includes("--until")) {
       return reply({ outcome: "ok", agents: [idleAgent(task)] });
     }
-    if (args[3] === "prompt" && task.role === "triage" && !failed) {
+    if (args[3] === "prompt" && task.role === "plan" && !failed) {
       return reply({
         outcome: "timed_out",
         submission_id: "submission-1",
@@ -4711,7 +4701,7 @@ Deno.test("driver re-observes a submission wait whose CLI stderr ends in a newli
         agents: [busyAgent(task, "not_idle")],
       });
     }
-    if (args[3] === "wait" && task.role === "triage" && !failed) {
+    if (args[3] === "wait" && task.role === "plan" && !failed) {
       failed = true;
       // The child stores this trimmed; the controller sees the newline.
       return Promise.resolve({
@@ -4736,16 +4726,16 @@ Deno.test("driver re-observes a submission wait whose CLI stderr ends in a newli
     logs.some((line) => line.includes('"class":"reobserve"')),
     logs.join("\n"),
   );
-  equal(cli.filter((args) => args[3] === "spawn").length, 3);
-  equal(cli.filter((args) => args[3] === "prompt").length, 3);
-  const triage = triageTask(h);
+  equal(cli.filter((args) => args[3] === "spawn").length, 2);
+  equal(cli.filter((args) => args[3] === "prompt").length, 2);
+  const planner = planTask(h);
   equal(
-    h.calls.filter((call) => call.name === triage.behaviorName)
+    h.calls.filter((call) => call.name === planner.behaviorName)
       .map((call) => call.method)[0],
     "run",
   );
   assert(
-    h.calls.filter((call) => call.name === triage.behaviorName)
+    h.calls.filter((call) => call.name === planner.behaviorName)
       .slice(1).every((call) => call.method === "recover"),
   );
 });
@@ -4767,22 +4757,22 @@ Deno.test("driver retries transient worker cleanup then proceeds", async () => {
   ];
   await h.drive.execute({ agent: options }, h.context);
   equal(result(h).decision, "approve_plan");
-  // Three attempts for triage, then one each for plan and review_plan.
-  equal(h.controls.cleanupCalls, 5);
+  // Three attempts for the planner, then one for review_plan.
+  equal(h.controls.cleanupCalls, 4);
   equal(h.controls.sleeps, [2000, 5000]);
-  const triage = triageTask(h);
+  const planner = planTask(h);
   equal(
-    h.writes.filter((write) => write.name === `event-agent-${triage.id}`)
+    h.writes.filter((write) => write.name === `event-agent-${planner.id}`)
       .length,
     1,
   );
   assert(
     h.writes.some((write) =>
-      write.spec === "agent-task" && write.value.id === triage.id &&
+      write.spec === "agent-task" && write.value.id === planner.id &&
       write.value.cleanup === "done"
     ),
   );
-  equal(h.calls.filter((call) => call.name === triage.behaviorName).length, 1);
+  equal(h.calls.filter((call) => call.name === planner.behaviorName).length, 1);
 });
 
 Deno.test("driver stops cleanup retries at the budget or on correlation refusals", async () => {
@@ -4804,7 +4794,7 @@ Deno.test("driver stops cleanup retries at the budget or on correlation refusals
   assert(result(h).reason.includes("only guarded pane cleanup remains"));
   const pending = AgentTaskSchema.parse(h.resources.get("agent-task"));
   equal([pending.role, pending.status, pending.cleanup], [
-    "triage",
+    "plan",
     "completed",
     "pending",
   ]);
@@ -4835,7 +4825,7 @@ Deno.test("driver stops cleanup retries at the budget or on correlation refusals
 Deno.test("driver retries a preflight transport failure before launch intent", async () => {
   const h = observedHarness();
   h.controls.evidenceForRole = driverEvidence;
-  for (let role = 0; role < 3; role++) {
+  for (let role = 0; role < 2; role++) {
     h.turns.push({
       response: {
         outcome: "completed",
@@ -4854,12 +4844,12 @@ Deno.test("driver retries a preflight transport failure before launch intent", a
   const logs = recoveryLogs(h);
   await h.drive.execute({ agent: options }, h.context);
   equal(result(h).decision, "approve_plan");
-  equal(h.cli.filter(({ args }) => args[3] === "spawn").length, 3);
+  equal(h.cli.filter(({ args }) => args[3] === "spawn").length, 2);
   equal(h.controls.sleeps, [5000]);
   assert(logs.some((line) => line.includes('"class":"preflight"')));
-  const triage = triageTask(h);
+  const planner = planTask(h);
   equal(
-    h.calls.filter((call) => call.name === triage.behaviorName)
+    h.calls.filter((call) => call.name === planner.behaviorName)
       .map((call) => call.method),
     ["run", "recover"],
   );
@@ -4940,9 +4930,9 @@ Deno.test("drive's prompt observation interruption continues on the submission w
       equal(h.turns.length, 2);
     } else {
       equal(result(h).decision, "approve_plan");
-      equal(prompts.length, 3);
+      equal(prompts.length, 2);
       equal(waits.length, 1);
-      equal(dispatchedRoles(h), ["triage", "plan", "review_plan"]);
+      equal(dispatchedRoles(h), ["plan", "review_plan"]);
     }
   }
 });
@@ -4993,7 +4983,7 @@ Deno.test("driver survives controller interruption and resumes its saved assignm
     "Controller interrupted",
   );
   const saved = AgentTaskSchema.parse(h.resources.get("agent-task"));
-  equal(saved.role, "triage");
+  equal(saved.role, "plan");
   equal(saved.status, "running");
   // The launch tag is assignment identity, not a provider setting to compare on resume.
   assert(saved.config.paneMetadata?.["yinz.lifecycle.worker"]);
@@ -5007,7 +4997,7 @@ Deno.test("driver survives controller interruption and resumes its saved assignm
   equal(result(h).decision, "approve_plan");
   equal(h.calls[0].name, saved.behaviorName);
   equal(h.calls[0].method, "recover");
-  equal(h.calls.length, 3);
+  equal(h.calls.length, 2);
 });
 
 Deno.test("driver finishes a pending rollback's saved intent and reports an unavailable Agenda", async () => {
@@ -5053,7 +5043,7 @@ Deno.test("driver finishes a pending rollback's saved intent and reports an unav
     "completed",
   );
   equal(h.controls.reopened, reopened + 1);
-  equal(dispatchedRoles(h), ["triage", "plan", "review_plan"]);
+  equal(dispatchedRoles(h), ["plan", "review_plan"]);
   equal(result(h).decision, "approve_plan");
   equal(result(h).recoveryId, pending.id);
 });
@@ -5260,6 +5250,7 @@ Deno.test("a rejected closeout permits implementation and workers in the origina
   const h = harness(state);
   const deps = {
     git: (_context: unknown, args: Record<string, unknown>) => {
+      if (args.action === "bootstrap-fence") return Promise.resolve({});
       throw new GitOperationError("not merged into local main", {
         code: "closeout_not_started",
         cleanupId: args.cleanupId,
@@ -5535,7 +5526,6 @@ Deno.test("every lifecycle role, plan revision, repair and restart resolves the 
   await h.drive.execute({ agent: options }, h.context);
   equal(result(h).decision, "approve_plan");
   equal(launched.map((launch) => launch.role), [
-    "triage",
     "plan",
     "review_plan",
     "plan",
@@ -5572,7 +5562,6 @@ Deno.test("every lifecycle role, plan revision, repair and restart resolves the 
   await h.drive.execute({}, h.context);
   equal(launched.length, count + 1);
   equal(launched.map((launch) => launch.role), [
-    "triage",
     "plan",
     "review_plan",
     "plan",
@@ -6018,7 +6007,7 @@ Deno.test("adjudication advances the driver without another submission or implem
   await saveState(h.context, "adjudicate_plan", adjudicated);
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "approve_plan");
-  equal(h.calls.length, 5);
+  equal(h.calls.length, 4);
   const presented = await loadState(h.context);
   equal(result(h).stateDigest, stateDigest(presented));
   equal(presented.planReview, original.planReview);
@@ -6094,9 +6083,9 @@ Deno.test("a user decision that the plan is sufficient defers its findings and d
   );
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "authorize_merge");
-  equal(dispatchedRoles(h).slice(5), ["implement", "review_code", "review_ux"]);
+  equal(dispatchedRoles(h).slice(4), ["implement", "review_code", "review_ux"]);
   // Each implementation worker sees the deferred finding as unresolved.
-  for (const call of h.calls.slice(5)) {
+  for (const call of h.calls.slice(4)) {
     const task = taskOfCall(h, call);
     const material = workerMaterial(h, task);
     assert(
@@ -6282,7 +6271,7 @@ Deno.test("origin persists across all worker roles, later drive and explicit res
   const h = harness(createState(issue, origin));
   h.controls.evidenceForRole = driverEvidence;
   await h.drive.execute({ agent: options }, h.context);
-  equal(dispatchedRoles(h), ["triage", "plan", "review_plan"]);
+  equal(dispatchedRoles(h), ["plan", "review_plan"]);
   let state = await loadState(h.context);
   equal(state.workerWorktree, origin);
   state = transition(state, "approve", {
@@ -6297,7 +6286,6 @@ Deno.test("origin persists across all worker roles, later drive and explicit res
   h.context.repoDir = "/repo/later-invocation";
   await h.drive.execute({}, h.context);
   equal(dispatchedRoles(h), [
-    "triage",
     "plan",
     "review_plan",
     "implement",
@@ -6316,7 +6304,7 @@ Deno.test("origin persists across all worker roles, later drive and explicit res
   await h.drive.execute({}, h.context);
   // Recovery persists its replacement before runTask saves it again; count
   // actual child calls rather than the duplicate running-task writes.
-  equal(h.calls.length, 8);
+  equal(h.calls.length, 7);
   assert(h.calls.every((call) => call.arguments?.cwd === origin));
   equal((await loadState(h.context)).workerWorktree, origin);
   equal((await loadState(h.context)).planVersion, 2);
@@ -7219,16 +7207,17 @@ Deno.test("review repair loop repairs selected findings directly and re-reviews 
   const count = h.calls.length;
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "address_review_findings");
-  equal(h.calls.length, count + 2); // repair worker, code re-review
-  equal(dispatchedRoles(h).slice(-2), [
+  equal(h.calls.length, count + 3);
+  equal(dispatchedRoles(h).slice(-3), [
     "implement_review_fixes",
     "review_code",
+    "review_ux",
   ]);
   equal(h.controls.checkCalls.length, 0);
   let state = await loadState(h.context);
   equal(state.plan, originalPlan);
   equal(state.codeReview!.commit, "d".repeat(40));
-  equal(state.uxReview, undefined);
+  equal(state.uxReview!.commit, state.codeReview!.commit);
   equal(state.reviewDecisions![0].result!.summary, "Repaired race");
   equal(state.reviewDecisions![0].plan, undefined);
   equal(state.reviewDecisions![0].approval, undefined);
@@ -7265,10 +7254,10 @@ Deno.test("review repair loop repairs selected findings directly and re-reviews 
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "integrate");
 });
-Deno.test("UX review runs once after code is clean; every re-review covers only its repair diff", async () => {
+Deno.test("both reviews feed one repair and both re-review its delta", async () => {
   const h = harness(driverImplementing());
   h.controls.deltaPaths = ["lib.rs"];
-  const commits = ["d".repeat(40), "e".repeat(40)];
+
   const scopes = new Map<string, { role: string; scope: unknown }>();
   // First review of a role: nothing of that role reviewed before.
   const first = (
@@ -7292,6 +7281,9 @@ Deno.test("UX review runs once after code is clean; every re-review covers only 
   h.controls.evidenceForRole = (task) => {
     const evidence = driverEvidence(task) as Record<string, unknown>;
     if (task.role === "review_code" || task.role === "review_ux") {
+      if (task.continuity?.scope?.kind === "delta") {
+        equal(task.continuity.packetFormat, "delta");
+      }
       scopes.set(task.id, { role: task.role, scope: task.continuity?.scope });
     }
     if (task.role === "review_code") {
@@ -7319,6 +7311,7 @@ Deno.test("UX review runs once after code is clean; every re-review covers only 
           ? [{
             id: "copy",
             severity: "medium",
+            mechanism: "Cancel during save",
             description: "Error gives no next step",
             affectedPaths: ["lib.rs"],
             evidence: ["lib.rs:9"],
@@ -7327,40 +7320,32 @@ Deno.test("UX review runs once after code is clean; every re-review covers only 
       };
     }
     if (task.role === "implement_review_fixes") {
-      // One commit per repair round, however often its evidence is read.
-      h.controls.repo.head = commits[
-        (task.before.reviewDecisions?.length ?? 1) - 1
-      ];
+      h.controls.repo.head = "d".repeat(40);
+      equal(task.before.reviewDecisions!.length, 1);
+      equal(selectedRepairFindings(task.before).length, 2);
       return { ...evidence, commit: h.controls.repo.head };
     }
     return evidence;
   };
-  const decide = async (role: "review_code" | "review_ux", id: string) => {
-    const state = await loadState(h.context);
-    await saveState(
-      h.context,
-      "decide_review",
-      transition(state, "decide_review", {
-        id: result(h).id,
-        reviewFingerprint: codeReviewFingerprint(state),
-        request: `Repair ${id}`,
-        repair: [{ role, findingId: id }],
-        ignore: [],
-      }),
-    );
-  };
   await h.drive.execute({ agent: options }, h.context);
   equal(result(h).decision, "address_review_findings");
-  assert(!dispatchedRoles(h).includes("review_ux"));
-  await decide("review_code", "race");
-  await h.drive.execute({}, h.context);
-  equal(result(h).decision, "address_review_findings");
-  equal(dispatchedRoles(h).slice(-3), [
-    "implement_review_fixes",
-    "review_code",
-    "review_ux",
-  ]);
-  await decide("review_ux", "copy");
+  equal(dispatchedRoles(h), ["implement", "review_code", "review_ux"]);
+  const before = await loadState(h.context);
+  equal(before.codeReview?.commit, before.uxReview?.commit);
+  await saveState(
+    h.context,
+    "decide_review",
+    transition(before, "decide_review", {
+      id: result(h).id,
+      reviewFingerprint: codeReviewFingerprint(before),
+      request: "Repair both",
+      repair: [{ role: "review_code", findingId: "race" }, {
+        role: "review_ux",
+        findingId: "copy",
+      }],
+      ignore: [],
+    }),
+  );
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "authorize_merge");
   equal(dispatchedRoles(h).slice(-3), [
@@ -7381,30 +7366,12 @@ Deno.test("UX review runs once after code is clean; every re-review covers only 
   }));
   equal(kinds, [
     { role: "review_code", kind: "full", base: undefined, findings: [] },
-    {
-      role: "review_code",
-      kind: "delta",
-      base: head,
-      findings: ["race"],
-    },
     { role: "review_ux", kind: "full", base: undefined, findings: [] },
-    {
-      role: "review_code",
-      kind: "delta",
-      base: "d".repeat(40),
-      findings: [],
-    },
-    {
-      role: "review_ux",
-      kind: "delta",
-      base: "d".repeat(40),
-      findings: ["copy"],
-    },
+    { role: "review_code", kind: "delta", base: head, findings: ["race"] },
+    { role: "review_ux", kind: "delta", base: head, findings: ["copy"] },
   ]);
   const state = await loadState(h.context);
-  equal(state.codeReview!.scope?.kind, "delta");
-  equal(state.uxReview!.scope?.kind, "delta");
-  equal(state.verification!.commit, "e".repeat(40));
+  equal(state.verification!.commit, "d".repeat(40));
 });
 Deno.test("a standing auto-repair request repairs blocking findings without asking", async () => {
   const h = harness(driverImplementing());
@@ -7477,17 +7444,27 @@ Deno.test("auto-repair hands back to the user after its round limit and outside 
   }, h.context);
   equal(result(h).decision, "address_review_findings");
   assert(
-    result(h).reason.includes("Auto-repair stopped after 3 rounds"),
+    result(h).reason.includes("Auto-repair stopped after 2 rounds"),
     result(h).reason,
   );
   equal(
     dispatchedRoles(h).filter((r) => r === "implement_review_fixes").length,
-    3,
+    2,
   );
   equal(
     (await loadState(h.context)).reviewDecisions!.map((d) => d.source),
-    ["auto_repair", "auto_repair", "auto_repair"],
+    ["auto_repair", "auto_repair"],
   );
+  assert(result(h).presentation.includes("Persistent review_code/race"));
+  assert(result(h).presentation.includes("Previous repair attempts"));
+  const launches = h.calls.length;
+  await h.drive.execute({ autoRepair: { withdraw: true } }, h.context);
+  await h.drive.execute({
+    autoRepair: { request: "Renew standing instruction" },
+  }, h.context);
+  equal(result(h).decision, "address_review_findings");
+  equal(h.calls.length, launches);
+  equal(DriverSchema.parse(h.resources.get("driver")).autoRepair?.rounds, 2);
   // A request recorded for another plan version never applies.
   const driver = DriverSchema.parse(h.resources.get("driver"));
   h.resources.set("driver", {
@@ -7500,6 +7477,39 @@ Deno.test("auto-repair hands back to the user after its round limit and outside 
     result(h).reason.includes("covered earlier requirements, plan or rollback"),
     result(h).reason,
   );
+  await h.methods.restart_agent.execute({
+    ...options,
+    role: "review_ux",
+    taskId: taskView(h.resources).id,
+    request: "Restart UX review",
+  }, h.context);
+  await h.drive.execute({
+    autoRepair: { request: "Renew after restarting UX review" },
+  }, h.context);
+  equal(result(h).decision, "address_review_findings");
+  equal((await loadState(h.context)).automaticRepairRounds, 2);
+  equal(
+    dispatchedRoles(h).filter((r) => r === "implement_review_fixes").length,
+    2,
+  );
+});
+Deno.test("reopened defects need human selection even before the first automatic repair", async () => {
+  const h = await reviewRepairHarness();
+  const state = await loadState(h.context);
+  state.reviewDecisions = [];
+  state.codeReview!.findings[0].reopening = {
+    rationale: "New reproduction after the prior disposition",
+    evidence: ["lib.rs:4"],
+  };
+  await saveState(h.context, "fixture", state);
+  const count = h.calls.length;
+  await h.drive.execute(
+    { autoRepair: { request: "Repair blocking findings" } },
+    h.context,
+  );
+  equal(result(h).decision, "address_review_findings");
+  assert(result(h).reason.includes("reopened"));
+  equal(h.calls.length, count);
 });
 Deno.test("in-flight repair plans drain: a plan awaiting approval goes straight to repair", async () => {
   const h = await reviewRepairHarness();
@@ -7549,14 +7559,14 @@ Deno.test("review repair evidence recovers interrupted imports without dispatchi
   h.controls.failEventOnce = true;
   const count = h.calls.length;
   await h.drive.execute({}, h.context);
-  // The interrupted import is re-observed once within drive, then the code
-  // re-review follows the implemented repair. No repair worker runs twice.
+  // The interrupted import is re-observed once within drive, then both
+  // re-reviews follow the implemented repair. No repair worker runs twice.
   equal(h.controls.sleeps, [1000]);
   equal(
     dispatchedRoles(h).filter((r) => r === "implement_review_fixes").length,
     1,
   );
-  equal(h.calls.length, count + 2);
+  equal(h.calls.length, count + 3);
   equal(result(h).decision, "address_review_findings");
 });
 Deno.test("explicit restart preserves selected repair scope", async () => {
@@ -8181,7 +8191,7 @@ Deno.test("accepted evidence with missing original child state cannot launch a r
     "no durable original worker state",
   );
   equal(h.calls.length, calls);
-  equal((await loadState(h.context)).phase, "triaging");
+  equal((await loadState(h.context)).phase, "planning");
 });
 
 Deno.test("continuity journals one reservation per assignment and keeps review attribution distinct from launch triggers", async () => {
@@ -8236,6 +8246,7 @@ Deno.test("new assignments reference private assignment files instead of inlinin
   );
   const task = AgentTaskSchema.parse(h.resources.get("agent-task"));
   equal(task.contractVersion, 3);
+  equal(task.evidencePolicy, "medium-defects");
   const files = task.assignmentFiles!;
   equal(files.directory, `/repo/.git/yinz-lifecycle/assignments/${task.id}`);
   equal(files.files.packet.sha256, task.continuity!.packetDigest);
@@ -8602,7 +8613,7 @@ Deno.test("driver keeps observing timeouts when evidence is unaccepted or the pa
     ] as const
   ) {
     const h = stallHarness(createState(issue), {
-      role: "triage",
+      role: "plan",
       background: typeof plan.background === "string" ? plan.background : [
         ...plan.background,
       ],
@@ -8611,7 +8622,7 @@ Deno.test("driver keeps observing timeouts when evidence is unaccepted or the pa
     });
     await h.drive.execute({ agent: options }, h.context);
     equal(result(h).decision, "approve_plan");
-    equal(dispatchedRoles(h), ["triage", "plan", "review_plan"]);
+    equal(dispatchedRoles(h), ["plan", "review_plan"]);
     equal(h.waits(), 4);
     equal(h.controls.workStatuses.at(-1), "waiting");
     assert(
@@ -8646,7 +8657,7 @@ Deno.test("driver keeps observing timeouts when evidence is unaccepted or the pa
 
 Deno.test("driver counts only consecutive background-only timeouts toward the stall bound", async () => {
   const h = stallHarness(createState(issue), {
-    role: "triage",
+    role: "plan",
     background: ["job-1"],
     submitAt: "prompt",
     backgroundAt: [0, 2],
@@ -8654,7 +8665,7 @@ Deno.test("driver counts only consecutive background-only timeouts toward the st
   });
   await h.drive.execute({ agent: options }, h.context);
   equal(result(h).decision, "approve_plan");
-  equal(dispatchedRoles(h), ["triage", "plan", "review_plan"]);
+  equal(dispatchedRoles(h), ["plan", "review_plan"]);
   equal(
     h.timeoutLogs().map((entry) => entry.values.stalledRounds),
     [1, 0, 1],
@@ -8917,7 +8928,7 @@ Deno.test("accept-submission refuses blank requests, other tasks, unaccepted or 
   {
     // Unaccepted evidence never stalls drive; the task stays observable.
     const h = stallHarness(createState(issue), {
-      role: "triage",
+      role: "plan",
       background: ["job-1"],
       submitAt: 99,
     });
@@ -8960,7 +8971,7 @@ Deno.test("worker prompts require foreground commands and forbid background jobs
 
 Deno.test("an interrupted accept-submission import resumes through drive without observing the pane", async () => {
   const h = stallHarness(createState(issue), {
-    role: "triage",
+    role: "plan",
     background: ["bsi01ktyo"],
     submitAt: "prompt",
   });
@@ -8973,17 +8984,17 @@ Deno.test("an interrupted accept-submission import resumes through drive without
     () =>
       h.methods.accept_submission.execute({
         taskId: task.id,
-        request: "Accept the submitted triage",
+        request: "Accept the submitted plan",
       }, h.context),
     "Fixture task completion write failed",
   );
   const applying = AgentTaskSchema.parse(h.resources.get("agent-task"));
   equal(applying.status, "applying");
   assert(applying.acceptance);
-  equal((await loadState(h.context)).phase, "classified");
+  equal((await loadState(h.context)).phase, "planning");
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "approve_plan");
-  equal(dispatchedRoles(h), ["triage", "plan", "review_plan"]);
+  equal(dispatchedRoles(h), ["plan", "review_plan"]);
   equal(h.waits(), waits);
   const archived = h.writes.filter((write) =>
     write.spec === "agent-task" && write.value.id === task.id
@@ -9087,7 +9098,7 @@ Deno.test("compaction of a legacy issue keeps its decisions so drive authorizes 
     findings: [finding("race")],
     baseline,
   });
-  state = transition(state, "decide_review", {
+  state = codeOnlyDecision(state, {
     id: "a6da10b0-c980-4b82-b920-640238095001",
     reviewFingerprint: codeReviewFingerprint(state),
     request: "Accept the race",

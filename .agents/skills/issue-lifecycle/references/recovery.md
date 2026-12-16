@@ -287,8 +287,9 @@ Plan blockers use the skill's `authorize_plan_revision` route: supported
 adjudication, separately authorized targeted revision, or the user's own
 decision that the plan is sufficient (`approve --ignore review_plan/<id>` or
 `--ignore-remaining`), never implied approval.
-Medium or higher code findings yield `address_review_findings` before UX review
-runs; UX findings yield it after the single UX review. Low findings are
+Technical and UX reviews run on the same commit before one
+`address_review_findings` handoff for demonstrated medium defects and high or
+critical findings. Low findings are
 follow-ups and never block. Present findings and ask which to repair or ignore;
 any severity may be accepted by the user. Use `decide-review --handoff <id>
 --request '<direction>'` with `--repair`/`--ignore` role-qualified finding
@@ -304,8 +305,8 @@ finding decisions. A delta re-review that rejects a new finding outside the
 repair's changed paths is a worker evidence error: let the reviewer resubmit,
 moving a pre-existing concern to a later full review or follow-up. If
 auto-repair stops (round limit, reopened finding, or a changed plan or rollback),
-present the findings and obtain the user's direction or renewed
-`drive --auto-repair`. A failed, unaccepted or stale
+present the findings and prior attempts. Reopened findings and every round
+after two automatic repairs need explicit selection. Renewal cannot reset the count. A failed, unaccepted or stale
 UX assignment never counts as approval; resume its original saved submission. Existing
 ad-hoc code still needs a real plan, review and verification; never fabricate
 evidence. Stale review cannot cover a new plan or repaired implementation.

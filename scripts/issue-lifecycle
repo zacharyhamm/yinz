@@ -174,11 +174,11 @@ def main():
                              "implementation review (repeatable)")
     parser.add_argument("--ignore-remaining", action="store_true",
                         help="decide-review: accept every outstanding finding not selected for repair; "
-                             "approve: defer every remaining unresolved high/critical plan finding")
+                             "approve: defer every remaining blocking plan finding")
     parser.add_argument("--decision", choices=("accept", "decline"), help="closeout: the user's decision")
     parser.add_argument("--auto-repair", action="store_true",
                         help="drive: with --request, repair every blocking review finding of this plan "
-                             "without asking (at most 3 rounds; reopened findings still ask)")
+                             "without asking (at most 2 rounds per plan and rollback, reopened findings still ask)")
     parser.add_argument("--no-auto-repair", action="store_true",
                         help="drive: withdraw a standing --auto-repair request")
     parser.add_argument("--skip-ci-request", metavar="TEXT",

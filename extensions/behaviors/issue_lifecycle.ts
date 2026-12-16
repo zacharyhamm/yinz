@@ -37,8 +37,11 @@ import {
   refreshIssue,
   requireCurrentReviews,
   requireReviewAcceptance,
+  reviewScope,
   StateSchema,
   transition,
+  validateFindingEvidence,
+  validateImplementationReview,
   verificationPlan,
 } from "./_lib/lifecycle.ts";
 import {
@@ -189,7 +192,30 @@ function recordedTransition<K extends keyof typeof ActionSchemas>(
         if (action === "decide_review" || action === "approve_review_fixes") {
           await reviewedHead(context, state, state.codeReview!.commit);
         }
-        return saveState(context, action, transition(state, action, input));
+        const next = transition(state, action, input);
+        if (action === "review_plan") {
+          validateFindingEvidence(next.planReview!.findings);
+        }
+        if (action === "review_code" || action === "review_ux") {
+          const review = action === "review_code"
+            ? next.codeReview!
+            : next.uxReview!;
+          const delta = review.scope?.kind === "delta";
+          if (delta) {
+            const expected = reviewScope(state, action, review.baseline);
+            if (
+              review.baseline?.head !== review.commit ||
+              JSON.stringify(review.scope) !== JSON.stringify(expected)
+            ) {
+              throw new Error(
+                "Delta review needs a matching repair baseline and prior findings",
+              );
+            }
+            validateImplementationReview(state, action, review, true);
+          }
+          validateFindingEvidence(review.findings, delta);
+        }
+        return saveState(context, action, next);
       }),
   };
 }

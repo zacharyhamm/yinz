@@ -63,7 +63,10 @@ const plan = {
 
 async function fixture(
   role: RoleEvidence["role"] = "triage",
-  withHistory = false,
+  { withHistory = false, evidencePolicy }: {
+    withHistory?: boolean;
+    evidencePolicy?: "medium-defects";
+  } = {},
 ) {
   let state = createState(issue);
   if (role !== "triage") state = transition(state, "triage", triage);
@@ -147,6 +150,7 @@ async function fixture(
     behaviorName: `issue-agent-${taskId}`,
     role,
     before: state,
+    evidencePolicy,
     config: AgentConfigSchema.parse({
       session: "dev",
       kind: "codex",
@@ -318,7 +322,7 @@ for (
 
 Deno.test("legacy accepted repair receipts recover without new archives and retain bound history", async () => {
   for (const withHistory of [false, true]) {
-    const h = await fixture("implement_review_fixes", withHistory);
+    const h = await fixture("implement_review_fixes", { withHistory });
     const payload = {
       role: "implement_review_fixes" as const,
       evidence: { summary: "Repaired", commit: head },
@@ -748,18 +752,26 @@ Deno.test("repair submissions may add focused checks; policy violations stay ope
   );
 });
 
-Deno.test("accepted receipts with now-invalid checks still replay and import", async () => {
-  for (const role of ["plan", "plan_review_fixes"] as const) {
+Deno.test("accepted receipts with legacy checks and medium findings still replay and import", async () => {
+  for (const role of ["plan", "plan_review_fixes", "review_plan"] as const) {
     const h = await fixture(role);
-    const legacy = {
-      ...plan,
-      checks: [{
-        id: "fix",
-        command: ["sh", "-c", "cargo x test"],
-        covers: ["fix"],
-      }],
-    };
-    // validateEvidence has no policy: receipts accepted before it still verify.
+    const legacy = role === "review_plan"
+      ? {
+        planVersion: 1,
+        findings: [{
+          id: "legacy",
+          severity: "medium",
+          description: "Older finding without a trigger",
+        }],
+      }
+      : {
+        ...plan,
+        checks: [{
+          id: "fix",
+          command: ["sh", "-c", "cargo x test"],
+          covers: ["fix"],
+        }],
+      };
     const validated = validateEvidence(h.assignment, {
       role,
       evidence: legacy,
@@ -875,5 +887,65 @@ Deno.test("submit arguments stay strict while receipts keep requiring assigned v
         payload: { role: "review_code", evidence: missing },
       }),
     "planVersion",
+  );
+});
+
+Deno.test("pending legacy reviewers can submit medium findings without a trigger", async () => {
+  for (const role of ["review_plan", "review_code", "review_ux"] as const) {
+    const h = await fixture(role);
+    await h.submit({
+      ...h.input().evidence,
+      findings: [{
+        id: "legacy",
+        severity: "medium",
+        description: "Earlier failure lost",
+      }],
+    });
+    const saved = SubmissionSchema.parse(h.records.get("submission"));
+    assert(saved.status === "accepted");
+    equal(validateReceipt(h.assignment, saved.receipt), saved.receipt);
+  }
+});
+
+Deno.test("new medium findings require a demonstrated failure and block plan approval", async () => {
+  const h = await fixture("review_plan", { evidencePolicy: "medium-defects" });
+  const finding = {
+    id: "data",
+    severity: "medium",
+    description: "Second check masks a failed first check",
+  };
+  const review = { planVersion: 1, findings: [finding] };
+  await rejects(() => h.submit(review), "trigger");
+  const demonstrated = {
+    ...finding,
+    mechanism: "Run a failing check then a passing check",
+    evidence: ["checks.ts:20"],
+  };
+  await h.submit({ ...review, findings: [demonstrated] });
+  const submission = SubmissionSchema.parse(h.records.get("submission"));
+  assert(submission.status === "accepted");
+  await rejects(
+    () =>
+      validateReceipt(h.assignment, {
+        ...submission.receipt,
+        payload: { role: "review_plan", evidence: review },
+      }),
+    "trigger",
+  );
+  await rejects(
+    () =>
+      validateReceipt(
+        { ...h.assignment, evidencePolicy: undefined },
+        submission.receipt,
+      ),
+    "assignment digest",
+  );
+  await rejects(
+    () =>
+      transition(submission.receipt.next, "approve", {
+        planVersion: 1,
+        request: "Implement",
+      }),
+    "Resolve blocking findings",
   );
 });

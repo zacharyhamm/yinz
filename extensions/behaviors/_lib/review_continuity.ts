@@ -225,6 +225,7 @@ export const ContinuityContext = z.object({
   planVersion: z.number().int().nonnegative(),
   // Digest of the complete packet, which is built from the bound before snapshot.
   packetDigest: Digest,
+  packetFormat: z.literal("delta").optional(),
   reviewFingerprints: z.array(Digest),
   baseline: GitBaseline.optional(),
   // Absent on assignments dispatched before delta-scoped re-review.

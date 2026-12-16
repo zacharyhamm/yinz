@@ -56,7 +56,7 @@ with no pending rollback or unresolved task, run `compact` once, then `drive`.
 Optional worker defaults (`agent`) and verification settings (`verification`)
 live in the control checkout's `.yinz/issue-lifecycle.json`; `start --input-file`
 may override `agent` fields for one issue. Start saves one resolved `workerAgent`
-before confirming the claim and does not launch triage. See
+before confirming the claim. The first `drive` launches the planner. See
 [worker defaults](../../../docs/ISSUE_LIFECYCLE.md#worker-defaults-and-issue-overrides).
 
 With a saved choice, `drive` infers the session from the controlling pane and
@@ -116,11 +116,10 @@ and present the decision and evidence when user direction is needed.
 
 | Phase | Next action after pending work is resolved |
 | --- | --- |
-| `triaging` | `drive` triages source, problem, scope, acceptance criteria and reproduction evidence. |
-| `classified` | `drive` plans steps/files/risks, focused tests and verbatim argv `checks` covering steps, then runs adversarial review. Present checks: plan approval approves running them. |
-| `planning` | Missing/current-version-mismatched review: review. Blocking current review: one automatic revision/review if available, otherwise `authorize_plan_revision`. Clean review: `approve_plan`. Missing plan blocks. |
+| `triaging`, `classified` | Resume a saved triage worker if present, then proceed to planning. |
+| `planning` | The planner investigates the source, reproduces bugs when practical, and records acceptance criteria, uncertainties, steps, risks and focused checks. Review each version. Blocking findings allow one automatic targeted revision per generation, then require `authorize_plan_revision`. Present the checks at `approve_plan` because approval authorizes running them. |
 | `approved` | `drive` adopts the recorded worker worktree and its branch (or the implementation a rollback kept), rejecting conflicting paths before Git preparation. `prepare_worktree` appears only after accepted close-out cleanup or for a legacy issue. |
-| `implementing` | `drive` implements/commits with focused tests, then runs technical code review. Pending medium-or-higher findings yield `address_review_findings`; selected repairs go straight to a repair worker, then a delta code re-review of the repair diff. Once code findings are settled, one UX review runs, with the same round shape for its findings. Low findings become follow-ups. With findings decided, drive runs verification: failure blocks, a pass yields `authorize_merge`. |
+| `implementing` | `drive` implements and commits, then runs technical and UX reviews in sequence on that commit. Both feed one `address_review_findings` decision. One worker handles the selected repairs, then both roles review the delta. Low findings become follow-ups. Verification failure blocks and a pass yields `authorize_merge`. |
 | `ready` | `integrate`, which the launcher merges unless `--no-merge`. An active merge failure blocks: read its log and `repair`. |
 | `merged` | `drive` completes the issue without stopping: it records the outcome from the landed receipt, plan and review evidence, files follow-ups and closes the Agenda item, then returns completion. Only after an explicit rollback to `summarize` does it return `summarize` for a corrected outcome. |
 | `done` | `complete`. When the user requested cleanup, run `scripts/issue-lifecycle --item <id> closeout` from the requesting pane. |
@@ -134,7 +133,7 @@ repair IDs and commits from that exact handoff and rejects it once stale.
 | `authorize_plan_revision` | Supported adjudication, authorization for one targeted revision, or the user's decision that the plan is sufficient despite its findings, below. |
 | `approve_plan` | Present the reviewed plan and its checks; `approve --handoff <id> --request '<approval>'` records explicit approval and continues. Existing session authorization within scope suffices; ask only if absent. |
 | `prepare_worktree` | Only after accepted close-out cleanup or for a legacy issue: `implement --input-file <{worktree, branch}>` with a deliberately selected worktree; drive continues. |
-| `address_review_findings` | Present the current reviews' blocking findings (code only before UX review runs) and any follow-ups, and ask which to address. Record the actual direction with `decide-review --handoff <id> --request '<direction>'` plus `--repair`/`--ignore <role/id>` per finding (or `--ignore-remaining`); drive continues and selected repairs go straight to a repair worker. Never select or ignore findings on the user's behalf; only the user's own standing instruction enables `drive --auto-repair`. |
+| `address_review_findings` | Present both reviews' blocking findings together and any follow-ups, and ask which to address. Record the actual direction with `decide-review --handoff <id> --request '<direction>'` plus `--repair`/`--ignore <role/id>` per finding (or `--ignore-remaining`); drive continues and selected repairs go straight to a repair worker. Never select or ignore findings on the user's behalf; only the user's own standing instruction enables `drive --auto-repair`. |
 | `approve_review_fixes` | Legacy only (saved before repair planning was retired). Run `drive`, which dispatches the repair worker without the approval; or, with explicit approval, `approve-review-fixes --handoff <id> --request '<approval>'` keeps the saved plan as guidance. |
 | `authorize_merge` | Show change, technical review, UX assessment/findings and verification; `ready --handoff <id> --request '<merge authorization>'` records explicit merge authorization, including an existing explicit request and acceptance of remaining findings for this commit. Plan approval does not authorize merge. The launcher then runs merge; add `--skip-ci-request` only for the user's explicit waiver. |
 | `integrate` | The launcher runs merge after `ready`/`drive` unless `--no-merge`; other chained commands stop here, so run `merge` (in the background). An existing attempt is never re-run automatically: inspect it, then run `merge` explicitly. Merge serializes rebase onto current local `main`, the selected gate and local fast-forward merge in the control checkout. |
@@ -158,13 +157,13 @@ handoff's plan version and review fingerprint. Each disposition has `findingId`,
 source `evidence`, plus corrected lower `severity` for downgrade. Supported
 dispositions need no extra permission. Preserve original review; stale
 inputs/mutations during unresolved assignments are rejected. Accepted unresolved
-high/critical risk stays blocked for user direction (below). Drive then continues.
+blocking risk stays blocked for user direction (below). Drive then continues.
 
 The user may always decide the plan is sufficient instead. Only on the user's
 own explicit direction (never the controller's judgment), run
 `approve --handoff <id> --request '<their words>' --ignore review_plan/<id>`
 for each unresolved finding they accept (`--ignore-remaining` for every
-remaining high/critical one) at the current `authorize_plan_revision` or
+remaining blocker) at the current `authorize_plan_revision` or
 `approve_plan` handoff. It binds that handoff, plan version and review
 fingerprint and records the findings, unresolved, in the approval as deferred:
 implementers account for them, full code and UX reviews revisit them, and later
@@ -196,8 +195,8 @@ review; repairs need fresh review. Ad-hoc code still needs real planning/review/
 verification. Never fabricate evidence. Keep human descriptions in Agenda;
 launcher transitions retain evidence and history in Swamp.
 
-Technical review assesses requirements independently of plan compliance; once
-its findings are settled, a distinct visible `review_ux` worker reviews the same
+Technical review assesses requirements independently of plan compliance.
+Even with technical findings, a distinct visible `review_ux` worker reviews the same
 full commit and plan version for user impact with an explicit assessment, never
 an inferred skip
 ([design](../../../docs/ISSUE_LIFECYCLE.md#separate-implementation-reviews)).
@@ -206,8 +205,10 @@ Direct `review-code`/`review-ux` methods record evidence and never replace the
 visible review workers.
 
 At `address_review_findings`, present every pending finding with its role, ID,
-severity, evidence and proposed repair, plus any follow-ups. Before UX review runs
-only code findings are pending. The user chooses what to repair or ignore; no
+severity, evidence and proposed repair, plus any follow-ups. Show previous repair attempts and distinguish
+persistent defects from regressions introduced by the repair. Medium findings
+require a concrete trigger, consequence and evidence. High and critical
+findings also require disposition. The user chooses what to repair or ignore; no
 severity forces a repair. `decide-review --handoff <id> --request '<direction>'`
 takes `--repair <role>/<id>` and `--ignore <role>/<id>` for each finding the user
 chose (roles `review_code` and `review_ux`), or `--ignore-remaining` when the user
@@ -232,8 +233,9 @@ re-review, an unchanged finding the user already ignored stays ignored. Use
 Resume uses persisted assignments; every additional repair round needs new
 direction unless the user gave `drive --auto-repair --request '<their standing
 instruction>'`. That instruction repairs every blocking finding of the current
-plan and rollback for up to three rounds, still asks on reopened findings, and is
-withdrawn with `drive --no-auto-repair`.
+plan and rollback for up to two rounds. Restarting, renewing or withdrawing
+(`drive --no-auto-repair`) never replenishes the allowance. Reopened findings
+and every subsequent round require explicit selection.
 
 Both reviews must remain current. Verification requires user acceptance of
 outstanding findings; explicit merge sign-off after presenting them may accept
@@ -302,7 +304,7 @@ resume, non-delivery proof, `confirmedStopped` or renewed approval is required.
 `rollback --request '<request>' --input-file <{step}>` retains prerequisites and
 invalidates downstream decisions. Steps: `triage`, `plan`, `review_plan`,
 `approve`, `implement`, `review_code`, `review_ux`, `ready`, `merge`,
-`summarize`; changed requirements require `triage`. `restart-agent` takes the
+`summarize`; changed requirements use the legacy `triage` rollback target to restart planning. `restart-agent` takes the
 current `taskId` and ordinary agent inputs with the intended running session,
 plus `--request`. Identical inputs resume the replacement; another restart
 targets its new task ID. Inspect/stop surviving workers before replacements edit

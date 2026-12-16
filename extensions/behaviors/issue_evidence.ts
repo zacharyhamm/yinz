@@ -52,6 +52,7 @@ const ParentTaskSchema = z.object({
   role: AssignmentSchema.shape.role,
   config: AgentConfigSchema,
   contractVersion: AssignmentSchema.shape.contractVersion,
+  evidencePolicy: AssignmentSchema.shape.evidencePolicy,
   continuity: AssignmentSchema.shape.continuity,
   round: AssignmentSchema.shape.round,
   // Tasks saved before snapshots moved out embed `before`; new ones name it.

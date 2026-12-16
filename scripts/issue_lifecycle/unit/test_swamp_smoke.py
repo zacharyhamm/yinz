@@ -35,6 +35,50 @@ from issue_lifecycle.observations import state_digest
 OPT_OUT_CONFIG = {"verification": {"baselineChecks": []}}
 
 
+def seed_swamp_config(destination):
+    config_seed = os.environ.get("YINZ_SMOKE_SWAMP_CONFIG")
+    if config_seed:
+        seed = Path(config_seed).resolve(strict=True)
+        canonical_configs = [Path.home() / ".config/swamp", Path.home() / ".swamp"]
+        if os.environ.get("XDG_CONFIG_HOME"):
+            canonical_configs.append(Path(os.environ["XDG_CONFIG_HOME"]) / "swamp")
+        if os.environ.get("SWAMP_HOME"):
+            canonical_configs.append(Path(os.environ["SWAMP_HOME"]))
+        if seed.is_relative_to(SOURCE) or any(seed.is_relative_to(path.resolve()) for path in canonical_configs):
+            raise AssertionError("Provide fixture-owned Swamp config explicitly")
+    else:
+        seed = (Path(os.environ["SWAMP_HOME"]) / "config" if os.environ.get("SWAMP_HOME")
+                else Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "swamp")
+        if not seed.is_dir():
+            return
+    # Copy sign-in state, dereferencing links so CLI writes stay in the fixture.
+    shutil.copytree(seed, destination)
+
+
+class SwampConfigTest(unittest.TestCase):
+    def test_config_writes_stay_in_fixture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installed = root / "xdg/swamp"
+            installed.mkdir(parents=True)
+            (root / "settings").write_text("installed")
+            (installed / "settings").symlink_to(root / "settings")
+            explicit = root / "explicit"
+            explicit.mkdir()
+            (explicit / "settings").write_text("explicit")
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root / "xdg")}, clear=True):
+                for seed, expected in [(installed, "installed"), (explicit, "explicit")]:
+                    if seed == explicit:
+                        os.environ["YINZ_SMOKE_SWAMP_CONFIG"] = str(seed)
+                    destination = root / "fixture" / expected
+                    seed_swamp_config(destination)
+                    self.assertEqual((destination / "settings").read_text(), expected)
+                    (destination / "settings").write_text("changed")
+                    (destination / "new").touch()
+                    self.assertEqual((seed / "settings").read_text(), expected)
+                    self.assertFalse((seed / "new").exists())
+
+
 class InstalledSwampSmokeTest(unittest.TestCase):
     def setUp(self):
         missing = [tool for tool in ("git", "swamp", "agenda", "python3.12") if not shutil.which(tool)]
@@ -96,28 +140,13 @@ class InstalledSwampSmokeTest(unittest.TestCase):
             "YINZ_PANE_ID": "0",
             "YINZ_SMOKE_CLOSEOUT_EVENTS": str(self.root / "closeout-events.jsonl"),
         }
-        config_seed = os.environ.get("YINZ_SMOKE_SWAMP_CONFIG")
-        if config_seed:
-            seed = Path(config_seed).resolve(strict=True)
-            canonical_configs = [Path.home() / ".config/swamp", Path.home() / ".swamp"]
-            if os.environ.get("XDG_CONFIG_HOME"):
-                canonical_configs.append(Path(os.environ["XDG_CONFIG_HOME"]) / "swamp")
-            if os.environ.get("SWAMP_HOME"):
-                canonical_configs.append(Path(os.environ["SWAMP_HOME"]))
-            self.assertTrue(
-                not seed.is_relative_to(SOURCE)
-                and all(not seed.is_relative_to(path.resolve()) for path in canonical_configs),
-                "Provide fixture-owned Swamp config explicitly",
-            )
-            shutil.copytree(seed, self.root / "config/swamp")
+        seed_swamp_config(self.root / "config/swamp")
         deno_seed = self.root / "home/.swamp/deno-cache"
-        cache = Path(self.env["DENO_DIR"])
-        zod = Path("npm/registry.npmjs.org/zod")
-        if (cache / zod).is_dir():
-            shutil.copytree(cache / zod, deno_seed / zod)
-        for bundler in (cache / "dl").glob("esbuild-*"):
-            if bundler.is_dir():
-                shutil.copytree(bundler, deno_seed / "dl" / bundler.name)
+        deno_cache = Path(self.env["DENO_DIR"])
+        for pattern in ("npm/registry.npmjs.org/zod", "dl/esbuild-*"):
+            for cached in deno_cache.glob(pattern):
+                if cached.is_dir():
+                    shutil.copytree(cached, deno_seed / cached.relative_to(deno_cache))
         seed_deno = Path(os.environ.get("YINZ_SMOKE_DENO_BIN", str(Path.home() / ".swamp/deno/deno")))
         if seed_deno.is_file():
             embedded = self.root / "home/.swamp/deno/deno"
@@ -212,6 +241,8 @@ else:
         packet = read("packet")
         assert target == json.loads(stdin.split("Swamp submission target:\\n", 1)[1].split("\\n\\n", 1)[0]), target
         assert template["role"] == target["role"] and "requirements" in packet, template
+        if "base" in packet:
+            assert "delta" in files and "reviewArchives" not in packet and packet["head"] == template["evidence"]["commit"]
         for entry in files.values():
             assert pathlib.Path(entry["path"]).stat().st_mode & 0o777 == 0o400, entry
         role = target["role"]
@@ -274,10 +305,10 @@ else:
             assert receipt["status"] == "accepted" and receipt["taskId"] == target["taskId"] and receipt["assignmentDigest"] == target["assignmentDigest"], receipt
         state.update(submission=args[args.index("--submission")+1], evidence=evidence, evidence_target=target)
         state_file.write_text(json.dumps(state))
-        if os.environ.get("YINZ_SMOKE_DROP_ACK") and "classification" in evidence:
+        if os.environ.get("YINZ_SMOKE_DROP_ACK") and role == "plan":
             raise SystemExit("Lost provider response after Swamp accepted the evidence")
         response.update(outcome="completed", acknowledged=True, submission_id=state["submission"], turn_id="smoke-turn", message=os.environ.get("YINZ_SMOKE_FINAL_TEXT", '{"findings":['))
-        if os.environ.get("YINZ_SMOKE_TIMEOUT") and "classification" in evidence:
+        if os.environ.get("YINZ_SMOKE_TIMEOUT") and role == "plan":
             response.update(outcome="timed_out", message=None)
             response["agents"][0]["agent"]["state"] = "Busy"
             response["agents"][0]["not_ready_reason"] = "unresolved_turn"
@@ -393,7 +424,7 @@ print(json.dumps(response))
         self.assertNotIn("approval", self.state())
         self.assertNotIn("implementation", self.state())
         calls = [json.loads(line) for line in self.yinz_log.read_text().splitlines()]
-        self.assertEqual([call["args"][3] for call in calls], ["list-panes", "spawn", "wait", "prompt", "wait", "list-panes", "close-completed"] + ["list-panes", "spawn", "wait", "prompt", "list-panes", "close-completed"] * 2)
+        self.assertEqual([call["args"][3] for call in calls], ["list-panes", "spawn", "wait", "prompt", "wait", "list-panes", "close-completed"] + ["list-panes", "spawn", "wait", "prompt", "list-panes", "close-completed"])
         spawns = [call["args"] for call in calls if call["args"][3] == "spawn"]
         self.assertTrue(all(args[args.index("--cwd") + 1] == str(worktree.resolve()) for args in spawns))
         prompts = [call for call in calls if call["args"][3] == "prompt"]
@@ -443,7 +474,7 @@ print(json.dumps(response))
         started = json.loads(self.lifecycle("start"))
         canonical = self.repo.resolve() / ".worktrees" / f"issue-{self.item_id}"
         self.assertEqual(started["workerWorktree"], str(canonical), started)
-        self.assertEqual(started["phase"], "triaging")
+        self.assertEqual(started["phase"], "planning")
         self.assertTrue(started["issueName"].endswith(f"-{self.item_id}"))
         self.assertEqual(self.state()["workerWorktree"], str(canonical))
         self.assertEqual(self.git(canonical, "symbolic-ref", "--short", "HEAD"), f"issue-{self.item_id}")
@@ -477,7 +508,7 @@ print(json.dumps(response))
         calls = self.yinz_log.read_text()
         spawns = [json.loads(line)["args"] for line in calls.splitlines()
                   if json.loads(line)["args"][3] == "spawn"]
-        self.assertEqual(len(spawns), 3)
+        self.assertEqual(len(spawns), 2)
         for args in spawns:
             self.assertEqual(args[args.index("--model") + 1], "fixture-model")
             self.assertNotIn("--effort", args)
@@ -504,7 +535,7 @@ print(json.dumps(response))
         envelope = {"taskId": target["taskId"], "assignmentDigest": target["assignmentDigest"], "role": target["role"], "evidence": worker["evidence"]}
         def submit(body):
             return subprocess.run(command, input=body, cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30)
-        for body in ('{"evidence":[', json.dumps({**envelope, "evidence": {"summary": "Missing classification"}})):
+        for body in ('{"evidence":[', json.dumps({**envelope, "evidence": {"summary": "Missing steps"}})):
             rejected = submit(body)
             self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
         query = ["swamp", "data", "query", f'behavior("{target["behaviorName"]}") && name == "submission"', "--select", "content", "--single", "--json"]
@@ -524,7 +555,7 @@ print(json.dumps(response))
         self.assertNotEqual(conflict.returncode, 0)
         self.assertIn("Submission conflict", conflict.stderr + conflict.stdout)
         self.lifecycle("resume-agent")
-        self.assertEqual(self.state()["phase"], "classified")
+        self.assertEqual(self.state()["phase"], "planning")
         calls = [json.loads(line) for line in self.yinz_log.read_text().splitlines()]
         self.assertEqual(sum(call["args"][3] == "prompt" for call in calls), 1)
         self.assertEqual(sum(call["args"][3] == "spawn" for call in calls), 1)
@@ -537,15 +568,15 @@ print(json.dumps(response))
         task_id = handoff["assignmentRef"]["id"]
         del self.env["YINZ_SMOKE_NO_SUBMISSION"]
         self.lifecycle("continue-agent", {"taskId": task_id, "request": "Submit the findings already established, without repeating the investigation"})
-        self.assertEqual(self.state()["phase"], "classified")
+        self.assertEqual(self.state()["phase"], "planning")
         completed = json.loads(self.lifecycle("drive"))
         self.assertEqual(completed["decision"], "approve_plan")
         calls = [json.loads(line) for line in self.yinz_log.read_text().splitlines()]
         prompts = [call for call in calls if call["args"][3] == "prompt"]
-        self.assertEqual(len(prompts), 4)
-        self.assertEqual(sum(call["args"][3] == "spawn" for call in calls), 3)
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(sum(call["args"][3] == "spawn" for call in calls), 2)
         self.assertIn("Finish submission of the findings already established", prompts[1]["stdin"])
-        self.assertNotIn("Investigate the issue against the source", prompts[1]["stdin"])
+        self.assertNotIn("Investigate the issue against source", prompts[1]["stdin"])
         self.assertEqual(prompts[0]["args"][4], prompts[1]["args"][4])
         self.assertNotEqual(prompts[0]["args"][prompts[0]["args"].index("--submission") + 1], prompts[1]["args"][prompts[1]["args"].index("--submission") + 1])
 
@@ -559,8 +590,8 @@ print(json.dumps(response))
         records = json.loads(self.lifecycle("status"))["results"]
         self.assertTrue(any(record.get("status") == "accepted" and "receipt" in record for record in records))
         calls = [json.loads(line) for line in self.yinz_log.read_text().splitlines()]
-        self.assertEqual(sum(call["args"][3] == "prompt" for call in calls), 3)
-        self.assertEqual(sum(call["args"][3] == "spawn" for call in calls), 3)
+        self.assertEqual(sum(call["args"][3] == "prompt" for call in calls), 2)
+        self.assertEqual(sum(call["args"][3] == "spawn" for call in calls), 2)
         log = self.yinz_log.read_text()
         self.assertEqual(json.loads(self.lifecycle("drive"))["id"], recovered["id"])
         self.assertEqual(self.yinz_log.read_text(), log)
@@ -604,8 +635,8 @@ print(json.dumps(response))
         self.assertNotIn("implementation", self.state())
         prompts = [json.loads(line) for line in self.yinz_log.read_text().splitlines()
                    if json.loads(line)["args"][3] == "prompt"]
-        self.assertEqual(len(prompts), 7)
-        self.assertIn(approval["request"], prompts[5]["stdin"])
+        self.assertEqual(len(prompts), 6)
+        self.assertIn(approval["request"], prompts[4]["stdin"])
         self.assertIn("Kept marker scope", reviewed["presentation"])
         self.assertIn("Inspected fixture source", reviewed["presentation"])
         self.assertEqual(self.handoff_state(reviewed)["planReview"]["findings"][0]["severity"], "high")
@@ -704,7 +735,7 @@ raise SystemExit(result.returncode)
         worktree = self.root / "issue-worktree"
         self.git(self.repo, "worktree", "add", "-b", "smoke-issue", str(worktree))
         self.lifecycle("start", cwd=worktree)
-        self.assertEqual(self.state()["phase"], "triaging")
+        self.assertEqual(self.state()["phase"], "planning")
         self.lifecycle("agent", {"role": "triage", "session": "smoke", "kind": "claude"})
         state = self.state()
         self.assertEqual(state["phase"], "classified")
@@ -818,7 +849,7 @@ raise SystemExit(result.returncode)
         self.assertEqual(len(self.cargo_log.read_text().splitlines()), 1)
         self.lifecycle("summarize", {"outcomeMet": True, "summary": "Close-out replay verified."})
         self.lifecycle("rollback", {"step": "plan", "request": "Replan the fixture after completion"})
-        self.assertEqual(self.state()["phase"], "classified")
+        self.assertEqual(self.state()["phase"], "planning")
         self.assertEqual(self.state()["planVersion"], 1)
         self.assertNotIn("plan", self.state())
         self.assertEqual(self.agenda_status(), "in-progress")
@@ -862,7 +893,7 @@ raise SystemExit(result.returncode)
         self.assertEqual(accepted["decision"], "authorize_merge")
         self.assertNotIn("resolution", self.handoff_state(accepted)["uxReview"]["findings"][0])
         # A new review invalidates acceptance and can be selected for repair.
-        self.lifecycle("rollback", {"step": "review_ux", "request": "Repeat fixture UX and repair it"})
+        self.lifecycle("rollback", {"step": "review_code", "request": "Repeat both fixture reviews and repair UX"})
         findings = json.loads(self.lifecycle("drive"))
         self.assertEqual(findings["decision"], "address_review_findings")
         # The selection goes straight to the repair worker: no plan or approval.
@@ -888,10 +919,10 @@ raise SystemExit(result.returncode)
             calls = [json.loads(line) for line in self.yinz_log.read_text().splitlines()]
             return [json.loads(call["stdin"].split("Swamp submission target:\n", 1)[1].split("\n\n", 1)[0])["role"]
                     for call in calls if call["args"][3] == "prompt"]
-        self.assertEqual(roles(), ["triage", "plan", "review_plan", "review_ux", "review_ux", "implement_review_fixes", "review_code", "review_ux"])
+        self.assertEqual(roles(), ["plan", "review_plan", "review_ux", "review_code", "review_ux", "implement_review_fixes", "review_code", "review_ux"])
         replay = json.loads(self.lifecycle("drive"))
         self.assertEqual(replay["id"], clean["id"])
-        self.assertEqual(roles(), ["triage", "plan", "review_plan", "review_ux", "review_ux", "implement_review_fixes", "review_code", "review_ux"])
+        self.assertEqual(roles(), ["plan", "review_plan", "review_ux", "review_code", "review_ux", "implement_review_fixes", "review_code", "review_ux"])
         # Repeat from technical review to exercise the visible two-role sequence.
         self.lifecycle("rollback", {"step": "review_code", "request": "Repeat both fixture reviews"})
         again = json.loads(self.lifecycle("drive"))
