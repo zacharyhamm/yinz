@@ -354,7 +354,9 @@ impl Screen {
         if let Some((previous, mode, base_mode)) = mode_change {
             // Apply mode-entry effects to the destination pane, once its focus is restored.
             self.change_mode_from(mode, Some(base_mode), client_id, Some(previous))?;
-        } else {
+        }
+        // A client arriving in its base mode can inherit a scrolled viewport.
+        if mode_change.is_none_or(|(_, mode, base_mode)| mode == base_mode) {
             log::info!(
                 "attach trace: screen client_id={client_id} sync_scroll_mode_on_focus begin"
             );

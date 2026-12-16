@@ -231,65 +231,112 @@ fn joining_client_mode_is_set_before_restoring_focus() {
         cols: 121,
         rows: 20,
     };
-    let (mut screen, capture) = create_new_screen_with_theme_capture(size);
-    let first = ClientId::new(1);
-    let peer = ClientId::new(2);
-    let destination = TabId::new(1);
-    let plugin = PluginId::new(77);
-    new_tab(&mut screen, 1, TabId::new(0));
-    new_tab(&mut screen, 2, destination);
-    screen.go_to_tab(TabNumber::new(1), first).unwrap();
-    let mut config = test_screen_config();
-    config.default_mode = Some(InputMode::Normal);
-    config.session_is_mirrored = false;
-    screen
-        .reconfigure(config, Keybinds::default(), first)
-        .unwrap();
-    add_pane_to_tab(&mut screen, destination, PaneId::Plugin(plugin), false);
-    capture.drain_plugin_updates();
-
-    let mut keys = Keybinds::default();
-    keys.get_input_mode_mut(&InputMode::Locked)
-        .insert(KeyWithModifier::new(BareKey::Char('b')), vec![Action::NoOp]);
-    let continue_loop = process_instruction(
-        &mut screen,
-        &mut EventLoopState::default(),
-        ScreenInstruction::AddClient(
-            peer,
-            size,
-            Some(TabNumber::new(2)),
+    let second_tab = Some(TabNumber::new(2));
+    for (mode, base_mode, tab_to_focus, expected_scroll_mode) in [
+        (InputMode::Tab, InputMode::Locked, second_tab, None),
+        (
+            InputMode::Normal,
+            InputMode::Normal,
             None,
-            Some(InitialClientMode {
-                mode: InputMode::Tab,
-                base_mode: InputMode::Locked,
-                keybinds: keys.clone(),
-            }),
+            Some(InputMode::Scroll),
         ),
-    )
-    .unwrap();
-    assert!(continue_loop.is_continue());
-    assert_eq!(screen.core.active_tab_ids[&peer], destination);
-    assert_ne!(screen.core.active_tab_ids[&first], destination);
-    let expected = keys.to_keybinds_vec();
-    let updates: Vec<_> = capture
-        .drain_plugin_updates()
-        .into_iter()
-        .filter_map(|(target, actor, event)| match event {
-            Event::ModeUpdate(info) if target == Some(plugin) && actor == Some(peer) => {
-                Some((info.mode, info.base_mode, info.keybinds))
-            },
-            _ => None,
-        })
-        .collect();
-    assert!(
-        !updates.is_empty(),
-        "focused attach did not publish a mode update"
-    );
-    for update in updates {
+        (
+            InputMode::Locked,
+            InputMode::Locked,
+            second_tab,
+            Some(InputMode::Scroll),
+        ),
+    ] {
+        let (mut screen, capture) = create_new_screen_with_theme_capture(size);
+        let server = screen_wired_to_server(&mut screen);
+        let first = ClientId::new(1);
+        let peer = ClientId::new(2);
+        let destination = TabId::new(1);
+        let plugin = PluginId::new(77);
+        new_tab(&mut screen, 1, TabId::new(0));
+        new_tab(&mut screen, 2, destination);
+        if tab_to_focus.is_some() {
+            screen.go_to_tab(TabNumber::new(1), first).unwrap();
+        }
+        let mut config = test_screen_config();
+        config.default_mode = Some(InputMode::Normal);
+        config.session_is_mirrored = false;
+        screen
+            .reconfigure(config, Keybinds::default(), first)
+            .unwrap();
+        add_pane_to_tab(&mut screen, destination, PaneId::Plugin(plugin), false);
+        let terminal = PaneId::Terminal(TerminalId::new(2));
+        let pane = screen
+            .core
+            .tabs
+            .get_mut(&destination)
+            .unwrap()
+            .get_pane_with_id_mut(terminal)
+            .unwrap()
+            .terminal_mut()
+            .unwrap();
+        pane.handle_pty_bytes(b"line\r\n".repeat(40));
+        pane.scroll_up(3);
+        capture.drain_plugin_updates();
+        server.try_iter().for_each(drop);
+
+        let mut keys = Keybinds::default();
+        keys.get_input_mode_mut(&base_mode)
+            .insert(KeyWithModifier::new(BareKey::Char('b')), vec![Action::NoOp]);
+        let continue_loop = process_instruction(
+            &mut screen,
+            &mut EventLoopState::default(),
+            ScreenInstruction::AddClient(
+                peer,
+                size,
+                tab_to_focus,
+                None,
+                Some(InitialClientMode {
+                    mode,
+                    base_mode,
+                    keybinds: keys.clone(),
+                }),
+            ),
+        )
+        .unwrap();
+        assert!(continue_loop.is_continue());
+        assert_eq!(screen.core.active_tab_ids[&peer], destination);
         assert_eq!(
-            update,
-            (InputMode::Tab, Some(InputMode::Locked), expected.clone())
+            screen.core.active_tab_ids[&first] == destination,
+            tab_to_focus.is_none()
         );
+        assert_eq!(screen.active_pane_id(peer), Some(terminal));
+        assert!(screen.active_pane_is_scrolled(peer));
+        let requested_modes: Vec<_> = server
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                ServerInstruction::ChangeMode(client, mode, _) => Some((client, mode)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requested_modes,
+            expected_scroll_mode.map(|mode| (peer, mode)).as_slice(),
+            "unexpected mode sync for {mode:?} with {base_mode:?} base"
+        );
+        let expected = keys.to_keybinds_vec();
+        let updates: Vec<_> = capture
+            .drain_plugin_updates()
+            .into_iter()
+            .filter_map(|(target, actor, event)| match event {
+                Event::ModeUpdate(info) if target == Some(plugin) && actor == Some(peer) => {
+                    Some((info.mode, info.base_mode, info.keybinds))
+                },
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !updates.is_empty(),
+            "focused attach did not publish a mode update"
+        );
+        for update in updates {
+            assert_eq!(update, (mode, Some(base_mode), expected.clone()));
+        }
     }
 }
 

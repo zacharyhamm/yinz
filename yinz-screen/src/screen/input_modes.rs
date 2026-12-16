@@ -374,14 +374,16 @@ impl Screen {
         {
             return Ok(());
         }
-        let default_mode = self.base_input_mode();
+        let Some(mode_info) = self.core.mode_info.get(&client_id) else {
+            return Ok(());
+        };
+        let default_mode = mode_info
+            .base_mode
+            .unwrap_or_else(|| self.base_input_mode());
         if default_mode == InputMode::Scroll {
             return Ok(());
         }
-        let current_mode = match self.core.mode_info.get(&client_id) {
-            Some(mode_info) => mode_info.mode,
-            None => return Ok(()),
-        };
+        let current_mode = mode_info.mode;
         let active_pane_is_scrolled = self.active_pane_is_scrolled(client_id);
         let new_mode = match (current_mode, active_pane_is_scrolled) {
             (mode, true) if mode == default_mode => InputMode::Scroll,
