@@ -614,6 +614,26 @@ fn archive_listing_tracks_scanned_rows_and_scopes_runs() {
 }
 
 #[test]
+fn archive_rejects_a_named_project_with_an_explicit_root() {
+    Script::new().run("local", |s| {
+        let filter = Filter {
+            root: Some(run_history::RootScope::new("/restricted", "local".into())),
+            ..Filter::default()
+        };
+        let expected = "choose either a named project or an explicit root filter";
+        assert_eq!(
+            s.runs(filter.clone(), Some("work"), 0, None).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            s.search(filter, Some("work"), Some("work"), "needle", true, None)
+                .unwrap_err(),
+            expected
+        );
+    });
+}
+
+#[test]
 fn archive_timeline_advances_past_unknown_entries_and_preserves_exact_text() {
     let db = database();
     let mut run = archived("split", "local", "main", 0);

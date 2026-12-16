@@ -36,6 +36,9 @@ pub struct Predecessors {
 impl ProjectStore<'_, '_> {
     fn archive_filter(&self, mut filter: Filter, project: Option<&str>) -> Result<Filter, String> {
         if let Some(name) = project {
+            if filter.root.is_some() {
+                return Err("choose either a named project or an explicit root filter".into());
+            }
             if self.host_id.is_empty() {
                 return Err("project history requires the current host identity".into());
             }
@@ -48,6 +51,7 @@ impl ProjectStore<'_, '_> {
         Ok(filter)
     }
 
+    /// List runs with an optional named project or an explicit root filter.
     pub fn runs(
         &self,
         filter: Filter,
@@ -149,6 +153,7 @@ impl ProjectStore<'_, '_> {
         })
     }
 
+    /// Search with an optional named project or an explicit root filter.
     pub fn search(
         &self,
         filter: Filter,
