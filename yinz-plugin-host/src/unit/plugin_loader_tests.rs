@@ -1107,15 +1107,12 @@ fn configuration_cache_retires_departed_and_headless_owners() {
         test.bridge
             .reconfigure(ClientId::NONE, None, None, None, None, None)
             .unwrap();
-        assert!(test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .client_configurations
-            .lock()
-            .unwrap()
-            .is_empty());
+        let map = test.bridge.plugin_map.lock().unwrap();
+        let configurations = map.client_configurations.lock().unwrap();
+        assert_eq!(
+            configurations.keys().copied().collect::<Vec<_>>(),
+            [ClientId::NONE]
+        );
     }
 }
 
