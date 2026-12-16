@@ -89,7 +89,8 @@ pub enum FamilyOwnership {
     /// Enabling it uses the ordinary preset layout.
     Absent,
     /// The slots are an allowlist. Omitted slots stay excluded across moves.
-    /// A cleared family retains its allowlist with no active leader.
+    /// A cleared secondary retains its bare leader key with empty modifiers.
+    /// Only Unlock First activates ordinary secondary slots with bare keys.
     Selected {
         leader: Option<KeyWithModifier>,
         slots: BTreeSet<(InputMode, ManagedKey)>,
@@ -378,14 +379,13 @@ impl RebindDraft {
             )?;
         }
         if let Some(secondary) = &self.secondary {
-            let active = ownership.base == Locked || !secondary.is_empty();
             let bare = ownership
                 .secondary
                 .leader()
                 .map_or(BareKey::Char('n'), |key| key.bare_key);
             ownership.secondary = Family::Secondary(ownership.base).plan(
                 &ownership.secondary,
-                chord(bare, active.then_some(secondary)),
+                chord(bare, Some(secondary)),
                 false,
                 &mut changes,
             )?;
@@ -419,10 +419,15 @@ impl RebindDraft {
 
     fn current_modifiers(&self, field: ModifierField) -> Option<&Modifiers> {
         let snapshot = self.snapshot.as_ref()?;
+        let base = snapshot.ownership.base;
         let key = match field {
-            ModifierField::Primary if snapshot.ownership.base == Locked => None,
+            ModifierField::Primary if base == Locked => None,
             ModifierField::Primary => snapshot.ownership.primary.leader(),
-            ModifierField::Secondary => snapshot.ownership.secondary.leader(),
+            ModifierField::Secondary => snapshot
+                .ownership
+                .secondary
+                .leader()
+                .filter(|key| base == Locked || !key.key_modifiers.is_empty()),
         };
         key.map(|key| &key.key_modifiers)
     }
@@ -569,6 +574,11 @@ impl Family {
 
     fn key(self, leader: Option<&KeyWithModifier>, key: ManagedKey) -> Option<KeyWithModifier> {
         let leader = leader?;
+        if leader.key_modifiers.is_empty()
+            && matches!(self, Self::Secondary(base) if base != Locked)
+        {
+            return None;
+        }
         match key {
             ManagedKey::Leader => Some(leader.clone()),
             ManagedKey::Shortcut(bare_key) => {
@@ -598,6 +608,7 @@ impl Family {
         let exit = (Locked, ManagedKey::Leader);
         let expected_exit = matches!(self, Self::Primary | Self::Unlock) && slots.contains(&exit);
         let catalog = self.catalog();
+        let mut has_active_slot = false;
         let mut has_binding = false;
         slots.retain(|slot| {
             let Some(action) = catalog.get(slot) else {
@@ -606,6 +617,7 @@ impl Family {
             let Some(key) = self.key(leader, slot.1) else {
                 return true;
             };
+            has_active_slot = true;
             let retained = bindings
                 .get(&(slot.0, key))
                 .is_some_and(|actions| actions.as_slice() == std::slice::from_ref(action));
@@ -613,7 +625,7 @@ impl Family {
             retained
         });
         if let Some(leader) = leader {
-            if !has_binding {
+            if !has_binding && (has_active_slot || slots.is_empty()) {
                 *ownership = FamilyOwnership::Unknown;
             } else if expected_exit && !slots.contains(&exit) {
                 *ownership = FamilyOwnership::LostLockedExit {
@@ -834,9 +846,18 @@ impl<'a> Changes<'a> {
         for (mode, actions) in final_bindings {
             let after = resulting_mode(mode, actions);
             locked_reachable |= mode != Locked && after == Locked;
+            let mut may_hold_palette_input = false;
             has_exit |= mode == Locked
                 && after != Locked
                 && !actions.iter().any(|action| match action {
+                    Action::ToggleCommandPalette | Action::OpenAgents => {
+                        may_hold_palette_input = true;
+                        false
+                    },
+                    // The palette can suppress mode switches later in the batch.
+                    Action::SwitchToMode { .. } | Action::SwitchModeForAllClients { .. } => {
+                        may_hold_palette_input
+                    },
                     Action::Detach => true,
                     // The router skips a switch to the current session.
                     Action::SwitchSession { name, .. } => Some(name) != session_name,
