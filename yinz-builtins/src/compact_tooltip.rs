@@ -360,7 +360,47 @@ fn unmodified(key: &KeyWithModifier) -> Option<BareKey> {
     })
 }
 
-fn grouped_keys(keys: &[&KeyWithModifier], brackets: bool, lock: bool) -> String {
+pub(super) struct ShortcutKeys {
+    groups: Vec<String>,
+    shortest: String,
+}
+
+impl ShortcutKeys {
+    pub(super) fn display(&self) -> String {
+        self.groups.join("/")
+    }
+
+    fn width(&self) -> usize {
+        self.groups
+            .iter()
+            .map(|group| cell_width(group))
+            .sum::<usize>()
+            + self.groups.len().saturating_sub(1)
+    }
+
+    fn fit(&self, mut width: usize) -> String {
+        let mut keys = String::new();
+        for group in &self.groups {
+            let separator = !keys.is_empty();
+            let needed = cell_width(group) + usize::from(separator);
+            if needed <= width {
+                if separator {
+                    keys.push('/');
+                }
+                keys.push_str(group);
+                width -= needed;
+            }
+        }
+        if keys.is_empty() {
+            // A combined group can be wider than each of its individual bindings.
+            clip(&self.shortest, width).into_owned()
+        } else {
+            keys
+        }
+    }
+}
+
+fn grouped_keys(keys: &[&KeyWithModifier], brackets: bool, lock: bool) -> ShortcutKeys {
     use BareKey::*;
     let wrap = |text: String| if brackets { format!("<{text}>") } else { text };
     let is_exit = |key: &KeyWithModifier| matches!(unmodified(key), Some(Esc | Enter));
@@ -371,7 +411,11 @@ fn grouped_keys(keys: &[&KeyWithModifier], brackets: bool, lock: bool) -> String
         .filter(|key| !filter_exit || !is_exit(key))
         .collect();
     if let [key] = keys.as_slice() {
-        return wrap(key_label(key));
+        let label = wrap(key_label(key));
+        return ShortcutKeys {
+            groups: vec![label.clone()],
+            shortest: label,
+        };
     }
     let orders: &[&[BareKey]] = &[
         &[Char('h'), Char('j'), Char('k'), Char('l')],
@@ -404,15 +448,22 @@ fn grouped_keys(keys: &[&KeyWithModifier], brackets: bool, lock: bool) -> String
             })));
         }
     }
-    groups.extend(keys.into_iter().filter_map(|key| {
+    groups.extend(keys.iter().copied().filter_map(|key| {
         let grouped =
             unmodified(key).is_some_and(|bare| orders.iter().any(|order| order.contains(&bare)));
         (!grouped).then(|| wrap(key_label(key)))
     }));
-    groups.join("/")
+    let shortest = keys
+        .iter()
+        .filter(|key| !has_plus || unmodified(key) != Some(Char('=')))
+        .map(|key| key_label(key))
+        .min_by_key(|label| cell_width(label))
+        .map(wrap)
+        .unwrap_or_default();
+    ShortcutKeys { groups, shortest }
 }
 
-pub(super) fn shortcut_rows(mode: &ModeInfo) -> Vec<(String, String)> {
+pub(super) fn shortcut_rows(mode: &ModeInfo) -> Vec<(ShortcutKeys, String)> {
     let base = effective_default_mode(mode);
     let bindings: Vec<_> = mode_bindings(mode, mode.mode)
         .into_iter()
@@ -456,7 +507,7 @@ pub(super) fn shortcut_rows(mode: &ModeInfo) -> Vec<(String, String)> {
 
 enum Content {
     Normal(Vec<Run>),
-    Table(Vec<(String, String)>),
+    Table(Vec<(ShortcutKeys, String)>),
     Fallback(String),
 }
 
@@ -473,6 +524,7 @@ impl TooltipLayout {
                 rows.into_iter()
                     .enumerate()
                     .map(|(index, (key, label))| {
+                        let key = key.display();
                         let key = if index == 0 {
                             format!("{key} ")
                         } else {
@@ -555,7 +607,7 @@ impl TooltipLayout {
                 let (key_width, label_width) = table_widths(entries);
                 let shortest_key = entries
                     .iter()
-                    .map(|(key, _)| cell_width(key))
+                    .map(|(key, _)| cell_width(&key.shortest))
                     .min()
                     .unwrap_or(key_width);
                 let key_budget = cols.saturating_sub(label_width + 1).max(shortest_key);
@@ -571,7 +623,7 @@ impl TooltipLayout {
                     table = table.add_row(header);
                 }
                 for (key, label) in entries {
-                    let mut cells = vec![Text::new(clip(key, key_width)).color_all(3)];
+                    let mut cells = vec![Text::new(key.fit(key_width)).color_all(3)];
                     if label_width > 0 {
                         cells.push(Text::new(clip(label, label_width)));
                     }
@@ -599,9 +651,9 @@ impl TooltipLayout {
     }
 }
 
-fn table_widths(rows: &[(String, String)]) -> (usize, usize) {
+fn table_widths(rows: &[(ShortcutKeys, String)]) -> (usize, usize) {
     rows.iter().fold((0, 0), |(keys, labels), (key, label)| {
-        (keys.max(cell_width(key)), labels.max(cell_width(label)))
+        (keys.max(key.width()), labels.max(cell_width(label)))
     })
 }
 

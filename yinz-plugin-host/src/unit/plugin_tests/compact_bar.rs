@@ -871,7 +871,7 @@ fn rust_compact_narrow_tooltip_keeps_shipped_pane_action_labels() {
     let tooltip = TooltipLayout::new(&mode);
     let (rows, preferred) = tooltip.preferred_size();
     assert!(preferred > 47);
-    for cols in [23, 40, 44, 47, preferred] {
+    for cols in [23, 30, 40, 44, 47, preferred] {
         let cells = compact_cells(&mode, true, rows, cols, &tooltip.render(rows, cols));
         let lines = cells
             .iter()
@@ -888,6 +888,23 @@ fn rust_compact_narrow_tooltip_keeps_shipped_pane_action_labels() {
         assert!(lines
             .iter()
             .any(|line| line.trim_end().ends_with("- Move focus")));
+        if cols == 30 {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line == "<w> - Show/hide floating panes"),
+                "{cols} columns: {lines:?}"
+            );
+        } else if cols > 30 {
+            assert!(
+                lines.iter().any(|line| {
+                    line.trim_start()
+                        .strip_prefix("<Alt f>/<w>")
+                        .is_some_and(|label| label.trim() == "- Show/hide floating panes")
+                }),
+                "{cols} columns: {lines:?}"
+            );
+        }
     }
 }
 

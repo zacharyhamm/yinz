@@ -201,7 +201,7 @@ fn bindings(mode: InputMode, keys: &[(char, Vec<Action>)]) -> ModeInfo {
 fn rows(mode: &ModeInfo) -> Vec<String> {
     shortcut_rows(mode)
         .into_iter()
-        .map(|(keys, description)| format!("{keys} {description}"))
+        .map(|(keys, description)| format!("{} {description}", keys.display()))
         .collect()
 }
 
