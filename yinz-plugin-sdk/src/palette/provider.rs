@@ -366,8 +366,8 @@ impl Invocation {
         if h.actor != &self.actor {
             return Ok(());
         }
-        // Only the current callback can return a continuation, even after self-unregister.
-        let Some(before) = self.before.take() else {
+        // A stale finish from a cleanup hook must not consume the outer callback's marker.
+        let Some(before) = self.before.get() else {
             return Ok(());
         };
         if self.live(h.tasks).is_none_or(|p| p.task.is_some()) {
@@ -378,6 +378,7 @@ impl Invocation {
             }
             return Ok(());
         }
+        self.before.set(None);
         if let Ok(Outcome::Pending(id)) = result {
             match h.tasks.bind_palette(id, before, h.actor, self.clone()) {
                 Ok(()) => {
@@ -813,5 +814,7 @@ pub(crate) fn dispatch(h: &mut Host<'_>, message: Message) -> Result<(), Error> 
     );
     let invocation = request.inner.clone();
     let result = callback(h, request);
-    invocation.finish(h, result)
+    let result = invocation.finish(h, result);
+    invocation.before.set(None);
+    result
 }

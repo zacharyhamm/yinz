@@ -872,6 +872,8 @@ mod managed {
             let seen = ran.clone();
             let mut t = opened(move |h, r| {
                 let token = token_slot.take().unwrap();
+                let stale = r.clone();
+                r.on_cancel(h, move |h| stale.finish(h, Ok(Outcome::Close)));
                 let seen = seen.clone();
                 let remove = move |h: &mut Host<'_>| {
                     h.defer(move |_| {
