@@ -92,6 +92,7 @@
 use crate::{
     capture::Buffer,
     dispatch::Driver,
+    palette::{self, Context, Scope, Values},
     protocol,
     v1::{
         self, Call, Entry, Finished, Group, HostMessage, Initialize, Operation, Ready,
@@ -244,6 +245,129 @@ impl<P: Plugin> Harness<P> {
             )));
         }
         Ok(())
+    }
+
+    /// Run the plugin's registration hook and return the acknowledged registration.
+    pub fn register_provider(&mut self, actor: Actor, id: &str) -> Result<String, Error> {
+        let terminal = self.call(
+            Some(actor),
+            Operation::Load(v1::Load {
+                configuration: crate::json!({}),
+                initial_render: false,
+            }),
+        )?;
+        terminal.value.map_err(|e| Error::local(format!("{e:?}")))?;
+        self.driver
+            .tasks
+            .palette
+            .registration(id)
+            .ok_or_else(|| Error::local("missing palette registration"))
+    }
+    pub fn palette(&mut self, actor: Actor, message: palette::Message) -> Result<Finished, Error> {
+        self.call(
+            Some(actor),
+            Operation::Palette(v1::Delivery {
+                message: crate::json!(message),
+            }),
+        )
+    }
+    pub fn discover(
+        &mut self,
+        actor: Actor,
+        scope: Scope,
+        context: Context,
+        query: &str,
+        source: Option<String>,
+    ) -> Result<Finished, Error> {
+        self.palette(
+            actor,
+            palette::Message::Discover {
+                scope,
+                context,
+                query: query.into(),
+                source,
+            },
+        )
+    }
+    pub fn execute(
+        &mut self,
+        actor: Actor,
+        scope: Scope,
+        context: Context,
+        handle: String,
+        values: Option<Values>,
+    ) -> Result<Finished, Error> {
+        self.palette(
+            actor,
+            palette::Message::Execute {
+                scope,
+                context,
+                handle,
+                values,
+            },
+        )
+    }
+    fn recorded_handle(&self, index: usize, id: Option<&str>) -> Result<String, Error> {
+        use palette::{Command, Reply, View};
+        let reply = self.commands().get(index).and_then(|r| r.decoded.as_ref());
+        let Some(PluginCommand::CommandPalette(Command::Reply {
+            result: Ok(reply), ..
+        })) = reply
+        else {
+            return Err(Error::local("expected recorded palette reply"));
+        };
+        let actions = match reply {
+            Reply::Actions { actions } => actions,
+            Reply::View { view }
+            | Reply::Complete {
+                view: Some(view), ..
+            } => match view {
+                View::Form { handle, .. } if id.is_none() => return Ok(handle.clone()),
+                View::Form { actions, .. } | View::Actions { actions, .. } => actions,
+                _ => return Err(Error::local("expected interactive view")),
+            },
+            _ => return Err(Error::local("expected palette actions or view")),
+        };
+        actions
+            .iter()
+            .find(|a| Some(a.id.as_str()) == id)
+            .map(|a| a.handle.clone())
+            .ok_or_else(|| Error::local("missing palette handle"))
+    }
+    /// Choose by action ID from a zero-based command index in [Self::commands].
+    pub fn choose(
+        &mut self,
+        actor: Actor,
+        scope: Scope,
+        context: Context,
+        index: usize,
+        id: &str,
+        values: Option<Values>,
+    ) -> Result<Finished, Error> {
+        self.execute(
+            actor,
+            scope,
+            context,
+            self.recorded_handle(index, Some(id))?,
+            values,
+        )
+    }
+    /// Submit the form recorded at a zero-based command index.
+    pub fn submit(
+        &mut self,
+        actor: Actor,
+        scope: Scope,
+        context: Context,
+        index: usize,
+        values: Values,
+    ) -> Result<Finished, Error> {
+        self.execute(
+            actor,
+            scope,
+            context,
+            self.recorded_handle(index, None)?,
+            Some(values),
+        )
     }
 
     /// Deliver a typed event. `Ok` means the exchange completed. Check

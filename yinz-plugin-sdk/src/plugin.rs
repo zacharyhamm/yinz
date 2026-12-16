@@ -66,7 +66,7 @@ pub trait Plugin {
     fn pipe(&mut self, _message: PipeMessage, _host: &mut Host<'_>) -> bool {
         false
     }
-    /// The palette payload is the bare guest JSON message. Use [crate::palette::decode] for typed delivery.
+    /// Until [crate::palette::register] succeeds, the palette payload is the bare guest JSON message. Use [crate::palette::decode] for typed delivery.
     fn palette(&mut self, _message: Json, _host: &mut Host<'_>) {}
     /// Preserves the host's guest projection, including ordered query pairs.
     fn web(&mut self, _request: Json, _host: &mut Host<'_>) {}

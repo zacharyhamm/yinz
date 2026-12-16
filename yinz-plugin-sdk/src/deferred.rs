@@ -1,6 +1,7 @@
 //! The driver owns callbacks. The ready queue holds only identities so an ordinary
 //! hook or an earlier callback can still revoke a matched delivery.
 use crate::{
+    palette::{Invocation, Registry},
     protocol,
     types::{
         data::EventType,
@@ -70,6 +71,7 @@ struct Task {
     input: Option<Input>,
     cleanup: bool,
     frame: Option<Key>,
+    palette: Option<std::rc::Rc<Invocation>>,
 }
 
 struct Interest {
@@ -96,7 +98,8 @@ impl Interest {
     }
 }
 
-const EVENTS: [EventType; 4] = [
+const EVENTS: [EventType; 5] = [
+    EventType::BeforeClose,
     EventType::RunCommandResult,
     EventType::WebRequestResult,
     EventType::PickResult,
@@ -104,7 +107,8 @@ const EVENTS: [EventType; 4] = [
 ];
 
 pub(crate) struct Tasks {
-    driver: u64,
+    pub palette: Registry,
+    pub(crate) driver: u64,
     prefix: String,
     serial: u64,
     job: Option<u64>,
@@ -127,6 +131,7 @@ impl Tasks {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::local("driver identities exhausted"))?;
         Ok(Self {
+            palette: Registry::default(),
             driver,
             prefix: format!("{PREFIX}{}:", init.plugin.generation),
             parent: matches!(init.role, Role::Parent),
@@ -205,6 +210,9 @@ impl Tasks {
     }
     fn revoke(&mut self, id: u64) {
         if let Some(task) = self.take(id) {
+            if let Some(request) = task.palette {
+                request.discard(self);
+            }
             if task.wait == Wait::Pick && task.input.is_none() {
                 self.cancel_picks.push((task.actor, self.token(id)));
             }
@@ -242,10 +250,36 @@ impl Tasks {
         None
     }
 
+    pub(crate) fn release_palette(&mut self, actor: &Actor) {
+        if let Some(i) = self.interests.get_mut(&EventType::BeforeClose) {
+            i.count -= 1;
+            i.actor = actor.clone();
+        }
+    }
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+    pub(crate) fn bind_palette(
+        &mut self,
+        id: TaskId,
+        before: u64,
+        actor: &Actor,
+        request: std::rc::Rc<Invocation>,
+    ) -> Result<(), Error> {
+        let task = self
+            .fresh(id, before, actor)
+            .ok_or_else(|| Error::local("expected fresh palette task"))?;
+        task.palette = Some(request);
+        Ok(())
+    }
+    pub(crate) fn revoke_palette(&mut self, id: TaskId) {
+        self.revoke(id.serial);
+    }
     pub fn finished(&self) -> bool {
         !self.live.values().any(|t| t.cleanup)
     }
     pub fn clear(&mut self) {
+        self.palette = Registry::default();
         self.job = None;
         self.ready.clear();
         self.frames.clear();
@@ -371,6 +405,13 @@ impl Host<'_> {
         }
     }
 
+    pub(crate) fn retain_palette(&mut self) -> Result<(), Error> {
+        self.membership(EventType::BeforeClose, self.actor, true)?;
+        if let Some(i) = self.tasks.interests.get_mut(&EventType::BeforeClose) {
+            i.count += 1;
+        }
+        Ok(())
+    }
     fn membership(&mut self, event: EventType, actor: &Actor, wanted: bool) -> Result<(), Error> {
         let i = self
             .tasks
@@ -420,6 +461,7 @@ impl Host<'_> {
                 cleanup: false,
                 frame: None,
                 input: None,
+                palette: None,
             },
         );
         id
@@ -580,10 +622,20 @@ impl Host<'_> {
     }
     /// Revoke a pending or queued callback. Already dispatched work may continue.
     pub fn cancel(&mut self, id: TaskId) -> Result<(), Error> {
-        self.tasks.revoke(self.tasks.check(id)?);
+        let serial = self.tasks.check(id)?;
+        if let Some(request) = self
+            .tasks
+            .live
+            .get(&serial)
+            .and_then(|task| task.palette.clone())
+        {
+            request.cancel(self);
+        } else {
+            self.tasks.revoke(serial);
+        }
         self.flush_picks()
     }
-    fn flush_picks(&mut self) -> Result<(), Error> {
+    pub(crate) fn flush_picks(&mut self) -> Result<(), Error> {
         let mut result = Ok(());
         for (actor, request_id) in std::mem::take(&mut self.tasks.cancel_picks) {
             self.wire.check()?;
@@ -675,7 +727,7 @@ impl Tasks {
             self.queue(id, Input::Wake);
         }
     }
-    pub fn event(&mut self, e: &Event) {
+    pub fn event(&mut self, actor: Option<&Actor>, e: &Event) {
         match e {
             Event::Timer(_) => self.timers(false),
             Event::RunCommandResult(exit_code, stdout, stderr, context) => {
@@ -711,7 +763,9 @@ impl Tasks {
                 }
             },
             Event::PickResult(result) => {
-                if let Some(id) = self.lookup(&result.request_id, Wait::Pick) {
+                if let Some(id) = self.lookup(&result.request_id, Wait::Pick)
+                    && (self.live[&id].palette.is_none() || actor == Some(&self.live[&id].actor))
+                {
                     self.queue(id, Input::Pick(result.result.clone()));
                 }
             },
@@ -723,18 +777,29 @@ impl Tasks {
             self.queue(id, Input::Permission(p.outcome.clone()));
         }
     }
-    pub fn skip(&mut self, operation: Operation) {
+    pub fn skip(&mut self, actor: Option<&Actor>, operation: Operation) {
         match operation {
             Operation::Update(update) => {
                 if let Ok(e) = protocol::decode_event(update.event) {
                     if matches!(e, Event::Timer(_)) {
                         self.timers(true);
                     } else {
-                        self.event(&e);
+                        if matches!(e, Event::BeforeClose) {
+                            self.stop_palette();
+                        }
+                        self.event(actor, &e);
                     }
                 }
             },
             Operation::PermissionResult(p) => self.permission(&p),
+            Operation::Unload => {
+                self.stop_palette();
+            },
+            Operation::Palette(d) if self.palette.managed => {
+                if let (Some(a), Ok(m)) = (actor, crate::palette::Message::try_from(d.message)) {
+                    self.clean_palette(a, &m);
+                }
+            },
             Operation::RetireClient(r) => self.retire(&r.client),
             _ => {},
         }
@@ -1045,7 +1110,7 @@ impl Host<'_> {
             Operation::Event(delivery) => {
                 let event = crate::protocol::decode_event(delivery.event)
                     .map_err(|e| format!("invalid event: {e:#}"))?;
-                self.tasks.event(&event);
+                self.tasks.event(Some(self.actor), &event);
                 worker.event(event, self);
             },
             Operation::PermissionResult(permission) => self.tasks.permission(&permission),
@@ -1104,7 +1169,13 @@ impl Host<'_> {
                 redraw: false,
                 frame: task.frame.map(|key| Completion { key, text: None }),
             };
+            if let Some(request) = &task.palette {
+                request.begin(scoped.tasks);
+            }
             let mut result = (task.action)(&mut scoped, input);
+            if let Some(request) = task.palette {
+                result = request.after_callback(&mut scoped, result);
+            }
             self.redraw |= scoped.redraw;
             if let Some(completion) = scoped.frame {
                 if let Some(key) = self.tasks.complete(id, task.wait, completion, &mut result) {

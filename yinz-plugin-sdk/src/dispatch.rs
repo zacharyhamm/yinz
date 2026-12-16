@@ -106,7 +106,7 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
         let mut display = self.wire.io.capture(budget.display).map_err(Error::wire)?;
         let result = catch_unwind(AssertUnwindSafe(|| {
             if let Some(diagnostic) = self.tasks.diagnostic.take() {
-                self.tasks.skip(call.operation);
+                self.tasks.skip(call.actor.as_ref(), call.operation);
                 return Err(diagnostic);
             }
             self.dispatch(call, &mut state, &mut f, &mut display, &mut log)
@@ -235,7 +235,10 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             Update(event) => {
                 let event = protocol::decode_event(event.event)
                     .map_err(|e| format!("invalid event: {e:#}"))?;
-                host.tasks.event(&event);
+                if matches!(event, crate::Event::BeforeClose) {
+                    host.shutdown_palette();
+                }
+                host.tasks.event(Some(&actor), &event);
                 host.redraw |= self.plugin.update(event, &mut host);
             },
             Pipe(delivery) => {
@@ -248,6 +251,14 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
                 host.redraw |= self.plugin.pipe(message, &mut host);
             },
             Web(web) => self.plugin.web(web.request, &mut host),
+            Palette(delivery) if host.tasks.palette.managed => {
+                if let Some(message) = crate::palette::decode(delivery.message, &mut host)
+                    && let Err(e) = crate::palette::dispatch(&mut host, message)
+                {
+                    host.drain().map_err(|error| error.to_string())?;
+                    return Err(e.to_string());
+                }
+            },
             Palette(delivery) => self.plugin.palette(delivery.message, &mut host),
             PermissionResult(permission) => {
                 host.tasks.permission(&permission);
@@ -266,6 +277,7 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             },
             Tick => f.render_requested = std::mem::take(&mut state.redraw),
             Unload => {
+                host.shutdown_palette();
                 self.plugin.unload(&mut host);
                 state.phase = Unloading(actor.clone());
                 state.redraw = false;

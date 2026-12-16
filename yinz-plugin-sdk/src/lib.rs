@@ -69,7 +69,42 @@
 //! The default SDK includes [palette]. The introductory Git pin in the
 //! plugin guide predates these helpers. Give the parent plugin the
 //! `ReadApplicationState` grant and advertise the palette capability.
-//! Unlike Steel, Rust plugins manage their own registration tokens and handles.
+//!
+//! [palette::register] opts the driver into managed delivery for its lifetime.
+//! Register a static list or use [palette::Root::Dynamic] to read the query
+//! and viewport. The SDK owns handles per attachment, registration and opening.
+//! Keep the returned [palette::Registration] to unregister while live.
+//!
+//! ```
+//! use yinz_plugin_sdk::{palette::*, Capabilities, Host, Plugin};
+//! struct Greetings;
+//! impl Plugin for Greetings {
+//!     const CAPABILITIES: Capabilities = Capabilities {
+//!         palette: true, ..Capabilities::NONE
+//!     };
+//!     fn load(&mut self, _: Values, host: &mut Host<'_>) {
+//!         let hello = Choice::new("hello", "Say hello", |host, request| {
+//!             let task = host.defer(move |host| request.finish(host, Ok(Outcome::Complete {
+//!                 notification: "Hello!".into(), view: None,
+//!             })))?;
+//!             Ok(Outcome::Pending(task))
+//!         });
+//!         if let Err(error) = register(host, "greetings", "Greetings", Root::Static(vec![hello])) {
+//!             host.log(&error.to_string());
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! Return [palette::Outcome::Pending] with a fresh task from this callback.
+//! Exact scope replacement cancels the previous task. Cancellation suppresses
+//! late replies but dispatched commands can continue. Up to 4,096 operations
+//! share the driver, including Browse picks automatically added to path forms
+//! (grant `MessageAndLaunchOtherPlugins`). After [palette::Request::close],
+//! dismissal still permits completion feedback without a view. Disconnect,
+//! unregister, BeforeClose and unload revoke outstanding work.
+//!
+//! For raw delivery through [Plugin::palette], manage tokens and handles yourself.
 //! Supply a token to [Host::palette_register]. Use [Host::palette_unregister]
 //! while live to withdraw early. The host removes providers on disposal.
 //! Reply to `Discover` and `Execute` with [Host::palette_reply] using the incoming

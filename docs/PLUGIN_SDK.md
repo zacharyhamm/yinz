@@ -82,11 +82,52 @@ The Git pin above predates the palette helpers. Use a checkout containing
 uses default features. Grant the parent plugin `ReadApplicationState` and
 set `palette: true` in `Plugin::CAPABILITIES`.
 
+#### Managed providers
+
+Call `palette::register(host, id, title, root)` from a parent hook. The first
+successful registration routes all palette messages through the SDK for
+the driver's lifetime. Use `Root::Static` with reusable `Choice::new` actions
+or `Root::Dynamic(Source::new(...))` for discovery. Return `Outcome::Actions`
+from a source. Read `request.query` and `request.context.viewport` on refresh.
+Use `Source::on_close` to release resources. A choice can return a
+`Page::Actions` with columns, cells and a nested source, a `Page::Form`
+with a submit closure, or a `Page::Text` inside `Outcome::View`. Form actions
+and submissions receive `request.values`. Return `Outcome::Complete` for a
+notification with an optional page.
+
+Move the request into a command, sleep or other deferred callback and
+return `Outcome::Pending(task_id)` with its fresh ID. In the callback call
+`request.finish(host, result)` to settle or chain another pending task.
+The SDK restores the initiating actor. At most 4,096 operations can wait
+across all providers, including suspended picks. Replacing an identical
+actor and scope cancels the previous operation. Use `request.cancelled()`,
+`on_cancel` and `remove_hook` for local cleanup. Already dispatched commands
+may continue after cancellation. Execute callbacks can suspend and resume
+with `request.suspend(host, bool)` or close early with `request.close(host)`.
+Settlement resumes a suspended execution before replying. Early close
+preserves feedback after dismissal and suppresses the returned page.
+
+Handles belong to the registration, opening and full client attachment.
+Release forgets named handles. Dismiss clears one opening and disconnect
+revokes all work for that attachment. Keep the registration token to call
+`registration.unregister(host)` while live. BeforeClose and unload clear
+local providers and work. A skipped lifecycle delivery discards matching
+state without running guest cleanup hooks.
+
+Managed forms add **Browse…** for file and directory fields. Grant
+`MessageAndLaunchOtherPlugins` for the picker. The SDK preserves drafts,
+including on cancellation. See the managed example in the crate docs.
+In tests, script the host commands with `testing::Harness::expect` and use
+`register_provider`, `discover`, `execute`, `choose` and `submit`. The last
+two take the index of a recorded reply in `commands()`.
+
+#### Raw providers
+
 Call `host.palette_register(id, title, registration, static_actions)` with
 your own registration token. Use `host.palette_unregister(registration)`
 to withdraw the provider while the plugin is live. By `unload`, the host
 rejects palette commands and handles provider removal itself.
-Rust providers manage their own callback handles and process release messages.
+Raw providers manage their own callback handles and process release messages.
 The raw `Plugin::palette` hook still receives bare JSON. Call
 `palette::decode(message, host)` once per delivery. On malformed input it
 logs one diagnostic and returns `None`. Return from the hook in that case.
@@ -110,8 +151,7 @@ and an optional default (otherwise the first option). Each constructor
 validates one field. The host checks the complete form for unique IDs,
 at most 16 fields and the 256 KiB reply limit.
 
-The Rust `file` and `directory` constructors provide text entry. Steel adds
-**Browse…** separately when building the form. For browsing in Rust, add
+The raw `file` and `directory` constructors provide text entry. For browsing, add
 your own form action and grant `MessageAndLaunchOtherPlugins`.
 
 **`Reply::Fields` replaces all text values.** Omitting a field clears its
@@ -173,9 +213,9 @@ pending work except an open picker. Save its selection for a fresh render.
 | `yinz-command` | `Host::command` or `Host::raw_json` |
 | `yinz-request-render`, `yinz-log` | `Host::request_render`, `Host::log` |
 | `yinz-sleep`, `yinz-wait-for-permissions` | `Host::sleep` with a Duration, `Host::wait_for_permissions` |
-| `yinz-palette-register`, `yinz-palette-unregister` | `Host::palette_register`, `Host::palette_unregister` |
-| Steel palette callbacks | `Plugin::palette`, `palette::decode`, `Host::palette_reply`, `Host::palette_suspend`, `Host::palette_close` |
-| Steel palette form fields | `palette::{text, directory, multiline, number, file, key, choice}`. Rust providers add **Browse…** and handle the picker separately. |
+| `yinz-palette-register`, `yinz-palette-unregister` | `palette::register`, `Registration::unregister` |
+| Steel palette callbacks | `palette::{Choice, Source, Form, Request, Outcome}` |
+| Steel palette form fields | `palette::{text, directory, multiline, number, file, key, choice}`. Managed forms include **Browse…**. |
 | `yinz-markdown-escape`, `yinz-text-sanitize` | `palette::escape_literal`, `palette::sanitize` |
 | `yinz-register-workers` | `Plugin::register_workers` |
 | `yinz-post-worker`, `yinz-post-plugin` | `Host::post_worker`, `Host::post_plugin` |
