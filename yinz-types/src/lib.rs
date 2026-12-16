@@ -13,6 +13,7 @@ pub mod animation;
 pub mod cli;
 pub mod diagnostics;
 pub mod envs;
+pub mod json_bridge;
 pub mod pane_declaration;
 pub mod text;
 pub mod text_input;

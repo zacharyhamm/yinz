@@ -814,14 +814,43 @@ fn project_store_accepts_rust_snapshots_only_from_the_agent_service_in_order() {
     assert!(effects(send(&mut steel, &service, &missing_seq)).is_empty());
     assert_eq!(projects(), 0);
 
-    assert!(!effects(send(&mut steel, &service, &snapshot(2, "/work"))).is_empty());
+    let mut sequence = service_api::ReplySequence::default();
+    let first = snapshot(2, "/work");
+    assert!(sequence
+        .accept_snapshot(&deliver(&first, service.clone(), Some(store_id)), || {
+            Some(PluginId::new(AGENT_SERVICE))
+        })
+        .is_some());
+    assert!(!effects(send(&mut steel, &service, &first)).is_empty());
     assert_eq!(projects(), 1);
     let latest = steel.runtime.value("latest").unwrap();
     let malformed = snapshot(99, "/malformed").with_payload("{");
     assert!(effects(send(&mut steel, &service, &malformed)).is_empty());
+    let mut oversized = reply("/oversized");
+    // Each activity entry takes four visits before counting the surrounding fields.
+    oversized.activity = (0..(yinz_types::json_bridge::MAX_INPUT_ITEMS / 4) as u32)
+        .map(|id| (id, (0, 0)))
+        .collect();
+    let oversized = service_api::snapshot(store_id, 99, &oversized, None).unwrap();
+    assert!(sequence
+        .accept_snapshot(
+            &deliver(&oversized, service.clone(), Some(store_id)),
+            || unreachable!(),
+        )
+        .is_none());
+    assert!(effects(send(&mut steel, &service, &oversized)).is_empty());
+    assert_eq!(steel.runtime.value("service-seq").unwrap(), 2);
+    assert_eq!(steel.runtime.value("latest").unwrap(), latest);
     let mut quiet = reply("/quiet");
     quiet.panes = None;
     let quiet = service_api::snapshot(store_id, 4, &quiet, None).unwrap();
+    assert!(sequence
+        .accept_snapshot(&deliver(&quiet, service.clone(), Some(store_id)), || {
+            unreachable!()
+        })
+        .unwrap()
+        .panes
+        .is_none());
     assert!(effects(send(&mut steel, &service, &quiet)).is_empty());
     assert_eq!(steel.runtime.value("latest").unwrap(), latest);
     assert_eq!(steel.runtime.value("service-seq").unwrap(), 4);

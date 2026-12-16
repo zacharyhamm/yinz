@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use yinz_types::{
     data::{MessageToPlugin, PipeMessage, PipeSource, SessionInfo},
     internal_ids::PluginId,
+    json_bridge::{check_input, MAX_INPUT_BYTES},
 };
 
 use crate::{
@@ -177,11 +178,14 @@ impl ReplySequence {
             return None;
         }
         let seq = sequence(message)?;
+        check_reply_envelope(message)?;
         self.resolve_sender(message, resolve);
         if !self.trusts(message) || seq <= self.last_accepted {
             return None;
         }
-        let reply = serde_json::from_str(message.payload.as_deref()?).ok()?;
+        let reply: PollReply = serde_json::from_str(message.payload.as_deref()?).ok()?;
+        // PollReplyParse bridges the normalized model result, including its Ok wrapper.
+        check_input(&serde_json::to_value(Ok::<_, String>(&reply)).ok()?).ok()?;
         self.last_accepted = seq;
         Some(reply)
     }
@@ -194,6 +198,7 @@ impl ReplySequence {
         if seq <= self.last_accepted {
             return None;
         }
+        check_reply_envelope(message)?;
         let reply = CountsReply::decode(message.payload.as_deref()?)?;
         self.last_accepted = seq;
         Some(reply)
@@ -375,9 +380,7 @@ impl CountsReply {
         let body: Value = serde_json::from_str(payload).ok()?;
         body.as_object()?;
         // The bar bridges the entire JSON value before reading its count and quota fields.
-        if !fits_scheme_json(&body, 0, &mut (4 * 1024 * 1024), &mut (64 * 1024 * 1024)) {
-            return None;
-        }
+        check_input(&body).ok()?;
         let weekly_remaining_by_pane = pane_map(&body["weekly_remaining_by_pane"], |value| {
             if value.is_null() {
                 return Some(None);
@@ -409,29 +412,13 @@ fn pane_map<T>(value: &Value, parse: impl Fn(&Value) -> Option<T>) -> BTreeMap<u
         .collect()
 }
 
-// Match the yinz-steel JSON input budget without linking the engine.
-fn fits_scheme_json(value: &Value, depth: usize, items: &mut usize, bytes: &mut usize) -> bool {
-    if depth > 64 || !spend(items, 1) {
-        return false;
+fn check_reply_envelope(message: &PipeMessage) -> Option<()> {
+    if message
+        .payload
+        .as_ref()
+        .is_some_and(|payload| payload.len() > MAX_INPUT_BYTES)
+    {
+        return None;
     }
-    match value {
-        Value::String(text) => spend(items, 1) && spend(bytes, text.len()),
-        Value::Array(values) => values
-            .iter()
-            .all(|value| fits_scheme_json(value, depth + 1, items, bytes)),
-        Value::Object(values) => values.iter().all(|(key, value)| {
-            spend(items, 1)
-                && spend(bytes, key.len())
-                && fits_scheme_json(value, depth + 1, items, bytes)
-        }),
-        _ => true,
-    }
-}
-
-fn spend(remaining: &mut usize, cost: usize) -> bool {
-    if cost > *remaining {
-        return false;
-    }
-    *remaining -= cost;
-    true
+    check_input(&serde_json::to_value(message).ok()?).ok()
 }

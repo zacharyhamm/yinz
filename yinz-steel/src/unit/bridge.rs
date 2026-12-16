@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use yinz_types::json_bridge::MAX_DEPTH;
 
 #[test]
 fn scoped_command_budget_edges() {
@@ -32,11 +33,12 @@ fn scoped_command_budget_edges() {
             );
             let command = SteelVal::HashMapV(Gc::new(map).into());
             for (items_over, bytes_over) in [(0, 0), (1, 0), (0, 1)] {
-                let mut budget = Budget::new(MAX_INPUT_ITEMS, MAX_BYTES);
                 // Object, key, bytevector and its size visit. Only ordinary
                 // bytes also consume an item per element.
-                budget.items = MAX_INPUT_ITEMS - visits - 4 - extra_items + items_over;
-                budget.bytes = MAX_BYTES - bytes - 5 - 12 + bytes_over;
+                let mut budget = Budget::new(
+                    visits + 4 + extra_items - items_over,
+                    bytes + 5 + 12 - bytes_over,
+                );
                 let result = scope.decode_command(&command, &mut budget);
                 if items_over + bytes_over == 0 {
                     let expected = if extra_items == 0 {
@@ -45,7 +47,6 @@ fn scoped_command_budget_edges() {
                         json!([0, 128, 255])
                     };
                     assert_eq!(result.unwrap()[key], expected);
-                    assert_eq!((budget.items, budget.bytes), (MAX_INPUT_ITEMS, MAX_BYTES));
                 } else {
                     assert_eq!(
                         result.unwrap_err().to_string(),

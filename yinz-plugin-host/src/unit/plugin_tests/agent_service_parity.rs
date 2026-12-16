@@ -441,6 +441,29 @@ fn status_bar_service_api(
     check_state(bar, 0, Value::Null, false);
     check_subscription(bar, service);
 
+    {
+        let mut oversized = deliver(
+            &service_api::counts(bar_id, 99, &reply).unwrap(),
+            source.clone(),
+            Some(bar_id),
+        );
+        let payload = oversized.payload.as_mut().unwrap();
+        // The raw string fits by itself, but the rest of the pipe adds bytes.
+        payload.extend(std::iter::repeat_n(
+            ' ',
+            yinz_types::json_bridge::MAX_INPUT_BYTES - payload.len(),
+        ));
+        assert!(sequence.accept_counts(&oversized).is_none());
+        let error = bar
+            .runtime
+            .pipe(serde_json::to_value(&oversized).unwrap())
+            .unwrap_err();
+        assert_eq!(error.to_string(), "JSON bridge value exceeds size limit");
+        oversized.payload.as_mut().unwrap().push(' ');
+        assert!(sequence.accept_counts(&oversized).is_none());
+        check_state(bar, 0, Value::Null, false);
+    }
+
     let raw_reply = |seq, busy: &str, quota: &str, stale: &str| {
         let payload = format!(
             r#"{{"total":4,"busy":{busy},"waiting":0,"idle":0,"held":0,"exited":0,
