@@ -224,16 +224,23 @@ impl Tasks {
             }
         }
     }
-    // A rejected binding must not leave callbacks from this hook behind
-    // or revoke an older task whose ID was accidentally returned.
-    fn fresh(&mut self, id: TaskId, before: u64, actor: &Actor) -> Option<&mut Task> {
-        if self.check(id).is_ok()
+    fn is_fresh(&self, id: TaskId, before: u64, actor: &Actor) -> bool {
+        self.check(id).is_ok()
             && id.serial > before
             && self
                 .live
                 .get(&id.serial)
                 .is_some_and(|task| task.actor == *actor)
-        {
+    }
+    pub(crate) fn revoke_fresh_palette(&mut self, id: TaskId, before: u64, actor: &Actor) {
+        if self.is_fresh(id, before, actor) && self.live[&id.serial].palette.is_none() {
+            self.revoke(id.serial);
+        }
+    }
+    // A rejected binding must not leave callbacks from this hook behind
+    // or revoke an older task whose ID was accidentally returned.
+    fn fresh(&mut self, id: TaskId, before: u64, actor: &Actor) -> Option<&mut Task> {
+        if self.is_fresh(id, before, actor) {
             return self.live.get_mut(&id.serial);
         }
         let fresh: Vec<_> = self
@@ -621,6 +628,7 @@ impl Host<'_> {
         )
     }
     /// Revoke a pending or queued callback. Already dispatched work may continue.
+    /// Managed palette requests also resume and report cancellation to the screen.
     pub fn cancel(&mut self, id: TaskId) -> Result<(), Error> {
         let serial = self.tasks.check(id)?;
         if let Some(request) = self
@@ -629,10 +637,9 @@ impl Host<'_> {
             .get(&serial)
             .and_then(|task| task.palette.clone())
         {
-            request.cancel(self);
-        } else {
-            self.tasks.revoke(serial);
+            return request.cancel(self).and(self.flush_picks());
         }
+        self.tasks.revoke(serial);
         self.flush_picks()
     }
     pub(crate) fn flush_picks(&mut self) -> Result<(), Error> {

@@ -133,7 +133,28 @@ impl Registration {
             return Ok(());
         };
         let actor = provider.actor.clone();
-        h.as_actor(&actor, |h| h.palette_unregister(&self.0))?;
+        // The screen accepts resume only while the execution is pending.
+        let suspended: Vec<_> = h
+            .tasks
+            .palette
+            .pending
+            .values()
+            .map(|p| &p.request)
+            .filter(|r| r.scope.registration == self.0 && r.suspended.get())
+            .cloned()
+            .collect();
+        let removed = suspended
+            .iter()
+            .try_for_each(|r| h.as_actor(&r.actor, |h| r.suspend(h, false)))
+            .and_then(|()| h.as_actor(&actor, |h| h.palette_unregister(&self.0)));
+        if let Err(error) = removed {
+            for r in suspended {
+                if let Err(e) = h.as_actor(&r.actor, |h| r.suspend(h, true)) {
+                    h.log(&format!("Failed to restore palette suspension: {e}"));
+                }
+            }
+            return Err(error);
+        }
         let hooks = h.tasks.remove_provider(&self.0);
         h.run_hooks(hooks);
         Ok(())
@@ -219,7 +240,7 @@ pub(crate) struct Invocation {
     actor: Actor,
     scope: Scope,
     discover: bool,
-    before: Cell<u64>,
+    before: Cell<Option<u64>>,
     cancelled: Cell<bool>,
     suspended: Cell<bool>,
     closed: Cell<bool>,
@@ -300,13 +321,18 @@ impl Invocation {
         }
         Ok(())
     }
-    pub(crate) fn cancel(&self, h: &mut Host<'_>) {
+    pub(crate) fn cancel(&self, h: &mut Host<'_>) -> Result<(), Error> {
         if self.live(h.tasks).is_some()
             && let Some(p) = h.tasks.palette.pending.remove(&self.key())
         {
             let hooks = h.tasks.cancel_pending(p);
+            let result = h.as_actor(&self.actor, |h| {
+                self.settle(h, Err(Error::local("palette request cancelled")))
+            });
             h.run_hooks(hooks);
+            return result;
         }
+        Ok(())
     }
     pub(crate) fn discard(&self, t: &mut Tasks) {
         if self.live(t).is_some() {
@@ -315,7 +341,7 @@ impl Invocation {
         }
     }
     pub(crate) fn begin(&self, t: &mut Tasks) {
-        self.before.set(t.serial());
+        self.before.set(Some(t.serial()));
         if let Some(p) = self.live(t) {
             p.task = None;
         }
@@ -333,17 +359,27 @@ impl Invocation {
                     .unwrap_or_else(|| Error::local("unfinished palette callback"))),
             );
         }
+        self.before.set(None);
         result
     }
     fn finish(self: &Rc<Self>, h: &mut Host<'_>, mut result: Response) -> Result<(), Error> {
-        if self.live(h.tasks).is_none_or(|p| p.task.is_some()) || h.actor != &self.actor {
+        if h.actor != &self.actor {
+            return Ok(());
+        }
+        // Only the current callback can return a continuation, even after self-unregister.
+        let Some(before) = self.before.take() else {
+            return Ok(());
+        };
+        if self.live(h.tasks).is_none_or(|p| p.task.is_some()) {
+            if self.cancelled.get()
+                && let Ok(Outcome::Pending(id)) = result
+            {
+                h.tasks.revoke_fresh_palette(id, before, h.actor);
+            }
             return Ok(());
         }
         if let Ok(Outcome::Pending(id)) = result {
-            match h
-                .tasks
-                .bind_palette(id, self.before.get(), h.actor, self.clone())
-            {
+            match h.tasks.bind_palette(id, before, h.actor, self.clone()) {
                 Ok(()) => {
                     if let Some(p) = self.live(h.tasks) {
                         p.task = Some(id);
@@ -354,6 +390,9 @@ impl Invocation {
             }
         }
         h.tasks.palette.pending.remove(&self.key());
+        self.settle(h, result)
+    }
+    fn settle(&self, h: &mut Host<'_>, result: Response) -> Result<(), Error> {
         if self.suspended.get() && !resume(h, &self.scope)? {
             return Ok(());
         }
@@ -543,7 +582,7 @@ fn browse(field: &Field) -> Option<Choice> {
                 .get(&id)
                 .and_then(|path| match kind {
                     PickKind::Directory => Some(path.as_str()),
-                    PickKind::File => std::path::Path::new(path).parent()?.to_str(),
+                    PickKind::File => path.rfind('/').map(|end| &path[..=end]),
                 })
                 .filter(|s| !s.is_empty())
                 .map(|s| vec![s.into()]);
@@ -758,7 +797,7 @@ pub(crate) fn dispatch(h: &mut Host<'_>, message: Message) -> Result<(), Error> 
             actor: h.actor.clone(),
             scope,
             discover,
-            before: Cell::new(h.tasks.serial()),
+            before: Cell::new(Some(h.tasks.serial())),
             cancelled: Cell::new(false),
             closed: Cell::new(false),
             suspended: Cell::new(false),

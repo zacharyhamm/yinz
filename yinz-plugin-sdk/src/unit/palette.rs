@@ -298,7 +298,7 @@ mod managed {
     };
     use std::{cell::Cell, rc::Rc, time::Duration};
 
-    struct Guest(Option<Root>, Option<Registration>);
+    struct Guest(Option<Root>, Option<Registration>, Option<crate::TaskId>);
     impl Plugin for Guest {
         const CAPABILITIES: Capabilities = Capabilities {
             palette: true,
@@ -313,6 +313,10 @@ mod managed {
             panic!("raw hook")
         }
         fn update(&mut self, e: Event, h: &mut Host<'_>) -> bool {
+            if let Some(id) = self.2.take() {
+                h.cancel(id).unwrap();
+                h.cancel(id).unwrap();
+            }
             if matches!(e, Event::InputReceived) {
                 let token = self.1.as_ref().unwrap();
                 if token.unregister(h).is_ok() {
@@ -368,7 +372,7 @@ mod managed {
     }
     fn start(root: Root) -> Test {
         let static_actions = matches!(root, Root::Static(_));
-        let mut t = Harness::start(Guest(Some(root), None), parent()).unwrap();
+        let mut t = Harness::start(Guest(Some(root), None, None), parent()).unwrap();
         ack(&mut t, sub(EventType::BeforeClose));
         command(
             &mut t,
@@ -623,14 +627,31 @@ mod managed {
     }
     #[test]
     fn browse_preserves_drafts_checks_generation_and_resumes_before_reply() {
-        for (kind, path, result) in [
-            (PickKind::File, Some("/tmp"), Ok(Some("/new".to_string()))),
-            (PickKind::Directory, Some("/here"), Ok(None)),
-            (PickKind::Directory, None, Err("bad\npath".into())),
+        for (kind, file, path, result) in [
+            (
+                PickKind::File,
+                "/tmp/foo",
+                Some("/tmp/"),
+                Ok(Some("/new".to_string())),
+            ),
+            (
+                PickKind::File,
+                "/tmp/project/",
+                Some("/tmp/project/"),
+                Ok(None),
+            ),
+            (PickKind::File, "/", Some("/"), Ok(None)),
+            (PickKind::Directory, "/tmp/foo", Some("/here"), Ok(None)),
+            (
+                PickKind::Directory,
+                "/tmp/foo",
+                None,
+                Err("bad\npath".into()),
+            ),
         ] {
             let mut t = form();
             let mut values = Values::from([
-                ("f".into(), "/tmp/foo".into()),
+                ("f".into(), file.into()),
                 ("d".into(), path.unwrap_or_default().into()),
             ]);
             browse_start(&mut t, kind, path, values.clone());
@@ -774,6 +795,117 @@ mod managed {
         };
         Event::RunCommandResult(Some(0), vec![], vec![], ctx)
     }
+    #[test]
+    fn local_cancel_resumes_and_settles_queued_command_as_owner() {
+        let saved = Rc::new(Cell::new(None));
+        let task = saved.clone();
+        let cancelled = Rc::new(Cell::new(false));
+        let seen = cancelled.clone();
+        let mut t = opened(move |h, r| {
+            r.suspend(h, true)?;
+            let seen = seen.clone();
+            r.on_cancel(h, move |h| {
+                assert_eq!(h.actor(), &actor(1));
+                assert!(!seen.replace(true));
+                Ok(())
+            });
+            let id = h.run_command(run(0), |_, _| panic!())?;
+            task.set(Some(id));
+            Ok(Outcome::Pending(id))
+        });
+        command(&mut t, suspend(true));
+        ack(&mut t, sub(EventType::RunCommandResult));
+        ack(&mut t, run(1));
+        choose(&mut t, actor(1), scope());
+        t.driver.plugin.2 = saved.get();
+        command(&mut t, suspend(false));
+        reply(
+            &mut t,
+            scope(),
+            Err("SDK: palette request cancelled".into()),
+        );
+        ack(&mut t, unsub(EventType::RunCommandResult));
+        t.update(actor(2), result(1)).unwrap();
+        t.update(actor(2), result(1)).unwrap();
+        assert!(cancelled.get());
+        for c in &t.commands()[6..8] {
+            assert_eq!(c.call.actor, Some(Some(actor(1))));
+        }
+        t.verify().unwrap();
+    }
+
+    #[test]
+    fn unregister_resumes_suspended_root_and_restores_on_denial() {
+        let mut t = opened(|h, r| {
+            r.suspend(h, true)?;
+            h.run_command(run(0), |_, _| panic!()).map(Outcome::Pending)
+        });
+        command(&mut t, suspend(true));
+        ack(&mut t, sub(EventType::RunCommandResult));
+        ack(&mut t, run(1));
+        choose(&mut t, actor(1), scope());
+        let unregister = Command::Unregister {
+            registration: token(1),
+        };
+        command(&mut t, suspend(false));
+        deny(&mut t, C::CommandPalette(unregister.clone()));
+        command(&mut t, suspend(true));
+        t.update(actor(2), Event::InputReceived).unwrap();
+        command(&mut t, suspend(false));
+        command(&mut t, unregister);
+        ack(&mut t, unsub(EventType::BeforeClose));
+        ack(&mut t, unsub(EventType::RunCommandResult));
+        t.update(actor(2), Event::InputReceived).unwrap();
+        t.update(actor(1), result(1)).unwrap();
+        for c in &t.commands()[6..11] {
+            assert_eq!(c.call.actor, Some(Some(actor(1))));
+        }
+        t.verify().unwrap();
+    }
+
+    #[test]
+    fn self_unregister_revokes_only_returned_defer_before_binding() {
+        for chained in [false, true] {
+            let saved = Rc::new(Cell::new(None::<Registration>));
+            let token_slot = saved.clone();
+            let ran = Rc::new(Cell::new(false));
+            let seen = ran.clone();
+            let mut t = opened(move |h, r| {
+                let token = token_slot.take().unwrap();
+                let seen = seen.clone();
+                let remove = move |h: &mut Host<'_>| {
+                    h.defer(move |_| {
+                        seen.set(true);
+                        Ok(())
+                    })?;
+                    let id = h.defer(|_| panic!())?;
+                    token.unregister(h)?;
+                    Ok(Outcome::Pending(id))
+                };
+                if chained {
+                    h.defer(move |h| {
+                        let result = remove(h);
+                        r.finish(h, result)
+                    })
+                    .map(Outcome::Pending)
+                } else {
+                    remove(h)
+                }
+            });
+            saved.set(t.plugin().1.clone());
+            command(
+                &mut t,
+                Command::Unregister {
+                    registration: token(1),
+                },
+            );
+            ack(&mut t, unsub(EventType::BeforeClose));
+            choose(&mut t, actor(1), scope());
+            assert!(ran.get());
+            t.verify().unwrap();
+        }
+    }
+
     #[test]
     fn command_replacement_and_cancel_are_exact_and_chaining_restores_actor() {
         let cancelled = Rc::new(Cell::new(0));
