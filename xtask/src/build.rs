@@ -47,16 +47,7 @@ pub fn proto(sh: &Shell) -> anyhow::Result<()> {
 pub(crate) fn run_proto_codegen(sh: &Shell, force: bool) {
     let _pd = sh.push_dir(crate::project_root());
 
-    let specs = &[
-        CLIENT_SERVER_PROTO,
-        (
-            "yinz-host-protocol/assets/prost_nested_session",
-            "yinz-ipc/src/nested_session_contract",
-            "generated_nested_session_api.rs",
-        ),
-    ];
-
-    for (out_subdir, src_subdir, include_file) in specs {
+    for (out_subdir, src_subdir, include_file) in PROTO_CONTRACTS {
         let out_dir = sh.current_dir().join(out_subdir);
         let src_dir = sh.current_dir().join(src_subdir);
         std::fs::create_dir_all(&out_dir).unwrap();
@@ -93,11 +84,18 @@ pub(crate) fn run_proto_codegen(sh: &Shell, force: bool) {
     }
 }
 
-const CLIENT_SERVER_PROTO: (&str, &str, &str) = (
-    "yinz-ipc/assets/prost_ipc",
-    "yinz-ipc/src/client_server_contract",
-    "generated_client_server_api.rs",
-);
+const PROTO_CONTRACTS: [(&str, &str, &str); 2] = [
+    (
+        "yinz-ipc/assets/prost_ipc",
+        "yinz-ipc/src/client_server_contract",
+        "generated_client_server_api.rs",
+    ),
+    (
+        "yinz-host-protocol/assets/prost_nested_session",
+        "yinz-ipc/src/nested_session_contract",
+        "generated_nested_session_api.rs",
+    ),
+];
 
 fn generate_contract(
     source: &std::path::Path,
@@ -105,12 +103,33 @@ fn generate_contract(
     include_file: &str,
     files: &[String],
 ) -> anyhow::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    // Prost truncates its include path. Stage beside the destination with a Git-ignored suffix.
+    let staged = tempfile::Builder::new()
+        .prefix("prost-include-")
+        .suffix(".new")
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(output)
+        .context("stage protobuf include")?;
     let mut prost = prost_build::Config::new();
     prost.out_dir(output);
-    prost.include_file(include_file);
+    prost.include_file(staged.path());
     prost
         .compile_protos(files, &[source])
-        .context("generate IPC protobuf contract")
+        .context("generate IPC protobuf contract")?;
+
+    let destination = output.join(include_file);
+    if let Ok(metadata) = fs::metadata(&destination) {
+        staged
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .context("preserve protobuf include permissions")?;
+    }
+    staged
+        .persist(destination)
+        .context("publish protobuf include")?;
+    Ok(())
 }
 
 #[cfg(test)]
