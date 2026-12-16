@@ -103,6 +103,7 @@ fn builtin_sdk_runner_supervised_lifecycle() -> Result<()> {
     };
     exercise(&mut left, &actor, "left", "one")?;
     exercise(&mut right, &actor, "right", "two")?;
+    render(&mut left.group(), &actor, "left", "one")?;
 
     let left_handle = left.interruption_handle();
     let left_status = left.test_runtime().reaped_status();
