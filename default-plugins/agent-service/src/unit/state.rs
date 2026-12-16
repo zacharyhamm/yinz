@@ -535,16 +535,16 @@ fn held_to_running_replacement_rejects_late_same_id_bootstrap_facts() {
 
 #[test]
 fn queued_replacement_resets_live_state_and_rejects_old_bootstrap() {
-    for pty_first in [false, true] {
-        check_queued_replacement(pty_first);
+    for (pty_first, old_screen_cwd) in [(false, Some("/old")), (true, Some("/old")), (true, None)] {
+        check_queued_replacement(pty_first, old_screen_cwd);
     }
 }
 
-fn check_queued_replacement(pty_first: bool) {
+fn check_queued_replacement(pty_first: bool, old_screen_cwd: Option<&str>) {
     let db = backend();
     let mut state = state();
     let mut agent = pane(TERM, "command", Some("codex"));
-    agent.process.cwd = Some("/old".into());
+    agent.process.cwd = old_screen_cwd.map(str::to_owned);
     let tabs = vec![tab(0, FIRST, true)];
     state
         .session_update(
@@ -662,6 +662,48 @@ fn check_queued_replacement(pty_first: bool) {
         "/new/checkout"
     );
     assert!(settle(&mut state, vec![shell]).panes.is_empty());
+    assert!(publish(&mut state).is_empty());
+}
+
+#[test]
+fn confirmed_replacement_cwd_restores_an_unchanged_checkout() {
+    let mut state = state();
+    let mut shell = pane(TERM, "shell", Some("/bin/bash"));
+    shell.process.cwd = Some("/repo".into());
+    settle(&mut state, vec![shell]);
+    subscribe(&mut state);
+
+    let mut agent = pane(TERM, "agent", Some("codex"));
+    agent.process.cwd = Some("/repo".into());
+    let effects = settle(&mut state, vec![agent.clone()]);
+    assert!(effects.panes.contains(&(TERM, PaneChange::Replaced)));
+    let messages = publish(&mut state);
+    assert_eq!(payload(&messages, AGENT_COUNTS)["total"], 1);
+    assert!(payload(&messages, AGENT_SNAPSHOT)["panes"][0]["cwd"].is_null());
+    assert!(settle(&mut state, vec![agent.clone()]).panes.is_empty());
+    assert!(publish(&mut state).is_empty());
+
+    let confirmation = || Observation::ReplacementCwd {
+        pane: TERM,
+        cwd: "/repo/".into(),
+    };
+    assert_eq!(
+        state.observe_event(confirmation()).panes,
+        [(
+            TERM,
+            PaneChange::Location {
+                tab: Some(FIRST),
+                checkout: Some(Location::local("/repo")),
+                bubblewrap: None,
+            },
+        )]
+    );
+    assert_eq!(
+        payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
+        "/repo"
+    );
+    assert!(state.observe_event(confirmation()).panes.is_empty());
+    assert!(settle(&mut state, vec![agent]).panes.is_empty());
     assert!(publish(&mut state).is_empty());
 }
 

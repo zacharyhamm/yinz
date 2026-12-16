@@ -22,6 +22,12 @@ pub enum Observation {
         pane: TerminalId,
         cwd: String,
     },
+    /// A fresh CWD sample for a replacement already recognized by the state.
+    /// The caller verifies the incarnation and delivers equal paths as well as changed ones.
+    ReplacementCwd {
+        pane: TerminalId,
+        cwd: String,
+    },
     Hook(AgentEvent),
 }
 
@@ -30,7 +36,8 @@ impl Observation {
         match self {
             Self::Command { pane, .. }
             | Self::CommandLookup { pane, .. }
-            | Self::Cwd { pane, .. } => *pane,
+            | Self::Cwd { pane, .. }
+            | Self::ReplacementCwd { pane, .. } => *pane,
             Self::Hook(event) => event.pane_id,
         }
     }
@@ -114,7 +121,7 @@ impl State {
                     }
                 }
             },
-            Observation::Cwd { cwd, .. } => {
+            Observation::Cwd { cwd, .. } | Observation::ReplacementCwd { cwd, .. } => {
                 if let Some(pane) = self.pane_mut(id) {
                     let cwd = normalized(cwd);
                     update_pane_cwd(pane, Some(cwd.clone()), effects);

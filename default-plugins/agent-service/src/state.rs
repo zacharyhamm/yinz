@@ -64,11 +64,8 @@ impl Checkout {
         if replaced {
             // Screen can still be reporting the retired process's cached CWD.
             self.screen_deferred = true;
-            self.screen = self
-                .screen
-                .take()
-                .or(self.pty.take())
-                .or(self.bootstrap.take());
+            self.pty = None;
+            self.bootstrap = None;
             self.hook = None;
         }
         if let Some(cwd) = cwd {
