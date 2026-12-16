@@ -29,6 +29,46 @@ pub struct TaskId {
     serial: u64,
 }
 
+/// A synchronous failure while setting up a deferred wait.
+#[derive(Debug)]
+pub enum WaitSetupError {
+    /// Validation, callback preparation, or event subscription failed.
+    BeforeCommand(Error),
+    /// The command that starts the wait failed during exchange or acknowledgement.
+    Command(Error),
+}
+
+impl From<Error> for WaitSetupError {
+    fn from(error: Error) -> Self {
+        Self::BeforeCommand(error)
+    }
+}
+
+impl From<WaitSetupError> for Error {
+    fn from(error: WaitSetupError) -> Self {
+        match error {
+            WaitSetupError::BeforeCommand(error) | WaitSetupError::Command(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for WaitSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeCommand(error) => write!(f, "prepare wait: {error}"),
+            Self::Command(error) => write!(f, "start wait: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for WaitSetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BeforeCommand(error) | Self::Command(error) => Some(error),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CommandResult {
     pub exit_code: Option<i32>,
@@ -486,7 +526,7 @@ impl Host<'_> {
         wait: Wait,
         command: Command,
         action: Action,
-    ) -> Result<TaskId, Error> {
+    ) -> Result<TaskId, WaitSetupError> {
         let kind = CommandType::from(&command);
         let command = protocol::encode_command(command).map_err(Error::local)?;
         let permission = (wait == Wait::Permission).then(|| self.tasks.token(id.serial));
@@ -513,7 +553,7 @@ impl Host<'_> {
                     .cancel_picks
                     .push((self.actor.clone(), self.tasks.token(id.serial)));
             }
-            return Err(err);
+            return Err(WaitSetupError::Command(err));
         }
         Ok(self.register(id, wait, action))
     }
@@ -551,6 +591,7 @@ impl Host<'_> {
                 f(h, result)
             }),
         )
+        .map_err(Error::from)
     }
     /// Start a WebRequest. For a stream only the leading result completes the wait.
     pub fn web_request(
@@ -573,6 +614,7 @@ impl Host<'_> {
                 f(h, result)
             }),
         )
+        .map_err(Error::from)
     }
     fn request_id(&mut self, context: &mut BTreeMap<String, String>) -> Result<TaskId, Error> {
         if context.contains_key(KEY) {
@@ -614,6 +656,7 @@ impl Host<'_> {
                 f(h, result)
             }),
         )
+        .map_err(Error::from)
     }
     /// Wait for a private permission outcome. Ordinary broadcasts never complete it.
     pub fn wait_for_permissions(
@@ -633,6 +676,7 @@ impl Host<'_> {
                 f(h, result)
             }),
         )
+        .map_err(Error::from)
     }
     /// Revoke a pending or queued callback. Already dispatched work may continue.
     /// Managed palette requests also resume and report cancellation to the screen.
@@ -838,17 +882,20 @@ impl Host<'_> {
         f: impl FnOnce(&mut Host<'_>) -> Result<(), Error> + 'static,
     ) -> Result<TaskId, Error> {
         self.start_sleep(duration, false, Box::new(move |h, _| f(h)))
+            .map_err(Error::from)
     }
 
     /// Like [`Self::sleep`], with an outcome for an accepted wait. A setup
-    /// failure returns directly and never calls `f`. A later recoverable timer
-    /// refusal calls `f` with the error under the initiating actor. Cancellation
-    /// revokes either queued outcome. Transport failure ends the exchange.
+    /// failure returns a [`WaitSetupError`] without calling `f`. Its variant
+    /// distinguishes preparation (including subscription) from the initial
+    /// `SetTimeout` exchange. A later recoverable timer refusal calls `f` with
+    /// the error under the initiating actor. Cancellation revokes either queued
+    /// outcome. Transport failure ends the exchange.
     pub fn sleep_with_result(
         &mut self,
         duration: Duration,
         f: impl FnOnce(&mut Host<'_>, Result<(), Error>) -> Result<(), Error> + 'static,
-    ) -> Result<TaskId, Error> {
+    ) -> Result<TaskId, WaitSetupError> {
         self.start_sleep(
             duration,
             true,
@@ -865,7 +912,7 @@ impl Host<'_> {
         duration: Duration,
         report_failure: bool,
         action: Action,
-    ) -> Result<TaskId, Error> {
+    ) -> Result<TaskId, WaitSetupError> {
         let deadline = self
             .tasks
             .now()

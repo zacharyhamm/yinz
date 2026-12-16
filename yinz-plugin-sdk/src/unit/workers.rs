@@ -79,12 +79,11 @@ impl Worker for Handler {
                 return Ok(Job::Pending(self.saved.unwrap()));
             },
             "timer" => {
-                return h
-                    .sleep_with_result(Duration::from_secs(1), |h, outcome| {
-                        outcome?;
-                        h.post_plugin("answer", "awake")
-                    })
-                    .map(Job::Pending)
+                let task = h.sleep_with_result(Duration::from_secs(1), |h, outcome| {
+                    outcome?;
+                    h.post_plugin("answer", "awake")
+                })?;
+                return Ok(Job::Pending(task));
             },
             "wait" | "fail" => {
                 let fail = name == "fail";

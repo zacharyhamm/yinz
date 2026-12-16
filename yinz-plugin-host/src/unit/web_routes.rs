@@ -1,7 +1,7 @@
 use super::*;
 use crate::{web_requests::guest_request, ServerSession};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use yinz_types::web::WebAuth;
@@ -94,6 +94,7 @@ struct Steel {
     runtime: yinz_steel::Runtime,
     sent: Arc<Mutex<Vec<Value>>>,
     clock: Arc<AtomicU64>,
+    refuse_timer_subscription: Arc<AtomicBool>,
     refuse_timer: Arc<AtomicU64>,
     id: u64,
     keys: Vec<String>,
@@ -106,6 +107,8 @@ impl Steel {
         let out = sent.clone();
         let clock = Arc::new(AtomicU64::new(0));
         let now = clock.clone();
+        let refuse_timer_subscription = Arc::new(AtomicBool::new(false));
+        let subscription_refusal = refuse_timer_subscription.clone();
         let refuse_timer = Arc::new(AtomicU64::new(0));
         let refusal = refuse_timer.clone();
         let mut runtime = yinz_steel::Runtime::new_with_clocks(
@@ -126,6 +129,11 @@ impl Steel {
                             anyhow::bail!("fixture timer refusal");
                         }
                         Ok(Value::Null)
+                    },
+                    _ if command.get("Subscribe") == Some(&json!(["Timer"]))
+                        && subscription_refusal.swap(false, Ordering::SeqCst) =>
+                    {
+                        anyhow::bail!("fixture timer subscription refusal");
                     },
                     _ if ["HttpAssets", "HttpPublish", "Subscribe", "Unsubscribe"]
                         .iter()
@@ -155,6 +163,7 @@ impl Steel {
             runtime,
             sent,
             clock,
+            refuse_timer_subscription,
             refuse_timer,
             id: 0,
             keys: if annotations {

@@ -299,7 +299,7 @@ mod wire;
 mod workers;
 pub use workers::{Job, Worker, Workers};
 
-pub use deferred::{CommandResult, TaskId, WebResult};
+pub use deferred::{CommandResult, TaskId, WaitSetupError, WebResult};
 pub use host::Host;
 pub use plugin::{Capabilities, Frame, Plugin};
 pub use v1::{json, Actor, Json, Permission, PermissionStatus};

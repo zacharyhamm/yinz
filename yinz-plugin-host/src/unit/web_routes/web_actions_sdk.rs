@@ -463,21 +463,36 @@ fn all_validated_actions_and_admission_errors() {
 #[test]
 fn initial_timer_refusals_keep_steel_error_parity() {
     let mut request = post("/api/agent/focus", json!({"agent":agent()}));
-    for (deadline, delay, refusal, status, code, message) in [
-        (45_000, 40.0, 2, 502, "failed", Some("Agent view failed")),
-        (40_000, 40.0, 1, 500, "internal", None),
-        (5_000, 5.0, 1, 500, "internal", None),
+    for (deadline, timer_refusal, status, code, message) in [
+        (45_000, None, 500, "internal", None),
+        (
+            45_000,
+            Some((40.0, 2)),
+            502,
+            "failed",
+            Some("Agent view failed"),
+        ),
+        (40_000, Some((40.0, 1)), 500, "internal", None),
+        (5_000, Some((5.0, 1)), 500, "internal", None),
     ] {
         request.deadline_ms = deadline;
         let mut steel = Steel::new(false);
-        steel.refuse_timer.store(refusal, Ordering::SeqCst);
+        let mut fx = Fixture::new(false);
+        if let Some((delay, refusal)) = timer_refusal {
+            steel.refuse_timer.store(refusal, Ordering::SeqCst);
+            fx.subscribe_timer();
+            fx.fail_command(timer_cmd(delay));
+        } else {
+            steel
+                .refuse_timer_subscription
+                .store(true, Ordering::SeqCst);
+            fx.fail_command(C::Subscribe([EventType::Timer].into()));
+        }
         let commands = steel.send(&request);
         check_error(&steel.response(commands), status, code, message, false);
 
-        let mut fx = Fixture::new(false);
-        fx.subscribe_timer();
-        fx.fail_command(timer_cmd(delay));
         fx.unit(http(request.id, response(status, code, message)));
+        // A refused subscription is reconciled on the replay turn.
         fx.unsubscribe_timer();
         fx.web(actor(1), &request);
         fx.web(actor(1), &request);

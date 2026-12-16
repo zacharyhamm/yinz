@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use yinz_errors::prelude::*;
-use yinz_plugin_sdk::{Actor, Event, Host, PluginCommand, TaskId};
+use yinz_plugin_sdk::{Actor, Event, Host, PluginCommand, TaskId, WaitSetupError};
 
 const MAX_ACTIVE: usize = 64;
 const MAX_RECENT: usize = 1024;
@@ -296,11 +296,12 @@ impl WebActions {
                     return;
                 }
             },
-            Err(_) => {
-                let outcome = if VIEW_CAP < http_remaining {
-                    Outcome::ViewFailure(ViewFailure::Sdk)
-                } else {
-                    Outcome::TimerFailed
+            Err(error) => {
+                let outcome = match error {
+                    WaitSetupError::Command(_) if VIEW_CAP < http_remaining => {
+                        Outcome::ViewFailure(ViewFailure::Sdk)
+                    },
+                    _ => Outcome::TimerFailed,
                 };
                 self.0.settle(&view, outcome, host);
                 return;
