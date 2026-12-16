@@ -1168,9 +1168,7 @@ impl Bar<'_> {
                 add(" hidden panes", base);
             }
         } else if add("FLOATING PANES VISIBLE", colors.emphasis_0) {
-            if mode == InputMode::Locked {
-                add(")", base);
-            } else if add("): Press ", base) {
+            if mode == InputMode::Normal {
                 let first_key = |mode, actions: &[Action]| {
                     action_keys(&mode_bindings(self.mode, mode), actions)
                         .first()
@@ -1181,13 +1179,23 @@ impl Bar<'_> {
                     InputMode::Pane,
                     &[Action::ToggleFloatingPanes, switch_mode(InputMode::Normal)],
                 );
-                if add(&pane, colors.emphasis_2)
-                    && add(", <", base)
-                    && add(&toggle, colors.emphasis_2)
-                {
-                    add("> to hide.", base);
+                let instruction = [
+                    ("): Press ", base),
+                    (&pane, colors.emphasis_2),
+                    (", <", base),
+                    (&toggle, colors.emphasis_2),
+                    ("> to hide.", base),
+                ];
+                // Keep both keys and adjacent punctuation together across style changes.
+                let width: usize = instruction.iter().map(|(text, _)| grid_width(text)).sum();
+                if width <= cols - line.cols {
+                    for (text, fg) in instruction {
+                        line.add(paint(text, Some(fg), None, "1"));
+                    }
+                    return line;
                 }
             }
+            line.add(paint(prefix(")", cols - line.cols), Some(base), None, "1"));
         }
         line
     }

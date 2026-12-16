@@ -757,9 +757,7 @@ fn status_snapshot<'a>(
 #[test]
 fn rust_status_cells_and_hit_regions_match_steel() {
     use yinz_runtime::builtins::status_render::{render, AgentCounts, StatusFrame, WeeklyUsage};
-    use yinz_types::{
-        data::BareKey, geometry::Direction, keys::KeyWithModifier, tab_bar::TabGroupInfo,
-    };
+    use yinz_types::{geometry::Direction, tab_bar::TabGroupInfo};
 
     let mut steel =
         yinz_steel::Runtime::new(|_, _, _| panic!("status snapshot must not call the host"))
@@ -1134,32 +1132,78 @@ fn rust_status_cells_and_hit_regions_match_steel() {
             }
         }
     }
+}
 
-    // A two-column glyph must be skipped when only one column remains.
-    mode.mode = InputMode::Normal;
-    mode.keybinds = vec![(
-        InputMode::Normal,
-        vec![(
-            KeyWithModifier::new(BareKey::Char('💻')),
-            vec![switch(InputMode::Pane)],
-        )],
-    )];
+#[test]
+fn rust_classic_floating_guidance_keeps_shortcuts_whole() {
+    use yinz_runtime::builtins::status_render::render;
+    use yinz_types::{data::PaletteColor::EightBit, geometry::Direction};
+
+    let mut mode = shipped(InputMode::Normal);
+    mode.capabilities.arrow_fonts = true;
+    mode.style.colors.text_unselected.base = EightBit(55);
+    mode.style.colors.text_unselected.emphasis_0 = EightBit(66);
+    mode.style.colors.text_unselected.emphasis_2 = EightBit(77);
     let tabs = [TabInfo {
         active: true,
         are_floating_panes_visible: true,
         ..Default::default()
     }];
-    let state = status_snapshot(&mode, &tabs);
-    let guidance = " (FLOATING PANES VISIBLE): Press ";
-    for cols in [guidance.len() + 1, guidance.len() + 2] {
-        let frame = render(&state, 2, cols);
-        let (cells, wrapped) = status_row_cells(&mode, &frame.rows[1], cols);
-        assert!(!wrapped);
-        let expected = if cols == guidance.len() + 1 {
-            format!("{guidance} ")
-        } else {
-            format!("{guidance}💻")
-        };
-        assert_eq!(status_cell_text(&cells), expected);
+    let switch = |input_mode| Action::SwitchToMode { input_mode };
+    let status = " (FLOATING PANES VISIBLE)";
+    for (pane, pane_cols, toggle, toggle_cols) in [
+        ("F12", 3, "F10", 3),
+        ("\u{600}", 1, "w", 1),
+        ("💻", 2, "w", 1),
+    ] {
+        mode.keybinds = vec![
+            (
+                InputMode::Normal,
+                vec![
+                    (pane.parse().unwrap(), vec![switch(InputMode::Pane)]),
+                    (
+                        "F1".parse().unwrap(),
+                        vec![Action::MoveFocusOrTab {
+                            direction: Direction::Left,
+                        }],
+                    ),
+                ],
+            ),
+            (
+                InputMode::Pane,
+                vec![(
+                    toggle.parse().unwrap(),
+                    vec![Action::ToggleFloatingPanes, switch(InputMode::Normal)],
+                )],
+            ),
+        ];
+        let state = status_snapshot(&mode, &tabs);
+        let full_width = status.len() + ": Press , <> to hide.".len() + pane_cols + toggle_cols;
+        let guidance = format!(
+            "\x1b[1;38;5;55m): Press \x1b[1;38;5;77m{pane}\x1b[1;38;5;55m, <\
+             \x1b[1;38;5;77m{toggle}\x1b[1;38;5;55m> to hide."
+        );
+        for cols in status.len() - 1..=full_width + 1 {
+            let frame = render(&state, 2, cols);
+            let (cells, wrapped) = status_row_cells(&mode, &frame.rows[1], cols);
+            assert!(!wrapped, "{pane:?}, {toggle:?}, {cols} columns");
+            let suffix = if cols >= full_width {
+                &guidance
+            } else if cols == status.len() - 1 {
+                ""
+            } else {
+                "\x1b[1;38;5;55m)"
+            };
+            let expected = format!(
+                "\x1b[1;38;5;55m (\x1b[1;38;5;66mFLOATING PANES VISIBLE{suffix}\x1b[0m\x1b[0K"
+            );
+            let expected = status_row_cells(&mode, &expected, cols).0;
+            assert!(
+                cells == expected,
+                "{pane:?}, {toggle:?}, {cols} columns: got {:?}, expected {:?}",
+                status_cell_text(&cells),
+                status_cell_text(&expected),
+            );
+        }
     }
 }
