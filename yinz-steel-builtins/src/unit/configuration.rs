@@ -632,7 +632,15 @@ overlay_tab_plugins { "yinz:configuration" label="Settings"; }
         node: Some(serde_json::from_value(node("WriteChars", json!([text]), vec![])).unwrap()),
         reset: false,
     };
-    let records = [action("B", "b"), action("C", "c")];
+    let records = [
+        action("B", "b"),
+        action("C", "c"),
+        Patch {
+            path: ["context_menu", "B", "NoOp"].map(str::to_owned).to_vec(),
+            node: Some(serde_json::from_value(node("NoOp", json!([]), vec![])).unwrap()),
+            reset: false,
+        },
+    ];
     let (fragment, saved, underlay) = disk.preview(&records, &[]).unwrap();
     Config::try_write_editor_fragment(&disk.overlay, &fragment, underlay, || Ok(())).unwrap();
     let disk = editor::Disk::read(Some(&config_path), Some(dir.path()), &search).unwrap();
@@ -648,8 +656,15 @@ overlay_tab_plugins { "yinz:configuration" label="Settings"; }
     let (_, replayed, _) = disk.preview(&[action("B", "updated")], &[]).unwrap();
     assert_eq!(labels(&saved), ["A", "B", "C"]);
     assert_eq!(labels(&replayed), ["A", "C", "B"]);
-    let session_replay =
-        editor::apply(&base, &[records[1].clone(), action("B", "updated")]).unwrap();
+    let session_replay = editor::apply(
+        &base,
+        &[
+            records[1].clone(),
+            records[2].clone(),
+            action("B", "updated"),
+        ],
+    )
+    .unwrap();
     assert_eq!(labels(&session_replay), labels(&replayed));
     for (destination, overrides) in [
         (Destination::Permanent, vec![]),
@@ -664,6 +679,26 @@ overlay_tab_plugins { "yinz:configuration" label="Settings"; }
         let error = draft.edit(destination).unwrap_err().to_string();
         assert!(error.contains("Cannot preserve order"), "{error}");
     }
+
+    let removal = Patch {
+        node: None,
+        ..records[0].clone()
+    };
+    let (_, replayed, _) = disk.preview(&[removal], &[]).unwrap();
+    assert_eq!(labels(&replayed), ["A", "C", "B"]);
+    let state = draft_snapshot(&saved, &saved, vec![]);
+    let mut draft = Draft::open(&state, "1", "context_menu").unwrap();
+    let item = &draft.root().unwrap().children()[1];
+    let item_id = item.id();
+    let write = item.children()[0].id();
+    draft.remove(write).unwrap();
+    let error = draft.edit(Destination::Permanent).unwrap_err().to_string();
+    assert!(error.contains("Cannot preserve order"), "{error}");
+    draft.remove(item_id).unwrap();
+    let edit = draft.edit(Destination::Permanent).unwrap().unwrap();
+    assert_eq!(edit.patches[0].path, ["context_menu", "B"]);
+    let (_, replayed, _) = disk.preview(&edit.patches, &edit.reset).unwrap();
+    assert_eq!(labels(&replayed), ["A", "C"]);
 
     let tab = |location, label| -> yinz_types::configuration::Node {
         serde_json::from_value(json!({"name": location, "properties": {"label": label}})).unwrap()
@@ -735,4 +770,108 @@ fn configuration_draft_repairs_round_trip_repeated_menu_actions() {
     let inspected = editor::inspection_document(&config, None, true).unwrap();
     let menu_item = editor::find_node(&inspected, &["context_menu".into(), "A".into()]).unwrap();
     assert_eq!(menu_item.children, [write("updated"), write("second")]);
+}
+
+#[test]
+fn configuration_draft_repairs_round_trip_repeated_menu_labels() {
+    use yinz_builtins::configuration_drafts::Draft;
+
+    let base = Config::from_kdl(r#"context_menu { Open { WriteChars "first"; }; }"#, None).unwrap();
+    let state = draft_snapshot(&base, &base, vec![]);
+    let mut draft = Draft::open(&state, "1", "context_menu").unwrap();
+    let root = draft.root().unwrap();
+    let first = root.children()[0].id();
+    let entry = |text| {
+        serde_json::from_value(node(
+            "Open",
+            json!([]),
+            vec![node("WriteChars", json!([text]), vec![])],
+        ))
+        .unwrap()
+    };
+    let append = draft.stage_insert(root.id(), 1, entry("second")).unwrap();
+    assert!(append.collisions().is_empty());
+    let second = draft.apply(append, false).unwrap();
+    assert_ne!(first, second);
+    let replace = draft.stage_replace(second, entry("updated")).unwrap();
+    assert_eq!(draft.apply(replace, false).unwrap(), second);
+    assert_eq!(draft.root().unwrap().children()[0].id(), first);
+    let edit = draft.edit(Destination::Session).unwrap().unwrap();
+    assert_eq!(edit.patches.len(), 1);
+    assert_eq!(edit.patches[0].path, ["context_menu"]);
+    let config = editor::apply(&base, &edit.patches).unwrap();
+    let inspected = editor::inspection_document(&config, None, true).unwrap();
+    let menu = editor::find_node(&inspected, &["context_menu".into()]).unwrap();
+    assert_eq!(menu.children, [entry("first"), entry("updated")]);
+}
+
+#[test]
+fn configuration_draft_repairs_replace_session_only_chords() {
+    use yinz_builtins::configuration_drafts::{Draft, Scalar};
+
+    let base = Config::from_kdl(
+        r#"keybinds clear-defaults=true { normal { bind "Ctrl c" { NoOp; }; }; }"#,
+        None,
+    )
+    .unwrap();
+    let binding = |key, text| {
+        let action = node("WriteChars", json!([text]), vec![]);
+        serde_json::from_value(node("bind", json!([key]), vec![action])).unwrap()
+    };
+    let [neighbor, temporary] =
+        [("Ctrl c", "neighbor"), ("Ctrl x", "temporary")].map(|(key, text)| Patch {
+            path: vec![
+                "keybinds".into(),
+                "normal".into(),
+                format!("bind:{}", json!([key])),
+            ],
+            node: Some(binding(key, text)),
+            reset: false,
+        });
+    let overrides = vec![neighbor.clone(), temporary.clone()];
+    let effective = editor::apply(&base, &overrides).unwrap();
+    let state = draft_snapshot(&base, &effective, overrides);
+    let mut draft = Draft::open(&state, "1", "keybinds").unwrap();
+    let mode = &draft.root().unwrap().children()[0];
+    let chord = mode
+        .children()
+        .iter()
+        .find(|entry| Some(entry.node()) == temporary.node)
+        .unwrap();
+    let id = chord.id();
+    let action = chord.children()[0].id();
+    draft
+        .set_argument(action, 0, Scalar::Text, "edited")
+        .unwrap();
+    assert!(draft
+        .edit(Destination::Session)
+        .unwrap_err()
+        .to_string()
+        .contains("Missing configuration entry"));
+    let updated = binding("Ctrl x", "edited");
+    let replace = draft.stage_replace(id, updated.clone()).unwrap();
+    assert_eq!(draft.apply(replace, false).unwrap(), id);
+    assert!(draft
+        .edit(Destination::Permanent)
+        .unwrap_err()
+        .to_string()
+        .contains("Missing configuration entry"));
+    let edit = draft.edit(Destination::Session).unwrap().unwrap();
+    assert_eq!(
+        edit.patches,
+        [Patch {
+            node: Some(updated.clone()),
+            ..temporary.clone()
+        }]
+    );
+    let config = editor::apply(&base, &[vec![neighbor.clone()], edit.patches].concat()).unwrap();
+    let inspected = editor::inspection_document(&config, None, true).unwrap();
+    assert_eq!(
+        editor::find_node(&inspected, &temporary.path),
+        Some(&updated)
+    );
+    assert_eq!(
+        editor::find_node(&inspected, &neighbor.path),
+        neighbor.node.as_ref()
+    );
 }

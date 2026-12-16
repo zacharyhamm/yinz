@@ -762,6 +762,40 @@ fn background_plugin_order_is_local_even_when_locations_repeat() {
 }
 
 #[test]
+fn hooks_order_is_local_and_value_changes_stay_narrow() {
+    let hook = |name, plugin| node(name, vec![json!(plugin)], vec![]);
+    let state = snapshot(section(
+        "hooks",
+        vec![
+            hook("agent_exit", "yinz:agent-exit"),
+            hook("context_menu", ""),
+            hook("notification", ""),
+        ],
+    ));
+    let mut draft = open_draft(&state, "hooks");
+    let menu = at(&draft, &[1]);
+    draft.move_child(at(&draft, &[]), menu, 0).unwrap();
+    let mut whole = open_draft(&state, "hooks");
+    whole.replace_section(draft.root().unwrap().node()).unwrap();
+    for destination in [Destination::Session, Destination::Permanent] {
+        assert!(draft.edit(destination.clone()).unwrap().is_none());
+        assert!(whole.edit(destination).unwrap().is_none());
+    }
+    draft
+        .set_argument(menu, 0, Scalar::Text, "yinz:context-menu")
+        .unwrap();
+    for destination in [Destination::Session, Destination::Permanent] {
+        assert_eq!(
+            wire(&draft, destination).patches,
+            [patch(
+                &["hooks", "context_menu"],
+                hook("context_menu", "yinz:context-menu")
+            )]
+        );
+    }
+}
+
+#[test]
 fn themes_cannot_carry_name_only_inspection_nodes() {
     let original = section("themes", vec![leaf("dark"), leaf("light")]);
     let state = snapshot(original);

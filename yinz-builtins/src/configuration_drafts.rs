@@ -641,7 +641,8 @@ fn is_chord_node(name: &str) -> bool {
 
 fn allows_repeat(root: &str, parent: &str, child: &str, depth: usize) -> bool {
     parent == "bind"
-        || root == "context_menu" && (child == "separator" || (depth == 1 && parent != "separator"))
+        || root == "context_menu"
+            && (depth == 0 || child == "separator" || (depth == 1 && parent != "separator"))
         || parent == "keybinds" && matches!(child, "shared" | "shared_among" | "shared_except")
 }
 
@@ -922,7 +923,7 @@ fn expand_keybinds(root: &Node) -> Node {
 fn ordered(parent: &[String]) -> bool {
     match parent.first().map(String::as_str) {
         None | Some("env" | "themes" | "plugins" | "ui" | "web") => false,
-        Some("load_plugins") if parent.len() == 1 => false,
+        Some("hooks" | "load_plugins") if parent.len() == 1 => false,
         Some("keybinds") => parent.len() > 2,
         _ => true,
     }
@@ -981,7 +982,7 @@ impl Diff<'_> {
         let (Some(before_node), Some(after_node)) = (before, after) else {
             return self.emit(path, before, after, true);
         };
-        if path == ["load_plugins"]
+        if matches!(path, [section] if matches!(section.as_str(), "hooks" | "load_plugins"))
             && before_node.arguments == after_node.arguments
             && before_node.properties == after_node.properties
             && same_entries(
@@ -1251,11 +1252,16 @@ impl Diff<'_> {
             bail!("Configuration normalization changes the edit path {path:?}");
         }
         let insertion = before.is_none() && after.is_some();
+        // A complete session replacement can supply a chord missing from the saved document.
+        let session_binding_replacement = !self.permanent
+            && whole
+            && matches!(path, [root, mode, _] if root == "keybinds" && concrete_mode(mode))
+            && after.is_some_and(|node| is_chord_node(&node.name));
         for root in &self.documents {
             let observed = lookup(
                 root.as_ref(),
                 path,
-                after.is_none() || insertion || self.scalar,
+                after.is_none() || insertion || self.scalar || session_binding_replacement,
             )?;
             // Scalar settings have explicit reconciliation intent even if the selected
             // client has no value. Insertion of a collection entry has no such intent.
@@ -1306,7 +1312,7 @@ impl Diff<'_> {
     }
 
     fn check_replay_order(&self, before: Option<&Node>, touched: &[&[String]]) -> Result<()> {
-        for patch in self.patches.iter().filter(|patch| patch.node.is_some()) {
+        for patch in &self.patches {
             let path = &patch.path;
             if !self.permanent
                 && !self
@@ -1318,6 +1324,10 @@ impl Diff<'_> {
                 continue;
             }
             for (i, part) in path.iter().enumerate().skip(1) {
+                // A removal can move an ancestor that survives when its creating record is dropped.
+                if patch.node.is_none() && i + 1 == path.len() {
+                    break;
+                }
                 let parent = &path[..i];
                 if !ordered(parent) {
                     continue;
@@ -1332,9 +1342,7 @@ impl Diff<'_> {
                             .last()
                             .is_some_and(|last| key(last) != *part)
                         {
-                            bail!(
-                                "Cannot preserve order when replaying the replacement at {path:?}"
-                            );
+                            bail!("Cannot preserve order when replaying the edit at {path:?}");
                         }
                     }
                 }
