@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use yinz_builtins::{
     configuration_presets::{generate, Preset},
     configuration_rebind::{
-        BindingConflict, BindingEdits, Conflict, Intent, ModifierField, RebindDraft, WriteTarget,
+        BindingConflict, BindingEdits, Conflict, FamilyOwnership, Intent, ManagedKey,
+        ManagedOwnership, ModifierField, RebindDraft, RebindPlan, WriteTarget,
     },
 };
 use yinz_config::config::Config;
@@ -282,15 +283,46 @@ fn parsed_preset(preset: Preset, secondary: &[KeyModifier]) -> Config {
 }
 
 fn refresh(draft: &mut RebindDraft, config: &Config, mode: InputMode) {
-    draft.refresh(&ModeInfo {
-        mode,
-        base_mode: config.options.default_mode,
-        keybinds: config.keybinds.to_keybinds_vec(),
-        ..ModeInfo::default()
-    });
+    refresh_with(draft, config, mode, None);
 }
 
-fn edits(draft: &RebindDraft, keys: &Keybinds) -> Result<BindingEdits, Conflict> {
+fn refresh_with(
+    draft: &mut RebindDraft,
+    config: &Config,
+    mode: InputMode,
+    ownership: Option<ManagedOwnership>,
+) {
+    draft.refresh(
+        &ModeInfo {
+            mode,
+            base_mode: config.options.default_mode,
+            keybinds: config.keybinds.to_keybinds_vec(),
+            ..ModeInfo::default()
+        },
+        ownership,
+    );
+}
+
+fn open_preset(
+    draft: &mut RebindDraft,
+    config: &Config,
+    preset: Preset,
+    secondary: &[KeyModifier],
+) {
+    let base = config.options.default_mode.unwrap_or(Normal);
+    refresh_with(
+        draft,
+        config,
+        base,
+        Some(ManagedOwnership::from_preset(
+            preset,
+            &[Ctrl].into(),
+            &secondary.iter().copied().collect(),
+        )),
+    );
+}
+
+fn plan(draft: &RebindDraft, keys: &Keybinds) -> Result<RebindPlan, Conflict> {
     draft.plan(|mode, key| {
         WriteTarget::Unlayered(
             keys.get_actions_for_key_in_mode(&mode, key)
@@ -299,14 +331,25 @@ fn edits(draft: &RebindDraft, keys: &Keybinds) -> Result<BindingEdits, Conflict>
     })
 }
 
-fn replay(draft: &RebindDraft, keys: &mut Keybinds) {
-    let edits = edits(draft, keys).unwrap();
-    for (mode, key) in edits.keys_to_unbind {
-        keys.get_input_mode_mut(&mode).remove(&key);
+fn edits(draft: &RebindDraft, keys: &Keybinds) -> Result<BindingEdits, Conflict> {
+    plan(draft, keys).map(|plan| plan.edits)
+}
+
+fn replay(draft: &mut RebindDraft, config: &mut Config) -> ManagedOwnership {
+    let plan = plan(draft, &config.keybinds).unwrap();
+    for (mode, key) in plan.edits.keys_to_unbind {
+        config.keybinds.get_input_mode_mut(&mode).remove(&key);
     }
-    for (mode, key, actions) in edits.keys_to_rebind {
-        keys.get_input_mode_mut(&mode).insert(key, actions);
+    for (mode, key, actions) in plan.edits.keys_to_rebind {
+        config
+            .keybinds
+            .get_input_mode_mut(&mode)
+            .insert(key, actions);
     }
+    let base = config.options.default_mode.unwrap_or(Normal);
+    let ownership = plan.ownership.unwrap();
+    refresh_with(draft, config, base, Some(ownership.clone()));
+    ownership
 }
 
 fn assert_binding(keys: &Keybinds, mode: InputMode, chord: &str, expected: Option<Action>) {
@@ -338,6 +381,7 @@ fn assert_conflict(
 fn preset_rebind_clear_default_primary_checks_the_final_locked_routes() {
     let mut config = parsed_preset(Preset::Default, &[Alt]);
     let mut draft = RebindDraft::default();
+    open_preset(&mut draft, &config, Preset::Default, &[Alt]);
     refresh(&mut draft, &config, Locked);
     draft.toggle_modifier(ModifierField::Primary, Ctrl);
     assert_conflict(
@@ -371,7 +415,7 @@ fn preset_rebind_clear_default_primary_checks_the_final_locked_routes() {
         .get_input_mode_mut(&Locked)
         .insert(key("F11"), vec![switch(Locked), switch(Normal)]);
     refresh(&mut draft, &with_exit, Normal);
-    replay(&draft, &mut with_exit.keybinds);
+    replay(&mut draft, &mut with_exit);
     assert_binding(&with_exit.keybinds, Normal, "F12", Some(switch(Locked)));
     assert_eq!(
         with_exit.keybinds.0[&Locked][&key("F11")],
@@ -391,8 +435,9 @@ fn preset_rebind_clear_default_primary_checks_the_final_locked_routes() {
         .keybinds
         .get_input_mode_mut(&Locked)
         .insert(key("Super F12"), vec![switch(Normal)]);
-    refresh(&mut draft, &config, Normal);
-    replay(&draft, &mut config.keybinds);
+    open_preset(&mut draft, &config, Preset::Default, &[Alt]);
+    draft.toggle_modifier(ModifierField::Primary, Ctrl);
+    replay(&mut draft, &mut config);
     for mode in MODES {
         for chord in [
             "Ctrl g", "Ctrl q", "Ctrl p", "Ctrl t", "Ctrl n", "Ctrl h", "Ctrl s", "Ctrl o",
@@ -406,7 +451,7 @@ fn preset_rebind_clear_default_primary_checks_the_final_locked_routes() {
     refresh(&mut draft, &config, Normal);
     assert!(!draft.is_dirty());
     assert_eq!(draft.primary(), None);
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     assert_binding(&config.keybinds, Locked, "Super F12", Some(switch(Normal)));
 }
 
@@ -418,7 +463,7 @@ fn preset_rebind_primary_rejects_an_identical_destination() {
         .get_input_mode_mut(&Normal)
         .insert(key("Super p"), vec![switch(Pane)]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Normal);
+    open_preset(&mut draft, &config, Preset::Default, &[Alt]);
     draft.toggle_modifier(ModifierField::Primary, Ctrl);
     draft.toggle_modifier(ModifierField::Primary, Super);
     assert_conflict(
@@ -434,11 +479,12 @@ fn preset_rebind_primary_rejects_an_identical_destination() {
         .get_input_mode_mut(&Normal)
         .remove(&key("Ctrl p"));
     refresh(&mut draft, &config, Normal);
-    replay(&draft, &mut config.keybinds);
-    refresh(&mut draft, &config, Normal);
+    let ownership = replay(&mut draft, &mut config);
+    let mut draft = RebindDraft::default();
+    refresh_with(&mut draft, &config, Normal, Some(ownership));
     assert!(!draft.is_dirty());
     draft.toggle_modifier(ModifierField::Primary, KeyModifier::Shift);
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     assert_binding(&config.keybinds, Normal, "Super p", Some(switch(Pane)));
     assert_binding(&config.keybinds, Normal, "Super Shift p", None);
     assert_binding(&config.keybinds, Tab, "Super Shift p", Some(switch(Pane)));
@@ -449,17 +495,17 @@ fn preset_rebind_move_default_primary_preserves_select_and_scroll_shape() {
     for (secondary, select_included) in [(&[Alt][..], false), (&[][..], true)] {
         let mut config = parsed_preset(Preset::Default, secondary);
         let mut draft = RebindDraft::default();
-        refresh(&mut draft, &config, Normal);
+        open_preset(&mut draft, &config, Preset::Default, secondary);
         // Enabling secondary must not erase the previous no-secondary Select shape.
         if select_included {
             draft.toggle_modifier(ModifierField::Secondary, Alt);
-            replay(&draft, &mut config.keybinds);
+            replay(&mut draft, &mut config);
             refresh(&mut draft, &config, Normal);
             assert!(!draft.is_dirty());
         }
         draft.toggle_modifier(ModifierField::Primary, Ctrl);
         draft.toggle_modifier(ModifierField::Primary, Super);
-        replay(&draft, &mut config.keybinds);
+        replay(&mut draft, &mut config);
         for mode in MODES {
             assert_binding(&config.keybinds, mode, "Ctrl s", None);
             assert_binding(
@@ -496,10 +542,10 @@ fn preset_rebind_equal_leaders_keep_their_shape_after_refresh() {
     for sparse in [false, true] {
         let mut config = parsed_preset(Preset::Default, &[Ctrl]);
         let mut draft = RebindDraft::default();
-        refresh(&mut draft, &config, Normal);
+        open_preset(&mut draft, &config, Preset::Default, &[Ctrl]);
         draft.toggle_modifier(ModifierField::Secondary, Ctrl);
         draft.toggle_modifier(ModifierField::Secondary, Super);
-        replay(&draft, &mut config.keybinds);
+        replay(&mut draft, &mut config);
         refresh(&mut draft, &config, Normal);
         assert_eq!(draft.secondary(), Some(&[Super].into()));
         assert!(!draft.is_dirty());
@@ -510,11 +556,18 @@ fn preset_rebind_equal_leaders_keep_their_shape_after_refresh() {
                     .get_input_mode_mut(&mode)
                     .remove(&key("Ctrl r"));
             }
+            config
+                .keybinds
+                .get_input_mode_mut(&Normal)
+                .insert(key("Ctrl n"), vec![switch(Resize)]);
             refresh(&mut draft, &config, Normal);
         }
         draft.toggle_modifier(ModifierField::Primary, Ctrl);
         draft.toggle_modifier(ModifierField::Primary, Alt);
-        replay(&draft, &mut config.keybinds);
+        replay(&mut draft, &mut config);
+        if sparse {
+            assert_binding(&config.keybinds, Normal, "Ctrl n", Some(switch(Resize)));
+        }
         for mode in MODES {
             for chord in ["Ctrl r", "Ctrl m", "Ctrl o", "Alt n", "Alt h"] {
                 assert_binding(&config.keybinds, mode, chord, None);
@@ -534,7 +587,7 @@ fn preset_rebind_equal_leaders_keep_their_shape_after_refresh() {
 }
 
 #[test]
-fn preset_rebind_default_primary_uses_cross_mode_evidence() {
+fn preset_rebind_default_primary_respects_selected_exit() {
     let source = generate(Preset::Default, &[Super].into(), &[Alt].into());
     let mut config = Config::from_kdl(&source, None).unwrap();
     let mut draft = RebindDraft::default();
@@ -542,10 +595,19 @@ fn preset_rebind_default_primary_uses_cross_mode_evidence() {
         .keybinds
         .get_input_mode_mut(&Locked)
         .insert(key("Ctrl g"), vec![switch(Normal)]);
-    refresh(&mut draft, &config, Normal);
+    refresh_with(
+        &mut draft,
+        &config,
+        Normal,
+        Some(ManagedOwnership::from_preset(
+            Preset::Default,
+            &[Super].into(),
+            &[Alt].into(),
+        )),
+    );
     assert_eq!(draft.primary(), Some(&[Super].into()));
     draft.toggle_modifier(ModifierField::Primary, KeyModifier::Shift);
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     assert_binding(&config.keybinds, Locked, "Ctrl g", Some(switch(Normal)));
     for (mode, target) in [(Normal, Locked), (Locked, Normal)] {
         assert_binding(&config.keybinds, mode, "Super g", None);
@@ -563,8 +625,18 @@ fn preset_rebind_default_primary_uses_cross_mode_evidence() {
         .get_input_mode_mut(&Locked)
         .insert(key("Super g"), vec![switch(Normal), Action::NoOp]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Normal);
-    assert_eq!(draft.primary(), None);
+    refresh_with(
+        &mut draft,
+        &config,
+        Normal,
+        Some(ManagedOwnership::from_preset(
+            Preset::Default,
+            &[Super].into(),
+            &[Alt].into(),
+        )),
+    );
+    assert_eq!(draft.primary(), Some(&[Super].into()));
+    draft.toggle_modifier(ModifierField::Primary, Super);
     draft.toggle_modifier(ModifierField::Primary, Ctrl);
     assert!(matches!(
         edits(&draft, &config.keybinds),
@@ -592,11 +664,11 @@ fn preset_rebind_default_primary_moves_the_exit_when_all_entries_were_excluded()
         .get_input_mode_mut(&Locked)
         .insert(key("Alt g"), vec![switch(Normal)]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Normal);
+    open_preset(&mut draft, &config, Preset::Default, &[Alt]);
     assert_eq!(draft.primary(), Some(&[Ctrl].into()));
     draft.toggle_modifier(ModifierField::Primary, Ctrl);
     draft.toggle_modifier(ModifierField::Primary, Super);
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     for mode in MODES {
         assert_binding(&config.keybinds, mode, "Ctrl g", None);
         assert_binding(
@@ -623,10 +695,10 @@ fn preset_rebind_ordinary_primary_keeps_independent_resize_and_move_aliases() {
             .insert(key(alias), vec![switch(target)]);
     }
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Normal);
+    open_preset(&mut draft, &config, Preset::Default, &[Alt]);
     draft.toggle_modifier(ModifierField::Primary, Ctrl);
     draft.toggle_modifier(ModifierField::Primary, Super);
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     for (ordinary, alternate, mode) in [("n", "r", Resize), ("h", "m", Move)] {
         assert_binding(
             &config.keybinds,
@@ -662,7 +734,7 @@ fn preset_rebind_choose_complete_toggle_and_preserve_independent_exits() {
     normal.insert(key("Enter"), vec![switch(Locked)]);
     normal.insert(key("Alt Esc"), vec![switch(Locked)]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Locked);
+    open_preset(&mut draft, &config, Preset::UnlockFirst, &[Alt]);
     draft.begin_capture();
     assert_eq!(draft.key(key("Enter")), Some(Intent::ReservedExit));
     assert_eq!(edits(&draft, &config.keybinds), Ok(BindingEdits::default()));
@@ -676,7 +748,7 @@ fn preset_rebind_choose_complete_toggle_and_preserve_independent_exits() {
 
     draft.begin_capture();
     assert_eq!(draft.key(key("Alt F10")), Some(Intent::Captured));
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     config
         .keybinds
         .get_input_mode_mut(&Locked)
@@ -688,7 +760,7 @@ fn preset_rebind_choose_complete_toggle_and_preserve_independent_exits() {
         assert_eq!(draft.unlock(), Some(&key(previous)));
         draft.begin_capture();
         assert_eq!(draft.key(key(next)), Some(Intent::Captured));
-        replay(&draft, &mut config.keybinds);
+        replay(&mut draft, &mut config);
 
         for mode in MODES {
             assert_binding(&config.keybinds, mode, previous, None);
@@ -720,7 +792,7 @@ fn preset_rebind_ordinary_toggle_conflicts_and_modified_capture_recovery() {
         .get_input_mode_mut(&Normal)
         .insert(key("F12"), vec![switch(Locked)]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Locked);
+    open_preset(&mut draft, &config, Preset::UnlockFirst, &[Alt]);
     draft.begin_capture();
     assert_eq!(draft.key(key("F12")), Some(Intent::Captured));
     assert_conflict(
@@ -753,7 +825,9 @@ fn preset_rebind_ordinary_toggle_conflicts_and_modified_capture_recovery() {
     for chord in ["F11", "Super F12"] {
         draft.begin_capture();
         assert_eq!(draft.key(key(chord)), Some(Intent::Captured));
-        replay(&draft, &mut config.keybinds);
+        let ownership = replay(&mut draft, &mut config);
+        draft = RebindDraft::default();
+        refresh_with(&mut draft, &config, Locked, Some(ownership));
         assert_binding(&config.keybinds, Normal, "F12", Some(switch(Locked)));
         assert_binding(&config.keybinds, Pane, "F11", Some(switch(Locked)));
         assert_binding(&config.keybinds, Pane, "Super F12", None);
@@ -765,13 +839,13 @@ fn preset_rebind_ordinary_toggle_conflicts_and_modified_capture_recovery() {
 }
 
 #[test]
-fn preset_rebind_prefers_a_partial_toggle_to_an_independent_locked_exit() {
+fn preset_rebind_retains_selected_toggle_beside_an_independent_locked_exit() {
     let mut config = parsed_preset(Preset::UnlockFirst, &[Alt]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Locked);
+    open_preset(&mut draft, &config, Preset::UnlockFirst, &[Alt]);
     draft.begin_capture();
     assert_eq!(draft.key(key("Alt F10")), Some(Intent::Captured));
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     refresh(&mut draft, &config, Locked);
     assert!(!draft.is_dirty());
 
@@ -787,7 +861,7 @@ fn preset_rebind_prefers_a_partial_toggle_to_an_independent_locked_exit() {
     assert_eq!(draft.unlock(), Some(&key("Alt F10")));
     draft.begin_capture();
     assert_eq!(draft.key(key("F11")), Some(Intent::Captured));
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     assert_binding(&config.keybinds, Locked, "Ctrl g", Some(switch(Normal)));
     for mode in MODES {
         assert_binding(&config.keybinds, mode, "Alt F10", None);
@@ -807,6 +881,46 @@ fn preset_rebind_prefers_a_partial_toggle_to_an_independent_locked_exit() {
 }
 
 #[test]
+fn preset_rebind_same_base_refresh_keeps_sparse_lock_ownership() {
+    for (preset, base) in [(Preset::Default, Normal), (Preset::UnlockFirst, Locked)] {
+        let mut config = parsed_preset(preset, &[Alt]);
+        let mut draft = RebindDraft::default();
+        open_preset(&mut draft, &config, preset, &[Alt]);
+
+        for (mode, bindings) in &mut config.keybinds.0 {
+            bindings.retain(|chord, _| {
+                chord.key_modifiers != [Ctrl].into()
+                    || (*mode == Locked && *chord == key("Ctrl g"))
+                    || (base == Normal && *mode == Normal && *chord == key("Ctrl p"))
+            });
+        }
+        refresh(&mut draft, &config, base);
+        let (chord, count) = if base == Locked {
+            assert_eq!(draft.unlock(), Some(&key("Ctrl g")));
+            draft.begin_capture();
+            assert_eq!(draft.key(key("F11")), Some(Intent::Captured));
+            ("F11", 1)
+        } else {
+            assert_eq!(draft.primary(), Some(&[Ctrl].into()));
+            draft.toggle_modifier(ModifierField::Primary, Ctrl);
+            draft.toggle_modifier(ModifierField::Primary, Super);
+            ("Super g", 2)
+        };
+        let delta = edits(&draft, &config.keybinds).unwrap();
+        assert_eq!(delta.keys_to_unbind.len(), count);
+        assert_eq!(delta.keys_to_rebind.len(), count);
+        replay(&mut draft, &mut config);
+        assert!(!draft.is_dirty());
+        assert_binding(&config.keybinds, Locked, "Ctrl g", None);
+        assert_binding(&config.keybinds, Locked, chord, Some(switch(Normal)));
+        assert_binding(&config.keybinds, Normal, chord, None);
+        if base == Normal {
+            assert_binding(&config.keybinds, Normal, "Super p", Some(switch(Pane)));
+        }
+    }
+}
+
+#[test]
 fn preset_rebind_missing_unlock_exit_blocks_a_parallel_toggle() {
     let mut config = parsed_preset(Preset::UnlockFirst, &[Alt]);
     config
@@ -814,13 +928,13 @@ fn preset_rebind_missing_unlock_exit_blocks_a_parallel_toggle() {
         .get_input_mode_mut(&Locked)
         .insert(key("Ctrl g"), vec![switch(Normal), Action::NoOp]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Locked);
-    assert_eq!(draft.unlock(), None);
+    open_preset(&mut draft, &config, Preset::UnlockFirst, &[Alt]);
+    assert_eq!(draft.unlock(), Some(&key("Ctrl g")));
     draft.begin_capture();
     assert_eq!(draft.key(key("F11")), Some(Intent::Captured));
     assert_conflict(
         edits(&draft, &config.keybinds),
-        Normal,
+        Locked,
         "Ctrl g",
         BindingConflict::MissingToggleAnchor,
     );
@@ -838,7 +952,10 @@ fn preset_rebind_installs_an_absent_unlock_toggle_with_select_cancel_intact() {
         .get_input_mode_mut(&Locked)
         .insert(key("F10"), vec![switch(Normal)]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Locked);
+    let mut ownership =
+        ManagedOwnership::from_preset(Preset::UnlockFirst, &[Ctrl].into(), &[Alt].into());
+    ownership.primary = FamilyOwnership::Absent;
+    refresh_with(&mut draft, &config, Locked, Some(ownership));
     assert_eq!(draft.unlock(), None);
     draft.begin_capture();
     assert_eq!(draft.key(key("F11")), Some(Intent::Captured));
@@ -846,7 +963,7 @@ fn preset_rebind_installs_an_absent_unlock_toggle_with_select_cancel_intact() {
         .unwrap()
         .keys_to_unbind
         .is_empty());
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     for mode in MODES {
         let expected = match mode {
             RenamePane | RenameTab => None,
@@ -892,10 +1009,10 @@ fn preset_rebind_moves_and_clears_secondary_shortcuts_and_notification_guards() 
     for (preset, base) in [(Preset::Default, Normal), (Preset::UnlockFirst, Locked)] {
         let mut config = parsed_preset(preset, &[Alt]);
         let mut draft = RebindDraft::default();
-        refresh(&mut draft, &config, base);
+        open_preset(&mut draft, &config, preset, &[Alt]);
         draft.toggle_modifier(ModifierField::Secondary, Alt);
         draft.toggle_modifier(ModifierField::Secondary, Super);
-        replay(&draft, &mut config.keybinds);
+        replay(&mut draft, &mut config);
         assert_secondary(&config.keybinds, preset, "Alt", Some("Super"));
         assert_binding(&config.keybinds, Locked, "Ctrl g", Some(switch(Normal)));
         refresh(&mut draft, &config, base);
@@ -915,7 +1032,7 @@ fn preset_rebind_moves_and_clears_secondary_shortcuts_and_notification_guards() 
                 .remove(&key("o"));
             refresh(&mut draft, &config, base);
         }
-        replay(&draft, &mut config.keybinds);
+        replay(&mut draft, &mut config);
         assert_secondary(&config.keybinds, preset, "Super", None);
         for mode in [Normal, Locked] {
             let bare = preset == Preset::UnlockFirst;
@@ -945,13 +1062,10 @@ fn preset_rebind_missing_base_anchor_blocks_moving_a_partial_secondary_family() 
     refresh(&mut draft, &config, Normal);
     assert_eq!(draft.secondary(), None);
     draft.toggle_modifier(ModifierField::Secondary, Super);
-    assert!(matches!(
+    assert_eq!(
         edits(&draft, &config.keybinds),
-        Err(Conflict::Binding {
-            reason: BindingConflict::MissingSecondaryAnchor,
-            ..
-        })
-    ));
+        Err(Conflict::OwnershipRequired(ModifierField::Secondary)),
+    );
     assert!(draft.is_dirty());
     assert_binding(
         &config.keybinds,
@@ -995,17 +1109,15 @@ fn preset_rebind_global_unbinds_block_moving_a_partial_secondary_family() {
     refresh(&mut draft, &config, Normal);
     assert_eq!(draft.secondary(), None);
     draft.toggle_modifier(ModifierField::Secondary, Super);
-    assert!(
-        matches!(edits(&draft, &config.keybinds), Err(Conflict::Binding {
-        mode: Normal, key: survivor, reason: BindingConflict::MissingSecondaryAnchor,
-    }) if survivor.key_modifiers == [Alt].into()
-        && config.keybinds.get_actions_for_key_in_mode(&Normal, &survivor).is_some())
+    assert_eq!(
+        edits(&draft, &config.keybinds),
+        Err(Conflict::OwnershipRequired(ModifierField::Secondary)),
     );
     assert!(draft.is_dirty());
 }
 
 #[test]
-fn preset_rebind_rename_guards_block_installing_a_parallel_secondary_family() {
+fn preset_rebind_unknown_ownership_with_only_rename_guards_requires_selection() {
     let mut config = parsed_preset(Preset::Default, &[Alt]);
     for mode in MODES {
         config
@@ -1020,32 +1132,34 @@ fn preset_rebind_rename_guards_block_installing_a_parallel_secondary_family() {
     refresh(&mut draft, &config, Normal);
     assert_eq!(draft.secondary(), None);
     draft.toggle_modifier(ModifierField::Secondary, Super);
-    assert_conflict(
+    assert_eq!(
         edits(&draft, &config.keybinds),
-        RenameTab,
-        "Alt u",
-        BindingConflict::MissingSecondaryAnchor,
+        Err(Conflict::OwnershipRequired(ModifierField::Secondary)),
     );
     assert!(draft.is_dirty());
 }
 
 #[test]
-fn preset_rebind_enables_absent_secondary_with_one_independent_rename_noop() {
+fn preset_rebind_enables_absent_secondary_with_independent_rename_noops() {
     for alias in ["Alt u", "Shift u"] {
         let mut config = parsed_preset(Preset::Default, &[]);
         config
             .keybinds
             .get_input_mode_mut(&RenamePane)
             .insert(key(alias), vec![Action::NoOp]);
+        config
+            .keybinds
+            .get_input_mode_mut(&RenameTab)
+            .insert(key(alias), vec![Action::NoOp]);
         let mut draft = RebindDraft::default();
-        refresh(&mut draft, &config, Normal);
+        open_preset(&mut draft, &config, Preset::Default, &[]);
         assert_eq!(draft.secondary(), None);
         draft.toggle_modifier(ModifierField::Secondary, Super);
         assert!(edits(&draft, &config.keybinds)
             .unwrap()
             .keys_to_unbind
             .is_empty());
-        replay(&draft, &mut config.keybinds);
+        replay(&mut draft, &mut config);
         assert_secondary(
             &config.keybinds,
             Preset::Default,
@@ -1053,16 +1167,22 @@ fn preset_rebind_enables_absent_secondary_with_one_independent_rename_noop() {
             Some("Super"),
         );
         assert_binding(&config.keybinds, RenamePane, alias, Some(Action::NoOp));
+        assert_binding(&config.keybinds, RenameTab, alias, Some(Action::NoOp));
         refresh(&mut draft, &config, Normal);
         assert!(!draft.is_dirty());
     }
 }
 
 #[test]
-fn preset_rebind_refresh_replaces_a_secondary_with_one_surviving_alias() {
+fn preset_rebind_refresh_accepts_explicit_replacement_ownership() {
     for (staged, retain_alias) in [(false, true), (true, true), (true, false)] {
         let mut draft = RebindDraft::default();
-        refresh(&mut draft, &parsed_preset(Preset::Default, &[Alt]), Normal);
+        open_preset(
+            &mut draft,
+            &parsed_preset(Preset::Default, &[Alt]),
+            Preset::Default,
+            &[Alt],
+        );
         if staged {
             draft.toggle_modifier(ModifierField::Secondary, Alt);
         }
@@ -1074,13 +1194,13 @@ fn preset_rebind_refresh_replaces_a_secondary_with_one_surviving_alias() {
                 .get_input_mode_mut(&Normal)
                 .insert(key("Alt f"), vec![Action::ToggleFloatingPanes]);
         }
-        refresh(&mut draft, &config, Normal);
+        open_preset(&mut draft, &config, Preset::Default, &[Super]);
         assert_eq!(draft.is_dirty(), staged);
         if !staged {
             assert_eq!(draft.secondary(), Some(&[Super].into()));
             draft.toggle_modifier(ModifierField::Secondary, Super);
         }
-        replay(&draft, &mut config.keybinds);
+        replay(&mut draft, &mut config);
         assert_binding(
             &config.keybinds,
             Normal,
@@ -1097,7 +1217,6 @@ fn preset_rebind_refresh_replaces_a_secondary_with_one_surviving_alias() {
 fn preset_rebind_moves_a_known_secondary_reduced_to_one_binding() {
     let mut config = parsed_preset(Preset::Default, &[Alt]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Normal);
     for (mode, bindings) in &mut config.keybinds.0 {
         bindings.retain(|chord, _| {
             !chord.key_modifiers.contains(&Alt) || (*mode == Normal && *chord == key("Alt n"))
@@ -1108,6 +1227,21 @@ fn preset_rebind_moves_a_known_secondary_reduced_to_one_binding() {
         .get_input_mode_mut(&Normal)
         .insert(key("Super f"), vec![Action::ToggleFloatingPanes]);
     refresh(&mut draft, &config, Normal);
+    draft.toggle_modifier(ModifierField::Secondary, Super);
+    assert_eq!(
+        edits(&draft, &config.keybinds),
+        Err(Conflict::OwnershipRequired(ModifierField::Secondary)),
+    );
+    let ownership = ManagedOwnership {
+        base: Normal,
+        primary: FamilyOwnership::Unknown,
+        secondary: FamilyOwnership::Selected {
+            leader: Some(key("Alt n")),
+            slots: [(Normal, ManagedKey::Leader)].into(),
+        },
+    };
+    draft.reset();
+    refresh_with(&mut draft, &config, Normal, Some(ownership));
     assert_eq!(draft.secondary(), Some(&[Alt].into()));
     draft.toggle_modifier(ModifierField::Secondary, Alt);
     draft.toggle_modifier(ModifierField::Secondary, Super);
@@ -1118,11 +1252,11 @@ fn preset_rebind_moves_a_known_secondary_reduced_to_one_binding() {
             keys_to_rebind: vec![(Normal, key("Super n"), vec![NEW_PANE])],
         })
     );
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     refresh(&mut draft, &config, Normal);
     assert!(!draft.is_dirty());
     draft.toggle_modifier(ModifierField::Secondary, KeyModifier::Shift);
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     refresh(&mut draft, &config, Normal);
     assert!(!draft.is_dirty());
     assert_binding(&config.keybinds, Normal, "Alt n", None);
@@ -1154,24 +1288,22 @@ fn preset_rebind_secondary_clear_finishes_with_corroborated_independent_aliases(
             .get_input_mode_mut(&mode)
             .insert(key(chord), vec![action.clone()]);
         let mut draft = RebindDraft::default();
-        refresh(&mut draft, &config, Normal);
+        open_preset(&mut draft, &config, Preset::Default, &[Alt]);
         draft.toggle_modifier(ModifierField::Secondary, Alt);
-        replay(&draft, &mut config.keybinds);
+        let ownership = replay(&mut draft, &mut config);
         for _ in 0..2 {
             refresh(&mut draft, &config, Normal);
             assert!(!draft.is_dirty());
             assert_eq!(draft.secondary(), None);
             assert_eq!(edits(&draft, &config.keybinds), Ok(BindingEdits::default()));
         }
-        if action == NEW_PANE {
-            draft = RebindDraft::default();
-            refresh(&mut draft, &config, Normal);
-            assert_eq!(draft.secondary(), None);
-            assert_eq!(edits(&draft, &config.keybinds), Ok(BindingEdits::default()));
-        }
+        draft = RebindDraft::default();
+        refresh_with(&mut draft, &config, Normal, Some(ownership));
+        assert_eq!(draft.secondary(), None);
+        assert_eq!(edits(&draft, &config.keybinds), Ok(BindingEdits::default()));
         draft.toggle_modifier(ModifierField::Secondary, Super);
         draft.toggle_modifier(ModifierField::Secondary, KeyModifier::Shift);
-        replay(&draft, &mut config.keybinds);
+        replay(&mut draft, &mut config);
         refresh(&mut draft, &config, Normal);
         assert!(!draft.is_dirty());
         assert_binding(&config.keybinds, Normal, "Super n", Some(NEW_PANE));
@@ -1188,7 +1320,7 @@ fn preset_rebind_secondary_clear_leaves_independent_new_pane_and_finishes() {
         .get_input_mode_mut(&Normal)
         .insert(key("Super n"), vec![NEW_PANE]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Normal);
+    open_preset(&mut draft, &config, Preset::Default, &[Alt]);
     draft.toggle_modifier(ModifierField::Secondary, Alt);
     refresh(&mut draft, &config, Normal);
     assert!(draft.is_dirty());
@@ -1203,19 +1335,22 @@ fn preset_rebind_secondary_clear_leaves_independent_new_pane_and_finishes() {
         .unwrap()
         .keys_to_unbind
         .contains(&(Normal, key("Alt a"))));
+    // The old chord reappeared after its ownership was lost.
     refresh(&mut draft, &config, Normal);
-    replay(&draft, &mut config.keybinds);
+    let ownership = replay(&mut draft, &mut config);
     for _ in 0..2 {
         refresh(&mut draft, &config, Normal);
         assert!(!draft.is_dirty());
         assert_eq!(draft.secondary(), None);
         assert_eq!(edits(&draft, &config.keybinds), Ok(BindingEdits::default()));
     }
-    assert_secondary(&config.keybinds, Preset::Default, "Alt", None);
+    assert_binding(&config.keybinds, Normal, "Alt n", Some(NEW_PANE));
+    assert_binding(&config.keybinds, Pane, "Alt n", None);
+    assert_binding(&config.keybinds, Normal, "Alt a", None);
     assert_binding(&config.keybinds, Normal, "Super n", Some(NEW_PANE));
 
     let mut reopened = RebindDraft::default();
-    refresh(&mut reopened, &config, Normal);
+    refresh_with(&mut reopened, &config, Normal, Some(ownership));
     assert_eq!(reopened.secondary(), None);
     assert_eq!(
         edits(&reopened, &config.keybinds),
@@ -1223,13 +1358,15 @@ fn preset_rebind_secondary_clear_leaves_independent_new_pane_and_finishes() {
     );
     reopened.toggle_modifier(ModifierField::Secondary, Super);
     reopened.toggle_modifier(ModifierField::Secondary, KeyModifier::Shift);
-    replay(&reopened, &mut config.keybinds);
+    replay(&mut reopened, &mut config);
     assert_binding(&config.keybinds, Normal, "Super n", Some(NEW_PANE));
-    assert_binding(&config.keybinds, Normal, "Super Shift n", Some(NEW_PANE));
+    assert_binding(&config.keybinds, Normal, "Alt n", Some(NEW_PANE));
+    assert_binding(&config.keybinds, Normal, "Super Shift n", None);
+    assert_binding(&config.keybinds, Pane, "Super Shift n", Some(NEW_PANE));
 }
 
 #[test]
-fn preset_rebind_infers_the_moved_secondary_with_a_new_pane_alias() {
+fn preset_rebind_reopens_the_moved_secondary_with_a_new_pane_alias() {
     use KeyModifier::Shift;
 
     let mut config = parsed_preset(Preset::Default, &[Alt]);
@@ -1238,19 +1375,19 @@ fn preset_rebind_infers_the_moved_secondary_with_a_new_pane_alias() {
         .get_input_mode_mut(&Normal)
         .insert(key("Shift n"), vec![NEW_PANE]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Normal);
+    open_preset(&mut draft, &config, Preset::Default, &[Alt]);
     draft.toggle_modifier(ModifierField::Secondary, Alt);
     draft.toggle_modifier(ModifierField::Secondary, Super);
-    replay(&draft, &mut config.keybinds);
+    let ownership = replay(&mut draft, &mut config);
     refresh(&mut draft, &config, Normal);
     assert!(!draft.is_dirty());
     assert_eq!(edits(&draft, &config.keybinds), Ok(BindingEdits::default()));
 
     let mut reopened = RebindDraft::default();
-    refresh(&mut reopened, &config, Normal);
+    refresh_with(&mut reopened, &config, Normal, Some(ownership));
     assert_eq!(reopened.secondary(), Some(&[Super].into()));
     reopened.toggle_modifier(ModifierField::Secondary, Shift);
-    replay(&reopened, &mut config.keybinds);
+    replay(&mut reopened, &mut config);
     assert_secondary(
         &config.keybinds,
         Preset::Default,
@@ -1267,16 +1404,17 @@ fn preset_rebind_repeated_secondary_move_preserves_an_excluded_slot() {
     normal.remove(&key("Alt f"));
     normal.insert(key("Super f"), vec![Action::ToggleFloatingPanes]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Normal);
+    open_preset(&mut draft, &config, Preset::Default, &[Alt]);
     draft.toggle_modifier(ModifierField::Secondary, Alt);
     draft.toggle_modifier(ModifierField::Secondary, Super);
-    replay(&draft, &mut config.keybinds);
-    refresh(&mut draft, &config, Normal);
+    let ownership = replay(&mut draft, &mut config);
+    let mut draft = RebindDraft::default();
+    refresh_with(&mut draft, &config, Normal, Some(ownership));
     refresh(&mut draft, &config, Normal);
     assert!(!draft.is_dirty());
 
     draft.toggle_modifier(ModifierField::Secondary, KeyModifier::Shift);
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     assert_binding(
         &config.keybinds,
         Normal,
@@ -1302,7 +1440,7 @@ fn preset_rebind_repeated_secondary_move_rejects_an_identical_destination() {
         .get_input_mode_mut(&Normal)
         .insert(key("Super f"), vec![Action::ToggleFloatingPanes]);
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Normal);
+    open_preset(&mut draft, &config, Preset::Default, &[Alt]);
     draft.toggle_modifier(ModifierField::Secondary, Alt);
     draft.toggle_modifier(ModifierField::Secondary, Super);
     assert_conflict(
@@ -1313,13 +1451,13 @@ fn preset_rebind_repeated_secondary_move_rejects_an_identical_destination() {
     );
     assert!(draft.is_dirty());
     draft.toggle_modifier(ModifierField::Secondary, Shift);
-    replay(&draft, &mut config.keybinds);
+    let ownership = replay(&mut draft, &mut config);
     refresh(&mut draft, &config, Normal);
     assert!(!draft.is_dirty());
     let mut draft = RebindDraft::default();
-    refresh(&mut draft, &config, Normal);
+    refresh_with(&mut draft, &config, Normal, Some(ownership));
     draft.toggle_modifier(ModifierField::Secondary, Alt);
-    replay(&draft, &mut config.keybinds);
+    replay(&mut draft, &mut config);
     assert_binding(&config.keybinds, Normal, "Alt f", None);
     assert_binding(
         &config.keybinds,

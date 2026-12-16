@@ -23,9 +23,11 @@ fn info(base: InputMode, bindings: &[(InputMode, &str, Vec<Action>)]) -> ModeInf
 
 fn plan(draft: &RebindDraft) -> Result<BindingEdits, Conflict> {
     let bindings = &draft.snapshot.as_ref().unwrap().bindings;
-    draft.plan(|mode, key| {
-        WriteTarget::Unlayered(bindings.get(&(mode, key.clone())).map(Vec::as_slice))
-    })
+    draft
+        .plan(|mode, key| {
+            WriteTarget::Unlayered(bindings.get(&(mode, key.clone())).map(Vec::as_slice))
+        })
+        .map(|plan| plan.edits)
 }
 
 fn to_super(draft: &mut RebindDraft) {
@@ -42,7 +44,10 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
     );
     assert_eq!(
         draft.plan(|_, _| panic!("clean draft needs no authority")),
-        Ok(BindingEdits::default())
+        Ok(RebindPlan {
+            edits: BindingEdits::default(),
+            ownership: None
+        })
     );
     draft.toggle_modifier(ModifierField::Secondary, Alt);
     assert_eq!(
@@ -61,7 +66,14 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
             (Pane, "Alt f", vec![Action::ToggleFloatingPanes]),
         ],
     );
-    draft.refresh(&normal);
+    draft.refresh(
+        &normal,
+        Some(ManagedOwnership::from_preset(
+            Preset::Default,
+            &[Ctrl].into(),
+            &[Alt].into(),
+        )),
+    );
     assert_eq!(draft.primary(), Some(&[Ctrl].into()));
     assert_eq!(draft.secondary(), Some(&[Alt].into()));
     to_super(&mut draft);
@@ -76,34 +88,62 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
         ],
     );
     normal.mode = Pane;
-    draft.refresh(&normal);
+    draft.refresh(
+        &normal,
+        Some(ManagedOwnership::from_preset(
+            Preset::Default,
+            &[Shift].into(),
+            &[Ctrl].into(),
+        )),
+    );
     assert!(draft.is_dirty());
     assert_eq!(draft.primary(), Some(&[Shift].into()));
     assert_eq!(draft.secondary(), Some(&[Super].into()));
 
-    draft.refresh(&info(
-        Normal,
-        &[
-            (Normal, "Super n", vec![NEW_PANE]),
-            (Pane, "Super f", vec![Action::ToggleFloatingPanes]),
-        ],
-    ));
+    draft.refresh(
+        &info(
+            Normal,
+            &[
+                (Normal, "Super n", vec![NEW_PANE]),
+                (Pane, "Super f", vec![Action::ToggleFloatingPanes]),
+            ],
+        ),
+        Some(ManagedOwnership::from_preset(
+            Preset::Default,
+            &Modifiers::new(),
+            &[Super].into(),
+        )),
+    );
     assert_eq!(draft.primary(), None);
     assert_eq!(draft.secondary(), Some(&[Super].into()));
     assert!(!draft.is_dirty());
 
     draft.toggle_modifier(ModifierField::Primary, Shift);
-    draft.refresh(&info(
-        Locked,
-        &[
-            (Locked, "Alt g", vec![switch(Normal)]),
-            (Normal, "Alt g", vec![switch(Locked)]),
-        ],
-    ));
+    draft.refresh(
+        &info(
+            Locked,
+            &[
+                (Locked, "Alt g", vec![switch(Normal)]),
+                (Normal, "Alt g", vec![switch(Locked)]),
+            ],
+        ),
+        Some(ManagedOwnership::from_preset(
+            Preset::UnlockFirst,
+            &[Alt].into(),
+            &Modifiers::new(),
+        )),
+    );
     assert!(!draft.is_dirty());
     assert_eq!(draft.unlock(), Some(&key("Alt g")));
     draft.begin_capture();
-    draft.refresh(&normal);
+    draft.refresh(
+        &normal,
+        Some(ManagedOwnership::from_preset(
+            Preset::Default,
+            &[Shift].into(),
+            &[Ctrl].into(),
+        )),
+    );
     assert!(!draft.is_capturing());
     assert_eq!(draft.secondary(), Some(&[Ctrl].into()));
 }
@@ -111,13 +151,20 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
 #[test]
 fn capture_and_editor_intents_use_exact_modifiers() {
     let mut draft = RebindDraft::default();
-    draft.refresh(&info(
-        Locked,
-        &[
-            (Locked, "Ctrl g", vec![switch(Normal)]),
-            (Normal, "Ctrl g", vec![switch(Locked)]),
-        ],
-    ));
+    draft.refresh(
+        &info(
+            Locked,
+            &[
+                (Locked, "Ctrl g", vec![switch(Normal)]),
+                (Normal, "Ctrl g", vec![switch(Locked)]),
+            ],
+        ),
+        Some(ManagedOwnership::from_preset(
+            Preset::UnlockFirst,
+            &[Ctrl].into(),
+            &Modifiers::new(),
+        )),
+    );
     assert_eq!(draft.key(key("Enter")), Some(Intent::Apply));
     assert_eq!(draft.key(key("Ctrl a")), Some(Intent::Save));
     assert_eq!(draft.key(key("Ctrl c")), Some(Intent::Reset));
@@ -184,9 +231,16 @@ fn canonical_refresh_and_delta_preserve_independent_and_ordered_actions() {
             ],
         )
     };
-    draft.refresh(&fixture("Alt N"));
+    draft.refresh(
+        &fixture("Alt N"),
+        Some(ManagedOwnership::from_preset(
+            Preset::Default,
+            &Modifiers::new(),
+            &[Alt, Shift].into(),
+        )),
+    );
     assert_eq!(draft.secondary(), Some(&[Alt, Shift].into()));
-    draft.refresh(&fixture("Alt Shift n"));
+    draft.refresh(&fixture("Alt Shift n"), None);
     assert!(!draft.is_dirty());
 
     draft.toggle_modifier(ModifierField::Secondary, Alt);
@@ -228,7 +282,14 @@ fn occupied_destinations_require_exact_actions_and_authority() {
             ],
         )
     };
-    draft.refresh(&fixture(vec![Action::ToggleFloatingPanes, Action::NoOp]));
+    draft.refresh(
+        &fixture(vec![Action::ToggleFloatingPanes, Action::NoOp]),
+        Some(ManagedOwnership::from_preset(
+            Preset::Default,
+            &Modifiers::new(),
+            &[Alt].into(),
+        )),
+    );
     to_super(&mut draft);
     assert_eq!(
         plan(&draft),
@@ -241,7 +302,7 @@ fn occupied_destinations_require_exact_actions_and_authority() {
         ))
     );
     assert!(draft.is_dirty());
-    draft.refresh(&fixture(vec![Action::ToggleFloatingPanes]));
+    draft.refresh(&fixture(vec![Action::ToggleFloatingPanes]), None);
     assert_eq!(
         plan(&draft),
         Err(binding_conflict(
@@ -255,16 +316,23 @@ fn occupied_destinations_require_exact_actions_and_authority() {
 #[test]
 fn competing_families_conflict_and_identical_proposals_collapse() {
     let mut draft = RebindDraft::default();
-    draft.refresh(&info(
-        Normal,
-        &[
-            (Locked, "Ctrl G", vec![switch(Normal)]),
-            (Normal, "Ctrl G", vec![switch(Locked)]),
-            (Normal, "Ctrl Shift n", vec![switch(Resize)]),
-            (Normal, "Alt N", vec![NEW_PANE]),
-            (Pane, "Alt Shift f", vec![Action::ToggleFloatingPanes]),
-        ],
-    ));
+    draft.refresh(
+        &info(
+            Normal,
+            &[
+                (Locked, "Ctrl G", vec![switch(Normal)]),
+                (Normal, "Ctrl G", vec![switch(Locked)]),
+                (Normal, "Ctrl Shift n", vec![switch(Resize)]),
+                (Normal, "Alt N", vec![NEW_PANE]),
+                (Pane, "Alt Shift f", vec![Action::ToggleFloatingPanes]),
+            ],
+        ),
+        Some(ManagedOwnership::from_preset(
+            Preset::Default,
+            &[Ctrl, Shift].into(),
+            &[Alt, Shift].into(),
+        )),
+    );
     draft.toggle_modifier(ModifierField::Primary, Ctrl);
     draft.toggle_modifier(ModifierField::Primary, Super);
     to_super(&mut draft);
@@ -280,8 +348,7 @@ fn competing_families_conflict_and_identical_proposals_collapse() {
     );
 
     let bindings = BTreeMap::new();
-    let independent = BTreeSet::new();
-    let mut changes = Changes::new(&bindings, &independent);
+    let mut changes = Changes::new(&bindings);
     for chord in ["Super N", "Super Shift n"] {
         changes
             .move_binding(Normal, None, Some(canonical(key(chord))), NEW_PANE)
@@ -299,13 +366,20 @@ fn competing_families_conflict_and_identical_proposals_collapse() {
 #[test]
 fn unknown_masked_and_mismatching_targets_reject_the_whole_delta() {
     let mut draft = RebindDraft::default();
-    draft.refresh(&info(
-        Normal,
-        &[
-            (Normal, "Alt n", vec![NEW_PANE]),
-            (Pane, "Alt f", vec![Action::ToggleFloatingPanes]),
-        ],
-    ));
+    draft.refresh(
+        &info(
+            Normal,
+            &[
+                (Normal, "Alt n", vec![NEW_PANE]),
+                (Pane, "Alt f", vec![Action::ToggleFloatingPanes]),
+            ],
+        ),
+        Some(ManagedOwnership::from_preset(
+            Preset::Default,
+            &Modifiers::new(),
+            &[Alt].into(),
+        )),
+    );
     to_super(&mut draft);
     let runtime = [Action::TogglePaneFrames];
     for (chord, target, reason) in [
@@ -365,13 +439,23 @@ fn unknown_masked_and_mismatching_targets_reject_the_whole_delta() {
 #[test]
 fn partial_modified_exit_cannot_be_removed_as_a_toggle() {
     let mut draft = RebindDraft::default();
-    draft.refresh(&info(
-        Locked,
-        &[
-            (Locked, "Alt Enter", vec![switch(Normal)]),
-            (Normal, "Alt Enter", vec![switch(Locked)]),
-        ],
-    ));
+    draft.refresh(
+        &info(
+            Locked,
+            &[
+                (Locked, "Alt Enter", vec![switch(Normal)]),
+                (Normal, "Alt Enter", vec![switch(Locked)]),
+            ],
+        ),
+        Some(ManagedOwnership {
+            base: Locked,
+            primary: FamilyOwnership::Selected {
+                leader: Some(key("Alt Enter")),
+                slots: [(Locked, ManagedKey::Leader), (Normal, ManagedKey::Leader)].into(),
+            },
+            secondary: FamilyOwnership::Unknown,
+        }),
+    );
     draft.begin_capture();
     assert_eq!(draft.key(key("F12")), Some(Intent::Captured));
     assert_eq!(
