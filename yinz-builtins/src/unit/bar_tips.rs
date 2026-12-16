@@ -227,12 +227,12 @@ fn cache_checks_output_visits_after_inserting_quicknav() {
 
 #[test]
 fn cache_checks_encoded_write_bytes_after_increment() {
-    let overhead = r#"{"yinz_version":"test","cached_data":{"":1,"quicknav":21}}"#.len();
-    for len in [4_194_292, 4_194_293] {
+    let overhead = r#"{"yinz_version":"test","cached_data":{"":1,"quicknav":10}}"#.len();
+    for len in [4_194_284, 4_194_285] {
         let name = "x".repeat(len - overhead);
         let source =
-            json!({"yinz_version":"test","cached_data":{(&name):1,"quicknav":20}}).to_string();
-        let counts = (len == 4_194_292).then(|| json!({(&name):1,"quicknav":21}));
+            json!({"yinz_version":"test","cached_data":{(&name):1,"quicknav":9}}).to_string();
+        let counts = (len == 4_194_284).then(|| json!({(&name):1,"quicknav":10}));
         cache_case(Some(source.as_bytes()), None, QUICKNAV, counts, None);
     }
 }

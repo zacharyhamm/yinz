@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
+use yinz_plugin_sdk::Actor;
 use yinz_steel::Runtime;
 use yinz_types::data::ModeInfo;
 
@@ -27,7 +28,10 @@ fn tips(cache: Option<String>) -> (Runtime, Arc<Mutex<Host>>) {
     ]);
     if let Some(cache) = cache {
         replies.insert("FsMetadata".into(), json!({}));
-        replies.insert("FsRead".into(), json!(cache.as_bytes()));
+        replies.insert(
+            "FsRead".into(),
+            yinz_steel::binary::encode(cache.as_bytes()).unwrap(),
+        );
     }
     plugin_with_source(
         "status-bar",
@@ -320,29 +324,6 @@ fn rust_tip_forms_match_steel() {
 
 #[test]
 fn rust_tip_cache_matches_steel_bridge_fallback() {
-    use yinz_builtins::bar_tips::cached_tip;
-    use yinz_plugin_sdk::{
-        testing::{parent, Harness},
-        types::data::FileMetadata,
-        Actor, Event, Host as SdkHost, Plugin, PluginCommand, TypedReply,
-    };
-
-    #[derive(Default)]
-    struct Tip {
-        expected_candidates: Option<usize>,
-        selected: String,
-    }
-    impl Plugin for Tip {
-        fn update(&mut self, _: Event, host: &mut SdkHost<'_>) -> bool {
-            self.selected = cached_tip(host, |len| {
-                assert_eq!(self.expected_candidates.take(), Some(len));
-                // The lexical first name is an extra entry, so rejection must change the result.
-                0
-            });
-            false
-        }
-    }
-
     let counts = |extra, quicknav| {
         let mut counts: serde_json::Map<_, _> = (0..extra)
             .map(|i| (format!("extra{i:05}"), json!(1)))
@@ -358,85 +339,151 @@ fn rust_tip_cache_matches_steel_bridge_fallback() {
         "]".repeat(64)
     );
     let expected = json!({"yinz_version":"test","cached_data":counts(49_996, 21)});
-    let path = "/tmp/status-bar-tips.cache";
+    let actor = Actor {
+        id: 1,
+        generation: None,
+    };
 
     for (source, updated, expected_candidates) in [
         (exact.to_string(), Some(expected), None),
         (over.to_string(), None, Some(50_002)),
         (deep, None, None),
     ] {
-        assert!(source.len() < 8 * 1024 * 1024);
-        let (mut runtime, host) = tips(Some(source.clone()));
-        let selected = runtime.invoke("bar-cached-tip", vec![]).unwrap();
-        assert_eq!(selected, "quicknav");
-        assert_eq!(written(&host), updated);
-        let metadata = PluginCommand::FsMetadata {
-            path: path.into(),
-            follow_symlinks: false,
-        };
-        let read = PluginCommand::FsRead {
-            path: path.into(),
-            max_bytes: None,
-            offset: None,
-        };
-        let commands = &host.lock().unwrap().commands;
-        assert_eq!(commands.len(), if updated.is_some() { 4 } else { 3 });
-        for (command, expected) in
-            commands
-                .iter()
-                .zip([&metadata, &read, &PluginCommand::GetYinzVersion])
-        {
-            assert_eq!(
-                &yinz_steel::binary::decode_command(command.clone()).unwrap(),
-                expected
-            );
-        }
+        compare_tip_cache_load(&actor, source, updated, expected_candidates);
+    }
+}
 
-        let mut harness = Harness::start(
-            Tip {
-                expected_candidates,
-                ..Default::default()
-            },
-            parent(),
+#[test]
+fn rust_tip_cache_matches_client_id_write_limit() {
+    check_scoped_write_limit(None, 4_194_284);
+}
+
+#[test]
+fn rust_tip_cache_matches_attachment_write_limit() {
+    check_scoped_write_limit(Some("12345678-1234-1234-1234-123456789abc"), 4_194_281);
+}
+
+fn check_scoped_write_limit(generation: Option<&str>, limit: usize) {
+    let actor = Actor {
+        id: 1,
+        generation: generation.map(str::to_owned),
+    };
+    let overhead = r#"{"yinz_version":"test","cached_data":{"":1,"quicknav":21}}"#.len();
+    for len in [limit, limit + 1] {
+        let name = "x".repeat(len - overhead);
+        let source =
+            json!({"yinz_version":"test","cached_data":{(&name):1,"quicknav":20}}).to_string();
+        assert_eq!(source.len(), len);
+        let updated = (len == limit)
+            .then(|| json!({"yinz_version":"test","cached_data":{(&name):1,"quicknav":21}}));
+        compare_tip_cache_load(&actor, source, updated, None);
+    }
+}
+
+fn compare_tip_cache_load(
+    actor: &Actor,
+    source: String,
+    updated: Option<Value>,
+    expected_candidates: Option<usize>,
+) {
+    use yinz_builtins::bar_tips::cached_tip;
+    use yinz_plugin_sdk::{
+        testing::{parent, Harness},
+        types::data::FileMetadata,
+        Host as SdkHost, Plugin, PluginCommand, TypedReply,
+    };
+
+    #[derive(Default)]
+    struct Tip {
+        expected_candidates: Option<usize>,
+        selected: String,
+    }
+    impl Plugin for Tip {
+        fn load(&mut self, _: BTreeMap<String, String>, host: &mut SdkHost<'_>) {
+            self.selected = cached_tip(host, |len| {
+                assert_eq!(self.expected_candidates.take(), Some(len));
+                // The lexical first name is an extra entry, so rejection must change the result.
+                0
+            });
+        }
+    }
+
+    let path = "/tmp/status-bar-tips.cache";
+    assert!(source.len() < 8 * 1024 * 1024);
+    let (mut runtime, host) = tips(Some(source.clone()));
+    runtime
+        .eval(
+            r#"
+        (define selected-tip #f)
+        (define (load configuration) (set! selected-tip (bar-cached-tip)))
+    "#,
         )
         .unwrap();
-        let file = FileMetadata {
-            is_file: true,
-            len: source.len() as u64,
-            ..Default::default()
-        };
-        harness
-            .expect(metadata, TypedReply::FsMetadata(Some(file)))
-            .unwrap();
-        harness
-            .expect(read, TypedReply::FsRead(source.into_bytes()))
-            .unwrap();
-        harness
-            .expect(
-                PluginCommand::GetYinzVersion,
-                TypedReply::String("test".into()),
-            )
-            .unwrap();
-        if let Some(updated) = updated {
-            let expected = PluginCommand::FsWrite {
-                path: path.into(),
-                contents: serde_json::to_vec(&updated).unwrap(),
-                append: false,
-                create_dirs: false,
-            };
-            harness.expect(expected, TypedReply::Boolean(true)).unwrap();
-        }
-        harness
-            .update(
-                Actor {
-                    id: 1,
-                    generation: None,
-                },
-                Event::InputReceived,
-            )
-            .unwrap();
-        harness.verify().unwrap();
-        assert!(harness.plugin().expected_candidates.is_none());
-        assert_eq!(selected, harness.plugin().selected);
+    runtime
+        .invoke("yinz-async-enter", vec![actor.clone().into_sdk()])
+        .unwrap();
+    runtime.load(json!({})).unwrap();
+    let selected = runtime.value("selected-tip").unwrap();
+    assert_eq!(selected, "quicknav");
+    assert_eq!(written(&host), updated);
+    let metadata = PluginCommand::FsMetadata {
+        path: path.into(),
+        follow_symlinks: false,
+    };
+    let read = PluginCommand::FsRead {
+        path: path.into(),
+        max_bytes: None,
+        offset: None,
+    };
+    let commands = &host.lock().unwrap().commands;
+    assert_eq!(commands.len(), if updated.is_some() { 4 } else { 3 });
+    for (command, expected) in
+        commands
+            .iter()
+            .zip([&metadata, &read, &PluginCommand::GetYinzVersion])
+    {
+        assert_eq!(
+            &yinz_steel::binary::decode_command(command.clone()).unwrap(),
+            expected
+        );
     }
+
+    let mut harness = Harness::start(
+        Tip {
+            expected_candidates,
+            ..Default::default()
+        },
+        parent(),
+    )
+    .unwrap();
+    let file = FileMetadata {
+        is_file: true,
+        len: source.len() as u64,
+        ..Default::default()
+    };
+    harness
+        .expect(metadata, TypedReply::FsMetadata(Some(file)))
+        .unwrap();
+    harness
+        .expect(read, TypedReply::FsRead(source.into_bytes()))
+        .unwrap();
+    harness
+        .expect(
+            PluginCommand::GetYinzVersion,
+            TypedReply::String("test".into()),
+        )
+        .unwrap();
+    if let Some(updated) = updated {
+        let expected = PluginCommand::FsWrite {
+            path: path.into(),
+            contents: serde_json::to_vec(&updated).unwrap(),
+            append: false,
+            create_dirs: false,
+        };
+        harness.expect(expected, TypedReply::Boolean(true)).unwrap();
+    }
+    harness.load(actor.clone(), BTreeMap::new(), false).unwrap();
+    harness.verify().unwrap();
+    assert!(harness.plugin().expected_candidates.is_none());
+    assert_eq!(selected, harness.plugin().selected);
 }

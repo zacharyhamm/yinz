@@ -32,11 +32,12 @@ const TIP_NAMES: [&str; 10] = [
 ];
 const CACHE_PATH: &str = "/tmp/status-bar-tips.cache";
 const MAX_COUNT: f64 = 9_007_199_254_740_991.0;
-// These limits preserve the legacy Steel JSON and bare FsWrite bridge behavior.
+// Match the Steel bridge limits used by the status bar's load hook.
 const INPUT_VISITS: usize = 4 * 1024 * 1024;
 const INPUT_DEPTH: usize = 64;
 const JSON_OUTPUT_VISITS: usize = 100_000;
-const WRITE_BYTES: usize = INPUT_VISITS - 12;
+// FsWrite costs 12 fixed visits, and a scoped client adds eight.
+const SCOPED_WRITE_VISITS: usize = 12 + 8;
 
 fn visit_input(value: &Value, depth: usize, remaining: &mut usize) -> Option<()> {
     if depth > INPUT_DEPTH {
@@ -152,7 +153,8 @@ fn update_cache(host: &mut Host<'_>, choose: impl FnOnce(usize) -> usize) -> Res
     }
     let contents = serde_json::to_vec(&json!({"yinz_version": version, "cached_data": counts}))
         .context("encode tip cache")?;
-    if contents.len() > WRITE_BYTES {
+    let write_visits = SCOPED_WRITE_VISITS + 3 * usize::from(host.actor().generation.is_some());
+    if contents.len() > INPUT_VISITS - write_visits {
         bail!("tip cache exceeds FsWrite byte-list limit");
     }
     host.command(PluginCommand::FsWrite {
