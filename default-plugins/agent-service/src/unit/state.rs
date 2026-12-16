@@ -483,6 +483,70 @@ fn bootstrap_seeds_missing_lookup_data_and_distinguishes_an_empty_view() {
 }
 
 #[test]
+fn bootstrap_lookup_facts_survive_duplicate_layouts() {
+    let db = backend();
+    let mut terminal = pane(TERM, "shell", Some("/bin/bash"));
+    terminal.process.cwd = Some("/shell".into());
+    for delayed in [false, true] {
+        let mut state = state();
+        subscribe(&mut state);
+        let tabs = vec![tab(0, FIRST, true)];
+        if delayed {
+            let mut live = terminal.clone();
+            live.process.terminal_command = None;
+            state
+                .session_update(
+                    Some(session("A", report([(0, vec![live])]), tabs.clone())),
+                    None,
+                    &db,
+                )
+                .1
+                .unwrap();
+        }
+        state
+            .bootstrap(
+                Some(session("A", report([(0, vec![terminal.clone()])]), tabs)),
+                BTreeMap::from([(
+                    TERM,
+                    BootstrapLookup {
+                        command: Some(vec!["codex".into(), "resume".into()]),
+                        cwd: Some("/live-checkout".into()),
+                    },
+                )]),
+                &db,
+            )
+            .1
+            .unwrap();
+        let initial = payload(&publish(&mut state), AGENT_SNAPSHOT);
+        assert_eq!(initial["panes"][0]["command"], "codex resume");
+        assert_eq!(initial["panes"][0]["detected"], "codex");
+        assert_eq!(
+            initial["panes"][0]["cwd"],
+            if delayed { "/shell" } else { "/live-checkout" }
+        );
+        let effects = settle(&mut state, vec![terminal.clone()]);
+        let messages = publish(&mut state);
+        assert!(effects.panes.is_empty(), "{effects:?}");
+        assert!(messages.is_empty(), "{messages:?}");
+
+        let mut updated = terminal.clone();
+        updated.process.cwd = Some("/confirmed".into());
+        settle(&mut state, vec![updated.clone()]);
+        assert_eq!(
+            payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
+            "/confirmed"
+        );
+        updated.process.terminal_command = Some("/bin/sh".into());
+        assert!(settle(&mut state, vec![updated])
+            .panes
+            .contains(&(TERM, PaneChange::Replaced)));
+        let snapshot = payload(&publish(&mut state), AGENT_SNAPSHOT);
+        assert_eq!(snapshot["panes"][0]["command"], "/bin/sh");
+        assert!(snapshot["panes"][0]["detected"].is_null());
+    }
+}
+
+#[test]
 fn held_to_running_replacement_rejects_late_same_id_bootstrap_facts() {
     let db = backend();
     let mut state = state();

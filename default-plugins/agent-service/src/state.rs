@@ -68,10 +68,10 @@ impl Checkout {
             self.bootstrap = None;
             self.hook = None;
         }
-        if let Some(cwd) = cwd {
-            if self.screen.as_ref() != Some(&cwd) {
-                self.screen_deferred = replaced;
-            }
+        if let Some(cwd) = cwd
+            && self.screen.as_ref() != Some(&cwd)
+        {
+            self.screen_deferred = replaced;
             self.screen = Some(cwd);
             self.bootstrap = None;
         }
@@ -204,18 +204,19 @@ impl State {
                 if self.bootstrap_blocked.contains(&id.get()) {
                     continue;
                 }
-                let cleared = self.commands.contains_key(&id.get());
+                let observed = self.commands.contains_key(&id.get());
                 let Some(pane) = self.pane_mut(id.get()) else {
                     continue;
                 };
                 let previous = pane.clone();
                 let lookup = lookups.remove(&id).unwrap_or_default();
-                if !cleared && pane.command.is_none() {
-                    pane.command = lookup
+                let mut command = None;
+                if !observed && pane.command.is_none() {
+                    command = lookup
                         .command
                         .filter(|argv| !argv.is_empty())
-                        .map(|argv| argv.join(" "))
-                        .or(fallback.process.terminal_command);
+                        .map(|argv| argv.join(" "));
+                    pane.command = command.clone().or(fallback.process.terminal_command);
                 }
                 let cwd = if pane.cwd.is_none() && pane.host == fallback.process.host {
                     lookup.cwd.or(fallback.process.cwd).map(normalized)
@@ -227,6 +228,9 @@ impl State {
                 }
                 if let Some(change) = location_change(pane, Some(&previous)) {
                     effects.panes.push((id, change));
+                }
+                if command.is_some() {
+                    self.commands.insert(id.get(), command);
                 }
                 if cwd.is_some() {
                     self.checkouts.entry(id.get()).or_default().bootstrap = cwd;
@@ -444,7 +448,9 @@ impl State {
                 && let Some(lookup) = lookups.remove(&TerminalId::new(id))
             {
                 if let Some(argv) = lookup.command.filter(|argv| !argv.is_empty()) {
-                    pane.command = Some(argv.join(" "));
+                    self.commands
+                        .entry(id)
+                        .or_insert_with(|| Some(argv.join(" ")));
                 }
                 if let Some(cwd) = lookup.cwd {
                     checkout.bootstrap = Some(normalized(cwd));

@@ -261,7 +261,7 @@ fn matching_answer_clears_waiting_while_the_terminal_is_hidden() {
 }
 
 #[test]
-fn screen_checkout_recovers_after_hook_session_end() {
+fn checkout_recovers_on_hook_session_end() {
     for (pty_update, newer_pty) in [(false, false), (true, false), (true, true)] {
         let mut state = state();
         let mut terminal = pane(TERM, "shell", Some("claude"));
@@ -299,11 +299,10 @@ fn screen_checkout_recovers_after_hook_session_end() {
             );
             terminal.process.cwd = Some("/newer".into());
         }
-        state.observe_event(hook(
+        let effects = state.observe_event(hook(
             json!({"hook_event_name": "SessionEnd", "session_id": "one"}),
         ));
         let cwd = terminal.process.cwd.as_deref().unwrap();
-        let effects = settle(&mut state, vec![terminal.clone()]);
         if newer_pty {
             assert!(effects.panes.is_empty());
         } else {

@@ -1,4 +1,4 @@
-use crate::state::{activity_candidate, location_change, normalized};
+use crate::state::{activity_candidate, location_change, normalized, Checkout};
 use crate::{Effects, PaneChange, State};
 use agent_proto::{
     agents::{self, AgentPane, AgentStatus, HookFeed, HookPhase, Sample},
@@ -178,6 +178,10 @@ impl State {
         if session_end {
             if matching_feed.is_some() {
                 self.clear_feed(id);
+                let cwd = self.checkouts.get(&id).and_then(Checkout::current);
+                if let Some(pane) = self.pane_mut(id) {
+                    update_pane_cwd(pane, cwd, effects);
+                }
             }
             return;
         }
