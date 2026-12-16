@@ -285,11 +285,7 @@ fn apply_layout(env: &mut PluginEnv, layout: Layout) -> Result<TypedReply> {
             })
             .collect();
         env.senders
-            .send_to_plugin(crate::PluginInstruction::Update(vec![(
-                None,
-                Some(env.client_id),
-                yinz_types::data::Event::InputReceived,
-            )]))
+            .send_to_plugin(crate::PluginInstruction::LayoutImportInput(env.client_id))
             .context("notify plugins of layout import input")?;
         env.senders
             .send_to_screen(yinz_bus::screen::ScreenInstruction::OpenInitialTabs {

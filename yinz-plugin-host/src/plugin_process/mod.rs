@@ -30,6 +30,13 @@ use crate::yinz_exports::{
 };
 use crate::PluginInstruction;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EventAdmission {
+    Standard,
+    DetachedKeybinds,
+    LayoutImport,
+}
+
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_generation() -> Result<u64> {
@@ -876,13 +883,13 @@ impl PluginProcess {
     }
 
     pub fn update(&mut self, event: &Event) -> Result<bool> {
-        self.update_with_keybinds_admission(event, false)
+        self.update_with_admission(event, EventAdmission::Standard)
     }
 
-    pub(crate) fn update_with_keybinds_admission(
+    pub(crate) fn update_with_admission(
         &mut self,
         event: &Event,
-        detached_keybinds: bool,
+        admission: EventAdmission,
     ) -> Result<bool> {
         #[cfg(test)]
         if matches!(event, Event::BeforeClose) {
@@ -904,8 +911,10 @@ impl PluginProcess {
             vec![]
         };
         let initial_keybinds = matches!(event, Event::InitialKeybinds(_));
+        let detached_keybinds = admission == EventAdmission::DetachedKeybinds;
         let requires_attachment = (initial_keybinds && !detached_keybinds)
-            || matches!(event, Event::InputReceived | Event::ModeUpdate(_))
+            || (matches!(event, Event::InputReceived) && admission != EventAdmission::LayoutImport)
+            || matches!(event, Event::ModeUpdate(_))
             || (self.env().builtin_sdk && matches!(event, Event::Key(_) | Event::Mouse(_)));
         let event = crate::event::event_to_json(event)?;
         self.call_for_redraw(|runtime| {

@@ -494,10 +494,10 @@ fn plugin_import_returns_tab_ids_in_layout_order() {
         };
         host.join().unwrap();
         let events: Vec<_> = plugin_rx.try_iter().map(|(op, _)| op).collect();
-        assert!(
-            matches!(events.as_slice(), [PluginInstruction::Update(updates)]
-            if matches!(updates.as_slice(), [(None, Some(id), yinz_types::data::Event::InputReceived)] if *id == client))
-        );
+        assert!(matches!(
+            events.as_slice(),
+            [PluginInstruction::LayoutImportInput(actor)] if *actor == client
+        ));
         assert_eq!(
             crate::response::granted(
                 &if use_layout_info {

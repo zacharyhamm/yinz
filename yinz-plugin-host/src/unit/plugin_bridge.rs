@@ -39,11 +39,15 @@ fn cached_plugin_events_keep_generation_and_origin_across_attachment_and_reload(
         vec![(first, Event::Visible(true))]
     );
     assert_eq!(
-        EventOrPipeMessage::Event(None, Event::InputReceived)
+        EventOrPipeMessage::Event(None, Event::InputReceived, EventAdmission::Standard)
             .client_for_replay(second, None, false),
         Some(second)
     );
-    let targeted = EventOrPipeMessage::Event(Some(first), Event::CellPixelSizeChanged(None));
+    let targeted = EventOrPipeMessage::Event(
+        Some(first),
+        Event::CellPixelSizeChanged(None),
+        EventAdmission::Standard,
+    );
     assert_eq!(targeted.client_for_replay(second, None, true), Some(first));
     assert_eq!(targeted.client_for_replay(first, None, false), Some(first));
     assert_eq!(targeted.client_for_replay(second, None, false), None);

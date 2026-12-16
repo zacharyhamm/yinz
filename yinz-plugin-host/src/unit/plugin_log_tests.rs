@@ -1044,7 +1044,7 @@ fn steel_output_limit_stops_batch() {
                     (
                         client,
                         Event::Timer(yinz_types::units::FractionalSeconds::new(0.0)),
-                        false
+                        crate::plugin_process::EventAdmission::Standard
                     );
                     3
                 ],

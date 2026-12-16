@@ -11999,6 +11999,133 @@ fn v1_web_capability_publication_delivery_and_pending() {
 }
 
 #[test]
+fn detached_layout_import_delivers_input_to_shared_subscriber() {
+    for cached in [false, true] {
+        let mut test = TestBridge::new();
+        test.witness().watch(&[Cmd::GetPluginIds]);
+        let id = PluginId::new(1);
+        let owner = ClientId::for_attachment(
+            1,
+            yinz_types::render_negotiation::AttachmentGeneration([1; 16]),
+        );
+        test.connect(&[owner]);
+        let session = test.bridge.senders.session.clone();
+        session.register_attachment(owner);
+        let mut context = test.attachment_context(
+            id.get(),
+            owner,
+            r#"
+        (define (load _) (yinz-command (hash "Subscribe" '("CustomMessage" "InputReceived"))))
+        (define (update event)
+          (if (equal? event "InputReceived")
+            (yinz-command "GetPluginIds")
+            (let ((tabs (yinz-command (hash "NewTabsWithLayout"
+                         "layout { tab name=\"first\" { pane; }; tab name=\"second\" { pane; }; }"))))
+              (unless (equal? tabs '(27 12)) (error "layout import did not return both tabs"))))
+          #f)
+            "#,
+        );
+        context
+            .plugin_config
+            .initial_userspace_configuration
+            .insert("shared", "true");
+        test.load(context).unwrap();
+        test.bridge.shared_plugin_ids.insert(id);
+        let running = test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(id, Some(owner))
+            .unwrap();
+        running.lock().unwrap().env_mut().set_permissions(
+            [
+                PermissionType::ChangeApplicationState,
+                PermissionType::ReadApplicationState,
+            ]
+            .into(),
+        );
+
+        let (shutdown, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let terminal_input = vec![(None, Some(owner), Event::InputReceived)];
+        test.bridge
+            .update_plugins(terminal_input.clone(), shutdown.clone())
+            .unwrap();
+        test.settle(id);
+        assert_eq!(test.owner().snapshot().checked.len(), 1);
+
+        let release = test.hold_executor(id);
+        test.bridge
+            .update_plugins(terminal_input, shutdown.clone())
+            .unwrap();
+        session.retire_attachment(owner);
+        test.bridge.remove_client(owner);
+        release.send(()).unwrap();
+        test.settle(id);
+        assert!(!session.owns_attachment(owner));
+        assert_eq!(test.owner().snapshot().checked.len(), 1);
+
+        test.bridge
+            .update_plugins(
+                vec![(
+                    Some(id),
+                    Some(owner),
+                    Event::CustomMessage("import".into(), String::new()),
+                )],
+                shutdown.clone(),
+            )
+            .unwrap();
+        let screen = test.receiver::<ScreenInstruction>();
+        let deadline = Instant::now() + rv::default_timeout();
+        loop {
+            let (instruction, _) = screen
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if let ScreenInstruction::OpenInitialTabs {
+                tabs, client_id, ..
+            } = instruction
+            {
+                assert_eq!(client_id, owner);
+                assert_eq!(tabs.len(), 2);
+                for (mut tab, id) in tabs.into_iter().zip([27, 12]) {
+                    tab.completion
+                        .as_mut()
+                        .unwrap()
+                        .set_affected_tab_id(TabId::new(id));
+                }
+                break;
+            }
+        }
+        test.settle(id);
+        assert!(!running.lock().unwrap().is_unavailable());
+        if cached {
+            test.bridge.cache_plugin_events(id);
+        }
+        let instructions = test.receiver::<PluginInstruction>();
+        let actors: Vec<_> = instructions
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                PluginInstruction::LayoutImportInput(actor) => Some(actor),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actors, [owner]);
+        test.bridge
+            .layout_import_input(owner, shutdown.clone())
+            .unwrap();
+        if cached {
+            test.bridge
+                .apply_cached_events(vec![id], true, shutdown)
+                .unwrap();
+        }
+        test.settle(id);
+        let report = test.owner().snapshot();
+        assert_eq!(report.checked.len(), 2, "cached={cached}: {report:?}");
+        assert_eq!(report.checked[1].origin.site().actor, owner);
+    }
+}
+
+#[test]
 fn live_cached_claim_order() {
     for cached in [false, true] {
         let mut test = TestBridge::new();
@@ -12613,7 +12740,7 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
         .execute_for_plugin(id, move |senders, _, _| {
             let mut plugin = selected.lock().unwrap();
             let message = EventOrPipeMessage::InitialKeybinds(peer, generation, false);
-            let (event, detached) = message.keybinds_event(plugin.env()).unwrap();
+            let (event, admission) = message.keybinds_event(plugin.env()).unwrap();
             assert_eq!(
                 event,
                 Event::InitialKeybinds(keybinds_binding('b').to_keybinds_vec())
@@ -12623,7 +12750,7 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
                 id,
                 &[owner],
                 &mut plugin,
-                &[(peer, event, detached)],
+                &[(peer, event, admission)],
                 &mut vec![],
                 senders.clone(),
             );

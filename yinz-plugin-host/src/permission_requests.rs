@@ -1,5 +1,6 @@
 use super::*;
 use crate::plugin_map::PermissionInstance;
+use crate::plugin_process::EventAdmission;
 
 #[cfg(test)]
 thread_local! {
@@ -340,7 +341,11 @@ impl PluginBridge {
                         plugin_id,
                         &clients,
                         &mut runtime,
-                        &[(client, Event::PermissionRequestResult(status), false)],
+                        &[(
+                            client,
+                            Event::PermissionRequestResult(status),
+                            EventAdmission::Standard,
+                        )],
                         &mut assets,
                         senders.clone(),
                     );

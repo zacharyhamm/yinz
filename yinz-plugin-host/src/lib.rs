@@ -446,6 +446,9 @@ pub fn plugin_thread_main(
                 }
                 plugin_bridge.update_plugins(updates, shutdown_send.clone())?;
             },
+            PluginInstruction::LayoutImportInput(client) => {
+                plugin_bridge.layout_import_input(client, shutdown_send.clone())?;
+            },
             PluginInstruction::RecordClipboard(entry) => {
                 clipboard_writer
                     .send(clipboard_history::Message::Record(entry))

@@ -1,4 +1,4 @@
-use crate::plugin_process::PluginProcess;
+use crate::plugin_process::{EventAdmission, PluginProcess};
 use crate::{PaneId, PluginId};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -1613,13 +1613,12 @@ impl RunningPlugin {
         self.runtime.update(event)
     }
 
-    pub(crate) fn update_with_keybinds_admission(
+    pub(crate) fn update_with_admission(
         &mut self,
         event: &Event,
-        detached_keybinds: bool,
+        admission: EventAdmission,
     ) -> Result<bool> {
-        self.runtime
-            .update_with_keybinds_admission(event, detached_keybinds)
+        self.runtime.update_with_admission(event, admission)
     }
 
     /// Call the plugin's `pipe` entrypoint, returning whether it asked to be re-rendered.

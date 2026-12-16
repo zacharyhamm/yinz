@@ -158,6 +158,8 @@ pub enum PluginInstruction {
         client_id: ClientId,
     },
     Update(Vec<(Option<PluginId>, Option<ClientId>, Event)>), // Focused plugin / broadcast, client_id, event data
+    /// Publish InputReceived for a host layout import, including while its actor is detached.
+    LayoutImportInput(ClientId),
     InputBarrier(PluginId, NotificationEnd),
     /// Drain preceding guest/worker/clipboard writes and pause later execution.
     QuiesceForUpdate {
