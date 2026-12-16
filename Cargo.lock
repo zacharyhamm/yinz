@@ -4484,6 +4484,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "project-store"
+version = "0.1.2-alpha.41"
+dependencies = [
+ "agent-proto",
+ "project-data",
+ "yinz-plugin-sdk",
+]
+
+[[package]]
 name = "prost"
 version = "0.12.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

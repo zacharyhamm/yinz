@@ -1133,3 +1133,30 @@ fn plugin_schema_is_opt_in_and_validator_is_dev_only() {
     assert!(tree.lines().any(|l| l.starts_with("schemars ")));
     assert!(!tree.lines().any(|l| l.starts_with("jsonschema ")));
 }
+
+#[test]
+fn project_store_dependency_boundaries() {
+    let sh = Shell::new().unwrap();
+    let _dir = sh.push_dir(crate::project_root());
+    let cargo = crate::cargo().unwrap();
+    let edges = "normal,build";
+    let root = "project-store";
+    let tree = dependency_tree_command(&sh, &cargo, root, edges)
+        .read()
+        .unwrap();
+    validate_resolved_graph(root, &tree, edges, ENGINES).unwrap();
+    validate_resolved_graph(
+        root,
+        &tree,
+        edges,
+        &["yinz-storage", "rusqlite", "libsqlite3-sys"],
+    )
+    .unwrap();
+
+    let root = "yinz";
+    let tree = dependency_tree_command(&sh, &cargo, root, edges)
+        .arg("--all-features")
+        .read()
+        .unwrap();
+    validate_resolved_graph(root, &tree, edges, &["project-store"]).unwrap();
+}

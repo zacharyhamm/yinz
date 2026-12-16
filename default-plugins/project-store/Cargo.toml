@@ -1,0 +1,18 @@
+[package]
+name = "project-store"
+description = "Typed SDK operations for the project registry and agent archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agent-proto = { path = "../agent-proto" }
+project-data = { path = "../project-data" }
+yinz-plugin-sdk = { path = "../../yinz-plugin-sdk" }
+
+[dev-dependencies]
+project-data = { path = "../project-data", features = ["test-support"] }
+yinz-plugin-sdk = { path = "../../yinz-plugin-sdk", features = ["test-support"] }

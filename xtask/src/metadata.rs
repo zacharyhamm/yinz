@@ -184,6 +184,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         "yinz-steel-builtins",
         &[
             "yinz-builtins",
+            "yinz-plugin-sdk",
             "yinz-runtime",
             "yinz-types",
             "yinz-config",
@@ -453,6 +454,10 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         ],
     ),
     ("project-data", &["yinz-tile", "yinz-storage"]),
+    (
+        "project-store",
+        &["agent-proto", "project-data", "yinz-plugin-sdk"],
+    ),
 ];
 
 /// Edges `LIBRARY_DEPENDENCIES` allows only as dev-dependencies. The screen's tests drive it with parsed CLI actions and the pty's tests
@@ -470,6 +475,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// Plugin host tests wrap failure toasts with the screen’s notification renderer.
 const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-builtins", &["project-data", "yinz-test-support"]),
+    ("yinz-steel-builtins", &["yinz-plugin-sdk"]),
     ("yinz-plugin-host", &["yinz-panes"]),
     ("yinz-routing", &["yinz-runtime"]),
     ("yinz-muse", &["yinz-test-support"]),
@@ -540,6 +546,7 @@ const TEST_ONLY_FEATURES: &[&str] = &["test-support"];
 /// `yinz-config` provides the manifest validator to consumers without pulling in an engine.
 /// `yinz-plugin-protocol` provides command decoding and byte positions to runners and SDKs.
 const ENGINE_FREE: &[&str] = &[
+    "project-store",
     "yinz-plugin-authoring",
     "yinz-config",
     "yinz-plugin-protocol",
