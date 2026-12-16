@@ -139,6 +139,35 @@ fn static_assets_track_edits_and_survive_exchange() {
 }
 
 #[test]
+fn retained_web_denial_does_not_depend_on_file_permissions() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("plugins/builtins");
+    fs::create_dir_all(root.join("site")).unwrap();
+    fs::write(root.join("site/custom.json"), "").unwrap();
+    let pin = pin_session_generation(data.path()).unwrap();
+    let retained = {
+        let mut state = pin._generation.as_ref().unwrap().state.lock().unwrap();
+        // Model a recorded denial with a readable file at the same snapshot path.
+        state
+            .snapshot
+            .unreadable_web_assets
+            .push("site/custom.json".into());
+        state.snapshot.root.clone()
+    };
+    assert!(fs::read(retained.join("site/custom.json"))
+        .unwrap()
+        .is_empty());
+    check_retained_web_assets(&root.join("site")).unwrap();
+    check_retained_web_assets(&retained.join("other")).unwrap();
+    let error = check_retained_web_assets(&retained.join("site")).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(error.to_string(), "open asset custom.json");
+}
+
+#[test]
 fn nested_static_assets_survive_exchange_without_unserved_records() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
@@ -257,7 +286,7 @@ fn replaced_directory_path_cannot_redirect_snapshot_descent() {
     );
     assert!(fingerprint(&directory).unwrap().is_empty());
     let retained = snapshot(Some(&directory), &root).unwrap();
-    assert!(!retained.path().join("plugins/builtins/frontend").exists());
+    assert!(!retained.root.join("frontend").exists());
 }
 
 #[test]

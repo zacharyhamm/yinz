@@ -9,9 +9,9 @@ use nix::{
 };
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{ErrorKind, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
 };
@@ -72,10 +72,16 @@ struct Generation {
 }
 
 struct State {
-    snapshot: tempfile::TempDir,
+    snapshot: Snapshot,
     /// Source metadata when `snapshot` was taken; unchanged trees are not copied again.
     fingerprint: Option<Fingerprint>,
     switched: bool,
+}
+
+struct Snapshot {
+    _directory: tempfile::TempDir,
+    root: PathBuf,
+    unreadable_web_assets: Vec<PathBuf>,
 }
 
 type FileFingerprint = (u64, u64, i64, i64, i64, i64);
@@ -177,11 +183,41 @@ pub fn source_path(source: &Path) -> Result<PathBuf> {
         }
         state.switched = true;
     }
-    Ok(state
-        .snapshot
-        .path()
-        .join("plugins/builtins")
-        .join(relative))
+    Ok(state.snapshot.root.join(relative))
+}
+
+/// Report denied reads from the selected snapshot even if the host can bypass file modes.
+pub fn check_retained_web_assets(directory: &Path) -> Result<()> {
+    let registry = GENERATIONS
+        .lock()
+        .map_err(|_| anyhow!("builtin generation registry is poisoned"))?;
+    // A reloaded plugin may already carry a snapshot path instead of its installed path.
+    for generation in registry.values().filter_map(Weak::upgrade) {
+        let state = generation
+            .state
+            .lock()
+            .map_err(|_| anyhow!("builtin generation is poisoned"))?;
+        let Ok(relative) = directory.strip_prefix(&state.snapshot.root) else {
+            continue;
+        };
+        if let Some(path) = state
+            .snapshot
+            .unreadable_web_assets
+            .iter()
+            .find_map(|asset| {
+                if relative.starts_with(asset) {
+                    Some(asset.as_path())
+                } else {
+                    asset.strip_prefix(relative).ok()
+                }
+            })
+        {
+            return Err(std::io::Error::from(ErrorKind::PermissionDenied))
+                .with_context(|| format!("open asset {}", path.display()));
+        }
+        break;
+    }
+    Ok(())
 }
 
 fn open_installed_root(plugins: &File) -> Result<Option<File>> {
@@ -316,30 +352,33 @@ fn fingerprint(source: &File) -> Result<Fingerprint> {
     Ok(entries)
 }
 
-fn snapshot(source: Option<&File>, installed: &Path) -> Result<tempfile::TempDir> {
+fn snapshot(source: Option<&File>, installed: &Path) -> Result<Snapshot> {
     const SOURCE_FILE_LIMIT: u64 = 8 * 1024 * 1024;
     const SNAPSHOT_LIMIT: u64 = 64 * 1024 * 1024;
-    let snapshot = tempfile::Builder::new()
+    let directory = tempfile::Builder::new()
         .prefix("yinz-builtin-generation-")
         .tempdir()
         .context("create private builtin generation snapshot")?;
+    let root = directory
+        .path()
+        .canonicalize()
+        .context("resolve private builtin generation snapshot")?
+        .join("plugins/builtins");
+    let mut snapshot = Snapshot {
+        _directory: directory,
+        root,
+        unreadable_web_assets: Vec::new(),
+    };
     if let Some(source) = source {
-        let destination = snapshot.path().join("plugins/builtins");
         let mut bytes = 0;
         walk_sources(source, Path::new(""), 0, &mut 0, &mut |relative, entry| {
-            let path = destination.join(relative);
+            let path = snapshot.root.join(relative);
             let (input, metadata) = match entry {
                 SourceEntry::Directory => {
                     return fs::create_dir_all(path).context("create builtin generation directory");
                 },
                 SourceEntry::UnreadableWebAsset => {
-                    // Preserve the permission error when a site requests the retained asset.
-                    OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o000)
-                        .open(&path)
-                        .context("retain unreadable web asset")?;
+                    snapshot.unreadable_web_assets.push(relative.to_owned());
                     return Ok(());
                 },
                 SourceEntry::File(input, metadata) => (input, metadata),

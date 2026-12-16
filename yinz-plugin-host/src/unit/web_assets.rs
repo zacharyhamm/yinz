@@ -123,14 +123,16 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
     let source = root.join("tab-bar.scm");
     let custom = root.join("private/custom.json");
     fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    fs::create_dir(root.join("public")).unwrap();
+    fs::write(root.join("public/empty.js"), "").unwrap();
     fs::write(&source, "old").unwrap();
     File::create(&custom)
         .unwrap()
         .set_len(9 * 1024 * 1024)
         .unwrap();
     let set_mode = |mode| fs::set_permissions(&custom, Permissions::from_mode(mode)).unwrap();
-    let assert_invalid_site = || {
-        let error = load_directory(data.path(), &source, "private").unwrap_err();
+    let assert_invalid_site = |source: &Path| {
+        let error = load_directory(data.path(), source, "private").unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("open asset custom.json"), "{message}");
         assert_eq!(
@@ -143,19 +145,27 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
     {
         let _generation = pin_session_generation(data.path()).unwrap();
         assert_eq!(source_path(&source).unwrap(), source);
-        assert_invalid_site();
+        assert_invalid_site(&source);
     }
     set_mode(0o600);
     let _generation = pin_session_generation(data.path()).unwrap();
     set_mode(0o000);
     fs::write(&source, "edited").unwrap();
     assert_eq!(source_path(&source).unwrap(), source);
-    assert_invalid_site();
+    assert_invalid_site(&source);
 
     fs::rename(&root, data.path().join("backup")).unwrap();
     fs::create_dir(&root).unwrap();
-    assert_eq!(fs::read(source_path(&source).unwrap()).unwrap(), b"edited");
-    assert_invalid_site();
+    let retained = source_path(&source).unwrap();
+    assert_eq!(fs::read(&retained).unwrap(), b"edited");
+    let retained_asset = retained.with_file_name("private").join("custom.json");
+    assert!(!retained_asset.exists());
+    // A readable path in the snapshot cannot override the recorded denial.
+    fs::write(&retained_asset, "").unwrap();
+    assert_invalid_site(&source);
+    assert_invalid_site(&retained);
+    let files = load_directory(data.path(), &retained, "public").unwrap();
+    assert!(files["empty.js"].bytes.is_empty());
 }
 
 #[test]

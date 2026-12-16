@@ -7,7 +7,7 @@ use std::{
     path::{Component, Path},
 };
 use yinz_runtime::{
-    builtin_generation::{web_asset_mime, WEB_ASSET_FILE_LIMIT},
+    builtin_generation::{check_retained_web_assets, web_asset_mime, WEB_ASSET_FILE_LIMIT},
     errors::prelude::*,
     fs_beneath::{directory_entries, open_beneath, open_root},
 };
@@ -60,6 +60,7 @@ pub(crate) fn load_directory(
         let base = selected_source
             .parent()
             .context("plugin source has no parent")?;
+        check_retained_web_assets(&base.join(relative))?;
         let root = open_beneath(&open_root(base)?, relative)?;
         anyhow::ensure!(
             root.metadata().context("inspect asset root")?.is_dir(),
