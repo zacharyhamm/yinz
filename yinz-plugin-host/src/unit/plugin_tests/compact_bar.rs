@@ -1,5 +1,8 @@
 use super::bar_parity::{rgb_theme, shipped, Pair};
+use serde_json::{json, Value};
 use strum::IntoEnumIterator;
+use yinz_runtime::builtins::compact_bar::{render_bar, Region, Target, TooltipLayout};
+use yinz_terminal::panes::{grid::Grid, terminal_character::TerminalCharacter};
 use yinz_types::data::Event;
 use yinz_types::{
     data::{
@@ -591,4 +594,435 @@ fn compact_bar_wasm_deno_tooltip_pipes_and_lifecycle() {
         }
         tooltip.pipe(message("toggle_persisted_tooltip", true, None));
     }
+}
+
+fn compact_reference() -> yinz_steel::Runtime {
+    let mut runtime = yinz_steel::Runtime::new(|_, _, command| {
+        panic!("compact rendering unexpectedly called the host with {command:?}")
+    })
+    .unwrap();
+    let mut root = yinz_steel::modules::SourceRoot::file(
+        &yinz_steel_builtins::asset_dir().join("compact-bar.scm"),
+        None,
+    )
+    .unwrap();
+    runtime
+        .eval_with_source_root(
+            r#"(require "./bar/compact-render.scm")
+           (require "./bar/compact-tooltip.scm")"#,
+            &mut root,
+        )
+        .unwrap();
+    runtime
+}
+
+fn compact_eval(runtime: &mut yinz_steel::Runtime, input: Value, expression: &str) -> Value {
+    runtime
+        .eval(&format!(
+            "(define compact-input (yinz-json-parse {})) (define compact-result {expression})",
+            json!(input.to_string()),
+        ))
+        .unwrap();
+    runtime.value("compact-result").unwrap()
+}
+
+fn compact_cells(
+    mode: &ModeInfo,
+    grid_arrows: bool,
+    rows: usize,
+    cols: usize,
+    frame: &str,
+) -> Vec<Vec<TerminalCharacter>> {
+    let mut grid = Grid::new(
+        rows + 1,
+        cols,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        mode.style,
+        false,
+        grid_arrows,
+        true,
+        true,
+        false,
+    );
+    vte::Parser::new().advance(
+        &mut grid,
+        format!("\x1b[{};1H{}\x1b[1;1H{frame}", rows + 1, "!".repeat(cols)).as_bytes(),
+    );
+    let cells = grid.as_character_lines();
+    assert_eq!(
+        compact_line(&cells[rows]),
+        "!".repeat(cols),
+        "viewport guard row"
+    );
+    cells
+}
+
+fn compact_line(row: &[TerminalCharacter]) -> String {
+    row.iter().map(TerminalCharacter::text).collect()
+}
+
+fn compact_cell(row: &[TerminalCharacter], column: usize) -> &TerminalCharacter {
+    let mut x = 0;
+    for cell in row {
+        if x == column {
+            return cell;
+        }
+        x += cell.width();
+    }
+    panic!(
+        "no rendered cell starts at column {column}, row {:?}",
+        compact_line(row)
+    )
+}
+
+fn compact_bindings(
+    mode: InputMode,
+    keys: impl IntoIterator<Item = (char, Vec<Action>)>,
+) -> ModeInfo {
+    let mut mode = ModeInfo {
+        mode,
+        keybinds: vec![(
+            mode,
+            keys.into_iter()
+                .map(|(key, actions)| (KeyWithModifier::new(BareKey::Char(key)), actions))
+                .collect(),
+        )],
+        ..Default::default()
+    };
+    rgb_theme(&mut mode);
+    mode
+}
+
+fn compact_shipped(mode: InputMode) -> ModeInfo {
+    let mut mode = ModeInfo {
+        mode,
+        keybinds: yinz_config::config::Config::from_default_assets()
+            .unwrap()
+            .keybinds
+            .to_keybinds_vec(),
+        ..Default::default()
+    };
+    for (_, keys) in &mut mode.keybinds {
+        keys.sort_by(|(left, _), (right, _)| left.cmp(right));
+    }
+    rgb_theme(&mut mode);
+    mode
+}
+
+#[test]
+fn rust_compact_bar_matches_steel_cells_and_targets() {
+    let mut reference = compact_reference();
+    let mut mode = compact_shipped(InputMode::Normal);
+    mode.session_name = Some("child".into());
+    mode.session_ancestry = vec!["root".into()];
+    mode.host_fullscreen = Some(true);
+    let mut tabs = tabs(&["first", "main", "rightmost", "last"], 1);
+    tabs[1].other_focused_clients = vec![ClientId::new(30), ClientId::new(48)];
+    tabs[1].other_focused_client_slots = vec![yinz_types::multiplayer::ColorSlot::new(3), None];
+    for arrows in [false, true] {
+        mode.update_arrow_fonts(arrows);
+        for cols in [50 + usize::from(arrows) * 6, 120] {
+            let state = json!({
+                "hostname": "node", "modeInfo": mode, "tabs": tabs, "toggleKey": false, "tooltipActive": false,
+            });
+            let result = compact_eval(
+                &mut reference,
+                state,
+                &format!("(compact-render compact-input {cols})"),
+            );
+            let rust = render_bar(&mode, &tabs, "node", None, false, cols);
+            let (mut rendered, mut expected, mut x) = (String::new(), Vec::new(), 0);
+            for part in result["parts"].as_array().unwrap() {
+                rendered.push_str(part["part"].as_str().unwrap());
+                let end = x + part["len"].as_u64().unwrap() as usize;
+                if let Some(index) = part["tab"].as_u64() {
+                    expected.push(Region {
+                        columns: x..end,
+                        target: Target::Tab(TabPosition::new(index as usize)),
+                    });
+                }
+                x = end;
+            }
+            assert_eq!(x, cols);
+            let breadcrumb = result["breadcrumb"].as_array().unwrap();
+            let x = breadcrumb[0].as_u64().unwrap() as usize;
+            let end = breadcrumb[1].as_u64().unwrap() as usize;
+            expected.insert(
+                0,
+                Region {
+                    columns: x..end,
+                    target: Target::HostSession,
+                },
+            );
+            assert_eq!(rust.regions, expected, "targets at {cols} columns");
+            let steel = compact_cells(&mode, arrows, 1, cols, &rendered);
+            let cells = compact_cells(&mode, arrows, 1, cols, &rust.output);
+            assert_eq!(cells, steel, "styled bar at {cols} columns");
+            if cols < 120 {
+                assert!(compact_line(&cells[0]).contains("← +1"));
+                assert!(compact_line(&cells[0]).contains("+2 →"));
+            }
+        }
+    }
+}
+
+#[test]
+fn rust_compact_tooltip_matches_shipped_steel_shortcuts() {
+    let mut reference = compact_reference();
+    for input_mode in [
+        InputMode::Normal,
+        InputMode::Pane,
+        InputMode::Tab,
+        InputMode::Resize,
+        InputMode::Scroll,
+        InputMode::Search,
+        InputMode::Session,
+        InputMode::Agent,
+    ] {
+        let mut mode = compact_shipped(input_mode);
+        mode.update_arrow_fonts(true);
+        let rust = TooltipLayout::new(&mode);
+        let (height, width) = rust.preferred_size();
+        let preferred = compact_eval(
+            &mut reference,
+            json!(mode),
+            "(compact-dimensions compact-input)",
+        );
+        assert_eq!(preferred, json!([height, width]), "{input_mode:?}");
+        let (rows, cols) = (height + 4, width + 6);
+        let steel = compact_eval(
+            &mut reference,
+            json!(mode),
+            &format!("(compact-tooltip compact-input {rows} {cols})"),
+        );
+        assert_eq!(
+            compact_cells(&mode, true, rows, cols, &rust.render(rows, cols)),
+            compact_cells(&mode, true, rows, cols, steel.as_str().unwrap()),
+            "{input_mode:?} styled tooltip",
+        );
+    }
+}
+
+#[test]
+fn rust_compact_agent_payload_identity_matches_steel_and_expected_rows() {
+    let mut reference = compact_reference();
+    let launch = |cwd: bool, should_float| Action::LaunchPlugin {
+        plugin: RunPluginOrAlias::Alias(PluginAlias::new(
+            "new-agent",
+            &None,
+            cwd.then(|| "/tmp/alias".into()),
+        )),
+        should_float,
+        should_open_in_place: false,
+        close_replaced_pane: cwd,
+        skip_cache: false,
+        cwd: cwd.then(|| "/tmp/launch".into()),
+        no_focus: cwd,
+        tab_id: cwd.then(|| TabId::new(7)),
+    };
+    let mode = compact_bindings(
+        InputMode::Agent,
+        [
+            ('a', vec![launch(false, false)]),
+            ('b', vec![launch(true, false)]),
+            ('c', vec![launch(false, true)]),
+            (
+                'o',
+                vec![
+                    Action::SwitchToMode {
+                        input_mode: InputMode::Normal,
+                    },
+                    Action::OpenAgents,
+                ],
+            ),
+        ],
+    );
+    let actions = compact_eval(
+        &mut reference,
+        json!(mode),
+        "(compact-actions compact-input)",
+    );
+    assert_eq!(
+        actions,
+        json!([["<a>/<b>", "Other action"], ["<o>", "Agents"]])
+    );
+    let rust = TooltipLayout::new(&mode);
+    let (rows, cols) = rust.preferred_size();
+    let cells = compact_cells(&mode, true, rows, cols, &rust.render(rows, cols));
+    assert_eq!(compact_line(&cells[1]).trim_end(), "<a>/<b> - Other action");
+    assert_eq!(compact_line(&cells[2]).trim_end(), "<o>     - Agents");
+}
+
+#[test]
+fn rust_compact_ribbons_fit_both_client_and_grid_arrow_mismatches() {
+    let mut mode = compact_bindings(
+        InputMode::Normal,
+        [(
+            'p',
+            vec![Action::SwitchToMode {
+                input_mode: InputMode::Pane,
+            }],
+        )],
+    );
+    let tabs = tabs(&["a"], 0);
+    for (arrows, width) in [(false, 8), (true, 10)] {
+        mode.update_arrow_fonts(arrows);
+        let tooltip = TooltipLayout::new(&mode);
+        assert_eq!(tooltip.preferred_size(), (1, width));
+        let edge = if arrows { "" } else { "" };
+        let exact = compact_cells(&mode, !arrows, 1, width, &tooltip.render(1, width));
+        assert_eq!(compact_line(&exact[0]), format!("p {edge} Pane {edge}"));
+        let short = compact_cells(&mode, !arrows, 1, width - 1, &tooltip.render(1, width - 1));
+        assert_eq!(compact_line(&short[0]).trim_end(), "...");
+
+        let hint = format!("? {edge} Tooltip {edge}");
+        let tab_end = 17 + usize::from(arrows) * 2;
+        let width = tab_end + hint.chars().count();
+        let frame = render_bar(&mode, &tabs, "", Some("?"), true, width);
+        assert_eq!(
+            frame.regions,
+            [Region {
+                columns: 14..tab_end,
+                target: Target::Tab(TabPosition::new(0))
+            }]
+        );
+        let exact = compact_cells(&mode, !arrows, 1, width, &frame.output);
+        assert!(compact_line(&exact[0]).ends_with(&hint));
+        let tooltip_t = compact_cell(&exact[0], tab_end + 3 + usize::from(arrows));
+        assert_eq!(tooltip_t.character, 'T');
+        assert_eq!(
+            tooltip_t.styles.background,
+            Some(mode.style.colors.ribbon_selected.background.into())
+        );
+        let frame = render_bar(&mode, &tabs, "", Some("?"), true, width - 1);
+        let short = compact_cells(&mode, !arrows, 1, width - 1, &frame.output);
+        assert_eq!(
+            compact_line(&short[0]).trim_end(),
+            format!(" Yinz  NORMAL {edge} a {edge}").trim_end()
+        );
+    }
+}
+
+#[test]
+fn rust_compact_control_key_escapes_stay_inside_their_cells() {
+    let new_pane = Action::NewPane {
+        direction: None,
+        pane_name: None,
+        start_suppressed: false,
+    };
+    let mut normal = compact_bindings(
+        InputMode::Normal,
+        [(
+            '\u{8}',
+            vec![Action::SwitchToMode {
+                input_mode: InputMode::Pane,
+            }],
+        )],
+    );
+    normal.update_arrow_fonts(false);
+    let tooltip = TooltipLayout::new(&normal);
+    assert_eq!(tooltip.preferred_size(), (1, 12));
+    let frame = format!("\x1b[1;2H#{0}", tooltip.render(1, 16));
+    let cells = compact_cells(&normal, true, 1, 16, &frame);
+    assert_eq!(compact_line(&cells[0]).trim_end(), r" #\u{8}  Pane");
+    assert_eq!(compact_cell(&cells[0], 9).character, 'P');
+
+    let mode = compact_bindings(InputMode::Pane, [('\u{8}', vec![new_pane])]);
+    let tooltip = TooltipLayout::new(&mode);
+    assert_eq!(tooltip.preferred_size(), (3, 18));
+    let frame = format!("\x1b[2;2H#{}", tooltip.render(2, 22));
+    let cells = compact_cells(&mode, true, 2, 22, &frame);
+    assert_eq!(compact_line(&cells[1]).trim_end(), r" #<\u{8}> - New pane");
+    assert_eq!(compact_cell(&cells[1], 10).character, '-');
+}
+
+#[test]
+fn rust_compact_wide_keys_tables_and_single_row_fallback_use_the_viewport() {
+    let mut mode = compact_bindings(
+        InputMode::Normal,
+        [
+            (
+                '界',
+                vec![Action::SwitchToMode {
+                    input_mode: InputMode::Pane,
+                }],
+            ),
+            ('q', vec![Action::Quit]),
+        ],
+    );
+    mode.update_arrow_fonts(false);
+    let tooltip = TooltipLayout::new(&mode);
+    assert_eq!(tooltip.preferred_size(), (1, 18));
+    let cells = compact_cells(&mode, true, 1, 18, &tooltip.render(1, 18));
+    assert_eq!(compact_cell(&cells[0], 0).width(), 2);
+    assert_eq!(compact_cell(&cells[0], 4).character, 'P');
+    assert_eq!(compact_cell(&cells[0], 10).character, 'q');
+    assert_eq!(compact_cell(&cells[0], 13).character, 'Q');
+    let cells = compact_cells(&mode, true, 1, 10, &tooltip.render(1, 10));
+    assert_eq!(compact_cell(&cells[0], 9).character, '.');
+
+    let mode = compact_bindings(
+        InputMode::Pane,
+        [(
+            '界',
+            vec![Action::NewPane {
+                direction: None,
+                pane_name: None,
+                start_suppressed: false,
+            }],
+        )],
+    );
+    let tooltip = TooltipLayout::new(&mode);
+    assert_eq!(tooltip.preferred_size(), (3, 15));
+    for (cols, expected) in [(15, "<界> - New pane"), (14, "<界> - New pa…")] {
+        let cells = compact_cells(&mode, true, 2, cols, &tooltip.render(2, cols));
+        assert_eq!(compact_line(&cells[1]), expected);
+        assert_eq!(compact_cell(&cells[1], 1).width(), 2);
+        assert_eq!(compact_cell(&cells[1], 5).character, '-');
+    }
+
+    let mode = ModeInfo {
+        mode: InputMode::RenamePane,
+        ..mode
+    };
+    let tooltip = TooltipLayout::new(&mode);
+    assert_eq!(tooltip.preferred_size(), (3, 16));
+    let cells = compact_cells(&mode, true, 1, 16, &tooltip.render(1, 16));
+    assert_eq!(compact_line(&cells[0]), "Renaming pane...");
+}
+
+#[test]
+fn rust_compact_narrow_tabs_and_breadcrumb_keep_their_cells() {
+    let mut mode = ModeInfo::default();
+    mode.update_arrow_fonts(false);
+    let short = tabs(&["a", "b"], 0);
+    let frame = render_bar(&mode, &short, "", None, false, 20);
+    let cells = compact_cells(&mode, true, 1, 20, &frame.output);
+    assert_eq!(compact_line(&cells[0]), " Yinz  NORMAL  a  b ");
+    assert_eq!(frame.regions[1].columns, 17..20);
+
+    mode.host_fullscreen = Some(true);
+    mode.session_ancestry = vec!["host".into()];
+    mode.session_name = Some("\u{301}child".into());
+    let tabs = tabs(&["界", "b"], 0);
+    let frame = render_bar(&mode, &tabs, "", None, false, 38);
+    let cells = compact_cells(&mode, true, 1, 38, &frame.output);
+    assert_eq!(
+        frame.regions[0],
+        Region {
+            columns: 6..14,
+            target: Target::HostSession
+        }
+    );
+    assert_eq!(compact_cell(&cells[0], 13).text(), " ");
+    assert_eq!(compact_cell(&cells[0], 14).text(), "◌\u{301}");
+    assert_eq!(frame.regions[1].columns, 30..34);
+    assert_eq!(compact_cell(&cells[0], 31).text(), "界");
+    assert_eq!(compact_cell(&cells[0], 31).width(), 2);
+    assert_eq!(frame.regions[2].columns, 34..37);
 }

@@ -26,8 +26,8 @@ pub struct TabCell<T> {
     pub target: T,
 }
 
-// Both the native renderer and plugin Text renderer measure individual terminal characters.
-fn cell_width(text: &str) -> usize {
+/// Measure terminal columns by summing the widths of individual characters.
+pub fn cell_width(text: &str) -> usize {
     text.chars().map(|ch| ch.width().unwrap_or(0)).sum()
 }
 

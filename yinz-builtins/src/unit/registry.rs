@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn registry_lookup_is_exact() {
-    for tag in ["file-finder", "link"] {
+    for tag in ["compact-bar", "file-finder", "link"] {
         assert_eq!(lookup(tag), Some(&Builtin::steel(tag)));
     }
     for builtin in BUILTINS {

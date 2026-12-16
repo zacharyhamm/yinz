@@ -3,6 +3,7 @@
 pub mod bar_hints;
 pub mod bar_tips;
 pub mod common_ui;
+pub mod compact_bar;
 pub mod file_finder;
 
 pub mod configuration_drafts;
