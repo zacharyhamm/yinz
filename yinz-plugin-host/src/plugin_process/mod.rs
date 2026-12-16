@@ -194,9 +194,6 @@ pub(crate) struct Callback<'a> {
     host: HostEnv,
     pub(crate) client: crate::ClientId,
     pub(crate) entered: bool,
-    render_owners: Option<&'a std::collections::HashSet<crate::ClientId>>,
-    retired_clients: std::collections::HashSet<crate::ClientId>,
-    retirement_workers: Option<Arc<crate::background_worker::Workers>>,
     pub(crate) output: String,
     pub(crate) logs: LogBuffer,
 }
@@ -218,9 +215,6 @@ impl<'a> Callback<'a> {
             host,
             client,
             entered: false,
-            render_owners: None,
-            retired_clients: Default::default(),
-            retirement_workers: None,
             output: String::new(),
             logs: LogBuffer::default(),
         }
@@ -393,9 +387,6 @@ impl<'a> Callback<'a> {
         self.collect(outcome)
     }
     fn retire_client(&mut self, client: crate::ClientId) -> Result<LifecycleResult> {
-        if let Some(workers) = &self.retirement_workers {
-            workers.retire_permission_completions(client);
-        }
         let outcome = self.worker.call(
             None,
             Op::RetireClient(v::Retire {
@@ -772,11 +763,6 @@ impl PluginProcess {
         }
         self.env_mut().detached_callback_owner = detached_owner;
         let session = self.env().senders.session.clone();
-        let retirement_workers = self
-            .env()
-            .builtin_sdk
-            .then(|| self.env().workers.clone())
-            .flatten();
         let retired: Vec<_> = self
             .render_owners
             .extract_if(|owner| !session.has_render_recipient(*owner))
@@ -797,8 +783,6 @@ impl PluginProcess {
                 self.host.clone(),
                 client,
             );
-            callback.render_owners = Some(&self.render_owners);
-            callback.retirement_workers = retirement_workers;
             #[cfg(test)]
             {
                 callback.probe = self.probe.clone();
@@ -807,7 +791,6 @@ impl PluginProcess {
             let result = (|| {
                 for owner in retired {
                     callback.retire_client(owner)?;
-                    callback.retired_clients.insert(owner);
                 }
                 call(&mut callback)
             })();
@@ -1377,37 +1360,31 @@ fn deliver_permission(
     runtime: &mut Callback<'_>,
     completion: crate::permissions::Completion,
 ) -> Result<Option<LifecycleResult>> {
+    let request = completion.request;
     if let Some(env) = runtime.env.as_deref().and_then(Option::as_ref)
         && env.builtin_sdk
-        && (env.generation != Some(completion.request.generation)
-            || if completion.request.detached_owner {
-                env.owner_client_id != completion.request.client
-            } else {
-                !env.senders
-                    .session
-                    .owns_attachment(completion.request.client)
-            })
     {
-        let client = completion.request.client;
-        let watched_frame = env.senders.session.watched_source() == Some(client)
-            && runtime
-                .render_owners
-                .as_ref()
-                .is_some_and(|owners| owners.contains(&client));
-        // The usual render retirement releases the wait when the watched viewport goes away.
-        if !watched_frame && runtime.retired_clients.insert(client) {
-            runtime.retire_client(client)?;
+        if env.generation != Some(request.generation) {
+            return Ok(None);
         }
-        return Ok(None);
+        let eligible = if request.detached_owner {
+            env.owner_client_id == request.client
+        } else {
+            env.senders.session.owns_attachment(request.client)
+        };
+        if !eligible {
+            runtime.permission_result(
+                request.client,
+                request.id,
+                Err(v::BUILTIN_PERMISSION_CANCELLATION.into()),
+            )?;
+            return Ok(None);
+        }
     }
     #[cfg(test)]
-    let _permission = crate::reply_verifier::request("Permission", (&completion.request).into());
+    let _permission = crate::reply_verifier::request("Permission", (&request).into());
     runtime
-        .permission_result(
-            completion.request.client,
-            completion.request.id,
-            completion.result,
-        )
+        .permission_result(request.client, request.id, completion.result)
         .map(Some)
 }
 

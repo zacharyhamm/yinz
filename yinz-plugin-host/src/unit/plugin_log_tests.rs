@@ -1049,7 +1049,6 @@ fn steel_output_limit_stops_batch() {
                 ],
                 assets,
                 senders.clone(),
-                &Default::default(),
             )
         };
         let result = apply(&mut plugin, &mut assets);

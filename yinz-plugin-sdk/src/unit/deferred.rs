@@ -2026,24 +2026,40 @@ fn sdk_sleep_rearm_failure_settles_original_actor() {
 }
 
 #[test]
-fn retire_client_releases_permission_wait_without_a_frame() {
-    let mut t = test();
+fn builtin_permission_cancellation_releases_only_the_expired_wait() {
+    let marker = v1::BUILTIN_PERMISSION_CANCELLATION;
+    let mut init = parent();
+    init.runner = marker.into();
+    let mut t = Harness::start(Guest::default(), init).unwrap();
     let released = Rc::new(Cell::new(0));
-    for client in [1, 2] {
-        unit(&mut t, permissions());
-        let probe = Probe(released.clone());
-        act(&mut t, actor(client), move |host| {
-            host.wait_for_permissions(vec![PermissionType::ReadApplicationState], move |_, _| {
-                drop(probe);
-                panic!("retired permission wait ran");
-            })
-            .unwrap();
-        });
-    }
-    t.call(None, retire(2)).unwrap();
-    assert_eq!(released.get(), 1);
+    unit(&mut t, permissions());
+    unit(&mut t, permissions());
+    let probe = Probe(released.clone());
+    act(&mut t, actor(1), move |host| {
+        host.wait_for_permissions(vec![PermissionType::ReadApplicationState], move |_, _| {
+            drop(probe);
+            panic!("expired permission wait ran");
+        })
+        .unwrap();
+        host.wait_for_permissions(vec![PermissionType::ReadApplicationState], |h, result| {
+            assert_eq!(result, Ok(PermissionStatus::Granted));
+            mark(h, 2)
+        })
+        .unwrap();
+    });
     t.call(None, retire(1)).unwrap();
-    assert_eq!(released.get(), 2);
+    assert_eq!(released.get(), 0);
+    t.call(Some(actor(1)), permission(token(1), Err(marker.into())))
+        .unwrap();
+    assert_eq!(released.get(), 1);
+    assert!(t.plugin().private.is_empty());
+    unit(&mut t, C::Write(vec![2]));
+    t.call(
+        Some(actor(1)),
+        permission(token(2), Ok(PermissionStatus::Granted)),
+    )
+    .unwrap();
+    assert_eq!(t.plugin().private.len(), 1);
     empty(&t);
     t.verify().unwrap();
 }

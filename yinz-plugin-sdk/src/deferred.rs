@@ -841,6 +841,13 @@ impl Tasks {
             self.queue(id, Input::Permission(p.outcome.clone()));
         }
     }
+    pub(crate) fn cancel_permission(&mut self, request: &str, actor: &Actor) {
+        if let Some(id) = self.lookup(request, Wait::Permission)
+            && self.live[&id].actor == *actor
+        {
+            self.revoke(id);
+        }
+    }
     pub fn skip(&mut self, actor: Option<&Actor>, operation: Operation) {
         match operation {
             Operation::Update(update) => {
@@ -1057,13 +1064,7 @@ impl Tasks {
         }
     }
     pub fn retire(&mut self, actor: &Actor) {
-        let mut ids: Vec<_> = self
-            .live
-            .iter()
-            .filter_map(|(id, task)| {
-                (task.actor == *actor && task.wait == Wait::Permission).then_some(*id)
-            })
-            .collect();
+        let mut ids = Vec::new();
         self.frames.retain(|key, history| {
             if !key.belongs(actor) {
                 return true;

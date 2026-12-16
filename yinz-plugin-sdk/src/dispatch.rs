@@ -1,4 +1,7 @@
-use crate::v1::{Actor, Call, Finished, Initialize, Operation, Status, Value, CODEC, PORTS};
+use crate::v1::{
+    Actor, Call, Finished, Initialize, Operation, Status, Value, BUILTIN_PERMISSION_CANCELLATION,
+    CODEC, PORTS,
+};
 use crate::{
     capture::{fail, Budget, Buffer, Display},
     deferred::{Rendered, Tasks},
@@ -199,6 +202,13 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             return Ok(());
         }
         let actor = call.actor.ok_or("missing acting client")?;
+        if let PermissionResult(permission) = &op
+            && self.init.runner.as_str() == Some(BUILTIN_PERMISSION_CANCELLATION)
+            && matches!(&permission.outcome, Err(error) if error == BUILTIN_PERMISSION_CANCELLATION)
+        {
+            self.tasks.cancel_permission(&permission.id, &actor);
+            return Ok(());
+        }
         let loading = matches!(op, Load(_));
         let mut cached = None;
         self.tasks.begin();

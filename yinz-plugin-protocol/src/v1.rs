@@ -17,6 +17,9 @@ pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const CODEC: FrameCodec = FrameCodec::new(MAX_FRAME);
 pub const CAPABILITIES: [&str; 6] = ["render", "pipe", "palette", "web", "workers", "eval"];
 pub const NATIVE: &str = "yinz-steel-native/1";
+/// Private builtin runner payload and permission cancellation marker.
+#[doc(hidden)]
+pub const BUILTIN_PERMISSION_CANCELLATION: &str = "yinz-builtin-sdk:cancel-permission";
 
 // Serde derives otherwise accept positional arrays for structs.
 fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {

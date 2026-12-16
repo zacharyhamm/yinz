@@ -12505,13 +12505,19 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
         owner.get(),
         r#"
         (yinz-declare-pane)
-        (define (load _) (yinz-command (hash "Subscribe" '("InitialKeybinds" "CustomMessage"))))
+        (define (load _) (yinz-command (hash "Subscribe" '("InitialKeybinds" "CustomMessage" "ModeUpdate"))))
         (define (update event)
-          (if (hash-contains? event "CustomMessage")
-            (begin
+          (cond
+            ((hash-contains? event "CustomMessage")
               (yinz-command (hash "Unsubscribe" '("InitialKeybinds")))
               (yinz-command (hash "ShowCursor" '(2 2))))
-            (yinz-command (hash "ShowCursor" '(1 1))))
+            ((hash-contains? event "ModeUpdate")
+              (define maps (hash-ref (hash-ref event "ModeUpdate") "keybinds"))
+              (unless (and (pair? maps) (equal? (caar maps) "Normal")
+                           (equal? (hash-ref (hash-ref (caar (cadr (car maps))) "bare_key") "Char") "r"))
+                (error "cached ModeUpdate lost the actor's bindings"))
+              (yinz-command (hash "ShowCursor" '(3 3))))
+            (else (yinz-command (hash "ShowCursor" '(1 1)))))
           #f)
         (define (render _ __) "")
     "#,
@@ -12553,8 +12559,8 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
         screen
             .try_iter()
             .filter_map(|(instruction, _)| match instruction {
-                ScreenInstruction::ShowPluginCursor(plugin, client, _) if plugin == id => {
-                    Some(client)
+                ScreenInstruction::ShowPluginCursor(plugin, client, position) if plugin == id => {
+                    Some((client, position))
                 },
                 _ => None,
             })
@@ -12571,7 +12577,7 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
         .deliver_initial_keybinds(id, replacement, generation, false, shutdown.clone());
     release.send(()).unwrap();
     test.settle(id);
-    assert_eq!(cursors(), [replacement]);
+    assert_eq!(cursors(), [(replacement, Some((1, 1)))]);
 
     test.bridge.reload_plugin_with_id(id).unwrap();
     test.bridge
@@ -12594,8 +12600,23 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
     test.bridge
         .deliver_initial_keybinds(id, owner, current_generation, false, shutdown.clone());
     test.settle(id);
-    assert_eq!(cursors(), [owner]);
+    assert_eq!(cursors(), [(owner, Some((1, 1)))]);
 
+    test.bridge
+        .reconfigure(
+            replacement,
+            Some(keybinds_binding('r')),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    current
+        .lock()
+        .unwrap()
+        .env_mut()
+        .set_permissions([PermissionType::ReadApplicationState].into());
     test.bridge
         .cached_events_for_pending_plugins
         .entry(id)
@@ -12613,13 +12634,23 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
     test.bridge
         .deliver_initial_keybinds(id, owner, current_generation, false, shutdown.clone());
     test.bridge
+        .update_plugins(
+            vec![(
+                Some(id),
+                Some(replacement),
+                Event::ModeUpdate(Default::default()),
+            )],
+            shutdown.clone(),
+        )
+        .unwrap();
+    test.bridge
         .apply_cached_events(vec![id], false, shutdown)
         .unwrap();
     test.settle(id);
     assert_eq!(
         cursors(),
-        [owner],
-        "only the unsubscribe callback should run"
+        [(owner, Some((2, 2))), (replacement, Some((3, 3)))],
+        "the unsubscribe suppresses InitialKeybinds and restores the ModeUpdate bindings"
     );
 }
 

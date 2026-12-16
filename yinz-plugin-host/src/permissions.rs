@@ -182,16 +182,6 @@ impl background_worker::Workers {
             .forget(generation);
     }
 
-    pub(crate) fn retire_permission_completions(&self, client: ClientId) {
-        self.permissions
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .completions
-            .retain(|completion| {
-                completion.request.client != client || completion.request.detached_owner
-            });
-    }
-
     pub fn request_permissions(&self, env: &mut PluginEnv, request: Request) -> Result<()> {
         let immediate = (request.generation, request.id.clone());
         self.permissions.lock().to_anyhow()?.enqueue(request)?;

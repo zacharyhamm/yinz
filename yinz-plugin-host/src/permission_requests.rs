@@ -343,7 +343,6 @@ impl PluginBridge {
                         &[(client, Event::PermissionRequestResult(status))],
                         &mut assets,
                         senders.clone(),
-                        &subscriptions,
                     );
                     drop(runtime);
                     match result {

@@ -207,6 +207,17 @@ mod native {
                             .unwrap();
                         }
                     },
+                    "permission" => {
+                        h.wait_for_permissions(
+                            vec![PermissionType::ReadApplicationState],
+                            move |h, result| {
+                                assert_eq!(result, Ok(yinz_plugin_sdk::PermissionStatus::Granted));
+                                h.command(C::CliPipeOutput("permission".into(), value))?;
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    },
                     "sleep" => {
                         h.sleep(Duration::ZERO, |h| write(h, 30)).unwrap();
                     },

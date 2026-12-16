@@ -974,7 +974,6 @@ impl PluginBridge {
                             &events,
                             &mut assets,
                             senders.clone(),
-                            &subs,
                         );
                         let disposed = plugin.is_disposed();
                         let instance_id = plugin.instance_id;
@@ -1119,7 +1118,6 @@ impl PluginBridge {
                         &events,
                         &mut plugin_render_assets,
                         senders.clone(),
-                        &subs,
                     );
                     // The screen channel is bounded and blocks when the screen
                     // thread is behind; sending while holding the plugin's lock
@@ -2555,7 +2553,6 @@ impl PluginBridge {
                             &[(client, event)],
                             &mut assets,
                             senders.clone(),
-                            &subs,
                         );
                         let generation = plugin.env().generation;
                         let instance_id = plugin.instance_id;
@@ -3480,7 +3477,6 @@ pub fn apply_events_to_plugin(
     events: &[(ClientId, Event)],
     plugin_render_assets: &mut Vec<PluginRenderAsset>,
     senders: ThreadSenders,
-    plugin_subscriptions: &HashSet<EventType>,
 ) -> Result<()> {
     if running_plugin.is_unavailable() {
         return Ok(());
@@ -3522,17 +3518,20 @@ pub fn apply_events_to_plugin(
                     // A ModeUpdate that already names its base mode (Screen::change_mode sets it
                     // when a keybinding preset switches) must keep it: the plugin's env is updated
                     // asynchronously on reconfigure and may still hold the previous default mode.
-                    running_plugin
-                        .env()
-                        .with_client_settings(*client_id, |keybinds, base_mode| {
-                            mode_info.base_mode.get_or_insert(base_mode);
-                            mode_info.keybinds =
-                                if plugin_subscriptions.contains(&EventType::InitialKeybinds) {
-                                    vec![]
-                                } else {
-                                    keybinds.to_keybinds_vec()
-                                };
-                        });
+                    let env = running_plugin.env();
+                    let separate_keybinds = env
+                        .subscriptions
+                        .lock()
+                        .unwrap()
+                        .contains(&EventType::InitialKeybinds);
+                    env.with_client_settings(*client_id, |keybinds, base_mode| {
+                        mode_info.base_mode.get_or_insert(base_mode);
+                        mode_info.keybinds = if separate_keybinds {
+                            vec![]
+                        } else {
+                            keybinds.to_keybinds_vec()
+                        };
+                    });
                 }
                 if let Event::NotificationRequested(notification) = &event {
                     senders

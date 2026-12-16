@@ -90,7 +90,7 @@ impl Recipe {
                     payload: Payload {
                         root: env.plugin_own_data_dir.clone(),
                         entry: None,
-                        runner: Value::Null,
+                        runner: Value::String(v::BUILTIN_PERMISSION_CANCELLATION.into()),
                     },
                 }
                 .prepare_command(Some(image))?

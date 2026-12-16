@@ -18,7 +18,8 @@ fn builtin_resolution_sdk_worker_origin() {
             panic!("expected public v1 payload")
         };
         assert_eq!(payload.root, env.plugin_own_data_dir);
-        assert!(payload.entry.is_none() && payload.runner.is_null());
+        assert!(payload.entry.is_none());
+        assert_eq!(payload.runner, v::BUILTIN_PERMISSION_CANCELLATION);
         let Launch::Command {
             program,
             args,

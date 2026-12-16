@@ -4960,6 +4960,66 @@ fn builtin_sdk_pane_policy() {
 }
 
 #[test]
+fn builtin_permission_cancellation_preserves_detached_owner_wait_in_same_drain() {
+    use yinz_bus::ServerInstruction;
+
+    let (mut env, _instructions) = controlled_env();
+    let owner = attachment(1, 1);
+    env.client_id = owner;
+    env.owner_client_id = owner;
+    env.surface = crate::plugin_panes::Surface::Headless;
+    env.plugin_config.location =
+        RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("new-agent"));
+    let session = env.senders.session.clone();
+    session.register_attachment(owner);
+    let (server_tx, server) = channels::unbounded();
+    env.senders.to_server = Some(SenderWithContext::new(server_tx));
+    let root = tempfile::tempdir().unwrap();
+    let spec = RunnerSpec {
+        path: root.path().join("sdk"),
+        label: "sdk-permission-fixture".into(),
+        reserved_pipe: None,
+        required: &[],
+        recipe: Recipe::Command {
+            server_environment: std::env::vars_os,
+            env: Default::default(),
+            program: std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap().into(),
+            args: vec!["deferred".into()],
+            payload: yinz_steel::runner_client::Payload {
+                root: root.path().canonicalize().unwrap(),
+                entry: None,
+                runner: v::BUILTIN_PERMISSION_CANCELLATION.into(),
+            },
+        },
+    };
+    let mut process = PluginProcess::start(spec, env, Arc::default()).unwrap();
+    process.env_mut().builtin_sdk = true;
+    process.load(&BTreeMap::new(), false).unwrap();
+    let stale = Event::CustomMessage("permission".into(), "stale".into());
+    process
+        .with_runtime(true, |callback| {
+            session.retire_attachment(owner);
+            callback.update(crate::event::event_to_json(&stale)?)?;
+            Ok(())
+        })
+        .unwrap();
+    process
+        .update(&Event::CustomMessage(
+            "permission".into(),
+            "detached".into(),
+        ))
+        .unwrap();
+    assert!(server.is_empty());
+    process.tick().unwrap();
+    let (ServerInstruction::CliPipeOutput(pipe, output), _) = server.try_recv().unwrap() else {
+        panic!("expected the detached owner's permission continuation");
+    };
+    assert_eq!((pipe.as_str(), output.as_str()), ("permission", "detached"));
+    assert!(server.is_empty());
+    process.dispose_with_cleanup(false);
+}
+
+#[test]
 fn builtin_sdk_host_authority() {
     use yinz_types::data::Mouse;
     use yinz_types::keys::{BareKey, KeyWithModifier};
@@ -5051,6 +5111,7 @@ fn builtin_sdk_host_authority() {
     session.retire_attachment(rendered_peer);
     process.env_mut().client_id = owner;
     process.retire_render(rendered_peer).unwrap();
+    process.tick().unwrap();
     assert!(process.permission_completions().unwrap().is_empty());
     assert_eq!(process.render(1, 5).unwrap(), b"1");
 
