@@ -179,8 +179,7 @@ fn delayed_bootstrap_keeps_live_owner_layout_command_clear_and_cwd() {
         pane: TERM,
         cwd: "/new//checkout/".into(),
     });
-    // A manifest still carrying a command must not undo a known clear.
-    live.process.terminal_command = Some("codex".into());
+    // A duplicate manifest still carrying the launch command must preserve the live clear.
     state.stage_panes(report([(0, vec![live])]));
     state.settle_tabs(&[tab(0, SECOND, true)]);
     let stale = session(
@@ -219,6 +218,55 @@ fn delayed_bootstrap_keeps_live_owner_layout_command_clear_and_cwd() {
     assert!(messages
         .iter()
         .all(|message| message.message_name != AGENT_COUNTS));
+}
+
+#[test]
+fn live_commands_before_the_first_view_take_precedence_over_bootstrap() {
+    let db = backend();
+    let mut state = state();
+    let missing = TerminalId::new(8);
+    let (effects, metadata) = state.bootstrap(None, BTreeMap::new(), &db);
+    metadata.unwrap();
+    assert!(effects.panes.is_empty());
+    for id in [TERM, missing] {
+        state.observe_event(Observation::Command {
+            pane: id,
+            argv: vec![],
+            is_foreground: false,
+        });
+    }
+    let terminal = pane(TERM, "agent", Some("codex"));
+    state
+        .bootstrap(
+            Some(session(
+                "A",
+                report([(0, vec![terminal.clone()])]),
+                vec![tab(0, FIRST, true)],
+            )),
+            BTreeMap::from([(
+                TERM,
+                BootstrapLookup {
+                    command: Some(vec!["codex".into(), "resume".into()]),
+                    ..Default::default()
+                },
+            )]),
+            &db,
+        )
+        .1
+        .unwrap();
+    subscribe(&mut state);
+    assert_eq!(state.published_counts.as_ref().unwrap().counts.total, 0);
+    assert!(state
+        .all_panes()
+        .all(|p| p.command.is_none() && p.detected.is_none()));
+    assert!(settle(&mut state, vec![terminal.clone()]).panes.is_empty());
+    assert!(publish(&mut state).is_empty());
+
+    settle(
+        &mut state,
+        vec![terminal, pane(missing, "new", Some("codex"))],
+    );
+    assert_eq!(payload(&publish(&mut state), AGENT_COUNTS)["total"], 1);
 }
 
 #[test]
@@ -330,6 +378,154 @@ fn held_to_running_replacement_rejects_late_same_id_bootstrap_facts() {
         assert!(terminal[field].is_null(), "{field}: {terminal}");
     }
     assert_eq!(payload(&messages, AGENT_COUNTS)["total"], 0);
+}
+
+#[test]
+fn queued_replacement_resets_live_state_and_rejects_old_bootstrap() {
+    let db = backend();
+    let mut state = state();
+    let agent = pane(TERM, "command", Some("codex"));
+    let tabs = vec![tab(0, FIRST, true)];
+    state
+        .session_update(
+            Some(session(
+                "A",
+                report([(0, vec![agent.clone()])]),
+                tabs.clone(),
+            )),
+            None,
+            &db,
+        )
+        .1
+        .unwrap();
+    subscribe(&mut state);
+    state.observe_event(Observation::Command {
+        pane: TERM,
+        argv: vec!["codex".into(), "resume".into()],
+        is_foreground: false,
+    });
+    state.observe_event(Observation::Cwd {
+        pane: TERM,
+        cwd: "/old".into(),
+    });
+    let readings = BTreeMap::from([(
+        TERM,
+        PaneContents {
+            viewport: vec!["output".into()],
+            ..Default::default()
+        },
+    )]);
+    for _ in 0..2 {
+        state.sample_activity(&readings, ElapsedMillis::new(5000));
+    }
+    assert_eq!(payload(&publish(&mut state), AGENT_COUNTS)["idle"], 1);
+    assert!(settle(&mut state, vec![agent.clone()]).panes.is_empty());
+    assert!(state.snapshot().activity.contains_key(&TERM.get()));
+
+    let shell = pane(TERM, "command", Some("/bin/sh"));
+    let effects = settle(&mut state, vec![shell.clone()]);
+    assert!(effects.panes.contains(&(TERM, PaneChange::Replaced)));
+    assert!(state.snapshot().activity.is_empty());
+    assert!(settle(&mut state, vec![shell]).panes.is_empty());
+    state
+        .bootstrap(
+            Some(session("A", report([(0, vec![agent])]), tabs)),
+            BTreeMap::from([(
+                TERM,
+                BootstrapLookup {
+                    command: Some(vec!["codex".into()]),
+                    cwd: Some("/old".into()),
+                },
+            )]),
+            &db,
+        )
+        .1
+        .unwrap();
+    let messages = publish(&mut state);
+    let snapshot = payload(&messages, AGENT_SNAPSHOT);
+    let terminal = &snapshot["panes"][0];
+    assert_eq!(terminal["command"], "/bin/sh");
+    assert!(terminal["cwd"].is_null());
+    assert!(terminal["detected"].is_null());
+    assert_eq!(payload(&messages, AGENT_COUNTS)["total"], 0);
+}
+
+#[test]
+fn live_checkout_survives_stale_reports_and_is_discarded_on_host_change() {
+    let db = backend();
+    let mut state = state();
+    let mut local = pane(TERM, "agent", Some("codex"));
+    local.process.cwd = Some("/old".into());
+    let old_session = session(
+        "A",
+        report([(0, vec![local.clone()])]),
+        vec![tab(0, FIRST, true)],
+    );
+    state
+        .session_update(Some(old_session.clone()), None, &db)
+        .1
+        .unwrap();
+    subscribe(&mut state);
+    let effects = state.observe_event(Observation::Cwd {
+        pane: TERM,
+        cwd: "/new//checkout/".into(),
+    });
+    assert_eq!(
+        effects.panes,
+        [(
+            TERM,
+            PaneChange::Location {
+                tab: Some(FIRST),
+                checkout: Some(Location::new(None::<String>, "/new/checkout")),
+                bubblewrap: None,
+            }
+        )]
+    );
+    assert_eq!(
+        payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
+        "/new/checkout"
+    );
+    assert!(settle(&mut state, vec![local.clone()]).panes.is_empty());
+    assert!(publish(&mut state).is_empty());
+    local.process.cwd = Some("/new/checkout".into());
+    assert!(settle(&mut state, vec![local.clone()]).panes.is_empty());
+    assert!(publish(&mut state).is_empty());
+
+    local.process.cwd = None;
+    assert!(settle(&mut state, vec![local.clone()]).panes.is_empty());
+    local.process.host = Some("remote".into());
+    let effects = settle(&mut state, vec![local.clone()]);
+    assert_eq!(
+        effects.panes,
+        [(
+            TERM,
+            PaneChange::Location {
+                tab: Some(FIRST),
+                checkout: None,
+                bubblewrap: None,
+            }
+        )]
+    );
+    let (effects, metadata) = state.bootstrap(Some(old_session), BTreeMap::new(), &db);
+    metadata.unwrap();
+    assert!(effects.panes.is_empty());
+    let snapshot = payload(&publish(&mut state), AGENT_SNAPSHOT);
+    assert_eq!(snapshot["panes"][0]["host"], "remote");
+    assert!(snapshot["panes"][0]["cwd"].is_null());
+
+    local.process.cwd = Some("/remote/checkout".into());
+    let effects = settle(&mut state, vec![local]);
+    assert_eq!(
+        effects.panes,
+        [(
+            TERM,
+            PaneChange::Location {
+                tab: Some(FIRST),
+                checkout: Some(Location::new(Some("remote"), "/remote/checkout")),
+                bubblewrap: None,
+            }
+        )]
+    );
 }
 
 #[test]
@@ -559,6 +755,51 @@ fn metadata_limits_owner_transition_and_confirmed_cleanup_in_a_shared_store() {
 }
 
 #[test]
+fn confirmed_close_deletes_owner_latch_after_failed_refresh() {
+    let mut db = backend();
+    let a = Owner::new("h1".into(), "A".into());
+    let b = Owner::new("h1".into(), "B".into());
+    let other_host = Owner::new("h2".into(), "B".into());
+    db.apply(
+        [&a, &b, &other_host]
+            .into_iter()
+            .map(|owner| agents::rows::latch_mutation(owner, TERM.get(), "codex"))
+            .collect(),
+    )
+    .unwrap();
+    let mut state = state();
+    let open = report([(0, vec![pane(TERM, "shell", Some("sh"))])]);
+    let tabs = vec![tab(0, FIRST, true)];
+    state
+        .session_update(Some(session("A", open.clone(), tabs.clone())), None, &db)
+        .1
+        .unwrap();
+    assert!(state.snapshot().manual_kinds.contains_key(&TERM.get()));
+    db.impairment = Some((ASSIGNMENT, false));
+    let (effects, metadata) = state.session_update(Some(session("B", open, tabs)), None, &db);
+    assert!(metadata.is_err());
+    assert!(effects.cleanup.is_empty());
+    assert!(state.snapshot().manual_kinds.is_empty());
+
+    let effects = settle(&mut state, vec![]);
+    assert_eq!(effects.panes, [(TERM, PaneChange::Closed)]);
+    assert_eq!(db.apply(effects.cleanup).unwrap().per_mutation, [1]);
+    db.impairment = None;
+    state.refresh_metadata(&db).unwrap();
+    assert!(state.snapshot().manual_kinds.is_empty());
+    for (owner, expected) in [(&a, 1), (&b, 0), (&other_host, 1)] {
+        assert_eq!(
+            db.count(&store::owned_rows_request(
+                agents::rows::LATCH_ENTITY,
+                owner
+            ))
+            .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn ambiguous_or_invalid_project_ids_do_not_attach_to_tabs() {
     let db = backend();
     seed_projects(&db, [("current", None), ("competing", Some(1))]);
@@ -701,4 +942,35 @@ fn publication_compares_both_streams_and_routes_explicit_replies() {
         (state.snapshot_seq, state.counts_seq),
         (previous.0 + 2, previous.1 + 3)
     );
+}
+
+#[test]
+fn cli_and_keybind_subscriptions_force_token_free_snapshots() {
+    let mut state = state();
+    subscribe(&mut state);
+    assert!(publish(&mut state).is_empty());
+    for source in [PipeSource::Cli("pipe".into()), PipeSource::Keybind] {
+        let request = PipeMessage {
+            source,
+            name: agent_proto::wire::AGENT_SUBSCRIBE.into(),
+            args: BTreeMap::from([("open_request".into(), "private".into())]),
+            payload: None,
+            is_private: false,
+            pane_id: None,
+        };
+        let (ss, cs) = (state.snapshot_seq, state.counts_seq);
+        let messages = state
+            .publish(
+                Enrichment::default(),
+                false,
+                service_api::decode_subscription(&request),
+            )
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_name, AGENT_SNAPSHOT);
+        assert_eq!(messages[0].destination_plugin_id, Some(SUBSCRIBER));
+        assert!(!messages[0].message_args.contains_key("open_request"));
+        assert_eq!((state.snapshot_seq, state.counts_seq), (ss + 1, cs));
+        assert!(publish(&mut state).is_empty());
+    }
 }

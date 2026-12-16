@@ -51,7 +51,9 @@ impl State {
     pub fn observe_event(&mut self, input: Observation) -> Effects {
         let mut effects = Effects::default();
         if self.is_settling() {
-            if self.live_terminals().contains(&input.pane().get()) {
+            if self.live_terminals().contains(&input.pane().get())
+                || (self.view.panes.is_none() && matches!(input, Observation::Command { .. }))
+            {
                 self.pending_observations.push(input);
             }
         } else {
@@ -79,6 +81,8 @@ impl State {
                     if kind.is_none() && latched && !is_foreground {
                         self.pending_release.insert(id);
                     }
+                    self.commands.insert(id, command);
+                } else if self.view.panes.is_none() {
                     self.commands.insert(id, command);
                 }
             },
@@ -109,12 +113,14 @@ impl State {
     }
 
     fn record_cwd(&mut self, id: TerminalId, cwd: String, effects: &mut Effects) {
+        let cwd = normalized(cwd);
         if let Some(pane) = self.pane_mut(id.get()) {
             let previous = pane.clone();
-            pane.cwd = Some(normalized(cwd));
+            pane.cwd = Some(cwd.clone());
             if let Some(change) = location_change(pane, Some(&previous)) {
                 effects.panes.push((id, change));
             }
+            self.live_cwds.insert(id.get(), cwd);
         }
     }
 

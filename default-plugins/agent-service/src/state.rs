@@ -57,11 +57,15 @@ pub struct State {
     pending_manifest: Option<PaneManifest>,
     pub(crate) pending_observations: Vec<Observation>,
     tabs: BTreeSet<TabId>,
-    focus_known: bool,
+    focus_candidates: Option<BTreeSet<PaneId>>,
     bootstrapped: bool,
     // A delayed reply identifies terminals by number and cannot prove their incarnation.
     bootstrap_blocked: BTreeSet<u32>,
+    // The screen's launch command is independent of the PTY's foreground samples.
+    // shortcut: a same-command rerun needs an observed status edge, use a host incarnation ID when available.
+    launch_commands: BTreeMap<u32, String>,
     pub(crate) commands: BTreeMap<u32, Option<String>>,
+    pub(crate) live_cwds: BTreeMap<u32, String>,
     pub(crate) pending_release: BTreeSet<u32>,
     pub(crate) waits: BTreeMap<u32, PendingWait>,
     subscribers: Subscribers,
@@ -94,10 +98,12 @@ impl State {
             pending_manifest: None,
             pending_observations: Vec::new(),
             tabs: BTreeSet::new(),
-            focus_known: false,
+            focus_candidates: None,
             bootstrapped: false,
             bootstrap_blocked: BTreeSet::new(),
+            launch_commands: BTreeMap::new(),
             commands: BTreeMap::new(),
+            live_cwds: BTreeMap::new(),
             pending_release: BTreeSet::new(),
             waits: BTreeMap::new(),
             subscribers: Subscribers::default(),
@@ -146,23 +152,10 @@ impl State {
             self.set_owner(session.name);
         }
         let mut effects = Effects::default();
-        let mut manifest = session.panes;
         if self.view.panes.is_none() && !older_owner {
-            for pane in manifest.panes.values_mut().flatten() {
-                if let PaneId::Terminal(id) = pane.id
-                    && let Some(lookup) = lookups.remove(&id)
-                {
-                    if let Some(argv) = lookup.command.filter(|argv| !argv.is_empty()) {
-                        pane.process.terminal_command = Some(argv.join(" "));
-                    }
-                    if lookup.cwd.is_some() {
-                        pane.process.cwd = lookup.cwd;
-                    }
-                }
-            }
-            effects = self.settle(&manifest, &session.tabs, false);
+            effects = self.settle(&session.panes, &session.tabs, false, lookups);
         } else if !older_owner {
-            for fallback in manifest.panes.into_values().flatten() {
+            for fallback in session.panes.panes.into_values().flatten() {
                 let PaneId::Terminal(id) = fallback.id else {
                     continue;
                 };
@@ -182,7 +175,7 @@ impl State {
                         .map(|argv| argv.join(" "))
                         .or(fallback.process.terminal_command);
                 }
-                if pane.cwd.is_none() {
+                if pane.cwd.is_none() && pane.host == fallback.process.host {
                     pane.cwd = lookup.cwd.or(fallback.process.cwd).map(normalized);
                 }
                 if let Some(change) = location_change(pane, Some(&previous)) {
@@ -219,7 +212,7 @@ impl State {
         let Some(manifest) = self.pending_manifest.take() else {
             return Effects::default();
         };
-        self.settle(&manifest, tabs, true)
+        self.settle(&manifest, tabs, true, BTreeMap::new())
     }
 
     /// Current SessionInfo contains its own coherent pane/tab pair. Matching client tabs,
@@ -238,13 +231,16 @@ impl State {
             &session.panes,
             client_tabs.unwrap_or(&session.tabs),
             !owner_changed,
+            BTreeMap::new(),
         );
-        if owner_changed && self.is_settling() {
+        if owner_changed && self.is_settling() && self.view.panes.is_some() {
             self.view.panes = None;
             self.view.suppressed_panes.clear();
             self.view.activity.clear();
             self.view.hooks.clear();
+            self.launch_commands.clear();
             self.commands.clear();
+            self.live_cwds.clear();
             self.pending_release.clear();
             self.waits.clear();
             self.tabs.clear();
@@ -270,12 +266,18 @@ impl State {
         self.view.runs.clear();
         self.view.focused = None;
         self.view.last_focused_agent = None;
-        self.focus_known = false;
+        self.focus_candidates = None;
         self.counts = CountsReply::default();
         true
     }
 
-    fn settle(&mut self, manifest: &PaneManifest, tabs: &[TabInfo], same_owner: bool) -> Effects {
+    fn settle(
+        &mut self,
+        manifest: &PaneManifest,
+        tabs: &[TabInfo],
+        same_owner: bool,
+        mut lookups: BTreeMap<TerminalId, BootstrapLookup>,
+    ) -> Effects {
         let positions: BTreeSet<_> = tabs.iter().map(|tab| tab.position).collect();
         let tab_ids: BTreeSet<_> = tabs.iter().map(|tab| tab.tab_id).collect();
         if positions.len() != tabs.len()
@@ -296,17 +298,18 @@ impl State {
         let mut visible = panes::terminal_panes(manifest, tabs);
         let mut suppressed = panes::suppressed_terminal_panes(manifest, tabs);
         let live = panes::manifest_pane_ids(manifest);
+        self.commands.retain(|id, _| live.contains(id));
         let mut effects = Effects::default();
         let mut gone = Vec::new();
         for id in previous.keys().filter(|id| !live.contains(id)).copied() {
             self.reset_incarnation(id);
+            self.launch_commands.remove(&id);
             if same_owner {
                 effects
                     .panes
                     .push((TerminalId::new(id), PaneChange::Closed));
-                if self.view.manual_kinds.remove(&id).is_some() {
-                    gone.push(id);
-                }
+                self.view.manual_kinds.remove(&id);
+                gone.push(id);
             }
         }
         if same_owner && self.owner.is_known() {
@@ -336,22 +339,52 @@ impl State {
         for pane in visible.iter_mut().chain(&mut suppressed) {
             let id = pane.pane_id;
             let old = previous.get(&id);
+            let launch_changed = match &pane.command {
+                Some(command) => self
+                    .launch_commands
+                    .insert(id, command.clone())
+                    .is_some_and(|old| old != *command),
+                None => {
+                    self.launch_commands.remove(&id);
+                    false
+                },
+            };
             if let Some(old) = old {
-                if old.status != AgentStatus::Running && pane.status == AgentStatus::Running {
+                if pane.status == AgentStatus::Running
+                    && (old.status != AgentStatus::Running || launch_changed)
+                {
                     self.reset_incarnation(id);
                     effects
                         .panes
                         .push((TerminalId::new(id), PaneChange::Replaced));
                 } else {
                     pane.command = pane.command.take().or_else(|| old.command.clone());
-                    pane.cwd = pane.cwd.take().or_else(|| old.cwd.clone());
+                    if pane.host == old.host {
+                        pane.cwd = pane.cwd.take().or_else(|| old.cwd.clone());
+                    } else {
+                        self.live_cwds.remove(&id);
+                    }
                     pane.detected.clone_from(&old.detected);
+                }
+            }
+            if !self.bootstrap_blocked.contains(&id)
+                && let Some(lookup) = lookups.remove(&TerminalId::new(id))
+            {
+                if let Some(argv) = lookup.command.filter(|argv| !argv.is_empty()) {
+                    pane.command = Some(argv.join(" "));
+                }
+                if lookup.cwd.is_some() {
+                    pane.cwd = lookup.cwd;
                 }
             }
             if let Some(command) = self.commands.get(&id) {
                 pane.command.clone_from(command);
             }
-            pane.cwd = pane.cwd.take().map(normalized);
+            pane.cwd = self
+                .live_cwds
+                .get(&id)
+                .cloned()
+                .or_else(|| pane.cwd.take().map(normalized));
             let exited = |pane: &AgentPane| {
                 pane.status != AgentStatus::Running
                     || pane
@@ -387,9 +420,9 @@ impl State {
         }
         self.view.panes = Some(visible);
         self.view.suppressed_panes = suppressed;
-        let focus = settled_focus(manifest, tabs);
-        self.focus_known = focus.is_some();
-        self.view.focused = focus.flatten();
+        let (focused, candidates) = settled_focus(manifest, tabs);
+        self.view.focused = focused;
+        self.focus_candidates = candidates;
         self.update_classification();
 
         for input in std::mem::take(&mut self.pending_observations) {
@@ -404,6 +437,7 @@ impl State {
             self.view.last_focused_agent = None;
         }
         self.commands.remove(&id);
+        self.live_cwds.remove(&id);
         self.pending_release.remove(&id);
         self.forget_observations(id);
         if !self.bootstrapped {
@@ -457,7 +491,10 @@ impl State {
                 self.view.last_focused_agent = Some(id);
             }
             if let Some(id) = self.view.last_focused_agent
-                && !visible.iter().any(|pane| pane.pane_id == id && known(pane))
+                && !visible
+                    .iter()
+                    .chain(&self.view.suppressed_panes)
+                    .any(|pane| pane.pane_id == id && known(pane))
             {
                 self.view.last_focused_agent = None;
             }
@@ -546,12 +583,17 @@ impl State {
     }
 
     pub(crate) fn deliver_waits(&mut self, effects: &mut Effects) {
-        if !self.focus_known {
+        let Some(candidates) = &self.focus_candidates else {
             return;
-        }
+        };
         provider::with_snapshot(&self.providers, || {
             self.waits.retain(|id, wait| {
                 if !wait.matched {
+                    return true;
+                }
+                if candidates.contains(&PaneId::Terminal(TerminalId::new(*id)))
+                    && self.view.focused != Some(*id)
+                {
                     return true;
                 }
                 if self.view.focused != Some(*id)
@@ -580,7 +622,7 @@ impl State {
     ) -> Result<Vec<MessageToPlugin>> {
         let requester = subscription.and_then(|request| self.subscribers.register(request));
         let opening = match subscription {
-            Some(Subscription::Snapshot(request)) if requester.is_some() => Some(request),
+            Some(Subscription::Snapshot(request)) => Some(request),
             _ => None,
         };
         let count_requester = match subscription {
@@ -645,30 +687,33 @@ impl State {
     }
 }
 
-fn settled_focus(manifest: &PaneManifest, tabs: &[TabInfo]) -> Option<Option<u32>> {
-    let mut active = tabs.iter().filter(|tab| tab.active);
-    let tab = active.next()?;
-    if active.next().is_some() {
-        return None;
+fn settled_focus(
+    manifest: &PaneManifest,
+    tabs: &[TabInfo],
+) -> (Option<u32>, Option<BTreeSet<PaneId>>) {
+    let mut active_count = 0;
+    let mut candidates = BTreeSet::new();
+    for tab in tabs.iter().filter(|tab| tab.active) {
+        active_count += 1;
+        candidates.extend(
+            manifest
+                .panes
+                .get(&tab.position)
+                .into_iter()
+                .flatten()
+                .filter(|pane| {
+                    pane.focus.is_focused
+                        && pane.focus.is_floating == tab.are_floating_panes_visible
+                        && (!pane.focus.is_suppressed || pane.focus.is_stack_list_member)
+                })
+                .map(|pane| pane.id),
+        );
     }
-    let mut focused = manifest
-        .panes
-        .get(&tab.position)
-        .into_iter()
-        .flatten()
-        .filter(|pane| {
-            pane.focus.is_focused
-                && pane.focus.is_floating == tab.are_floating_panes_visible
-                && (!pane.focus.is_suppressed || pane.focus.is_stack_list_member)
-        });
-    let pane = focused.next();
-    if focused.next().is_some() {
-        return None;
-    }
-    Some(
-        pane.filter(|pane| !pane.is_plugin())
-            .map(|pane| pane.id.legacy_parts().0),
-    )
+    let focused = match candidates.first() {
+        Some(PaneId::Terminal(id)) if active_count == 1 && candidates.len() == 1 => Some(id.get()),
+        _ => None,
+    };
+    (focused, (active_count > 0).then_some(candidates))
 }
 
 pub(crate) fn activity_candidate(pane: &AgentPane, manual: &BTreeMap<u32, String>) -> bool {

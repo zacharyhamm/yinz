@@ -281,6 +281,30 @@ fn same_layer_multiple_client_focus_cannot_suppress_a_wait_for_the_wrong_pane() 
     assert!(settle(&mut state, vec![waiting, other]).waiting.is_empty());
 }
 
+#[test]
+fn a_pane_outside_the_client_focus_candidates_notifies_before_session_end() {
+    let mut state = state();
+    let terminal = pane(TERM, "waiting", Some("claude"));
+    let mut a = pane(TerminalId::new(8), "client A", None);
+    a.focus.is_focused = true;
+    let mut b = pane(TerminalId::new(9), "client B", None);
+    b.focus.is_focused = true;
+    settle(&mut state, vec![terminal.clone(), a.clone(), b]);
+    assert_eq!(state.snapshot().focused, None);
+
+    let text = "Which worktree should I use?";
+    let effects = state.observe_event(question("wait", text));
+    assert_eq!(effects.waiting.len(), 1);
+    assert_eq!(effects.waiting[0].pane, TERM);
+    assert_eq!(effects.waiting[0].text.lines().nth(1), Some(text));
+    assert!(state.observe_event(notification("wait")).waiting.is_empty());
+    state.observe_event(hook(
+        json!({"hook_event_name": "SessionEnd", "session_id": "wait"}),
+    ));
+    assert!(state.snapshot().hooks.is_empty());
+    assert!(settle(&mut state, vec![terminal, a]).waiting.is_empty());
+}
+
 fn reading(text: &str, output_age: u64) -> BTreeMap<TerminalId, PaneContents> {
     BTreeMap::from([(
         TERM,
@@ -355,6 +379,7 @@ fn activity_uses_a_real_baseline_and_only_proposes_against_the_raw_record() {
 fn suppression_drops_idle_baseline_and_idle_polls_change_only_the_snapshot() {
     let mut state = state();
     let mut terminal = pane(TERM, "shell", Some("codex"));
+    terminal.focus.is_focused = true;
     settle(&mut state, vec![terminal.clone()]);
     subscribe(&mut state);
     let sample = reading("output", 0);
@@ -368,15 +393,30 @@ fn suppression_drops_idle_baseline_and_idle_polls_change_only_the_snapshot() {
     assert_eq!(payload(&messages, AGENT_SNAPSHOT)["activity"]["7"][1], 2);
 
     terminal.focus.is_suppressed = true;
-    settle(&mut state, vec![terminal.clone()]);
+    terminal.focus.is_focused = false;
+    let mut editor = pane(TerminalId::new(8), "editor", None);
+    editor.focus.is_focused = true;
+    settle(&mut state, vec![terminal.clone(), editor.clone()]);
     state.sample_activity(&sample, INTERVAL);
     assert!(state.snapshot().activity.is_empty());
-    assert_eq!(payload(&publish(&mut state), AGENT_COUNTS)["total"], 0);
+    let messages = publish(&mut state);
+    assert_eq!(payload(&messages, AGENT_COUNTS)["total"], 0);
+    assert_eq!(
+        payload(&messages, AGENT_SNAPSHOT)["last_focused_agent"],
+        TERM.get()
+    );
     terminal.focus.is_suppressed = false;
-    settle(&mut state, vec![terminal]);
+    settle(&mut state, vec![terminal, editor.clone()]);
     state.sample_activity(&BTreeMap::new(), INTERVAL);
     assert!(state.snapshot().activity.is_empty());
-    let counts = payload(&publish(&mut state), AGENT_COUNTS);
+    let messages = publish(&mut state);
+    assert_eq!(
+        payload(&messages, AGENT_SNAPSHOT)["last_focused_agent"],
+        TERM.get()
+    );
+    let counts = payload(&messages, AGENT_COUNTS);
     assert_eq!(counts["unknown"], 1);
     assert_eq!(counts["idle"], 0);
+    settle(&mut state, vec![editor]);
+    assert!(payload(&publish(&mut state), AGENT_SNAPSHOT)["last_focused_agent"].is_null());
 }
