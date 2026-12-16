@@ -256,12 +256,12 @@ fn replaced_directory_path_cannot_redirect_snapshot_descent() {
         vec![(PathBuf::from("frontend/app.js"), "confined".into())]
     );
     assert!(fingerprint(&directory).unwrap().is_empty());
-    let retained = snapshot(Some(&directory)).unwrap();
+    let retained = snapshot(Some(&directory), &root).unwrap();
     assert!(!retained.path().join("plugins/builtins/frontend").exists());
 }
 
 #[test]
-fn session_generation_distinguishes_invalid_roots_and_refuses_oversized_snapshots() {
+fn session_generation_distinguishes_invalid_roots_and_retains_servable_bytes() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
     fs::create_dir_all(root.parent().unwrap()).unwrap();
@@ -280,14 +280,28 @@ fn session_generation_distinguishes_invalid_roots_and_refuses_oversized_snapshot
         .unwrap()
         .set_len(9 * 1024 * 1024)
         .unwrap();
-    let error = source_path(&entry).unwrap_err();
-    assert!(format!("{error:#}").contains("builtin source generation exceeds source limits"));
+    fs::write(&entry, "edited").unwrap();
+    assert_eq!(source_path(&entry).unwrap(), entry);
+    let scheme = root.join("too-large.scm");
+    File::create(&scheme)
+        .unwrap()
+        .set_len(9 * 1024 * 1024)
+        .unwrap();
+    let error = format!("{:#}", source_path(&entry).unwrap_err());
+    assert!(error.contains("builtin source generation exceeds source limits"));
+    assert!(error.contains(scheme.to_str().unwrap()));
     let backup = data.path().join("backup");
     fs::rename(&root, &backup).unwrap();
     fs::create_dir(&root).unwrap();
-    assert_eq!(fs::read(source_path(&entry).unwrap()).unwrap(), b"old");
+    assert_eq!(fs::read(source_path(&entry).unwrap()).unwrap(), b"edited");
+    assert_eq!(
+        fs::metadata(source_path(&custom).unwrap()).unwrap().len(),
+        WEB_ASSET_FILE_LIMIT + 1
+    );
     drop(pin);
     fs::remove_dir(&root).unwrap();
     fs::rename(&backup, &root).unwrap();
     assert!(pin_session_generation(data.path()).is_err());
+    fs::remove_file(scheme).unwrap();
+    pin_session_generation(data.path()).unwrap();
 }

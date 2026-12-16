@@ -123,6 +123,63 @@ fn configure_sdk(fixture: &Fixture) {
     .unwrap();
 }
 
+fn install_web(data: &Path, release: &str) {
+    let builtins = data.join("plugins/builtins");
+    fs::create_dir_all(builtins.join("web/static")).unwrap();
+    fs::write(
+        builtins.join("web.scm"),
+        r#"(define (load config)
+  (yinz-command (hash "HttpAssets" (hash "prefix" "/static/" "directory" "web/static"))))"#,
+    )
+    .unwrap();
+    fs::write(
+        builtins.join("web/static/generation.js"),
+        format!("/* generation {release} */"),
+    )
+    .unwrap();
+}
+
+fn configure_web(fixture: &Fixture) {
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.root.path().join("config.kdl"))
+        .unwrap();
+    writeln!(config, "web {{ enabled true; port 0; }}").unwrap();
+}
+
+fn assert_web(fixture: &Fixture, session: &str, release: &str, previous: Option<u64>) -> u64 {
+    use std::{io::Read, net::TcpStream};
+    let (generation, address) = wait_for("fresh web publication", || {
+        yinz_web::listener_file::inspect(&fixture.data)
+            .unwrap()
+            .into_iter()
+            .find_map(|listener| {
+                if !listener.is_current() || listener.record.session != session {
+                    return None;
+                }
+                let app = listener.record.application?;
+                let generation = app.generation?;
+                (app.ready() && Some(generation) != previous)
+                    .then_some((generation, listener.record.address))
+            })
+    });
+    let mut connection = TcpStream::connect_timeout(&address, TIMEOUT).unwrap();
+    connection.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        connection,
+        "GET /static/generation.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    connection.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(
+        reply.split_once("\r\n\r\n").unwrap().1,
+        format!("/* generation {release} */")
+    );
+    generation
+}
+
 fn launch(fixture: &Fixture, session: &str) -> (std::process::ExitStatus, Vec<u8>, Vec<u8>) {
     let script = fixture.root.path().join("generation-terminal");
     yinz_test_support::write_warm_script(
@@ -193,35 +250,47 @@ fn attach(fixture: &Fixture, session: &str) -> Attached {
 }
 
 fn assert_refused(fixture: &Fixture) {
-    let session = "split-generation";
-    let (_, _, stderr) = launch(fixture, session);
-    let log = fixture.root.path().join(format!(
-        "tmp/yinz-{}/yinz-log/yinz.log",
-        nix::unistd::Uid::current()
-    ));
-    let stderr = String::from_utf8_lossy(&stderr);
-    wait_for("split-installation recovery diagnostic", || {
-        let log = fs::read_to_string(&log).unwrap_or_default();
-        [stderr.as_ref(), &log]
-            .iter()
-            .any(|text| {
-                text.contains("update --recover")
-                    && text.contains("incoherent installation update tuple (Publishing)")
-            })
-            .then_some(())
-    });
-    let endpoint = socket(fixture, session);
-    wait_for("refused server to release its socket and ownership", || {
-        use yinz_ipc::session_ownership::SessionOwnership;
-        (!endpoint.exists() && SessionOwnership::acquire(&endpoint).unwrap().is_some())
-            .then_some(())
-    });
-    assert!(!fixture
-        .root
-        .path()
-        .join("cache/yinz/session_info")
-        .join(session)
-        .exists());
+    use yinz_runtime::{paths::PathInputs, session_recovery, RuntimePaths};
+
+    let paths = RuntimePaths::resolve(&PathInputs::for_root(fixture.root.path())).unwrap();
+    let existing = "split-existing";
+    let checkpoint = paths.session_info_folder(&existing.into());
+    yinz_runtime::session_checkpoint::write_checkpoint(
+        &checkpoint,
+        "",
+        &("layout { pane; }".into(), BTreeMap::new()),
+    )
+    .unwrap();
+    let run = session_recovery::begin(&checkpoint).unwrap();
+    session_recovery::acknowledge(&checkpoint, &run).unwrap();
+
+    let fresh = "split-generation";
+    for session in [fresh, existing] {
+        let (status, stdout, stderr) = launch(fixture, session);
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert_eq!(status.code(), Some(1), "{status}: {stdout:?} {stderr}");
+        assert!(
+            stderr.contains("incoherent installation update tuple (Publishing)")
+                && stderr.contains(&format!(
+                    "'{}' --data-dir '{}' update --recover",
+                    fixture.binary.canonicalize().unwrap().display(),
+                    fixture.data.display()
+                )),
+            "{stderr}"
+        );
+        let endpoint = socket(fixture, session);
+        wait_for("refused server to release its socket and ownership", || {
+            use yinz_ipc::session_ownership::SessionOwnership;
+            (!endpoint.exists() && SessionOwnership::acquire(&endpoint).unwrap().is_some())
+                .then_some(())
+        });
+    }
+    assert!(!paths.session_info_folder(&fresh.into()).exists());
+    assert_eq!(
+        fs::read_to_string(checkpoint.join("recovery-run")).unwrap(),
+        run
+    );
+    assert_eq!(session_recovery::pending(&checkpoint).unwrap(), None);
 }
 
 fn cli(fixture: &Fixture, session: &str, args: &[&str]) {
@@ -384,6 +453,12 @@ fn exchange(rollback: bool) {
     configure_sdk(&a);
     install_scheme(&a.data, "A");
     install_scheme(&release, "B");
+    install_web(&a.data, "A");
+    install_web(&release, "B");
+    configure_web(&a);
+    configure_web(&b);
+    yinz_web::auth::password::write(&a.data, &"generation test password".to_owned().into())
+        .unwrap();
     let custom = a.data.join("plugins/builtins/custom.scm");
     let unrelated = a.data.join("unrelated");
     fs::write(&custom, "; custom").unwrap();
@@ -399,6 +474,7 @@ fn exchange(rollback: bool) {
 
     let a_inventory = start(&a, "generation-a", &operation);
     let attached = attach(&a, "generation-a");
+    let a_web = assert_web(&a, "generation-a", "A", None);
     let open = || Transaction::open(&a.binary, &a.data, &operation).unwrap();
     if rollback {
         open().publish_prefix_for_test(1).unwrap();
@@ -415,6 +491,7 @@ fn exchange(rollback: bool) {
     assert_ne!(a_inventory.server_pid, b_inventory.server_pid);
     let attached_b = attach(&b, "generation-b");
     load_scheme(&b, "generation-b", "tab-bar", "B");
+    let b_web = assert_web(&b, "generation-b", "B", None);
     #[cfg(target_os = "linux")]
     let published_b = fs::metadata(&b.binary).unwrap();
     let mut transaction = open();
@@ -476,6 +553,17 @@ fn exchange(rollback: bool) {
         load_scheme(&restored, "restored-a", "tab-bar", "A");
         drop(attached_restored);
         stop(&restored, "restored-a", &inventory);
+    }
+    for (fixture, session, release, generation) in [
+        (&a, "generation-a", "A", a_web),
+        (&b, "generation-b", "B", b_web),
+    ] {
+        cli(
+            fixture,
+            session,
+            &["plugins", "reload", "yinz:web", "--json"],
+        );
+        assert_web(fixture, session, release, Some(generation));
     }
     assert_eq!(fs::read(&custom).unwrap(), b"; custom");
     assert_eq!(fs::read(&unrelated).unwrap(), b"keep");

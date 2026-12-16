@@ -7,7 +7,7 @@ use std::{
     path::{Component, Path},
 };
 use yinz_runtime::{
-    builtin_generation::web_asset_mime,
+    builtin_generation::{web_asset_mime, WEB_ASSET_FILE_LIMIT},
     errors::prelude::*,
     fs_beneath::{directory_entries, open_beneath, open_root},
 };
@@ -37,26 +37,13 @@ pub(crate) fn load_directory(
     } else {
         None
     };
-    let (base, relative) = if let Some(relative) = directory.strip_prefix("builtin:") {
-        let builtin = yinz_runtime::builtin_generation::source_path(
-            &data_dir.join("plugins/builtins/web.scm"),
-        )?;
+    let (installed_source, relative) = if let Some(relative) = directory.strip_prefix("builtin:") {
         (
-            builtin
-                .parent()
-                .context("builtin has no parent")?
-                .to_owned(),
+            data_dir.join("plugins/builtins/web.scm"),
             Path::new(relative),
         )
     } else {
-        let source = yinz_runtime::builtin_generation::source_path(source)?;
-        (
-            source
-                .parent()
-                .context("plugin source has no parent")?
-                .to_owned(),
-            Path::new(directory),
-        )
+        (source.to_owned(), Path::new(directory))
     };
     anyhow::ensure!(
         !relative.as_os_str().is_empty()
@@ -65,12 +52,27 @@ pub(crate) fn load_directory(
                 .all(|part| matches!(part, Component::Normal(_))),
         "asset directory must be a confined relative path"
     );
-    let root = open_beneath(&open_root(&base)?, relative)?;
-    anyhow::ensure!(
-        root.metadata().context("inspect asset root")?.is_dir(),
-        "asset root is not a directory"
-    );
-    load_tree(root)
+    let installed_base = installed_source
+        .parent()
+        .context("plugin source has no parent")?;
+    (|| {
+        let selected_source = yinz_runtime::builtin_generation::source_path(&installed_source)?;
+        let base = selected_source
+            .parent()
+            .context("plugin source has no parent")?;
+        let root = open_beneath(&open_root(base)?, relative)?;
+        anyhow::ensure!(
+            root.metadata().context("inspect asset root")?.is_dir(),
+            "asset root is not a directory"
+        );
+        load_tree(root)
+    })()
+    .with_context(|| {
+        format!(
+            "load assets from {}",
+            installed_base.join(relative).display()
+        )
+    })
 }
 
 pub(crate) fn load_tree(root: File) -> Result<BTreeMap<String, StaticFile>> {
@@ -98,17 +100,17 @@ pub(crate) fn load_tree(root: File) -> Result<BTreeMap<String, StaticFile>> {
             };
             count += 1;
             anyhow::ensure!(
-                count <= 256 && metadata.len() <= 2 * 1024 * 1024,
-                "asset file count or size exceeded"
+                count <= 256 && metadata.len() <= WEB_ASSET_FILE_LIMIT,
+                "asset file count or size exceeded at {path}"
             );
             let mut bytes = Vec::new();
-            file.take(2 * 1024 * 1024 + 1)
+            file.take(WEB_ASSET_FILE_LIMIT + 1)
                 .read_to_end(&mut bytes)
                 .context("freeze asset bytes")?;
             total += bytes.len();
             anyhow::ensure!(
-                bytes.len() <= 2 * 1024 * 1024 && total <= 8 * 1024 * 1024,
-                "asset tree size exceeded"
+                bytes.len() as u64 <= WEB_ASSET_FILE_LIMIT && total <= 8 * 1024 * 1024,
+                "asset tree size exceeded at {path}"
             );
             files.insert(path, freeze(bytes, content_type));
         }

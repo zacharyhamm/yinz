@@ -407,6 +407,9 @@ pub trait ServerConnection {
     /// is distinguishable from "that frame was garbage": the first is terminal
     /// and must not be retried, the second may be.
     fn recv_from_server(&self) -> IpcRecv<ServerToClientMsg>;
+    fn recv_from_server_until(&self, _deadline: time::Instant) -> IpcRecv<ServerToClientMsg> {
+        self.recv_from_server()
+    }
     /// Establish a connection with the server socket.
     ///
     /// Fails rather than waiting forever: the server this is waiting on may
@@ -820,6 +823,18 @@ impl ServerConnection for ClientOsInputOutput {
         }
         match receiver.as_mut() {
             Some(receiver) => receiver.recv_server_msg(),
+            None => IpcRecv::Eof,
+        }
+    }
+    fn recv_from_server_until(&self, deadline: time::Instant) -> IpcRecv<ServerToClientMsg> {
+        let Ok(mut receiver) = self.receive_instructions_from_server.lock() else {
+            return IpcRecv::Eof;
+        };
+        if !self.is_current_connection() {
+            return IpcRecv::Eof;
+        }
+        match receiver.as_mut() {
+            Some(receiver) => receiver.recv_server_msg_until(deadline),
             None => IpcRecv::Eof,
         }
     }

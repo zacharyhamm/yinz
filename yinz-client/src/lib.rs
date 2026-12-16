@@ -1304,14 +1304,37 @@ pub fn start_server_detached(
         startup.first_message(&mut os_input, info, Default::default())
     });
 
-    if let Err(e) = startup_stage("client.connect", || os_input.connect_to_server(&ipc_pipe)) {
-        // No terminal was claimed on this path (`teardown` is `None`), so this
-        // is a plain message on stderr.
-        ClientTeardown::exit_after_startup_error(startup.teardown, e.to_string());
+    if let Err(error) = await_detached_start(&*os_input, &ipc_pipe, first_msg) {
+        ClientTeardown::exit_after_startup_error(startup.teardown, format!("{error:#}"));
     }
+}
+
+fn await_detached_start(
+    os_input: &dyn ClientOsApi,
+    path: &Path,
+    first_msg: ClientToServerMsg,
+) -> Result<()> {
+    use yinz_ipc::ipc::IpcRecv;
+
+    startup_stage("client.connect", || os_input.connect_to_server(path))
+        .context("connect to the new session")?;
     startup_stage("client.send_first_message", || {
         os_input.send_to_server(first_msg)
     });
+    let deadline = std::time::Instant::now() + os_input_output::CONNECT_TO_SERVER_TIMEOUT;
+    loop {
+        match os_input.recv_from_server_until(deadline) {
+            IpcRecv::Msg(ServerToClientMsg::Connected { .. }, _) => return Ok(()),
+            IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => {
+                bail!("{}", exit_reason.message(None));
+            },
+            IpcRecv::Eof => bail!("the server closed the connection during session startup"),
+            _ if std::time::Instant::now() >= deadline => {
+                bail!("timed out waiting for session startup")
+            },
+            _ => {},
+        }
+    }
 }
 
 #[cfg(any(test, feature = "attachment-test-support"))]

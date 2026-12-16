@@ -450,9 +450,11 @@ fn owned_services(
             crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             runner_probe::REQUESTS.set(requests);
+            let generation = crate::pin_generation(&data_dir).unwrap();
             plugin_thread_main(
                 plugin_bus,
                 data_dir,
+                generation,
                 data_access,
                 Box::default(),
                 Some(layout_dir),
@@ -554,9 +556,11 @@ fn owned_server(
         .spawn(move || {
             let _scope = rv::enter(producer, "plugin");
             crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
+            let generation = crate::pin_generation(&data_dir).unwrap();
             plugin_thread_main(
                 plugin_bus,
                 data_dir,
+                generation,
                 data_access,
                 Box::default(),
                 None,
@@ -669,9 +673,11 @@ fn owned_pty_and_layout(
         .spawn(move || {
             let _scope = rv::enter(producer, "plugin");
             crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
+            let generation = crate::pin_generation(&data_dir).unwrap();
             plugin_thread_main(
                 plugin_bus,
                 data_dir,
+                generation,
                 data_access,
                 layout,
                 Some(layout_dir),
@@ -770,9 +776,11 @@ fn owned_jobs(
         .spawn(move || {
             let _scope = rv::enter(producer, "plugin");
             crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
+            let generation = crate::pin_generation(&data_dir).unwrap();
             plugin_thread_main(
                 plugin_bus,
                 data_dir,
+                generation,
                 data_access,
                 Box::default(),
                 None,

@@ -3284,7 +3284,8 @@ fn verified_pin_reaches_both_role_specs() {
     let verified = std::env::var_os("YINZ_PIN_PROBE").is_some();
     {
         let mut test = TestBridge::new();
-        let (_builtins, pin) = crate::pin_generation(test._dirs[0].path()).unwrap();
+        let crate::PinnedGeneration(_builtins, pin) =
+            crate::pin_generation(test._dirs[0].path()).unwrap();
         assert_eq!(pin.verified_image().unwrap(), verified);
         let image = pin.image();
         assert_eq!(image.is_some(), verified);

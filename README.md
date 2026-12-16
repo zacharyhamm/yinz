@@ -195,9 +195,13 @@ command reports whether it removed staging directories or released the installat
 
 A new server refuses to start while an active claim describes a split or
 unverifiable executable and builtin installation. Use the executable that owns
-the claim for `update --recover`, with the same data directory. If another
-installation owns the claim, recover from that installation. If the claim or
-journal is missing, unreadable, or malformed, ask the installation owner to
+the claim and the original data directory:
+
+```sh
+'/path/to/installed/yinz' --data-dir '/path/to/original/data' update --recover
+```
+
+If the claim or journal is missing, unreadable, or malformed, ask the installation owner to
 check the records and permissions before retrying. Existing servers keep using
 their pinned executable and builtin generation during recovery.
 

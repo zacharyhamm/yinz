@@ -79,6 +79,37 @@ fn builtin_assets_remain_in_the_retained_generation_after_exchange() {
 }
 
 #[test]
+fn builtin_assets_remain_invalid_when_an_oversized_file_is_requested() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("plugins/builtins");
+    let oversized = root.join("web/static/custom.json");
+    std::fs::create_dir_all(oversized.parent().unwrap()).unwrap();
+    File::create(&oversized)
+        .unwrap()
+        .set_len(WEB_ASSET_FILE_LIMIT + 1)
+        .unwrap();
+    let _generation =
+        yinz_runtime::builtin_generation::pin_session_generation(data.path()).unwrap();
+    let assert_invalid_site = || {
+        let error =
+            load_directory(data.path(), &root.join("web.scm"), "builtin:web/static").unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(root.join("web/static").to_str().unwrap()),
+            "{error}"
+        );
+        assert!(
+            error.contains("asset file count or size exceeded at custom.json"),
+            "{error}"
+        );
+    };
+    assert_invalid_site();
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::create_dir_all(root.join("web/static")).unwrap();
+    assert_invalid_site();
+}
+
+#[test]
 fn aggregate_asset_bytes_are_bounded_and_exact_limit_is_accepted() {
     let temp = tempfile::tempdir().unwrap();
     for i in 0..4 {

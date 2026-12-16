@@ -103,7 +103,7 @@ pub fn pin_session_generation(data_dir: &Path) -> Result<SessionGeneration> {
     let root = open_installed_root(&lock)?;
     let identity = directory_identity(root.as_ref())?;
     let fingerprint = root.as_ref().map(fingerprint).transpose()?;
-    let snapshot = snapshot(root.as_ref())?;
+    let snapshot = snapshot(root.as_ref(), &data_dir.join("plugins/builtins"))?;
     let generation = Arc::new(Generation {
         _root: root,
         identity,
@@ -168,7 +168,7 @@ pub fn source_path(source: &Path) -> Result<PathBuf> {
             if let Some(current) = current {
                 let fingerprint = Some(fingerprint(&current)?);
                 if state.fingerprint != fingerprint {
-                    state.snapshot = snapshot(Some(&current))?;
+                    state.snapshot = snapshot(Some(&current), root)?;
                     state.fingerprint = fingerprint;
                 }
             }
@@ -204,6 +204,8 @@ fn directory_identity(directory: Option<&File>) -> Result<Option<(u64, u64)>> {
         })
         .transpose()
 }
+
+pub const WEB_ASSET_FILE_LIMIT: u64 = 2 * 1024 * 1024;
 
 pub fn web_asset_mime(path: &Path) -> Option<&'static str> {
     Some(match path.extension()?.to_str()? {
@@ -293,8 +295,8 @@ fn fingerprint(source: &File) -> Result<Fingerprint> {
     Ok(entries)
 }
 
-fn snapshot(source: Option<&File>) -> Result<tempfile::TempDir> {
-    const FILE_LIMIT: u64 = 8 * 1024 * 1024;
+fn snapshot(source: Option<&File>, installed: &Path) -> Result<tempfile::TempDir> {
+    const SOURCE_FILE_LIMIT: u64 = 8 * 1024 * 1024;
     const SNAPSHOT_LIMIT: u64 = 64 * 1024 * 1024;
     let snapshot = tempfile::Builder::new()
         .prefix("yinz-builtin-generation-")
@@ -303,24 +305,39 @@ fn snapshot(source: Option<&File>) -> Result<tempfile::TempDir> {
     if let Some(source) = source {
         let destination = snapshot.path().join("plugins/builtins");
         let mut bytes = 0;
-        walk_sources(source, Path::new(""), 0, &mut 0, &mut |path, file| {
-            let path = destination.join(path);
+        walk_sources(source, Path::new(""), 0, &mut 0, &mut |relative, file| {
+            let path = destination.join(relative);
             let Some((input, metadata)) = file else {
                 return fs::create_dir_all(path).context("create builtin generation directory");
             };
-            anyhow::ensure!(
-                metadata.len() <= FILE_LIMIT && bytes + metadata.len() <= SNAPSHOT_LIMIT,
-                "builtin source generation exceeds source limits at {}",
-                path.display()
-            );
+            let web_asset = web_asset_mime(relative).is_some();
+            let file_limit = if web_asset {
+                WEB_ASSET_FILE_LIMIT
+            } else {
+                SOURCE_FILE_LIMIT
+            };
             let mut output = File::create(&path).context("create retained builtin source")?;
-            let copied = std::io::copy(&mut input.take(FILE_LIMIT + 1), &mut output)
-                .context("retain builtin source generation")?;
+            let copied = if metadata.len() > file_limit {
+                file_limit + 1
+            } else {
+                std::io::copy(&mut input.take(file_limit + 1), &mut output)
+                    .context("retain builtin source generation")?
+            };
+            if web_asset && copied > file_limit {
+                // Keep the site's size error after exchange without retaining unservable bytes.
+                output
+                    .set_len(0)
+                    .context("discard oversized web asset bytes")?;
+                output
+                    .set_len(file_limit + 1)
+                    .context("retain oversized web asset size")?;
+                return Ok(());
+            }
             bytes += copied;
             anyhow::ensure!(
-                copied <= FILE_LIMIT && bytes <= SNAPSHOT_LIMIT,
+                copied <= file_limit && bytes <= SNAPSHOT_LIMIT,
                 "builtin source generation exceeds source limits at {}",
-                path.display()
+                installed.join(relative).display()
             );
             Ok(())
         })?;

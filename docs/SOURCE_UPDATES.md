@@ -131,8 +131,13 @@ retaining the build record and log.
 
 A new server can start only from a coherent executable and builtin generation
 while an update claim is active. If it refuses to start, use the executable
-identified as the claim's owner and the original data directory. Follow the
-[installation and session recovery instructions](../README.md#publishing-a-release).
+identified as the claim's owner and the original data directory:
+
+```sh
+'/path/to/installed/yinz' --data-dir '/path/to/original/data' update --recover
+```
+
+Follow the [installation and session recovery instructions](../README.md#publishing-a-release).
 Keep the update records for the installation owner to inspect if startup reports
 that they are missing, malformed, or unreadable.
 

@@ -99,12 +99,14 @@ use {
     yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::plugins::PluginAliases,
 };
 
-fn pin_generation(
-    data_dir: &std::path::Path,
-) -> Result<(
+pub struct PinnedGeneration(
     yinz_runtime::builtin_generation::SessionGeneration,
     Arc<plugin_authoring::worker::PinnedExecutable>,
-)> {
+);
+
+pub fn pin_generation(data_dir: &std::path::Path) -> Result<PinnedGeneration> {
+    std::fs::create_dir_all(data_dir.join("plugins"))
+        .context("create builtin generation parent")?;
     let startup_generation = yinz_steel_builtins::read_guard(data_dir)
         .context("pin installation while this server starts")?;
     yinz_runtime::install_transaction::verify_startup(data_dir, || {
@@ -119,7 +121,7 @@ fn pin_generation(
     let worker_generation = plugin_authoring::worker::pin_server_executable()
         .context("retain this server's worker executable")?;
     drop(startup_generation);
-    Ok((builtin_generation, worker_generation))
+    Ok(PinnedGeneration(builtin_generation, worker_generation))
 }
 fn assign_worker(bridge: &mut PluginBridge, pin: Arc<plugin_authoring::worker::PinnedExecutable>) {
     bridge.worker_image = Some(pin);
@@ -129,6 +131,7 @@ fn assign_worker(bridge: &mut PluginBridge, pin: Arc<plugin_authoring::worker::P
 pub fn plugin_thread_main(
     bus: Bus<PluginInstruction>,
     data_dir: PathBuf,
+    PinnedGeneration(_builtin_generation, worker_generation): PinnedGeneration,
     data_access: Arc<DataAccess>,
     mut layout: Box<Layout>,
     layout_dir: Option<PathBuf>,
@@ -166,9 +169,6 @@ pub fn plugin_thread_main(
 ) -> Result<()> {
     info!("Plugin main thread starts");
     let mut notification_policy = None;
-    std::fs::create_dir_all(data_dir.join("plugins"))
-        .context("create builtin generation parent")?;
-    let (_builtin_generation, worker_generation) = pin_generation(&data_dir)?;
     let yinz_data_dir = data_dir.clone();
     layout.populate_plugin_aliases_in_layout(&plugin_aliases);
 

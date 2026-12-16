@@ -205,6 +205,18 @@ fn interactive_startup_respects_splash_option_and_detached_startup_stays_quiet()
         }
     }
     let os = FakeClientOsApi::new().capturing_stdout();
+    os.queue_from_server(ServerToClientMsg::Connected {
+        native_render_revision: None,
+        warp_companions: false,
+        warp_held_terminals: false,
+        warp_agent_tracking: false,
+        warp_pane_metadata: false,
+        warp_terminal_state: 0,
+        signal_quit: true,
+        update_protocol: 0,
+        server_version: String::new(),
+        server_host: String::new(),
+    });
     let outcome = start_client(
         crate::test_support::test_paths(),
         Box::new(os.clone()),

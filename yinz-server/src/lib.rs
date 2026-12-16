@@ -1449,14 +1449,8 @@ fn run_server(
     let session_checkpoint = Arc::new(background_jobs::SessionCheckpointWriter::new(
         paths.session_info_dir().to_path_buf(),
     ));
-    let begin_run = || {
-        yinz_runtime::session_recovery::begin(
-            &paths.session_info_folder(&session_identity.current()),
-        )
-        .to_log()
-        .ok()
-    };
-    let mut recovery_run = if named.is_none() { begin_run() } else { None };
+    let startup_session_name = session_identity.current();
+    let mut recovery_run = None;
     let listener = match startup_stage("server.bind_socket", || {
         ownership.bind_for_startup(named.is_some())
     }) {
@@ -1871,32 +1865,14 @@ fn run_server(
             }
             // Advertise on the attachment itself: ConnStatus probes use a separate,
             // short-lived socket and cannot negotiate a later connection's capabilities.
-            if let ServerInstruction::FirstClientConnected(_, client_id)
-            | ServerInstruction::AttachClient(_, _, _, client_id)
+            if let ServerInstruction::AttachClient(_, _, _, client_id)
             | ServerInstruction::AttachWatcherClient(client_id, _) = &instruction
             {
-                os_input
-                    .send_to_client(
-                        *client_id,
-                        ServerToClientMsg::Connected {
-                            native_render_revision: (!matches!(
-                                instruction,
-                                ServerInstruction::AttachWatcherClient(..)
-                            ))
-                            .then_some(yinz_types::render_negotiation::REVISION),
-                            warp_companions: true,
-                            warp_held_terminals: true,
-                            warp_agent_tracking: true,
-                            warp_pane_metadata: true,
-                            warp_terminal_state: yinz_types::data::WARP_TERMINAL_STATE_VERSION,
-                            signal_quit: true,
-                            update_protocol: yinz_types::session_update::PROTOCOL_VERSION,
-                            server_version: yinz_runtime::consts::VERSION.to_owned(),
-                            server_host: yinz_runtime::host_identity::host_display_name(),
-                        },
-                    )
-                    .context("advertise attachment capabilities")
-                    .non_fatal();
+                advertise_attachment(
+                    &*os_input,
+                    *client_id,
+                    matches!(instruction, ServerInstruction::AttachWatcherClient(..)),
+                );
             }
             match instruction {
                 ServerInstruction::FirstClientConnected(cli_assets, client_id) => {
@@ -2042,7 +2018,18 @@ fn run_server(
                             client_id,
                         )
                     })
-                    .context("initialize session workers")?;
+                    .context("initialize session workers")
+                    .inspect_err(|error| {
+                        os_input
+                            .send_to_client(
+                                client_id,
+                                ServerToClientMsg::Exit {
+                                    exit_reason: ExitReason::Error(format!("{error:#}")),
+                                },
+                            )
+                            .context("report refusal to the opening client")
+                            .non_fatal();
+                    })?;
                     let dirs = match &named {
                         Some(selection) => {
                             yinz_config::config::ConfigWatchDirs::Named(selection.config.clone())
@@ -2089,9 +2076,18 @@ fn run_server(
                         client_id,
                         supports_session_requests,
                     )?;
-                    if named.is_some() {
-                        recovery_run = begin_run();
-                    }
+                    let recovery_session = if named.is_some() {
+                        session_identity.current()
+                    } else {
+                        startup_session_name.clone()
+                    };
+                    recovery_run = yinz_runtime::session_recovery::begin(
+                        &paths.session_info_folder(&recovery_session),
+                    )
+                    .to_log()
+                    .ok();
+                    // Detached creation waits for this acknowledgement before reporting success.
+                    advertise_attachment(&*os_input, client_id, false);
                     with_session(&session_data, |session| {
                         session
                             .senders
@@ -3573,6 +3569,28 @@ fn session_start_cwd(client_cwd: Option<&Path>, options: &Options) -> Option<Pat
         .or_else(|| options.default_cwd.clone())
 }
 
+fn advertise_attachment(os_input: &dyn ServerOsApi, client_id: ClientId, watcher: bool) {
+    os_input
+        .send_to_client(
+            client_id,
+            ServerToClientMsg::Connected {
+                native_render_revision: (!watcher)
+                    .then_some(yinz_types::render_negotiation::REVISION),
+                warp_companions: true,
+                warp_held_terminals: true,
+                warp_agent_tracking: true,
+                warp_pane_metadata: true,
+                warp_terminal_state: yinz_types::data::WARP_TERMINAL_STATE_VERSION,
+                signal_quit: true,
+                update_protocol: yinz_types::session_update::PROTOCOL_VERSION,
+                server_version: yinz_runtime::consts::VERSION.to_owned(),
+                server_host: yinz_runtime::host_identity::host_display_name(),
+            },
+        )
+        .context("advertise attachment capabilities")
+        .non_fatal();
+}
+
 fn install_server_panic_hook(
     to_panic: SenderWithContext<ServerInstruction>,
     log_file: std::path::PathBuf,
@@ -3713,6 +3731,9 @@ fn init_session(
     let data_dir = cli_assets
         .data_dir
         .unwrap_or_else(|| paths.data_dir().to_path_buf());
+    let generation = startup_stage("server.pin_builtin_generation", || {
+        yinz_plugin_host::pin_generation(&data_dir)
+    })?;
     // Panes run in their own working directories, so a relative `--data-dir` is resolved
     // here, against the server's. No pane exists yet, as for `set_pty_host_enabled` below.
     os_input.set_session_data_dir(
@@ -4016,6 +4037,7 @@ fn init_session(
             plugin_thread_main(
                 plugin_bus,
                 data_dir,
+                generation,
                 data_access,
                 layout,
                 layout_dir,

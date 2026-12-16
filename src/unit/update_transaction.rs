@@ -337,6 +337,9 @@ fn update_transaction_startup_refuses_unverifiable_records_without_editing_them(
     let alternate = installation.binary.with_file_name("other-yinz");
     fs::write(&alternate, "other image").unwrap();
     let guard = yinz_runtime::builtin_generation::read_guard(&installation.data).unwrap();
+    let alias = installation.binary.with_file_name("linked-yinz");
+    symlink(&installation.binary, &alias).unwrap();
+    yinz_runtime::install_transaction::verify_startup(&installation.data, || Ok(alias)).unwrap();
     let error =
         yinz_runtime::install_transaction::verify_startup(&installation.data, || Ok(alternate))
             .unwrap_err();
@@ -412,6 +415,28 @@ fn update_transaction_startup_refuses_unverifiable_records_without_editing_them(
     transaction.set_status(Status::Staging).unwrap();
     drop(transaction);
     installation.admit().unwrap();
+    installation.open().rollback().unwrap();
+}
+
+#[test]
+fn update_transaction_startup_recovery_command_quotes_custom_paths() {
+    let mut installation = Installation::new(true);
+    let binary = installation.binary.with_file_name("owner's yinz");
+    let data = installation.data.with_file_name("custom data");
+    fs::rename(installation.binary, &binary).unwrap();
+    fs::rename(installation.data, &data).unwrap();
+    installation.binary = binary;
+    installation.data = data;
+    installation.prepare().publish_prefix_for_test(1).unwrap();
+    let error = format!("{:#}", installation.admit().unwrap_err());
+    let root = installation._directory.path().canonicalize().unwrap();
+    assert!(
+        error.contains(&format!(
+            "'{0}/owner'\\''s yinz' --data-dir '{0}/custom data' update --recover",
+            root.display()
+        )),
+        "{error}"
+    );
     installation.open().rollback().unwrap();
 }
 

@@ -143,6 +143,15 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T
 #[derive(Deserialize)]
 struct RecordedOldBuiltins(Option<Identity>);
 
+fn recovery_command(executable: &Path, data_dir: &Path) -> String {
+    let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    format!(
+        "{} --data-dir {} update --recover",
+        quote(executable),
+        quote(data_dir)
+    )
+}
+
 /// Check the installed tuple while the caller holds the shared plugins directory lock.
 pub fn verify_startup(data_dir: &Path, executable: impl FnOnce() -> Result<PathBuf>) -> Result<()> {
     let plugins = data_dir.join("plugins");
@@ -156,22 +165,14 @@ pub fn verify_startup(data_dir: &Path, executable: impl FnOnce() -> Result<PathB
         return Ok(());
     };
 
-    let executable = executable()?;
-    let executable = executable
-        .parent()
-        .context("installed executable has no parent")?
+    let executable = executable()?
         .canonicalize()
-        .context("resolve installed executable directory")?
-        .join(
-            executable
-                .file_name()
-                .context("executable has no filename")?,
-        );
+        .context("resolve installed executable")?;
     anyhow::ensure!(
         claim.executable == executable,
-        "builtin installation update is owned by {}; ask that installation's owner to run update --recover with --data-dir {}",
+        "builtin installation update is owned by {}; ask that installation's owner to run {}",
         claim.executable.display(),
-        data_dir.display()
+        recovery_command(&claim.executable, data_dir)
     );
 
     let verify = || -> Result<()> {
@@ -215,9 +216,8 @@ pub fn verify_startup(data_dir: &Path, executable: impl FnOnce() -> Result<PathB
     };
     verify().with_context(|| {
         format!(
-            "cannot start with an unverifiable builtin installation update; run {} update --recover with --data-dir {} (ask the installation owner if the records are missing or unreadable)",
-            executable.display(),
-            data_dir.display()
+            "cannot start with an unverifiable builtin installation update; run {} (ask the installation owner to inspect missing, malformed, or unreadable records)",
+            recovery_command(&executable, data_dir)
         )
     })
 }
