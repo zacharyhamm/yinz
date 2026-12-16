@@ -255,13 +255,13 @@ fn fetch(test: &mut Test, name: &str, root: &str, result: DataRows) {
     .unwrap();
 }
 
-fn fetch_exact_root(test: &mut Test, root: &str, result: DataRows) {
+fn fetch_project_page(test: &mut Test, after: DataRowId, result: DataRows) {
     test.expect(
         Command::DataFetch {
             request: store::project_list_request()
                 .in_namespace("shared:yinz")
                 .select(["id", "rev", "name", "root"])
-                .filter(Pred::eq("root", root)),
+                .after_id(after),
         },
         TypedReply::DataFetch(result),
     )
@@ -738,42 +738,49 @@ fn stored_symlink_root_reuses_project_for_blank_or_matching_name() {
 }
 
 #[test]
-fn paged_registry_reuses_exact_root_only_after_a_complete_filtered_read() {
-    for truncated in [false, true] {
-        let mut test = setup("/real");
-        let context = submit(&mut test, "/real");
+fn paged_registry_reuses_physical_root_in_name_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let real = base.join("real");
+    let link = base.join("saved link");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &link).unwrap();
+    let real = real.to_str().unwrap();
+    let link = link.to_str().unwrap();
+    let other = base.to_str().unwrap();
+
+    for (first, second, expected) in [
+        (
+            vec![("a", link, 5, 7), ("z", real, 9, 10)],
+            ("other", other, 11, 1),
+            "a",
+        ),
+        (vec![("z", real, 5, 7)], ("a", link, 9, 10), "a"),
+        (vec![("other", other, 5, 7)], ("a", link, 9, 10), "a"),
+        (vec![("z", real, 5, 7)], ("other", other, 9, 1), "z"),
+    ] {
+        let mut test = setup(real);
+        let context = submit(&mut test, real);
         define(&mut test);
+        let cursor = DataRowId::new(first.last().unwrap().2);
         let first_page = DataRows {
             truncated: true,
-            next_cursor: Some(DataRowId::new(5)),
-            ..rows(&[("z", "/real", 5, 7)])
+            next_cursor: Some(cursor),
+            ..rows(&first)
         };
-        fetch(&mut test, "", "/real", first_page);
-        let exact_matches = DataRows {
-            truncated,
-            ..rows(&[("z", "/real", 5, 7), ("a", "/real", 9, 10)])
-        };
-        fetch_exact_root(&mut test, "/real", exact_matches);
-        if !truncated {
-            expect_providers(&mut test);
-        }
+        fetch(&mut test, "", real, first_page);
+        fetch_project_page(&mut test, cursor, rows(&[second]));
+        expect_providers(&mut test);
         release_probe(&mut test);
-        deliver(&mut test, checked(context, "/real"));
+        deliver(&mut test, checked(context, real));
         let current = view(&test);
-        if truncated {
-            assert_eq!(current.phase, Phase::Editing);
-            assert_eq!(current.draft, draft("/real", "", ""));
-            assert!(current.status.contains("Enter a project name"));
-        } else {
-            assert_eq!(current.phase, Phase::LaunchChoice);
-            let saved = current.project.unwrap();
-            assert_eq!(saved.name, "a");
-            assert_eq!(saved.root, Path::new("/real"));
-            shell(&mut test, Some(8));
-            close_and_focus(&mut test, 8);
-            act(&mut test, Action::OpenTerminal);
-            assert_eq!(view(&test).phase, Phase::Closed);
-        }
+        assert_eq!(current.phase, Phase::LaunchChoice);
+        let saved = current.project.unwrap();
+        assert_eq!(saved.name, expected);
+        assert_eq!(saved.root, Path::new(real));
+        unit(&mut test, Command::CloseSelf);
+        act(&mut test, Action::Finish);
+        assert_eq!(view(&test).phase, Phase::Closed);
     }
 }
 
@@ -787,7 +794,8 @@ fn inferred_registration_requires_a_complete_guarded_registry() {
     fs::create_dir(&real).unwrap();
     let real = real.to_str().unwrap();
     let other = base.to_str().unwrap();
-    for truncated in [false, true] {
+    let cursor = DataRowId::new(5);
+    for (first_cursor, incomplete) in [(None, true), (Some(cursor), true), (Some(cursor), false)] {
         let mut test = setup(real);
         let context = submit(&mut test, real);
         define(&mut test);
@@ -796,13 +804,23 @@ fn inferred_registration_requires_a_complete_guarded_registry() {
             "",
             real,
             DataRows {
-                truncated,
+                truncated: true,
+                next_cursor: first_cursor,
                 ..rows(&[("other", other, 5, 7)])
             },
         );
-        if truncated {
-            fetch_exact_root(&mut test, real, rows(&[]));
-        } else {
+        if let Some(after) = first_cursor {
+            fetch_project_page(
+                &mut test,
+                after,
+                DataRows {
+                    truncated: incomplete,
+                    next_cursor: incomplete.then_some(cursor),
+                    ..rows(&[("next", other, 9, 10)])
+                },
+            );
+        }
+        if !incomplete {
             let mut put = projects::to_mutation(&projects::validate("real", real).unwrap());
             let Mutation::Put { expect_rev, .. } = &mut put else {
                 panic!("expected put")
@@ -816,7 +834,10 @@ fn inferred_registration_requires_a_complete_guarded_registry() {
                         Mutation::AssertRows {
                             entity: "project".into(),
                             filter: Pred::not_null("root"),
-                            rows: vec![(DataRowId::new(5), DataRevision::new(7))],
+                            rows: vec![
+                                (cursor, DataRevision::new(7)),
+                                (DataRowId::new(9), DataRevision::new(10)),
+                            ],
                         },
                         put,
                     ],
@@ -829,7 +850,7 @@ fn inferred_registration_requires_a_complete_guarded_registry() {
         let view = view(&test);
         assert_eq!(view.phase, Phase::Editing);
         assert_eq!(view.draft, draft(real, "", ""));
-        assert!(view.status.contains(if truncated {
+        assert!(view.status.contains(if incomplete {
             "Enter a project name"
         } else {
             "data conflict"

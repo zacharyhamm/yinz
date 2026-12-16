@@ -721,7 +721,7 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
         entered
     };
     let request = store::project_list_request().in_namespace(store::SHARED);
-    let request = if infer_name {
+    let mut request = if infer_name {
         // Any stored root can be a symlink to this folder.
         request.select(["id", "rev", "name", "root"])
     } else {
@@ -735,31 +735,38 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
         .context("Could not read the project registry")
     };
     let mut rows = fetch(request.clone())?;
-    let exact_root_only = infer_name && (rows.truncated || rows.next_cursor.is_some());
-    if exact_root_only {
-        rows = fetch(request.filter(Pred::eq("root", root)))?;
+    while infer_name && rows.truncated {
+        let cursor = rows
+            .next_cursor
+            .filter(|&cursor| request.after_id.is_none_or(|previous| cursor > previous))
+            .context(INCOMPLETE_REGISTRY)?;
+        request = request.after_id(cursor);
+        let page = fetch(request.clone())?;
+        if page.columns != rows.columns {
+            return Err(anyhow!(
+                "The project registry returned inconsistent columns."
+            ));
+        }
+        rows.rows.extend(page.rows);
+        rows.truncated = page.truncated;
+        rows.next_cursor = page.next_cursor;
     }
-    let mutations = if infer_name {
-        let revisions = registry_revisions(&rows)?;
-        // A filtered read can confirm reuse but cannot rule out a stored symlink for an insert.
-        (!exact_root_only).then(|| {
-            vec![Mutation::AssertRows {
-                entity: "project".into(),
-                filter: Pred::not_null("root"),
-                rows: revisions,
-            }]
-        })
+    let mut mutations = if infer_name {
+        vec![Mutation::AssertRows {
+            entity: "project".into(),
+            filter: Pred::not_null("root"),
+            rows: registry_revisions(&rows)?,
+        }]
     } else {
-        Some(vec![
+        vec![
             projects::assert_projects(&rows, "name", &[name]).map_err(|error| anyhow!(error))?,
             projects::assert_projects(&rows, "root", &[root]).map_err(|error| anyhow!(error))?,
-        ])
+        ]
     };
     let matching = projects::from_rows(&rows);
     if matching.len() != rows.len()
         || matching.values().any(|saved| {
-            (exact_root_only && saved.root != root)
-                || (!infer_name && saved.name != name && saved.root != root)
+            (!infer_name && saved.name != name && saved.root != root)
                 || !project(&saved.name, &saved.root)
                     .is_ok_and(|valid| valid.name == saved.name && valid.root == saved.root)
         })
@@ -785,7 +792,6 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
             root: root.into(),
         });
     }
-    let mut mutations = mutations.context(INCOMPLETE_REGISTRY)?;
     if let Some(saved) = matching.get(name) {
         return Err(anyhow!(
             "The name is already registered at {}. Enter another name or use the stored project.",
