@@ -107,7 +107,7 @@ export const DriveInputSchema = z.object({
     request: UserRequestSchema,
   }).strict().optional(),
   // The user's standing request to repair every blocking review finding of
-  // this plan and rollback without asking, or its withdrawal.
+  // the current or next approved plan without asking, or its withdrawal.
   autoRepair: z.union([
     z.object({ request: UserRequestSchema }).strict(),
     z.object({ withdraw: z.literal(true) }).strict(),
@@ -118,10 +118,43 @@ const AutoRepairSchema = z.object({
   request: UserRequestSchema,
   createdAt: z.iso.datetime(),
   issueDigest: z.string(),
+  generation: z.string().optional(),
+  // Zero is pending until plan approval.
   planVersion: z.number().int().nonnegative(),
   rollbackId: z.uuid().optional(),
   rounds: z.number().int().nonnegative(),
 }).strict();
+
+function autoRepairScopeMatches(
+  auto: z.infer<typeof AutoRepairSchema>,
+  state: LifecycleState,
+) {
+  if (
+    auto.issueDigest !== state.issue.digest ||
+    auto.rollbackId !== state.rollbackId
+  ) return false;
+  if (auto.generation === undefined) {
+    // Legacy plan history cannot distinguish draft revisions from replaced approvals.
+    return auto.planVersion > 0 ||
+      (state.planVersion === 1 && !state.planningContext?.generation);
+  }
+  return auto.generation === planningGeneration(state);
+}
+
+function bindAutoRepair(
+  auto: z.infer<typeof AutoRepairSchema> | undefined,
+  state: LifecycleState,
+) {
+  if (
+    auto?.planVersion !== 0 ||
+    state.approval?.planVersion !== state.planVersion ||
+    state.plan?.version !== state.planVersion ||
+    !autoRepairScopeMatches(auto, state)
+  ) return false;
+  auto.planVersion = state.planVersion;
+  return true;
+}
+
 /**
  * Consecutive ordinary wait timeouts, with accepted evidence and only pane
  * background work outstanding, before drive stops observing and hands off.
@@ -150,6 +183,7 @@ const AutomaticRevisionSchema = z.object({
 }).strict();
 export const DriverSchema = z.object({
   control: ControlIdentitySchema.optional(),
+  controlRecoveryId: z.uuid().optional(),
   agent: Settings.optional(),
   assignmentId: z.uuid().optional(),
   implementation: AgentTaskSchema.optional(),
@@ -167,6 +201,18 @@ export const DriverSchema = z.object({
   backgroundStall: BackgroundStallSchema.optional(),
   autoRepair: AutoRepairSchema.optional(),
 }).strict();
+
+export async function saveApproval(context: Context, approved: LifecycleState) {
+  const driver = DriverSchema.parse(await context.readResource("driver") ?? {});
+  // Bind first so even an interrupted approve --no-drive cannot transfer the request.
+  const binding = bindAutoRepair(driver.autoRepair, approved)
+    ? await context.writeResource("driver", "driver", driver)
+    : undefined;
+  const saved = await saveState(context, "approve", approved);
+  if (binding) saved.dataHandles.unshift(binding);
+  return saved;
+}
+
 /** The worker a handoff reports, without the task's prompt or evidence. */
 const AssignmentRefSchema = z.object({
   id: z.uuid(),
@@ -1000,16 +1046,6 @@ async function drive(
   );
   const rawDriver = await context.readResource("driver");
   let driver = DriverSchema.parse(rawDriver ?? {});
-  // Recovery and worker selection can themselves yield an actionable blocker.
-  let control = input.control ?? input.agent?.control ?? driver.control;
-  if (
-    control && (driver.control?.session !== control.session ||
-      driver.control.paneId !== control.paneId ||
-      driver.control.paneRef !== control.paneRef)
-  ) {
-    driver.control = control;
-    handles.push(await context.writeResource("driver", "driver", driver));
-  }
 
   async function task() {
     const raw = await context.readResource("agent-task");
@@ -1025,9 +1061,8 @@ async function drive(
   } {
     const auto = driver.autoRepair;
     if (!auto) return {};
-    const sameScope = auto.issueDigest === state.issue.digest &&
-      auto.planVersion === state.planVersion &&
-      auto.rollbackId === state.rollbackId;
+    const sameScope = autoRepairScopeMatches(auto, state) &&
+      auto.planVersion === state.planVersion;
     if (
       automaticRepairCount(state) >= AUTO_REPAIR_ROUNDS ||
       (sameScope && auto.rounds >= AUTO_REPAIR_ROUNDS)
@@ -1207,6 +1242,27 @@ async function drive(
     let recovery = rawRecovery == null
       ? undefined
       : RecoverySchema.parse(rawRecovery);
+    let currentTask = recovery?.status === "pending" ? undefined : await task();
+    const requestedControl = input.control ?? input.agent?.control;
+    if (requestedControl) {
+      // Persist the selection before recovery or assignment adoption can be interrupted.
+      const controlRecoveryId = recovery?.replacement &&
+          (recovery.status === "pending" ||
+            currentTask?.id === recovery.replacement.id) &&
+          (!driver.agent || driver.assignmentId !== recovery.replacement.id)
+        ? recovery.id
+        : undefined;
+      if (
+        driver.control?.session !== requestedControl.session ||
+        driver.control.paneId !== requestedControl.paneId ||
+        driver.control.paneRef !== requestedControl.paneRef ||
+        driver.controlRecoveryId !== controlRecoveryId
+      ) {
+        driver.control = requestedControl;
+        driver.controlRecoveryId = controlRecoveryId;
+        handles.push(await context.writeResource("driver", "driver", driver));
+      }
+    }
     if (recovery?.status === "pending") {
       // The rollback's own recorded request is the authority. Finish it before
       // reading the task and state, so the driver follows the replacement and
@@ -1229,8 +1285,9 @@ async function drive(
         );
       }
       recovery = RecoverySchema.parse(await context.readResource("recovery"));
+      currentTask = await task();
     }
-    const currentTask = await task();
+    let control = driver.control;
     const state = await loadState(context);
     const savedAgent = driver.agent ?? currentTask?.config;
     if (input.agent) {
@@ -1298,15 +1355,18 @@ async function drive(
         ...original
       } = currentTask.config;
       driver.agent = Settings.parse(original);
+      driver.assignmentId = currentTask.id;
+      // A restart can move both worker and controller to a new session.
       if (
-        !input.control && recovery?.replacement?.id === currentTask.id &&
+        recovery?.replacement?.id === currentTask.id &&
+        driver.controlRecoveryId !== recovery.id &&
         original.control
       ) {
-        // An explicit restart can move the worker and controller to a new session.
-        control = driver.control = original.control;
+        control = original.control;
+        driver.control = control;
       }
-      driver.assignmentId = currentTask.id;
     }
+    delete driver.controlRecoveryId;
     if (!driver.agent && state.workerAgent) {
       const session = control?.session;
       if (!session) {
@@ -1392,19 +1452,17 @@ async function drive(
       const { autoRepair: _withdrawn, ...rest } = driver;
       driver = rest;
     } else if (input.autoRepair) {
-      const state = await loadState(context);
-      driver = {
-        ...driver,
-        autoRepair: {
-          request: input.autoRepair.request,
-          createdAt: dependencies.now(),
-          issueDigest: state.issue.digest,
-          planVersion: state.planVersion,
-          ...(state.rollbackId ? { rollbackId: state.rollbackId } : {}),
-          rounds: automaticRepairCount(state),
-        },
+      driver.autoRepair = {
+        request: input.autoRepair.request,
+        createdAt: dependencies.now(),
+        issueDigest: state.issue.digest,
+        generation: planningGeneration(state),
+        planVersion: 0,
+        ...(state.rollbackId ? { rollbackId: state.rollbackId } : {}),
+        rounds: automaticRepairCount(state),
       };
     }
+    bindAutoRepair(driver.autoRepair, state);
     // Persist the authorization and exact assignment together before dispatch.
     handles.push(await context.writeResource("driver", "driver", driver));
 

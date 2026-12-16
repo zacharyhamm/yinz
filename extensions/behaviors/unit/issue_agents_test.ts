@@ -29,6 +29,7 @@ import {
   createDriveMethod,
   DriverSchema,
   HandoffSchema,
+  saveApproval,
 } from "../_lib/issue_driver.ts";
 import { nextStep } from "../_lib/handoff_next.ts";
 import { closeout } from "../_lib/issue_closeout.ts";
@@ -4289,6 +4290,65 @@ Deno.test("restart invalidates an old approval handoff and driver follows the re
   equal(h.calls.length, 4);
   await h.drive.execute({}, h.context);
   equal(h.calls.length, 4);
+  equal(
+    DriverSchema.parse(h.resources.get("driver")).control?.session,
+    "replacement",
+  );
+});
+
+Deno.test("interrupted restart adoption preserves the newer controller through retry", async () => {
+  const h = harness();
+  h.controls.evidenceForRole = driverEvidence;
+  await h.drive.execute({ agent: options }, h.context);
+  const restart = {
+    ...options,
+    role: "plan" as const,
+    request: "Restart planning",
+    session: "replacement",
+    control: {
+      session: "replacement",
+      paneId: "terminal_2",
+      paneRef: "123456abcdef",
+    },
+  };
+  await h.methods.restart_agent.execute({
+    ...restart,
+    taskId: result(h).assignmentRef!.id,
+  }, h.context);
+  const replacement = AgentTaskSchema.parse(h.resources.get("agent-task"));
+  const control = {
+    ...restart.control,
+    session: "moved",
+    paneId: "terminal_3",
+  };
+  const saved = () => DriverSchema.parse(h.resources.get("driver"));
+  h.controls.failWrite = (spec, _name, value) =>
+    spec === "driver" && value.assignmentId === replacement.id;
+  await h.drive.execute({ control }, h.context);
+  equal(result(h).decision, "blocked");
+  equal(saved().control, control);
+  equal(saved().controlRecoveryId, result(h).recoveryId);
+  assert(saved().assignmentId !== replacement.id);
+
+  const calls = h.calls.length;
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "approve_plan");
+  equal(saved().control, control);
+  equal(saved().controlRecoveryId, undefined);
+  equal(saved().agent?.control, control);
+  equal(saved().agent?.session, control.session);
+  equal(h.calls.length, calls + 1);
+  equal(h.calls[calls].arguments?.control, control);
+  equal(h.calls[calls].arguments?.session, control.session);
+
+  await h.methods.restart_agent.execute({
+    ...restart,
+    taskId: result(h).assignmentRef!.id,
+  }, h.context);
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "approve_plan");
+  equal(saved().control, restart.control);
+  equal(saved().agent?.session, restart.session);
 });
 
 Deno.test("driver waits on the original acknowledged submission across timeouts and blocks dialogs, uncertain delivery and provider failures", async () => {
@@ -5078,6 +5138,13 @@ Deno.test("driver resumes a pending restart replacement exactly once without nes
     () => assertNoPendingAgent(h.context),
     "run drive or resume-rollback",
   );
+  const control = { ...options.control, paneRef: "123456abcdef" };
+  await h.drive.execute({ control }, h.context);
+  equal(result(h).decision, "blocked");
+  equal(
+    DriverSchema.parse(h.resources.get("driver")).controlRecoveryId,
+    pending.id,
+  );
   h.controls.reopenError = undefined;
   h.controls.runError = undefined;
   await h.drive.execute({}, h.context);
@@ -5092,6 +5159,9 @@ Deno.test("driver resumes a pending restart replacement exactly once without nes
     1,
   );
   equal(h.calls.length, 4);
+  equal(h.calls[1].arguments?.control, replacement.config.control);
+  equal(h.calls[2].arguments?.control, control);
+  equal(h.calls[3].arguments?.control, control);
   const calls = h.calls.length;
   await h.drive.execute({
     revisionApproval: { handoffId: staleHandoff, request: "Revise the plan" },
@@ -7373,9 +7443,12 @@ Deno.test("both reviews feed one repair and both re-review its delta", async () 
   const state = await loadState(h.context);
   equal(state.verification!.commit, "d".repeat(40));
 });
-Deno.test("a standing auto-repair request repairs blocking findings without asking", async () => {
-  const h = harness(driverImplementing());
+function autoRepairHarness(initial: LifecycleState) {
+  const h = harness(initial);
   h.controls.evidenceForRole = (task) => {
+    if (task.role === "review_plan" && task.before.planVersion === 1) {
+      return blockedPlanEvidence(task);
+    }
     const evidence = driverEvidence(task) as Record<string, unknown>;
     if (task.role === "review_code") {
       return {
@@ -7398,10 +7471,182 @@ Deno.test("a standing auto-repair request repairs blocking findings without aski
     }
     return evidence;
   };
-  await h.drive.execute({
-    agent: options,
-    autoRepair: { request: "Repair every blocking finding without asking" },
-  }, h.context);
+  async function approveWithoutDrive() {
+    equal(result(h).decision, "approve_plan");
+    const approved = transition(await loadState(h.context), "approve", {
+      planVersion: result(h).planVersion,
+      request: "Implement this revision",
+    });
+    await saveApproval(h.context, approved);
+    return approved;
+  }
+  async function approve() {
+    const approved = await approveWithoutDrive();
+    await h.drive.execute({}, h.context);
+    equal(result(h).decision, "prepare_worktree");
+    return approved;
+  }
+  async function implement(approved: LifecycleState) {
+    h.resources.set(
+      "state",
+      transition(approved, "implement", {
+        worktree: "/repo/issue",
+        branch: "issue-85",
+      }),
+    );
+    await h.drive.execute({}, h.context);
+  }
+  return { ...h, approveWithoutDrive, approve, implement };
+}
+
+const autoRepair = { request: "Repair every blocking finding without asking" };
+
+Deno.test("auto-repair binding must persist before approval", async () => {
+  const h = autoRepairHarness(createState(issue));
+  await h.drive.execute({ agent: options, autoRepair }, h.context);
+  h.controls.failWrite = (spec) => spec === "driver";
+  await rejects(h.approveWithoutDrive, "Interrupted recovery write");
+  equal((await loadState(h.context)).approval, undefined);
+  equal(result(h).status, "current");
+  equal(
+    DriverSchema.parse(h.resources.get("driver")).autoRepair?.planVersion,
+    0,
+  );
+});
+
+Deno.test("auto-repair cannot transfer after approve --no-drive", async () => {
+  const h = autoRepairHarness(createState(issue));
+  await h.drive.execute({ agent: options, autoRepair }, h.context);
+  const approved = await h.approveWithoutDrive();
+  const binding = () =>
+    DriverSchema.parse(h.resources.get("driver")).autoRepair!;
+  equal(binding().planVersion, 2);
+  h.resources.set("state", transition(approved, "plan", driverPlan));
+  await h.drive.execute({}, h.context);
+  const replacement = await h.approve();
+  equal(replacement.planVersion, 3);
+  await h.implement(replacement);
+  equal(result(h).decision, "address_review_findings");
+  equal(binding().planVersion, 2);
+  assert(!dispatchedRoles(h).includes("implement_review_fixes"));
+
+  await h.drive.execute({ autoRepair }, h.context);
+  equal(binding().planVersion, 3);
+  equal(result(h).decision, "authorize_merge");
+  assert(dispatchedRoles(h).includes("implement_review_fixes"));
+});
+
+Deno.test("legacy pending auto-repair cannot cross a pre-upgrade approval", async () => {
+  const h = autoRepairHarness(createState(issue));
+  await h.drive.execute({ agent: options, autoRepair }, h.context);
+  const driver = DriverSchema.parse(h.resources.get("driver"));
+  delete driver.autoRepair!.generation;
+  h.resources.set("driver", driver);
+  // Before binding existed, approval left the pending driver untouched.
+  const approved = transition(await loadState(h.context), "approve", {
+    planVersion: result(h).planVersion,
+    request: "Implement this revision",
+  });
+  h.resources.set("state", transition(approved, "plan", driverPlan));
+  await h.drive.execute({}, h.context);
+  const replacement = await h.approve();
+  await h.implement(replacement);
+  equal(result(h).decision, "address_review_findings");
+  equal(
+    DriverSchema.parse(h.resources.get("driver")).autoRepair?.planVersion,
+    0,
+  );
+  assert(!dispatchedRoles(h).includes("implement_review_fixes"));
+
+  await h.drive.execute({ autoRepair }, h.context);
+  equal(result(h).decision, "authorize_merge");
+  assert(dispatchedRoles(h).includes("implement_review_fixes"));
+});
+
+Deno.test("legacy auto-repair already bound to a revised plan remains valid", async () => {
+  const h = autoRepairHarness(createState(issue));
+  await h.drive.execute({ agent: options, autoRepair }, h.context);
+  const approved = await h.approve();
+  const driver = DriverSchema.parse(h.resources.get("driver"));
+  equal(driver.autoRepair?.planVersion, 2);
+  delete driver.autoRepair!.generation;
+  h.resources.set("driver", driver);
+  await h.implement(approved);
+  equal(result(h).decision, "authorize_merge");
+  assert(dispatchedRoles(h).includes("implement_review_fixes"));
+});
+
+for (const start of ["triage", "draft"]) {
+  Deno.test(`auto-repair from ${start} binds once to the approved revision`, async () => {
+    const h = autoRepairHarness(
+      start === "draft" ? blockedInitialPlan() : createState(issue),
+    );
+    await h.drive.execute({ agent: options, autoRepair }, h.context);
+    equal(result(h).planVersion, 2);
+    const pending = DriverSchema.parse(h.resources.get("driver")).autoRepair!;
+    equal(pending.planVersion, 0);
+    const approved = await h.approve();
+    const bound = DriverSchema.parse(h.resources.get("driver")).autoRepair!;
+    equal(bound.planVersion, 2);
+    equal(bound.createdAt, pending.createdAt);
+    equal(bound.rounds, 0);
+    await h.implement(approved);
+    equal(result(h).decision, "authorize_merge");
+    equal(
+      (await loadState(h.context)).reviewDecisions![0].source,
+      "auto_repair",
+    );
+    await h.drive.execute({}, h.context);
+    equal(DriverSchema.parse(h.resources.get("driver")).autoRepair, {
+      ...bound,
+      rounds: 1,
+    });
+  });
+}
+
+for (
+  const change of [
+    "requirements",
+    "restored requirements",
+    "rollback",
+    "plan replacement",
+  ]
+) {
+  Deno.test(`auto-repair stays invalid after ${change}`, async () => {
+    const h = autoRepairHarness(createState(issue));
+    await h.drive.execute({ agent: options, autoRepair }, h.context);
+    if (change === "plan replacement") {
+      const approved = await h.approve();
+      h.resources.set("state", transition(approved, "plan", driverPlan));
+    } else if (change === "rollback") {
+      await h.methods.rollback.execute({
+        step: "approve",
+        request: "Revisit approval",
+      }, h.context);
+    } else {
+      h.controls.agenda = { ...issue, digest: "e".repeat(64), note: "Changed" };
+      await h.drive.execute({}, h.context);
+      if (change === "restored requirements") h.controls.agenda = issue;
+    }
+    await h.drive.execute({}, h.context);
+    const approved = await h.approve();
+    await h.implement(approved);
+    assert(result(h).decision === "address_review_findings", result(h).reason);
+    equal(
+      DriverSchema.parse(h.resources.get("driver")).autoRepair?.planVersion,
+      change === "plan replacement" ? 2 : 0,
+    );
+    assert(
+      result(h).reason.includes(
+        "covered earlier requirements, plan or rollback",
+      ),
+    );
+  });
+}
+
+Deno.test("a standing auto-repair request repairs blocking findings without asking", async () => {
+  const h = autoRepairHarness(driverImplementing());
+  await h.drive.execute({ agent: options, autoRepair }, h.context);
   equal(result(h).decision, "authorize_merge");
   const state = await loadState(h.context);
   const decision = state.reviewDecisions![0];

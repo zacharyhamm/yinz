@@ -757,7 +757,16 @@ it: a merged issue may already be completed in Agenda.
 #### Auto-repair
 
 `drive --auto-repair --request TEXT` saves the user's standing instruction in
-`driver.autoRepair`, scoped to the issue digest, plan version and rollback.
+`driver.autoRepair`. Before plan approval, the request stays pending
+(`planVersion: 0`) through draft revisions. Plan approval still requires the
+user's explicit decision. Approval binds the request to that plan even with
+`--no-drive`. A request made after approval binds to the current approved plan.
+Replacing that plan, refreshing requirements (even if later restored) or
+rolling back requires a new request. A legacy pending request without a
+planning generation can bind only to version 1 in the initial generation.
+For later versions, renew the request even if earlier plans were drafts.
+Legacy requests already bound to a plan keep their original scope.
+
 Where drive would present `address_review_findings`, it records a
 `decide_review` instead: every pending blocking finding is repaired, none
 ignored, with the saved request and `source: "auto_repair"`. It still hands off

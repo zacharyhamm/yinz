@@ -7,6 +7,7 @@ import {
   DriverSchema,
   HandoffSchema,
   ImplementArgsSchema,
+  saveApproval,
 } from "./_lib/issue_driver.ts";
 import {
   agentMethods,
@@ -215,7 +216,9 @@ function recordedTransition<K extends keyof typeof ActionSchemas>(
           }
           validateFindingEvidence(review.findings, delta);
         }
-        return saveState(context, action, next);
+        return action === "approve"
+          ? saveApproval(context, next)
+          : saveState(context, action, next);
       }),
   };
 }

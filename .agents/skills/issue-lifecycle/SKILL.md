@@ -232,10 +232,13 @@ re-review, an unchanged finding the user already ignored stays ignored. Use
 `rollback` to `review_code` or `review_ux` when the user wants a full re-audit.
 Resume uses persisted assignments; every additional repair round needs new
 direction unless the user gave `drive --auto-repair --request '<their standing
-instruction>'`. That instruction repairs every blocking finding of the current
-plan and rollback for up to two rounds. Restarting, renewing or withdrawing
-(`drive --no-auto-repair`) never replenishes the allowance. Reopened findings
-and every subsequent round require explicit selection.
+instruction>'`. The instruction covers the current approved plan. Before
+approval it survives draft revisions and binds once to the next plan the user
+explicitly approves. Changed requirements, replacement of the approved plan or
+rollback require a new instruction. Drive repairs blocking findings for up to
+two rounds per plan and rollback. Restarting, renewing or withdrawing
+(`drive --no-auto-repair`) preserves the count. Reopened findings and every
+subsequent round require explicit selection.
 
 Both reviews must remain current. Verification requires user acceptance of
 outstanding findings; explicit merge sign-off after presenting them may accept

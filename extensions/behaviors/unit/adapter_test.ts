@@ -1737,6 +1737,14 @@ Deno.test("decision methods bind to the current handoff and derive recorded valu
     };
     const approval = "a6da10b0-c980-4b82-b920-640238095f1a";
     await publish("approve_plan", approval);
+    const pending = {
+      request: "Repair blocking findings",
+      createdAt: "2026-11-14T12:00:00.000Z",
+      issueDigest: state.issue.digest,
+      planVersion: 0,
+      rounds: 0,
+    };
+    fixture.resources.set("driver", { autoRepair: pending });
     // Lose the optional post-approval read after the original handoff was consumed.
     for (const name of ["state", "handoff"]) {
       for (const malformed of [false, true]) {
@@ -1786,10 +1794,15 @@ Deno.test("decision methods bind to the current handoff and derive recorded valu
       "stale",
     );
     equal(await loadState(fixture.context), before);
-    await behavior.methods.approve.execute(
+    equal(fixture.resources.get("driver"), { autoRepair: pending });
+    const saved = await behavior.methods.approve.execute(
       { handoffId: approval, request: "Approve plan version 1" },
       fixture.context,
     );
+    equal(fixture.resources.get("driver"), {
+      autoRepair: { ...pending, planVersion: 1 },
+    });
+    assert(saved.dataHandles.some((handle) => handle.name === "driver"));
     equal((await loadState(fixture.context)).approval, {
       planVersion: 1,
       request: "Approve plan version 1",
