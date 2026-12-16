@@ -619,3 +619,547 @@ fn status_bar_wasm_deno_theme_colors_follow_mode_updates() {
         assert!(!dimmed.contains('◆'));
     }
 }
+
+type StatusCells = Vec<yinz_terminal::panes::terminal_character::TerminalCharacter>;
+
+fn status_row_cells(mode: &ModeInfo, row: &str, cols: usize) -> (StatusCells, bool) {
+    use yinz_terminal::panes::grid::Grid;
+
+    let mut grid = Grid::new(
+        2,
+        cols,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        mode.style,
+        false,
+        !mode.capabilities.arrow_fonts,
+        true,
+        true,
+        false,
+    );
+    let mut parser = vte::Parser::new();
+    parser.advance(&mut grid, row.as_bytes());
+    // A full row can leave the cursor one column past the edge.
+    parser.advance(&mut grid, b"\r");
+    let wrapped = grid.cursor_coordinates().unwrap().1 != 0;
+    (grid.as_character_lines().remove(0), wrapped)
+}
+
+fn status_cell_text(cells: &StatusCells) -> String {
+    cells.iter().map(|cell| cell.text()).collect()
+}
+
+fn compare_status(
+    steel: &mut yinz_steel::Runtime,
+    state: &yinz_runtime::builtins::status_render::StatusSnapshot<'_>,
+    rows: usize,
+    cols: usize,
+) -> (
+    yinz_runtime::builtins::status_render::StatusFrame,
+    Vec<StatusCells>,
+) {
+    use yinz_runtime::builtins::status_render::{render, WeeklyUsage};
+
+    let reference = steel.invoke("fixture-render", vec![
+        json!({
+            "modeInfo": state.mode_info, "tabs": state.tabs, "classic": state.classic,
+            "hintRevealed": state.hint_revealed, "tipName": state.tip_name,
+            "counts": {"busy": state.counts.busy, "waiting": state.counts.waiting, "idle": state.counts.idle},
+            "clock": {"time": state.time, "date": state.date},
+            "usage": match state.usage {
+                None => json!(null),
+                Some(WeeklyUsage::Unknown) => json!("?"),
+                Some(WeeklyUsage::Percent(value)) => json!(value),
+            },
+            "usage-stale": state.usage_stale,
+            "copied": state.copied.map_or(json!(false), |destination| json!(destination)),
+            "clipboardFailure": state.clipboard_failure,
+            "newPaneHovered": state.new_pane_hovered, "floatingHovered": state.floating_hovered,
+        }),
+        json!(rows), json!(cols),
+    ]).unwrap();
+    let frame = render(state, rows, cols);
+    let reference_range = |name: &str| {
+        let range = &reference[name];
+        if range == false {
+            None
+        } else {
+            let [start, end] = serde_json::from_value::<[usize; 2]>(range.clone()).unwrap();
+            Some(start..end)
+        }
+    };
+    let context = format!(
+        "{:?} classic={} {rows}x{cols} plain={}",
+        state.mode_info.mode, state.classic, state.mode_info.capabilities.arrow_fonts
+    );
+    assert_eq!(frame.new_pane, reference_range("newPane"), "{context}");
+    assert_eq!(frame.floating, reference_range("floating"), "{context}");
+    // Each explicit row break implies a carriage return in the plugin pane. Rendering rows
+    // independently also lets a spare Grid row expose an implicit wrap from either renderer.
+    let reference_rows: Vec<_> = reference["line"]["part"]
+        .as_str()
+        .unwrap()
+        .split('\n')
+        .collect();
+    assert_eq!(frame.rows.len(), reference_rows.len(), "{context}");
+    let cells = frame
+        .rows
+        .iter()
+        .zip(reference_rows)
+        .map(|(rust, steel)| {
+            let (rust, rust_wrapped) = status_row_cells(state.mode_info, rust, cols);
+            let (steel, steel_wrapped) = status_row_cells(state.mode_info, steel, cols);
+            assert!(
+                !rust_wrapped && !steel_wrapped,
+                "{context}: Rust {:?}, Steel {:?}",
+                status_cell_text(&rust),
+                status_cell_text(&steel)
+            );
+            assert!(
+                rust == steel,
+                "{context}: Rust {:?}, Steel {:?}",
+                status_cell_text(&rust),
+                status_cell_text(&steel)
+            );
+            rust
+        })
+        .collect();
+    (frame, cells)
+}
+
+fn status_snapshot<'a>(
+    mode: &'a ModeInfo,
+    tabs: &'a [TabInfo],
+) -> yinz_runtime::builtins::status_render::StatusSnapshot<'a> {
+    use yinz_runtime::builtins::status_render::{AgentCounts, StatusSnapshot};
+    StatusSnapshot {
+        mode_info: mode,
+        tabs,
+        classic: false,
+        hint_revealed: false,
+        tip_name: "quicknav",
+        counts: AgentCounts::default(),
+        time: "00:00",
+        date: "Mon Dec 14",
+        usage: None,
+        usage_stale: false,
+        copied: None,
+        clipboard_failure: false,
+        new_pane_hovered: false,
+        floating_hovered: false,
+    }
+}
+
+#[test]
+fn rust_status_cells_and_hit_regions_match_steel() {
+    use yinz_runtime::builtins::status_render::{render, AgentCounts, StatusFrame, WeeklyUsage};
+    use yinz_types::{
+        data::BareKey, geometry::Direction, keys::KeyWithModifier, tab_bar::TabGroupInfo,
+    };
+
+    let mut steel =
+        yinz_steel::Runtime::new(|_, _, _| panic!("status snapshot must not call the host"))
+            .unwrap();
+    let mut source_root = yinz_steel::modules::SourceRoot::file(
+        &yinz_steel_builtins::asset_dir().join("status-bar.scm"),
+        None,
+    )
+    .unwrap();
+    steel
+        .eval_with_source_root(
+            r#"(require "./bar/status-render.scm")
+           (define (fixture-render state rows cols) (bar-status-render state rows cols))"#,
+            &mut source_root,
+        )
+        .unwrap();
+
+    let switch = |input_mode| Action::SwitchToMode { input_mode };
+    let new_pane = Action::NewPane {
+        direction: None,
+        pane_name: None,
+        start_suppressed: false,
+    };
+    let binding = |key: &str, actions| (key.parse().unwrap(), actions);
+    let mut mode = ModeInfo::default();
+    mode.capabilities.arrow_fonts = true;
+    let state = status_snapshot(&mode, &[]);
+    for (rows, cols) in [(0, 5), (1, 0), (2, 0)] {
+        assert_eq!(render(&state, rows, cols), StatusFrame::default());
+    }
+    for cols in 1..=20 {
+        for rows in [1, 2] {
+            compare_status(&mut steel, &state, rows, cols);
+        }
+    }
+    mode.keybinds = vec![(
+        InputMode::Normal,
+        vec![binding("Ctrl p", vec![switch(InputMode::Pane)])],
+    )];
+    let mut state = status_snapshot(&mode, &[]);
+    state.hint_revealed = true;
+    for cols in 4..=23 {
+        let (_, cells) = compare_status(&mut steel, &state, 1, cols);
+        if cols < 8 {
+            assert_eq!(status_cell_text(&cells[0]), " ".repeat(cols));
+        }
+    }
+
+    for plain in [true, false] {
+        let mut mode = ModeInfo::default();
+        mode.capabilities.arrow_fonts = plain;
+        if !plain {
+            rgb_theme(&mut mode);
+        }
+        let tabs = [TabInfo {
+            active: true,
+            are_floating_panes_visible: true,
+            ..Default::default()
+        }];
+        let arrow = if plain { "" } else { "" };
+        let ribbon_width = if plain { 2 } else { 4 };
+        for (key, shown_key, key_width) in [
+            ("Ctrl n", "Ctrl n", 8),
+            ("Ctrl 界", "Ctrl 界", 9),
+            ("Alt n", "n", 0),
+        ] {
+            mode.keybinds = vec![(
+                InputMode::Normal,
+                vec![
+                    binding(key, vec![new_pane.clone()]),
+                    binding("Alt f", vec![Action::ToggleFloatingPanes]),
+                ],
+            )];
+            let inline = key_width == 0;
+            let mut state = status_snapshot(&mode, &tabs);
+            state.hint_revealed = true;
+            state.new_pane_hovered = true;
+            let prefix_width = if inline { 6 } else { 0 };
+            let floating_width = if inline { 4 } else { 7 } + "Floating".len() + ribbon_width;
+            let short_width = prefix_width
+                + (if inline { 4 } else { key_width })
+                + "New".len()
+                + ribbon_width
+                + floating_width;
+            let long_width = short_width + "New Pane".len() - "New".len();
+            for cols in [
+                short_width - 1,
+                short_width,
+                short_width + 1,
+                long_width - 1,
+                long_width,
+                long_width + 1,
+                72,
+            ] {
+                for hover_floating in [false, true] {
+                    state.floating_hovered = hover_floating;
+                    let (frame, cells) = compare_status(&mut steel, &state, 1, cols);
+                    if cols < short_width {
+                        assert_eq!((frame.new_pane, frame.floating), (None, None));
+                        continue;
+                    }
+                    let label = if cols < long_width { "New" } else { "New Pane" };
+                    let (expected_pane, expected_floating) = if inline {
+                        (
+                            format!("{arrow} <n> {label} {arrow}"),
+                            format!("{arrow} <f> Floating {arrow}"),
+                        )
+                    } else {
+                        (
+                            format!(" {shown_key} {arrow} {label} {arrow}"),
+                            format!(" Alt f {arrow} Floating {arrow}"),
+                        )
+                    };
+                    let pane = frame.new_pane.unwrap();
+                    let floating = frame.floating.unwrap();
+                    assert_eq!(pane.end, floating.start);
+                    assert_eq!(
+                        floating.end,
+                        if cols == short_width || cols == long_width {
+                            cols
+                        } else {
+                            cols - 1
+                        }
+                    );
+                    let mut col = 0;
+                    let mut text_by_range = [String::new(), String::new()];
+                    for cell in &cells[0] {
+                        if pane.contains(&col) {
+                            text_by_range[0].push_str(&cell.text());
+                        }
+                        if floating.contains(&col) {
+                            text_by_range[1].push_str(&cell.text());
+                        }
+                        col += cell.width();
+                    }
+                    assert_eq!(text_by_range, [expected_pane, expected_floating]);
+                    let target = |col| (pane.contains(&col), floating.contains(&col));
+                    assert_eq!(target(pane.start), (true, false));
+                    assert_eq!(target(pane.end - 1), (true, false));
+                    assert_eq!(target(pane.end), (false, true));
+                    assert_eq!(target(floating.end - 1), (false, true));
+                    assert_eq!(target(floating.end), (false, false));
+                    if let Some(before) = pane.start.checked_sub(1) {
+                        assert_eq!(target(before), (false, false));
+                    }
+                    if inline {
+                        assert!(pane.start >= prefix_width);
+                        assert!(status_cell_text(&cells[0]).contains("Alt + "));
+                    }
+                }
+            }
+        }
+
+        let mut mode = shipped(InputMode::Normal);
+        mode.capabilities.arrow_fonts = plain;
+        mode.keybinds = vec![
+            (
+                InputMode::Normal,
+                vec![
+                    binding("Ctrl p", vec![switch(InputMode::Pane)]),
+                    binding("Ctrl t", vec![switch(InputMode::Tab)]),
+                    binding("Alt n", vec![new_pane.clone()]),
+                    binding("Alt f", vec![Action::ToggleFloatingPanes]),
+                    binding(
+                        "Alt h",
+                        vec![Action::MoveFocusOrTab {
+                            direction: Direction::Left,
+                        }],
+                    ),
+                    binding(
+                        "Alt Left",
+                        vec![Action::MoveFocusOrTab {
+                            direction: Direction::Left,
+                        }],
+                    ),
+                    binding(
+                        "Alt +",
+                        vec![Action::Resize {
+                            resize: yinz_types::geometry::Resize::Increase,
+                            direction: None,
+                        }],
+                    ),
+                    binding(
+                        "Alt -",
+                        vec![Action::Resize {
+                            resize: yinz_types::geometry::Resize::Decrease,
+                            direction: None,
+                        }],
+                    ),
+                    binding("Alt [", vec![Action::GoToPreviousTabGroup]),
+                    binding("Alt ]", vec![Action::GoToNextTabGroup]),
+                    binding("Alt a", vec![Action::PreviousSwapLayout]),
+                    binding("Alt z", vec![Action::NextSwapLayout]),
+                ],
+            ),
+            (
+                InputMode::Pane,
+                vec![
+                    binding("Ctrl p", vec![switch(InputMode::Normal)]),
+                    binding(
+                        "Shift x",
+                        vec![Action::ToggleFloatingPanes, switch(InputMode::Normal)],
+                    ),
+                    binding("Alt n", vec![new_pane.clone()]),
+                    binding("Alt f", vec![Action::ToggleFloatingPanes]),
+                ],
+            ),
+        ];
+        let mut tabs = [
+            TabInfo {
+                active: true,
+                selectable_tiled_panes_count: 2,
+                active_swap_layout_name: Some("vertical".into()),
+                ..Default::default()
+            },
+            TabInfo {
+                group: Some(TabGroupInfo {
+                    id: 1,
+                    name: "work".into(),
+                }),
+                ..Default::default()
+            },
+        ];
+        for cols in 1..=114 {
+            let mut state = status_snapshot(&mode, &tabs);
+            state.hint_revealed = true;
+            compare_status(&mut steel, &state, 1, cols);
+            state.classic = true;
+            compare_status(&mut steel, &state, 1, cols);
+            compare_status(&mut steel, &state, 2, cols);
+        }
+        for group_case in 0..4 {
+            let mut candidate = mode.clone();
+            let mut tabs = tabs.clone();
+            match group_case {
+                1 => tabs[0].group = tabs[1].group.clone(),
+                2 => candidate.tab_groups = Some(false),
+                3 => candidate.keybinds[0]
+                    .1
+                    .retain(|(_, actions)| !matches!(actions[0], Action::MoveFocusOrTab { .. })),
+                _ => (),
+            }
+            let mut state = status_snapshot(&candidate, &tabs);
+            state.hint_revealed = true;
+            let (_, cells) = compare_status(&mut steel, &state, 1, 180);
+            assert_eq!(
+                status_cell_text(&cells[0]).contains("Switch group"),
+                group_case == 0
+            );
+        }
+
+        for usage in [
+            None,
+            Some(WeeklyUsage::Unknown),
+            Some(WeeklyUsage::Percent(73)),
+        ] {
+            for cols in 20..=74 {
+                let mut state = status_snapshot(&mode, &tabs);
+                state.counts = AgentCounts {
+                    busy: 12,
+                    waiting: 3,
+                    idle: 4,
+                };
+                state.usage = usage;
+                state.usage_stale = matches!(usage, Some(WeeklyUsage::Percent(_)));
+                compare_status(&mut steel, &state, 1, cols);
+            }
+        }
+
+        for active_mode in [InputMode::Pane, InputMode::RenamePane, InputMode::Locked] {
+            mode.mode = active_mode;
+            for cols in 1..=67 {
+                for (classic, rows) in [(false, 1), (true, 1), (true, 2)] {
+                    let mut state = status_snapshot(&mode, &tabs);
+                    state.classic = classic;
+                    compare_status(&mut steel, &state, rows, cols);
+                }
+            }
+        }
+        mode.mode = InputMode::Normal;
+        for (fullscreen, floating, expected) in [
+            (
+                false,
+                true,
+                "FLOATING PANES VISIBLE): Press Ctrl p, <Shift x> to hide.",
+            ),
+            (true, false, "FULLSCREEN): + 3 hidden panes"),
+            (true, true, "FULLSCREEN): + 3 hidden panes"),
+        ] {
+            tabs[0].is_fullscreen_active = fullscreen;
+            tabs[0].are_floating_panes_visible = floating;
+            tabs[0].panes_to_hide = 3;
+            let state = status_snapshot(&mode, &tabs);
+            let (_, cells) = compare_status(&mut steel, &state, 2, 100);
+            assert!(status_cell_text(&cells[1]).contains(expected));
+        }
+
+        for copied in [
+            None,
+            Some(CopyDestination::System),
+            Some(CopyDestination::Primary),
+            Some(CopyDestination::Command),
+        ] {
+            let mut state = status_snapshot(&mode, &tabs);
+            state.copied = copied;
+            state.clipboard_failure = true;
+            state.hint_revealed = true;
+            let (_, cells) = compare_status(&mut steel, &state, 1, 80);
+            assert!(status_cell_text(&cells[0]).contains(if copied.is_some() {
+                "Text "
+            } else {
+                " Error "
+            }));
+            compare_status(&mut steel, &state, 2, 80);
+        }
+        for dimmed in [false, true] {
+            let mut mode = mode.clone();
+            mode.session_dimmed = Some(dimmed);
+            mode.session_ascended = Some(!dimmed);
+            mode.nested_ascend_keys = vec!["Ctrl 界".parse().unwrap()];
+            mode.nested_descend_keys = vec!["Esc".parse().unwrap()];
+            let mut state = status_snapshot(&mode, &tabs);
+            state.copied = Some(CopyDestination::Command);
+            state.clipboard_failure = true;
+            for cols in [3, 4, 9, 11, 15, 18, 20, 80] {
+                for (classic, rows) in [(false, 1), (true, 1), (true, 2)] {
+                    state.classic = classic;
+                    let (_, cells) = compare_status(&mut steel, &state, rows, cols);
+                    assert!(!status_cell_text(cells.last().unwrap()).contains("Text"));
+                }
+            }
+        }
+    }
+
+    // Expected cells for the classic width correction and single-line label normalization.
+    let mut mode = shipped(InputMode::Locked);
+    mode.capabilities.arrow_fonts = true;
+    mode.keybinds.clear();
+    mode.style.colors.text_unselected.background = yinz_types::data::PaletteColor::EightBit(17);
+    mode.style.colors.ribbon_unselected.base = yinz_types::data::PaletteColor::EightBit(33);
+    mode.style.colors.ribbon_unselected.background = yinz_types::data::PaletteColor::EightBit(44);
+    mode.style.colors.text_unselected.base = yinz_types::data::PaletteColor::EightBit(55);
+    mode.style.colors.text_unselected.emphasis_3 = yinz_types::data::PaletteColor::EightBit(66);
+    for (name, widths) in [("界界", &[5, 6, 7, 10][..]), ("A\rB", &[10][..])] {
+        let tabs = [TabInfo {
+            active: true,
+            active_swap_layout_name: Some(name.into()),
+            ..Default::default()
+        }];
+        let mut state = status_snapshot(&mode, &tabs);
+        state.clipboard_failure = true;
+        for &cols in widths {
+            let frame = render(&state, 2, cols);
+            let expected_strip = if cols == 5 {
+                "\x1b[48;5;17m\x1b[0K".to_owned()
+            } else {
+                let (name, indicator_width) = if name == "界界" {
+                    ("界界", 6)
+                } else {
+                    ("AB", 4)
+                };
+                let spaces = " ".repeat(cols - indicator_width);
+                format!("\x1b[1;38;5;55;48;5;17m{spaces}\x1b[0m\x1b[2;3;38;5;33;48;5;44m {name} \x1b[0m\x1b[48;5;17m\x1b[0K")
+            };
+            let failure = " Error using the system clipboard.";
+            let expected_second =
+                format!("\x1b[m\x1b[1;38;5;66m{}\x1b[0m\x1b[0K", &failure[..cols]);
+            for (actual, expected) in frame.rows.iter().zip([expected_strip, expected_second]) {
+                let (actual, wrapped) = status_row_cells(&mode, actual, cols);
+                assert!(!wrapped);
+                assert_eq!(actual, status_row_cells(&mode, &expected, cols).0);
+            }
+        }
+    }
+
+    // A two-column glyph must be skipped when only one column remains.
+    mode.mode = InputMode::Normal;
+    mode.keybinds = vec![(
+        InputMode::Normal,
+        vec![(
+            KeyWithModifier::new(BareKey::Char('💻')),
+            vec![switch(InputMode::Pane)],
+        )],
+    )];
+    let tabs = [TabInfo {
+        active: true,
+        are_floating_panes_visible: true,
+        ..Default::default()
+    }];
+    let state = status_snapshot(&mode, &tabs);
+    let guidance = " (FLOATING PANES VISIBLE): Press ";
+    for cols in [guidance.len() + 1, guidance.len() + 2] {
+        let frame = render(&state, 2, cols);
+        let (cells, wrapped) = status_row_cells(&mode, &frame.rows[1], cols);
+        assert!(!wrapped);
+        let expected = if cols == guidance.len() + 1 {
+            format!("{guidance} ")
+        } else {
+            format!("{guidance}💻")
+        };
+        assert_eq!(status_cell_text(&cells), expected);
+    }
+}

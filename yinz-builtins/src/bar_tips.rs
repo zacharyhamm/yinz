@@ -168,25 +168,41 @@ fn update_cache(host: &mut Host<'_>, choose: impl FnOnce(usize) -> usize) -> Res
 }
 
 fn paint(text: &str, foreground: Option<PaletteColor>, bold: bool) -> String {
+    paint_ansi(text, foreground, None, if bold { "1" } else { "" })
+}
+
+pub(super) fn paint_ansi(
+    text: &str,
+    foreground: Option<PaletteColor>,
+    background: Option<PaletteColor>,
+    attributes: &str,
+) -> String {
     if text.is_empty() {
         return String::new();
     }
     let mut codes = Vec::new();
-    if bold {
-        codes.push(1);
+    if !attributes.is_empty() {
+        codes.push(attributes.to_owned());
     }
-    if let Some(color) = foreground {
-        codes.extend(color_sgr_params(color, ColorTarget::Foreground));
+    for (color, target) in [
+        (foreground, ColorTarget::Foreground),
+        (background, ColorTarget::Background),
+    ] {
+        if let Some(color) = color {
+            codes.extend(color_sgr_params(color, target).iter().map(u8::to_string));
+        }
     }
-    let codes = codes
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join(";");
-    format!("\x1b[{codes}m{text}\x1b[0m")
+    if codes.is_empty() {
+        return text.to_owned();
+    }
+    format!("\x1b[{}m{text}\x1b[0m", codes.join(";"))
 }
 
-fn classic_keys(keys: &[KeyWithModifier], colors: &StyleDeclaration) -> String {
+pub(super) fn classic_keys(
+    keys: &[KeyWithModifier],
+    colors: &StyleDeclaration,
+    background: Option<PaletteColor>,
+) -> String {
     if keys.is_empty() {
         return String::new();
     }
@@ -197,6 +213,9 @@ fn classic_keys(keys: &[KeyWithModifier], colors: &StyleDeclaration) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("-");
+    let paint = |text, foreground, bold| {
+        paint_ansi(text, foreground, background, if bold { "1" } else { "" })
+    };
     let prefix = paint(&modifiers, Some(colors.emphasis_0), true);
     let bracket = paint(
         if modifiers.is_empty() { "<" } else { " + <" },
@@ -237,7 +256,7 @@ fn tip_forms(mi: &ModeInfo, name: &str) -> [String; 3] {
         if bindings.is_empty() {
             unbound()
         } else {
-            classic_keys(&bindings, colors)
+            classic_keys(&bindings, colors, None)
         }
     };
     let keymap = mode_bindings(mi, mi.mode);
@@ -249,8 +268,8 @@ fn tip_forms(mi: &ModeInfo, name: &str) -> [String; 3] {
         if bindings.is_empty() {
             unbound()
         } else {
-            let enter = classic_keys(&action_keys(&keymap, &[switch_mode(mode)]), colors);
-            let command = classic_keys(&bindings, colors);
+            let enter = classic_keys(&action_keys(&keymap, &[switch_mode(mode)]), colors, None);
+            let command = classic_keys(&bindings, colors, None);
             format!("{enter}, {command}")
         }
     };
@@ -264,7 +283,7 @@ fn tip_forms(mi: &ModeInfo, name: &str) -> [String; 3] {
         [arrows, others]
             .iter()
             .filter(|group| !group.is_empty())
-            .map(|group| classic_keys(group, colors))
+            .map(|group| classic_keys(group, colors, None))
             .collect::<Vec<_>>()
             .join(" or ")
     };

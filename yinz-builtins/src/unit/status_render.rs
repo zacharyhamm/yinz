@@ -1,0 +1,93 @@
+use super::*;
+
+#[test]
+fn snapshot_is_bounded_and_recomputes_hit_regions() {
+    let mode = ModeInfo {
+        keybinds: vec![(
+            InputMode::Normal,
+            vec![
+                ("Ctrl 界".parse().unwrap(), vec![new_pane(None)]),
+                ("Alt f".parse().unwrap(), vec![Action::ToggleFloatingPanes]),
+            ],
+        )],
+        ..ModeInfo::default()
+    };
+    let snapshot = StatusSnapshot {
+        mode_info: &mode,
+        tabs: &[],
+        classic: false,
+        hint_revealed: true,
+        tip_name: "quicknav",
+        counts: AgentCounts::default(),
+        time: "00:00",
+        date: "Mon",
+        usage: None,
+        usage_stale: false,
+        copied: None,
+        clipboard_failure: false,
+        new_pane_hovered: false,
+        floating_hovered: false,
+    };
+    let frame = render(&snapshot, 1, 80);
+    assert_eq!(frame, render(&snapshot, 1, 80));
+    let new_pane = frame.new_pane.unwrap();
+    let floating = frame.floating.unwrap();
+    assert!(new_pane.start < new_pane.end && new_pane.end <= floating.start);
+    assert!(floating.start < floating.end && floating.end <= 80);
+    for (rows, cols) in [(0, 80), (1, 0)] {
+        assert_eq!(render(&snapshot, rows, cols), StatusFrame::default());
+    }
+    for (rows, cols) in [(1, 1), (1, 15), (2, 80), (7, 80)] {
+        let small = render(&snapshot, rows, cols);
+        assert_eq!(small.rows.len(), rows.min(2));
+        assert_eq!((small.new_pane, small.floating), (None, None));
+    }
+    for status in [
+        StatusSnapshot {
+            hint_revealed: false,
+            ..snapshot
+        },
+        StatusSnapshot {
+            classic: true,
+            ..snapshot
+        },
+        StatusSnapshot {
+            copied: Some(CopyDestination::System),
+            ..snapshot
+        },
+        StatusSnapshot {
+            clipboard_failure: true,
+            ..snapshot
+        },
+    ] {
+        let replaced = render(&status, 1, 80);
+        assert_eq!((replaced.new_pane, replaced.floating), (None, None));
+    }
+    let nested_mode = ModeInfo {
+        session_ascended: Some(true),
+        nested_descend_keys: vec![KeyWithModifier::new(BareKey::Char('\r'))],
+        ..mode.clone()
+    };
+    let nested = render(
+        &StatusSnapshot {
+            mode_info: &nested_mode,
+            ..snapshot
+        },
+        1,
+        80,
+    );
+    assert_eq!((nested.new_pane, nested.floating), (None, None));
+    assert!(sanitize(&nested.rows[0]).starts_with(" Descend: <�>"));
+    assert!(!nested.rows[0].contains('\r'));
+
+    let text = "a\u{301}👩‍💻界";
+    assert_eq!(prefix(text, 4), "a\u{301}");
+    assert_eq!(prefix(text, 5), "a\u{301}👩‍💻");
+    assert_eq!(prefix(text, 6), "a\u{301}👩‍💻");
+    assert_eq!(prefix(text, 7), text);
+
+    assert_eq!(
+        crate::lookup("status-bar").unwrap().destination,
+        crate::Destination::Steel
+    );
+}

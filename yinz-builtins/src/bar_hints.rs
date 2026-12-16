@@ -71,7 +71,7 @@ fn starting_keys(bindings: &[&Binding], action: &Action) -> Vec<KeyWithModifier>
     })
 }
 
-fn own_key(keys: Vec<KeyWithModifier>) -> Vec<KeyWithModifier> {
+pub(super) fn own_key(keys: Vec<KeyWithModifier>) -> Vec<KeyWithModifier> {
     keys.into_iter()
         .min_by(|a, b| {
             a.key_modifiers
@@ -531,40 +531,66 @@ pub fn render_hints(
     show_group_navigation: bool,
     render: impl Fn(bool, &str, &[KeyWithModifier]) -> (String, usize),
 ) -> (String, usize) {
+    let (text, len, _) = render_hints_with_columns(
+        mi,
+        maximum,
+        maximum,
+        show_group_navigation,
+        |first, label, keys| {
+            let (text, len) = render(first, label, keys);
+            (text, len, len)
+        },
+    );
+    (text, len)
+}
+
+pub(super) fn render_hints_with_columns(
+    mi: &ModeInfo,
+    maximum: usize,
+    columns: usize,
+    show_group_navigation: bool,
+    render: impl Fn(bool, &str, &[KeyWithModifier]) -> (String, usize, usize),
+) -> (String, usize, usize) {
     let hints = hints_for_mode(mi, show_group_navigation);
     let fit = |short, reserve| {
         let mut text = String::new();
         let mut len = 0;
+        let mut cols = 0;
         for (long_label, short_label, keys) in &hints {
             if keys.is_empty() {
                 continue;
             }
             let label = if short { *short_label } else { *long_label };
-            let (fragment, width) = render(len == 0, label, keys);
-            if width
+            let (fragment, legacy_width, display_width) = render(len == 0, label, keys);
+            if legacy_width
                 .checked_add(reserve)
                 .is_none_or(|needed| needed > maximum - len)
+                || display_width
+                    .checked_add(reserve)
+                    .is_none_or(|needed| needed > columns - cols)
             {
-                return (text, len, false);
+                return (text, len, cols, false);
             }
             text.push_str(&fragment);
-            len += width;
+            len += legacy_width;
+            cols += display_width;
         }
-        (text, len, true)
+        (text, len, cols, true)
     };
 
     for short in [false, true] {
-        let (text, len, complete) = fit(short, 0);
+        let (text, len, cols, complete) = fit(short, 0);
         if complete {
-            return (text, len);
+            return (text, len, cols);
         }
     }
-    let (mut text, mut len, _) = fit(true, 5);
-    if maximum - len >= 5 {
+    let (mut text, mut len, mut cols, _) = fit(true, 5);
+    if maximum - len >= 5 && columns - cols >= 5 {
         text.push_str(" ... ");
         len += 5;
+        cols += 5;
     }
-    (text, len)
+    (text, len, cols)
 }
 
 #[cfg(test)]
