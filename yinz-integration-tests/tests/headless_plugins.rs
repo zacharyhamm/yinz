@@ -299,6 +299,7 @@ fn the_repl_leaves_no_plugin_pane_before_during_or_after() {
     );
     let repls = instances_of(&yinz, "repl");
     assert_eq!(repls.len(), 1, "{repls:#?}");
+    let repl_id = repls[0].id;
     assert_eq!(repls[0].state, PluginState::Running);
     assert_eq!(repls[0].pane, Some(false));
     assert_no_plugin_pane(&yinz, "while the REPL is connected");
@@ -312,6 +313,9 @@ fn the_repl_leaves_no_plugin_pane_before_during_or_after() {
     assert!(reply.to_string().contains("headless"), "{reply}");
     assert_eq!(instances_of(&yinz, "repl").len(), 1);
     repl.close().unwrap();
+    wait_for_plugins(&yinz, "the closed REPL to unload", |list| {
+        list.iter().all(|plugin| plugin.id != repl_id)
+    });
     drop(repl);
     assert_no_plugin_pane(&yinz, "after the REPL disconnected");
     assert!(!String::from_utf8_lossy(&yinz.raw_bytes()).contains("Scheme REPL"));

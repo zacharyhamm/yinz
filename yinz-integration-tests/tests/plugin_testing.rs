@@ -372,6 +372,15 @@ fn installed_integration_server_crash_is_a_failure_and_is_reaped() {
 
 #[test]
 fn installed_cli_runs_builtin_tests_without_a_configured_plugin_directory() {
+    assert_installed_cli_runs_builtin_tests(false);
+}
+
+#[test]
+fn installed_cli_prefers_builtin_tests_over_a_manifest_alias() {
+    assert_installed_cli_runs_builtin_tests(true);
+}
+
+fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
     let root = tempfile::tempdir().unwrap();
     yinz_steel_builtins::install(
         &yinz_steel_builtins::asset_dir(),
@@ -380,7 +389,20 @@ fn installed_cli_runs_builtin_tests_without_a_configured_plugin_directory() {
     .unwrap();
     let binary = root.path().join("yinz");
     std::fs::copy(yinz_server::plugin_testing::binary().unwrap(), &binary).unwrap();
-    let result = std::process::Command::new(binary)
+    let mut command = std::process::Command::new(binary);
+    if with_manifest_alias {
+        let manifest = root.path().join("plugin.kdl");
+        std::fs::write(&manifest, "runner \"exec\"\ncommand \"./yinz\"\n").unwrap();
+        let url = url::Url::from_file_path(&manifest).unwrap();
+        let config = root.path().join("config.kdl");
+        std::fs::write(
+            &config,
+            format!("plugins {{ agent-policy location=\"{url}\"; }}\n"),
+        )
+        .unwrap();
+        command.arg("--config").arg(config);
+    }
+    let result = command
         .arg("--data-dir")
         .arg(root.path().join("data/yinz"))
         .args([
@@ -409,7 +431,14 @@ fn installed_cli_runs_builtin_tests_without_a_configured_plugin_directory() {
     let report: yinz_types::authoring::PluginTestReport =
         serde_json::from_slice(&result.stdout).unwrap();
     assert!(report.passed(), "{report:#?}");
-    assert_eq!(report.tests.len(), 2);
+    let names: Vec<_> = report.tests.iter().map(|test| test.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "agent-policy logs session hooks without notifying",
+            "agent-policy waiting notification targets the agent pane",
+        ]
+    );
 }
 
 #[test]
