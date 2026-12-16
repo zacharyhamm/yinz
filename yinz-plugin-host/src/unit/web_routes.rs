@@ -254,6 +254,7 @@ impl Steel {
 fn all_routes_and_methods() {
     let mut steel = Steel::new(true);
     let submission = json!({"agent":agent(),"submission_id":"retry"});
+    let launch_submission = json!({"agent":agent(),"submission_id":format!("{TOKEN}.retry")});
     let only_agent = json!({"agent":agent()});
     // Independent inventory from the SDK's public route table.
     let routes = [
@@ -311,20 +312,20 @@ fn all_routes_and_methods() {
             Some("required field is missing"),
         ),
         (
-            post("/api/agent/dupe", submission.clone()),
+            post("/api/agent/dupe", launch_submission.clone()),
             "dupe",
             Some("required field is missing"),
         ),
         (
             post(
                 "/api/agent/fork",
-                json!({"agent":agent(),"submission_id":"retry","kind":"claude"}),
+                json!({"agent":agent(),"submission_id":format!("{TOKEN}.retry"),"kind":"claude"}),
             ),
             "fork",
             Some("required field is missing"),
         ),
         (
-            post("/api/agent/launch-status", submission.clone()),
+            post("/api/agent/launch-status", launch_submission),
             "launch_status",
             Some("required field is missing"),
         ),
@@ -777,13 +778,13 @@ fn input_bounds_and_post_shapes() {
             json!({"agent":agent(),"submission_id":id}),
         )
     };
-    steel.accepted(&dupe("x".repeat(128)), "dupe");
+    steel.accepted(&dupe(format!("{TOKEN}.{}", "x".repeat(91))), "dupe");
     steel.invalid(&dupe("x".repeat(129)), "invalid submission_id");
     let launch = |checkout: Value, group: Value| {
         post(
             "/api/agent/launch",
             json!({
-                "kind":"codex","project":"p","checkout":checkout,"group":group,"submission_id":TOKEN
+                "kind":"codex","project":"p","checkout":checkout,"group":group,"submission_id":format!("{TOKEN}.retry")
             }),
         )
     };
@@ -1024,7 +1025,6 @@ fn terminal_prompt_and_fork_early_rejections() {
     for answers in [
         json!([]),
         json!([{"id":"color","choices":[0,0]}]),
-        json!([{"id":"color","choices":[0],"text":" \t"}]),
         json!([{"id":"color","choices":[]}]),
     ] {
         steel.early_rejection(
@@ -1035,9 +1035,19 @@ fn terminal_prompt_and_fork_early_rejections() {
             400,
         );
     }
+    steel.early_rejection(
+        &answer(
+            json!({"id":"a","kind":"claude","session_id":"s"}),
+            json!({"token":TOKEN,"answers":[{"id":"color","choices":[0],"text":" \t"}]}),
+        ),
+        false,
+        "Enter text for the custom answer or clear it if you selected a choice.",
+        json!({"error":{"code":"invalid","message":message}}),
+        400,
+    );
     let fork = post(
         "/api/agent/fork",
-        json!({"agent":agent(),"kind":"codex","submission_id":TOKEN}),
+        json!({"agent":agent(),"kind":"codex","submission_id":format!("{TOKEN}.retry")}),
     );
     let message = "Choose a different provider";
     steel.early_rejection(
@@ -1056,4 +1066,189 @@ fn terminal_prompt_and_fork_early_rejections() {
         "stream_refused",
         None,
     );
+}
+
+#[test]
+fn launch_admission_checks_stateless_inputs() {
+    let mut steel = Steel::new(false);
+    let qualified = format!("{TOKEN}.retry");
+    let launch = |id: &str, kind: &str, checkout: Value| {
+        post(
+            "/api/agent/launch",
+            json!({"kind":kind,"project":"p","checkout":checkout,"submission_id":id}),
+        )
+    };
+    let dupe = |id: &str| {
+        post(
+            "/api/agent/dupe",
+            json!({"agent":agent(),"submission_id":id}),
+        )
+    };
+    let fork = |id: &str, kind: &str| {
+        post(
+            "/api/agent/fork",
+            json!({"agent":agent(),"submission_id":id,"kind":kind}),
+        )
+    };
+    let existing = json!({"type":"existing","path":"/tmp/checkout"});
+    let unknown = json!({"error":{"code":"launch_unknown","message":"No launch receipt"}});
+    for bad in [
+        "retry",
+        TOKEN,
+        "invalid.retry",
+        &format!("{}.retry", TOKEN.replace('-', "")),
+    ] {
+        for request in [
+            launch(bad, "codex", existing.clone()),
+            dupe(bad),
+            fork(bad, "claude"),
+        ] {
+            steel.early_rejection(
+                &request,
+                false,
+                "Use a server-qualified launch submission ID.",
+                unknown.clone(),
+                503,
+            );
+        }
+    }
+    // Receipt lookup accepts old incarnations and the transaction's entire suffix alphabet.
+    steel.accepted(&dupe(&format!("{TOKEN}.")), "dupe");
+    steel.accepted(&fork(&qualified, "custom_provider-2"), "fork");
+
+    let unavailable = json!({"error":{"code":"invalid","message":"Choose an offered provider"}});
+    for kind in ["bad kind", "Codex", &"a".repeat(33)] {
+        for request in [
+            launch(&qualified, kind, existing.clone()),
+            fork(&qualified, kind),
+        ] {
+            steel.early_rejection(
+                &request,
+                false,
+                "Choose an offered provider.",
+                unavailable.clone(),
+                400,
+            );
+        }
+    }
+
+    steel.early_rejection(
+        &launch(&qualified, "codex", json!({"type":"existing","path":"/tmp/bad\u{0}checkout"})),
+        false,
+        "Choose a valid absolute checkout path.",
+        json!({"error":{"code":"invalid","message":"Selected worktree no longer belongs to this project"}}),
+        400,
+    );
+    let branch = |name| launch(&qualified, "codex", json!({"type":"new","branch":name}));
+    for valid in ["topic/fix-768", "répair/123", "@", "@{-1}"] {
+        steel.accepted(&branch(valid), "launch");
+    }
+    for bad in [
+        "topic:bad",
+        "HEAD",
+        "-topic",
+        "topic.",
+        "a..b",
+        "a//b",
+        "a/.b",
+        "a.lock/b",
+        "a@{1}",
+        "a b",
+        "a\\b",
+    ] {
+        steel.early_rejection(
+            &branch(bad),
+            false,
+            "Enter a valid Git branch name.",
+            json!({"error":{"code":"invalid","message":"Git rejected the branch"}}),
+            400,
+        );
+    }
+}
+
+#[test]
+fn file_and_move_admission_leave_live_checks_to_owners() {
+    let mut steel = Steel::new(false);
+    let file = |path| post("/api/file", json!({"run":"r","path":path}));
+    for valid in ["./notes.txt", "/tmp/run/notes.txt"] {
+        steel.accepted(&file(valid), "file");
+    }
+    for bad in ["../notes.txt", "a/../notes.txt", "/tmp/../notes.txt", "."] {
+        steel.early_rejection(
+            &file(bad),
+            false,
+            "Choose a file inside the run’s working directory.",
+            json!({"error":{"code":"not_found","message":"Could not open the file in this run’s working directory."}}),
+            404,
+        );
+    }
+    let move_tab = |incarnation| {
+        post(
+            "/api/agent/move",
+            json!({"agent":agent(),"destination":{"type":"tab","group":0,"tab":1,"incarnation":incarnation}}),
+        )
+    };
+    steel.accepted(&move_tab(TOKEN), "move");
+    steel.early_rejection(
+        &move_tab("not-a-uuid"),
+        false,
+        "Invalid destination tab incarnation.",
+        json!({"error":{"code":"unavailable","message":"Destination changed. Refresh destinations and choose again."}}),
+        503,
+    );
+}
+
+#[test]
+fn question_admission_checks_token_variant_and_typed_size() {
+    let mut steel = Steel::new(false);
+    let answer = |agent, submission| {
+        post(
+            "/api/agent/question/answer",
+            json!({"agent":agent,"run":"r","submission":submission}),
+        )
+    };
+    let claude = json!({"id":"a","kind":"claude","session_id":"s"});
+    let invalid = json!({"error":{"code":"invalid","message":"Choose a valid response for the open prompt."}});
+    steel.early_rejection(
+        &answer(
+            agent(),
+            json!({"token":"not-a-uuid","answers":[{"id":"color","choices":[0]}]}),
+        ),
+        false,
+        "Invalid prompt token.",
+        json!({"error":{"code":"question_closed","message":"This prompt has closed."}}),
+        409,
+    );
+    steel.early_rejection(
+        &answer(agent(), json!({"token":TOKEN,"decision":"allow"})),
+        false,
+        "Only Claude supports permission responses.",
+        invalid.clone(),
+        400,
+    );
+
+    let mut answers: Vec<_> = (0..12)
+        .map(|index| json!({"id":format!("choice-{index}"),"choices":[0]}))
+        .collect();
+    answers.push(json!({"id":"custom","choices":[],"text":""}));
+    let mut submission = json!({"token":TOKEN.replace('-', ""),"answers":answers});
+    let typed: PromptSubmission = serde_json::from_value(submission.clone()).unwrap();
+    let overhead = serde_json::to_vec(&typed).unwrap().len();
+    for size in [65_536, 65_537] {
+        submission["answers"][12]["text"] = json!("x".repeat(size - overhead));
+        let typed: PromptSubmission = serde_json::from_value(submission.clone()).unwrap();
+        assert_eq!(serde_json::to_vec(&typed).unwrap().len(), size);
+        let request = answer(claude.clone(), submission.clone());
+        if size == 65_536 {
+            steel.accepted(&request, "answer_question");
+        } else {
+            steel.early_rejection(
+                &request,
+                false,
+                "Answers exceed 64 KiB. Shorten the text and try again.",
+                invalid.clone(),
+                400,
+            );
+        }
+    }
 }

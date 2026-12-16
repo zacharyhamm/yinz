@@ -281,7 +281,8 @@ impl AgentProvider {
     }
 }
 
-fn valid_kind(kind: &str) -> bool {
+/// Check the syntax of a provider kind without consulting the registry.
+pub fn valid_kind(kind: &str) -> bool {
     (1..=32).contains(&kind.len())
         && kind
             .bytes()

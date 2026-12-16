@@ -83,11 +83,18 @@ pub enum PromptSubmission {
 }
 
 impl PromptSubmission {
-    fn token(&self) -> &str {
+    pub fn token(&self) -> &str {
         match self {
             Self::Question(submission) => &submission.token,
             Self::Permission(submission) => &submission.token,
         }
+    }
+
+    pub fn fits(&self) -> Result<bool> {
+        Ok(serde_json::to_vec(self)
+            .context("measure question submission")?
+            .len()
+            <= LIMIT)
     }
 }
 
@@ -295,11 +302,7 @@ impl QuestionRegistry {
                     };
                     return write_msg(&mut client, &prompt).context("send prompt");
                 };
-                if serde_json::to_vec(&submission)
-                    .context("measure question submission")?
-                    .len()
-                    > LIMIT
-                {
+                if !submission.fits()? {
                     return write_msg(&mut client, &json!({"invalid":true}))
                         .context("reject oversized answer");
                 }

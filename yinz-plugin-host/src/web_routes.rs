@@ -1,9 +1,14 @@
 //! Request admission for the standard app at the normalized WebRequest boundary.
-use super::{invalid, screen_lines, Operation};
+use super::{invalid, screen_lines, Checkout, MoveDestination, Operation, WebLaunch};
 use serde_json::{json, Map, Value};
+use std::path::{Component, Path as FilePath};
+use uuid::Uuid;
 use yinz_process::questions::PromptSubmission;
 use yinz_types::{
-    agent::control::{valid_web_identity, validate_submission_id, WebTerminalInput, WEB_KEYS},
+    agent::{
+        control::{valid_web_identity, validate_submission_id, WebTerminalInput, WEB_KEYS},
+        provider::valid_kind,
+    },
     web::{
         decode_terminal_bytes, json_has_unique_keys, WebMethod, WebRequest, WebResponse,
         MAX_REQUEST_BODY,
@@ -333,22 +338,120 @@ fn decode(
                 return Err(invalid_response("invalid data"));
             }
         },
+        Operation::Launch(WebLaunch {
+            ref submission_id, ..
+        })
+        | Operation::Dupe {
+            ref submission_id, ..
+        }
+        | Operation::Fork {
+            ref submission_id, ..
+        } if !submission_id
+            .split_once('.')
+            .is_some_and(|(instance, _)| canonical_incarnation(instance)) =>
+        {
+            return Err(invalid_response(
+                "Use a server-qualified launch submission ID.",
+            ));
+        },
+        Operation::Launch(WebLaunch { ref kind, .. }) | Operation::Fork { ref kind, .. }
+            if !valid_kind(kind) =>
+        {
+            return Err(invalid_response("Choose an offered provider."));
+        },
+        Operation::Launch(WebLaunch { checkout, .. }) => match checkout {
+            Checkout::Existing { path } if path.as_os_str().as_encoded_bytes().contains(&0) => {
+                return Err(invalid_response("Choose a valid absolute checkout path."));
+            },
+            Checkout::New { branch } if !valid_checkout_branch(&branch) => {
+                return Err(invalid_response("Enter a valid Git branch name."));
+            },
+            _ => {},
+        },
         Operation::Fork { agent, kind, .. } if agent.kind == kind => {
             return Err(invalid_response("Choose a different provider"));
         },
-        Operation::AnswerQuestion {
-            submission: PromptSubmission::Question(submission),
+        Operation::Move {
+            destination: MoveDestination::Tab { incarnation, .. },
             ..
-        } if submission.answers.is_empty()
-            || !submission.answers.iter().all(|answer| answer.valid_shape()) =>
+        } if !canonical_incarnation(&incarnation) => {
+            return Err(invalid_response("Invalid destination tab incarnation."));
+        },
+        Operation::File { path, .. }
+            if FilePath::new(&path).file_name().is_none()
+                || FilePath::new(&path)
+                    .components()
+                    .any(|part| part == Component::ParentDir) =>
         {
             return Err(invalid_response(
-                "Choose a valid response for the open prompt.",
+                "Choose a file inside the run’s working directory.",
             ));
+        },
+        Operation::AnswerQuestion {
+            agent, submission, ..
+        } => {
+            if Uuid::parse_str(submission.token()).is_err() {
+                return Err(invalid_response("Invalid prompt token."));
+            }
+            if !submission.fits().map_err(|_| internal())? {
+                return Err(invalid_response(
+                    "Answers exceed 64 KiB. Shorten the text and try again.",
+                ));
+            }
+            match submission {
+                PromptSubmission::Permission(_) if agent.kind != "claude" => {
+                    return Err(invalid_response(
+                        "Only Claude supports permission responses.",
+                    ));
+                },
+                PromptSubmission::Question(submission) => {
+                    if submission.answers.iter().any(|answer| {
+                        answer
+                            .text
+                            .as_ref()
+                            .is_some_and(|text| text.trim().is_empty())
+                    }) {
+                        return Err(invalid_response(
+                            "Enter text for the custom answer or clear it if you selected a choice.",
+                        ));
+                    }
+                    if submission.answers.is_empty()
+                        || !submission.answers.iter().all(|answer| answer.valid_shape())
+                    {
+                        return Err(invalid_response(
+                            "Choose a valid response for the open prompt.",
+                        ));
+                    }
+                },
+                _ => {},
+            }
         },
         _ => {},
     }
     Ok(value)
+}
+
+fn canonical_incarnation(text: &str) -> bool {
+    Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text)
+}
+
+fn valid_checkout_branch(branch: &str) -> bool {
+    // Git can resolve previous-checkout shorthand against the selected repository.
+    if let Some(index) = branch.strip_prefix("@{-").and_then(|s| s.strip_suffix('}')) {
+        return index.parse::<i32>().is_ok_and(|index| index > 0);
+    }
+    // Literal branch syntax from git check-ref-format --branch.
+    branch != "HEAD"
+        && !branch.starts_with('-')
+        && !branch.ends_with('.')
+        && !branch.contains("..")
+        && !branch.contains("@{")
+        && !branch
+            .bytes()
+            .any(|b| b <= b' ' || b == 127 || b"~^:?*[\\".contains(&b))
+        && branch
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 impl Route {
