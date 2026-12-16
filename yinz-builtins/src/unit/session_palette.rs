@@ -414,6 +414,35 @@ fn same_name_on_local_and_ssh_alias_local_has_distinct_visible_routes() {
 }
 
 #[test]
+fn same_name_on_long_ssh_aliases_keeps_visible_suffixes_and_exact_routes() {
+    let snapshot = SessionListSnapshot::default();
+    let prefix = "common".repeat(43);
+    let aliases = [format!("{prefix}-a"), format!("{prefix}-b")];
+    let inventory = inventory(
+        aliases
+            .iter()
+            .map(|alias| entry(Destination::Remote(alias.clone()), Some("work"), "Running"))
+            .collect(),
+    );
+    let obs = || observation(&snapshot, Some(&inventory));
+    let mut test = PickerTest::new(Kind::Sessions);
+    let rows = test.page("work", obs());
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].label, rows[1].label);
+    for ((row, alias), suffix) in rows.iter().zip(&aliases).zip(["\\-a", "\\-b"]) {
+        assert!(row.label.contains(suffix) && row.label.ends_with("work"));
+        assert_eq!(row.description, "Running");
+        assert_eq!(
+            test.resolve(row, obs()),
+            Ok(candidate(Destination::Remote(alias.clone()), "work", false))
+        );
+    }
+    let matched = test.page(&aliases[1], obs());
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].id, rows[1].id);
+}
+
+#[test]
 fn revalidates_named_rows_against_fresh_polls_and_exact_destinations() {
     let snapshot = SessionListSnapshot::default();
     let remote = Destination::Remote("remembered".into());

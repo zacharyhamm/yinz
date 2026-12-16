@@ -296,6 +296,16 @@ impl Pickers {
             if matches_query(&description)
                 || changed_from.is_some_and(|(_, summary)| matches_query(summary))
             {
+                let label = match &target {
+                    Target::Named {
+                        target: named,
+                        machine: Destination::Remote(alias),
+                        ..
+                    } if label.trim().len() > TEXT_BYTES => {
+                        compact_remote_label(alias, &named.name).unwrap_or(label)
+                    },
+                    _ => label,
+                };
                 if changed_from.is_some() {
                     description = format!("{CHANGED_KIND} · {description}");
                     target = Target::Status(CHANGED_KIND.into());
@@ -509,6 +519,25 @@ fn clip_line(clean: &str, fallback: &str) -> String {
     }
     let end = clean.floor_char_boundary(TEXT_BYTES - '…'.len_utf8());
     format!("{}…", &clean[..end])
+}
+
+fn compact_remote_label(alias: &str, name: &str) -> Option<String> {
+    const ALIAS_EDGE_BYTES: usize = 14;
+    const NAME_START_LIMIT: usize = TEXT_BYTES - '…'.len_utf8() - " / ".len();
+    let alias = single_line(alias);
+    let alias = alias.trim();
+    if alias.len() < NAME_START_LIMIT {
+        return None;
+    }
+    // shortcut: aliases with the same visible ends can still collide, use a distinguishing span if needed.
+    let head = alias.floor_char_boundary(ALIAS_EDGE_BYTES);
+    let tail = alias.ceil_char_boundary(alias.len() - ALIAS_EDGE_BYTES);
+    Some(format!(
+        "{}…{} / {}",
+        &alias[..head],
+        &alias[tail..],
+        single_line(name)
+    ))
 }
 
 fn subsequence(query: &str, text: &str) -> bool {
