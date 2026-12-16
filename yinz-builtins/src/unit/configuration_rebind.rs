@@ -467,3 +467,64 @@ fn partial_modified_exit_cannot_be_removed_as_a_toggle() {
     );
     assert!(draft.is_dirty());
 }
+
+#[test]
+fn enabling_an_inactive_selection_requires_a_locked_exit() {
+    for (base, proposed) in [(Normal, "Alt g"), (Locked, "F10")] {
+        let mut draft = RebindDraft::default();
+        draft.refresh(
+            &info(base, &[]),
+            Some(ManagedOwnership {
+                base,
+                primary: FamilyOwnership::Selected {
+                    leader: None,
+                    slots: [(Normal, ManagedKey::Leader)].into(),
+                },
+                secondary: FamilyOwnership::Absent,
+            }),
+        );
+        if base == Locked {
+            draft.begin_capture();
+            draft.key(key(proposed));
+        } else {
+            draft.toggle_modifier(ModifierField::Primary, Alt);
+        }
+        assert_eq!(
+            plan(&draft),
+            Err(binding_conflict(
+                (Locked, key(proposed)),
+                BindingConflict::LastLockedExit,
+            )),
+            "{base:?}",
+        );
+    }
+}
+
+#[test]
+fn enabling_default_primary_with_unknown_secondary_keeps_select_excluded() {
+    let mut draft = RebindDraft::default();
+    draft.refresh(
+        &info(Normal, &[(Normal, "Alt n", vec![NEW_PANE])]),
+        Some(ManagedOwnership {
+            base: Normal,
+            primary: FamilyOwnership::Absent,
+            secondary: FamilyOwnership::Unknown,
+        }),
+    );
+    draft.toggle_modifier(ModifierField::Primary, Super);
+    let lock_and_quit: Vec<_> = plan(&draft)
+        .unwrap()
+        .keys_to_rebind
+        .into_iter()
+        .filter(|(mode, key, _)| {
+            matches!(mode, Normal | Select) && matches!(key.bare_key, BareKey::Char('g' | 'q'))
+        })
+        .collect();
+    assert_eq!(
+        lock_and_quit,
+        [
+            (Normal, key("Super g"), vec![switch(Locked)]),
+            (Normal, key("Super q"), vec![Action::Quit]),
+        ],
+    );
+}

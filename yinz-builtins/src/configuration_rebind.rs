@@ -355,9 +355,11 @@ impl RebindDraft {
                 .leader()
                 .map_or(BareKey::Char('g'), |key| key.bare_key);
             let leader = chord(bare, (!primary.is_empty()).then_some(primary));
-            let has_secondary = self.secondary().is_some_and(|mods| !mods.is_empty());
+            // Include Select in a new preset layout only when secondary is known empty.
+            let exclude_select = matches!(ownership.secondary, FamilyOwnership::Unknown)
+                || self.secondary().is_some_and(|mods| !mods.is_empty());
             ownership.primary =
-                Family::Primary.plan(&ownership.primary, leader, has_secondary, &mut changes)?;
+                Family::Primary.plan(&ownership.primary, leader, exclude_select, &mut changes)?;
         }
         if let Some(unlock) = &self.unlock {
             ownership.primary = Family::Unlock.plan(
@@ -377,11 +379,19 @@ impl RebindDraft {
             )?;
         }
         let edits = changes.validate(lookup)?;
-        if let Some(old) = snapshot.ownership.primary.leader()
-            && self.primary.as_ref().is_some_and(Modifiers::is_empty)
-            && changes.removals.contains(&(Locked, old.clone()))
-        {
-            changes.check_locked_exit(snapshot.live, old)?;
+        let removed_exit = snapshot
+            .ownership
+            .primary
+            .leader()
+            .filter(|key| changes.removals.contains(&(Locked, (*key).clone())));
+        let added_entry = edits
+            .keys_to_rebind
+            .iter()
+            .find_map(|(mode, key, actions)| {
+                (*mode != Locked && resulting_mode(*mode, actions) == Locked).then_some(key)
+            });
+        if let Some(key) = removed_exit.or(added_entry) {
+            changes.check_locked_exit(snapshot.live, key)?;
         }
         Ok(RebindPlan {
             edits,
@@ -772,7 +782,7 @@ impl<'a> Changes<'a> {
         Ok(edits)
     }
 
-    fn check_locked_exit(&self, live: InputMode, old: &KeyWithModifier) -> Result<(), Conflict> {
+    fn check_locked_exit(&self, live: InputMode, key: &KeyWithModifier) -> Result<(), Conflict> {
         let mut locked_reachable = live == Locked;
         let mut has_exit = false;
         let final_modes = self
@@ -791,7 +801,7 @@ impl<'a> Changes<'a> {
         }
         if locked_reachable && !has_exit {
             return Err(binding_conflict(
-                (Locked, old.clone()),
+                (Locked, key.clone()),
                 BindingConflict::LastLockedExit,
             ));
         }
