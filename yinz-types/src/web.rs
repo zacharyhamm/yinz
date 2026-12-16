@@ -5,7 +5,7 @@
 //! static assets never reach the plugin: the plugin freezes them into a [`Site`] when it loads,
 //! and native code serves that snapshot through the shared [`SiteHandle`].
 //!
-//! Only `std` and `serde`: the HTTP server, the bus and the plugin host all name these types.
+//! The HTTP server, the bus and the plugin host all name these types.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -16,6 +16,109 @@ use serde::Serialize;
 pub const MAX_REQUEST_BODY: usize = 64 * 1024;
 /// The largest response body a plugin may answer with.
 pub const MAX_RESPONSE_BODY: usize = 4 * 1024 * 1024;
+
+/// Whether JSON text has no object with a repeated key. Native operations reject
+/// duplicate fields, but parsing into a Scheme hash keeps only the last value.
+pub fn json_has_unique_keys(text: &str) -> bool {
+    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+    struct Unique;
+    impl<'de> DeserializeSeed<'de> for Unique {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, input: D) -> std::result::Result<(), D::Error> {
+            input.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Unique {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("JSON")
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<(), A::Error> {
+            while items.next_element_seed(Unique)?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            let mut keys = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !keys.insert(key) {
+                    return Err(A::Error::custom("duplicate key"));
+                }
+                map.next_value_seed(Unique)?;
+            }
+            Ok(())
+        }
+    }
+    let mut input = serde_json::Deserializer::from_str(text);
+    Unique.deserialize(&mut input).is_ok() && input.end().is_ok()
+}
+/// Decode keyboard bytes or a complete batch of xterm mouse reports.
+pub fn decode_terminal_bytes(encoded: &str, mouse: bool) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let bytes = STANDARD.decode(encoded).ok()?;
+    (!mouse || valid_mouse_reports(&bytes)).then_some(bytes)
+}
+
+/// Consume one decimal field of xterm's SGR or SGR-pixel encoding.
+fn mouse_number(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let end = bytes.iter().position(|b| !b.is_ascii_digit())?;
+    let (digits, rest) = bytes.split_at(end);
+    Some((std::str::from_utf8(digits).ok()?.parse().ok()?, rest))
+}
+
+fn valid_mouse_reports(mut bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    while !bytes.is_empty() {
+        // Shift, Alt and Ctrl occupy bits 2–4 of the xterm button code.
+        match bytes {
+            [0x1b, b'[', b'M', button @ 32..=255, 33..=255, 33..=255, rest @ ..] => {
+                let button = (button - 32) & !0x1c;
+                if !matches!(button, 0..=3 | 32..=35 | 64..=65) {
+                    return false;
+                }
+                bytes = rest;
+            },
+            [0x1b, b'[', b'<', fields @ ..] => {
+                let Some((button, [b';', fields @ ..])) = mouse_number(fields) else {
+                    return false;
+                };
+                let Some((_, [b';', fields @ ..])) = mouse_number(fields) else {
+                    return false;
+                };
+                let Some((_, [end, rest @ ..])) = mouse_number(fields) else {
+                    return false;
+                };
+                // Pixel coordinates may be zero. Wheel and motion reports end in M.
+                let button = button & !0x1c;
+                if !matches!((button, end), (0..=2, b'M' | b'm') | (32..=35 | 64..=65, b'M')) {
+                    return false;
+                }
+                bytes = rest;
+            },
+            _ => return false,
+        }
+    }
+    true
+}
 
 /// The methods that can reach a plugin. Everything else is refused natively.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

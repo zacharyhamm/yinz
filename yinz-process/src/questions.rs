@@ -43,6 +43,17 @@ pub struct Answer {
     pub choices: Vec<usize>,
     pub text: Option<String>,
 }
+impl Answer {
+    pub fn valid_shape(&self) -> bool {
+        let mut choices = HashSet::new();
+        self.choices.iter().all(|index| choices.insert(index))
+            && self
+                .text
+                .as_ref()
+                .map_or(!self.choices.is_empty(), |text| !text.trim().is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submission {
@@ -131,19 +142,15 @@ fn encode_answers(kind: &str, questions: &[Question], answers: &[Answer]) -> Opt
     }
     let mut encoded = serde_json::Map::new();
     for (q, a) in questions.iter().zip(answers) {
-        if a.id != q.id {
+        if a.id != q.id || !a.valid_shape() {
             return None;
         }
-        let mut choices = HashSet::new();
         let mut labels = vec![];
         for i in &a.choices {
-            if !choices.insert(i) {
-                return None;
-            }
             labels.push(q.options.get(*i)?.label.clone());
         }
         if let Some(text) = &a.text {
-            if !q.custom || text.trim().is_empty() {
+            if !q.custom {
                 return None;
             }
             labels.push(if kind == "codex" {
@@ -152,7 +159,7 @@ fn encode_answers(kind: &str, questions: &[Question], answers: &[Answer]) -> Opt
                 text.clone()
             });
         }
-        if labels.is_empty() || (!q.multiple && labels.len() != 1) {
+        if !q.multiple && labels.len() != 1 {
             return None;
         }
         encoded.insert(

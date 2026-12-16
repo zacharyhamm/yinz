@@ -7195,7 +7195,6 @@ dependencies = [
 name = "yinz-agent-control"
 version = "0.1.2-alpha.41"
 dependencies = [
- "base64 0.22.1",
  "log",
  "serde_json",
  "tempfile",
@@ -8219,6 +8218,7 @@ dependencies = [
 name = "yinz-types"
 version = "0.1.2-alpha.41"
 dependencies = [
+ "base64 0.22.1",
  "hegeltest",
  "schemars",
  "serde",

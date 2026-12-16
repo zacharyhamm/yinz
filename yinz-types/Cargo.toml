@@ -23,6 +23,7 @@ unicode-segmentation = "1.12"
 sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+base64 = { workspace = true }
 uuid = { workspace = true }
 strip-ansi-escapes = { workspace = true }
 unicode-width = { workspace = true }

@@ -19625,13 +19625,33 @@ fn web_terminal_input_requires_live_agent_or_spawned_startup() {
         let mut agent = tab.pane_agent_info(PANE).unwrap();
         agent.source = source;
         tab.set_pane_agent(PANE, Some(agent));
-        for action in [
-            WebAgentAction::SendKeys {
-                keys: vec!["y".into()],
-            },
-            WebAgentAction::TerminalInput {
-                data: WebTerminalInput::Bytes("eQ==".into()),
-            },
+        for (action, writable_outcome) in [
+            (
+                WebAgentAction::SendKeys {
+                    keys: vec!["y".into()],
+                },
+                AgentOutcome::Ok,
+            ),
+            (
+                WebAgentAction::TerminalInput {
+                    data: WebTerminalInput::Bytes("eQ==".into()),
+                },
+                AgentOutcome::Ok,
+            ),
+            (
+                WebAgentAction::TerminalInput {
+                    data: WebTerminalInput::Bytes("bad base64".into()),
+                },
+                AgentOutcome::Rejected,
+            ),
+            (
+                WebAgentAction::TerminalInput {
+                    data: WebTerminalInput::Mouse {
+                        mouse: "eQ==".into(),
+                    },
+                },
+                AgentOutcome::Rejected,
+            ),
         ] {
             let revision = screen
                 .tab_containing_pane(PANE)
@@ -19650,8 +19670,12 @@ fn web_terminal_input_requires_live_agent_or_spawned_startup() {
                     revision
                 );
             } else {
-                assert_eq!(outcome, AgentOutcome::Ok);
-                assert_eq!(finish_paste(&writes), b"y");
+                assert_eq!(outcome, writable_outcome);
+                if outcome == AgentOutcome::Ok {
+                    assert_eq!(finish_paste(&writes), b"y");
+                } else {
+                    assert!(finish_paste(&writes).is_empty());
+                }
             }
         }
     }

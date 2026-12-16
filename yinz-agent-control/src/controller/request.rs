@@ -1,49 +1,7 @@
 use super::*;
 use yinz_types::agent::control::{valid_web_identity, WebAgentAction, WebTerminalInput};
 
-/// Consume one decimal field of xterm's SGR or SGR-pixel encoding.
-fn mouse_number(bytes: &[u8]) -> Option<(u32, &[u8])> {
-    let end = bytes.iter().position(|b| !b.is_ascii_digit())?;
-    let (digits, rest) = bytes.split_at(end);
-    Some((std::str::from_utf8(digits).ok()?.parse().ok()?, rest))
-}
-
-fn valid_mouse_reports(mut bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return false;
-    }
-    while !bytes.is_empty() {
-        // Shift, Alt and Ctrl occupy bits 2–4 of the xterm button code.
-        match bytes {
-            [0x1b, b'[', b'M', button @ 32..=255, 33..=255, 33..=255, rest @ ..] => {
-                let button = (button - 32) & !0x1c;
-                if !matches!(button, 0..=3 | 32..=35 | 64..=65) {
-                    return false;
-                }
-                bytes = rest;
-            },
-            [0x1b, b'[', b'<', fields @ ..] => {
-                let Some((button, [b';', fields @ ..])) = mouse_number(fields) else {
-                    return false;
-                };
-                let Some((_, [b';', fields @ ..])) = mouse_number(fields) else {
-                    return false;
-                };
-                let Some((_, [end, rest @ ..])) = mouse_number(fields) else {
-                    return false;
-                };
-                // Pixel coordinates may be zero. Wheel and motion reports end in M.
-                let button = button & !0x1c;
-                if !matches!((button, end), (0..=2, b'M' | b'm') | (32..=35 | 64..=65, b'M')) {
-                    return false;
-                }
-                bytes = rest;
-            },
-            _ => return false,
-        }
-    }
-    true
-}
+use yinz_types::web::decode_terminal_bytes;
 
 pub(in crate::controller) enum Completion {
     Close(close_completed::AgentClose),
@@ -141,8 +99,6 @@ impl super::AgentController {
         status: &AgentStatus,
         data: WebTerminalInput,
     ) -> AgentResponse {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-
         let verified = match self.verify_agent_input(host, pane, status) {
             Ok(state) => state,
             Err((outcome, message)) => {
@@ -156,7 +112,7 @@ impl super::AgentController {
                 })
             },
             WebTerminalInput::Bytes(encoded) => {
-                let Ok(bytes) = STANDARD.decode(encoded) else {
+                let Some(bytes) = decode_terminal_bytes(&encoded, false) else {
                     return AgentResponse::new(AgentOutcome::Rejected);
                 };
                 self.write_verified_input(host, pane, status, verified, |host| {
@@ -164,12 +120,9 @@ impl super::AgentController {
                 })
             },
             WebTerminalInput::Mouse { mouse } => {
-                let Ok(bytes) = STANDARD.decode(mouse) else {
+                let Some(bytes) = decode_terminal_bytes(&mouse, true) else {
                     return AgentResponse::new(AgentOutcome::Rejected);
                 };
-                if !valid_mouse_reports(&bytes) {
-                    return AgentResponse::new(AgentOutcome::Rejected);
-                }
                 host.write_web_terminal_bytes(pane, bytes, false)
             },
         };

@@ -24,9 +24,17 @@ fn answers_use_native_question_identity_and_cardinality() {
     assert!(encode_answers("codex", &codex, std::slice::from_ref(&choice)).is_none());
     choice.choices = vec![1];
     assert_eq!(
-        encode_answers("codex", &codex, &[choice]).unwrap(),
+        encode_answers("codex", &codex, std::slice::from_ref(&choice)).unwrap(),
         json!({"color":{"answers":["Blue"]}})
     );
+    let mut custom = codex.clone();
+    custom[0].custom = true;
+    for (choices, text) in [(vec![1, 1], None), (vec![], None), (vec![1], Some(" \t"))] {
+        choice.choices = choices;
+        choice.text = text.map(str::to_owned);
+        assert!(!choice.valid_shape());
+        assert!(encode_answers("codex", &custom, std::slice::from_ref(&choice)).is_none());
+    }
 }
 
 #[test]

@@ -188,58 +188,6 @@ fn validate(value: SteelVal) -> Result<SteelVal> {
     }
     crate::to_scheme(&json!({"status":status,"headers":normalized,"body":body})).map_err(err)
 }
-/// Whether JSON text has no object with a repeated key. Native operations reject
-/// duplicate fields, but parsing into a Scheme hash keeps only the last value.
-fn unique_keys(text: String) -> bool {
-    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-    struct Unique;
-    impl<'de> DeserializeSeed<'de> for Unique {
-        type Value = ();
-        fn deserialize<D: Deserializer<'de>>(self, input: D) -> std::result::Result<(), D::Error> {
-            input.deserialize_any(self)
-        }
-    }
-    impl<'de> Visitor<'de> for Unique {
-        type Value = ();
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("JSON")
-        }
-        fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_str<E>(self, _: &str) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_unit<E>(self) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<(), A::Error> {
-            while items.next_element_seed(Unique)?.is_some() {}
-            Ok(())
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
-            let mut keys = std::collections::HashSet::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if !keys.insert(key) {
-                    return Err(A::Error::custom("duplicate key"));
-                }
-                map.next_value_seed(Unique)?;
-            }
-            Ok(())
-        }
-    }
-    let mut input = serde_json::Deserializer::from_str(&text);
-    Unique.deserialize(&mut input).is_ok() && input.end().is_ok()
-}
 /// Exact UTF-8 byte length of `serde_json::to_string(text)` without allocating.
 fn json_string_bytes(value: SteelVal) -> Result<usize> {
     let SteelVal::StringV(text) = value else {
@@ -269,7 +217,9 @@ pub(crate) fn register(engine: &mut Engine, diagnostics: Arc<Mutex<Diagnostics>>
     engine.register_fn("%web-validate-json", |value: SteelVal| {
         crate::from_scheme(&value).map(drop).map_err(err)
     });
-    engine.register_fn("%web-json-unique-keys?", unique_keys);
+    engine.register_fn("%web-json-unique-keys?", |text: String| {
+        yinz_types::web::json_has_unique_keys(&text)
+    });
     engine.register_fn("%web-validate-response", validate);
     engine.register_fn("%web-raise", |message: String| -> Result<SteelVal> {
         Err(err(message))

@@ -287,10 +287,17 @@ fn agent_ref(agent: &WebAgentRef) -> Result<()> {
 }
 impl Operation {
     fn parse(input: &str) -> Result<Self> {
+        Self::parse_with(input, |error| invalid(error.to_string()))
+    }
+
+    fn parse_with(
+        input: &str,
+        invalid_json: impl FnOnce(serde_json::Error) -> Error,
+    ) -> Result<Self> {
         if input.len() > 64 * 1024 {
             return Err(invalid("request exceeds 64 KiB"));
         }
-        let op: Self = serde_json::from_str(input).map_err(|e| invalid(e.to_string()))?;
+        let op: Self = serde_json::from_str(input).map_err(invalid_json)?;
         if let Self::List {
             pane_annotation_keys,
         }
@@ -2083,3 +2090,7 @@ fn execute(
 #[cfg(test)]
 #[path = "unit/web_agents.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "web_routes.rs"]
+mod web_routes;
