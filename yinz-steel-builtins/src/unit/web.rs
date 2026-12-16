@@ -1658,7 +1658,7 @@ fn rust_render_history_hook_budget_and_stable_retries() {
 }
 
 #[test]
-fn rust_render_enrichment_skeleton_item_limit_precedes_callbacks() {
+fn rust_render_enrichment_skeleton_limits_precede_callbacks() {
     let mut steel = renderer_oracle();
     steel
         .eval(
@@ -1676,15 +1676,23 @@ fn rust_render_enrichment_skeleton_item_limit_precedes_callbacks() {
 
     for (name, overhead) in [("render-history", 34), ("render-reader", 39)] {
         // Each skeleton visit counts once for a key or value, plus one extra per string value.
-        for items in [100_000, 100_001] {
+        for items in [Some(100_000), Some(100_001), None] {
             let mut page = history(json!([{"markdown": "**short**"}]));
-            page["suppressed_result_revisions"] = json!(vec![0; items - overhead]);
+            if let Some(items) = items {
+                page["suppressed_result_revisions"] = json!(vec![0; items - overhead]);
+            } else {
+                // The reader input charges 134 bytes besides the padding contents.
+                // Both inputs fit the bridge until enrichment adds HTML fields.
+                page["padding"] = json!("é".repeat((64 * MIB - 134) / 2));
+            }
             let payload = if name == "render-history" {
                 page
             } else {
                 json!({"header": "Title", "markdown": "**short**", "tool": "", "page": page})
             };
-            assert!(serde_json::to_vec(&payload).unwrap().len() < HTML_LIMIT);
+            if items.is_some() {
+                assert!(serde_json::to_vec(&payload).unwrap().len() < HTML_LIMIT);
+            }
             let before = invoke(&mut steel, "render-call-count", vec![])
                 .as_u64()
                 .unwrap();
@@ -1705,14 +1713,21 @@ fn rust_render_enrichment_skeleton_item_limit_precedes_callbacks() {
             let after = invoke(&mut steel, "render-call-count", vec![])
                 .as_u64()
                 .unwrap();
-            if items == 100_000 {
+            if items == Some(100_000) {
                 assert_eq!(after - before, 1, "Steel {name}");
                 assert_eq!(calls, 1, "Rust {name}");
                 assert!(result.unwrap() == reference.unwrap(), "{name} differs");
             } else {
                 assert_eq!(after - before, 0, "Steel {name}");
                 assert_eq!(calls, 0, "Rust {name}");
-                for err in [result.unwrap_err(), reference.unwrap_err()] {
+                let reference_err = reference.unwrap_err();
+                assert!(
+                    reference_err
+                        .to_string()
+                        .starts_with(&format!("calling Steel function {name}:")),
+                    "{reference_err:#}"
+                );
+                for err in [result.unwrap_err(), reference_err] {
                     assert!(
                         format!("{err:#}").contains("JSON bridge value exceeds size limit"),
                         "{err:#}"

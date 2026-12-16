@@ -11,6 +11,7 @@ const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const MAX_MARKDOWN: usize = 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_JSON_ITEMS: usize = 100_000;
+const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MARKDOWN_WRAP: &str = "<div class=\"markdown\"></div>";
 
 /// Safe markup produced by a renderer or supplied by the caller after validation.
@@ -226,8 +227,12 @@ fn charge_json_items(value: &Value, items: &mut usize) -> Result<()> {
         Value::Object(fields) => 1 + fields.len(),
         _ => 1,
     };
-    *items = items
-        .checked_sub(visits)
+    charge_json_bridge(items, visits)
+}
+
+fn charge_json_bridge(remaining: &mut usize, amount: usize) -> Result<()> {
+    *remaining = remaining
+        .checked_sub(amount)
         .context("JSON bridge value exceeds size limit")?;
     Ok(())
 }
@@ -686,20 +691,27 @@ impl io::Write for JsonSize {
     }
 }
 
-fn skeleton_items(value: &Value, depth: usize, items: &mut usize) -> Result<()> {
+fn skeleton_budget(
+    value: &Value,
+    depth: usize,
+    items: &mut usize,
+    bytes: &mut usize,
+) -> Result<()> {
     if depth > MAX_JSON_DEPTH {
         bail!("JSON bridge nesting exceeds {MAX_JSON_DEPTH}");
     }
     charge_json_items(value, items)?;
     match value {
+        Value::String(text) => charge_json_bridge(bytes, text.len())?,
         Value::Array(values) => {
             for child in values {
-                skeleton_items(child, depth + 1, items)?;
+                skeleton_budget(child, depth + 1, items, bytes)?;
             }
         },
         Value::Object(fields) => {
-            for child in fields.values() {
-                skeleton_items(child, depth + 1, items)?;
+            for (key, child) in fields {
+                charge_json_bridge(bytes, key.len())?;
+                skeleton_budget(child, depth + 1, items, bytes)?;
             }
         },
         _ => {},
@@ -709,7 +721,8 @@ fn skeleton_items(value: &Value, depth: usize, items: &mut usize) -> Result<()> 
 
 fn remaining(payload: &Value) -> Result<i128> {
     let mut items = MAX_JSON_ITEMS;
-    skeleton_items(payload, 0, &mut items)?;
+    let mut bytes = MAX_JSON_BYTES;
+    skeleton_budget(payload, 0, &mut items, &mut bytes)?;
     let mut size = JsonSize::default();
     serde_json::to_writer(&mut size, payload).context("measure web response skeleton")?;
     Ok(MAX_RESPONSE as i128 - size.0 as i128)
