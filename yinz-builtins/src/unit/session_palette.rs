@@ -1007,9 +1007,15 @@ fn long_find_tab_labels_keep_distinct_positions() {
             test.resolve(row, obs()),
             Ok(Intent::FocusTab(TabId::new(id)))
         );
-        let matched = test.page(&format!("shared title (tab {number})"), obs());
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].id, row.id);
+        for query in [
+            format!("Tab {number} current"),
+            format!("Tab {number} · current"),
+            format!("shared title (tab {number})"),
+        ] {
+            let matched = test.page(&query, obs());
+            assert_eq!(matched.len(), 1, "{query}");
+            assert_eq!(matched[0].id, row.id);
+        }
     }
 }
 

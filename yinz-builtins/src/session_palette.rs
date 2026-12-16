@@ -280,8 +280,30 @@ impl Pickers {
                 active.next_id
             });
             slot.insert(id);
-            let label = single_line(&row.label);
+            let full_label = single_line(&row.label);
+            let label = labels.remove(&index).or_else(|| {
+                row.tab_number
+                    .filter(|_| full_label.trim().len() > TEXT_BYTES)
+                    .map(|number| format!("Tab {number} · {full_label}"))
+            });
+            let label = clip_line(
+                label.as_deref().unwrap_or(&full_label),
+                "Unnamed destination",
+                TEXT_BYTES,
+            );
             let description = single_line(&row.description);
+            let (mut description, pane_search) = if let Some((tab, status)) = row.pane_status {
+                (
+                    clip_line(
+                        &format!("Tab {tab} · {status} · {description}"),
+                        "",
+                        TEXT_BYTES,
+                    ),
+                    Some(format!("{description} (tab {tab}) · {status}")),
+                )
+            } else {
+                (description, None)
+            };
             let mut target = row.target;
             // A changed row can still match the last ordinary summary the user saw.
             let changed_from = match &target {
@@ -295,31 +317,18 @@ impl Pickers {
                 },
                 _ => None,
             };
-            let matches_query = |summary: &str| {
-                subsequence(&query_lower, &format!("{label} {summary}").to_lowercase())
+            let matches_query = |label: &str, summary: &str| {
+                query_lower.is_empty()
+                    || subsequence(&query_lower, &format!("{label} {summary}").to_lowercase())
             };
-            let (matched, mut description) = if let Some((tab, status)) = row.pane_status {
-                let rendered = clip_line(
-                    &format!("Tab {tab} · {status} · {description}"),
-                    "",
-                    TEXT_BYTES,
-                );
-                let matched = matches_query(&rendered)
-                    || matches_query(&format!("{description} (tab {tab}) · {status}"));
-                (matched, rendered)
-            } else {
-                (matches_query(&description), description)
-            };
-            if matched || changed_from.is_some_and(|(_, summary)| matches_query(summary)) {
-                let label = if let Some(label) = labels.remove(&index) {
-                    label
-                } else if let Some(number) =
-                    row.tab_number.filter(|_| label.trim().len() > TEXT_BYTES)
-                {
-                    format!("Tab {number} · {label}")
-                } else {
-                    label
-                };
+            if matches_query(&full_label, &description)
+                || pane_search.is_some_and(|summary| matches_query(&full_label, &summary))
+                || matches_query(&label, &clip_line(&description, "", TEXT_BYTES))
+                || changed_from.is_some_and(|(_, summary)| {
+                    matches_query(&full_label, summary)
+                        || matches_query(&label, &clip_line(summary, "", TEXT_BYTES))
+                })
+            {
                 if changed_from.is_some() {
                     description = format!("{CHANGED_KIND} · {description}");
                     target = Target::Status(CHANGED_KIND.into());
@@ -350,7 +359,7 @@ impl Pickers {
                 }
                 Choice {
                     id: format!("row:{id}"),
-                    label: escape_literal(&clip_line(&label, "Unnamed destination", TEXT_BYTES)),
+                    label: escape_literal(&label),
                     description: escape_literal(&clip_line(&description, "", TEXT_BYTES)),
                     action: Action::Select(Selection {
                         picker: source.picker.clone(),
