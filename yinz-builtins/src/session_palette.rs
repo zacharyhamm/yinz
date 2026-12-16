@@ -20,6 +20,8 @@ const PAGE_SIZE: usize = 98;
 const TEXT_BYTES: usize = 256;
 const STALE_PICKER: &str = "This session picker request is no longer active";
 const STALE_SESSION: &str = "Session is no longer available as shown. Refresh and select again.";
+const CHANGED_KIND: &str =
+    "Session changed between running and saved. Reopen Switch session and select it again.";
 const AMBIGUOUS_TAB: &str = "This tab cannot be identified uniquely";
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
@@ -42,7 +44,7 @@ impl Kind {
     }
 
     fn uses_inventory(self) -> bool {
-        matches!(self, Self::Sessions | Self::Saved)
+        self == Self::Sessions
     }
 }
 
@@ -147,6 +149,7 @@ struct ActivePicker {
     pending: Option<(Invocation, bool)>,
     dispatched: bool,
     ids: HashMap<RowKey, u64>,
+    initial_server_kinds: HashMap<String, bool>,
     next_id: u64,
 }
 
@@ -183,6 +186,7 @@ impl Pickers {
                 pending: None,
                 dispatched: false,
                 ids: HashMap::new(),
+                initial_server_kinds: HashMap::new(),
                 next_id: 0,
             },
         );
@@ -251,11 +255,12 @@ impl Pickers {
         let active = self.finish(invocation)?;
         let source = &invocation.source;
         let rows = match source.picker.kind {
-            Kind::Sessions | Kind::Saved => inventory_rows(
+            Kind::Sessions => inventory_rows(
                 observation.inventory()?,
                 observation.sessions,
-                source.picker.kind == Kind::Saved,
+                &mut active.initial_server_kinds,
             ),
+            Kind::Saved => saved_rows(observation.sessions),
             Kind::Tabs | Kind::Panes => local_rows(observation.sessions, source.picker.kind),
         };
 
@@ -383,6 +388,9 @@ impl Pickers {
                 machine,
                 *legacy,
             ),
+            Target::Saved(name) => {
+                resolve_server_session(observation.sessions, name.as_str(), true)
+            },
             Target::Local { name, tab, pane } => {
                 resolve_local(observation.sessions, name, *tab, *pane)
             },
@@ -484,9 +492,10 @@ fn subsequence(query: &str, text: &str) -> bool {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum RowKey {
-    Session(Destination, String, bool),
+    Session(Destination, String),
     Host(Destination),
-    Local(SessionName, TabId, Option<PaneId>, Option<TabPosition>),
+    Tab(SessionName, TabId, Option<TabPosition>),
+    Pane(SessionName, PaneId),
 }
 
 #[derive(Clone, Debug)]
@@ -496,6 +505,7 @@ enum Target {
         machine: Destination,
         legacy: bool,
     },
+    Saved(SessionName),
     Local {
         name: SessionName,
         tab: TabId,
@@ -536,6 +546,25 @@ fn saved_age(snapshot: &SessionListSnapshot, name: &str) -> Option<u64> {
         .find_map(|(saved, age)| (saved.as_str() == name).then_some(age.as_secs()))
 }
 
+fn saved_summary(age: u64) -> String {
+    format!("Saved · Created {age}s ago")
+}
+
+fn saved_rows(snapshot: &SessionListSnapshot) -> Vec<Row> {
+    let mut saved: Vec<_> = snapshot.resurrectable_sessions.iter().collect();
+    saved.sort_by_key(|(name, _)| name);
+    saved
+        .into_iter()
+        .filter(|(name, _)| live_session(snapshot, name.as_str()).is_none())
+        .map(|(name, age)| Row {
+            key: RowKey::Session(Destination::CurrentServer, name.as_str().into()),
+            label: name.as_str().into(),
+            description: saved_summary(age.as_secs()),
+            target: Target::Saved(name.clone()),
+        })
+        .collect()
+}
+
 fn eligible_panes<'a>(
     session: &'a SessionInfo,
     tab: &TabInfo,
@@ -552,7 +581,7 @@ fn eligible_panes<'a>(
 fn inventory_rows(
     inventory: &Inventory,
     snapshot: &SessionListSnapshot,
-    only_saved: bool,
+    initial_server_kinds: &mut HashMap<String, bool>,
 ) -> Vec<Row> {
     let running: HashSet<_> = inventory
         .entries
@@ -560,16 +589,7 @@ fn inventory_rows(
         .filter(|entry| entry.destination == Destination::CurrentServer && !entry.saved)
         .filter_map(|entry| entry.name.as_deref())
         .collect();
-    let mut entries: Vec<_> = inventory
-        .entries
-        .iter()
-        .filter(|entry| {
-            !only_saved
-                || (entry.destination == Destination::CurrentServer
-                    && entry.saved
-                    && entry.name.is_some())
-        })
-        .collect();
+    let mut entries: Vec<_> = inventory.entries.iter().collect();
     entries.sort_by_cached_key(|entry| {
         let machine = effective_machine(inventory, &entry.destination);
         let order = match machine {
@@ -584,15 +604,21 @@ fn inventory_rows(
         .into_iter()
         .filter_map(|entry| {
             let machine = effective_machine(inventory, &entry.destination);
+            let host = if matches!(machine, Destination::Remote(alias) if alias == "Local") {
+                "SSH Local"
+            } else {
+                machine.label()
+            };
             let Some(name) = &entry.name else {
                 return Some(Row {
                     key: RowKey::Host(machine.clone()),
-                    label: machine.label().into(),
+                    label: host.into(),
                     description: entry.status.clone(),
                     target: Target::Status(entry.status.clone()),
                 });
             };
             let mut description = entry.status.clone();
+            let mut changed_kind = false;
             if entry.destination == Destination::CurrentServer {
                 let live = live_session(snapshot, name);
                 if entry.saved {
@@ -602,25 +628,36 @@ fn inventory_rows(
                         return None;
                     }
                     if let Some(age) = saved_age(snapshot, name) {
-                        description = format!("Saved · Created {age}s ago");
+                        description = saved_summary(age);
                     }
                 } else if let Some(live) = live {
                     description = session_summary(live, entry.current);
                 }
+                // Enter can invoke the replacement row immediately after a refresh.
+                changed_kind = *initial_server_kinds
+                    .entry(name.clone())
+                    .or_insert(entry.saved)
+                    != entry.saved;
+                if changed_kind {
+                    description = format!("{CHANGED_KIND} · {description}");
+                }
             }
             Some(Row {
-                // The machine/name key identifies the session. A different operation needs a new action ID.
-                key: RowKey::Session(machine.clone(), name.clone(), entry.saved),
-                label: format!("{} / {name}", machine.label()),
+                key: RowKey::Session(machine.clone(), name.clone()),
+                label: format!("{host} / {name}"),
                 description,
-                target: Target::Named {
-                    target: SwitchTarget {
-                        destination: entry.destination.clone(),
-                        name: name.clone(),
-                        saved: entry.saved,
-                    },
-                    machine: machine.clone(),
-                    legacy: inventory.current_server_only,
+                target: if changed_kind {
+                    Target::Status(CHANGED_KIND.into())
+                } else {
+                    Target::Named {
+                        target: SwitchTarget {
+                            destination: entry.destination.clone(),
+                            name: name.clone(),
+                            saved: entry.saved,
+                        },
+                        machine: machine.clone(),
+                        legacy: inventory.current_server_only,
+                    }
                 },
             })
         })
@@ -672,16 +709,18 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
                 tab.name,
                 tab.position.get().saturating_add(1)
             );
-            let row = |pane, label, description| Row {
-                key: RowKey::Local(
-                    session.name.clone(),
-                    tab.tab_id,
-                    pane,
-                    ambiguous.then_some(tab.position),
-                ),
+            let row = |pane: Option<PaneId>, label, description| Row {
+                key: match pane {
+                    Some(id) => RowKey::Pane(session.name.clone(), id),
+                    None => RowKey::Tab(
+                        session.name.clone(),
+                        tab.tab_id,
+                        ambiguous.then_some(tab.position),
+                    ),
+                },
                 label,
                 description,
-                target: if ambiguous {
+                target: if ambiguous && pane.is_none() {
                     Target::Status(AMBIGUOUS_TAB.into())
                 } else {
                     Target::Local {
@@ -757,28 +796,36 @@ fn resolve_named(
         .filter(|entry| entry.saved == target.saved)
         .ok_or_else(|| STALE_SESSION.to_owned())?;
     if legacy {
-        let live = live_session(snapshot, &target.name);
-        let still_eligible = if target.saved {
-            live.is_none() && saved_age(snapshot, &target.name).is_some()
-        } else {
-            live.is_some()
-        };
-        if !still_eligible {
-            return Err(STALE_SESSION.into());
-        }
-        if live.is_some_and(|session| session.is_current_session) {
-            return Ok(Intent::AlreadyAttached);
-        }
-        return Ok(Intent::ServerSwitch(ConnectToSession {
-            name: Some(SessionName::new(&target.name)),
-            ..Default::default()
-        }));
+        return resolve_server_session(snapshot, &target.name, target.saved);
     }
     if entry.current && !entry.saved {
         Ok(Intent::AlreadyAttached)
     } else {
         Ok(Intent::PrepareCandidate(target.clone()))
     }
+}
+
+fn resolve_server_session(
+    snapshot: &SessionListSnapshot,
+    name: &str,
+    saved: bool,
+) -> Result<Intent, String> {
+    let live = live_session(snapshot, name);
+    let still_eligible = if saved {
+        live.is_none() && saved_age(snapshot, name).is_some()
+    } else {
+        live.is_some()
+    };
+    if !still_eligible {
+        return Err(STALE_SESSION.into());
+    }
+    if live.is_some_and(|session| session.is_current_session) {
+        return Ok(Intent::AlreadyAttached);
+    }
+    Ok(Intent::ServerSwitch(ConnectToSession {
+        name: Some(SessionName::new(name)),
+        ..Default::default()
+    }))
 }
 
 fn resolve_local(
@@ -795,17 +842,22 @@ fn resolve_local(
     let tab = tabs
         .next()
         .ok_or_else(|| "Tab no longer exists".to_owned())?;
-    if tabs.next().is_some() {
+    let ambiguous = tabs.next().is_some();
+    if ambiguous && pane.is_none() {
         return Err(AMBIGUOUS_TAB.into());
     }
-    if let Some(id) = pane
-        && !session
+    if let Some(id) = pane {
+        let mut eligible = session
             .tabs
             .iter()
             .flat_map(|tab| eligible_panes(session, tab))
-            .any(|pane| pane.id == id)
-    {
-        return Err("Pane is no longer selectable in this session".into());
+            .filter(|pane| pane.id == id);
+        if eligible.next().is_none() {
+            return Err("Pane is no longer selectable in this session".into());
+        }
+        if eligible.next().is_some() {
+            return Err("This pane cannot be identified uniquely".into());
+        }
     }
     if session.is_current_session {
         Ok(pane.map_or(Intent::FocusTab(tab.tab_id), Intent::FocusPane))
@@ -813,7 +865,7 @@ fn resolve_local(
         // shortcut: sibling snapshots use checkpoints, validate in the destination at activation
         Ok(Intent::ServerSwitch(ConnectToSession {
             name: Some(name.clone()),
-            tab_position: Some(tab.position),
+            tab_position: (!ambiguous).then_some(tab.position),
             pane_id: pane,
             ..Default::default()
         }))

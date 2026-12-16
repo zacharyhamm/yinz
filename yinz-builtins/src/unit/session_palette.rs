@@ -341,11 +341,76 @@ fn models_status_rows_and_server_metadata_without_merging_equal_display_names() 
             .len(),
         1
     );
+}
 
-    let mut saved_only = PickerTest::new(Kind::Saved);
-    let rows = saved_only.page("", observation(&snapshot, Some(&inventory)));
+#[test]
+fn saved_only_uses_server_snapshot_without_discovery() {
+    let mut snapshot = SessionListSnapshot {
+        live_sessions: vec![session("shadowed", false)],
+        resurrectable_sessions: vec![
+            (SessionName::new("shadowed"), Duration::ZERO),
+            (SessionName::new("old"), Duration::from_secs(7)),
+        ],
+    };
+    let mut test = PickerTest::new(Kind::Saved);
+    let invocation = test.begin();
+    assert!(test.model.poll(&invocation).is_none());
+    let rows = test
+        .model
+        .page(&invocation, "", observation(&snapshot, None))
+        .unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].label.ends_with("old"));
+    assert!(rows[0].description.contains("Created 7s ago"));
+    assert_eq!(
+        test.resolve(
+            &rows[0],
+            Observation {
+                sessions: &snapshot,
+                inventory: Some(Err("Inventory timed out".into())),
+            }
+        ),
+        Ok(switch("old", None, None))
+    );
+    snapshot.live_sessions.push(session("old", false));
+    assert_eq!(
+        test.resolve(&rows[0], observation(&snapshot, None)),
+        Err(STALE_SESSION.into())
+    );
+    snapshot.live_sessions.pop();
+    snapshot.resurrectable_sessions.pop();
+    assert_eq!(
+        test.resolve(&rows[0], observation(&snapshot, None)),
+        Err(STALE_SESSION.into())
+    );
+    assert!(test.model.release(&test.actor, &test.source).is_none());
+}
+
+#[test]
+fn same_name_on_local_and_ssh_alias_local_has_distinct_visible_routes() {
+    let snapshot = SessionListSnapshot::default();
+    let ssh = Destination::Remote("Local".into());
+    let inventory = inventory(vec![
+        entry(Destination::Local, Some("work"), "Running"),
+        entry(ssh.clone(), Some("work"), "Running"),
+    ]);
+    let obs = || observation(&snapshot, Some(&inventory));
+    let mut test = PickerTest::new(Kind::Sessions);
+    let rows = test.page("work", obs());
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].label.starts_with("Local "));
+    assert!(rows[1].label.starts_with("SSH Local "));
+    assert_eq!(
+        test.resolve(&rows[0], obs()),
+        Ok(candidate(Destination::Local, "work", false))
+    );
+    let ssh_rows = test.page("ssh local", obs());
+    assert_eq!(ssh_rows.len(), 1);
+    assert_eq!(ssh_rows[0].id, rows[1].id);
+    assert_eq!(
+        test.resolve(&ssh_rows[0], obs()),
+        Ok(candidate(ssh, "work", false))
+    );
 }
 
 #[test]
@@ -401,7 +466,7 @@ fn revalidates_named_rows_against_fresh_polls_and_exact_destinations() {
 }
 
 #[test]
-fn kind_transitions_invalidate_selection_and_change_the_refresh_action_id() {
+fn refreshed_kind_transition_requires_reopening() {
     let live = SessionListSnapshot {
         live_sessions: vec![session("same", false)],
         ..Default::default()
@@ -427,29 +492,51 @@ fn kind_transitions_invalidate_selection_and_change_the_refresh_action_id() {
             }],
             ..running.clone()
         };
-        let running = || observation(&live, Some(&running));
-        let checkpoint = || observation(&saved, Some(&checkpoint));
-        let mut test = PickerTest::new(Kind::Sessions);
-        let first = test.page("", running());
-        assert_eq!(
-            test.resolve(&first[0], checkpoint()),
-            Err(STALE_SESSION.into())
-        );
-        let refreshed = test.page("", checkpoint());
-        assert_ne!(first[0].id, refreshed[0].id);
-        assert_eq!(
-            test.resolve(&first[0], checkpoint()),
-            Err(STALE_SESSION.into())
-        );
-        assert_eq!(
-            test.resolve(&refreshed[0], running()),
-            Err(STALE_SESSION.into())
-        );
-        let missing = inventory(vec![]);
-        assert_eq!(
-            test.resolve(&refreshed[0], observation(&saved, Some(&missing))),
-            Err(STALE_SESSION.into())
-        );
+        for new_saved in [false, true] {
+            let (old_snapshot, old_inventory, new_snapshot, new_inventory) = if new_saved {
+                (&live, &running, &saved, &checkpoint)
+            } else {
+                (&saved, &checkpoint, &live, &running)
+            };
+            let before = || observation(old_snapshot, Some(old_inventory));
+            let after = || observation(new_snapshot, Some(new_inventory));
+            let mut test = PickerTest::new(Kind::Sessions);
+            let first = test.page("same", before());
+            assert_eq!(test.resolve(&first[0], after()), Err(STALE_SESSION.into()));
+            let missing = Inventory {
+                entries: vec![],
+                ..new_inventory.clone()
+            };
+            assert_eq!(
+                test.resolve(&first[0], observation(new_snapshot, Some(&missing))),
+                Err(STALE_SESSION.into())
+            );
+            let refreshed = test.page("same", after());
+            // Enter can invoke the sole visible row immediately after a refresh.
+            assert_eq!(refreshed.len(), 1);
+            assert_eq!(
+                test.resolve(&refreshed[0], after()),
+                Err(CHANGED_KIND.into())
+            );
+            assert_eq!(refreshed[0].id, first[0].id);
+            assert_eq!(test.resolve(&first[0], after()), Err(STALE_SESSION.into()));
+            assert!(test
+                .page("same", observation(new_snapshot, Some(&missing)))
+                .is_empty());
+            let next_refresh = test.page("same", after());
+            assert!(test.resolve(&next_refresh[0], after()).is_err());
+
+            let (reopened, cleanup) = test.model.open(&test.actor, &test.scope, Kind::Sessions);
+            assert_cancel(cleanup, &test.actor, &test.source.picker.request_id);
+            test.source = reopened;
+            let fresh = test.page("same", after());
+            let expected = if old_client {
+                switch("same", None, None)
+            } else {
+                candidate(Destination::CurrentServer, "same", new_saved)
+            };
+            assert_eq!(test.resolve(&fresh[0], after()), Ok(expected));
+        }
     }
 }
 
@@ -571,7 +658,7 @@ fn local_tabs_resolve_by_unique_id_across_reorder_and_removal() {
 }
 
 #[test]
-fn duplicate_checkpoint_tab_ids_have_separate_rows_and_no_intent() {
+fn duplicate_checkpoint_tab_ids_block_tab_focus_but_allow_unique_pane_focus() {
     let mut sibling = session("sibling", false);
     sibling.tabs = vec![tab(0, 0, "First"), tab(9, 1, "Second")];
     let mut snapshot = SessionListSnapshot {
@@ -595,6 +682,27 @@ fn duplicate_checkpoint_tab_ids_have_separate_rows_and_no_intent() {
             Err(AMBIGUOUS_TAB.into())
         );
     }
+
+    let id = PaneId::from_legacy(5, false);
+    snapshot.live_sessions[0]
+        .panes
+        .panes
+        .insert(TabPosition::new(1), vec![pane(id, "Second tab shell")]);
+    let mut test = PickerTest::new(Kind::Panes);
+    let rows = test.page("shell", observation(&snapshot, None));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        test.resolve(&rows[0], observation(&snapshot, None)),
+        Ok(switch("sibling", None, Some(id)))
+    );
+    snapshot.live_sessions[0]
+        .panes
+        .panes
+        .insert(TabPosition::new(0), vec![pane(id, "Duplicate shell")]);
+    assert_eq!(
+        test.resolve(&rows[0], observation(&snapshot, None)),
+        Err("This pane cannot be identified uniquely".into())
+    );
 }
 
 #[test]
@@ -633,16 +741,30 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
     let state = &mut snapshot.live_sessions[0];
     state.is_current_session = false;
     let original = state.panes.panes.get_mut(&TabPosition::new(0)).unwrap();
-    original[0].focus.is_suppressed = true;
-    let moved = original.pop().unwrap();
+    let moved = original.remove(0);
     state.panes.panes.insert(TabPosition::new(1), vec![moved]);
 
     assert_eq!(
-        test.resolve(&rows[0], observation(&snapshot, None)),
-        Ok(switch("local", Some(0), Some(terminal)))
+        test.resolve(&rows[1], observation(&snapshot, None)),
+        Ok(switch("local", Some(0), Some(plugin)))
     );
+    let refreshed = test.page("", observation(&snapshot, None));
+    assert_eq!(refreshed.len(), 2);
+    assert_eq!(refreshed[1].id, rows[1].id);
+    assert!(refreshed[1].description.contains("Secondary"));
+    assert_eq!(
+        test.resolve(&refreshed[1], observation(&snapshot, None)),
+        Ok(switch("local", Some(1), Some(plugin)))
+    );
+    snapshot.live_sessions[0]
+        .panes
+        .panes
+        .get_mut(&TabPosition::new(0))
+        .unwrap()[0]
+        .focus
+        .is_suppressed = true;
     assert!(test
-        .resolve(&rows[1], observation(&snapshot, None))
+        .resolve(&rows[0], observation(&snapshot, None))
         .is_err());
     assert_eq!(test.page("", observation(&snapshot, None)).len(), 1);
     snapshot.live_sessions[0]
@@ -653,11 +775,11 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
         .focus
         .is_selectable = false;
     assert!(test
-        .resolve(&rows[0], observation(&snapshot, None))
+        .resolve(&rows[1], observation(&snapshot, None))
         .is_err());
     snapshot.live_sessions[0].panes.panes.clear();
     assert!(test
-        .resolve(&rows[0], observation(&snapshot, None))
+        .resolve(&rows[1], observation(&snapshot, None))
         .is_err());
 }
 
