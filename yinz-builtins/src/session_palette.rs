@@ -18,6 +18,10 @@ use yinz_plugin_sdk::{
 
 const PAGE_SIZE: usize = 98;
 const TEXT_BYTES: usize = 256;
+const HOST_CONTEXT_BEFORE: usize = 8;
+const HOST_CONTEXT_AFTER: usize = 24;
+const HOST_SPAN_BYTES: usize = HOST_CONTEXT_BEFORE + HOST_CONTEXT_AFTER + 2 * '…'.len_utf8();
+const HOST_SEPARATOR: &str = " / ";
 const STALE_PICKER: &str = "This session picker request is no longer active";
 const STALE_SESSION: &str = "Session is no longer available as shown. Refresh and select again.";
 const CHANGED_KIND: &str =
@@ -328,8 +332,8 @@ impl Pickers {
                 }
                 Choice {
                     id: format!("row:{id}"),
-                    label: escape_literal(&clip_line(&label, "Unnamed destination")),
-                    description: escape_literal(&clip_line(&description, "")),
+                    label: escape_literal(&clip_line(&label, "Unnamed destination", TEXT_BYTES)),
+                    description: escape_literal(&clip_line(&description, "", TEXT_BYTES)),
                     action: Action::Select(Selection {
                         picker: source.picker.clone(),
                         target,
@@ -494,26 +498,27 @@ fn page_choice(source: &Source, query: &str, page: usize, id: &str, label: &str)
 }
 
 fn display(value: &str, fallback: &str) -> String {
-    clip_line(&single_line(value), fallback)
+    clip_line(&single_line(value), fallback, TEXT_BYTES)
 }
 
 fn single_line(value: &str) -> String {
     sanitize(value).replace(['\n', '\u{2028}', '\u{2029}'], " ")
 }
 
-fn clip_line(clean: &str, fallback: &str) -> String {
+fn clip_line(clean: &str, fallback: &str, max_bytes: usize) -> String {
     let clean = clean.trim();
     if clean.is_empty() {
         return fallback.into();
     }
-    if clean.len() <= TEXT_BYTES {
+    if clean.len() <= max_bytes {
         return clean.into();
     }
-    let end = clean.floor_char_boundary(TEXT_BYTES - '…'.len_utf8());
+    let end = clean.floor_char_boundary(max_bytes - '…'.len_utf8());
     format!("{}…", &clean[..end])
 }
 
 fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
+    // Only sessions with the same raw name compete for a distinguishing host span.
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for (index, row) in rows.iter().enumerate() {
         if let Target::Named {
@@ -523,57 +528,71 @@ fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
         } = &row.target
             && row.label.trim().len() > TEXT_BYTES
         {
-            let clipped = display(&row.label, "Unnamed destination");
             groups
-                .entry(clipped)
+                .entry(target.name.as_str())
                 .or_default()
-                .push((alias.as_str(), target.name.as_str(), index));
+                .push((alias.as_str(), index));
         }
     }
     let mut labels = HashMap::new();
     let mut used = HashSet::new();
-    for mut group in groups.into_values() {
-        group.dedup_by_key(|row| (row.0, row.1));
-        if group.len() < 2 {
-            continue;
+    for (name, mut group) in groups {
+        group.dedup_by_key(|row| row.0);
+        let name = clip_line(
+            &single_line(name),
+            "Unnamed session",
+            TEXT_BYTES - HOST_SEPARATOR.len() - HOST_SPAN_BYTES,
+        );
+        let mut clipped_hosts = BTreeMap::<_, Vec<_>>::new();
+        for (alias, index) in group {
+            let host = clip_line(&single_line(ssh_display_alias(alias)), "", HOST_SPAN_BYTES);
+            clipped_hosts.entry(host).or_default().push((alias, index));
         }
-        // Inventory order puts the longest shared prefixes next to each distinct alias.
-        let hosts: Vec<_> = group.chunk_by(|left, right| left.0 == right.0).collect();
-        for (i, host) in hosts.iter().enumerate() {
-            let alias = host[0].0;
-            let shared = hosts
-                .get(i + 1)
-                .into_iter()
-                .chain(i.checked_sub(1).and_then(|prev| hosts.get(prev)))
-                .map(|other| {
-                    alias
-                        .bytes()
-                        .zip(other[0].0.bytes())
-                        .take_while(|(a, b)| a == b)
-                        .count()
-                })
-                .max()
-                .unwrap_or_default();
-            let difference = alias.floor_char_boundary(shared);
-            let start = alias.ceil_char_boundary(difference.saturating_sub(8));
-            let end = alias.floor_char_boundary((difference + 24).min(alias.len()));
-            let before = if start > 0 { "…" } else { "" };
-            let after = if end < alias.len() { "…" } else { "" };
-            let excerpt = single_line(&alias[start..end]);
-            for &(_, name, index) in *host {
-                let name = single_line(name);
-                let label = format!("{before}{excerpt}{after} / {name}");
-                let label = if used.insert(clip_line(&label, "Unnamed destination")) {
-                    label
+        for (clipped, hosts) in clipped_hosts {
+            for (i, &(_, index)) in hosts.iter().enumerate() {
+                let host = if hosts.len() == 1 {
+                    clipped.clone()
                 } else {
-                    // Different collisions can repeat the same excerpt.
-                    format!("{}: {label}", index + 1)
+                    host_excerpt(&hosts, i)
                 };
+                let mut label = format!("{host}{HOST_SEPARATOR}{name}");
+                if !used.insert(label.clone()) {
+                    // Different collisions can repeat the same excerpt.
+                    let prefix = format!("{}: ", index + 1);
+                    let host_bytes = TEXT_BYTES - HOST_SEPARATOR.len() - name.len() - prefix.len();
+                    let host = clip_line(&host, "", host_bytes);
+                    label = format!("{prefix}{host}{HOST_SEPARATOR}{name}");
+                }
                 labels.insert(index, label);
             }
         }
     }
     labels
+}
+
+fn host_excerpt(hosts: &[(&str, usize)], i: usize) -> String {
+    let alias = hosts[i].0;
+    // Inventory order puts the longest shared prefixes next to each distinct alias.
+    let shared = hosts
+        .get(i + 1)
+        .into_iter()
+        .chain(i.checked_sub(1).and_then(|prev| hosts.get(prev)))
+        .map(|(other, _)| {
+            alias
+                .bytes()
+                .zip(other.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        })
+        .max()
+        .unwrap_or_default();
+    let difference = alias.floor_char_boundary(shared);
+    let start = alias.ceil_char_boundary(difference.saturating_sub(HOST_CONTEXT_BEFORE));
+    let end = alias.floor_char_boundary((difference + HOST_CONTEXT_AFTER).min(alias.len()));
+    let before = if start > 0 { "…" } else { "" };
+    let after = if end < alias.len() { "…" } else { "" };
+    let excerpt = single_line(&alias[start..end]);
+    format!("{before}{excerpt}{after}")
 }
 
 fn subsequence(query: &str, text: &str) -> bool {
@@ -620,6 +639,14 @@ fn effective_machine<'a>(
         &inventory.current_machine
     } else {
         destination
+    }
+}
+
+fn ssh_display_alias(alias: &str) -> &str {
+    if alias == "Local" {
+        "SSH Local"
+    } else {
+        alias
     }
 }
 
@@ -695,10 +722,9 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
         .into_iter()
         .filter_map(|entry| {
             let machine = effective_machine(inventory, &entry.destination);
-            let host = if matches!(machine, Destination::Remote(alias) if alias == "Local") {
-                "SSH Local"
-            } else {
-                machine.label()
+            let host = match machine {
+                Destination::Remote(alias) => ssh_display_alias(alias),
+                _ => machine.label(),
             };
             let Some(name) = &entry.name else {
                 return Some(Row {
@@ -726,7 +752,7 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
             }
             Some(Row {
                 key: RowKey::Session(machine.clone(), name.clone()),
-                label: format!("{host} / {name}"),
+                label: format!("{host}{HOST_SEPARATOR}{name}"),
                 description,
                 target: Target::Named {
                     target: SwitchTarget {

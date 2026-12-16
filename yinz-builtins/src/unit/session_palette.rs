@@ -419,72 +419,98 @@ fn long_ssh_aliases_keep_session_names_and_distinguish_clipped_label_collisions(
     let prefix = "common".repeat(43);
     let padding = "x".repeat(245);
     let interior = "z".repeat(235);
-    for (aliases, names, differences, clipped_labels_collide) in [
-        (
-            [format!("{prefix}-a"), format!("{prefix}-b")],
-            ["work", "work"],
-            ["-a", "-b"],
-            true,
-        ),
-        (
-            [
-                format!("{prefix}a-same-host-tail"),
-                format!("{prefix}b-same-host-tail"),
-            ],
-            ["work", "work"],
-            ["a-same", "b-same"],
-            true,
-        ),
-        (
-            [
+    let common = "x".repeat(24);
+    let tail = "x".repeat(230);
+    let neighbor = "z".repeat(40);
+    let east = format!("{common}east{tail}");
+    let west = format!("{common}west{tail}");
+    for expected in [
+        vec![
+            (format!("{prefix}-a"), "work", "-a"),
+            (format!("{prefix}-b"), "work", "-b"),
+        ],
+        vec![
+            (format!("{prefix}a-same-host-tail"), "work", "a-same"),
+            (format!("{prefix}b-same-host-tail"), "work", "b-same"),
+        ],
+        vec![
+            (
                 format!("same-host-head-a-{padding}-same-host-tail"),
+                "work",
+                "head-a",
+            ),
+            (
                 format!("same-host-head-b-{padding}-same-host-tail"),
-            ],
-            ["work", "work"],
-            ["head-a", "head-b"],
-            false,
-        ),
-        (
-            [
+                "work",
+                "head-b",
+            ),
+        ],
+        vec![
+            (
                 format!("shared-prefix-east-{interior}-shared-suffix"),
+                "work",
+                "east",
+            ),
+            (
                 format!("shared-prefix-west-{interior}-shared-suffix"),
-            ],
-            ["work", "work"],
-            ["east", "west"],
-            false,
-        ),
-        (
-            [prefix.clone(), prefix.clone()],
-            ["build", "review"],
-            ["common", "common"],
-            true,
-        ),
+                "work",
+                "west",
+            ),
+        ],
+        vec![
+            (prefix.clone(), "build", "common"),
+            (prefix.clone(), "review", "common"),
+        ],
+        vec![
+            (
+                format!("{prefix}east-{neighbor}a-same-host-tail"),
+                "work",
+                "east",
+            ),
+            (
+                format!("{prefix}east-{neighbor}b-same-host-tail"),
+                "review",
+                "east",
+            ),
+            (
+                format!("{prefix}west-{neighbor}a-same-host-tail"),
+                "work",
+                "west",
+            ),
+            (
+                format!("{prefix}west-{neighbor}b-same-host-tail"),
+                "review",
+                "west",
+            ),
+        ],
+        vec![
+            (east.clone(), "build", "east"),
+            (east, "review", "east"),
+            (west.clone(), "build", "west"),
+            (west, "review", "west"),
+        ],
     ] {
         let inventory = inventory(
-            aliases
+            expected
                 .iter()
-                .zip(names)
-                .map(|(alias, name)| {
+                .map(|(alias, name, _)| {
                     entry(Destination::Remote(alias.clone()), Some(name), "Running")
                 })
                 .collect(),
         );
-        let ordinary: [_; 2] =
-            std::array::from_fn(|i| display(&format!("{} / {}", aliases[i], names[i]), ""));
-        assert_eq!(ordinary[0] == ordinary[1], clipped_labels_collide);
         let obs = || observation(&snapshot, Some(&inventory));
         let mut test = PickerTest::new(Kind::Sessions);
         let rows = test.page("", obs());
-        assert_eq!(rows.len(), 2);
-        assert_ne!(rows[0].label, rows[1].label);
-        for (i, (row, alias)) in rows.iter().zip(&aliases).enumerate() {
-            let name = names[i];
-            if clipped_labels_collide {
-                assert!(row.label.contains(&escape_literal(differences[i])));
-                assert!(row.label.ends_with(name));
-            } else {
-                assert_eq!(row.label, escape_literal(&ordinary[i]));
-            }
+        assert_eq!(rows.len(), expected.len());
+        let mut labels = HashSet::new();
+        for (row, (alias, name, difference)) in rows.iter().zip(expected) {
+            assert!(labels.insert(&row.label));
+            assert!(
+                row.label.contains(&escape_literal(difference)),
+                "{}",
+                row.label
+            );
+            assert!(row.label.ends_with(name), "{}", row.label);
             assert_eq!(row.description, "Running");
             assert_eq!(
                 test.resolve(row, obs()),
@@ -494,6 +520,10 @@ fn long_ssh_aliases_keep_session_names_and_distinguish_clipped_label_collisions(
             assert_eq!(matched.len(), 1);
             assert_eq!(matched[0].id, row.id);
             assert_eq!(matched[0].label, row.label);
+            assert!(test
+                .page(name, obs())
+                .iter()
+                .any(|choice| { choice.id == row.id && choice.label == row.label }));
         }
     }
 }
