@@ -344,6 +344,42 @@ fn models_status_rows_and_server_metadata_without_merging_equal_display_names() 
 }
 
 #[test]
+fn long_discovery_status_labels_keep_distinguishing_host_text() {
+    let snapshot = SessionListSnapshot::default();
+    let prefix = "common".repeat(48);
+    let hosts = [
+        ("east", "Discovery failed"),
+        ("north", "Loading"),
+        ("west", "No live sessions"),
+    ];
+    let inventory = inventory(
+        hosts
+            .iter()
+            .map(|(region, status)| {
+                entry(
+                    Destination::Remote(format!("{prefix}-{region}")),
+                    None,
+                    status,
+                )
+            })
+            .collect(),
+    );
+    let obs = || observation(&snapshot, Some(&inventory));
+    let mut test = PickerTest::new(Kind::Sessions);
+    let rows = test.page("", obs());
+    assert_eq!(rows.len(), hosts.len());
+    for (row, (region, status)) in rows.iter().zip(hosts) {
+        assert!(row.label.contains(region), "{}", row.label);
+        assert_eq!(row.description, status);
+        assert_eq!(test.resolve(row, obs()), Err(status.into()));
+        let matched = test.page(&format!("{prefix}-{region}"), obs());
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, row.id);
+        assert_eq!(matched[0].label, row.label);
+    }
+}
+
+#[test]
 fn saved_only_uses_server_snapshot_without_discovery() {
     let mut snapshot = SessionListSnapshot {
         live_sessions: vec![session("shadowed", false)],
@@ -884,6 +920,34 @@ fn local_tabs_resolve_by_unique_id_across_reorder_and_removal() {
         test.resolve(&rows[1], observation(&snapshot, None)),
         Err("Tab no longer exists".into())
     );
+}
+
+#[test]
+fn long_find_tab_labels_keep_distinct_positions() {
+    let title = format!("{} shared title", "é".repeat(144));
+    let mut current = session("current", true);
+    current.tabs = vec![tab(8, 0, &title), tab(14, 1, &title)];
+    let snapshot = SessionListSnapshot {
+        live_sessions: vec![current],
+        ..Default::default()
+    };
+    let obs = || observation(&snapshot, None);
+    let mut test = PickerTest::new(Kind::Tabs);
+    let rows = test.page("shared title", obs());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].description, rows[1].description);
+    for (index, (row, id)) in rows.iter().zip([8, 14]).enumerate() {
+        let number = index + 1;
+        assert!(row.label.starts_with(&format!("Tab {number} · ")));
+        assert!(row.label.ends_with('…'));
+        assert_eq!(
+            test.resolve(row, obs()),
+            Ok(Intent::FocusTab(TabId::new(id)))
+        );
+        let matched = test.page(&format!("shared title (tab {number})"), obs());
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, row.id);
+    }
 }
 
 #[test]

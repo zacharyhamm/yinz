@@ -301,7 +301,15 @@ impl Pickers {
             if matches_query(&description)
                 || changed_from.is_some_and(|(_, summary)| matches_query(summary))
             {
-                let label = labels.remove(&index).unwrap_or(label);
+                let label = if let Some(label) = labels.remove(&index) {
+                    label
+                } else if let Some(number) =
+                    row.tab_number.filter(|_| label.trim().len() > TEXT_BYTES)
+                {
+                    format!("Tab {number} · {label}")
+                } else {
+                    label
+                };
                 if changed_from.is_some() {
                     description = format!("{CHANGED_KIND} · {description}");
                     target = Target::Status(CHANGED_KIND.into());
@@ -518,18 +526,17 @@ fn clip_line(clean: &str, fallback: &str, max_bytes: usize) -> String {
 }
 
 fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
-    // Only sessions with the same raw name compete for a distinguishing host span.
+    // Named sessions compete by raw name. Host status labels form their own group.
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for (index, row) in rows.iter().enumerate() {
-        if let Target::Named {
-            target,
-            machine: Destination::Remote(alias),
-            ..
-        } = &row.target
-            && row.label.trim().len() > TEXT_BYTES
-        {
+        if row.label.trim().len() > TEXT_BYTES {
+            let (name, alias) = match &row.key {
+                RowKey::Session(Destination::Remote(alias), name) => (Some(name.as_str()), alias),
+                RowKey::Host(Destination::Remote(alias)) => (None, alias),
+                _ => continue,
+            };
             groups
-                .entry(target.name.as_str())
+                .entry(name)
                 .or_default()
                 .push((alias.as_str(), index));
         }
@@ -538,30 +545,39 @@ fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
     let mut used = HashSet::new();
     for (name, mut group) in groups {
         group.dedup_by_key(|row| row.0);
-        let name = clip_line(
-            &single_line(name),
-            "Unnamed session",
-            TEXT_BYTES - HOST_SEPARATOR.len() - HOST_SPAN_BYTES,
-        );
+        let (suffix, host_bytes) = match name {
+            Some(name) => {
+                let name = clip_line(
+                    &single_line(name),
+                    "Unnamed session",
+                    TEXT_BYTES - HOST_SEPARATOR.len() - HOST_SPAN_BYTES,
+                );
+                (format!("{HOST_SEPARATOR}{name}"), HOST_SPAN_BYTES)
+            },
+            None => (String::new(), TEXT_BYTES),
+        };
         let mut clipped_hosts = BTreeMap::<_, Vec<_>>::new();
         for (alias, index) in group {
-            let host = clip_line(&single_line(ssh_display_alias(alias)), "", HOST_SPAN_BYTES);
+            let host = clip_line(&single_line(ssh_display_alias(alias)), "", host_bytes);
             clipped_hosts.entry(host).or_default().push((alias, index));
         }
         for (clipped, hosts) in clipped_hosts {
+            if name.is_none() && hosts.len() == 1 {
+                continue;
+            }
             for (i, &(_, index)) in hosts.iter().enumerate() {
                 let host = if hosts.len() == 1 {
                     clipped.clone()
                 } else {
                     host_excerpt(&hosts, i)
                 };
-                let mut label = format!("{host}{HOST_SEPARATOR}{name}");
-                if !used.insert(label.clone()) {
+                let mut label = format!("{host}{suffix}");
+                if !used.insert((name.is_none(), label.clone())) {
                     // Different collisions can repeat the same excerpt.
                     let prefix = format!("{}: ", index + 1);
-                    let host_bytes = TEXT_BYTES - HOST_SEPARATOR.len() - name.len() - prefix.len();
+                    let host_bytes = TEXT_BYTES - suffix.len() - prefix.len();
                     let host = clip_line(&host, "", host_bytes);
-                    label = format!("{prefix}{host}{HOST_SEPARATOR}{name}");
+                    label = format!("{prefix}{host}{suffix}");
                 }
                 labels.insert(index, label);
             }
@@ -627,6 +643,7 @@ enum Target {
 struct Row {
     key: RowKey,
     label: String,
+    tab_number: Option<usize>,
     description: String,
     target: Target,
 }
@@ -677,6 +694,7 @@ fn saved_rows(snapshot: &SessionListSnapshot) -> Vec<Row> {
         .map(|(name, age)| Row {
             key: RowKey::Session(Destination::CurrentServer, name.as_str().into()),
             label: name.as_str().into(),
+            tab_number: None,
             description: saved_summary(age.as_secs()),
             target: Target::Saved(SwitchTarget {
                 destination: Destination::CurrentServer,
@@ -730,6 +748,7 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                 return Some(Row {
                     key: RowKey::Host(machine.clone()),
                     label: host.into(),
+                    tab_number: None,
                     description: entry.status.clone(),
                     target: Target::Status(entry.status.clone()),
                 });
@@ -753,6 +772,7 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
             Some(Row {
                 key: RowKey::Session(machine.clone(), name.clone()),
                 label: format!("{host}{HOST_SEPARATOR}{name}"),
+                tab_number: None,
                 description,
                 target: Target::Named {
                     target: SwitchTarget {
@@ -807,12 +827,8 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
             .collect();
         for tab in tabs {
             let ambiguous = ambiguous.contains(&tab.tab_id);
-            let context = format!(
-                "{} · {} (tab {})",
-                session.name,
-                tab.name,
-                tab.position.get().saturating_add(1)
-            );
+            let tab_number = tab.position.get().saturating_add(1);
+            let context = format!("{} · {} (tab {tab_number})", session.name, tab.name);
             let row = |pane: Option<PaneId>, label, description| Row {
                 key: match pane {
                     Some(id) => RowKey::Pane(session.name.clone(), id),
@@ -823,6 +839,7 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
                     ),
                 },
                 label,
+                tab_number: pane.is_none().then_some(tab_number),
                 description,
                 target: if ambiguous && pane.is_none() {
                     Target::Status(AMBIGUOUS_TAB.into())
