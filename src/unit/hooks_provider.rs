@@ -232,48 +232,62 @@ fn hooks_provider_opencode_upgrade_feedback_identifies_the_selected_hook() {
     assert_eq!(fs::read(&backup).unwrap(), contents.as_bytes());
     let removed = success(hooks(root, &["uninstall", "--agent", "opencode"]));
     assert!(removed.starts_with("removed "), "{removed}");
+    // The plural hook can exist before the singular directory is created.
+    fs::remove_file(&backup).unwrap();
+    fs::remove_file(bundled.with_file_name("unrelated.js")).unwrap();
+    fs::remove_dir(bundled.parent().unwrap()).unwrap();
 
-    provider(&source, "opencode/plugin/local-yinz.js", contents);
-    success(hooks(root, &["install", "--agent", explicit]));
-    let status = success(hooks(root, &["status", "--agent", "yinz:agent-opencode"]));
-    assert!(
-        status.contains("bundled hook") && status.contains("yinz.js (missing)"),
-        "{status}"
-    );
-    let absent = success(hooks(root, &["uninstall", "--agent", "opencode"]));
-    assert!(
-        absent.starts_with("already absent ") && absent.contains("opencode/plugin/yinz.js"),
-        "{absent}"
-    );
-
-    let local = bundled.with_file_name("local-yinz.js");
     let worker = root.join("worker");
     yinz_test_support::write_warm_script(&worker, "touch \"$0.called\"; exit 1");
-    for args in [
-        &["install"][..],
-        &["install", "--agent", "yinz:agent-opencode", "--dry-run"][..],
+    for relative_path in [
+        "opencode/plugins/local-yinz.js",
+        "opencode/plugin/local-yinz.js",
     ] {
-        let output = hook_command(root, args)
-            .env("YINZ_COMPILATION_WORKER", &worker)
-            .output()
-            .unwrap();
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{error}");
-        assert!(error.contains(local.to_str().unwrap()), "{error}");
-        assert!(error.contains(bundled.to_str().unwrap()), "{error}");
-        assert!(error.contains("second reporting hook"), "{error}");
-        assert!(error.contains("agent-opencode.scm with --agent"), "{error}");
-        assert!(!bundled.exists());
+        provider(&source, relative_path, contents);
+        success(hooks(root, &["install", "--agent", explicit]));
+        let status = success(hooks(root, &["status", "--agent", "yinz:agent-opencode"]));
+        assert!(
+            status.contains("bundled hook") && status.contains("yinz.js (missing)"),
+            "{status}"
+        );
+        let absent = success(hooks(root, &["uninstall", "--agent", "opencode"]));
+        assert!(
+            absent.starts_with("already absent ") && absent.contains("opencode/plugin/yinz.js"),
+            "{absent}"
+        );
+
+        let local = root.join("config").join(relative_path);
+        for args in [
+            &["install"][..],
+            &["install", "--agent", "yinz:agent-opencode", "--dry-run"][..],
+        ] {
+            let output = hook_command(root, args)
+                .env("YINZ_COMPILATION_WORKER", &worker)
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "bundled install allowed with {relative_path}"
+            );
+            assert!(error.contains(local.to_str().unwrap()), "{error}");
+            assert!(error.contains(bundled.to_str().unwrap()), "{error}");
+            assert!(error.contains("second reporting hook"), "{error}");
+            assert!(error.contains("agent-opencode.scm with --agent"), "{error}");
+            assert!(!bundled.exists());
+            assert_eq!(fs::read(&local).unwrap(), contents.as_bytes());
+        }
+        success(hooks(root, &["install", "--agent", explicit]));
         assert_eq!(fs::read(&local).unwrap(), contents.as_bytes());
+        assert!(!bundled.exists());
+        success(hooks(root, &["uninstall", "--agent", explicit]));
+        assert!(!local.exists());
     }
     assert!(!root.join("worker.called").exists());
     assert!(root
         .join("pi/extensions")
         .join(yinz_types::agent::PI_EXTENSION_FILE)
         .exists());
-    success(hooks(root, &["install", "--agent", explicit]));
-    assert_eq!(fs::read(&local).unwrap(), contents.as_bytes());
-    assert!(!bundled.exists());
     for subcommand in ["install", "status", "uninstall"] {
         let help = success(hooks(root, &[subcommand, "--help"]));
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -163,30 +163,37 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
 }
 
 fn check_opencode_hook_conflict(path: &Path, marker: &str) -> Result<()> {
-    let parent = path
+    let singular = path
         .parent()
         .context("OpenCode hook file has no directory")?;
-    let entries = match std::fs::read_dir(parent) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("inspect OpenCode hook directory"),
-    };
-    // shortcut: detect marked sibling hooks, extend if Yinz supports other OpenCode hook locations.
-    for entry in entries {
-        let other = entry.context("read OpenCode hook directory entry")?.path();
-        if other != path
-            && matches!(
-                other.extension().and_then(|extension| extension.to_str()),
-                Some("js" | "ts")
-            )
-            && yinz_agent_runtime::hook_files::read_owned(&other, marker)
-                .is_ok_and(|text| text.is_some())
-        {
-            anyhow::bail!(
-                "OpenCode already has a Yinz reporting hook at {}. Installing {} would enable a second reporting hook. To keep using your custom hook, pass the path to your agent-opencode.scm with --agent.",
-                other.display(),
-                path.display()
-            );
+    let plural = singular.with_file_name("plugins");
+    // shortcut: detect regular hooks with the bundled marker, extend if other adapters need detection.
+    for directory in [singular, plural.as_path()] {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect OpenCode hook directory {}", directory.display())
+                })
+            },
+        };
+        for entry in entries {
+            let other = entry.context("read OpenCode hook directory entry")?.path();
+            if other != path
+                && matches!(
+                    other.extension().and_then(|extension| extension.to_str()),
+                    Some("js" | "ts")
+                )
+                && yinz_agent_runtime::hook_files::read_owned(&other, marker)
+                    .is_ok_and(|text| text.is_some())
+            {
+                anyhow::bail!(
+                    "OpenCode already has a Yinz reporting hook at {}. Installing {} would enable a second reporting hook. To keep using your custom hook, pass the path to your agent-opencode.scm with --agent.",
+                    other.display(),
+                    path.display()
+                );
+            }
         }
     }
     Ok(())
