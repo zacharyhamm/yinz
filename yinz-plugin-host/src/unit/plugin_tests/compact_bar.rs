@@ -1209,12 +1209,13 @@ fn rust_compact_tab_targets_survive_hostname_and_mode_label_resize() {
     let mut mode = ModeInfo::default();
     mode.update_arrow_fonts(false);
     mode.style.hide_session_name = true;
-    for (host, neighbor, expected_next, widths) in [
-        ("build-worker-01-replica-west", "b", " b ", 25..=34),
-        ("buildbox", "b", " b ", 20..=24),
-        ("buildbox", "a-long-neighbor-name", " +1 → ", 20..=26),
+    for (host, active_name, neighbor, expected_next, widths) in [
+        ("build-worker-01-replica-west", "a", "b", " b ", 25..=34),
+        ("buildbox", "a", "b", " b ", 20..=24),
+        ("buildbox", "a", "a-long-neighbor-name", " +1 → ", 20..=26),
+        ("界界界界界界界界界界界界", "abc", "b", " b ", 16..=19),
     ] {
-        let tabs = tabs(&["a", neighbor], 0);
+        let tabs = tabs(&[active_name, neighbor], 0);
         for cols in widths {
             let frame = render_bar(&mode, &tabs, host, None, false, cols);
             let cells = compact_cells(&mode, true, 1, cols, &frame.output);
@@ -1224,10 +1225,12 @@ fn rust_compact_tab_targets_survive_hostname_and_mode_label_resize() {
             assert_eq!(active.target, Target::Tab(tabs[0].position));
             assert_eq!(next.target, Target::Tab(tabs[1].position));
             assert_eq!(active.columns.end, next.columns.start);
-            assert_eq!(
-                compact_cell(&cells[0], active.columns.start + 1).text(),
-                "a"
-            );
+            let active_text: String = active
+                .columns
+                .clone()
+                .map(|col| compact_cell(&cells[0], col).text())
+                .collect();
+            assert_eq!(active_text, format!(" {active_name} "));
             let next_text: String = next
                 .columns
                 .clone()
@@ -1240,6 +1243,66 @@ fn rust_compact_tab_targets_survive_hostname_and_mode_label_resize() {
                     compact_cell(&cells[0], active.columns.start - 1).text(),
                     "…"
                 );
+            }
+        }
+    }
+
+    mode.style.hide_session_name = false;
+    mode.host_fullscreen = Some(true);
+    mode.session_ancestry = vec!["root".into()];
+    mode.session_name = Some("child".into());
+    for (neighbor, next_text, tab_cols) in [("b", " b ", 6), ("long-neighbor", " +1 → ", 9)] {
+        let tabs = tabs(&["a", neighbor], 0);
+        for (breadcrumb_cols, child) in [(10, ""), (11, "…"), (12, "c…")] {
+            let cols = breadcrumb_cols + tab_cols;
+            let frame = render_bar(&mode, &tabs, "node", None, false, cols);
+            let cells = compact_cells(&mode, true, 1, cols, &frame.output);
+            let line = compact_line(&cells[0]);
+            assert!(
+                line.trim_end()
+                    .ends_with(format!(" a {next_text}").trim_end()),
+                "{line:?}"
+            );
+            let offset = if child.is_empty() {
+                assert_eq!(frame.regions.len(), 2);
+                0
+            } else {
+                assert_eq!(line, format!("(root ▸ {child})  a {next_text}"));
+                assert_eq!(
+                    frame.regions[0],
+                    Region {
+                        columns: 0..8,
+                        target: Target::HostSession,
+                    }
+                );
+                1
+            };
+            assert_eq!(frame.regions[offset].target, Target::Tab(tabs[0].position));
+            assert_eq!(
+                frame.regions[offset + 1].target,
+                Target::Tab(tabs[1].position)
+            );
+        }
+        for cols in 24..=27 {
+            let frame = render_bar(&mode, &tabs, "node", None, false, cols);
+            let cells = compact_cells(&mode, true, 1, cols, &frame.output);
+            let host_width = cols - 15 - tab_cols;
+            let [host, active, next] = frame.regions.as_slice() else {
+                panic!("{neighbor} at {cols} columns: {:?}", frame.regions);
+            };
+            assert_eq!(host.target, Target::HostSession);
+            assert_eq!(host.columns, host_width..host_width + 8);
+            assert_eq!(active.target, Target::Tab(tabs[0].position));
+            assert_eq!(active.columns, host_width + 15..host_width + 18);
+            assert_eq!(next.target, Target::Tab(tabs[1].position));
+            assert_eq!(next.columns, active.columns.end..cols);
+            let line = compact_line(&cells[0]);
+            assert!(
+                line.ends_with(&format!("(root ▸ child)  a {next_text}")),
+                "{line:?}"
+            );
+            if host_width < 6 && host_width > 0 {
+                assert_eq!(compact_cell(&cells[0], host_width - 1).text(), "…");
             }
         }
     }

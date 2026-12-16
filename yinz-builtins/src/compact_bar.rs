@@ -165,9 +165,48 @@ fn ribbon(mode: &ModeInfo, label: &str, selected: bool) -> Run {
     )
 }
 
+fn breadcrumb(mode: &ModeInfo, cols: usize) -> Option<(Run, Run)> {
+    if mode.style.hide_session_name
+        || mode.host_fullscreen != Some(true)
+        || mode.session_ancestry.is_empty()
+    {
+        return None;
+    }
+    let name = literal(mode.session_name.as_ref()?.as_str());
+    let ancestors = mode
+        .session_ancestry
+        .iter()
+        .map(|name| literal(name.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ▸ ");
+    let palette = mode.style.colors.text_unselected;
+    let dim = dimmed(mode);
+    let base = (!dim).then_some(palette.base);
+    let ancestor = paint(
+        &format!("({ancestors} ▸ "),
+        base,
+        palette.background,
+        if dim { &[2] } else { &[3] },
+    );
+    let child_budget = cols.checked_sub(ancestor.width + cell_width(") "))?;
+    if child_budget == 0 && !name.is_empty() {
+        return None;
+    }
+    let attrs = if dim { [2] } else { [1] };
+    let mut child = paint(
+        &clip(&name, child_budget),
+        (!dim).then_some(palette.emphasis_0),
+        palette.background,
+        &attrs,
+    );
+    child.append(paint(") ", base, palette.background, &attrs));
+    Some((ancestor, child))
+}
+
 fn prefix(
     mode: &ModeInfo,
     hostname: &str,
+    breadcrumb: Option<(Run, Run)>,
     mut fits: impl FnMut(usize) -> bool,
     regions: &mut Vec<Region>,
 ) -> Run {
@@ -175,36 +214,15 @@ fn prefix(
     let dim = dimmed(mode);
     let attrs = if dim { [3] } else { [1] };
     let mut run = paint(hostname, Some(palette.base), palette.background, &attrs);
-    if !mode.style.hide_session_name
+    if let Some((ancestor, child)) = breadcrumb {
+        run.target(ancestor, Target::HostSession, regions);
+        run.append(child);
+    } else if !mode.style.hide_session_name
         && let Some(name) = &mode.session_name
+        && !(mode.host_fullscreen == Some(true) && !mode.session_ancestry.is_empty())
     {
         let name = literal(name.as_str());
-        if mode.host_fullscreen == Some(true) && !mode.session_ancestry.is_empty() {
-            let ancestors = mode
-                .session_ancestry
-                .iter()
-                .map(|name| literal(name.as_str()))
-                .collect::<Vec<_>>()
-                .join(" ▸ ");
-            let ancestor = format!("({ancestors} ▸ ");
-            if fits(run.width + cell_width(&ancestor) + cell_width(&name) + 2) {
-                let base = (!dim).then_some(palette.base);
-                run.target(
-                    paint(
-                        &ancestor,
-                        base,
-                        palette.background,
-                        if dim { &[2] } else { &[3] },
-                    ),
-                    Target::HostSession,
-                    regions,
-                );
-                let name_color = (!dim).then_some(palette.emphasis_0);
-                let attrs = if dim { [2] } else { [1] };
-                run.append(paint(&name, name_color, palette.background, &attrs));
-                run.append(paint(") ", base, palette.background, &attrs));
-            }
-        } else if fits(run.width + cell_width(&name) + 2) {
+        if fits(run.width + cell_width(&name) + 2) {
             run.append(paint(
                 &format!("({name})"),
                 Some(palette.base),
@@ -379,11 +397,26 @@ fn visible_tabs(
     }
 }
 
-fn tab_targets(visible: &Range<usize>, markers: bool, count: usize) -> Range<usize> {
-    if markers {
-        visible.start.saturating_sub(1)..(visible.end + 1).min(count)
-    } else {
-        visible.clone()
+struct TabLayout {
+    tiles: Vec<Run>,
+    visible: Range<usize>,
+    markers: bool,
+    width: usize,
+}
+
+impl TabLayout {
+    fn targets(&self) -> Range<usize> {
+        if self.markers {
+            self.visible.start.saturating_sub(1)..(self.visible.end + 1).min(self.tiles.len())
+        } else {
+            self.visible.clone()
+        }
+    }
+
+    fn keeps_targets(&self, required: &Self) -> bool {
+        let current = self.targets();
+        let required = required.targets();
+        current.start <= required.start && current.end >= required.end
     }
 }
 
@@ -481,13 +514,14 @@ pub fn render_bar(
         return BarFrame::default();
     };
     let min_title_budget = 8;
+    let max_title_budget = 40;
     let edge_width = cell_width(edge(mode));
     let tile_padding = 2 + 2 * edge_width;
     let title = tab_title(mode, &tabs[active]);
     let name_width = clusters(&title).next().map_or(1, |(first, _)| {
         cell_width(first) + usize::from(first.len() < title.len())
     });
-    let active_width = tile_padding + name_width;
+    let min_active_width = tile_padding + name_width;
     let hostname = literal(hostname);
     let hostname = if hostname.is_empty() {
         "Yinz"
@@ -496,71 +530,102 @@ pub fn render_bar(
     };
     let hostname = format!(" {hostname} ");
     let host_width = cell_width(&hostname);
-    let left_marker = marker_width(active, true, edge_width);
-    let right_marker = marker_width(tabs.len() - active - 1, false, edge_width);
-    let mut reserved = active_width;
-    if host_width + active_width + left_marker + right_marker > cols {
-        // Each side can fit either its overflow marker or all its short tiles.
-        let side_width = |side: &[TabInfo], marker: usize| {
-            side.iter()
-                .map(|info| tab(mode, info, false, min_title_budget, usize::MAX).width)
-                .sum::<usize>()
-                .min(marker)
-        };
-        let with_neighbors = active_width
-            + side_width(&tabs[..active], left_marker)
-            + side_width(&tabs[active + 1..], right_marker);
-        if with_neighbors <= cols {
-            reserved = with_neighbors;
-        }
-    }
-    let host_budget = cols.checked_sub(reserved).unwrap_or(cols);
-    let hostname = clip(&hostname, host_budget);
-    let layout = |available: usize| {
-        let title_budget = available
-            .saturating_sub(tile_padding)
-            .clamp(min_title_budget, 40);
-        let tiles: Vec<_> = tabs
-            .iter()
+    let measure = |title_budget, active_limit| {
+        tabs.iter()
             .enumerate()
             .map(|(index, info)| {
                 let limit = if index == active {
-                    available
+                    active_limit
                 } else {
                     usize::MAX
                 };
                 tab(mode, info, index % 2 == 1, title_budget, limit)
             })
-            .collect();
+            .collect::<Vec<_>>()
+    };
+    let layout = |tiles: Vec<Run>, available: usize| {
         let (visible, markers) = if available > tile_padding && tiles[active].width <= available {
             let widths: Vec<_> = tiles.iter().map(|tile| tile.width).collect();
             visible_tabs(&widths, active, available, edge_width)
         } else {
             (active..active, false)
         };
-        (tiles, visible, markers)
+        let mut width = tiles[visible.clone()].iter().map(|tile| tile.width).sum();
+        if markers {
+            width += marker_width(visible.start, true, edge_width)
+                + marker_width(tabs.len() - visible.end, false, edge_width);
+        }
+        TabLayout {
+            tiles,
+            visible,
+            markers,
+            width,
+        }
     };
-    let (mut tiles, mut visible, mut markers) = layout(cols - cell_width(&hostname));
+    let natural_layout = |available: usize| {
+        let title_budget = available
+            .saturating_sub(tile_padding)
+            .clamp(min_title_budget, max_title_budget);
+        layout(measure(title_budget, available), available)
+    };
+    let compact_title = clip(
+        &title,
+        cols.saturating_sub(tile_padding).min(min_title_budget),
+    );
+    let compact_tiles = measure(min_title_budget, tile_padding + cell_width(&compact_title));
+    // Each side can fit through its overflow marker or a complete group of short tiles.
+    let side_width = |tiles: &[Run], left| {
+        tiles
+            .iter()
+            .map(|tile| tile.width)
+            .sum::<usize>()
+            .min(marker_width(tiles.len(), left, edge_width))
+    };
+    let reserve = compact_tiles[active].width
+        + side_width(&compact_tiles[..active], true)
+        + side_width(&compact_tiles[active + 1..], false);
+    let breadcrumb = breadcrumb(mode, cols.saturating_sub(reserve));
+    let breadcrumb_width = breadcrumb
+        .as_ref()
+        .map_or(0, |(ancestor, child)| ancestor.width + child.width);
+    let available = cols - breadcrumb_width;
+    let compact = layout(compact_tiles, available.min(reserve));
+    let tab_budget = available.saturating_sub(host_width).max(compact.width);
+    let mut tabs_layout = natural_layout(tab_budget);
+    if !tabs_layout.keeps_targets(&compact) {
+        tabs_layout = compact;
+    }
+    let host_budget = (available - tab_budget).min(host_width);
+    let hostname = clip(&hostname, host_budget);
+    // A wide grapheme can leave part of the hostname budget unused.
+    let host_slack = host_budget - cell_width(&hostname);
     let mut regions = Vec::new();
     let mut row = prefix(
         mode,
         &hostname,
+        breadcrumb,
         |width| {
-            let Some(available) = cols.checked_sub(width).filter(|&room| room >= active_width)
+            let Some(available) = cols
+                .checked_sub(width + host_slack)
+                .filter(|&room| room >= min_active_width)
             else {
                 return false;
             };
-            let (next_tiles, next_visible, next_markers) = layout(available);
-            let current = tab_targets(&visible, markers, tabs.len());
-            let next = tab_targets(&next_visible, next_markers, tabs.len());
-            if next.start > current.start || next.end < current.end {
+            let next = natural_layout(available);
+            if !next.keeps_targets(&tabs_layout) {
                 return false;
             }
-            (tiles, visible, markers) = (next_tiles, next_visible, next_markers);
+            tabs_layout = next;
             true
         },
         &mut regions,
     );
+    let TabLayout {
+        tiles,
+        visible,
+        markers,
+        ..
+    } = tabs_layout;
     let mut right = Run::default();
     if !visible.is_empty() {
         let colors = mode.style.colors;
