@@ -377,6 +377,32 @@ fn long_discovery_status_labels_keep_distinguishing_host_text() {
         assert_eq!(matched[0].id, row.id);
         assert_eq!(matched[0].label, row.label);
     }
+
+    let mut loading = inventory.clone();
+    loading.entries.truncate(2);
+    loading.entries[0].status = "Loading".into();
+    let mut test = PickerTest::new(Kind::Sessions);
+    let before = test.page("", observation(&snapshot, Some(&loading)));
+    assert_eq!(before.len(), 2);
+    assert!(before[0].label.contains("east"));
+
+    let mut refreshed = loading;
+    refreshed.entries[0].status = "Discovery failed".into();
+    refreshed.entries[1].name = Some("work".into());
+    refreshed.entries[1].status = "Running".into();
+    let after = || observation(&snapshot, Some(&refreshed));
+    let rows = test.page("", after());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, before[0].id);
+    assert_eq!(rows[0].label, before[0].label);
+    assert_eq!(rows[0].description, "Discovery failed");
+    assert_eq!(
+        test.resolve(&rows[0], after()),
+        Err("Discovery failed".into())
+    );
+    let matched = test.page(&format!("{prefix}-east"), after());
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].id, rows[0].id);
 }
 
 #[test]
@@ -1003,7 +1029,8 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
     let terminal = PaneId::from_legacy(4, false);
     let plugin = PaneId::from_legacy(4, true);
     let mut local = session("local", true);
-    local.tabs = vec![tab(8, 0, "Primary displayed name"), tab(9, 1, "Secondary")];
+    let long_name = format!("{} displayed name", "é".repeat(144));
+    local.tabs = vec![tab(8, 0, &long_name), tab(9, 1, "Secondary")];
     let mut term = pane(terminal, "fallback shell title");
     term.process.exited = true;
     term.process.exit_status = Some(6);
@@ -1021,8 +1048,12 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
     let rows = test.page("displayed name", observation(&snapshot, None));
     assert_eq!(rows.len(), 2);
     assert!(rows[0].label.contains("fallback shell title"));
-    assert!(rows[0].description.contains("Exited \\(6\\)"));
+    assert!(rows[0].description.ends_with("… · Exited \\(6\\)"));
     assert!(rows[1].label.contains("display plugin title"));
+    assert!(rows[1].description.ends_with("… · Running"));
+    let exited = test.page("displayed name Exited (6)", observation(&snapshot, None));
+    assert_eq!(exited.len(), 1);
+    assert_eq!(exited[0].id, rows[0].id);
     assert_eq!(
         test.resolve(&rows[0], observation(&snapshot, None)),
         Ok(Intent::FocusPane(terminal))

@@ -296,7 +296,10 @@ impl Pickers {
                 _ => None,
             };
             let matches_query = |summary: &str| {
-                subsequence(&query_lower, &format!("{label} {summary}").to_lowercase())
+                subsequence(
+                    &query_lower,
+                    &format!("{label} {summary}{}", row.description_suffix).to_lowercase(),
+                )
             };
             if matches_query(&description)
                 || changed_from.is_some_and(|(_, summary)| matches_query(summary))
@@ -313,6 +316,11 @@ impl Pickers {
                 if changed_from.is_some() {
                     description = format!("{CHANGED_KIND} · {description}");
                     target = Target::Status(CHANGED_KIND.into());
+                }
+                if !row.description_suffix.is_empty() {
+                    let context_bytes = TEXT_BYTES - row.description_suffix.len();
+                    description = clip_line(&description, "", context_bytes);
+                    description.push_str(&row.description_suffix);
                 }
                 matches.push((id, label, description, target));
             }
@@ -526,15 +534,21 @@ fn clip_line(clean: &str, fallback: &str, max_bytes: usize) -> String {
 }
 
 fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
-    // Named sessions compete by raw name. Host status labels form their own group.
+    // Named sessions compete by raw name. Status labels account for hosts in any state.
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for (index, row) in rows.iter().enumerate() {
-        if row.label.trim().len() > TEXT_BYTES {
-            let (name, alias) = match &row.key {
-                RowKey::Session(Destination::Remote(alias), name) => (Some(name.as_str()), alias),
-                RowKey::Host(Destination::Remote(alias)) => (None, alias),
-                _ => continue,
-            };
+        let (name, alias) = match &row.key {
+            RowKey::Session(Destination::Remote(alias), name) => (Some(name.as_str()), alias),
+            RowKey::Host(Destination::Remote(alias)) => (None, alias),
+            _ => continue,
+        };
+        if alias.trim().len() > TEXT_BYTES {
+            groups
+                .entry(None)
+                .or_default()
+                .push((alias.as_str(), index));
+        }
+        if name.is_some() && row.label.trim().len() > TEXT_BYTES {
             groups
                 .entry(name)
                 .or_default()
@@ -544,6 +558,7 @@ fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
     let mut labels = HashMap::new();
     let mut used = HashSet::new();
     for (name, mut group) in groups {
+        // Inventory order puts a host's status row before its named rows.
         group.dedup_by_key(|row| row.0);
         let (suffix, host_bytes) = match name {
             Some(name) => {
@@ -566,6 +581,9 @@ fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
                 continue;
             }
             for (i, &(_, index)) in hosts.iter().enumerate() {
+                if name.is_none() && !matches!(rows[index].key, RowKey::Host(_)) {
+                    continue;
+                }
                 let host = if hosts.len() == 1 {
                     clipped.clone()
                 } else {
@@ -645,6 +663,7 @@ struct Row {
     label: String,
     tab_number: Option<usize>,
     description: String,
+    description_suffix: String,
     target: Target,
 }
 
@@ -696,6 +715,7 @@ fn saved_rows(snapshot: &SessionListSnapshot) -> Vec<Row> {
             label: name.as_str().into(),
             tab_number: None,
             description: saved_summary(age.as_secs()),
+            description_suffix: String::new(),
             target: Target::Saved(SwitchTarget {
                 destination: Destination::CurrentServer,
                 name: name.as_str().into(),
@@ -750,6 +770,7 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                     label: host.into(),
                     tab_number: None,
                     description: entry.status.clone(),
+                    description_suffix: String::new(),
                     target: Target::Status(entry.status.clone()),
                 });
             };
@@ -774,6 +795,7 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                 label: format!("{host}{HOST_SEPARATOR}{name}"),
                 tab_number: None,
                 description,
+                description_suffix: String::new(),
                 target: Target::Named {
                     target: SwitchTarget {
                         destination: entry.destination.clone(),
@@ -829,7 +851,7 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
             let ambiguous = ambiguous.contains(&tab.tab_id);
             let tab_number = tab.position.get().saturating_add(1);
             let context = format!("{} · {} (tab {tab_number})", session.name, tab.name);
-            let row = |pane: Option<PaneId>, label, description| Row {
+            let row = |pane: Option<PaneId>, label, description, description_suffix| Row {
                 key: match pane {
                     Some(id) => RowKey::Pane(session.name.clone(), id),
                     None => RowKey::Tab(
@@ -841,6 +863,7 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
                 label,
                 tab_number: pane.is_none().then_some(tab_number),
                 description,
+                description_suffix,
                 target: if ambiguous && pane.is_none() {
                     Target::Status(AMBIGUOUS_TAB.into())
                 } else {
@@ -856,6 +879,7 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
                     None,
                     context,
                     format!("Panes: {}", eligible_panes(session, tab).count()),
+                    String::new(),
                 ));
                 continue;
             }
@@ -885,7 +909,8 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
                 rows.push(row(
                     Some(pane.id),
                     format!("[{kind}_{number}] {title}"),
-                    format!("{context} · {status}"),
+                    context.clone(),
+                    format!(" · {status}"),
                 ));
             }
         }
