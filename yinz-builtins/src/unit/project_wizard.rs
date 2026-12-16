@@ -241,11 +241,14 @@ fn rows(entries: &[(&str, &str, i64, i64)]) -> DataRows {
 }
 
 fn fetch(test: &mut Test, name: &str, root: &str, result: DataRows) {
+    let request = store::project_list_request().in_namespace("shared:yinz");
     test.expect(
         Command::DataFetch {
-            request: store::project_list_request()
-                .in_namespace("shared:yinz")
-                .filter(Pred::eq("name", name).or(Pred::eq("root", root))),
+            request: if name.is_empty() {
+                request.select(["id", "rev", "name", "root"])
+            } else {
+                request.filter(Pred::eq("name", name).or(Pred::eq("root", root)))
+            },
         },
         TypedReply::DataFetch(result),
     )
@@ -265,12 +268,7 @@ fn enter_launch() -> Test {
     edit(&mut test, "src", "", "");
     let context = submit(&mut test, "/work/src");
     define(&mut test);
-    fetch(
-        &mut test,
-        "real",
-        "/real",
-        rows(&[("project", "/real", 5, 7)]),
-    );
+    fetch(&mut test, "", "/real", rows(&[("project", "/real", 5, 7)]));
     expect_providers(&mut test);
     release_probe(&mut test);
     deliver(&mut test, checked(context, "/real"));
@@ -675,7 +673,7 @@ fn deterministic_reuse_preserves_rows_and_finish_or_skip_preserves_project() {
         define(&mut test);
         fetch(
             &mut test,
-            if name.is_empty() { "real" } else { name },
+            name,
             "/real",
             rows(&[("z", "/real", 5, 10), ("a", "/real", 9, 7)]),
         );
@@ -693,6 +691,94 @@ fn deterministic_reuse_preserves_rows_and_finish_or_skip_preserves_project() {
         act(&mut test, action);
         assert_eq!(view(&test).phase, Phase::Closed);
         assert_eq!(view(&test).project.unwrap().name, expected);
+    }
+}
+
+#[test]
+fn stored_symlink_root_reuses_project_for_blank_or_matching_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let real = base.join("real");
+    let link = base.join("saved link");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &link).unwrap();
+    let real = real.to_str().unwrap();
+    let link = link.to_str().unwrap();
+
+    for path in [real, link] {
+        for name in ["", "custom"] {
+            let mut test = setup(base.to_str().unwrap());
+            edit(&mut test, path, "", name);
+            let context = submit(&mut test, path);
+            define(&mut test);
+            fetch(&mut test, name, real, rows(&[("custom", link, 5, 7)]));
+            expect_providers(&mut test);
+            release_probe(&mut test);
+            deliver(&mut test, checked(context, real));
+            let view = view(&test);
+            assert_eq!(view.phase, Phase::LaunchChoice);
+            let project = view.project.unwrap();
+            assert_eq!(project.name, "custom");
+            assert_eq!(project.root, Path::new(real));
+        }
+    }
+}
+
+#[test]
+fn inferred_registration_requires_a_complete_guarded_registry() {
+    use yinz_plugin_sdk::types::internal_ids::{DataRevision, DataRowId};
+
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let real = base.join("real");
+    fs::create_dir(&real).unwrap();
+    let real = real.to_str().unwrap();
+    let other = base.to_str().unwrap();
+    for truncated in [false, true] {
+        let mut test = setup(real);
+        let context = submit(&mut test, real);
+        define(&mut test);
+        fetch(
+            &mut test,
+            "",
+            real,
+            DataRows {
+                truncated,
+                ..rows(&[("other", other, 5, 7)])
+            },
+        );
+        if !truncated {
+            let mut put = projects::to_mutation(&projects::validate("real", real).unwrap());
+            let Mutation::Put { expect_rev, .. } = &mut put else {
+                panic!("expected put")
+            };
+            *expect_rev = Some(REV_ABSENT);
+            deny(
+                &mut test,
+                Command::DataApply {
+                    namespace: Some("shared:yinz".into()),
+                    mutations: vec![
+                        Mutation::AssertRows {
+                            entity: "project".into(),
+                            filter: Pred::not_null("root"),
+                            rows: vec![(DataRowId::new(5), DataRevision::new(7))],
+                        },
+                        put,
+                    ],
+                },
+                "data conflict: a project was registered while checking roots",
+            );
+        }
+        release_probe(&mut test);
+        deliver(&mut test, checked(context, real));
+        let view = view(&test);
+        assert_eq!(view.phase, Phase::Editing);
+        assert_eq!(view.draft, draft(real, "", ""));
+        assert!(view.status.contains(if truncated {
+            "Enter a project name"
+        } else {
+            "data conflict"
+        }));
     }
 }
 

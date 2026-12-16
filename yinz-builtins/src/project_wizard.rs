@@ -20,9 +20,9 @@ use yinz_plugin_sdk::{
             AgentSpawnSpec,
         },
         data::{EventType, FileToOpen, PaneId},
-        internal_ids::TerminalId,
+        internal_ids::{DataRevision, DataRowId, TerminalId},
         pick::{PickKind, PickOptions},
-        plugin_data::{Mutation, Pred, REV_ABSENT},
+        plugin_data::{DataRows, DataValue, Mutation, Pred, REV_ABSENT},
     },
     Actor, CommandResult, Error, Event, Host, PluginCommand as Command, TaskId, TypedReply,
 };
@@ -73,9 +73,8 @@ pub enum Action {
     Skip,
 }
 
-/// Route events through `update` and call `unload` when the embedding plugin unloads.
-/// Existing registrations are matched by their stored root spelling. A legacy
-/// symlink alias can need reconciliation in the project service.
+/// Run on the same local host as the project registry. Route events through
+/// `update` and call `unload` when the embedding plugin unloads.
 pub struct Wizard(Rc<RefCell<State>>);
 
 impl Wizard {
@@ -712,28 +711,37 @@ fn define_projects(host: &mut Host<'_>) -> Result<()> {
 
 fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedProject> {
     define_projects(host)?;
-    let name = if entered.is_empty() {
+    let infer_name = entered.is_empty();
+    let name = if infer_name {
         leaf(root).map(str::trim).unwrap_or("root")
     } else {
         entered
     };
-    let request = store::project_list_request()
-        .in_namespace(store::SHARED)
-        .filter(Pred::eq("name", name).or(Pred::eq("root", root)));
+    let request = store::project_list_request().in_namespace(store::SHARED);
+    let request = if infer_name {
+        // Any stored root can be a symlink to this folder.
+        request.select(["id", "rev", "name", "root"])
+    } else {
+        request.filter(Pred::eq("name", name).or(Pred::eq("root", root)))
+    };
     let rows = host
         .call(Command::DataFetch { request }, |reply| match reply {
             TypedReply::DataFetch(rows) => Some(rows),
             _ => None,
         })
         .context("Could not read the project registry")?;
-    let name_guard =
-        projects::assert_projects(&rows, "name", &[name]).map_err(|error| anyhow!(error))?;
-    let root_guard =
-        projects::assert_projects(&rows, "root", &[root]).map_err(|error| anyhow!(error))?;
+    let mut mutations = if infer_name {
+        vec![assert_registry(&rows)?]
+    } else {
+        vec![
+            projects::assert_projects(&rows, "name", &[name]).map_err(|error| anyhow!(error))?,
+            projects::assert_projects(&rows, "root", &[root]).map_err(|error| anyhow!(error))?,
+        ]
+    };
     let matching = projects::from_rows(&rows);
     if matching.len() != rows.len()
         || matching.values().any(|saved| {
-            (saved.name != name && saved.root != root)
+            (!infer_name && saved.name != name && saved.root != root)
                 || !project(&saved.name, &saved.root)
                     .is_ok_and(|valid| valid.name == saved.name && valid.root == saved.root)
         })
@@ -742,18 +750,28 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
             "The project registry returned invalid matching rows."
         ));
     }
-    let existing = entered
-        .is_empty()
-        .then(|| matching.values().find(|saved| saved.root == root))
-        .flatten();
-    if let Some(saved) = existing.or_else(|| matching.get(name)) {
-        if saved.root != root {
-            return Err(anyhow!("The name is already registered at {}. Enter another name or use the stored project.", saved.root));
-        }
+    let same_folder = |saved: &projects::Project| {
+        saved.root == root
+            || Path::new(&saved.root)
+                .canonicalize()
+                .is_ok_and(|resolved| resolved == Path::new(root))
+    };
+    let candidate = if infer_name {
+        matching.values().find(|saved| same_folder(saved))
+    } else {
+        matching.get(name).filter(|saved| same_folder(saved))
+    };
+    if let Some(saved) = candidate {
         return Ok(CreatedProject {
             name: saved.name.clone(),
             root: root.into(),
         });
+    }
+    if let Some(saved) = matching.get(name) {
+        return Err(anyhow!(
+            "The name is already registered at {}. Enter another name or use the stored project.",
+            saved.root
+        ));
     }
     let project = project(name, root)?;
     let mut put = projects::to_mutation(&project);
@@ -764,11 +782,12 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
             "Could not build an insert-only project registration."
         ));
     }
+    mutations.push(put);
     let report = host
         .call(
             Command::DataApply {
                 namespace: Some(store::SHARED.into()),
-                mutations: vec![name_guard, root_guard, put],
+                mutations,
             },
             |reply| match reply {
                 TypedReply::DataApply(report) => Some(report),
@@ -784,6 +803,31 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
     Ok(CreatedProject {
         name: project.name,
         root: project.root.into(),
+    })
+}
+
+fn assert_registry(rows: &DataRows) -> Result<Mutation> {
+    if rows.truncated || rows.next_cursor.is_some() {
+        return Err(anyhow!(
+            "The project list is incomplete. Enter a project name to look it up directly."
+        ));
+    }
+    let revisions = rows
+        .rows
+        .iter()
+        .map(|row| match (rows.get(row, "id"), rows.get(row, "rev")) {
+            (Some(DataValue::Int(id)), Some(DataValue::Int(rev))) if *id > 0 && *rev > 0 => {
+                Ok((DataRowId::new(*id), DataRevision::new(*rev)))
+            },
+            _ => Err(anyhow!(
+                "Project rows are missing revisions. Reload and retry."
+            )),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Mutation::AssertRows {
+        entity: "project".into(),
+        filter: Pred::not_null("root"),
+        rows: revisions,
     })
 }
 
