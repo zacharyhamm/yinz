@@ -14,7 +14,11 @@ use yinz_plugin_sdk::{
     types::{data::EventType, units::FractionalSeconds},
     v1, Actor, Capabilities, Event, Host, Plugin, PluginCommand as C, TypedReply,
 };
-use yinz_types::{data::PermissionType, web::WebReply};
+use yinz_types::{
+    agent::control::{AgentOutcome, AgentResponse, TerminalFrame},
+    data::PermissionType,
+    web::WebReply,
+};
 
 type Decoded = Result<Value, WebResponse>;
 
@@ -70,14 +74,21 @@ enum RenderCall {
     Screen(String),
 }
 
-struct Renderer(Rc<RefCell<Vec<RenderCall>>>);
+struct Renderer {
+    calls: Rc<RefCell<Vec<RenderCall>>>,
+    list_copies: Option<usize>,
+}
 
 impl Fragments for Renderer {
     fn decorate_list(&self, mut rows: Value) -> anyhow::Result<Value> {
         let rows = rows.as_array_mut().context("fixture rows")?;
-        self.0.borrow_mut().push(RenderCall::Decorate(
+        self.calls.borrow_mut().push(RenderCall::Decorate(
             rows[0].get("pane_annotations").is_some(),
         ));
+        if let Some(copies) = self.list_copies {
+            rows.resize(copies, rows[0].clone());
+            return Ok(json!(rows));
+        }
         if rows[0].get("pane_annotations").is_none() {
             rows[0]["pane_annotations"] = json!({"build.state":"green"});
         }
@@ -88,7 +99,7 @@ impl Fragments for Renderer {
     }
 
     fn render(&self, part: Fragment<'_>) -> anyhow::Result<Rendered> {
-        let mut calls = self.0.borrow_mut();
+        let mut calls = self.calls.borrow_mut();
         let mut used_markdown = false;
         let html = match part {
             Fragment::Row(row) => {
@@ -203,6 +214,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(annotations: bool) -> Self {
+        Self::with_list_copies(annotations, None)
+    }
+
+    fn with_list_copies(annotations: bool, list_copies: Option<usize>) -> Self {
         let clock = Rc::new(Cell::new(ClockSample {
             epoch_ms: 0,
             monotonic: Instant::now(),
@@ -215,7 +230,10 @@ impl Fixture {
         let render_calls = Rc::default();
         let actions = WebActions::new(
             move || sample.get(),
-            Renderer(Rc::clone(&render_calls)),
+            Renderer {
+                calls: Rc::clone(&render_calls),
+                list_copies,
+            },
             move || {
                 checks.set(checks.get() + 1);
                 input.get()
@@ -443,30 +461,35 @@ fn all_validated_actions_and_admission_errors() {
 }
 
 #[test]
+fn initial_timer_refusals_keep_steel_error_parity() {
+    let mut request = post("/api/agent/focus", json!({"agent":agent()}));
+    for (deadline, delay, refusal, status, code, message) in [
+        (45_000, 40.0, 2, 502, "failed", Some("Agent view failed")),
+        (40_000, 40.0, 1, 500, "internal", None),
+        (5_000, 5.0, 1, 500, "internal", None),
+    ] {
+        request.deadline_ms = deadline;
+        let mut steel = Steel::new(false);
+        steel.refuse_timer.store(refusal, Ordering::SeqCst);
+        let commands = steel.send(&request);
+        check_error(&steel.response(commands), status, code, message, false);
+
+        let mut fx = Fixture::new(false);
+        fx.subscribe_timer();
+        fx.fail_command(timer_cmd(delay));
+        fx.unit(http(request.id, response(status, code, message)));
+        fx.unsubscribe_timer();
+        fx.web(actor(1), &request);
+        fx.web(actor(1), &request);
+        fx.verify();
+    }
+}
+
+#[test]
 fn command_refusals_and_correlated_reply_errors() {
     let mut fx = Fixture::new(false);
     let mut request = post("/api/agent/focus", json!({"agent":agent()}));
     request.deadline_ms = 45_000;
-    fx.subscribe_timer();
-    fx.fail_command(timer_cmd(40.0));
-    fx.unit(http(0, internal()));
-    fx.unsubscribe_timer();
-    fx.web(actor(1), &request);
-    fx.serial += 1; // The failed setup reserved a correlation ID.
-
-    // The approved combined timer has one infrastructure failure response.
-    // Steel registers two timers and can classify just the view timer as SDK failure.
-    let mut steel = Steel::new(false);
-    steel.refuse_timer.store(2, Ordering::SeqCst);
-    let commands = steel.send(&request);
-    check_error(
-        &steel.response(commands),
-        502,
-        "failed",
-        Some("Agent view failed"),
-        false,
-    );
-
     request.id = 1;
     fx.subscribe_timer();
     fx.unit(timer_cmd(40.0));
@@ -680,8 +703,19 @@ fn terminal_stream_reselects_input_and_fences_canceled_deliveries() {
     fx.unit(http(0, response(403, "stream_refused", None)));
     fx.web(actor(1), &request);
     fx.owns_read = true;
-    let native =
-        json!({"response":{"outcome":"accepted","frame":{"cursor":"next","output":"\u{1b}[H☃"}}});
+    let frame = TerminalFrame {
+        cols: 80,
+        rows: 24,
+        cursor: "next".into(),
+        snapshot: true,
+        snapshot_continues: false,
+        supports_kitty_keyboard_protocol: true,
+        data: "G1tI4piD".into(),
+    };
+    let native = json!({"response": AgentResponse {
+        terminal: Some(frame.clone()),
+        ..AgentResponse::new(AgentOutcome::Ok)
+    }});
     let old = attached(TOKEN);
     let replacement = attached("8351204b-a0ad-4528-a655-06297802cdba");
     for (id, cancellation) in [(1, "abandon-http"), (2, "retire"), (3, "expiry")] {
@@ -711,7 +745,7 @@ fn terminal_stream_reselects_input_and_fences_canceled_deliveries() {
     env.web.set_target(Some(env.plugin_id));
     env.web
         .register(env.plugin_id, 1, env.web_pending.clone(), Arc::default());
-    for (id, allow, drop_receiver) in [(4, true, false), (5, false, false), (6, false, true)] {
+    for (id, allow, drop_receiver) in [(4, true, false), (5, false, false), (6, true, true)] {
         request.id = id;
         request.deadline_ms = fx.clock.get().epoch_ms + 90_000;
         let (slot, receiver) = ReplySlot::new();
@@ -733,7 +767,7 @@ fn terminal_stream_reselects_input_and_fences_canceled_deliveries() {
             id,
             &view,
             json!({"ok":native}),
-            success(expected.clone()),
+            success(expected),
         );
         let command = fx.sdk.commands()[offset].decoded.clone().unwrap();
         let ack = crate::yinz_exports::run_plugin_command(&mut env, command).unwrap();
@@ -748,14 +782,52 @@ fn terminal_stream_reselects_input_and_fences_canceled_deliveries() {
                 panic!("expected a validated response");
             };
             assert_eq!(delivered.status, 200);
-            assert_eq!(
-                serde_json::from_str::<Value>(&delivered.body).unwrap(),
-                expected
-            );
+            let answer: Value = serde_json::from_str(&delivered.body).unwrap();
+            let response: AgentResponse =
+                serde_json::from_value(answer["response"].clone()).unwrap();
+            assert_eq!(response.outcome, AgentOutcome::Ok);
+            assert_eq!(response.terminal, Some(frame.clone()));
+            assert_eq!(answer["input"], json!(allow));
         }
     }
     assert_eq!(fx.input_checks.get(), 3);
     fx.verify();
+}
+
+#[test]
+fn opted_in_list_checks_public_traversal_before_rendering() {
+    let request = get("/api/agents", &[]);
+    let public = json!({"id":"a","badge":"ready","link":"/agent/a"});
+    let mut annotated = public.clone();
+    annotated["pane_annotations"] = json!({"build.state":"green"});
+    // Each clean row takes ten Steel bridge visits before rendering.
+    for (copies, fits) in [(7_600, true), (10_000, false)] {
+        let mut fx = Fixture::with_list_copies(true, Some(copies));
+        let origin = actor(2);
+        fx.subscribe_timer();
+        let view = fx.admit(origin.clone(), &request, Some(40.0));
+        let expected = if fits {
+            let mut rendered = public.clone();
+            rendered["html"] = "<row>".into();
+            success(json!({"agents":vec![rendered; copies],"count":1}))
+        } else {
+            internal()
+        };
+        fx.respond(
+            origin,
+            request.id,
+            &view,
+            json!({"ok":{"agents":[annotated],"count":1}}),
+            expected,
+        );
+        let calls = fx.render_calls.borrow();
+        assert_eq!(calls[0], RenderCall::Decorate(true));
+        assert_eq!(calls.len(), 1 + if fits { copies } else { 0 });
+        assert!(calls[1..]
+            .iter()
+            .all(|call| *call == RenderCall::Row(false)));
+        fx.verify();
+    }
 }
 
 #[test]

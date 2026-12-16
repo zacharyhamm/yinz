@@ -296,7 +296,12 @@ impl WebActions {
                 }
             },
             Err(_) => {
-                self.0.settle(&view, Outcome::TimerFailed, host);
+                let outcome = if VIEW_CAP < http_remaining {
+                    Outcome::ViewFailure(ViewFailure::Sdk)
+                } else {
+                    Outcome::TimerFailed
+                };
+                self.0.settle(&view, outcome, host);
                 return;
             },
         }
@@ -440,7 +445,12 @@ impl Instance {
                     .fragments
                     .decorate_list(slot.take())
                     .context("decorate agent list")?;
-                walk_json(&mut rows, request.annotations, 0, &mut 0)?;
+                walk_json(
+                    &mut rows,
+                    request.annotations,
+                    0,
+                    &mut JsonBudget::default(),
+                )?;
                 for row in rows.as_array_mut().context("expected agent rows")? {
                     let html = self
                         .fragments
@@ -486,7 +496,7 @@ impl Instance {
             },
             _ => (),
         }
-        walk_json(&mut payload, false, 0, &mut 0)?;
+        walk_json(&mut payload, false, 0, &mut JsonBudget::default())?;
         let body = payload.to_string();
         if body.len() > MAX_RESPONSE {
             bail!("web action response exceeds 4 MiB");
@@ -512,7 +522,7 @@ impl Instance {
         if annotations && let Some(row) = payload["live"].as_object_mut() {
             row.remove("pane_annotations");
         }
-        walk_json(payload, false, 0, &mut 0)?;
+        walk_json(payload, false, 0, &mut JsonBudget::default())?;
         let events = member(payload, "events")?.take();
         let events = events.as_array().context("expected page events")?;
         let mut public_events = events.clone();
@@ -631,25 +641,52 @@ fn member<'a>(value: &'a mut Value, key: &str) -> Result<&'a mut Value> {
         .with_context(|| format!("missing {key}"))
 }
 
-fn walk_json(value: &mut Value, strip: bool, depth: usize, visited: &mut usize) -> Result<()> {
-    *visited += 1;
-    if *visited > 100_000 || depth > 64 {
+#[derive(Default)]
+struct JsonBudget {
+    visits: usize,
+    bytes: usize,
+}
+
+impl JsonBudget {
+    fn visit(&mut self, bytes: usize) -> Result<()> {
+        self.visits += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.visits > 100_000 || self.bytes > 64 * 1024 * 1024 {
+            bail!("web action JSON exceeds traversal limits");
+        }
+        Ok(())
+    }
+}
+
+fn walk_json(
+    value: &mut Value,
+    strip_annotations: bool,
+    depth: usize,
+    budget: &mut JsonBudget,
+) -> Result<()> {
+    if depth > 64 {
         bail!("web action JSON exceeds traversal limits");
     }
+    budget.visit(0)?;
+    // Steel's public-row validation charges object keys and string bytes as additional visits.
     match value {
         Value::Object(fields) => {
-            if strip {
+            if strip_annotations {
                 fields.remove("pane_annotations");
             }
-            for value in fields.values_mut() {
-                walk_json(value, strip, depth + 1, visited)?;
+            for (key, value) in fields {
+                if strip_annotations {
+                    budget.visit(key.len())?;
+                }
+                walk_json(value, strip_annotations, depth + 1, budget)?;
             }
         },
         Value::Array(values) => {
             for value in values {
-                walk_json(value, strip, depth + 1, visited)?;
+                walk_json(value, strip_annotations, depth + 1, budget)?;
             }
         },
+        Value::String(text) if strip_annotations => budget.visit(text.len())?,
         _ => (),
     }
     Ok(())
