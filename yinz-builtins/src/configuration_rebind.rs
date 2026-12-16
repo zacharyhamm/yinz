@@ -74,10 +74,12 @@ pub struct BindingEdits {
 }
 
 /// A managed position within a family, independent of its current chord.
-/// The leader represents the lock toggle or the base-mode New Pane shortcut.
+/// The leader represents the lock toggle or a selected New Pane shortcut.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ManagedKey {
     Leader,
+    /// A fixed preset shortcut, or the selected New Pane key if no preset
+    /// shortcut uses this key in the mode.
     Shortcut(BareKey),
 }
 
@@ -215,6 +217,8 @@ pub enum BindingConflict {
     MissingPrimaryAnchor,
     /// Reselect the toggle after losing the selected Locked exit.
     MissingToggleAnchor,
+    /// The preset does not manage New Pane shortcuts in this mode.
+    UnsupportedNewPaneMode,
     LastLockedExit,
 }
 
@@ -541,13 +545,11 @@ impl Family {
                         !DEFAULT_SECONDARY_EXCEPT.contains(&mode)
                     };
                     if ordinary {
+                        add(Leader, NEW_PANE);
                         for (bare, action) in ordinary_secondary() {
-                            let key = if mode == base && action == NEW_PANE {
-                                Leader
-                            } else {
-                                Shortcut(bare)
-                            };
-                            add(key, action);
+                            if mode != base || action != NEW_PANE {
+                                add(Shortcut(bare), action);
+                            }
                         }
                     }
                     if !NOTIFICATION_ACTIVATE_EXCEPT.contains(&mode) {
@@ -571,7 +573,10 @@ impl Family {
         self.catalog()
             .into_keys()
             .filter(|(mode, key)| {
-                if self != Self::Primary {
+                if let Self::Secondary(base) = self {
+                    return *key != Leader || *mode == base;
+                }
+                if self == Self::Unlock {
                     return true;
                 }
                 match key {
@@ -585,6 +590,22 @@ impl Family {
                 }
             })
             .collect()
+    }
+
+    fn selected_key(
+        self,
+        catalog: &BTreeMap<(InputMode, ManagedKey), Action>,
+        slot: (InputMode, ManagedKey),
+        leader_bare: Option<BareKey>,
+    ) -> ManagedKey {
+        if matches!(self, Self::Secondary(_))
+            && leader_bare.map(ManagedKey::Shortcut) == Some(slot.1)
+            && !catalog.contains_key(&slot)
+        {
+            ManagedKey::Leader
+        } else {
+            slot.1
+        }
     }
 
     fn key(self, leader: Option<&KeyWithModifier>, key: ManagedKey) -> Option<KeyWithModifier> {
@@ -621,10 +642,16 @@ impl Family {
         let mut has_active_slot = false;
         let mut has_binding = false;
         slots.retain(|slot| {
-            let Some(action) = catalog.get(slot) else {
-                return false;
+            let key = self.selected_key(&catalog, *slot, leader.map(|key| key.bare_key));
+            let action = match catalog.get(&(slot.0, key)) {
+                Some(action) => action,
+                // Preserve a confirmed selection so plan can report the mode conflict.
+                None if matches!(self, Self::Secondary(_)) && key == ManagedKey::Leader => {
+                    &NEW_PANE
+                },
+                None => return false,
             };
-            let Some(key) = self.key(leader, slot.1) else {
+            let Some(key) = self.key(leader, key) else {
                 return true;
             };
             has_active_slot = true;
@@ -708,13 +735,19 @@ impl Family {
         }
         let catalog = self.catalog();
         for slot in &slots {
-            if let Some(action) = catalog.get(slot) {
+            let key = self.selected_key(&catalog, *slot, Some(leader.bare_key));
+            if let Some(action) = catalog.get(&(slot.0, key)) {
                 changes.move_binding(
                     slot.0,
-                    self.key(old, slot.1),
-                    self.key(new, slot.1),
+                    self.key(old, key),
+                    self.key(new, key),
                     action.clone(),
                 )?;
+            } else if matches!(self, Self::Secondary(_)) && key == Leader {
+                return Err(binding_conflict(
+                    (slot.0, old.unwrap_or(&leader).clone()),
+                    BindingConflict::UnsupportedNewPaneMode,
+                ));
             }
         }
         Ok(if new.is_some() {

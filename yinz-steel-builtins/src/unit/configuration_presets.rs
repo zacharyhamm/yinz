@@ -1633,6 +1633,116 @@ fn preset_rebind_secondary_modifier_moves_keep_the_selected_new_pane_key() {
 }
 
 #[test]
+fn preset_rebind_moves_custom_new_pane_in_both_unlock_first_modes() {
+    for normal_slot in [ManagedKey::Leader, ManagedKey::Shortcut(BareKey::F(10))] {
+        let mut config = parsed_preset(Preset::UnlockFirst, &[Alt]);
+        let slots = [(Locked, ManagedKey::Leader), (Normal, normal_slot)].into();
+        for mode in [Locked, Normal] {
+            let bindings = config.keybinds.get_input_mode_mut(&mode);
+            bindings.remove(&key("Alt n"));
+            bindings.insert(key("Alt F10"), vec![NEW_PANE]);
+        }
+        config
+            .keybinds
+            .get_input_mode_mut(&Normal)
+            .insert(key("Super F10"), vec![Action::NoOp]);
+        let mut draft = RebindDraft::default();
+        refresh_with(
+            &mut draft,
+            &config,
+            Locked,
+            Some(ManagedOwnership {
+                base: Locked,
+                primary: FamilyOwnership::Unknown,
+                secondary: FamilyOwnership::Selected {
+                    leader: Some(key("Alt F10")),
+                    slots,
+                },
+            }),
+        );
+        draft.toggle_modifier(ModifierField::Secondary, Alt);
+        draft.toggle_modifier(ModifierField::Secondary, Super);
+        assert_conflict(
+            edits(&draft, &config.keybinds),
+            Normal,
+            "Super F10",
+            BindingConflict::Occupied {
+                existing: vec![Action::NoOp],
+                proposed: NEW_PANE,
+            },
+        );
+        assert!(draft.is_dirty());
+
+        config
+            .keybinds
+            .get_input_mode_mut(&Normal)
+            .remove(&key("Super F10"));
+        refresh(&mut draft, &config, Locked);
+        let ownership = replay(&mut draft, &mut config);
+        assert_eq!(
+            ownership.secondary,
+            FamilyOwnership::Selected {
+                leader: Some(key("Super F10")),
+                slots: [(Locked, ManagedKey::Leader), (Normal, normal_slot)].into(),
+            },
+        );
+        assert!(!draft.is_dirty());
+        for mode in [Locked, Normal] {
+            assert_binding(&config.keybinds, mode, "Alt F10", None);
+            assert_binding(&config.keybinds, mode, "Super F10", Some(NEW_PANE));
+        }
+
+        draft.toggle_modifier(ModifierField::Secondary, KeyModifier::Shift);
+        replay(&mut draft, &mut config);
+        assert!(!draft.is_dirty());
+        for mode in [Locked, Normal] {
+            assert_binding(&config.keybinds, mode, "Super F10", None);
+            assert_binding(&config.keybinds, mode, "Super Shift F10", Some(NEW_PANE));
+            assert_binding(
+                &config.keybinds,
+                mode,
+                "Alt f",
+                Some(Action::ToggleFloatingPanes),
+            );
+        }
+    }
+}
+
+#[test]
+fn preset_rebind_rejects_custom_new_pane_outside_unlock_first_modes() {
+    let mut config = parsed_preset(Preset::UnlockFirst, &[Alt]);
+    for mode in [Locked, Pane] {
+        config
+            .keybinds
+            .get_input_mode_mut(&mode)
+            .insert(key("Alt F10"), vec![NEW_PANE]);
+    }
+    let ownership = ManagedOwnership {
+        base: Locked,
+        primary: FamilyOwnership::Unknown,
+        secondary: FamilyOwnership::Selected {
+            leader: Some(key("Alt F10")),
+            slots: [(Locked, ManagedKey::Leader), (Pane, ManagedKey::Leader)].into(),
+        },
+    };
+    let mut draft = RebindDraft::default();
+    refresh_with(&mut draft, &config, Locked, Some(ownership.clone()));
+    draft.toggle_modifier(ModifierField::Secondary, Super);
+    assert_conflict(
+        edits(&draft, &config.keybinds),
+        Pane,
+        "Alt F10",
+        BindingConflict::UnsupportedNewPaneMode,
+    );
+    assert!(draft.is_dirty());
+    draft.reset();
+    assert_eq!(
+        plan(&draft, &config.keybinds).unwrap().ownership,
+        Some(ownership)
+    );
+}
+
+#[test]
 fn preset_rebind_secondary_clear_finishes_with_corroborated_independent_aliases() {
     for (mode, chord, action) in [
         (Normal, "Super f", Action::ToggleFloatingPanes),
