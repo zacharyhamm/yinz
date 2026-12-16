@@ -1,5 +1,8 @@
 //! Supported builtin tags and their migration destinations.
 
+/// Private first argument for running a registered SDK builtin in a child.
+pub const BUILTIN_SDK_RUNNER_ARG: &str = "--builtin-sdk-runner";
+
 /// Migration metadata. Installed Scheme sources still serve the current builtins.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Destination {

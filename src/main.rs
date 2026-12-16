@@ -2,6 +2,7 @@ use yinz_runtime::errors::prelude::*;
 mod agent;
 mod agent_hooks;
 mod agent_report;
+mod builtin_sdk_runner;
 mod commands;
 mod live_update;
 #[cfg(feature = "native-terminal")]
@@ -41,6 +42,16 @@ fn format_update_error(error: &anyhow::Error) -> String {
 
 fn main() {
     let process_started = std::time::Instant::now();
+    let mut runner_args = std::env::args_os().skip(1);
+    if runner_args.next().as_deref()
+        == Some(std::ffi::OsStr::new(yinz_builtins::BUILTIN_SDK_RUNNER_ARG))
+    {
+        if let Err(error) = builtin_sdk_runner::run(runner_args) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some(yinz_types::session_update::COORDINATOR_ARG) {
         let paths = &process_paths();
         yinz_runtime::logging::configure_logger(paths);

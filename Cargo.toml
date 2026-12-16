@@ -25,6 +25,8 @@ semver = "1"
 flate2 = "1.1.9"
 tar = "0.4"
 yinz-steel-builtins = { workspace = true }
+yinz-builtins = { workspace = true }
+yinz-plugin-sdk = { path = "yinz-plugin-sdk" }
 signal-hook = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
@@ -97,6 +99,7 @@ yinz-bus = { path = "yinz-bus" }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 insta = "1.48"
 yinz-test-support = { path = "yinz-test-support", features = ["remote-fixture"] }
+yinz-steel = { workspace = true, features = ["test-support"] }
 rand = { workspace = true }
 regex = { workspace = true }
 vte = { workspace = true }
@@ -348,6 +351,7 @@ assets = [
 
 [features]
 default = ["vendored_curl", "native-terminal"]
+builtin-sdk-fixture = []
 native-terminal = ["dep:yinz-native-terminal"]
 vendored_curl = ["dep:openssl-sys", "dep:curl-sys", "curl-sys/static-curl"]
 unstable = ["yinz-client/unstable"]
@@ -362,6 +366,10 @@ path = "src/tests/projects.rs"
 [[test]]
 name = "portable_cli"
 path = "src/unit/portable_cli.rs"
+
+[[test]]
+name = "builtin_sdk_runner"
+path = "src/unit/builtin_sdk_runner.rs"
 
 [[test]]
 name = "session_recreation"
