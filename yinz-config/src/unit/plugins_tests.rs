@@ -256,9 +256,39 @@ fn a_path_that_exists_beats_the_user_plugin_dir() {
     );
 }
 
-/// The plugin host serves a Scheme builtin's compiled-in source before it would ever ask
-/// for a file, so a request that reaches here anyway must fail rather than find a same-named
-/// file posing as the builtin.
+#[test]
+fn registered_builtin_tags_pass_config_validation() {
+    for &tag in yinz_runtime::consts::BUILTIN_PLUGIN_NAMES {
+        let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
+            &format!("yinz:{tag}"),
+            None,
+        )
+        .unwrap();
+        let plugin = PluginConfig::select_in(&run, []).unwrap();
+        assert!(plugin.is_builtin(), "{tag}");
+        assert_eq!(
+            plugin.location,
+            RunPluginLocation::Yinz(PluginTag::new(tag))
+        );
+        assert_eq!(plugin.path, std::path::Path::new(tag));
+    }
+}
+
+#[test]
+fn unknown_builtin_tag_is_rejected_even_with_a_matching_file() {
+    let plugin_dir = tempdir().unwrap();
+    for name in ["unknown", "unknown.scm"] {
+        fs::write(plugin_dir.path().join(name), "(define impostor #t)").unwrap();
+    }
+    let run =
+        yinz_runtime::plugin_location::run_plugin_from_url_with_cwd("yinz:unknown", None).unwrap();
+    let error = PluginConfig::select_in(&run, [plugin_dir.path()])
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "unknown builtin unknown");
+}
+
+/// Builtin source lookup is reserved for the installed tree.
 #[test]
 fn a_builtin_tag_is_never_read_from_the_user_plugin_directory() {
     let plugin_dir = tempdir().unwrap();

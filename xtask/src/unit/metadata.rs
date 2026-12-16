@@ -233,6 +233,7 @@ fn engine_free_crates_reject_engines_directly_and_through_workspace_crates() {
         ("yinz-runtime", "deno_ast", "build", Some(AUTHORING)),
         ("yinz-types", "yinz-bus", "normal", Some(AUTHORING)),
         ("yinz-config", "yinz-steel", "dev", Some("yinz-config")),
+        ("yinz-builtins", "yinz-steel", "dev", Some("yinz-builtins")),
         // A dependency's dev-dependencies are not built.
         ("yinz-runtime", "deno_core", "dev", None),
     ] {
@@ -773,13 +774,7 @@ fn v1_runner_is_test_only() {
         && l.contains("test-support")));
 }
 
-fn sdk_edges(deps: &[Value]) -> bool {
-    let paths = [
-        ("yinz-plugin-protocol", false),
-        ("yinz-types", false),
-        ("yinz-tile", true),
-        ("yinz-tile-markdown", true),
-    ];
+fn normal_workspace_edges(deps: &[Value], paths: &[(&str, bool)]) -> bool {
     deps.len() == paths.len()
         && paths.iter().all(|(name, optional)| {
             deps.iter().any(|d| {
@@ -794,6 +789,47 @@ fn sdk_edges(deps: &[Value]) -> bool {
                     && d["features"] == json!([])
             })
         })
+}
+
+const SDK_FORBIDDEN_PACKAGES: &[&str] = &[
+    "yinz",
+    "yinz-server",
+    "yinz-server-os",
+    "yinz-steel-builtins",
+    "yinz-test-support",
+    "yinz-integration-tests",
+];
+
+#[test]
+fn resolved_yinz_builtins_graph_is_engine_free() {
+    let sh = Shell::new().unwrap();
+    let _dir = sh.push_dir(crate::project_root());
+    let cargo = crate::cargo().unwrap();
+    let root = "yinz-builtins";
+    let metadata = get_cargo_metadata(&sh).unwrap();
+    let builtins = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == root)
+        .unwrap();
+    let deps = builtins["dependencies"].as_array().unwrap();
+    assert!(
+        normal_workspace_edges(deps, &[("yinz-plugin-sdk", false)]),
+        "{deps:?}"
+    );
+    assert_eq!(builtins["features"], json!({}));
+
+    let edges = "normal,build";
+    let tree = dependency_tree_command(&sh, &cargo, root, edges)
+        .read()
+        .unwrap();
+    assert!(tree
+        .lines()
+        .any(|line| line.starts_with("yinz-plugin-sdk ")));
+    validate_resolved_graph(root, &tree, edges, ENGINES).unwrap();
+    validate_plugin_graph(root, &tree).unwrap();
+    validate_resolved_graph(root, &tree, edges, SDK_FORBIDDEN_PACKAGES).unwrap();
 }
 
 #[test]
@@ -818,10 +854,16 @@ fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
         })
     );
     let deps = sdk["dependencies"].as_array().unwrap();
-    assert!(sdk_edges(deps), "{deps:?}");
+    let sdk_edges = [
+        ("yinz-plugin-protocol", false),
+        ("yinz-types", false),
+        ("yinz-tile", true),
+        ("yinz-tile-markdown", true),
+    ];
+    assert!(normal_workspace_edges(deps, &sdk_edges), "{deps:?}");
     let mut extra = deps.clone();
     extra.push(json!({"name":"external","kind":"dev"}));
-    assert!(!sdk_edges(&extra));
+    assert!(!normal_workspace_edges(&extra, &sdk_edges));
     for (name, key, invalid) in [
         (
             "yinz-plugin-protocol",
@@ -834,7 +876,7 @@ fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
     ] {
         let mut changed = deps.clone();
         changed.iter_mut().find(|d| d["name"] == name).unwrap()[key] = invalid;
-        assert!(!sdk_edges(&changed));
+        assert!(!normal_workspace_edges(&changed, &sdk_edges));
     }
 
     // Retain indentation and repeated edges in the full normal tree comparison.
@@ -852,7 +894,7 @@ fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
         ("normal,build", &[][..], ""),
         (
             "normal,build,dev",
-            &["--target", "all", "--features", "test-support"],
+            &["--features", "test-support"],
             "test-support",
         ),
         ("normal", &[], ""),
@@ -868,23 +910,17 @@ fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
             &["--no-default-features", "--features", "ui,markdown"],
             "markdown,ui",
         ),
+        ("normal,build", &["--features", "ui"], "ui"),
+        (
+            "normal,build",
+            &["--no-default-features", "--features", "ui,markdown"],
+            "markdown,ui",
+        ),
     ] {
-        let tree = cmd!(sh,"{cargo} tree --locked -p {root} --edges {edges} --prefix none --format {fmt} --color never").args(flags).read().unwrap();
+        let tree = cmd!(sh,"{cargo} tree --locked -p {root} --edges {edges} --target all --prefix none --format {fmt} --color never").args(flags).read().unwrap();
         validate_resolved_graph(root, &tree, edges, ENGINES).unwrap();
         validate_plugin_graph(root, &tree).unwrap();
-        validate_resolved_graph(
-            root,
-            &tree,
-            edges,
-            &[
-                "yinz",
-                "yinz-server",
-                "yinz-steel-builtins",
-                "yinz-test-support",
-                "yinz-integration-tests",
-            ],
-        )
-        .unwrap();
+        validate_resolved_graph(root, &tree, edges, SDK_FORBIDDEN_PACKAGES).unwrap();
 
         let packages: Vec<_> = tree
             .lines()

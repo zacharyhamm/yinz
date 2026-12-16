@@ -43,7 +43,10 @@ fn install_replaces_shipped_files_and_preserves_unrelated_files() {
         root.join("agent-exit.scm")
     );
     assert!(builtin_path(data.path(), "../agent-exit").is_err());
-    assert!(builtin_path(data.path(), "unknown").is_err());
+    assert_eq!(
+        builtin_path(data.path(), "custom").unwrap_err().to_string(),
+        "unknown builtin plugin 'custom'"
+    );
     let empty = tempfile::tempdir().unwrap();
     let error = builtin_path(empty.path(), "agent-exit")
         .unwrap_err()

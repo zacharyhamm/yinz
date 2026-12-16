@@ -9,6 +9,7 @@ description = "Host facilities for Yinz"
 workspace = true
 
 [dependencies]
+yinz-builtins.workspace = true
 sha2 = { workspace = true }
 jiff = { workspace = true }
 rand = { workspace = true }

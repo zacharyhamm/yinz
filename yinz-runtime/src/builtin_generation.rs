@@ -39,7 +39,7 @@ pub fn source_read_guard(source: &Path) -> Result<Option<std::fs::File>> {
 
 pub fn builtin_path(data_dir: &Path, tag: &str) -> Result<PathBuf> {
     anyhow::ensure!(
-        crate::consts::BUILTIN_PLUGIN_NAMES.contains(&tag),
+        yinz_builtins::lookup(tag).is_some(),
         "unknown builtin plugin '{tag}'"
     );
     let path = source_path(&data_dir.join("plugins/builtins").join(format!("{tag}.scm")))?;

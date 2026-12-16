@@ -1,0 +1,12 @@
+[package]
+name = "yinz-builtins"
+description = "Registry of Yinz builtin plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false }

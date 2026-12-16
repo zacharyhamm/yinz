@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
@@ -12,18 +12,23 @@ use crate::fixture_source;
 #[test]
 fn registered_builtins_are_disk_entrypoints() {
     let names = yinz_runtime::consts::BUILTIN_PLUGIN_NAMES;
-    let expected = names
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(expected.len(), names.len(), "builtin names must be unique");
-    for tag in names {
-        assert!(
-            !tag.contains('.'),
-            "a builtin must be an entrypoint, not a module or test"
-        );
-        assert!(fixture_source(tag).is_some(), "missing builtin {tag}");
-    }
+    let registered: BTreeSet<_> = names.iter().copied().collect();
+    assert_eq!(
+        registered.len(),
+        names.len(),
+        "builtin names must be unique"
+    );
+    let entrypoints: BTreeSet<_> = std::fs::read_dir(crate::asset_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_file())
+        .filter_map(|entry| {
+            let filename = entry.file_name().into_string().unwrap();
+            let tag = filename.strip_suffix(".scm")?;
+            (!tag.contains('.')).then(|| tag.to_owned())
+        })
+        .collect();
+    assert_eq!(registered, entrypoints.iter().map(String::as_str).collect());
 }
 
 #[derive(Default)]

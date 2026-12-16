@@ -7238,6 +7238,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "yinz-builtins"
+version = "0.1.2-alpha.41"
+dependencies = [
+ "yinz-plugin-sdk",
+]
+
+[[package]]
 name = "yinz-bus"
 version = "0.1.2-alpha.41"
 dependencies = [
@@ -7892,6 +7899,7 @@ dependencies = [
  "url",
  "uuid",
  "yinz-agent-runtime",
+ "yinz-builtins",
  "yinz-errors",
  "yinz-plugin-location",
  "yinz-types",

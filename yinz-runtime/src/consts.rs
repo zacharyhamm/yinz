@@ -36,32 +36,7 @@ pub const REMOTE_BOOTSTRAP_VERSION: usize = 3;
 /// with it without linking that transport.
 pub const MAX_IPC_FRAME_LEN: usize = 64 * 1024 * 1024;
 
-/// Embedded Scheme plugins, also used to validate builtin tags in configuration.
-pub const BUILTIN_PLUGIN_NAMES: &[&str] = &[
-    "compact-bar",
-    "tab-bar",
-    "status-bar",
-    "strider",
-    "configuration",
-    "file-finder",
-    "new-agent",
-    "agent-service",
-    "project-store",
-    "multiple-select",
-    "link",
-    "context-menu",
-    "agent-policy",
-    "agent-opencode",
-    "agent-exit",
-    "quit-confirmation",
-    "session-palette",
-    "layout-palette",
-    "plugin-palette",
-    "configuration-palette",
-    "shared-test",
-    "repl",
-    "web",
-];
+pub use yinz_builtins::BUILTIN_PLUGIN_NAMES;
 
 /// The per-file source budget of a script plugin: configuration applies it when it reads one,
 /// and `yinz_plugin_authoring::limits` before a source reaches the compilation worker, the
