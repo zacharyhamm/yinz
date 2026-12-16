@@ -3606,26 +3606,184 @@ fn plugin_status_session_discovery() {
         "another-session",
     ]);
     output_text(second.output().unwrap());
+    let root = session.0.path();
+    let paths = yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs {
+        socket_dir: Some(root.to_path_buf()),
+        ..yinz_runtime::PathInputs::for_root(root)
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    let ready = loop {
+        if yinz_session::sessions::get_sessions(&paths).is_ok_and(|sessions| {
+            ["portable-test", "another-session"].iter().all(|name| {
+                sessions
+                    .iter()
+                    .any(|(session, _)| session.as_str() == *name)
+            })
+        }) {
+            break true;
+        }
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+    };
     let status = |target: &str| {
         command(session.0.path())
             .args(["--config", "config.kdl", "plugins", "status", target])
             .output()
             .unwrap()
     };
-    let builtin = status("strider");
-    let id = status("plugin_42");
+    let statuses = ready.then(|| (status("strider"), status("plugin_42")));
     output_text(
         command(session.0.path())
             .args(["kill-session", "another-session"])
             .output()
             .unwrap(),
     );
+    let (builtin, id) = statuses.expect("both sessions must answer discovery before Status");
     let reason = "multiple sessions available; pass --session NAME";
     assert_eq!(
         output_text(builtin).trim(),
         format!("yinz:strider declared runner: steel (runtime status unknown: {reason})")
     );
     failure(id, reason);
+}
+
+#[test]
+fn plugin_status_pins_session_and_transport_failure() {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::{os::fd::AsFd, os::unix::net::UnixListener};
+    use yinz_ipc::ipc::{ClientToServerMsg, IpcSenderWithContext, ServerToClientMsg};
+    use yinz_types::cli::{PluginOperation, PluginResponse};
+
+    let root = tempfile::tempdir().unwrap();
+    let sockets = root
+        .path()
+        .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR);
+    std::fs::create_dir(&sockets).unwrap();
+    let listener = UnixListener::bind(sockets.join("selected")).unwrap();
+    let mut child = command(root.path())
+        .args([
+            "plugins",
+            "status",
+            "strider",
+            "repl",
+            "strider",
+            "plugin_42",
+        ])
+        .spawn()
+        .unwrap();
+    let timeout = yinz_test_support::default_timeout();
+    let accept = || -> anyhow::Result<_> {
+        let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+        anyhow::ensure!(
+            poll(&mut fds, PollTimeout::try_from(timeout)?)? > 0,
+            "Status did not connect"
+        );
+        let (peer, _) = listener.accept()?;
+        let sender = IpcSenderWithContext::<ServerToClientMsg>::new(
+            interprocess::os::unix::uds_local_socket::Stream::from(peer).into(),
+        );
+        sender.set_send_timeout(Some(timeout))?;
+        let mut receiver = sender.get_receiver::<ClientToServerMsg>()?;
+        receiver.set_recv_timeout(Some(timeout))?;
+        let message = receiver
+            .recv_client_msg()
+            .msg()
+            .map(|(message, _)| message)
+            .ok_or_else(|| anyhow::anyhow!("no request from Status"))?;
+        Ok((sender, receiver, message))
+    };
+    let exchange = (|| -> anyhow::Result<()> {
+        let (mut sender, _, message) = accept()?;
+        anyhow::ensure!(
+            matches!(message, ClientToServerMsg::ConnStatus),
+            "{message:?}"
+        );
+        sender.send_server_msg(ServerToClientMsg::Connected {
+            native_render_revision: None,
+            warp_companions: false,
+            warp_held_terminals: false,
+            warp_agent_tracking: false,
+            warp_pane_metadata: false,
+            warp_terminal_state: 0,
+            signal_quit: false,
+            update_protocol: 0,
+            server_version: String::new(),
+            server_host: String::new(),
+        })?;
+
+        let (mut sender, mut receiver, message) = accept()?;
+        let ClientToServerMsg::PluginRequest {
+            request_id,
+            request,
+        } = message
+        else {
+            anyhow::bail!("expected first Inspect, got {message:?}");
+        };
+        anyhow::ensure!(
+            request.operation == PluginOperation::Inspect
+                && request.target.as_deref() == Some("strider"),
+            "unexpected first request: {request:?}"
+        );
+        sender.send_server_msg(ServerToClientMsg::PluginResponse {
+            request_id,
+            result: Ok(PluginResponse { plugins: vec![] }),
+        })?;
+        anyhow::ensure!(
+            receiver
+                .recv_client_msg()
+                .msg()
+                .is_some_and(|(message, _)| matches!(message, ClientToServerMsg::ClientExited)),
+            "Status did not close its first Inspect"
+        );
+
+        let (_, _, message) = accept()?;
+        let ClientToServerMsg::PluginRequest { request, .. } = message else {
+            anyhow::bail!("expected second Inspect without rediscovery, got {message:?}");
+        };
+        anyhow::ensure!(
+            request.operation == PluginOperation::Inspect
+                && request.target.as_deref() == Some("repl"),
+            "unexpected second request: {request:?}"
+        );
+        // The second connection closed without a reply. Keep listening to detect a retry.
+        let mut fds = [
+            PollFd::new(listener.as_fd(), PollFlags::POLLIN),
+            PollFd::new(child.stderr.as_ref().unwrap().as_fd(), PollFlags::POLLIN),
+        ];
+        anyhow::ensure!(
+            poll(&mut fds, PollTimeout::try_from(timeout)?)? > 0
+                && fds[0].revents() == Some(PollFlags::empty()),
+            "Status retried the failed session or did not finish"
+        );
+        Ok(())
+    })();
+    if exchange.is_err() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output().unwrap();
+    exchange.unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let rows = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<_> = rows.lines().collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0], "yinz:strider declared runner: steel (not loaded)");
+    assert!(
+        rows[1].starts_with(
+            "yinz:repl declared runner: repl (runtime status unknown: session disconnected"
+        ),
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows[2],
+        "yinz:strider declared runner: steel (runtime status unknown)"
+    );
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("plugin_42: runtime status unknown"),
+        "{error}"
+    );
 }
 
 #[test]

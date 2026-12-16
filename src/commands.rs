@@ -1781,9 +1781,17 @@ fn run_plugins(
             };
             let result = (|| -> anyhow::Result<()> {
                 let mut completed = std::collections::BTreeSet::new();
+                let mut inspector = None;
                 for name in selected {
                     if repository_status && !repositories.contains_key(&name) {
-                        print_plugin_status(paths, opts, &name, config, offline.dir.as_deref())?;
+                        print_plugin_status(
+                            paths,
+                            opts,
+                            &name,
+                            config,
+                            offline.dir.as_deref(),
+                            &mut inspector,
+                        )?;
                         continue;
                     }
                     let source = repositories[&name];
@@ -2089,29 +2097,24 @@ fn run_plugins(
             configuration_json,
             json,
         } => {
-            let (status, target_error) = inspect_plugin(
-                paths,
-                opts,
+            let mut inspector = PluginInspector::select(paths, opts);
+            let status = inspector.inspect(
                 &name,
                 configuration_json.as_deref(),
                 config.as_ref(),
                 offline.dir.as_deref(),
-            )?;
-            let status = match status {
-                Some(Err(error))
-                    if error.is::<yinz_client::store_client::PluginRequestRejected>() =>
-                {
-                    if json {
-                        println!("{}", serde_json::json!({"error": format!("{error:#}")}));
-                    }
-                    return Err(error);
-                },
-                status => status,
-            };
-            let runtime = plugin_log_runtime(status.as_ref(), target_error.as_deref(), json);
+            );
+            if json
+                && let Err(error) = &status
+                && error.is::<yinz_client::store_client::PluginRequestRejected>()
+            {
+                println!("{}", serde_json::json!({"error": format!("{error:#}")}));
+            }
+            let status = status?;
+            let runtime = inspector.runtime(status.as_ref(), json);
             let output = plugin_log_output(
                 &name,
-                status.as_ref().and_then(|result| result.as_ref().ok()),
+                status.as_ref(),
                 config.as_ref(),
                 user_dir.as_deref(),
                 site_dir.as_deref(),
@@ -2121,7 +2124,7 @@ fn run_plugins(
             if json {
                 let mut log =
                     serde_json::json!({"runtime":runtime,"historical":true,"output":output});
-                if let Some(Ok(response)) = &status {
+                if let Some(response) = &status {
                     log["plugins"] = serde_json::to_value(&response.plugins)?;
                 }
                 println!("{log}");
@@ -2199,64 +2202,92 @@ fn builtin_declaration(builtin: &Builtin) -> serde_json::Value {
     })
 }
 
-type PluginInspect = (
-    Option<anyhow::Result<yinz_types::cli::PluginResponse>>,
-    Option<String>,
-);
+enum PluginInspector {
+    Selected(
+        yinz_client::session_target::SessionTarget,
+        Option<TerminalId>,
+    ),
+    // Take the reason when reporting it so a batch shows the detail once.
+    Unavailable(Option<String>),
+}
 
-fn inspect_plugin(
-    paths: &yinz_runtime::RuntimePaths,
-    opts: &CliArgs,
-    name: &str,
-    configuration: Option<&str>,
-    config: Option<&Config>,
-    directory: Option<&Path>,
-) -> anyhow::Result<PluginInspect> {
-    let (requested, caller) = match yinz_process::pane_context::target(
-        opts.session.clone().map(SessionName::new),
-        paths.socket_dir(),
-    ) {
-        Ok(target) => target,
-        Err(error) => return Ok((None, Some(format!("{error:#}")))),
-    };
-    let session = match requested {
-        Some(session) => session,
-        None => match get_sessions(paths) {
-            Ok(sessions) => match sessions.as_slice() {
-                [(session, _)] => session.clone(),
-                [] => return Ok((None, None)),
-                _ => {
-                    return Ok((
-                        None,
-                        Some("multiple sessions available; pass --session NAME".into()),
-                    ))
+impl PluginInspector {
+    fn select(paths: &yinz_runtime::RuntimePaths, opts: &CliArgs) -> Self {
+        let (requested, caller) = match yinz_process::pane_context::target(
+            opts.session.clone().map(SessionName::new),
+            paths.socket_dir(),
+        ) {
+            Ok(target) => target,
+            Err(error) => return Self::Unavailable(Some(format!("{error:#}"))),
+        };
+        let session = match requested {
+            Some(session) => session,
+            None => match get_sessions(paths) {
+                Ok(sessions) => match sessions.as_slice() {
+                    [(session, _)] => session.clone(),
+                    [] => return Self::Unavailable(Some("no available session".into())),
+                    _ => {
+                        return Self::Unavailable(Some(
+                            "multiple sessions available; pass --session NAME".into(),
+                        ))
+                    },
                 },
-            },
-            Err(error) => {
-                return Ok((
-                    None,
-                    Some(format!(
+                Err(error) => {
+                    return Self::Unavailable(Some(format!(
                         "could not discover sessions in {}: {}; check YINZ_SOCKET_DIR",
                         paths.socket_dir().display(),
                         std::io::Error::from(error)
-                    )),
-                ));
+                    )))
+                },
             },
-        },
-    };
-    let request = plugin_lifecycle_request(
-        yinz_types::cli::PluginOperation::Inspect,
-        Some(name),
-        configuration,
-        config,
-        directory,
-        caller,
-    )?;
-    let status = yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(paths, &session),
-        request,
-    );
-    Ok((Some(status), None))
+        };
+        Self::Selected(
+            yinz_client::session_target::SessionTarget::local(paths, &session),
+            caller,
+        )
+    }
+
+    fn inspect(
+        &mut self,
+        name: &str,
+        configuration: Option<&str>,
+        config: Option<&Config>,
+        directory: Option<&Path>,
+    ) -> anyhow::Result<Option<yinz_types::cli::PluginResponse>> {
+        use yinz_client::store_client::{plugin_request, PluginRequestRejected};
+
+        let Self::Selected(session, caller) = self else {
+            return Ok(None);
+        };
+        let request = plugin_lifecycle_request(
+            yinz_types::cli::PluginOperation::Inspect,
+            Some(name),
+            configuration,
+            config,
+            directory,
+            *caller,
+        )?;
+        match plugin_request(session, request) {
+            Ok(response) => Ok(Some(response)),
+            Err(error) if error.is::<PluginRequestRejected>() => Err(error),
+            Err(error) => {
+                *self = Self::Unavailable(Some(format!("{error:#}")));
+                Ok(None)
+            },
+        }
+    }
+
+    fn runtime(
+        &mut self,
+        response: Option<&yinz_types::cli::PluginResponse>,
+        json: bool,
+    ) -> String {
+        let reason = match self {
+            Self::Unavailable(reason) => reason.take(),
+            Self::Selected(..) => None,
+        };
+        plugin_log_runtime(response, reason.as_deref(), json)
+    }
 }
 
 fn print_plugin_status(
@@ -2265,6 +2296,7 @@ fn print_plugin_status(
     name: &str,
     config: &Config,
     directory: Option<&Path>,
+    inspector: &mut Option<PluginInspector>,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
 
@@ -2278,18 +2310,16 @@ fn print_plugin_status(
         id || tag.is_some(),
         "{name} is not a configured repository plugin, known builtin, or plugin instance ID"
     );
-    let (status, target_error) = inspect_plugin(paths, opts, name, None, Some(config), directory)?;
+    let inspector = inspector.get_or_insert_with(|| PluginInspector::select(paths, opts));
+    let status = inspector.inspect(name, None, Some(config), directory)?;
     match status {
-        Some(Ok(response)) if !response.plugins.is_empty() => {
+        Some(response) if !response.plugins.is_empty() => {
             for plugin in &response.plugins {
                 println!("{}", plugin_list_row(plugin)?);
             }
         },
-        Some(Err(error)) if error.is::<yinz_client::store_client::PluginRequestRejected>() => {
-            return Err(error);
-        },
         status => {
-            let runtime = plugin_log_runtime(status.as_ref(), target_error.as_deref(), false);
+            let runtime = inspector.runtime(status.as_ref(), false);
             if id {
                 anyhow::bail!("{name}: {runtime}");
             }
@@ -2322,13 +2352,13 @@ fn plugin_list_row(plugin: &yinz_types::cli::PluginStatus) -> anyhow::Result<Str
 }
 
 fn plugin_log_runtime(
-    status: Option<&anyhow::Result<yinz_types::cli::PluginResponse>>,
+    status: Option<&yinz_types::cli::PluginResponse>,
     target_error: Option<&str>,
     json: bool,
 ) -> String {
     match status {
-        Some(Ok(response)) if response.plugins.is_empty() => "not loaded".to_owned(),
-        Some(Ok(response)) => response
+        Some(response) if response.plugins.is_empty() => "not loaded".to_owned(),
+        Some(response) => response
             .plugins
             .iter()
             .map(|plugin| {
@@ -2345,11 +2375,10 @@ fn plugin_log_runtime(
             })
             .collect::<Vec<_>>()
             .join(", "),
-        Some(Err(error)) => format!("runtime status unknown: {error:#}"),
-        None => format!(
-            "runtime status unknown: {}",
-            target_error.unwrap_or("no available session")
-        ),
+        None => match target_error {
+            Some(reason) => format!("runtime status unknown: {reason}"),
+            None => "runtime status unknown".to_owned(),
+        },
     }
 }
 

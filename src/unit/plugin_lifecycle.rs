@@ -454,21 +454,21 @@ fn log_runtime_reports_each_copy_and_unavailable_status() {
     second.runner_name = Some("second".into());
     response.plugins.push(second);
     assert_eq!(
-        plugin_log_runtime(Some(&Ok(response.clone())), None, false),
+        plugin_log_runtime(Some(&response), None, false),
         "plugin_7: loading (pane: pending), plugin_8: loading (pane: pending) runner: second"
     );
     response.plugins.clear();
     assert_eq!(
-        plugin_log_runtime(Some(&Ok(response)), None, false),
+        plugin_log_runtime(Some(&response), None, false),
         "not loaded"
     );
     assert_eq!(
-        plugin_log_runtime(None, None, false),
+        plugin_log_runtime(None, Some("no available session"), false),
         "runtime status unknown: no available session"
     );
     assert_eq!(
-        plugin_log_runtime(Some(&Err(anyhow::anyhow!("offline"))), None, false),
-        "runtime status unknown: offline"
+        plugin_log_runtime(None, None, false),
+        "runtime status unknown"
     );
 }
 
@@ -503,14 +503,13 @@ fn failed_status_labels_only_surviving_runner_details_in_plain_output() {
                 plugin.location
             )
         );
-        let status = Ok(response);
         let header = format!("plugin_7: {state} (pane: no (headless))");
         assert_eq!(
-            plugin_log_runtime(Some(&status), None, false),
+            plugin_log_runtime(Some(&response), None, false),
             format!("{header}{label}{runner}")
         );
         assert_eq!(
-            plugin_log_runtime(Some(&status), None, true),
+            plugin_log_runtime(Some(&response), None, true),
             format!("{header}{runner}")
         );
     }
