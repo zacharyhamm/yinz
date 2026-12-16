@@ -683,6 +683,52 @@ fn archive_timeline_advances_past_unknown_entries_and_preserves_exact_text() {
 }
 
 #[test]
+fn archive_newest_discarded_window_reports_earlier_history() {
+    let db = database();
+    let mut run = archived("split", "local", "main", 0);
+    run.entries = vec![prompt(1, "first")];
+    db.apply(rows::run_mutations(&run, REV_ABSENT)).unwrap();
+    db.apply(vec![Mutation::put(rows::ENTRY_ENTITY)
+        .uid("split#2")
+        .set("run_id", "split")
+        .set("revision", 2_i64)
+        .set("kind", "future-kind")
+        .set("text", "unreadable")
+        .build()])
+        .unwrap();
+
+    let mut script = Script::new();
+    detail(&mut script, &db, "split", None, 1, Some(2), None);
+    detail(&mut script, &db, "split", Some(0), 1, Some(1), Some(1));
+    script.run("local", |s| {
+        let newest = s.run("split", Timeline::Newest, Some(1)).unwrap().page;
+        assert_eq!(newest.total, 2);
+        assert!(newest.entries.is_empty());
+        assert!(newest.earlier);
+        assert_eq!(newest.next_revision, None);
+        let from_start = s.run("split", Timeline::From(0), Some(1)).unwrap().page;
+        assert_eq!(from_start.entries, [prompt(1, "first")]);
+        assert_eq!(from_start.next_revision, Some(2));
+    });
+
+    db.apply(vec![Mutation::delete(
+        rows::ENTRY_ENTITY,
+        Pred::eq("run_id", "split").and(Pred::eq("revision", 1_i64)),
+    )])
+    .unwrap();
+    let mut script = Script::new();
+    detail(&mut script, &db, "split", None, 1, Some(2), None);
+    let newest = script
+        .run("local", |s| s.run("split", Timeline::Newest, Some(1)))
+        .unwrap()
+        .page;
+    assert_eq!(newest.total, 1);
+    assert!(newest.entries.is_empty());
+    assert!(!newest.earlier);
+    assert_eq!(newest.next_revision, None);
+}
+
+#[test]
 fn archive_rejects_out_of_range_raw_revisions_before_callbacks() {
     Script::new().run("local", |s| {
         for rev in [i64::MAX as u64 + 1, u64::MAX] {
@@ -896,6 +942,14 @@ fn chunked_import_retries_reads_and_tracks_claims_by_host() {
     let offset = 4_194_304;
 
     let mut script = Script::new();
+    script.deny(fetch(markers("first")), "marker denied");
+    let error = script.run("first", |s| s.import_legacy()).unwrap_err();
+    assert!(!error.is_conflict());
+    assert!(error.message().contains("marker denied"));
+    assert!(joined.fetch(&registry()).unwrap().is_empty());
+    assert!(joined.fetch(&markers("first")).unwrap().is_empty());
+
+    let mut script = Script::new();
     script.read(&db, markers("first"));
     script.file(0, bytes[..offset].to_vec());
     script.deny(file(offset as u64), "second chunk denied");
@@ -942,7 +996,7 @@ fn chunked_import_retries_reads_and_tracks_claims_by_host() {
 }
 
 #[test]
-fn legacy_markers_persist_and_marker_denials_skip_file_io() {
+fn legacy_markers_persist_across_host_claims() {
     let db = database();
     let joined = db.joined(store::SHARED, "another-plugin");
     db.apply(vec![Mutation::put("import_marker")
@@ -966,12 +1020,6 @@ fn legacy_markers_persist_and_marker_denials_skip_file_io() {
             Import::Skipped
         );
     }
-    let mut script = Script::new();
-    script.deny(fetch(markers("third")), "marker denied");
-    assert_eq!(
-        script.run("third", |s| s.import_legacy()).unwrap(),
-        Import::Skipped
-    );
     assert!(joined.fetch(&registry()).unwrap().is_empty());
     assert_eq!(joined.fetch(&markers("")).unwrap(), legacy);
     assert_eq!(

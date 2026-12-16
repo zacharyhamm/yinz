@@ -3,14 +3,14 @@ use project_data::{
     projects,
     store::{self, Backend},
 };
-use yinz_plugin_sdk::types::plugin_data::Mutation;
+use yinz_plugin_sdk::types::plugin_data::{DataValue, Mutation};
 
 const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const PROJECTS: &str = "projects";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Import {
-    /// A marker already covers the import, or it could not be checked.
+    /// A marker already covers the import.
     Skipped,
     Imported {
         projects: usize,
@@ -24,7 +24,18 @@ impl ProjectStore<'_, '_> {
                 "legacy import requires the current host identity".into(),
             ));
         }
-        if store::import_recorded(&self.backend, self.host_id, PROJECTS) {
+        let marker = store::import_marker_request(self.host_id, PROJECTS);
+        let recorded = self.backend.fetch(&marker).map_err(WriteError::Failed)?;
+        if !recorded.is_empty() {
+            let claimed = recorded.rows.iter().any(|row| {
+                matches!(recorded.get(row, "host_id"), Some(DataValue::Text(host)) if host == self.host_id.as_str())
+            });
+            if !claimed {
+                // A legacy marker still covers the import if writing the host's claim fails.
+                let _ = self
+                    .backend
+                    .apply(vec![store::import_marker_mutation(self.host_id, PROJECTS)]);
+            }
             return Ok(Import::Skipped);
         }
 
@@ -46,7 +57,6 @@ impl ProjectStore<'_, '_> {
         let projects = std::str::from_utf8(&bytes)
             .map(|text| projects::parse_legacy(text.as_bytes()))
             .unwrap_or_default();
-        let marker = store::import_marker_request(self.host_id, PROJECTS);
         let mut mutations = vec![Mutation::AssertRows {
             entity: marker.entity,
             filter: marker

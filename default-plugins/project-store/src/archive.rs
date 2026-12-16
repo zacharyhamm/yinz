@@ -6,6 +6,8 @@ use yinz_plugin_sdk::types::plugin_data::{FetchRequest, Pred};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub enum Timeline {
+    /// If the newest window yields no readable entries and `page.earlier` is true,
+    /// start at `Timeline::From(0)` and follow the forward pages to read older entries.
     #[default]
     Newest,
     From(u64),
@@ -111,6 +113,15 @@ impl ProjectStore<'_, '_> {
         let scanned_revision = self.backend.last_entry_revision.get();
         if page.total == 0 && scanned_revision.is_none() && !run.entries.is_empty() {
             page = inline_page(run.entries, from, limit);
+        } else if from.is_none()
+            && page.entries.is_empty()
+            && let Some(oldest) = scanned_revision
+        {
+            page.earlier = self.backend.count(
+                &FetchRequest::entity(rows::ENTRY_ENTITY)
+                    .filter(Pred::eq("run_id", id))
+                    .filter(Pred::lt("revision", oldest)),
+            )? > 0;
         } else if let Some(from) = from
             && page.entries.is_empty()
             && let Some(last) = scanned_revision.filter(|last| *last >= from as i64)
