@@ -1945,3 +1945,69 @@ fn sdk_error_once() {
     assert!(t.verify_script().is_err());
     assert_eq!(t.terminals().len(), 1);
 }
+
+#[test]
+fn sdk_sleep_rearm_failure_settles_original_actor() {
+    for legacy in [false, true] {
+        let mut t = test();
+        unit(&mut t, sub(Timer));
+        unit(&mut t, arm(10));
+        act(&mut t, actor(3), |h| {
+            h.sleep_with_result(Duration::from_secs(10), |h, outcome| {
+                outcome?;
+                mark(h, 10)
+            })
+            .unwrap();
+        });
+        unit(&mut t, arm(2));
+        let early = Rc::new(Cell::new(None));
+        let handle = early.clone();
+        act(&mut t, actor(1), move |h| {
+            handle.set(Some(
+                h.sleep(Duration::from_secs(2), |_| panic!("revoked timer"))
+                    .unwrap(),
+            ));
+        });
+        act(&mut t, actor(2), move |h| {
+            let cancel = Rc::new(Cell::new(None));
+            let queued = cancel.clone();
+            h.sleep_with_result(Duration::from_secs(5), move |h, outcome| {
+                assert_eq!(h.actor(), &actor(2));
+                assert!(matches!(outcome, Err(Error::Host(reason)) if reason == "fixture refusal"));
+                h.cancel(queued.get().unwrap())?;
+                mark(h, 5)
+            })
+            .unwrap();
+            cancel.set(Some(
+                h.sleep_with_result(Duration::from_secs(6), |_, _| panic!("revoked outcome"))
+                    .unwrap(),
+            ));
+            if legacy {
+                h.sleep(Duration::from_secs(7), |_| panic!("legacy refusal"))
+                    .unwrap();
+            }
+        });
+        t.expect_raw(
+            protocol::encode_command(arm(5)).unwrap(),
+            Err("fixture refusal".into()),
+        );
+        unit(&mut t, C::Write(vec![5]));
+        hook(&mut t, move |h| h.cancel(early.get().unwrap()).unwrap());
+        let terminal = t.update(actor(1), Event::InputReceived).unwrap();
+        if legacy {
+            assert!(terminal.value.unwrap_err().contains("fixture refusal"));
+        } else {
+            assert_eq!(terminal.value, Ok(Value::Unit));
+        }
+        for entry in &t.commands()[3..5] {
+            assert_eq!(entry.call.actor, Some(Some(actor(2))));
+        }
+        unit(&mut t, C::Write(vec![10]));
+        unit(&mut t, unsub(Timer));
+        advance(&mut t, 10);
+        assert_eq!(t.update(actor(1), timer()).unwrap().value, Ok(Value::Unit));
+        assert_eq!(t.commands()[5].call.actor, Some(Some(actor(3))));
+        empty(&t);
+        t.verify_script().unwrap();
+    }
+}

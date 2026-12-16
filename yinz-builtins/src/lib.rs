@@ -6,6 +6,7 @@ pub mod common_ui;
 pub mod compact_bar;
 pub mod file_finder;
 pub mod status_render;
+pub mod web_actions;
 
 pub mod configuration_drafts;
 pub mod configuration_presets;

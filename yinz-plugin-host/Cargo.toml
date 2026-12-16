@@ -57,6 +57,8 @@ close_fds = "0.3.2"
 nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "signal", "socket", "term", "uio", "user"] }
 
 [dev-dependencies]
+yinz-builtins = { path = "../yinz-builtins" }
+yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["test-support"] }
 yinz-panes = { path = "../yinz-panes" }
 yinz-steel = { path = "../yinz-steel", features = ["test-support"] }
 yinz-bus = { path = "../yinz-bus", features = ["test-support"] }

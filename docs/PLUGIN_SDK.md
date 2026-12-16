@@ -185,6 +185,12 @@ a callback and cancels an open picker. Other external work can continue.
 In `unload` use `await_unload` for command, web or timer tasks that must
 delay cleanup. Interruption can cut cleanup short.
 
+Use `host.sleep_with_result` when an accepted wait needs a terminal outcome
+for a later host timer refusal. Setup errors return immediately without invoking
+the callback. A wake or a recoverable rearm error reaches the callback under
+the original actor. Canceling the handle revokes either queued outcome.
+Transport failure still ends the exchange.
+
 Register inert factories in `Plugin::register_workers` before Ready, e.g.
 `workers.register("echo", || Echo)` for an `Echo` implementing `Worker`.
 Match the manifest roster exactly. A nonempty roster enables `workers`, `describe` and `describe-names`.

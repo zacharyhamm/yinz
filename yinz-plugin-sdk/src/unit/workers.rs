@@ -1,10 +1,14 @@
+use crate::types::units::FractionalSeconds;
 use crate::{
     testing::{parent, Harness},
     types::data::PluginMessage,
     v1::{Finished, Operation as Op, Port, Value},
     PluginCommand as C, *,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 #[derive(Default)]
 pub(crate) struct Parent(usize);
@@ -73,6 +77,14 @@ impl Worker for Handler {
             "stale" => {
                 h.defer(|_| panic!())?;
                 return Ok(Job::Pending(self.saved.unwrap()));
+            },
+            "timer" => {
+                return h
+                    .sleep_with_result(Duration::from_secs(1), |h, outcome| {
+                        outcome?;
+                        h.post_plugin("answer", "awake")
+                    })
+                    .map(Job::Pending)
             },
             "wait" | "fail" => {
                 let fail = name == "fail";
@@ -318,6 +330,15 @@ fn worker_fifo_uses_one_task_and_original_actor() {
     unit(&mut t, answer("2:second"));
     unit(&mut t, answer("3:third"));
     assert_eq!(pump(&mut t), 0);
+    let delay = FractionalSeconds::new(1.0);
+    unit(&mut t, C::SetTimeout(delay));
+    turn(&mut t, message("timer"), true);
+    turn(&mut t, event(Event::Timer(delay)), true);
+    t.advance(Duration::from_secs(1)).unwrap();
+    unit(&mut t, answer("awake"));
+    turn(&mut t, event(Event::Timer(delay)), false);
+    assert_eq!(t.commands()[5].call.actor, Some(Some(client(1))));
+    assert_eq!(t.commands()[5].generation, 2);
     t.verify().unwrap();
 }
 

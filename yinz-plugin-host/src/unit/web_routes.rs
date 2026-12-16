@@ -6,6 +6,9 @@ use std::sync::{
 };
 use yinz_types::web::WebAuth;
 
+#[path = "web_routes/web_actions_sdk.rs"]
+mod web_actions_sdk;
+
 const TOKEN: &str = "b0a5aea3-c1bf-4ac7-8df0-76127f928c2c";
 const UNISSUABLE_INCARNATIONS: [&str; 3] = [
     "00000000-0000-0000-0000-000000000000",
@@ -91,6 +94,7 @@ struct Steel {
     runtime: yinz_steel::Runtime,
     sent: Arc<Mutex<Vec<Value>>>,
     clock: Arc<AtomicU64>,
+    refuse_timer: Arc<AtomicU64>,
     id: u64,
     keys: Vec<String>,
     owns_read: bool,
@@ -102,6 +106,8 @@ impl Steel {
         let out = sent.clone();
         let clock = Arc::new(AtomicU64::new(0));
         let now = clock.clone();
+        let refuse_timer = Arc::new(AtomicU64::new(0));
+        let refusal = refuse_timer.clone();
         let mut runtime = yinz_steel::Runtime::new_with_clocks(
             move |_, _, command| {
                 let mut sent = out.lock().unwrap();
@@ -114,15 +120,16 @@ impl Steel {
                         sent.push(command);
                         Ok(Value::Null)
                     },
-                    _ if [
-                        "HttpAssets",
-                        "HttpPublish",
-                        "Subscribe",
-                        "Unsubscribe",
-                        "SetTimeout",
-                    ]
-                    .iter()
-                    .any(|name| command.get(*name).is_some()) =>
+                    _ if command.get("SetTimeout").is_some() => {
+                        let remaining = refusal.load(Ordering::SeqCst);
+                        if remaining > 0 && refusal.fetch_sub(1, Ordering::SeqCst) == 1 {
+                            anyhow::bail!("fixture timer refusal");
+                        }
+                        Ok(Value::Null)
+                    },
+                    _ if ["HttpAssets", "HttpPublish", "Subscribe", "Unsubscribe"]
+                        .iter()
+                        .any(|name| command.get(*name).is_some()) =>
                     {
                         Ok(Value::Null)
                     },
@@ -148,6 +155,7 @@ impl Steel {
             runtime,
             sent,
             clock,
+            refuse_timer,
             id: 0,
             keys: if annotations {
                 vec!["build.state".into()]
@@ -255,14 +263,12 @@ impl Steel {
     }
 }
 
-#[test]
-fn all_routes_and_methods() {
-    let mut steel = Steel::new(true);
+fn standard_routes() -> [(WebRequest, &'static str, Option<&'static str>); 27] {
     let submission = json!({"agent":agent(),"submission_id":"retry"});
     let launch_submission = json!({"agent":agent(),"submission_id":format!("{TOKEN}.retry")});
     let only_agent = json!({"agent":agent()});
     // Independent inventory from the SDK's public route table.
-    let routes = [
+    [
         (get("/api/agents", &[]), "list", None),
         (
             get("/api/history", &[("run", "r")]),
@@ -414,9 +420,13 @@ fn all_routes_and_methods() {
             "keys",
             Some("required field is missing"),
         ),
-    ];
-    assert_eq!(routes.len(), 27);
-    for (mut request, op, missing) in routes {
+    ]
+}
+
+#[test]
+fn all_routes_and_methods() {
+    let mut steel = Steel::new(true);
+    for (mut request, op, missing) in standard_routes() {
         let value = steel.accepted(&request, op);
         if matches!(op, "list" | "history") {
             assert_eq!(value["pane_annotation_keys"], json!(["build.state"]));

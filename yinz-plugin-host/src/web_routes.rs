@@ -3,16 +3,14 @@ use super::{invalid, screen_lines, Checkout, MoveDestination, Operation, WebLaun
 use serde_json::{json, Map, Value};
 use std::path::{Component, Path as FilePath};
 use uuid::{Uuid, Variant, Version};
+use yinz_builtins::web_actions::{agent_error, response, Response as WebResponse, ViewFailure};
 use yinz_process::questions::PromptSubmission;
 use yinz_types::{
     agent::{
         control::{valid_web_identity, validate_submission_id, WebTerminalInput, WEB_KEYS},
         provider::valid_kind,
     },
-    web::{
-        decode_terminal_bytes, json_has_unique_keys, WebMethod, WebRequest, WebResponse,
-        MAX_REQUEST_BODY,
-    },
+    web::{decode_terminal_bytes, json_has_unique_keys, WebMethod, WebRequest, MAX_REQUEST_BODY},
 };
 
 type Fields = Map<String, Value>;
@@ -663,53 +661,6 @@ impl Field {
             }),
             Decimal(_) | Revisions => false,
         }
-    }
-}
-
-enum ViewFailure<'a> {
-    Native(&'a str, &'a str),
-    Timeout,
-    Cancel,
-    Sdk,
-}
-
-fn agent_error(op: &str, failure: ViewFailure<'_>) -> WebResponse {
-    let (code, message) = match failure {
-        ViewFailure::Native(code, message) => (code, message),
-        ViewFailure::Timeout => ("unavailable", "Agent view timed out"),
-        ViewFailure::Cancel => ("unavailable", "Agent view was cancelled"),
-        ViewFailure::Sdk => ("failed", "Agent view failed"),
-    };
-    let status = match code {
-        "invalid" => 400,
-        "not_found" => 404,
-        "target_changed" | "launch_conflict" | "destination_closed" | "question_closed" => 409,
-        "unavailable" if op == "focus" && matches!(failure, ViewFailure::Native(..)) => 409,
-        "paused" | "unavailable" | "launch_unknown" => 503,
-        _ => 502,
-    };
-    response(status, code, Some(message))
-}
-
-fn response(status: u16, code: &str, message: Option<&str>) -> WebResponse {
-    let mut headers = vec![
-        (
-            "content-type".into(),
-            "application/json; charset=utf-8".into(),
-        ),
-        ("cache-control".into(), "no-store".into()),
-    ];
-    if status == 503 && matches!(code, "paused" | "unavailable") {
-        headers.push(("retry-after".into(), "5".into()));
-    }
-    let mut error = json!({"code":code});
-    if let Some(message) = message {
-        error["message"] = json!(message);
-    }
-    WebResponse {
-        status,
-        headers,
-        body: json!({"error":error}).to_string(),
     }
 }
 

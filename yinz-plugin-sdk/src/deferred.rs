@@ -48,6 +48,7 @@ pub struct WebResult {
 type Action = Box<dyn FnOnce(&mut Host<'_>, Input) -> Result<(), Error>>;
 enum Input {
     Wake,
+    TimerFailed(Error),
     Run(CommandResult),
     Web(WebResult),
     Pick(Result<Option<String>, String>),
@@ -61,7 +62,11 @@ enum Wait {
     Web,
     Pick,
     Permission,
-    Sleep { deadline: Instant, armed: bool },
+    Sleep {
+        deadline: Instant,
+        armed: bool,
+        report_failure: bool,
+    },
 }
 
 struct Task {
@@ -832,6 +837,35 @@ impl Host<'_> {
         duration: Duration,
         f: impl FnOnce(&mut Host<'_>) -> Result<(), Error> + 'static,
     ) -> Result<TaskId, Error> {
+        self.start_sleep(duration, false, Box::new(move |h, _| f(h)))
+    }
+
+    /// Like [`Self::sleep`], with an outcome for an accepted wait. A setup
+    /// failure returns directly and never calls `f`. A later recoverable timer
+    /// refusal calls `f` with the error under the initiating actor. Cancellation
+    /// revokes either queued outcome. Transport failure ends the exchange.
+    pub fn sleep_with_result(
+        &mut self,
+        duration: Duration,
+        f: impl FnOnce(&mut Host<'_>, Result<(), Error>) -> Result<(), Error> + 'static,
+    ) -> Result<TaskId, Error> {
+        self.start_sleep(
+            duration,
+            true,
+            Box::new(move |h, input| match input {
+                Input::Wake => f(h, Ok(())),
+                Input::TimerFailed(error) => f(h, Err(error)),
+                _ => Err(Error::local("expected timer outcome")),
+            }),
+        )
+    }
+
+    fn start_sleep(
+        &mut self,
+        duration: Duration,
+        report_failure: bool,
+        action: Action,
+    ) -> Result<TaskId, Error> {
         let deadline = self
             .tasks
             .now()
@@ -840,8 +874,11 @@ impl Host<'_> {
         let delay = seconds(duration)?;
         let id = self.tasks.reserve()?;
         let armed = self.tasks.head().is_none_or(|(head, ..)| deadline < head);
-        let wait = Wait::Sleep { deadline, armed };
-        let action: Action = Box::new(move |h, _| f(h));
+        let wait = Wait::Sleep {
+            deadline,
+            armed,
+            report_failure,
+        };
         if armed {
             self.start(id, wait, Command::SetTimeout(delay), action)
         } else {
@@ -859,24 +896,39 @@ impl Host<'_> {
         if let Some((deadline, id, false)) = self.tasks.head() {
             let actor = self.tasks.live[&id].actor.clone();
             if let Err(e) = self.arm(&actor, deadline) {
+                let recoverable = matches!(e, Error::Host(_) | Error::Reply(_));
                 let unsupported: Vec<_> = self
                     .tasks
-                    .live
+                    .deadlines
                     .iter()
-                    .filter_map(|(&id, t)| {
-                        matches!(t.wait, Wait::Sleep { armed: false, .. }).then_some(id)
+                    .copied()
+                    .filter_map(|key| match self.tasks.live[&key.1].wait {
+                        Wait::Sleep {
+                            armed: false,
+                            report_failure,
+                            ..
+                        } => Some((key, report_failure)),
+                        _ => None,
                     })
                     .collect();
-                for id in unsupported {
-                    self.tasks.revoke(id);
+                let mut unhandled = false;
+                for ((deadline, id), report_failure) in unsupported {
+                    if recoverable && report_failure {
+                        self.tasks.deadlines.remove(&(deadline, id));
+                        self.tasks.queue(id, Input::TimerFailed(e.clone()));
+                    } else {
+                        self.tasks.revoke(id);
+                        unhandled = true;
+                    }
                 }
-                return Err(e);
+                return if unhandled { Err(e) } else { Ok(()) };
             }
-            if let Some(t) = self.tasks.live.get_mut(&id) {
-                t.wait = Wait::Sleep {
-                    deadline,
-                    armed: true,
-                };
+            if let Some(Task {
+                wait: Wait::Sleep { armed, .. },
+                ..
+            }) = self.tasks.live.get_mut(&id)
+            {
+                *armed = true;
             }
         }
         Ok(())
@@ -1149,7 +1201,15 @@ impl Host<'_> {
         let mut settled = false;
         let mut independent_redraw = false;
         let mut refreshed = BTreeSet::new();
-        while let Some(id) = self.tasks.ready.pop_front() {
+        let mut reconciliation = Ok(());
+        loop {
+            let Some(id) = self.tasks.ready.pop_front() else {
+                reconciliation = reconciliation.and(self.reconcile());
+                if self.tasks.ready.is_empty() {
+                    break;
+                }
+                continue;
+            };
             self.wire.check()?;
             // Revoked IDs can trail the last permitted callback in the FIFO.
             if remaining == 0 && self.tasks.live.contains_key(&id) {
@@ -1159,7 +1219,7 @@ impl Host<'_> {
                 while let Some(id) = self.tasks.ready.pop_front() {
                     self.tasks.revoke(id);
                 }
-                break;
+                continue;
             }
             let Some(task) = self.tasks.take(id) else {
                 continue;
@@ -1216,7 +1276,7 @@ impl Host<'_> {
                 history.dirty |= !refreshed.contains(key);
             }
         }
-        if let Err(error) = self.reconcile() {
+        if let Err(error) = reconciliation {
             // Never replace a continuation's successful settling terminal
             // with a second failure while releasing its subscription.
             if self.tasks.diagnostic.is_some() {
