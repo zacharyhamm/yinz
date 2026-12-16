@@ -75,7 +75,7 @@ fn compact_tab_marker_gives_way_to_a_fitting_final_tab() {
     }
     assert_eq!(
         render_bar(&mode, &tabs, "", None, false, 19).regions,
-        [region(14..17, 2)]
+        [region(6..9, 2), region(9..12, 5)]
     );
     assert!(render_bar(&mode, &tabs, "", None, false, 0)
         .output

@@ -168,26 +168,13 @@ fn ribbon(mode: &ModeInfo, label: &str, selected: bool) -> Run {
 fn prefix(
     mode: &ModeInfo,
     hostname: &str,
-    cols: usize,
-    active_tab_width: usize,
+    mut fits: impl FnMut(usize) -> bool,
     regions: &mut Vec<Region>,
 ) -> Run {
     let palette = mode.style.colors.text_unselected;
     let dim = dimmed(mode);
     let attrs = if dim { [3] } else { [1] };
-    let hostname = literal(hostname);
-    let hostname = if hostname.is_empty() {
-        "Yinz"
-    } else {
-        &hostname
-    };
-    let mut run = paint(
-        &clip(&format!(" {hostname} "), cols),
-        Some(palette.base),
-        palette.background,
-        &attrs,
-    );
-    let cols = cols.saturating_sub(active_tab_width).max(run.width);
+    let mut run = paint(hostname, Some(palette.base), palette.background, &attrs);
     if !mode.style.hide_session_name
         && let Some(name) = &mode.session_name
     {
@@ -200,7 +187,7 @@ fn prefix(
                 .collect::<Vec<_>>()
                 .join(" ▸ ");
             let ancestor = format!("({ancestors} ▸ ");
-            if cell_width(&ancestor) + cell_width(&name) + 2 <= cols - run.width {
+            if fits(run.width + cell_width(&ancestor) + cell_width(&name) + 2) {
                 let base = (!dim).then_some(palette.base);
                 run.target(
                     paint(
@@ -217,7 +204,7 @@ fn prefix(
                 run.append(paint(&name, name_color, palette.background, &attrs));
                 run.append(paint(") ", base, palette.background, &attrs));
             }
-        } else if cell_width(&name) + 2 <= cols - run.width {
+        } else if fits(run.width + cell_width(&name) + 2) {
             run.append(paint(
                 &format!("({name})"),
                 Some(palette.base),
@@ -227,7 +214,7 @@ fn prefix(
         }
     }
     let label = format!(" {:?} ", mode.mode).to_ascii_uppercase();
-    if cell_width(&label) <= cols - run.width {
+    if fits(run.width + cell_width(&label)) {
         let color = match mode.mode {
             _ if dim => palette.base,
             InputMode::Locked => palette.emphasis_3,
@@ -335,6 +322,14 @@ fn marker_label(count: usize, left: bool) -> String {
     }
 }
 
+fn marker_width(hidden: usize, left: bool, edge_width: usize) -> usize {
+    if hidden == 0 {
+        0
+    } else {
+        cell_width(&marker_label(hidden, left)) + 2 * edge_width
+    }
+}
+
 fn visible_tabs(
     widths: &[usize],
     active: usize,
@@ -347,13 +342,7 @@ fn visible_tabs(
     }
     let full_left = widths[..active].iter().sum::<usize>();
     let full_right = total - full_left - widths[active];
-    let marker_width = |hidden, left| {
-        if hidden == 0 {
-            0
-        } else {
-            cell_width(&marker_label(hidden, left)) + 2 * edge_width
-        }
-    };
+    let marker_width = |hidden, left| marker_width(hidden, left, edge_width);
     let (mut start, mut end) = (active, active + 1);
     let (mut left, mut right) = (0, 0);
     loop {
@@ -387,6 +376,14 @@ fn visible_tabs(
             (_, Some(candidate)) => (end, right) = candidate,
             _ => return (start..end, used + before + after <= cols),
         }
+    }
+}
+
+fn tab_targets(visible: &Range<usize>, markers: bool, count: usize) -> Range<usize> {
+    if markers {
+        visible.start.saturating_sub(1)..(visible.end + 1).min(count)
+    } else {
+        visible.clone()
     }
 }
 
@@ -483,43 +480,89 @@ pub fn render_bar(
     let Some(active) = tabs.iter().position(|tab| tab.active).filter(|_| cols > 0) else {
         return BarFrame::default();
     };
+    let min_title_budget = 8;
     let edge_width = cell_width(edge(mode));
     let tile_padding = 2 + 2 * edge_width;
     let title = tab_title(mode, &tabs[active]);
     let name_width = clusters(&title).next().map_or(1, |(first, _)| {
         cell_width(first) + usize::from(first.len() < title.len())
     });
+    let active_width = tile_padding + name_width;
+    let hostname = literal(hostname);
+    let hostname = if hostname.is_empty() {
+        "Yinz"
+    } else {
+        &hostname
+    };
+    let hostname = format!(" {hostname} ");
+    let host_width = cell_width(&hostname);
+    let left_marker = marker_width(active, true, edge_width);
+    let right_marker = marker_width(tabs.len() - active - 1, false, edge_width);
+    let mut reserved = active_width;
+    if host_width + active_width + left_marker + right_marker > cols {
+        // Each side can fit either its overflow marker or all its short tiles.
+        let side_width = |side: &[TabInfo], marker: usize| {
+            side.iter()
+                .map(|info| tab(mode, info, false, min_title_budget, usize::MAX).width)
+                .sum::<usize>()
+                .min(marker)
+        };
+        let with_neighbors = active_width
+            + side_width(&tabs[..active], left_marker)
+            + side_width(&tabs[active + 1..], right_marker);
+        if with_neighbors <= cols {
+            reserved = with_neighbors;
+        }
+    }
+    let host_budget = cols.checked_sub(reserved).unwrap_or(cols);
+    let hostname = clip(&hostname, host_budget);
+    let layout = |available: usize| {
+        let title_budget = available
+            .saturating_sub(tile_padding)
+            .clamp(min_title_budget, 40);
+        let tiles: Vec<_> = tabs
+            .iter()
+            .enumerate()
+            .map(|(index, info)| {
+                let limit = if index == active {
+                    available
+                } else {
+                    usize::MAX
+                };
+                tab(mode, info, index % 2 == 1, title_budget, limit)
+            })
+            .collect();
+        let (visible, markers) = if available > tile_padding && tiles[active].width <= available {
+            let widths: Vec<_> = tiles.iter().map(|tile| tile.width).collect();
+            visible_tabs(&widths, active, available, edge_width)
+        } else {
+            (active..active, false)
+        };
+        (tiles, visible, markers)
+    };
+    let (mut tiles, mut visible, mut markers) = layout(cols - cell_width(&hostname));
     let mut regions = Vec::new();
     let mut row = prefix(
         mode,
-        hostname,
-        cols,
-        tile_padding + name_width,
+        &hostname,
+        |width| {
+            let Some(available) = cols.checked_sub(width).filter(|&room| room >= active_width)
+            else {
+                return false;
+            };
+            let (next_tiles, next_visible, next_markers) = layout(available);
+            let current = tab_targets(&visible, markers, tabs.len());
+            let next = tab_targets(&next_visible, next_markers, tabs.len());
+            if next.start > current.start || next.end < current.end {
+                return false;
+            }
+            (tiles, visible, markers) = (next_tiles, next_visible, next_markers);
+            true
+        },
         &mut regions,
     );
-    let remaining = cols - row.width;
-    let title_budget = remaining.saturating_sub(tile_padding).clamp(8, 40);
-    let tiles: Vec<_> = tabs
-        .iter()
-        .enumerate()
-        .map(|(index, info)| {
-            tab(
-                mode,
-                info,
-                index % 2 == 1,
-                title_budget,
-                if index == active {
-                    remaining
-                } else {
-                    usize::MAX
-                },
-            )
-        })
-        .collect();
     let mut right = Run::default();
-    if remaining > tile_padding && tiles[active].width <= remaining {
-        let widths: Vec<_> = tiles.iter().map(|tile| tile.width).collect();
-        let (visible, markers) = visible_tabs(&widths, active, remaining, edge_width);
+    if !visible.is_empty() {
         let colors = mode.style.colors;
         let bg = colors.text_selected.emphasis_0;
         let marker = |count, left| {

@@ -721,12 +721,20 @@ fn rust_compact_bar_matches_steel_cells_and_targets() {
     mode.session_name = Some("child".into());
     mode.session_ancestry = vec!["root".into()];
     mode.host_fullscreen = Some(true);
-    let mut tabs = tabs(&["first", "main", "rightmost", "last"], 1);
+    let mut tabs = tabs(
+        &[
+            "first-tab-with-a-long-title-on-the-left",
+            "main",
+            "rightmost-tab-with-a-long-title-on-the-right",
+            "last",
+        ],
+        1,
+    );
     tabs[1].other_focused_clients = vec![ClientId::new(30), ClientId::new(48)];
     tabs[1].other_focused_client_slots = vec![yinz_types::multiplayer::ColorSlot::new(3), None];
     for arrows in [false, true] {
         mode.update_arrow_fonts(arrows);
-        for cols in [50 + usize::from(arrows) * 6, 120] {
+        for cols in [50 + usize::from(arrows) * 6, 160] {
             let state = json!({
                 "hostname": "node", "modeInfo": mode, "tabs": tabs, "toggleKey": false, "tooltipActive": false,
             });
@@ -763,7 +771,7 @@ fn rust_compact_bar_matches_steel_cells_and_targets() {
             let steel = compact_cells(&mode, arrows, 1, cols, &rendered);
             let cells = compact_cells(&mode, arrows, 1, cols, &rust.output);
             assert_eq!(cells, steel, "styled bar at {cols} columns");
-            if cols < 120 {
+            if cols < 160 {
                 assert!(compact_line(&cells[0]).contains("← +1"));
                 assert!(compact_line(&cells[0]).contains("+2 →"));
             }
@@ -902,6 +910,27 @@ fn rust_compact_narrow_tooltip_keeps_shipped_pane_action_labels() {
                         .strip_prefix("<Alt f>/<w>")
                         .is_some_and(|label| label.trim() == "- Show/hide floating panes")
                 }),
+                "{cols} columns: {lines:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_compact_narrow_tooltip_keeps_complete_shipped_tab_shortcuts() {
+    let mut mode = compact_shipped(InputMode::Tab);
+    mode.tab_groups = Some(true);
+    let tooltip = TooltipLayout::new(&mode);
+    let (rows, _) = tooltip.preferred_size();
+    for cols in 33..=35 {
+        let cells = compact_cells(&mode, true, rows, cols, &tooltip.render(rows, cols));
+        let lines: Vec<_> = cells.iter().map(|row| compact_line(row)).collect();
+        for expected in [
+            "<TAB> - Circle tab focus",
+            "<{> - Move pane to adjacent group",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.trim() == expected),
                 "{cols} columns: {lines:?}"
             );
         }
@@ -1119,36 +1148,32 @@ fn rust_compact_prefix_and_fullscreen_keep_the_active_tab_named() {
     for arrows in [false, true] {
         mode.update_arrow_fonts(arrows);
         let edge_cells = usize::from(arrows) * 2;
-        for (cols, fullscreen, end) in [
-            (24, false, 17),
-            (24, true, 17),
-            (29, true, 17),
-            (30, true, 30),
+        for (cols, fullscreen, shows_flag, start) in [
+            (24, false, false, 14),
+            (24, true, false, 14),
+            (29, true, false, 14),
+            (30, true, true, 6),
         ] {
             let cols = cols + edge_cells;
             tabs[0].is_fullscreen_active = fullscreen;
             let frame = render_bar(&mode, &tabs, "", None, false, cols);
             let cells = compact_cells(&mode, !arrows, 1, cols, &frame.output);
+            let end = start + 3 + edge_cells + if shows_flag { " (FULLSCREEN)".len() } else { 0 };
             assert_eq!(
                 frame.regions[0],
                 Region {
-                    columns: 14..end + edge_cells,
+                    columns: start..end,
                     target: Target::Tab(tabs[0].position),
                 }
             );
             assert_eq!(
-                compact_cell(&cells[0], 15 + usize::from(arrows)).text(),
+                compact_cell(&cells[0], start + 1 + usize::from(arrows)).text(),
                 "a"
             );
-            assert_eq!(
-                compact_line(&cells[0]).contains("(FULLSCREEN)"),
-                fullscreen && end == 30
-            );
-            if end == 17 {
-                let neighbor = &frame.regions[1];
-                assert_eq!(neighbor.target, Target::Tab(tabs[1].position));
-                assert_eq!(neighbor.columns, 17 + edge_cells..20 + 2 * edge_cells);
-            }
+            assert_eq!(compact_line(&cells[0]).contains("(FULLSCREEN)"), shows_flag);
+            let neighbor = &frame.regions[1];
+            assert_eq!(neighbor.target, Target::Tab(tabs[1].position));
+            assert_eq!(neighbor.columns, end..end + 3 + edge_cells);
         }
     }
 
@@ -1166,10 +1191,10 @@ fn rust_compact_prefix_and_fullscreen_keep_the_active_tab_named() {
             "a"
         );
         let line = compact_line(&cells[0]);
-        assert_eq!(line.contains("(dedicated-build-worker)"), cols >= 37);
+        assert_eq!(line.contains("(dedicated-build-worker)"), cols >= 40);
         assert_eq!(
             line.contains("NORMAL"),
-            (21..37).contains(&cols) || cols >= 45
+            (24..40).contains(&cols) || cols >= 48
         );
     }
     tabs[0].name = "界x".into();
@@ -1177,4 +1202,45 @@ fn rust_compact_prefix_and_fullscreen_keep_the_active_tab_named() {
     let cells = compact_cells(&mode, true, 1, 37, &frame.output);
     assert_eq!(frame.regions[0].columns, 18..23);
     assert_eq!(compact_cell(&cells[0], 19).text(), "界");
+}
+
+#[test]
+fn rust_compact_tab_targets_survive_hostname_and_mode_label_resize() {
+    let mut mode = ModeInfo::default();
+    mode.update_arrow_fonts(false);
+    mode.style.hide_session_name = true;
+    for (host, neighbor, expected_next, widths) in [
+        ("build-worker-01-replica-west", "b", " b ", 25..=34),
+        ("buildbox", "b", " b ", 20..=24),
+        ("buildbox", "a-long-neighbor-name", " +1 → ", 20..=26),
+    ] {
+        let tabs = tabs(&["a", neighbor], 0);
+        for cols in widths {
+            let frame = render_bar(&mode, &tabs, host, None, false, cols);
+            let cells = compact_cells(&mode, true, 1, cols, &frame.output);
+            let [active, next] = frame.regions.as_slice() else {
+                panic!("{host} at {cols} columns: {:?}", frame.regions);
+            };
+            assert_eq!(active.target, Target::Tab(tabs[0].position));
+            assert_eq!(next.target, Target::Tab(tabs[1].position));
+            assert_eq!(active.columns.end, next.columns.start);
+            assert_eq!(
+                compact_cell(&cells[0], active.columns.start + 1).text(),
+                "a"
+            );
+            let next_text: String = next
+                .columns
+                .clone()
+                .map(|col| compact_cell(&cells[0], col).text())
+                .collect();
+            assert_eq!(next_text, expected_next);
+            if host.starts_with("build-worker") {
+                assert_eq!(active.columns.start, cols - 6);
+                assert_eq!(
+                    compact_cell(&cells[0], active.columns.start - 1).text(),
+                    "…"
+                );
+            }
+        }
+    }
 }

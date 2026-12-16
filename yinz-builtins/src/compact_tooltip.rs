@@ -605,31 +605,35 @@ impl TooltipLayout {
             Content::Table(entries) => {
                 let entries = &entries[..entries.len().min(if rows == 1 { 1 } else { rows - 1 })];
                 let (key_width, label_width) = table_widths(entries);
-                let shortest_key = entries
-                    .iter()
-                    .map(|(key, _)| cell_width(&key.shortest))
-                    .min()
-                    .unwrap_or(key_width);
-                let key_budget = cols.saturating_sub(label_width + 1).max(shortest_key);
-                let key_width = key_width.min(key_budget).min(cols);
-                let label_width = label_width.min(cols.saturating_sub(key_width + 1));
-                let header = if label_width == 0 {
-                    vec![" "]
-                } else {
-                    vec![" ", " "]
-                };
+                let aligned = key_width + 1 + label_width <= cols;
                 let mut table = Table::new();
                 if rows > 1 {
-                    table = table.add_row(header);
+                    table = table.add_row(if aligned { vec![" ", " "] } else { vec![" "] });
                 }
+                let mut width = 0;
                 for (key, label) in entries {
-                    let mut cells = vec![Text::new(key.fit(key_width)).color_all(3)];
-                    if label_width > 0 {
-                        cells.push(Text::new(clip(label, label_width)));
+                    if aligned {
+                        table = table.add_styled_row(vec![
+                            Text::new(key.display()).color_all(3),
+                            Text::new(label),
+                        ]);
+                        width = key_width + 1 + label_width;
+                    } else {
+                        // Let each row spend its remaining cells on complete bindings.
+                        let label = clip(label, cols.saturating_sub(cell_width(&key.shortest) + 1));
+                        let key =
+                            key.fit(cols - cell_width(&label) - usize::from(!label.is_empty()));
+                        let key_chars = key.chars().count();
+                        let row = if label.is_empty() {
+                            key
+                        } else {
+                            format!("{key} {label}")
+                        };
+                        width = width.max(cell_width(&row));
+                        table =
+                            table.add_styled_row(vec![Text::new(row).color_range(3, ..key_chars)]);
                     }
-                    table = table.add_styled_row(cells);
                 }
-                let width = key_width + label_width + usize::from(label_width > 0);
                 positioned_table(
                     &table,
                     width,
