@@ -649,6 +649,8 @@ function present(
     lines.push(
       bootstrap
         ? "The foreground guarded merge reruns the approved checks on the exact rebased candidate under the recorded CI waiver."
+        : state.approval?.focusedChecks
+        ? `The focused gate reruns the approved checks after rebase. Approval request: ${state.approval.request}`
         : "The full CI gate runs during authorized integration unless the user explicitly waives it.",
     );
   }
@@ -1777,6 +1779,8 @@ async function drive(
           "integrate",
           pin
             ? "Merge authorization is recorded; start explicit pinned integration with the recorded scoped waiver"
+            : state.approval?.focusedChecks
+            ? "Merge authorization is recorded; integration will rerun the approved focused checks after rebase"
             : "Merge authorization is recorded; run merge with the required CI gate (a waiver requires its own explicit user request)",
         );
       } else if (state.phase === "merged") {

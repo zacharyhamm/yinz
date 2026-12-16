@@ -205,7 +205,7 @@ def command(args, cwd, *, check=True, capture=True, reap_group=False, timeout=No
     return process.returncode, (stdout or "").strip(), (stderr or "").strip()
 
 
-def copy_output(source, log):
+def copy_output(source, log, log_errors):
     """Copy a command's output to the log and to our stderr until end of file.
 
     The log is the durable record, so a closed or broken stderr stops only the
@@ -217,19 +217,22 @@ def copy_output(source, log):
             try:
                 log.write(chunk)
                 log.flush()
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as error:
+                if not log_errors:
+                    log_errors.append(error)
             if stream is not None:
                 try:
                     stream.write(chunk)
                     stream.flush()
                 except (OSError, ValueError):
                     stream = None
+    except (OSError, ValueError) as error:
+        log_errors.append(error)
     finally:
         source.close()
 
 
-def run_logged(args, cwd, log):
+def run_logged(args, cwd, log, *, timeout=None, require_complete_log=False):
     """Run a command, streaming its combined output to stderr and to log.
 
     Returns the exit code. Cancellation stops the command's process group and
@@ -247,8 +250,10 @@ def run_logged(args, cwd, log):
             pass_fds=tuple(_lock_fds),
             env=child_environment(),
         )
-        pump = threading.Thread(target=copy_output, args=(process.stdout, file), daemon=True)
+        log_errors = []
+        pump = threading.Thread(target=copy_output, args=(process.stdout, file, log_errors), daemon=True)
         pump.start()
+        deadline = None if timeout is None else time.monotonic() + timeout
         try:
             while True:
                 check_cancelled()
@@ -256,7 +261,8 @@ def run_logged(args, cwd, log):
                     process.wait(timeout=0.1)
                     break
                 except subprocess.TimeoutExpired:
-                    continue
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(args, timeout)
         except BaseException:
             stop_process(process, drained=True)
             raise
@@ -267,9 +273,16 @@ def run_logged(args, cwd, log):
             except ProcessLookupError:
                 pass
             pump.join(timeout=10)
-            if pump.is_alive():
+            if pump.is_alive() and not require_complete_log:
                 print(f"Output of {' '.join(args)} is still held open; the log may be incomplete",
                       file=sys.stderr, flush=True)
+        if require_complete_log:
+            check_cancelled()
+            if pump.is_alive():
+                raise LifecycleError("Timed out draining the focused check log")
+            if log_errors:
+                raise LifecycleError(f"Cannot retain the focused check log: {log_errors[0]}")
+            os.fsync(file.fileno())
     return process.returncode
 
 
@@ -1064,6 +1077,36 @@ def is_text_list(value):
     return isinstance(value, list) and all(isinstance(entry, str) for entry in value)
 
 
+def valid_argv(argv):
+    return (
+        is_text_list(argv) and bool(argv) and bool(argv[0].strip())
+        and all("\x00" not in arg for arg in argv)
+    )
+
+
+def focused_spec(gate):
+    if not isinstance(gate, dict):
+        raise LifecycleError("Invalid focused merge gate")
+    request = text_field(gate, "request")
+    verification = text_field(gate, "verificationId")
+    try:
+        if str(uuid.UUID(verification)) != verification:
+            raise ValueError("must use canonical lowercase UUID spelling")
+    except ValueError as error:
+        raise LifecycleError(f"Invalid focused verificationId: {error}") from error
+    checks = gate.get("checks")
+    if not isinstance(checks, list) or not checks or any(
+        not isinstance(check, dict) or set(check) != {"id", "command", "covers"}
+        or not isinstance(check["id"], str) or not check["id"].strip()
+        or not valid_argv(check["command"])
+        or not is_text_list(check["covers"]) or not check["covers"]
+        or any(not step.strip() for step in check["covers"])
+        for check in checks
+    ):
+        raise LifecycleError("Focused merge requires ordered approved check specs")
+    return {"request": request, "verificationId": verification, "checks": checks}
+
+
 def validate_ci_details(ci):
     """Type-check the optional merge-gate details; older receipts omit them."""
     if not isinstance(ci, dict):
@@ -1098,12 +1141,36 @@ def validate_receipt(receipt):
     for entry in history:
         if "ci" in entry:
             validate_ci_details(entry["ci"])
-    if receipt["status"] in ("verified", "merged"):
-        ci = receipt.get("ci", {})
-        if not isinstance(ci, dict) or ci.get("command") != CI_COMMAND or ci.get("status") not in ("passed", "skipped"):
+    ci = receipt.get("ci", {})
+    passed = receipt["status"] in ("verified", "merged")
+    if ci.get("mode") == "focused":
+        spec = focused_spec(ci)
+        outcomes = ci.get("outcomes")
+        if not isinstance(outcomes, list) or len(outcomes) > len(spec["checks"]):
+            raise LifecycleError("Invalid focused check outcomes")
+        for outcome in outcomes:
+            if not isinstance(outcome, dict) or "exitCode" not in outcome or (
+                outcome["exitCode"] is not None and type(outcome["exitCode"]) is not int
+            ):
+                raise LifecycleError("Invalid focused check exit code")
+            text_field(outcome, "log")
+            if "failure" in outcome:
+                text_field(outcome, "failure")
+        if passed and (
+            ci.get("status") != "passed" or len(outcomes) != len(spec["checks"])
+            or any(outcome["exitCode"] != 0 or "failure" in outcome for outcome in outcomes)
+            or receipt.get("bootstrapPin") is not None
+            or (receipt["status"] == "merged" and receipt.get("mergedCommit") != receipt.get("rebasedCommit"))
+        ):
+            raise LifecycleError("Merge receipt has no complete focused check pass at the candidate")
+        if not passed and ci.get("status") not in ("not_run", "failed"):
+            raise LifecycleError("Invalid failed focused merge result")
+    elif passed:
+        if ci.get("command") != CI_COMMAND or ci.get("status") not in ("passed", "skipped"):
             raise LifecycleError("Merge receipt has no valid CI result")
         if ci["status"] == "skipped" and (not isinstance(ci.get("request"), str) or not ci["request"].strip()):
             raise LifecycleError("Merge receipt skips CI without an explicit request")
+    if passed:
         for field in ("baseCommit", "originalCommit", "rebasedCommit"):
             if not isinstance(receipt.get(field), str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", receipt[field]):
                 raise LifecycleError(f"Invalid commit in merge receipt: {field}")
@@ -1163,6 +1230,38 @@ def finish_merge(request, repo, worktree, path, receipt):
     return receipt
 
 
+def run_focused_gate(worktree, path, receipt):
+    ci = receipt["ci"]
+    ci["status"] = "running"
+    for index, check in enumerate(ci["checks"], 1):
+        check_verified_worktree(worktree, receipt)
+        isolated_target(worktree)
+        log = attempt_log(path).with_name(f"focused-check-{index}.log")
+        argv = check["command"]
+        description = f"Focused check {check['id']} at {receipt['rebasedCommit']}: {shlex.join(argv)}"
+        outcome = {"exitCode": None, "log": str(log)}
+        ci["outcomes"].append(outcome)
+        try:
+            print(f"$ {description}", file=sys.stderr, flush=True)
+            outcome["exitCode"] = run_logged(
+                argv, worktree, log, timeout=CHECK_TIMEOUT_SECONDS, require_complete_log=True,
+            )
+            if outcome["exitCode"] != 0:
+                raise LifecycleError(f"exit {outcome['exitCode']}")
+            check_verified_worktree(worktree, receipt)
+            isolated_target(worktree)
+        except BaseException as error:
+            outcome["failure"] = str(error) or type(error).__name__
+            summary = f"{description} failed: {outcome['failure']}"
+            ci.update(summary=summary, exitCode=outcome["exitCode"], log=str(log))
+            if isinstance(error, Cancelled):
+                raise
+            if isinstance(error, (LifecycleError, OSError, subprocess.TimeoutExpired)):
+                raise LifecycleError(f"{summary}; log: {log}") from error
+            raise
+    ci["status"] = "passed"
+
+
 def integrate(request):
     repo, common = canonical_repo(text_field(request, "repoPath"))
     branch = text_field(request, "expectedBranch")
@@ -1173,6 +1272,9 @@ def integrate(request):
     skip = request.get("skipCiRequest")
     if skip is not None and (not isinstance(skip, str) or not skip.strip()):
         raise LifecycleError("skipCiRequest must contain the explicit user request")
+    focused = focused_spec(request["focusedGate"]) if "focusedGate" in request else None
+    if focused and skip:
+        raise LifecycleError("A focused merge cannot use a CI waiver")
     with merge_lock(common) as directory:
         require_unfenced(directory, request)
         path = attempt_path(directory, request)
@@ -1190,7 +1292,11 @@ def integrate(request):
             }
             if any(previous.get(key) != value for key, value in identity.items()):
                 raise LifecycleError("Merge attempt belongs to different issue, worktree, or commit")
-            if previous.get("ci", {}).get("request") != skip:
+            previous_ci = previous.get("ci", {})
+            if previous_ci.get("mode") == "focused":
+                if focused_spec(previous_ci) != focused:
+                    raise LifecycleError("Focused verification changed for this merge attempt")
+            elif focused or previous_ci.get("request") != skip:
                 raise LifecycleError("The explicit CI skip request changed for this merge attempt")
             if previous["status"] == "merged":
                 return previous
@@ -1212,6 +1318,8 @@ def integrate(request):
         }
         if skip:
             result["ci"]["request"] = skip
+        if focused:
+            result["ci"] = {"mode": "focused", "status": "not_run", **focused, "outcomes": []}
         history = previous_attempts(path.parent, result["issueKey"], request["attemptId"])
         if history:
             result["previousAttempts"] = history
@@ -1228,7 +1336,9 @@ def integrate(request):
                 raise LifecycleError("The issue branch has no changes beyond local main")
             clean(worktree)
             isolated_target(worktree)
-            if not skip:
+            if focused:
+                run_focused_gate(worktree, path, result)
+            elif not skip:
                 log = attempt_log(path)
                 result["ci"].update(status="running", log=str(log))
                 code = None
@@ -1244,6 +1354,9 @@ def integrate(request):
             # Only preserve reusable verification for the commit and clean
             # worktree that were checked, including changes made by CI itself.
             check_verified_worktree(worktree, result)
+            if focused:
+                check_cancelled()
+                validate_receipt({**result, "status": "verified"})
             result["status"] = "verified"
             save_receipt(path, result)
             return finish_merge(request, repo, worktree, path, result)
@@ -1251,7 +1364,9 @@ def integrate(request):
             # A verified receipt is the write-ahead record for an interrupted
             # merge. Keep it so receipt reconciliation can determine the result.
             if result.get("status") not in ("verified", "merged"):
-                if result["ci"]["status"] == "running":
+                if result["ci"]["status"] == "running" or (
+                    focused and result["ci"]["status"] == "passed"
+                ):
                     result["ci"]["status"] = "failed"
                 # The lifecycle rejects an empty failure, which would drop this evidence.
                 result.update(status="failed", failure=str(error) or type(error).__name__)
@@ -1288,11 +1403,7 @@ def run_check(request):
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected):
         raise LifecycleError("expectedHead must be a full commit hash")
     argv = request.get("argv")
-    if (
-        not isinstance(argv, list) or not argv
-        or any(not isinstance(value, str) or "\x00" in value for value in argv)
-        or not argv[0].strip()
-    ):
+    if not valid_argv(argv):
         raise LifecycleError("argv must be a nonempty list of strings without NUL")
     timeout = request.get("timeoutSeconds", CHECK_TIMEOUT_SECONDS)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:

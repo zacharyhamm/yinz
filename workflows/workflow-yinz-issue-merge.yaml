@@ -1,6 +1,6 @@
 id: 4c56fcc7-8291-4671-9783-c54a3348ca30
 name: yinz-issue-merge
-description: Serialize local rebase, full CI and fast-forward through the shared merge coordinator.
+description: Serialize local rebase, the selected merge gate and fast-forward through the shared merge coordinator.
 tags: {}
 inputs:
   type: object

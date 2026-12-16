@@ -137,7 +137,7 @@ repair IDs and commits from that exact handoff and rejects it once stale.
 | `address_review_findings` | Present the current reviews' blocking findings (code only before UX review runs) and any follow-ups, and ask which to address. Record the actual direction with `decide-review --handoff <id> --request '<direction>'` plus `--repair`/`--ignore <role/id>` per finding (or `--ignore-remaining`); drive continues and selected repairs go straight to a repair worker. Never select or ignore findings on the user's behalf; only the user's own standing instruction enables `drive --auto-repair`. |
 | `approve_review_fixes` | Legacy only (saved before repair planning was retired). Run `drive`, which dispatches the repair worker without the approval; or, with explicit approval, `approve-review-fixes --handoff <id> --request '<approval>'` keeps the saved plan as guidance. |
 | `authorize_merge` | Show change, technical review, UX assessment/findings and verification; `ready --handoff <id> --request '<merge authorization>'` records explicit merge authorization, including an existing explicit request and acceptance of remaining findings for this commit. Plan approval does not authorize merge. The launcher then runs merge; add `--skip-ci-request` only for the user's explicit waiver. |
-| `integrate` | The launcher runs merge after `ready`/`drive` unless `--no-merge`; other chained commands stop here, so run `merge` (in the background). An existing attempt is never re-run automatically: inspect it, then run `merge` explicitly. Merge serializes rebase onto current local `main`, full `cargo x ci check` and local fast-forward merge in the control checkout. |
+| `integrate` | The launcher runs merge after `ready`/`drive` unless `--no-merge`; other chained commands stop here, so run `merge` (in the background). An existing attempt is never re-run automatically: inspect it, then run `merge` explicitly. Merge serializes rebase onto current local `main`, the selected gate and local fast-forward merge in the control checkout. |
 | `summarize` | Returned only after an explicit rollback of the outcome. `summarize {outcomeMet: true, summary}` records the corrected outcome; if it is unmet, keep Agenda open and explain remaining work. It first files each listed follow-up as its own Agenda item (never editing the issue's note); a failed add is retryable. |
 | `authorize_closeout` | Legacy offer. Run `closeout` from the requesting pane when the user asks for cleanup. |
 | `resume_closeout` | Run `resume-closeout` to finish the saved Git and requesting-pane operation. See [close-out recovery](references/recovery.md#close-out-failures). |
@@ -259,10 +259,13 @@ runs a rebase-conflict probe against local `main`, the configured baseline check
 then the approved issue checks and completed repairs' checks at the exact commit outside the merge
 lock, recording exit codes/durations/logs; reviewer checks are advisory. `ready`
 needs passing exact-commit verification. Failed verification is not
-automatically rerun. Full merge CI can be skipped only for the user's
-explicit waiver for that merge, recorded with scope in `skipCiRequest`; previous
-checks, time pressure and agent judgment do not suffice. The shared repository
-lock covers rebase/checks/merge; per-issue locks do not replace it, nor is it FIFO.
+automatically rerun. When the user explicitly chooses focused checks at the
+current plan approval handoff, supply `{"focusedChecks": true}` with
+`--input-file` and record the approval and rationale with `--request`. This
+omits baselines and reruns the same approved checks after rebase. It still
+requires separate `ready` authorization. Otherwise the gate is full merge CI,
+with any explicit waiver recorded in `skipCiRequest`. The shared repository lock
+covers rebase, checks and fast-forward.
 
 Legacy scoped bootstrap landings use the controller-only [procedure](../../../docs/ISSUE_LIFECYCLE.md#legacy-scoped-merge-bootstrap), including the literal scoped waiver, separate merge sign-off, pinned foreground dispatch, and manual inspection of the rebased candidate. Retain the guarded worktree and its evidence for controller inspection.
 

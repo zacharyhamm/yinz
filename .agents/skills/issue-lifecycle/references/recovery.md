@@ -344,9 +344,9 @@ finish; never remove another process's lock or move `main` manually while it
 runs. Per-issue locking does not replace the shared integration boundary.
 
 On merge-gate failure, show the attempt summary, failed phases/tests and log path
-from launcher output or the blocked handoff. Read
-`<git-common-dir>/yinz-lifecycle/merges/<attemptId>/ci-check.log` and investigate
-the cause. `repair` attaches the recorded summary and log to `lastFailure` for the
+from launcher output or the blocked handoff. Read the reported log
+(`ci-check.log` for full CI, or `focused-check-<n>.log` for a focused check) and
+investigate the cause. `repair` attaches the recorded summary and log to `lastFailure` for the
 next implementation worker; a reason adds only what the log lacks. A test that
 also failed in earlier attempts is named as recurring in the summary; a flake is
 a defect. Fix the cause in this branch and obtain current review/verification
@@ -362,9 +362,9 @@ refresh review evidence before integration. Never silently abort rebase,
 reset/discard changes, delete branches or force a merge to make a retry appear
 clean. Failed worktrees stay available for diagnosis.
 
-The full merge gate still applies after repair. Only the user's explicit waiver
-for that merge, recorded with its scope in `skipCiRequest`, permits skipping it;
-earlier checks, time pressure or agent judgment do not. Skipped is never passed.
+The plan's selected gate still applies after repair. A full CI waiver requires
+the user's explicit request for that merge, recorded with its scope in
+`skipCiRequest`.
 
 ## Close-out failures
 

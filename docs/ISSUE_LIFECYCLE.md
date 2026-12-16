@@ -874,7 +874,7 @@ decisions, `drive` (or explicit `verify`) runs, outside the repository merge loc
    `clean`, `conflicts` with the first conflicting commit's paths, or
    `unavailable` with a reason, for example when the branch contains a merge
    commit;
-2. the configured baseline checks, in order (see
+2. the configured baseline checks, in order, for the default gate (see
    [worker defaults](#worker-defaults-and-issue-overrides));
 3. the approved plan's checks, then completed repairs' checks, in order.
 
@@ -885,7 +885,7 @@ passes only when every baseline and plan check passes and the probe found no
 conflicts. An unavailable probe is not a failure: the merge gate rebases under
 its lock and stays authoritative, since `main` can move after the probe.
 
-Baseline checks run at the un-rebased reviewed commit, while the merge gate runs
+Baseline checks run at the un-rebased reviewed commit. Full merge CI runs
 the same phases after rebasing. A baseline failure can therefore come from the
 branch's older base, for example a new stable Clippy lint already fixed on
 `main`. It still fails verification; drive's blocked reason says that the cause
@@ -935,12 +935,20 @@ them. Each worktree has its own real `target/`: no `CARGO_TARGET_DIR`, changed
 or copying mutable build artifacts/binaries/metadata between worktrees. The
 worktree's own binary is built before tests that use it.
 
-The merge gate is `cargo x ci check` after rebase onto current local `main`:
+The default merge gate is `cargo x ci check` after rebase onto current local `main`:
 format checking, lint, tests and integration tests. Docker suites are separate;
 relevant remote tests accompany changed remote behavior. Only an explicit user
 request for that merge permits `skipCiRequest`, recording request and scope.
 Prior passes, a small diff, expensive builds, time pressure and agent judgment
 are not waivers. Skipped CI is recorded as skipped, never passed.
+
+To opt in to focused checks for an issue, pass `{"focusedChecks": true}` with
+`approve --handoff <id> --request '<user approval and rationale>' --input-file <file>`.
+Verification runs the approved ordered checks, including completed repair checks,
+at the reviewed commit and omits configured baselines. The separate `ready`
+decision still authorizes that commit. Integration reruns the same checks after
+rebase under the shared merge lock and fast-forwards only if they pass. The
+focused gate cannot be combined with a CI waiver or the pinned bootstrap.
 
 ### Merge-gate evidence
 
@@ -950,6 +958,10 @@ Each attempt retains evidence in the shared Git directory:
 | --- | --- |
 | `yinz-lifecycle/merges/<attemptId>.json` | Receipt with status, commits, CI result and failure. |
 | `yinz-lifecycle/merges/<attemptId>/ci-check.log` | Complete CI stdout/stderr, surviving terminal and Swamp output. |
+| `yinz-lifecycle/merges/<attemptId>/focused-check-<n>.log` | Output of the nth approved check at the receipt's rebased commit. |
+
+Focused receipts record the approval request, reviewed verification ID, ordered
+commands and outcomes with their exit codes and log paths.
 
 Output streams to the terminal and Swamp `merge-log-<attemptId>`. CI emits
 `>> ci phase <name>: passed|failed`. Receipt `ci` records `log`, `exitCode`, only
@@ -1215,9 +1227,9 @@ serializes methods per issue. `yinz-issue-merge` uses the shared
 additional OS lock protects the common Git repository. These are distinct from
 per-issue locking.
 
-The repository lock spans rebase, full CI and fast-forward merge. A second issue
-waits, then rebases against `main` as it exists on acquisition. Waiting is not
-FIFO. Independent Git commands do not participate; manual `main` movement during
+The repository lock spans rebase, the selected gate and fast-forward merge.
+A second issue waits, then rebases against `main` as it exists on acquisition.
+Waiting is not FIFO. Independent Git commands do not participate; manual `main` movement during
 integration would bypass protection.
 
 The lifecycle advances local `main` only. Fetch, push, PR creation, remote merge,

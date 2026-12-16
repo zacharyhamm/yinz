@@ -227,19 +227,20 @@ const PlanDeferralInputSchema = z.object({
 const ApprovalInputSchema = z.object({
   planVersion: z.number().int().positive(),
   request: UserRequestSchema,
+  focusedChecks: z.literal(true).optional(),
   deferFindings: PlanDeferralInputSchema.optional(),
 }).strict();
-const ApprovalSchema = z.object({
-  planVersion: z.number().int().positive(),
-  request: UserRequestSchema,
-  // The deferred findings as they stood at approval. They remain unresolved:
-  // implementation reviewers revisit them against the committed change.
-  deferredFindings: z.object({
-    handoffId: z.uuid(),
-    reviewFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
-    findings: FindingsSchema.refine((findings) => findings.length > 0),
-  }).strict().optional(),
-}).strict();
+const ApprovalSchema = ApprovalInputSchema.omit({ deferFindings: true }).extend(
+  {
+    // The deferred findings as they stood at approval. They remain unresolved:
+    // implementation reviewers revisit them against the committed change.
+    deferredFindings: z.object({
+      handoffId: z.uuid(),
+      reviewFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+      findings: FindingsSchema.refine((findings) => findings.length > 0),
+    }).strict().optional(),
+  },
+).strict();
 const ImplementationSchema = z.object({
   worktree: Text,
   branch: Text,
@@ -438,6 +439,7 @@ export const VerificationSchema = z.object({
   baseline: z.array(BaselineResultSchema).min(1).optional(),
   rebaseProbe: RebaseProbeSchema.optional(),
   bootstrap: ScopedVerification.optional(),
+  focusedChecks: z.literal(true).optional(),
 }).strict();
 export type Verification = z.infer<typeof VerificationSchema>;
 type RunRecord = Pick<
@@ -575,6 +577,7 @@ export const AttemptSchema = z.object({
   originalHead: Commit,
   skipCiRequest: Text.optional(),
   bootstrapPin: BootstrapPin.optional(),
+  focusedVerificationId: z.uuid().optional(),
   startedAt: z.iso.datetime(),
 }).strict();
 /** One failed merge attempt, kept as a fact across repair, rollback and later merges. */
@@ -582,6 +585,7 @@ export const MergeFailureSchema = z.object({
   attemptId: z.uuid(),
   at: z.iso.datetime(),
   originalCommit: Commit,
+  rebasedCommit: Commit.optional(),
   summary: Text,
   failure: Text,
   ciStatus: Text,
@@ -602,6 +606,30 @@ export const PreviousAttemptSchema = z.object({
   summary: Text,
   log: Text.optional(),
 }).strict();
+export const FocusedGateFields = {
+  mode: z.literal("focused"),
+  request: UserRequestSchema,
+  verificationId: z.uuid(),
+  checks: z.array(CheckSchema).min(1),
+  outcomes: z.array(
+    z.object({
+      exitCode: z.number().int().nullable(),
+      log: Text,
+      failure: Text.optional(),
+    }).strict(),
+  ),
+};
+export const PassedFocusedGateSchema = z.object({
+  ...FocusedGateFields,
+  status: z.literal("passed"),
+}).strict().refine(
+  (gate) =>
+    gate.outcomes.length === gate.checks.length &&
+    gate.outcomes.every((outcome) =>
+      outcome.exitCode === 0 && !outcome.failure
+    ),
+  "A focused pass requires a successful logged outcome for every approved check",
+);
 export const ReceiptSchema = z.object({
   attemptId: z.uuid(),
   originalCommit: Commit,
@@ -611,6 +639,7 @@ export const ReceiptSchema = z.object({
   worktree: Text,
   branch: Text,
   ciStatus: z.enum(["passed", "skipped"]),
+  focusedGate: PassedFocusedGateSchema.optional(),
   skipCiRequest: Text.optional(),
   mergedAt: z.iso.datetime(),
   bootstrapPin: BootstrapPin.optional(),
@@ -1830,6 +1859,44 @@ export function verificationPlan(state: LifecycleState): Plan {
   };
 }
 
+function checkSpecs(checks: Check[]): Check[] {
+  return checks.map(({ id, command, covers }) => ({ id, command, covers }));
+}
+
+/** Use the exact effective list that passed verification before ready. */
+export function focusedMergeInput(
+  state: LifecycleState,
+  attempt: z.infer<typeof AttemptSchema>,
+) {
+  if (!state.approval?.focusedChecks && !attempt.focusedVerificationId) {
+    return undefined;
+  }
+  const verification = state.verification;
+  const approved = verificationPlan(state).checks;
+  if (
+    !state.approval?.focusedChecks || attempt.skipCiRequest ||
+    attempt.bootstrapPin || !verification?.focusedChecks ||
+    verification.bootstrap || verification.baseline ||
+    verification.status !== "passed" ||
+    verification.id !== attempt.focusedVerificationId ||
+    verification.commit !== attempt.originalHead ||
+    verification.branch !== state.implementation?.branch ||
+    verification.planVersion !== state.approval.planVersion ||
+    !approved?.length ||
+    JSON.stringify(checkSpecs(verification.checks)) !==
+      JSON.stringify(checkSpecs(approved))
+  ) {
+    throw new Error(
+      "A focused merge requires the matching approved verification and cannot use a CI waiver",
+    );
+  }
+  return {
+    request: state.approval.request,
+    verificationId: verification.id,
+    checks: checkSpecs(verification.checks),
+  };
+}
+
 /** Repair checks augment the legacy reviewer gate rather than discarding failures. */
 export function implementationMergeGate(
   state: LifecycleState,
@@ -1841,7 +1908,8 @@ export function implementationMergeGate(
   // State transitions can read the recorded result. Live drive requires a result
   // from its own dispatch, including an absent pin for ordinary verification.
   const verification =
-    !dispatch || state.verification?.bootstrap?.pin === dispatch.pin
+    state.verification?.focusedChecks === state.approval?.focusedChecks &&
+      (!dispatch || state.verification?.bootstrap?.pin === dispatch.pin)
       ? state.verification
       : undefined;
   const original = mergeGate(
@@ -2129,7 +2197,10 @@ export function transition(
     case "approve": {
       requirePhase(state, ["planning"]);
       const approval = ActionSchemas.approve.parse(args);
-      requirePlan(state, approval.planVersion);
+      const plan = requirePlan(state, approval.planVersion);
+      if (approval.focusedChecks && !plan.checks?.length) {
+        throw new Error("Focused approval requires structured plan checks");
+      }
       if (
         !state.planReview ||
         state.planReview.planVersion !== approval.planVersion
@@ -2375,6 +2446,15 @@ export function transition(
       const { verification } = ActionSchemas.verify.parse(args);
       requirePlan(state, verification.planVersion);
       const plan = verificationPlan(state);
+      if (
+        verification.focusedChecks !== state.approval?.focusedChecks ||
+        (verification.focusedChecks &&
+          (verification.bootstrap || verification.baseline))
+      ) {
+        throw new Error(
+          "Verification must use the gate selected in plan approval",
+        );
+      }
       requireReviewAcceptance(state);
       requireCurrentReviews(state, verification.commit);
       if (!plan.checks) {
@@ -2400,13 +2480,8 @@ export function transition(
         );
       }
       if (
-        verification.checks.length !== plan.checks.length ||
-        verification.checks.some((result, index) => {
-          const check = plan.checks![index];
-          return result.id !== check.id ||
-            JSON.stringify(result.command) !== JSON.stringify(check.command) ||
-            JSON.stringify(result.covers) !== JSON.stringify(check.covers);
-        })
+        JSON.stringify(checkSpecs(verification.checks)) !==
+          JSON.stringify(checkSpecs(plan.checks))
       ) {
         throw new Error(
           "Verification must run every plan check exactly as approved, in order",
@@ -2511,6 +2586,7 @@ export function transition(
       }
       requireCurrentReviews(state, attempt.originalHead);
       requireReviewAcceptance(state);
+      focusedMergeInput(state, attempt);
       state.attempt = attempt;
       delete state.lastFailure;
       break;
@@ -2556,6 +2632,19 @@ export function transition(
       }
       if (receipt.mergedCommit !== receipt.rebasedCommit) {
         throw new Error("Merged commit must be the verified rebased commit");
+      }
+      const focused = focusedMergeInput(state, state.attempt);
+      const gate = receipt.focusedGate;
+      if (
+        Boolean(gate) !== Boolean(focused) ||
+        (gate && (receipt.ciStatus !== "passed" ||
+          gate.verificationId !== focused?.verificationId ||
+          gate.request !== focused.request ||
+          JSON.stringify(gate.checks) !== JSON.stringify(focused.checks)))
+      ) {
+        throw new Error(
+          "Focused merge receipt must match the attempt's approved verification",
+        );
       }
       if (
         receipt.ciStatus === "skipped" &&

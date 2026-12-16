@@ -116,7 +116,11 @@ export function nextStep(
     case "approve_review_fixes":
       return `Next: ${run} drive (dispatches the repair worker; legacy plan approval is no longer required), or ${run} approve-review-fixes --handoff ${h.id} --request '<the user approval of this repair plan>' to keep the saved plan as guidance`;
     case "authorize_merge":
-      return `Next: ${run} ready --handoff ${h.id} --request '<the explicit user merge authorization for ${h.commit}>' (merge then rebases, runs the full CI gate and fast-forwards main; add --skip-ci-request '<the explicit user waiver>' only if the user waived CI for this merge)`;
+      return `Next: ${run} ready --handoff ${h.id} --request '<the explicit user merge authorization for ${h.commit}>' ${
+        state.approval?.focusedChecks
+          ? "(merge then rebases, reruns the approved focused checks and fast-forwards main)"
+          : "(merge then rebases, runs the full CI gate and fast-forwards main; add --skip-ci-request '<the explicit user waiver>' only if the user waived CI for this merge)"
+      }`;
     case "integrate":
       return state.attempt
         ? `Next: inspect merge attempt ${state.attempt.id} (an existing attempt is never re-run automatically), then ${run} merge`

@@ -111,9 +111,13 @@ class InstalledSwampSmokeTest(unittest.TestCase):
             )
             shutil.copytree(seed, self.root / "config/swamp")
         deno_seed = self.root / "home/.swamp/deno-cache"
-        seed_cache = Path(self.env["DENO_DIR"]) / "npm/registry.npmjs.org/zod"
-        if seed_cache.is_dir():
-            shutil.copytree(seed_cache, deno_seed / "npm/registry.npmjs.org/zod")
+        cache = Path(self.env["DENO_DIR"])
+        zod = Path("npm/registry.npmjs.org/zod")
+        if (cache / zod).is_dir():
+            shutil.copytree(cache / zod, deno_seed / zod)
+        for bundler in (cache / "dl").glob("esbuild-*"):
+            if bundler.is_dir():
+                shutil.copytree(bundler, deno_seed / "dl" / bundler.name)
         seed_deno = Path(os.environ.get("YINZ_SMOKE_DENO_BIN", str(Path.home() / ".swamp/deno/deno")))
         if seed_deno.is_file():
             embedded = self.root / "home/.swamp/deno/deno"
@@ -925,7 +929,7 @@ raise SystemExit(result.returncode)
         self.lifecycle("ready", {"commit": commit, "mergeRequest": request})
         return commit
 
-    def direct_through_reviews(self, name, findings=(), *, command=None):
+    def direct_through_reviews(self, name, findings=(), *, command=None, focused_request=None):
         """Record triage through both reviews directly, without worker launches."""
         worktree = self.root / f"{name}-worktree"
         self.git(self.repo, "worktree", "add", "-b", f"{name}-issue", str(worktree))
@@ -938,7 +942,13 @@ raise SystemExit(result.returncode)
             "checks": [{"id": "marker", "command": command or ["grep", "-c", "smoke marker", "marker.txt"], "covers": ["marker"]}],
         })
         self.lifecycle("review-plan", {"planVersion": 1, "findings": []})
-        self.lifecycle("approve", {"planVersion": 1, "request": "Approve the disposable smoke fixture plan."})
+        if focused_request:
+            handoff = json.loads(self.lifecycle("drive"))
+            self.assertEqual(handoff["decision"], "approve_plan")
+            self.lifecycle("approve", {"focusedChecks": True},
+                           flags=("--handoff", handoff["id"], "--request", focused_request))
+        else:
+            self.lifecycle("approve", {"planVersion": 1, "request": "Approve the disposable smoke fixture plan."})
         self.lifecycle("implement", {"worktree": str(worktree), "branch": f"{name}-issue"})
         (worktree / "marker.txt").write_text("smoke marker\n")
         self.git(worktree, "add", ".")
@@ -1395,6 +1405,65 @@ os.execv({agenda!r}, [{agenda!r}, *args])
         self.assertEqual(state["mergeAuthorization"]["request"], "Merge the disposable smoke fixture locally.")
         self.assertEqual(len(self.cargo_log.read_text().splitlines()), 1)
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), state["receipt"]["mergedCommit"])
+
+    def test_installed_focused_checks_run_on_reviewed_and_rebased_commits(self):
+        self.env.update(SWAMP_EXTENSIONS_DIR=str(self.repo / "extensions"),
+                        SWAMP_BEHAVIORS_DIR=str(self.repo / "extensions/behaviors"))
+        self.command(["swamp", "extension", "trust", "add", "yinz", "--json"])
+        baseline = self.root / "baseline-ran"
+        config = self.repo / ".yinz/issue-lifecycle.json"
+        config.write_text(json.dumps({"verification": {"baselineChecks": [
+            {"id": "observe-baseline", "command": ["touch", str(baseline)]},
+        ]}}))
+        self.git(self.repo, "add", ".swamp.yaml", str(config))
+        self.git(self.repo, "commit", "-m", "configure focused fixture")
+        request = "Approve focused checks because this fixture only needs to identify the tested commit."
+        command = ["git", "rev-parse", "HEAD"]
+        _, original = self.direct_through_reviews("focused", command=command, focused_request=request)
+        (self.repo / "base-change.txt").write_text("independent main change\n")
+        self.git(self.repo, "add", "base-change.txt")
+        self.git(self.repo, "commit", "-m", "advance fixture main")
+        base = self.git(self.repo, "rev-parse", "HEAD")
+
+        authorize = json.loads(self.lifecycle("drive"))
+        self.assertEqual((authorize["decision"], authorize["commit"]), ("authorize_merge", original))
+        verification = self.handoff_state(authorize)["verification"]
+        self.assertEqual((verification["status"], verification["commit"]), ("passed", original))
+        self.assertTrue(verification["focusedChecks"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
+        [check] = verification["checks"]
+        name = f"issue-lifecycle-test-{self.item_id}"
+        reviewed_log = json.loads(self.command([
+            "swamp", "data", "query", f"modelName == {json.dumps(name)} && name == {json.dumps(check['log'])}",
+            "--select", "content", "--json",
+        ]))
+        [output] = reviewed_log["results"]
+        self.assertIn(original, output.splitlines())
+
+        complete = json.loads(self.lifecycle("ready", flags=(
+            "--handoff", authorize["id"], "--request", "Authorize the disposable fixture merge.",
+        ), chain=True))
+        self.assertEqual(complete["decision"], "complete")
+        state = self.state()
+        receipt = state["receipt"]
+        candidate = receipt["rebasedCommit"]
+        self.assertNotEqual(candidate, original)
+        self.assertEqual(receipt["originalCommit"], original)
+        self.assertEqual(receipt["baseCommit"], base)
+        self.assertEqual(self.git(self.repo, "rev-parse", f"{candidate}^"), base)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), candidate)
+        self.assertEqual(receipt["mergedCommit"], candidate)
+        self.assertIn(candidate, state["outcome"]["summary"])
+        self.assertIn("focused checks passed", state["outcome"]["summary"])
+        gate = receipt["focusedGate"]
+        self.assertEqual((gate["mode"], gate["request"], gate["verificationId"]),
+                         ("focused", request, verification["id"]))
+        self.assertEqual(gate["checks"], [{"id": "marker", "command": command, "covers": ["marker"]}])
+        [outcome] = gate["outcomes"]
+        self.assertEqual(outcome["exitCode"], 0)
+        self.assertEqual(Path(outcome["log"]).read_text().strip(), candidate)
+        self.assertFalse(baseline.exists())
+        self.assertFalse(self.cargo_log.exists())
 
     def test_installed_approve_handoff_adopts_worker_worktree(self):
         worktree = self.root / "adopt-worktree"

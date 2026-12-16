@@ -7,9 +7,12 @@ import {
   agendaCommand,
   type AgendaWorkStatus,
   BootstrapPin,
+  FocusedGateFields,
+  focusedMergeInput,
   type LifecycleState,
   type MergeFailure,
   MergeFailureSchema,
+  PassedFocusedGateSchema,
   ReceiptSchema,
   setAgendaWorkStatus,
   StateSchema,
@@ -141,6 +144,12 @@ const GitAttemptFields = {
   originalCommit: Commit,
   previousAttempts: z.array(GitPreviousAttemptSchema).optional(),
 };
+const FullCiFields = {
+  mode: z.undefined().optional(),
+  command: CiCommand,
+  request: z.string().optional(),
+  ...GateDetails,
+};
 export const GitReceiptSchema = z.object({
   ...GitAttemptFields,
   status: z.literal("merged"),
@@ -149,24 +158,25 @@ export const GitReceiptSchema = z.object({
   mergedCommit: Commit,
   mergedAt: z.string(),
   bootstrapPin: BootstrapPin.optional(),
-  ci: z.object({
-    status: z.enum(["passed", "skipped"]),
-    command: CiCommand,
-    request: z.string().optional(),
-    ...GateDetails,
-  }),
+  ci: z.union([
+    z.object({ ...FullCiFields, status: z.enum(["passed", "skipped"]) }),
+    PassedFocusedGateSchema,
+  ]),
 });
 export const GitFailedReceiptSchema = z.object({
   ...GitAttemptFields,
   status: z.literal("failed"),
   failure: z.string().min(1),
   timestamp: z.string(),
-  ci: z.object({
-    status: z.string().min(1),
-    command: CiCommand,
-    request: z.string().optional(),
-    ...GateDetails,
-  }),
+  rebasedCommit: Commit.nullable().optional(),
+  ci: z.union([
+    z.object({ ...FullCiFields, status: z.string().min(1) }),
+    z.object({
+      ...FocusedGateFields,
+      ...GateDetails,
+      status: z.enum(["not_run", "failed"]),
+    }),
+  ]),
 });
 
 /** The Swamp file that holds the helper's output for one merge attempt. */
@@ -706,7 +716,11 @@ export function normalizeReceipt(raw: unknown, state: LifecycleState) {
     worktree: receipt.worktree,
     branch: receipt.branch,
     ciStatus: receipt.ci.status,
-    ...(receipt.ci.request ? { skipCiRequest: receipt.ci.request } : {}),
+    ...(receipt.ci.mode === "focused"
+      ? { focusedGate: receipt.ci }
+      : receipt.ci.request
+      ? { skipCiRequest: receipt.ci.request }
+      : {}),
     mergedAt: new Date(receipt.mergedAt).toISOString(),
     ...(receipt.bootstrapPin ? { bootstrapPin: receipt.bootstrapPin } : {}),
     ...(previous?.length ? { previousAttempts: previous } : {}),
@@ -739,10 +753,24 @@ export function normalizeFailure(
     );
   }
   const { ci } = receipt;
+  const focused = focusedMergeInput(state, state.attempt);
+  if (
+    (ci.mode === "focused") !== Boolean(focused) ||
+    (ci.mode === "focused" && (ci.verificationId !== focused?.verificationId ||
+      ci.request !== focused.request ||
+      JSON.stringify(ci.checks) !== JSON.stringify(focused.checks)))
+  ) {
+    throw new Error(
+      "Focused merge failure must match the attempt's approved verification",
+    );
+  }
   return MergeFailureSchema.parse({
     attemptId: receipt.attemptId,
     at: new Date(receipt.timestamp).toISOString(),
     originalCommit: receipt.originalCommit,
+    ...(ci.mode === "focused" && receipt.rebasedCommit
+      ? { rebasedCommit: receipt.rebasedCommit }
+      : {}),
     summary: ci.summary?.trim() || receipt.failure,
     failure: receipt.failure,
     ciStatus: ci.status,

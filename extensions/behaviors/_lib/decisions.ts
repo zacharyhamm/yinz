@@ -30,6 +30,7 @@ export const DecisionInputSchemas = {
     handoffId: HandoffId.optional(),
     planVersion: z.number().int().positive().optional(), // legacy
     request: UserRequestSchema,
+    focusedChecks: z.literal(true).optional(),
     // Plan finding IDs the user explicitly defers, unresolved, to implementation review.
     ignore: z.array(z.string().trim().min(1)).default([]),
     ignoreRemaining: z.boolean().default(false),
@@ -117,6 +118,11 @@ export function resolveDecisionArgs(
       const a = DecisionInputSchemas.approve.parse(raw);
       const deferring = a.ignore.length > 0 || a.ignoreRemaining;
       if (!a.handoffId) {
+        if (a.focusedChecks) {
+          throw new Error(
+            "Focused checks require the current plan approval handoff",
+          );
+        }
         if (deferring) {
           throw new Error(
             "Deferring plan findings requires handoffId: the user's decision binds to the exact presented handoff",
@@ -153,7 +159,12 @@ export function resolveDecisionArgs(
       if (h.reviewFingerprint !== fingerprint) {
         throw new Error("Plan review changed; the approval handoff is stale");
       }
-      if (!deferring) return { planVersion, request: a.request };
+      const approval = {
+        planVersion,
+        request: a.request,
+        ...(a.focusedChecks ? { focusedChecks: true } : {}),
+      };
+      if (!deferring) return approval;
       const findingIds = [...a.ignore];
       if (a.ignoreRemaining) {
         for (const f of blocking) {
@@ -166,8 +177,7 @@ export function resolveDecisionArgs(
         );
       }
       return {
-        planVersion,
-        request: a.request,
+        ...approval,
         deferFindings: {
           handoffId: h.id,
           reviewFingerprint: fingerprint,

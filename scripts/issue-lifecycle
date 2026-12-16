@@ -33,7 +33,7 @@ Decision commands (approve, adjudicate-plan, decide-review, approve-review-fixes
 ready) and implement, repair, refresh, resume-rollback and merge continue with
 drive unless --no-drive. Only after ready or drive, when drive yields an
 authorized integrate handoff with no existing merge attempt, the launcher runs
-merge (rebase, full CI gate, fast-forward) once, then drives again. Every other
+merge (rebase, selected gate, fast-forward) once, then drives again. Every other
 chained command stops at an integrate handoff, even an authorized one (for
 example decide-review on a legacy ready state, or resume-rollback to merge). A
 merge can hold the shared CI gate for hours: run ready, drive and merge in the
@@ -112,7 +112,8 @@ def probe_line(probe):
 
 
 def print_checklist(name, verification):
-    print(f"Verification {verification['id']}: {verification['status']} at {verification['commit']}", file=sys.stderr)
+    gate = " (focused checks)" if verification.get("focusedChecks") else ""
+    print(f"Verification {verification['id']}: {verification['status']} at {verification['commit']}{gate}", file=sys.stderr)
     if verification.get("rebaseProbe"):
         print(probe_line(verification["rebaseProbe"]), file=sys.stderr)
     for check in verification.get("baseline", []):
@@ -401,7 +402,7 @@ def main():
     merged = []
 
     def auto_merge():
-        print("issue-lifecycle: merge authorization recorded; running merge (rebase, full CI gate, fast-forward)",
+        print("issue-lifecycle: merge authorization recorded; running merge (rebase, selected gate, fast-forward)",
               file=sys.stderr)
         merged.append(True)
         return merge_once({"skipCiRequest": args.skip_ci_request} if args.skip_ci_request else {})

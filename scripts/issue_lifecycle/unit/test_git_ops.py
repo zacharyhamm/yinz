@@ -1195,6 +1195,27 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         self.run_request(request, success=False)
         self.assertEqual(len(self.event_rows()), 2)
 
+    def test_failed_focused_check_never_merges(self):
+        worktree = self.branch("issue-a")
+        base = self.git(self.repo, "rev-parse", "HEAD")
+        request = self.request(worktree, focusedGate={
+            "request": "Use the approved fixture check",
+            "verificationId": str(uuid.uuid4()),
+            "checks": [{"id": "marker", "command": ["sh", "-c", "echo 'missing marker'; exit 7"],
+                        "covers": ["marker"]}],
+        })
+        self.run_request(request, success=False)
+        receipt = self.receipt(request)
+        self.assertEqual((receipt["status"], receipt["ci"]["status"]), ("failed", "failed"))
+        [outcome] = receipt["ci"]["outcomes"]
+        self.assertEqual((outcome["exitCode"], outcome["failure"]), (7, "exit 7"))
+        self.assertEqual(Path(outcome["log"]).read_text(), "missing marker\n")
+        self.assertEqual(receipt["rebasedCommit"], request["expectedHead"])
+        replay = self.run_request(request, success=False)
+        self.assertIn("This attempt failed", replay["error"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
+        self.assertEqual(self.event_rows(), [])
+
     def test_failed_ci_summary_names_recurring_tests_from_earlier_attempts(self):
         worktree = self.branch("issue-a")
         output = ">> ci phase test: failed\n        FAIL [   0.019s] (1/4) yinz-server tests::flaky\n"

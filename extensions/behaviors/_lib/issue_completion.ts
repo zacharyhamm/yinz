@@ -148,7 +148,9 @@ export function automaticOutcome(state: LifecycleState): Outcome {
   if (!receipt) throw new Error("Completion requires a local merge receipt");
   const parts = [
     `Merged ${receipt.mergedCommit} into local main at ${receipt.mergedAt}` +
-    (receipt.ciStatus === "passed"
+    (receipt.focusedGate
+      ? " after the approved focused checks passed."
+      : receipt.ciStatus === "passed"
       ? " after the full CI gate passed."
       : ` with the CI gate waived: ${receipt.skipCiRequest ?? "waived"}.`),
   ];

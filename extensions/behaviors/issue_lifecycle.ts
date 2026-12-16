@@ -28,6 +28,7 @@ import {
   ActionSchemas,
   CheckSchema,
   createState,
+  focusedMergeInput,
   type LifecycleState,
   type MergeFailure,
   planningGeneration,
@@ -158,6 +159,12 @@ function recordedTransition<K extends keyof typeof ActionSchemas>(
             state,
             () => raw == null ? undefined : HandoffSchema.parse(raw),
           );
+        }
+        if (
+          action === "approve" &&
+          ActionSchemas.approve.parse(input).focusedChecks
+        ) {
+          requireBootstrap(context, undefined);
         }
         if (
           action === "plan" || action === "plan_review_fixes" ||
@@ -449,7 +456,7 @@ export const behavior = {
     verify: {
       kind: "action",
       description:
-        "Probe rebase conflicts with local main, then run the configured baseline checks and the approved plan's checks in the issue worktree at the reviewed commit, outside the merge lock",
+        "Probe rebase conflicts with local main, then run the approved checks and any applicable baselines at the reviewed commit",
       arguments: Empty,
       execute: (_args: Record<string, never>, context: Context) =>
         withIssue(context, async () => {
@@ -492,7 +499,7 @@ export const behavior = {
     },
     ready: recordedTransition(
       "ready",
-      "Authorize the reviewed commit for rebase, final CI and merge",
+      "Authorize the reviewed commit for rebase, the selected gate, and merge",
     ),
     refresh: {
       kind: "update",
@@ -545,7 +552,7 @@ export const behavior = {
     integrate: {
       kind: "action",
       description:
-        "Hold the repository merge lock across rebase, full CI (unless explicitly waived), and local fast-forward",
+        "Hold the repository merge lock across rebase, the selected merge gate, and local fast-forward",
       arguments: IntegrateArgs,
       execute: (args: z.infer<typeof IntegrateArgs>, context: Context) =>
         withIssue(context, async () => {
@@ -586,6 +593,9 @@ export const behavior = {
                 originalHead: commit,
                 startedAt: new Date().toISOString(),
                 ...(scoped ? { bootstrapPin: scoped } : {}),
+                ...(state.approval?.focusedChecks
+                  ? { focusedVerificationId: state.verification?.id }
+                  : {}),
                 ...(args.skipCiRequest
                   ? { skipCiRequest: args.skipCiRequest }
                   : {}),
@@ -702,11 +712,13 @@ async function reconcileOrIntegrate(
   }
   requireCurrentReviews(state, attempt.originalHead);
   requireReviewAcceptance(state);
+  const focused = focusedMergeInput(state, attempt);
   await reportAgendaStatus(context, "in-progress");
   try {
     const raw = await gitOperation(context, {
       action: "integrate",
       ...mergeInput(state, attempt),
+      ...(focused ? { focusedGate: focused } : {}),
     }, mergeLogName(attempt.id));
     const receipt = normalizeReceipt(raw, state);
     return await saveState(

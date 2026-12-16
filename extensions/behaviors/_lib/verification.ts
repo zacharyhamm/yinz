@@ -120,7 +120,9 @@ export function verificationChecklist(
   verification: Verification,
 ): string[] {
   return [
-    `Verification ${verification.id}: ${verification.status} at ${verification.commit} (plan version ${verification.planVersion})`,
+    `Verification ${verification.id}: ${verification.status} at ${verification.commit} (plan version ${verification.planVersion}${
+      verification.focusedChecks ? ", focused checks" : ""
+    })`,
     ...(verification.rebaseProbe ? [probeLine(verification.rebaseProbe)] : []),
     ...(verification.baseline ?? []).map((check) =>
       runLine(issueName, `baseline ${check.id}`, check)
@@ -179,6 +181,12 @@ export async function runVerification(
   if (!review || !implementation) {
     throw new Error("Verification requires a recorded code review");
   }
+  const focused = state.approval?.focusedChecks;
+  if (focused && bootstrap) {
+    throw new Error(
+      "Focused approval cannot be combined with pinned bootstrap verification",
+    );
+  }
   const id = dependencies.id();
   const startedAt = dependencies.now();
   const record = {
@@ -187,6 +195,7 @@ export async function runVerification(
     commit: review.commit,
     branch: implementation.branch,
     startedAt,
+    ...(focused ? { focusedChecks: focused } : {}),
   };
   // Validate phase, approval, both current reviews and commit binding before running any command.
   transition(state, "verify", {
@@ -287,7 +296,7 @@ export async function runVerification(
     };
   }
   const baseline: NonNullable<Verification["baseline"]> = [];
-  for (const check of bootstrap ? [] : settings.baselineChecks) {
+  for (const check of bootstrap || focused ? [] : settings.baselineChecks) {
     baseline.push({
       ...check,
       ...await runOne(
