@@ -188,6 +188,63 @@ fn hooks_provider_builtin_aliases_and_explicit_installed_source_select_distinct_
 }
 
 #[test]
+fn hooks_provider_opencode_upgrade_feedback_identifies_the_selected_hook() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("data/plugins/builtins/agent-opencode.scm");
+    let explicit = source.to_str().unwrap();
+    let contents = "// fixture-hook yinz-opencode-plugin customized\n";
+    provider(&source, "opencode/plugin/yinz.js", contents);
+    success(hooks(root, &["install", "--agent", explicit]));
+
+    let status = success(hooks(root, &["status", "--agent", "opencode"]));
+    assert!(status.contains("bundled hook"), "{status}");
+    assert!(
+        status.contains("agent-opencode.scm with --agent"),
+        "{status}"
+    );
+    assert!(
+        status.contains("yinz.js (outdated for bundled hook)"),
+        "{status}"
+    );
+    assert!(!status.contains("run install again"), "{status}");
+    let status = success(hooks(root, &["status", "--agent", explicit]));
+    assert!(status.contains("yinz.js (current)"), "{status}");
+    assert!(!status.contains("bundled hook"), "{status}");
+    let removed = success(hooks(root, &["uninstall", "--agent", explicit]));
+    assert!(removed.starts_with("removed "), "{removed}");
+
+    provider(&source, "opencode/plugin/local-yinz.js", contents);
+    success(hooks(root, &["install", "--agent", explicit]));
+    let status = success(hooks(root, &["status", "--agent", "yinz:agent-opencode"]));
+    assert!(
+        status.contains("bundled hook") && status.contains("yinz.js (missing)"),
+        "{status}"
+    );
+    let absent = success(hooks(root, &["uninstall", "--agent", "opencode"]));
+    assert!(
+        absent.starts_with("already absent ") && absent.contains("opencode/plugin/yinz.js"),
+        "{absent}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("config/opencode/plugin/local-yinz.js")).unwrap(),
+        contents
+    );
+    for subcommand in ["install", "status", "uninstall"] {
+        let help = success(hooks(root, &[subcommand, "--help"]));
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("opencode and yinz:agent-opencode select the bundled hook"),
+            "{help}"
+        );
+        assert!(
+            help.contains("pass the path to your agent-opencode.scm"),
+            "{help}"
+        );
+    }
+}
+
+#[test]
 fn hooks_provider_project_rejection_and_all_failure_isolation_are_preserved() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

@@ -1237,6 +1237,11 @@ yinz hooks install --agent pi
 yinz hooks install --agent opencode
 ```
 
+The `opencode` selector installs the bundled hook. To keep a hook from a
+customized OpenCode Scheme provider, pass its file path, for example
+`yinz hooks install --agent /path/to/agent-opencode.scm`. Use that same
+path for `hooks status` and `hooks uninstall`.
+
 The history browser opens the newest 30 conversation entries. Tool traffic does not
 consume those slots. Load earlier messages fetches a preceding chronological page;
 source timestamps and revisions determine order, while a separate revision watermark

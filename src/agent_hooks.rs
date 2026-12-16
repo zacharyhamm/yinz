@@ -72,11 +72,12 @@ const OPENCODE_PLUGIN_VERSION: u32 = 6;
 /// Matched against the entry's `command`, so a person who moved the script or wrapped
 /// it in something still has their entry replaced rather than duplicated.
 const MARKER: &str = "yinz-hook.sh";
+const OPENCODE_BUILTIN: &str = "yinz:agent-opencode";
 
 // Compatibility names select their provider once, before any hook operation.
 fn provider_location(agent: HookAgent) -> Option<&'static str> {
     match agent {
-        HookAgent::Opencode => Some("yinz:agent-opencode"),
+        HookAgent::Opencode => Some(OPENCODE_BUILTIN),
         _ => None,
     }
 }
@@ -109,6 +110,12 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
     let config =
         non_empty(std::env::var_os("XDG_CONFIG_HOME")).unwrap_or_else(|| home.join(".config"));
     let binary = std::env::current_exe().context("find this yinz binary")?;
+    let bundled_opencode = location == OPENCODE_BUILTIN;
+    if bundled_opencode && matches!(command, Hooks::Status { .. }) {
+        status_line(format_args!(
+            "OpenCode bundled hook ({OPENCODE_BUILTIN}). For a customized hook, pass the path to your agent-opencode.scm with --agent."
+        ))?;
+    }
     for hook in &provider.hooks {
         use yinz_agent_runtime::hook_files;
         let path = hook_files::path(hook, &home, &config);
@@ -129,10 +136,14 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
                 }
             },
             Hooks::Uninstall { .. } => {
-                hook_files::uninstall(&path, hook)?;
-                println!("removed {}", path.display());
+                let outcome = if hook_files::uninstall(&path, hook)? {
+                    "removed"
+                } else {
+                    "already absent"
+                };
+                println!("{outcome} {}", path.display());
             },
-            Hooks::Status { .. } => provider_status(&path, hook, &binary)?,
+            Hooks::Status { .. } => provider_status(&path, hook, &binary, bundled_opencode)?,
         }
     }
     Ok(())
@@ -166,6 +177,7 @@ fn provider_status(
     path: &Path,
     hook: &yinz_types::agent::provider::AgentHookArtifact,
     binary: &Path,
+    bundled_opencode: bool,
 ) -> Result<()> {
     use yinz_agent_runtime::hook_files;
     let expected = hook_files::render(
@@ -175,6 +187,7 @@ fn provider_status(
     )?;
     let status = match hook_files::read_owned(path, &hook.marker)? {
         Some(text) if text == expected => "current",
+        Some(_) if bundled_opencode => "outdated for bundled hook",
         Some(_) => "outdated; run install again",
         None => "missing",
     };

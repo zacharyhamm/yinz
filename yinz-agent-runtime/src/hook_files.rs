@@ -102,11 +102,13 @@ pub fn install(path: &Path, hook: &AgentHookArtifact, content: &str) -> Result<(
     Ok(())
 }
 
-pub fn uninstall(path: &Path, hook: &AgentHookArtifact) -> Result<()> {
-    if read_owned(path, &hook.marker)?.is_some() {
-        std::fs::remove_file(path).context("remove agent hook")?;
+/// Return whether the owned hook file was removed.
+pub fn uninstall(path: &Path, hook: &AgentHookArtifact) -> Result<bool> {
+    if read_owned(path, &hook.marker)?.is_none() {
+        return Ok(false);
     }
-    Ok(())
+    std::fs::remove_file(path).context("remove agent hook")?;
+    Ok(true)
 }
 
 #[cfg(test)]

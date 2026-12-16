@@ -642,7 +642,6 @@ builtin_scheme_suites! {
 builtin_scheme_suites! {
     Integration;
     scheme_builtin_agent_policy_integration => "agent-policy",
-    scheme_builtin_agent_opencode_integration => "agent-opencode",
     scheme_builtin_context_menu_integration => "context-menu",
     scheme_builtin_tab_bar_integration => "tab-bar",
     scheme_builtin_compact_bar_integration => "compact-bar",
@@ -652,6 +651,45 @@ builtin_scheme_suites! {
     scheme_builtin_plugin_palette_integration => "plugin-palette",
     scheme_builtin_configuration_palette_integration => "configuration-palette",
     scheme_builtin_agent_exit_integration => "agent-exit",
+}
+
+#[test]
+fn scheme_builtin_agent_opencode_integration() {
+    let data = super::super::fixture_data();
+    let entry = yinz_steel_builtins::builtin_path(data.path(), "agent-opencode").unwrap();
+    let suite = entry.with_extension("integration.test.scm");
+    // Same-generation registration of the embedded descriptor would still pass the stop assertion.
+    for (path, stock, customized) in [
+        (
+            entry,
+            "\"model_args\" '(\"--model\"",
+            "\"model_args\" '(\"--fixture-model\"",
+        ),
+        (
+            suite,
+            "agent-args:<--model><fixture/model>",
+            "agent-args:<--fixture-model><fixture/model>",
+        ),
+    ] {
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(source.matches(stock).count(), 1, "{}", path.display());
+        std::fs::write(path, source.replacen(stock, customized, 1)).unwrap();
+    }
+    let report = super::super::run_named(
+        data.path(),
+        Path::new(""),
+        "agent-opencode",
+        &PluginTestOptions {
+            kind: PluginTestKind::Integration,
+            timeout_ms: 30000,
+            ..Default::default()
+        },
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(report.passed(), "{report:#?}");
+    assert!(!report.tests.is_empty());
 }
 
 #[test]

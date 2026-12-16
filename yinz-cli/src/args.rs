@@ -443,6 +443,8 @@ pub enum HookAgent {
 
 const HOOK_AGENT_HELP: &str = "Choose a built-in agent by name or yinz: tag. \
     The user-level default (all) covers only built-in hook targets. \
+    opencode and yinz:agent-opencode select the bundled hook. \
+    For a customized OpenCode hook, pass the path to your agent-opencode.scm. \
     For custom providers, pass the same source path to install, status and uninstall \
     (Scheme file, plugin.kdl or plugin directory).";
 
