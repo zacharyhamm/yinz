@@ -570,14 +570,21 @@ impl State {
                         message.unwrap_or("Could not confirm project creation.")
                     )));
                 }
-                let saved = serde_json::from_value::<CreatedProject>(response["project"].clone())
-                    .context("Could not confirm the created project").and_then(|saved| {
-                        if saved.name != name || saved.root.as_os_str() != Path::new(&destination).as_os_str() {
-                            return Err(anyhow!("The host returned a different project. Check the project registry."));
+                serde_json::from_value::<CreatedProject>(response["project"].clone())
+                    .context("Could not confirm the created project")
+                    .and_then(|saved| {
+                        if saved.name != name
+                            || saved.root.as_os_str() != Path::new(&destination).as_os_str()
+                        {
+                            self.status = format!(
+                                "The host created and registered project {:?} at {:?}. \
+                                 This differs from your request. Check the project registry before submitting again.",
+                                saved.name, saved.root
+                            );
+                            return Ok(());
                         }
-                        Ok(saved)
-                    });
-                saved.and_then(|saved| self.saved(saved, host))
+                        self.saved(saved, host)
+                    })
             },
             AgentOperation::Spawn => {
                 if outcome == Some(AgentOutcome::Ok)

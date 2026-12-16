@@ -1009,7 +1009,13 @@ fn create_checks_folder_and_subscription_before_dispatch() {
 
 #[test]
 fn create_requires_a_matching_success_and_preserves_retained_directory_diagnostic() {
-    for outcome in ["success", "failure", "invalid", "skipped"] {
+    for outcome in [
+        "success",
+        "failure",
+        "different root",
+        "different name",
+        "skipped",
+    ] {
         let mut test = setup("/start");
         act(&mut test, Action::Select(Mode::Create));
         edit(&mut test, "parent", "folder ", " New ");
@@ -1049,16 +1055,33 @@ fn create_requires_a_matching_success_and_preserves_retained_directory_diagnosti
                 assert_eq!(view(&test).draft, draft("parent", "folder ", " New "));
                 assert_eq!(view(&test).phase, Phase::Editing);
             },
-            "invalid" => {
+            "different root" | "different name" => {
+                let (name, root) = if outcome == "different root" {
+                    ("New", "/other/folder ")
+                } else {
+                    ("Other project", "/parent/folder ")
+                };
                 deliver(
                     &mut test,
                     response(
                         &id,
-                        json!({"outcome":"ok", "project":{"name":"New","root":"/other"}}),
+                        json!({"outcome":"ok", "project":{"name": name, "root": root}}),
                     ),
                 );
-                assert!(view(&test).status.contains("different project"));
-                assert_eq!(view(&test).phase, Phase::Editing);
+                let current = view(&test);
+                assert!(
+                    current.status.contains(&format!(
+                        "created and registered project {name:?} at {root:?}"
+                    )),
+                    "{}",
+                    current.status
+                );
+                assert_eq!(current.draft, draft("parent", "folder ", " New "));
+                assert_eq!(current.phase, Phase::Editing);
+                assert!(current.project.is_none());
+                unit(&mut test, Command::CloseSelf);
+                act(&mut test, Action::Skip);
+                assert_eq!(view(&test).phase, Phase::Closed);
             },
             _ => {
                 unit(&mut test, Command::CloseSelf);
