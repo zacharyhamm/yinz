@@ -50,6 +50,13 @@ pub(crate) struct PendingWait {
 impl State {
     pub fn observe_event(&mut self, input: Observation) -> Effects {
         let mut effects = Effects::default();
+        // Apply early PTY CWDs before the first projection emits its location effects.
+        if self.view.panes.is_none()
+            && let Observation::Cwd { pane, cwd } = input
+        {
+            self.pty_cwds.insert(pane.get(), normalized(cwd));
+            return effects;
+        }
         if self.is_settling() {
             if self.live_terminals().contains(&input.pane().get())
                 || (self.view.panes.is_none() && matches!(input, Observation::Command { .. }))
@@ -131,11 +138,13 @@ impl State {
         }
 
         let id = event.pane_id.get();
+        let session_end = event.hook == agents::HOOK_SESSION_END;
         let Some(pane) = self
             .view
             .panes
             .iter()
             .flatten()
+            .chain(self.view.suppressed_panes.iter().filter(|_| session_end))
             .find(|pane| pane.pane_id == id && pane.status == AgentStatus::Running)
         else {
             return;
@@ -152,7 +161,7 @@ impl State {
             return;
         }
 
-        if event.hook == agents::HOOK_SESSION_END {
+        if session_end {
             if self
                 .view
                 .hooks

@@ -299,6 +299,7 @@ impl State {
         let mut suppressed = panes::suppressed_terminal_panes(manifest, tabs);
         let live = panes::manifest_pane_ids(manifest);
         self.commands.retain(|id, _| live.contains(id));
+        self.pty_cwds.retain(|id, _| live.contains(id));
         let mut effects = Effects::default();
         let mut gone = Vec::new();
         for id in previous.keys().filter(|id| !live.contains(id)).copied() {
@@ -441,7 +442,7 @@ impl State {
         self.view.suppressed_panes = suppressed;
         let (focused, candidates) = settled_focus(manifest, tabs);
         self.view.focused = focused;
-        self.focus_candidates = candidates;
+        self.focus_candidates = Some(candidates);
         self.update_classification();
 
         for input in std::mem::take(&mut self.pending_observations) {
@@ -706,10 +707,7 @@ impl State {
     }
 }
 
-fn settled_focus(
-    manifest: &PaneManifest,
-    tabs: &[TabInfo],
-) -> (Option<u32>, Option<BTreeSet<PaneId>>) {
+fn settled_focus(manifest: &PaneManifest, tabs: &[TabInfo]) -> (Option<u32>, BTreeSet<PaneId>) {
     let mut active_count = 0;
     let mut candidates = BTreeSet::new();
     for tab in tabs.iter().filter(|tab| tab.active) {
@@ -732,7 +730,7 @@ fn settled_focus(
         Some(PaneId::Terminal(id)) if active_count == 1 && candidates.len() == 1 => Some(id.get()),
         _ => None,
     };
-    (focused, (active_count > 0).then_some(candidates))
+    (focused, candidates)
 }
 
 pub(crate) fn activity_candidate(pane: &AgentPane, manual: &BTreeMap<u32, String>) -> bool {

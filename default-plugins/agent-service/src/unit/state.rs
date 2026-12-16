@@ -270,6 +270,68 @@ fn live_commands_before_the_first_view_take_precedence_over_bootstrap() {
 }
 
 #[test]
+fn live_cwd_before_the_first_view_takes_precedence_over_bootstrap() {
+    let db = backend();
+    for panes_staged in [false, true] {
+        let mut state = state();
+        subscribe(&mut state);
+        let missing = TerminalId::new(8);
+        let mut terminal = pane(TERM, "agent", Some("codex"));
+        terminal.process.cwd = Some("/old".into());
+        let manifest = report([(0, vec![terminal.clone()])]);
+        let tabs = vec![tab(0, FIRST, true)];
+        if panes_staged {
+            state.stage_panes(manifest.clone());
+        }
+        for pane in [TERM, missing] {
+            assert!(state
+                .observe_event(Observation::Cwd {
+                    pane,
+                    cwd: "/new//checkout/".into(),
+                })
+                .panes
+                .is_empty());
+        }
+        assert!(state.snapshot().panes.is_none());
+
+        let layout_effects = panes_staged.then(|| state.settle_tabs(&tabs));
+        let (bootstrap_effects, metadata) = state.bootstrap(
+            Some(session("A", manifest, tabs)),
+            BTreeMap::from([(
+                TERM,
+                BootstrapLookup {
+                    cwd: Some("/old/lookup".into()),
+                    ..Default::default()
+                },
+            )]),
+            &db,
+        );
+        metadata.unwrap();
+        let expected = [(
+            TERM,
+            PaneChange::Location {
+                tab: Some(FIRST),
+                checkout: Some(Location::local("/new/checkout")),
+                bubblewrap: None,
+            },
+        )];
+        if let Some(layout_effects) = layout_effects {
+            assert_eq!(layout_effects.panes, expected);
+            assert!(bootstrap_effects.panes.is_empty());
+        } else {
+            assert_eq!(bootstrap_effects.panes, expected);
+        }
+        let snapshot = payload(&publish(&mut state), AGENT_SNAPSHOT);
+        assert_eq!(snapshot["panes"][0]["cwd"], "/new/checkout");
+
+        settle(&mut state, vec![terminal, pane(missing, "new pane", None)]);
+        let snapshot = payload(&publish(&mut state), AGENT_SNAPSHOT);
+        assert_eq!(snapshot["panes"][0]["cwd"], "/new/checkout");
+        assert!(snapshot["panes"][1]["cwd"].is_null());
+    }
+}
+
+#[test]
 fn live_clear_during_the_first_split_report_prevents_a_stale_latch() {
     let db = backend();
     let mut state = state();

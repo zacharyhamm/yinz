@@ -193,6 +193,38 @@ fn hook_only_question_survives_notifications_and_duplicate_reports() {
 }
 
 #[test]
+fn matching_session_end_clears_waiting_while_the_terminal_is_hidden() {
+    let mut state = state();
+    let mut terminal = pane(TERM, "shell", Some("claude"));
+    settle(&mut state, vec![terminal.clone()]);
+    subscribe(&mut state);
+    state.observe_event(question("waiting", "Which branch?"));
+    assert_eq!(payload(&publish(&mut state), AGENT_COUNTS)["waiting"], 1);
+
+    terminal.focus.is_suppressed = true;
+    settle(&mut state, vec![terminal.clone()]);
+    assert_eq!(state.snapshot().suppressed_panes[0].pane_id, TERM.get());
+    assert_eq!(payload(&publish(&mut state), AGENT_COUNTS)["waiting"], 0);
+    state.observe_event(hook(
+        json!({"hook_event_name": "SessionEnd", "session_id": "different"}),
+    ));
+    assert!(state.snapshot().hooks.contains_key(&TERM.get()));
+    state.observe_event(hook(
+        json!({"hook_event_name": "SessionEnd", "session_id": "waiting"}),
+    ));
+    assert!(state.snapshot().hooks.is_empty());
+
+    terminal.focus.is_suppressed = false;
+    assert!(settle(&mut state, vec![terminal]).waiting.is_empty());
+    let messages = publish(&mut state);
+    let snapshot = payload(&messages, AGENT_SNAPSHOT);
+    assert_eq!(snapshot["hooks"], json!({}));
+    let counts = payload(&messages, AGENT_COUNTS);
+    assert_eq!(counts["total"], 1);
+    assert_eq!(counts["waiting"], 0);
+}
+
+#[test]
 fn screen_checkout_recovers_after_hook_session_end() {
     for pty_update in [false, true] {
         let mut state = state();
@@ -334,6 +366,38 @@ fn same_layer_multiple_client_focus_cannot_suppress_a_wait_for_the_wrong_pane() 
     assert_eq!(effects.waiting.len(), 1);
     assert_eq!(effects.waiting[0].pane, TERM);
     assert!(settle(&mut state, vec![waiting, other]).waiting.is_empty());
+}
+
+#[test]
+fn clientless_layout_delivers_an_actionable_wait_before_reattachment() {
+    let mut state = state();
+    let mut terminal = pane(TERM, "waiting", Some("claude"));
+    terminal.focus.is_focused = true;
+    let manifest = report([(0, vec![terminal.clone()])]);
+    state.stage_panes(manifest.clone());
+    state.settle_tabs(&[tab(0, TabId::new(10), false)]);
+    assert_eq!(state.snapshot().focused, None);
+
+    let text = "Which worktree should I use?";
+    let effects = state.observe_event(question("wait", text));
+    assert_eq!(effects.waiting.len(), 1);
+    assert_eq!(effects.waiting[0].pane, TERM);
+    assert_eq!(effects.waiting[0].text.lines().nth(1), Some(text));
+    assert!(state.observe_event(notification("wait")).waiting.is_empty());
+    state.stage_panes(manifest);
+    assert!(state
+        .settle_tabs(&[tab(0, TabId::new(10), false)])
+        .waiting
+        .is_empty());
+    assert!(state
+        .observe_event(hook(
+            json!({"hook_event_name": "SessionEnd", "session_id": "wait"}),
+        ))
+        .waiting
+        .is_empty());
+    assert!(state.snapshot().hooks.is_empty());
+    assert!(settle(&mut state, vec![terminal]).waiting.is_empty());
+    assert_eq!(state.snapshot().focused, Some(TERM.get()));
 }
 
 #[test]
