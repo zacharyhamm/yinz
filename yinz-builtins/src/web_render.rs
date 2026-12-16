@@ -6,6 +6,7 @@ use yinz_errors::prelude::*;
 use yinz_tile_markdown::html::render_chat_bounded;
 
 const MAX_HTML: usize = 4 * 1024 * 1024;
+const MAX_HTML_DEPTH: usize = 64;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const MAX_MARKDOWN: usize = 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
@@ -13,28 +14,47 @@ const MAX_JSON_ITEMS: usize = 100_000;
 const MARKDOWN_WRAP: &str = "<div class=\"markdown\"></div>";
 
 /// Safe markup produced by a renderer or supplied by the caller after validation.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Html(String);
+#[derive(Debug, Default)]
+pub struct Html {
+    markup: String,
+    depth: usize,
+}
+
+impl PartialEq for Html {
+    fn eq(&self, other: &Self) -> bool {
+        self.markup == other.markup
+    }
+}
+
+impl Eq for Html {}
 
 impl Html {
     /// Accept markup from a trusted renderer or an already-validated hook result.
-    /// The caller is responsible for its safety. This checks the fragment size.
+    /// The caller is responsible for its safety. This checks the fragment size
+    /// and treats the markup as opaque. Use [Self::append] to keep rendered depth.
     pub fn from_trusted(markup: String) -> Result<Self> {
         if markup.len() > MAX_HTML {
             bail!("HTML exceeds 4 MiB");
         }
-        Ok(Self(markup))
+        Ok(Self { markup, depth: 0 })
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.markup
+    }
+
+    /// Append sibling markup and keep the recorded depth of both fragments.
+    pub fn append(&mut self, fragment: &Self) -> Result<()> {
+        self.push(fragment.as_str())?;
+        self.depth = self.depth.max(fragment.depth);
+        Ok(())
     }
 
     fn push(&mut self, markup: &str) -> Result<()> {
-        if markup.len() > MAX_HTML - self.0.len() {
+        if markup.len() > MAX_HTML - self.markup.len() {
             bail!("HTML exceeds 4 MiB");
         }
-        self.0.push_str(markup);
+        self.markup.push_str(markup);
         Ok(())
     }
 
@@ -142,9 +162,10 @@ fn assets(out: &mut Html, urls: &Value, open: &str, close: &str) -> Result<()> {
 
 // Count depth from the standalone head or login fragment's outer list.
 fn title_child(out: &mut Html, value: &Value, depth: usize) -> Result<()> {
-    if depth > 64 {
-        bail!("HTML depth exceeds 64");
+    if depth > MAX_HTML_DEPTH {
+        bail!("HTML depth exceeds {MAX_HTML_DEPTH}");
     }
+    out.depth = out.depth.max(depth);
     match value {
         Value::Null | Value::Bool(false) => Ok(()),
         Value::String(text) => out.text(text),
@@ -332,7 +353,15 @@ pub fn document_with(
     } else {
         shell(context)?
     };
-    let mut out = Html::default();
+    // Steel inserts each fragment under head or body, then under html.
+    let depth = head.depth.max(body.depth) + 2;
+    if depth > MAX_HTML_DEPTH {
+        bail!("HTML depth exceeds {MAX_HTML_DEPTH}");
+    }
+    let mut out = Html {
+        depth,
+        ..Html::default()
+    };
     out.push("<!doctype html><html lang=\"en\"><head>")?;
     out.push(head.as_str())?;
     out.push("</head><body>")?;
@@ -572,7 +601,7 @@ fn markdown(
     force_plain: bool,
     suffix: &str,
 ) -> Result<bool> {
-    let raw_chrome = out.0.len() + suffix.len();
+    let raw_chrome = out.markup.len() + suffix.len();
     let raw_limit = MAX_HTML.saturating_sub(raw_chrome + MARKDOWN_WRAP.len());
     let remaining =
         budget.map(|budget| budget.saturating_sub(json_cost(out.as_str()) + json_cost(suffix)));
@@ -715,8 +744,8 @@ pub fn enrich_history(
         .as_array()
         .context("history events must be a list")?;
     let mut result = payload.clone();
-    result["header_html"] = Value::String(header.0);
-    result["details_html"] = Value::String(details.0);
+    result["header_html"] = Value::String(header.markup);
+    result["details_html"] = Value::String(details.markup);
     for event in result["events"]
         .as_array_mut()
         .context("history events must be a list")?
@@ -734,7 +763,7 @@ pub fn enrich_history(
         if rendered.used_markdown {
             candidates.push((index, cost));
         }
-        result["events"][index]["html"] = Value::String(rendered.html.0);
+        result["events"][index]["html"] = Value::String(rendered.html.markup);
         left -= cost as i128;
     }
     // A tie goes to the earlier event, as in Steel's stable sort.
@@ -744,7 +773,7 @@ pub fn enrich_history(
             let fallback = render(&events[index], Some(0), true)?.html;
             let cost = json_cost(fallback.as_str());
             if cost < old_cost {
-                result["events"][index]["html"] = Value::String(fallback.0);
+                result["events"][index]["html"] = Value::String(fallback.markup);
                 left += (old_cost - cost) as i128;
                 if left >= 0 {
                     break;
@@ -768,7 +797,7 @@ pub fn enrich_reader(
     let mut result = payload.clone();
     result["html"] = json!("");
     let rendered = attempt(&context, remaining(&result)?, &mut render)?;
-    result["html"] = Value::String(rendered.html.0);
+    result["html"] = Value::String(rendered.html.markup);
     Ok(result)
 }
 

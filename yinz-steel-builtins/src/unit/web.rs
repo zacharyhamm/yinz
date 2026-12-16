@@ -945,19 +945,19 @@ fn rust_render_document_forwards_context_and_composes_nested_hooks() {
             assert_eq!(received, &context);
             let head = rust::head(&head_input)?;
             assert_eq!(head.as_str(), reference_head.as_str().unwrap());
-            rust::Html::from_trusted(format!(
-                "<meta content=\"head\" name=\"renderer-test\">{}",
-                head.as_str()
-            ))
+            let mut composed =
+                rust::Html::from_trusted("<meta content=\"head\" name=\"renderer-test\">".into())?;
+            composed.append(&head)?;
+            Ok(composed)
         };
         let composed_body = |received: &Value| {
             assert_eq!(received, &context);
             let body = render_body(&body_input)?;
             assert_document(body.as_str(), reference_body.as_str().unwrap(), &config);
-            rust::Html::from_trusted(format!(
-                "<p class=\"custom-{body_name}\">wrapper</p>{}",
-                body.as_str()
-            ))
+            let mut composed =
+                rust::Html::from_trusted(format!("<p class=\"custom-{body_name}\">wrapper</p>"))?;
+            composed.append(&body)?;
+            Ok(composed)
         };
         let wrong_body = |_: &Value| panic!("selected the initial page's body");
         let rendered = if page == "login" {
@@ -1052,6 +1052,80 @@ fn rust_render_documents_with_replacement_title_children() {
                     .is_err(),
                 "Steel {name} accepted an invalid child"
             );
+        }
+    }
+}
+
+#[test]
+fn rust_render_document_replacement_title_depth() {
+    let mut steel = renderer_oracle();
+    steel
+        .eval(
+            r#"
+        (define (replace-title next context)
+          (if (hash-contains? context "replacement_title")
+            (cons (yinz-h "script" (hash "src" "/wrapper.js" "type" "module"))
+              (next (hash-insert context "title" (hash-ref context "replacement_title"))))
+            (next context)))
+        (yinz-web-hook-wrap! "head" replace-title)
+        (yinz-web-hook-wrap! "login" replace-title)
+    "#,
+        )
+        .unwrap();
+
+    let with_title = |piece: fn(&Value) -> anyhow::Result<rust::Html>, context: &Value| {
+        let mut replaced = context.clone();
+        replaced["title"] = context["replacement_title"].clone();
+        let mut fragment = rust::Html::from_trusted(
+            r#"<script src="/wrapper.js" type="module"></script>"#.into(),
+        )?;
+        fragment.append(&piece(&replaced)?)?;
+        Ok(fragment)
+    };
+    for (page, piece, render_piece, limit) in [
+        ("app", "head", rust::head as fn(&Value) -> _, 60),
+        ("login", "login", rust::login, 59),
+    ] {
+        let mut context = rust::standard_context(page, &Value::Null, &[]);
+        for lists in limit..=limit + 2 {
+            context["replacement_title"] =
+                (0..lists).fold(json!("<depth>"), |child, _| json!([child, false]));
+            let reference = steel_piece(&mut steel, piece, &context);
+            let standalone = with_title(render_piece, &context).unwrap();
+            if page == "login" {
+                assert_document(
+                    standalone.as_str(),
+                    reference.as_str().unwrap(),
+                    &context["config"],
+                );
+            } else {
+                assert_eq!(standalone.as_str(), reference.as_str().unwrap());
+            }
+
+            let reference = steel.invoke("render-piece", vec![json!("document"), context.clone()]);
+            let document = rust::document_with(
+                &context,
+                |context| with_title(rust::head, context),
+                rust::shell,
+                |context| with_title(rust::login, context),
+            );
+            if lists == limit {
+                assert_document(
+                    document.unwrap().as_str(),
+                    reference.unwrap().as_str().unwrap(),
+                    &context["config"],
+                );
+            } else {
+                let err = reference.unwrap_err();
+                assert!(format!("{err:#}").contains("HTML depth exceeds 64"));
+                assert_eq!(
+                    document
+                        .expect_err("over-depth document must fail")
+                        .to_string(),
+                    "HTML depth exceeds 64",
+                    "{page} with {lists} title lists"
+                );
+            }
         }
     }
 }
