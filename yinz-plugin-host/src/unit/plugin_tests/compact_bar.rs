@@ -1139,6 +1139,27 @@ fn rust_compact_replaces_overflow_markers_with_fitting_tab_groups() {
             }
         }
     }
+
+    let tabs = tabs(&["leftxx", "a", "b", "cc"], 1);
+    for cols in 22..=24 {
+        let frame = render_bar(&mode, &tabs, "", None, false, cols);
+        let cells = compact_cells(&mode, true, 1, cols, &frame.output);
+        let (left, bounds) = if cols == 24 {
+            (" leftxx ", [6, 14, 17, 20, 24])
+        } else {
+            (" ← +1 ", [6, 12, 15, 18, 22])
+        };
+        assert_eq!(
+            compact_line(&cells[0]),
+            format!(" Yinz {left} a  b  cc {}", " ".repeat(cols - bounds[4])),
+            "{cols} columns"
+        );
+        assert_eq!(frame.regions.len(), tabs.len());
+        for (index, region) in frame.regions.iter().enumerate() {
+            assert_eq!(region.columns, bounds[index]..bounds[index + 1]);
+            assert_eq!(region.target, Target::Tab(tabs[index].position));
+        }
+    }
 }
 
 #[test]
@@ -1202,6 +1223,25 @@ fn rust_compact_prefix_and_fullscreen_keep_the_active_tab_named() {
     let cells = compact_cells(&mode, true, 1, 37, &frame.output);
     assert_eq!(frame.regions[0].columns, 18..23);
     assert_eq!(compact_cell(&cells[0], 19).text(), "界");
+
+    mode.mode = InputMode::Locked;
+    tabs[0].name = "a".into();
+    for cols in 14..=48 {
+        let frame = render_bar(&mode, &tabs, "buildbox", None, false, cols);
+        let cells = compact_cells(&mode, true, 1, cols, &frame.output);
+        let line = compact_line(&cells[0]);
+        assert!(line.contains(" LOCKED  a  b "), "{cols} columns: {line:?}");
+        assert_eq!(line.contains("(dedicated-build-worker)"), cols >= 48);
+        let start = line[..line.find(" a  b ").unwrap()].chars().count();
+        assert_eq!(frame.regions.len(), 2);
+        for (index, region) in frame.regions.iter().enumerate() {
+            assert_eq!(region.columns, start + index * 3..start + (index + 1) * 3);
+            assert_eq!(region.target, Target::Tab(tabs[index].position));
+        }
+        if cols == 40 {
+            assert_eq!(line, " buildbox (dedicated-bui…) LOCKED  a  b ");
+        }
+    }
 }
 
 #[test]
@@ -1247,10 +1287,67 @@ fn rust_compact_tab_targets_survive_hostname_and_mode_label_resize() {
         }
     }
 
+    let long = tabs(&["abcdefghij", "long-neighbor"], 0);
+    for (cols, active) in [(15, " abcdef… "), (16, " abcdefg… ")] {
+        let frame = render_bar(&mode, &long, "node", None, false, cols);
+        let cells = compact_cells(&mode, true, 1, cols, &frame.output);
+        assert_eq!(compact_line(&cells[0]), format!("{active} +1 → "));
+        assert_eq!(
+            frame.regions,
+            [
+                Region {
+                    columns: 0..cols - 6,
+                    target: Target::Tab(long[0].position)
+                },
+                Region {
+                    columns: cols - 6..cols,
+                    target: Target::Tab(long[1].position)
+                },
+            ]
+        );
+    }
+
     mode.style.hide_session_name = false;
     mode.host_fullscreen = Some(true);
     mode.session_ancestry = vec!["root".into()];
     mode.session_name = Some("child".into());
+    for (cols, child, active, status, active_start) in [
+        (24, "chi…", " a… ", "", 14),
+        (25, "child", " a… ", "", 15),
+        (26, "child", " ab… ", "", 15),
+        (27, "child", " abc… ", "", 15),
+        (34, "child", " ab… ", " LOCKED ", 23),
+    ] {
+        mode.mode = if status.is_empty() {
+            InputMode::Normal
+        } else {
+            InputMode::Locked
+        };
+        let frame = render_bar(&mode, &long, "node", None, false, cols);
+        let cells = compact_cells(&mode, true, 1, cols, &frame.output);
+        assert_eq!(
+            compact_line(&cells[0]),
+            format!("(root ▸ {child}) {status}{active} +1 → ")
+        );
+        assert_eq!(
+            frame.regions,
+            [
+                Region {
+                    columns: 0..8,
+                    target: Target::HostSession
+                },
+                Region {
+                    columns: active_start..cols - 6,
+                    target: Target::Tab(long[0].position)
+                },
+                Region {
+                    columns: cols - 6..cols,
+                    target: Target::Tab(long[1].position)
+                },
+            ]
+        );
+    }
+    mode.mode = InputMode::Normal;
     for (neighbor, next_text, tab_cols) in [("b", " b ", 6), ("long-neighbor", " +1 → ", 9)] {
         let tabs = tabs(&["a", neighbor], 0);
         for (breadcrumb_cols, child) in [(10, ""), (11, "…"), (12, "c…")] {

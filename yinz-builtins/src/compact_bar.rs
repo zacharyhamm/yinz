@@ -207,6 +207,7 @@ fn prefix(
     mode: &ModeInfo,
     hostname: &str,
     breadcrumb: Option<(Run, Run)>,
+    locked_session_budget: Option<usize>,
     mut fits: impl FnMut(usize) -> bool,
     regions: &mut Vec<Region>,
 ) -> Run {
@@ -222,7 +223,14 @@ fn prefix(
         && !(mode.host_fullscreen == Some(true) && !mode.session_ancestry.is_empty())
     {
         let name = literal(name.as_str());
-        if fits(run.width + cell_width(&name) + 2) {
+        let name = match locked_session_budget {
+            Some(budget) if budget >= 2 + usize::from(!name.is_empty()) => {
+                Some(clip(&name, budget - 2))
+            },
+            Some(_) => None,
+            None => fits(run.width + cell_width(&name) + 2).then_some(name),
+        };
+        if let Some(name) = name {
             run.append(paint(
                 &format!("({name})"),
                 Some(palette.base),
@@ -232,7 +240,7 @@ fn prefix(
         }
     }
     let label = format!(" {:?} ", mode.mode).to_ascii_uppercase();
-    if fits(run.width + cell_width(&label)) {
+    if locked_session_budget.is_some() || fits(run.width + cell_width(&label)) {
         let color = match mode.mode {
             _ if dim => palette.base,
             InputMode::Locked => palette.emphasis_3,
@@ -367,28 +375,41 @@ fn visible_tabs(
         let used = widths[active] + left + right;
         let before = marker_width(start, true);
         let after = marker_width(widths.len() - end, false);
-        // Replacing a marker can fit even when the next tab plus that marker cannot.
+        // A whole side can fit by removing its marker, or expose more than the next tile.
         let left_candidate = if start == 0 {
             None
-        } else if used + widths[start - 1] + marker_width(start - 1, true) + after <= cols {
-            Some((start - 1, left + widths[start - 1]))
-        } else if widths[active] + full_left + right + after <= cols {
-            Some((0, full_left))
         } else {
-            None
+            let next = start - 1;
+            let adjacent_fits = used + widths[next] + marker_width(next, true) + after <= cols;
+            let full_fits = widths[active] + full_left + right + after <= cols;
+            if full_fits && (!adjacent_fits || start > 2) {
+                Some((0, full_left))
+            } else {
+                adjacent_fits.then_some((next, left + widths[next]))
+            }
         };
         let right_candidate = if end == widths.len() {
             None
-        } else if used + widths[end] + before + marker_width(widths.len() - end - 1, false) <= cols
-        {
-            Some((end + 1, right + widths[end]))
-        } else if widths[active] + left + full_right + before <= cols {
-            Some((widths.len(), full_right))
         } else {
-            None
+            let hidden = widths.len() - end;
+            let adjacent_fits =
+                used + widths[end] + before + marker_width(hidden - 1, false) <= cols;
+            let full_fits = widths[active] + left + full_right + before <= cols;
+            if full_fits && (!adjacent_fits || hidden > 2) {
+                Some((widths.len(), full_right))
+            } else {
+                adjacent_fits.then_some((end + 1, right + widths[end]))
+            }
         };
         match (left_candidate, right_candidate) {
-            (Some(candidate), _) if left <= right || right_candidate.is_none() => {
+            // Each surviving marker already exposes the nearest hidden tab.
+            (Some(candidate), _)
+                if right_candidate.is_none_or(|(next, _)| {
+                    let left_gain = start - candidate.0 - usize::from(candidate.0 == 0);
+                    let right_gain = next - end - usize::from(next == widths.len());
+                    left_gain > right_gain || (left_gain == right_gain && left <= right)
+                }) =>
+            {
                 (start, left) = candidate;
             },
             (_, Some(candidate)) => (end, right) = candidate,
@@ -572,7 +593,7 @@ pub fn render_bar(
         &title,
         cols.saturating_sub(tile_padding).min(min_title_budget),
     );
-    let compact_tiles = measure(min_title_budget, tile_padding + cell_width(&compact_title));
+    let mut compact_tiles = measure(min_title_budget, tile_padding + cell_width(&compact_title));
     // Each side can fit through its overflow marker or a complete group of short tiles.
     let side_width = |tiles: &[Run], left| {
         tiles
@@ -581,14 +602,45 @@ pub fn render_bar(
             .sum::<usize>()
             .min(marker_width(tiles.len(), left, edge_width))
     };
-    let reserve = compact_tiles[active].width
-        + side_width(&compact_tiles[..active], true)
+    let side_reserve = side_width(&compact_tiles[..active], true)
         + side_width(&compact_tiles[active + 1..], false);
-    let breadcrumb = breadcrumb(mode, cols.saturating_sub(reserve));
+    let lock_width = if mode.mode == InputMode::Locked {
+        cell_width(" LOCKED ")
+    } else {
+        0
+    };
+    // Admit the breadcrumb with a recognizable active title and fitting side routes.
+    let breadcrumb_budget = cols.saturating_sub(min_active_width + side_reserve);
+    let breadcrumb = breadcrumb(mode, breadcrumb_budget.saturating_sub(lock_width)).or_else(|| {
+        if lock_width > 0 {
+            breadcrumb(mode, breadcrumb_budget)
+        } else {
+            None
+        }
+    });
     let breadcrumb_width = breadcrumb
         .as_ref()
         .map_or(0, |(ancestor, child)| ancestor.width + child.width);
-    let available = cols - breadcrumb_width;
+    let mut available = cols - breadcrumb_width;
+    let locked = lock_width > 0 && available >= min_active_width + lock_width;
+    if locked {
+        available -= lock_width;
+    }
+    let active_limit = if available >= min_active_width + side_reserve {
+        available - side_reserve
+    } else {
+        available
+    };
+    if compact_tiles[active].width > active_limit {
+        compact_tiles[active] = tab(
+            mode,
+            &tabs[active],
+            active % 2 == 1,
+            min_title_budget,
+            active_limit,
+        );
+    }
+    let reserve = compact_tiles[active].width + side_reserve;
     let compact = layout(compact_tiles, available.min(reserve));
     let tab_budget = available.saturating_sub(host_width).max(compact.width);
     let mut tabs_layout = natural_layout(tab_budget);
@@ -599,11 +651,13 @@ pub fn render_bar(
     let hostname = clip(&hostname, host_budget);
     // A wide grapheme can leave part of the hostname budget unused.
     let host_slack = host_budget - cell_width(&hostname);
+    let locked_session_budget = locked.then_some(available - host_budget - tabs_layout.width);
     let mut regions = Vec::new();
     let mut row = prefix(
         mode,
         &hostname,
         breadcrumb,
+        locked_session_budget,
         |width| {
             let Some(available) = cols
                 .checked_sub(width + host_slack)
