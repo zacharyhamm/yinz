@@ -335,3 +335,96 @@ fn a_script_plugin_resolves_with_no_user_plugin_dir_at_all() {
         (explicit, "-- standalone".to_owned())
     );
 }
+
+#[test]
+fn builtin_resolution_config() {
+    use crate::config::Config;
+    use yinz_runtime::builtins::{lookup, Destination};
+    use yinz_runtime::plugin_location::run_plugin_or_alias_from_url;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test-fixture.scm");
+    let file = url::Url::from_file_path(&path).unwrap();
+    fs::write(&path, "(define sentinel #t)").unwrap();
+    let config = Config::from_kdl(
+        &format!(
+            r#"plugins {{
+                scheme location="yinz:%74ab-bar" {{ keep "base"; override "base"; }}
+                repl-alias location="yinz:repl"
+                sdk location="yinz:%74est-fixture"
+                unbound location="yinz:test-fixture-unknown"
+                explicit location="{file}"
+            }}"#
+        ),
+        None,
+    )
+    .unwrap();
+    let select = |name| {
+        let mut target = run_plugin_or_alias_from_url(
+            name,
+            &Some([("override".into(), "caller".into())].into()),
+            Some(&config.plugins),
+            None,
+        )
+        .unwrap();
+        if let yinz_types::input::layout::RunPluginOrAlias::Alias(alias) = &mut target {
+            alias.initial_cwd = Some(dir.path().to_owned());
+            target.populate_run_plugin_if_needed(&config.plugins);
+        }
+        PluginConfig::select_in(&target.get_run_plugin().unwrap(), [dir.path()])
+    };
+    let scheme = select("scheme").unwrap();
+    assert_eq!(scheme.location, builtin_plugin("tab-bar").location);
+    assert_eq!(scheme.path, std::path::Path::new("tab-bar"));
+    assert_eq!(scheme.initial_cwd.as_deref(), Some(dir.path()));
+    assert_eq!(
+        scheme.initial_userspace_configuration.inner()["keep"],
+        "base"
+    );
+    assert_eq!(
+        scheme.initial_userspace_configuration.inner()["override"],
+        "caller"
+    );
+    assert_eq!(
+        select("repl-alias").unwrap().location,
+        builtin_plugin("repl").location
+    );
+    assert_eq!(lookup("repl").unwrap().destination, Destination::Repl);
+    assert_eq!(lookup("tab-bar").unwrap().destination, Destination::Steel);
+    let explicit = select("explicit").unwrap();
+    assert_eq!(
+        explicit.location,
+        RunPluginLocation::File(path.canonicalize().unwrap())
+    );
+    assert_eq!(
+        explicit.resolve_source(Some(dir.path())).unwrap().1,
+        "(define sentinel #t)"
+    );
+    fs::write(dir.path().join("unknown.scm"), "(define impostor #t)").unwrap();
+    assert_eq!(
+        select("yinz:unknown").unwrap_err().to_string(),
+        "unknown builtin unknown"
+    );
+
+    for (alias, tag) in [("sdk", "test-fixture"), ("unbound", "test-fixture-unknown")] {
+        assert!(!yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES.contains(&tag));
+        assert!(!yinz_runtime::builtins::BUILTINS
+            .iter()
+            .any(|entry| entry.tag == tag));
+        match lookup(tag) {
+            Some(entry) => {
+                let plugin = select(alias).unwrap();
+                assert_eq!(entry.destination, Destination::Sdk { pane: true });
+                assert_eq!(
+                    plugin.location,
+                    RunPluginLocation::Yinz(PluginTag::new(tag))
+                );
+                assert_eq!(plugin.path, std::path::Path::new(tag));
+            },
+            None => assert_eq!(
+                select(alias).unwrap_err().to_string(),
+                format!("unknown builtin {tag}")
+            ),
+        }
+    }
+}

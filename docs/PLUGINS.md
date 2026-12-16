@@ -111,7 +111,7 @@ Starting B separately can leave both installations running.
 
 ## Steel Scheme
 
-Scheme sources use `.scm`, `.ss`, or `.sld`. All builtin plugins use Steel.
+Scheme sources use `.scm`, `.ss`, or `.sld`. The shipped builtin plugins use Steel.
 Read [the SDK reference](PLUGIN_SDK.md) for values, host commands, asynchronous
 work, workers, data, and terminal UI. Read [the test API](PLUGIN_TESTING.md) for
 unit tests and disposable-session tests.
@@ -149,7 +149,7 @@ PNG input accepts 8 MiB and render output accepts 16 MiB, including printed and 
 Raw filesystem, process, and network APIs are unavailable. Access host resources through permission-checked commands.
 Use `require` and `provide` for modules. Imports must name a relative `.scm`, `.ss`, or `.sld`
 file inside the entrypoint directory. Repository plugins can import from their repository root.
-Symlinks cannot escape that root. Builtins import only from the installed `plugins/builtins/` tree in the selected Yinz data directory.
+Symlinks cannot escape that root. Steel builtins import only from the installed `plugins/builtins/` tree in the selected Yinz data directory.
 `only-in` and `prefix-in` select and rename imports.
 
 Named workers have separate state and process messages in order:

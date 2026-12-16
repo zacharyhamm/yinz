@@ -4578,7 +4578,7 @@ fn manifest_location_runner_retry_and_git() {
     ));
     assert!(context
         .registry
-        .manifest(&mut context.plugin_config, None)
+        .select(&mut context.plugin_config, None)
         .unwrap_err()
         .to_string()
         .contains("(none)"));

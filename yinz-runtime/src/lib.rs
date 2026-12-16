@@ -4,6 +4,7 @@ pub mod builtin_generation;
 pub mod channels;
 pub mod client_time;
 pub mod common_path;
+pub use yinz_builtins as builtins;
 pub mod consts;
 pub mod envs;
 pub mod errors;

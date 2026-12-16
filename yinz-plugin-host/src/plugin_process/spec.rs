@@ -1,7 +1,8 @@
-//! A spec is consumed once, on the owning thread. Commands cannot carry a Steel image.
+//! A spec is consumed once, on the owning thread. Command recipes use public v1.
 use super::*;
 use crate::steel;
 use std::{ffi::OsString, path::PathBuf};
+use yinz_runtime::{builtins::BUILTIN_SDK_RUNNER_ARG, own_binary::VerifiedImage};
 use yinz_steel::runner_client::{Initialization, Payload};
 
 pub(crate) type ReservedPipe = fn(
@@ -20,6 +21,10 @@ pub(crate) struct RunnerSpec {
 
 pub(crate) enum Recipe {
     Steel(steel::Spec),
+    BuiltinSdk {
+        tag: &'static str,
+        server_environment: fn() -> std::env::VarsOs,
+    },
     Command {
         server_environment: fn() -> std::env::VarsOs,
         env: BTreeMap<String, String>,
@@ -41,6 +46,7 @@ pub(super) enum Launch {
         program: PathBuf,
         args: Vec<OsString>,
         root: PathBuf,
+        image: Option<Arc<VerifiedImage>>,
     },
 }
 
@@ -62,13 +68,40 @@ impl Recipe {
                     Launch::Steel(steel::Launch::resolve(env)?),
                 )
             },
-            command @ Self::Command { .. } => command.prepare_command()?,
+            Self::BuiltinSdk {
+                tag,
+                server_environment,
+            } => {
+                anyhow::ensure!(worker.is_none(), "builtin yinz:{tag} has no named workers");
+                let verified =
+                    || format!("builtin yinz:{tag} requires a verified server executable");
+                let pin = env.worker_image.as_ref().with_context(verified)?;
+                anyhow::ensure!(
+                    pin.verified_image().with_context(verified)?,
+                    "{}",
+                    verified()
+                );
+                let image = pin.image().with_context(verified)?;
+                Self::Command {
+                    server_environment,
+                    env: Default::default(),
+                    program: image.checked_path().with_context(verified)?.to_owned(),
+                    args: [BUILTIN_SDK_RUNNER_ARG.into(), tag.into()].into(),
+                    payload: Payload {
+                        root: env.plugin_own_data_dir.clone(),
+                        entry: None,
+                        runner: Value::Null,
+                    },
+                }
+                .prepare_command(Some(image))?
+            },
+            command @ Self::Command { .. } => command.prepare_command(None)?,
         };
         Ok((module, launch, role))
     }
-    fn prepare_command(self) -> Result<(Module, Launch)> {
+    fn prepare_command(self, image: Option<Arc<VerifiedImage>>) -> Result<(Module, Launch)> {
         match self {
-            Self::Steel(_) => bail!("expected ordinary runner"),
+            Self::Steel(_) | Self::BuiltinSdk { .. } => bail!("expected ordinary runner"),
             Self::Command {
                 server_environment,
                 env: overlay,
@@ -90,6 +123,7 @@ impl Recipe {
                         program,
                         args,
                         root,
+                        image,
                     },
                 ))
             },
@@ -113,20 +147,28 @@ impl Launch {
                 program,
                 args,
                 root,
-            } => Client::command(
-                yinz_steel::runner_client::CommandLaunch {
-                    program: &program,
-                    args: &args,
-                    root: &root,
-                    label,
-                    id,
-                    overlay,
-                    inherited: server_environment().collect(),
-                },
-                cancel,
-                host,
-                report,
-            ),
+                image,
+            } => {
+                if let Some(image) = &image {
+                    image
+                        .checked_path()
+                        .context("validate retained SDK executable")?;
+                }
+                Client::command(
+                    yinz_steel::runner_client::CommandLaunch {
+                        program: &program,
+                        args: &args,
+                        root: &root,
+                        label,
+                        id,
+                        overlay,
+                        inherited: server_environment().collect(),
+                    },
+                    cancel,
+                    host,
+                    report,
+                )
+            },
         }
     }
 }
@@ -173,7 +215,7 @@ pub fn probe_manifest(
     };
     let spec =
         RunnerRegistry(runners.clone(), std::env::vars_os).resolve(name, &path, input, &[])?;
-    let (Module::Command(payload), command) = spec.recipe.prepare_command()? else {
+    let (Module::Command(payload), command) = spec.recipe.prepare_command(None)? else {
         bail!("expected command payload")
     };
     let identity = Initialization {
@@ -250,3 +292,7 @@ impl RunnerSpec {
         role
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "unit/builtin_sdk_launch.rs"]
+mod builtin_sdk_launch_tests;

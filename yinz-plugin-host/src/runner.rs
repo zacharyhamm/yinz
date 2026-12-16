@@ -40,6 +40,9 @@ pub(crate) trait Runner: Debug + Send + Sync {
     fn grants(&self) -> Option<&[yinz_types::data::PermissionType]> {
         None
     }
+    fn resolved_source_path(&self, path: &Path) -> Option<PathBuf> {
+        Some(path.to_owned())
+    }
     fn read_entry(
         &self,
         config: &PluginConfig,

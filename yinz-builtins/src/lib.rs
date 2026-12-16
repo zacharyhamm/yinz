@@ -3,11 +3,11 @@
 /// Private first argument for running a registered SDK builtin in a child.
 pub const BUILTIN_SDK_RUNNER_ARG: &str = "--builtin-sdk-runner";
 
-/// Migration metadata. Installed Scheme sources still serve the current builtins.
+/// Execution destination for a builtin tag.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Destination {
     Steel,
-    Sdk,
+    Sdk { pane: bool },
     Repl,
 }
 
@@ -68,6 +68,22 @@ const fn builtin_names() -> [&'static str; BUILTINS.len()] {
 }
 
 pub fn lookup(tag: &str) -> Option<&'static Builtin> {
+    #[cfg(feature = "builtin-sdk-fixture")]
+    {
+        const FIXTURES: &[Builtin] = &[
+            Builtin {
+                tag: "test-fixture",
+                destination: Destination::Sdk { pane: true },
+            },
+            Builtin {
+                tag: "test-fixture-unknown",
+                destination: Destination::Sdk { pane: true },
+            },
+        ];
+        if let Some(builtin) = FIXTURES.iter().find(|builtin| builtin.tag == tag) {
+            return Some(builtin);
+        }
+    }
     BUILTINS.iter().find(|builtin| builtin.tag == tag)
 }
 

@@ -61,7 +61,7 @@ yinz plugins test demo
 yinz plugins test --file ./plugins/demo/plugin.kdl --kind integration
 ```
 
-Builtin names take precedence, followed by existing Scheme entries such as
+Steel builtin names take precedence, followed by existing Scheme entries such as
 `demo.scm`, then `demo/plugin.kdl`. Explicit Scheme filenames keep their usual
 selection rules. For a manifest, `all` runs integration tests only. Unit tests
 are Steel-only. Use your runner's native test tools for units. Rust plugins

@@ -8,6 +8,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+builtin-sdk-fixture = []
+
 [dependencies]
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false }
 

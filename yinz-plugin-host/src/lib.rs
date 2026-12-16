@@ -10,6 +10,7 @@ mod compilation_worker;
 mod permissions;
 #[doc(hidden)]
 pub use compilation_worker::run_compilation_worker;
+mod builtin_sdk;
 mod event;
 mod host_bridge;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -346,7 +346,7 @@ impl PluginBridge {
         } else {
             Ok(())
         };
-        self.select_manifest(attempt, config, result)
+        self.select_runner(attempt, config, result)
     }
 
     fn acknowledge(&self, attempt: &Attempt) {
@@ -364,14 +364,14 @@ impl PluginBridge {
         }
     }
 
-    fn select_manifest(
+    fn select_runner(
         &mut self,
         attempt: Attempt,
         mut config: PluginConfig,
         result: Result<()>,
     ) -> Result<()> {
         let marker = std::sync::OnceLock::new();
-        let runner = result.and_then(|()| attempt.registry.manifest(&mut config, Some(&marker)));
+        let runner = result.and_then(|()| attempt.registry.select(&mut config, Some(&marker)));
         let mut selection = Selection {
             registry: attempt.registry.clone(),
             config,
@@ -558,7 +558,7 @@ impl PluginBridge {
                         config.repository_root = Some(installed.root);
                         config.installed_commit = installed.commit;
                     });
-                let result = self.select_manifest(pending.attempt, *config, result);
+                let result = self.select_runner(pending.attempt, *config, result);
                 self.advance(id, None);
                 result
             },

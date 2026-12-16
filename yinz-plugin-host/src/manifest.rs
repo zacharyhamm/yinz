@@ -84,20 +84,11 @@ impl Runner for Manifest {
         process: &mut PluginProcess,
         configuration: &BTreeMap<String, String>,
     ) -> Result<bool> {
-        if !process
-            .env()
-            .runner
-            .as_ref()
-            .is_some_and(|ready| ready.supports("describe"))
-        {
-            return Ok(self.file.manifest.pane.applies(configuration));
-        }
-        process.with_runtime(false, |callback| {
-            let outcome = callback.worker.describe(
-                serde_json::to_value(configuration).context("encoding manifest configuration")?,
-            )?;
-            callback.collect(outcome)
-        })
+        describe_pane(
+            process,
+            configuration,
+            self.file.manifest.pane.applies(configuration),
+        )
     }
 
     fn mismatch(&self, scanned: bool, evaluated: bool) -> String {
@@ -134,4 +125,26 @@ impl Runner for Manifest {
         }
         Ok(names.clone())
     }
+}
+
+// Public v1 Describe is optional when the host already has a pane declaration.
+pub(crate) fn describe_pane(
+    process: &mut PluginProcess,
+    configuration: &BTreeMap<String, String>,
+    declared: bool,
+) -> Result<bool> {
+    if !process
+        .env()
+        .runner
+        .as_ref()
+        .is_some_and(|ready| ready.supports("describe"))
+    {
+        return Ok(declared);
+    }
+    process.with_runtime(false, |callback| {
+        let outcome = callback.worker.describe(
+            serde_json::to_value(configuration).context("encoding plugin configuration")?,
+        )?;
+        callback.collect(outcome)
+    })
 }

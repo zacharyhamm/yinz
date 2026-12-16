@@ -5,6 +5,7 @@ use yinz_plugin_sdk::{Capabilities, Error, Event, Host, Plugin};
 struct Fixture {
     label: String,
     value: String,
+    attempt: String,
 }
 
 impl Plugin for Fixture {
@@ -13,8 +14,30 @@ impl Plugin for Fixture {
         ..Capabilities::NONE
     };
 
-    fn load(&mut self, configuration: BTreeMap<String, String>, _: &mut Host<'_>) {
+    fn load(&mut self, configuration: BTreeMap<String, String>, host: &mut Host<'_>) {
         self.label = configuration.get("label").cloned().unwrap_or_default();
+        if let Some(control) = configuration.get("test-control") {
+            let control = std::path::Path::new(control);
+            assert!(
+                control.is_absolute(),
+                "expected absolute SDK fixture control path"
+            );
+            self.attempt = std::fs::read_to_string(control).expect("read SDK fixture control");
+            let plugin = &host.context().plugin;
+            let identity = format!(
+                "sdk-load {} {} plugin={} client={} generation={}",
+                self.attempt,
+                plugin.location.display(),
+                plugin.id,
+                host.actor().id,
+                plugin.generation
+            );
+            if self.attempt.starts_with("fail-") {
+                eprintln!("{identity} pid={}", std::process::id());
+                std::process::exit(73);
+            }
+            println!("{identity}");
+        }
         println!("load {}", self.label);
     }
 
@@ -35,7 +58,10 @@ impl Plugin for Fixture {
 
     fn render(&mut self, rows: usize, columns: usize, _: &mut Host<'_>) -> String {
         println!("render {}", self.label);
-        format!("{}:{} ({rows}x{columns})", self.label, self.value)
+        format!(
+            "{}{}:{} ({rows}x{columns})",
+            self.label, self.attempt, self.value
+        )
     }
 
     fn unload(&mut self, _: &mut Host<'_>) {

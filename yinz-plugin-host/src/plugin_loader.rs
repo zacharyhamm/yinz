@@ -271,7 +271,7 @@ impl PluginLoader {
     pub fn start_plugin(&mut self) -> Result<()> {
         if self.prefetched_source.is_none()
             && self.runner.grants().is_none()
-            && let Some(runner) = self.registry.manifest(&mut self.plugin_config, None)?
+            && let Some(runner) = self.registry.select(&mut self.plugin_config, None)?
         {
             anyhow::ensure!(
                 runner.build().is_none(),
@@ -370,7 +370,7 @@ impl PluginLoader {
         };
 
         let mut plugin_env = self.create_plugin_env();
-        plugin_env.resolved_source_path = Some(prepared.path.clone());
+        plugin_env.resolved_source_path = self.runner.resolved_source_path(&prepared.path);
         {
             let mut plugin_map = self.plugin_map.lock().unwrap();
             anyhow::ensure!(

@@ -3529,3 +3529,329 @@ plugins {{ my-tools location="{}"; }}
         assert!(recovered["plugins"][0]["latest_error"].is_null());
     }
 }
+
+#[cfg(all(
+    feature = "builtin-sdk-fixture",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn builtin_sdk_resolution_live() {
+    use std::{collections::BTreeSet, fs, time::Instant};
+
+    const ALIAS: &str = "sdk-pane";
+    const URL: &str = "yinz:test-fixture";
+    const SDK: &str = "yinz-plugin-sdk";
+    let session = Session::start_with_command(
+        |dir, start| {
+            start
+                .env_remove("YINZ_COMPILATION_WORKER")
+                .env_remove("YINZ_TEST_WORKER_GENERATION");
+            let control = dir.canonicalize().unwrap().join("sdk-control");
+            fs::write(&control, "initial").unwrap();
+            let peer = std::env::var("YINZ_TEST_V1_RUNNER").unwrap();
+            let manifest = dir.join("tools");
+            fs::create_dir(&manifest).unwrap();
+            fs::write(manifest.join("entry.data"), "logs").unwrap();
+            fs::write(
+                manifest.join("plugin.kdl"),
+                "runner \"builtin-sdk\"\nentrypoint \"entry.data\"\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("config.kdl"),
+                format!(
+                    r#"
+load_plugins clear-defaults=true {{}}
+detachable_panes false
+plugin_runners {{ builtin-sdk {peer:?} "manifest-local" "fixture"; }}
+plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }}; }}
+"#
+                ),
+            )
+            .unwrap();
+        },
+        true,
+    );
+    let deadline = || Instant::now() + yinz_test_support::default_timeout();
+    let root = session.0.path();
+    let control = root.canonicalize().unwrap().join("sdk-control");
+    let manifest_trace = root.join("tools/calls");
+    let configuration = json!({"test-control": control}).to_string();
+    let exact_configuration = ["--configuration-json", configuration.as_str()];
+    let select_configuration = |target: &str| {
+        if target == URL {
+            exact_configuration.as_slice()
+        } else {
+            &[]
+        }
+    };
+    let log = |target: &str| {
+        let mut args = vec!["plugins", "log", target, "--lines", "150", "--json"];
+        args.extend_from_slice(select_configuration(target));
+        success(session.run(&args, None))
+    };
+    let clients = |count| {
+        let deadline = deadline();
+        loop {
+            let text = session.plugin_cli(&["action", "list-clients"]);
+            let ids: Vec<u64> = text
+                .lines()
+                .skip(1)
+                .map(|line| line.split_whitespace().next().unwrap().parse().unwrap())
+                .collect();
+            if ids.len() == count {
+                break ids;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {count} terminal clients: {text}"
+            );
+        }
+    };
+    let wait_status = |target: &str, state: &str, predicate: &dyn Fn(&Value, &str) -> bool| {
+        let deadline = deadline();
+        loop {
+            let record = log(target);
+            let status = &record["plugins"][0];
+            let output = record["output"].as_str().unwrap();
+            if status["state"] == state && predicate(status, output) {
+                break record;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{target} never reached {state}: {record}"
+            );
+        }
+    };
+    let _second = AttachedClient::new(root);
+    let initial = clients(2);
+    let install_dir = root.join("yinz/plugins");
+    let stale = install_dir.join("builtins/test-fixture.scm");
+    assert!(!stale.exists());
+    let publisher = fs::File::open(&install_dir).unwrap();
+    publisher.try_lock().unwrap();
+    let (status, _, stderr) = yinz_server::plugin_authoring::worker::supervise(
+        &mut session.cmd(&["action", "launch-or-focus-plugin", ALIAS]),
+        &[],
+        yinz_test_support::default_timeout(),
+    )
+    .expect("SDK admission must finish while builtin publication is locked");
+    assert!(
+        status.success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let started = wait_status(ALIAS, "running", &|status, _| {
+        status["clients"] == json!(initial)
+    });
+    let id = started["plugins"][0]["id"].as_u64().unwrap();
+    let pane = format!("plugin_{id}");
+    session.rendered(&pane, "initial:");
+    publisher.unlock().unwrap();
+
+    let generations = std::cell::RefCell::new(BTreeSet::new());
+    let healthy = |target: &str, owners: &[u64], token: &str, new_owners: &[u64]| {
+        let record = wait_status(target, "running", &|status, output| {
+            status["clients"] == json!(owners)
+                && new_owners.iter().all(|client| {
+                    let guest =
+                        format!("sdk-load {token} {URL} plugin={id} client={client} generation=");
+                    output.lines().any(|line| line.contains(&guest))
+                })
+        });
+        let status = &record["plugins"][0];
+        assert_eq!(status["id"], id, "{record}");
+        assert_eq!(status["location"], URL);
+        assert_eq!(status["runner_name"], SDK);
+        assert_eq!(status["protocol_version"], 1);
+        assert_eq!(status["shared"], false);
+        assert!(status["latest_error"].is_null(), "{record}");
+        let output = record["output"].as_str().unwrap();
+        for client in new_owners {
+            let guest = format!("sdk-load {token} {URL} plugin={id} client={client} generation=");
+            let generation: u64 = output
+                .lines()
+                .find_map(|line| line.split_once(&guest))
+                .unwrap_or_else(|| panic!("{guest} missing from {output}"))
+                .1
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                generations.borrow_mut().insert(generation),
+                "generation reused: {output}"
+            );
+            let host = format!("plugin={id} client={client} generation={generation} phase=load");
+            assert!(
+                output
+                    .lines()
+                    .any(|line| line.contains(&host) && line.contains("ok=true")),
+                "{output}"
+            );
+        }
+        session.rendered(&pane, &format!("{token}:"));
+        assert!(!manifest_trace.exists());
+    };
+    healthy(ALIAS, &initial, "initial", &initial);
+    fs::write(
+        &stale,
+        r#"(yinz-declare-pane) (define (render rows columns) "STALE_SCHEME")"#,
+    )
+    .unwrap();
+    fs::copy(
+        &stale,
+        install_dir.join("builtins/test-fixture-unknown.scm"),
+    )
+    .unwrap();
+    let reload = |target: &str, token: &str| {
+        fs::write(&control, token).unwrap();
+        let mut args = vec!["plugins", "reload", target, "--json"];
+        args.extend_from_slice(select_configuration(target));
+        let record = success(session.run(&args, None));
+        assert_eq!(record["plugins"][0]["id"], id, "{record}");
+    };
+    for (target, token) in [(ALIAS, "alias"), (URL, "url"), (&pane, "id")] {
+        reload(target, token);
+        healthy(target, &initial, token, &initial);
+    }
+    for target in [ALIAS, URL, &pane] {
+        let record = log(target);
+        assert_eq!(record["plugins"][0]["id"], id);
+        assert!(record["output"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("sdk-load id {URL} plugin={id}")));
+    }
+
+    fs::write(&control, "attach").unwrap();
+    let _third = AttachedClient::new(root);
+    let established = clients(3);
+    let joining = |owners: &[u64], previous: &[u64]| {
+        let added: Vec<_> = owners
+            .iter()
+            .copied()
+            .filter(|id| !previous.contains(id))
+            .collect();
+        assert_eq!(added.len(), 1);
+        added[0]
+    };
+    let third = joining(&established, &initial);
+    // The new client may render elsewhere. Its guest Load identity and the host's
+    // generation-specific Load record confirm that it owns a new copy.
+    let attached = wait_status(ALIAS, "running", &|status, output| {
+        status["clients"] == json!(established)
+            && output.contains(&format!(
+                "sdk-load attach {URL} plugin={id} client={third} generation="
+            ))
+    });
+    let output = attached["output"].as_str().unwrap();
+    let guest = format!("sdk-load attach {URL} plugin={id} client={third} generation=");
+    let generation: u64 = output
+        .lines()
+        .find_map(|line| line.split_once(&guest))
+        .unwrap()
+        .1
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(generations.borrow_mut().insert(generation));
+    assert!(output.lines().any(|line| line.contains(&format!(
+        "plugin={id} client={third} generation={generation} phase=load"
+    )) && line.contains("ok=true")));
+
+    fs::write(&control, "fail-attach").unwrap();
+    let fourth_client = AttachedClient::new(root);
+    let connected = clients(4);
+    let fourth = joining(&connected, &established);
+    wait_status(ALIAS, "running", &|status, output| {
+        status["clients"] == json!(established)
+            && status["latest_error"].is_null()
+            && output.contains(&format!(
+                "sdk-load fail-attach {URL} plugin={id} client={fourth} generation="
+            ))
+            && output.lines().any(|line| {
+                line.contains(&format!("plugin={id} client={fourth} generation="))
+                    && line.contains("phase=load")
+                    && line.contains("ok=false")
+            })
+    });
+    drop(fourth_client);
+    assert_eq!(clients(3), established);
+    session.rendered(&pane, "id:");
+    let pipe = session.run(
+        &["pipe", "--plugin", ALIAS, "--name", "probe", "payload"],
+        None,
+    );
+    failure(pipe, &format!("selected runner \"{SDK}\""));
+    assert_eq!(log(ALIAS)["plugins"][0]["state"], "running");
+
+    reload(&pane, "fail-reload");
+    let failed = wait_status(&pane, "failed", &|status, output| {
+        status["clients"] == json!([])
+            && output.contains(&format!("sdk-load fail-reload {URL} plugin={id}"))
+    });
+    assert_eq!(failed["plugins"][0]["location"], URL);
+    assert!(
+        failed["plugins"][0]["latest_error"]
+            .as_str()
+            .unwrap()
+            .contains("sdk-load fail-reload"),
+        "{failed}"
+    );
+    let output = failed["output"].as_str().unwrap();
+    let pids: Vec<i32> = output
+        .lines()
+        .filter(|line| line.contains("sdk-load fail-reload"))
+        .filter_map(|line| {
+            line.split_once(" pid=")?
+                .1
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .collect();
+    assert!(!pids.is_empty(), "{output}");
+    let retired_by = deadline();
+    for pid in pids {
+        loop {
+            // Signal zero probes liveness without sending a signal.
+            if unsafe { nix::libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(nix::libc::ESRCH)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < retired_by,
+                "failed SDK process {pid} remained alive"
+            );
+            std::thread::yield_now();
+        }
+    }
+    reload(&pane, "recovered");
+    healthy(&pane, &established, "recovered", &established);
+
+    let unbound = "yinz:test-fixture-unknown";
+    success(session.run(&["plugins", "start", unbound, "--json"], None));
+    wait_status(unbound, "failed", &|status, output| {
+        status["clients"] == json!([]) && output.contains("unknown builtin SDK identity")
+    });
+    assert!(!manifest_trace.exists());
+
+    let explicit = url::Url::from_file_path(stale.canonicalize().unwrap()).unwrap();
+    session.load_plugin(explicit.as_str());
+    let file = wait_status(explicit.as_str(), "running", &|_, _| true);
+    let file_id = file["plugins"][0]["id"].as_u64().unwrap();
+    assert_ne!(file_id, id);
+    assert_eq!(file["plugins"][0]["location"], explicit.as_str());
+    session.rendered(&format!("plugin_{file_id}"), "STALE_SCHEME");
+
+    success(session.run(&["plugins", "start", "./tools", "--json"], None));
+    let manifest = wait_status("./tools", "running", &|_, output| {
+        output.contains("output-tools")
+    });
+    assert_eq!(manifest["plugins"][0]["runner_name"], "script");
+    assert!(fs::read_to_string(manifest_trace)
+        .unwrap()
+        .contains("init tools"));
+}

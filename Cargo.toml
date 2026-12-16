@@ -351,7 +351,7 @@ assets = [
 
 [features]
 default = ["vendored_curl", "native-terminal"]
-builtin-sdk-fixture = []
+builtin-sdk-fixture = ["yinz-runtime/builtin-sdk-fixture"]
 native-terminal = ["dep:yinz-native-terminal"]
 vendored_curl = ["dep:openssl-sys", "dep:curl-sys", "curl-sys/static-curl"]
 unstable = ["yinz-client/unstable"]

@@ -111,3 +111,97 @@ fn source_resolves_the_file_and_reads_edits_on_reload() {
         assert_eq!(&*selected.source, source);
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn builtin_resolution_loader() {
+    use crate::{runner::Runner, runner_registry::RunnerRegistry, steel::preparation::Steel};
+    use std::{fs, path::Path};
+
+    let data = tempfile::tempdir().unwrap();
+    let config = yinz_config::config::Config::from_kdl(
+        r#"plugin_runners { builtin-sdk "/usr/bin/true"; }"#,
+        None,
+    )
+    .unwrap();
+    let registry = RunnerRegistry(config.plugin_runners, std::env::vars_os);
+    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    let root = data.path().join("plugins/builtins");
+    let source = root.join("test-fixture.scm");
+    let read = |config: &PluginConfig, runner: &dyn Runner| {
+        let entry = runner
+            .read_entry(config, [None, None], data.path())
+            .unwrap();
+        runner.prepare(entry, false).unwrap()
+    };
+    for tag in ["tab-bar", "repl"] {
+        let mut config = builtin_plugin(tag);
+        assert!(registry.select(&mut config, None).unwrap().is_none());
+        let prepared = read(&config, &Steel);
+        assert_eq!(prepared.path, root.join(format!("{tag}.scm")));
+        assert!(prepared.source.is_some() && prepared.guard.is_some());
+    }
+
+    let stale = r#"(yinz-declare-pane) (define (render rows columns) "STALE_SCHEME")"#;
+    for exists in [false, true] {
+        if exists {
+            fs::write(&source, stale).unwrap();
+        }
+        if yinz_runtime::builtins::lookup("test-fixture").is_some() {
+            let mut config = builtin_plugin("test-fixture");
+            let runner = registry.select(&mut config, None).unwrap().unwrap();
+            let prepared = read(&config, runner.as_ref());
+            assert_eq!(prepared.path, Path::new("test-fixture"));
+            assert!(prepared.source.is_none() && prepared.guard.is_none());
+            assert!(runner.resolved_source_path(&prepared.path).is_none());
+            assert_eq!(
+                prepared.declaration,
+                Some(yinz_types::pane_declaration::PaneDeclaration::Always)
+            );
+            assert!(matches!(
+                runner.spec(&prepared, &registry).unwrap().recipe,
+                crate::plugin_process::Recipe::BuiltinSdk {
+                    tag: "test-fixture",
+                    ..
+                }
+            ));
+            for error in [
+                yinz_steel_builtins::builtin_path(data.path(), "test-fixture").unwrap_err(),
+                crate::agent_provider::inspect_agent_provider("yinz:test-fixture", data.path())
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains("has no Scheme source"),
+                    "{error:#}"
+                );
+            }
+        }
+    }
+
+    let mut direct = PluginConfig::from_run_plugin(&RunPlugin {
+        location: RunPluginLocation::File(source.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(registry.select(&mut direct, None).unwrap().is_none());
+    assert_eq!(read(&direct, &Steel).source.as_deref(), Some(stale));
+
+    let manifest = data.path().join("plugin.kdl");
+    fs::write(data.path().join("entry.data"), "fixture").unwrap();
+    fs::write(
+        &manifest,
+        "runner \"builtin-sdk\"\nentrypoint \"entry.data\"\n",
+    )
+    .unwrap();
+    let mut config = PluginConfig::from_run_plugin(&RunPlugin {
+        location: RunPluginLocation::File(manifest),
+        ..Default::default()
+    })
+    .unwrap();
+    let runner = registry.select(&mut config, None).unwrap().unwrap();
+    let prepared = read(&config, runner.as_ref());
+    assert!(matches!(
+        runner.spec(&prepared, &registry).unwrap().recipe,
+        crate::plugin_process::Recipe::Command { .. }
+    ));
+}

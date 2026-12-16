@@ -56,8 +56,28 @@ pub(crate) enum Input {
 }
 
 impl RunnerRegistry {
-    /// Select a manifest runner once per load. Other entries keep the caller's runner.
-    pub(crate) fn manifest(
+    /// Select a builtin before discovering manifests or reading Scheme source.
+    pub(crate) fn select(
+        &self,
+        config: &mut yinz_config::plugins::PluginConfig,
+        attempt: Option<&std::sync::OnceLock<String>>,
+    ) -> Result<Option<Arc<dyn crate::runner::Runner>>> {
+        use yinz_runtime::builtins::{lookup, Destination};
+        use yinz_types::input::layout::RunPluginLocation;
+        if let RunPluginLocation::Yinz(tag) = &config.location {
+            let builtin = lookup(tag.as_str()).with_context(|| format!("unknown builtin {tag}"))?;
+            return Ok(match builtin.destination {
+                Destination::Sdk { pane } => Some(Arc::new(crate::builtin_sdk::Sdk {
+                    tag: builtin.tag,
+                    pane,
+                })),
+                Destination::Steel | Destination::Repl => None,
+            });
+        }
+        self.manifest(config, attempt)
+    }
+
+    fn manifest(
         &self,
         config: &mut yinz_config::plugins::PluginConfig,
         attempt: Option<&std::sync::OnceLock<String>>,
