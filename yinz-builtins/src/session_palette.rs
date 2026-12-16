@@ -281,7 +281,7 @@ impl Pickers {
             });
             slot.insert(id);
             let label = single_line(&row.label);
-            let mut description = single_line(&row.description);
+            let description = single_line(&row.description);
             let mut target = row.target;
             // A changed row can still match the last ordinary summary the user saw.
             let changed_from = match &target {
@@ -295,22 +295,22 @@ impl Pickers {
                 },
                 _ => None,
             };
-            // Preserve the original search order when display puts pane status first.
-            let search_suffix = row
-                .pane_status
-                .as_ref()
-                .map_or_else(String::new, |(tab, status)| {
-                    format!(" (tab {tab}) · {status}")
-                });
             let matches_query = |summary: &str| {
-                subsequence(
-                    &query_lower,
-                    &format!("{label} {summary}{search_suffix}").to_lowercase(),
-                )
+                subsequence(&query_lower, &format!("{label} {summary}").to_lowercase())
             };
-            if matches_query(&description)
-                || changed_from.is_some_and(|(_, summary)| matches_query(summary))
-            {
+            let (matched, mut description) = if let Some((tab, status)) = row.pane_status {
+                let rendered = clip_line(
+                    &format!("Tab {tab} · {status} · {description}"),
+                    "",
+                    TEXT_BYTES,
+                );
+                let matched = matches_query(&rendered)
+                    || matches_query(&format!("{description} (tab {tab}) · {status}"));
+                (matched, rendered)
+            } else {
+                (matches_query(&description), description)
+            };
+            if matched || changed_from.is_some_and(|(_, summary)| matches_query(summary)) {
                 let label = if let Some(label) = labels.remove(&index) {
                     label
                 } else if let Some(number) =
@@ -323,9 +323,6 @@ impl Pickers {
                 if changed_from.is_some() {
                     description = format!("{CHANGED_KIND} · {description}");
                     target = Target::Status(CHANGED_KIND.into());
-                }
-                if let Some((tab, status)) = row.pane_status {
-                    description = format!("Tab {tab} · {status} · {description}");
                 }
                 matches.push((id, label, description, target));
             }
@@ -592,11 +589,27 @@ fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
                     hosts.retain(is_status);
                 }
             }
+            // Nameless inventory rows report loading, no sessions, or a discovery problem.
+            let failed: Vec<_> = hosts
+                .iter()
+                .copied()
+                .filter(|host| {
+                    let status = &rows[host.1].description;
+                    name.is_none()
+                        && is_status(host)
+                        && !status.trim_end_matches('…').eq_ignore_ascii_case("loading")
+                        && !status.eq_ignore_ascii_case("no live sessions")
+                })
+                .collect();
             for (i, host_row @ &(_, index)) in hosts.iter().enumerate() {
                 if name.is_none() && !is_status(host_row) {
                     continue;
                 }
-                let host = if hosts.len() == 1 {
+                let host = if failed.len() > 1
+                    && let Ok(peer) = failed.binary_search_by_key(&index, |&(_, index)| index)
+                {
+                    host_excerpt(&failed, peer)
+                } else if hosts.len() == 1 {
                     clipped.clone()
                 } else {
                     host_excerpt(&hosts, i)

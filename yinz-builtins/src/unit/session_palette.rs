@@ -404,22 +404,29 @@ fn long_discovery_status_labels_keep_distinguishing_host_text() {
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0].id, rows[0].id);
 
-    let tail = "z".repeat(30);
-    let aliases = ["east", "west"]
-        .map(|region| ["a", "b"].map(|variant| format!("{prefix}-{region}-{tail}-{variant}.net")));
+    let middle = "z".repeat(30);
+    let tail = "y".repeat(32);
+    let aliases = ["east", "west"].map(|region| {
+        [
+            format!("{prefix}-{region}-{middle}-a-{tail}-{region}-failed.net"),
+            format!("{prefix}-{region}-{middle}-a-{tail}-{region}-ready.net"),
+            format!("{prefix}-{region}-{middle}-b-{tail}-scanning.net"),
+        ]
+    });
     let mut mixed = Inventory {
         entries: aliases
             .iter()
             .flatten()
-            .map(|alias| entry(Destination::Remote(alias.clone()), None, "Loading"))
+            .map(|alias| entry(Destination::Remote(alias.clone()), None, "loading…"))
             .collect(),
         ..refreshed
     };
     let loading = test.page("Loading", observation(&snapshot, Some(&mixed)));
-    for (pair, name) in mixed.entries.chunks_exact_mut(2).zip(["build", "deploy"]) {
-        pair[0].status = "Discovery failed".into();
-        pair[1].name = Some(name.into());
-        pair[1].status = "Running".into();
+    let failure = "discovery failed; check SSH and Yinz versions";
+    for (group, name) in mixed.entries.chunks_exact_mut(3).zip(["build", "deploy"]) {
+        group[0].status = failure.into();
+        group[1].name = Some(name.into());
+        group[1].status = "Running".into();
     }
     let obs = || observation(&snapshot, Some(&mixed));
     let failed = test.page("Discovery failed", obs());
@@ -427,11 +434,11 @@ fn long_discovery_status_labels_keep_distinguishing_host_text() {
     for (index, region) in ["east", "west"].into_iter().enumerate() {
         let row = &failed[index];
         assert!(row.label.contains(region), "{}", row.label);
-        assert_eq!(row.id, loading[2 * index].id);
+        assert_eq!(row.id, loading[3 * index].id);
         let matched = test.page(&aliases[index][0], obs());
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id, row.id);
-        assert_eq!(test.resolve(row, obs()), Err("Discovery failed".into()));
+        assert_eq!(test.resolve(row, obs()), Err(failure.into()));
     }
 }
 
@@ -1083,9 +1090,11 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
     assert!(rows[1].label.contains("display plugin title"));
     assert!(rows[1].description.starts_with("Tab 1 · Running · "));
     assert!(rows[1].description.ends_with('…'));
-    let exited = test.page("displayed name Exited (6)", observation(&snapshot, None));
-    assert_eq!(exited.len(), 1);
-    assert_eq!(exited[0].id, rows[0].id);
+    for query in ["displayed name Exited (6)", "Tab 1 · Exited (6) · local"] {
+        let exited = test.page(query, observation(&snapshot, None));
+        assert_eq!(exited.len(), 1);
+        assert_eq!(exited[0].id, rows[0].id);
+    }
     assert_eq!(
         test.resolve(&rows[0], observation(&snapshot, None)),
         Ok(Intent::FocusPane(terminal))
@@ -1158,9 +1167,15 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
         assert!(rows[index]
             .description
             .starts_with(&format!("Tab {number} · Running · ")));
-        let matched = test.page(&format!("{shared} (tab {number})"), obs());
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].id, rows[index].id);
+        assert!(rows[index].description.ends_with('…'));
+        for query in [
+            format!("{shared} (tab {number})"),
+            rows[index].description.clone(),
+        ] {
+            let matched = test.page(&query, obs());
+            assert_eq!(matched.len(), 1, "{query}");
+            assert_eq!(matched[0].id, rows[index].id);
+        }
         assert_eq!(test.resolve(&rows[index], obs()), Ok(Intent::FocusPane(id)));
     }
 }
