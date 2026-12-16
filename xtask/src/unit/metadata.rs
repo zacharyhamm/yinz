@@ -849,7 +849,7 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
         (
             "project-data",
             Some("default-plugins/project-data"),
-            json!("dev"),
+            Value::Null,
             true,
             json!([]),
         ),
@@ -900,10 +900,7 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
         assert!(tree
             .lines()
             .any(|line| line.starts_with("yinz-plugin-sdk ")));
-        assert_eq!(
-            tree.lines().any(|line| line.starts_with("project-data ")),
-            fixture
-        );
+        assert!(tree.lines().any(|line| line.starts_with("project-data ")));
         validate_resolved_graph(root, &tree, edges, ENGINES).unwrap();
         validate_plugin_graph(root, &tree).unwrap();
         let forbidden: Vec<_> = SDK_FORBIDDEN_PACKAGES

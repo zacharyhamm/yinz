@@ -1,0 +1,960 @@
+use super::*;
+use std::{collections::BTreeMap, fs, os::unix::fs::symlink, process};
+use yinz_plugin_sdk::{
+    json, protocol,
+    testing::{parent, Harness},
+    types::{
+        pick::{PickCommand, PickResult},
+        plugin_data::{ApplyReport, DataRows, DataSchemaInfo, DataValue},
+    },
+    v1::Operation,
+    Plugin,
+};
+
+#[derive(Default)]
+struct Adapter {
+    wizard: Option<Wizard>,
+    action: RefCell<Option<Action>>,
+}
+
+impl Plugin for Adapter {
+    fn load(&mut self, _: BTreeMap<String, String>, host: &mut Host<'_>) {
+        self.wizard = Some(Wizard::start(host).unwrap());
+    }
+
+    fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
+        let wizard = self.wizard.as_ref().unwrap();
+        if matches!(event, Event::InputReceived) {
+            wizard.act(self.action.take().unwrap(), host);
+        } else {
+            wizard.update(event, host);
+        }
+        false
+    }
+
+    fn unload(&mut self, host: &mut Host<'_>) {
+        self.wizard.as_ref().unwrap().unload(host);
+    }
+}
+
+type Test = Harness<Adapter>;
+
+fn actor() -> Actor {
+    Actor {
+        id: 1,
+        generation: Some("00000000-0000-0000-0000-000000000001".into()),
+    }
+}
+
+fn setup(cwd: &str) -> Test {
+    let mut test = Harness::start(Adapter::default(), parent()).unwrap();
+    test.expect_raw(
+        json!("GetPluginIds"),
+        Ok(json!({
+            "plugin_id": 1, "yinz_pid": 5, "initial_cwd": cwd,
+            "client_id": 1, "hostname": "test", "host_id": "test"
+        })),
+    );
+    unit(
+        &mut test,
+        Command::Subscribe(
+            [
+                EventType::BeforeClose,
+                EventType::FailedToChangeHostFolder,
+                EventType::HostFolderChanged,
+            ]
+            .into(),
+        ),
+    );
+    let loaded = test.load(actor(), BTreeMap::new(), false).unwrap();
+    assert_eq!(loaded.value, Ok(yinz_plugin_sdk::v1::Value::Unit));
+    test
+}
+
+fn unit(test: &mut Test, command: Command) {
+    test.expect(command, TypedReply::Unit(())).unwrap();
+}
+
+fn deny(test: &mut Test, command: Command, message: &str) {
+    test.expect_raw(
+        protocol::encode_command(command).unwrap(),
+        Err(message.into()),
+    );
+}
+
+fn deliver(test: &mut Test, event: Event) {
+    test.update(actor(), event).unwrap();
+    test.verify().unwrap();
+}
+
+fn act(test: &mut Test, action: Action) {
+    test.plugin().action.replace(Some(action));
+    deliver(test, Event::InputReceived);
+}
+
+fn view(test: &Test) -> View {
+    test.plugin().wizard.as_ref().unwrap().view()
+}
+
+fn draft(directory: &str, folder: &str, name: &str) -> Draft {
+    Draft {
+        directory: directory.into(),
+        name: name.into(),
+        folder: folder.into(),
+    }
+}
+
+fn edit(test: &mut Test, directory: &str, folder: &str, name: &str) {
+    act(test, Action::Edit(draft(directory, folder, name)));
+}
+
+fn mount() -> Command {
+    Command::ChangeHostFolder("/".into())
+}
+
+fn root_ready() -> Event {
+    Event::HostFolderChanged("/".into())
+}
+
+fn expect_probe(test: &mut Test, path: &str, serial: u64) {
+    unit(
+        test,
+        Command::Subscribe([EventType::RunCommandResult].into()),
+    );
+    test.expect_run_command(probe(path.into()), serial).unwrap();
+}
+
+fn submit(test: &mut Test, path: &str) -> BTreeMap<String, String> {
+    unit(test, mount());
+    act(test, Action::Submit);
+    assert_eq!(view(test).phase, Phase::Pending);
+    expect_probe(test, path, 1);
+    deliver(test, root_ready());
+    assert_eq!(view(test).phase, Phase::Pending);
+    let Some(Command::RunCommand(_, _, _, context, ..)) = &test.commands().last().unwrap().decoded
+    else {
+        panic!("expected folder probe");
+    };
+    context.clone()
+}
+
+fn checked(context: BTreeMap<String, String>, root: &str) -> Event {
+    Event::RunCommandResult(Some(0), format!("{root}\n").into_bytes(), vec![], context)
+}
+
+fn release_probe(test: &mut Test) {
+    unit(
+        test,
+        Command::Unsubscribe([EventType::RunCommandResult].into()),
+    );
+}
+
+fn picker(test: &mut Test, root: &str, serial: u64) -> String {
+    let id = format!("yinz.sdk:1:{serial}");
+    unit(test, Command::Subscribe([EventType::PickResult].into()));
+    test.expect(
+        Command::Pick(PickCommand::Start {
+            request_id: id.clone(),
+            options: PickOptions {
+                kind: PickKind::Directory,
+                roots: Some(vec![root.into()]),
+                extensions: None,
+                hidden: None,
+                timeout_ms: None,
+            },
+        }),
+        TypedReply::Pick(None),
+    )
+    .unwrap();
+    act(test, Action::Browse);
+    assert_eq!(view(test).phase, Phase::Browsing);
+    id
+}
+
+fn pick_reply(id: &str, path: Option<&str>) -> Event {
+    Event::PickResult(PickResult {
+        request_id: id.into(),
+        result: Ok(path.map(str::to_owned)),
+    })
+}
+
+fn release_picker(test: &mut Test) {
+    unit(test, Command::Unsubscribe([EventType::PickResult].into()));
+}
+
+fn home(test: &mut Test, value: Option<&str>) {
+    test.expect(
+        Command::GetSessionEnvironmentVariables,
+        TypedReply::StringMap(
+            value
+                .map(|value| ("HOME".into(), value.into()))
+                .into_iter()
+                .collect(),
+        ),
+    )
+    .unwrap();
+}
+
+fn schema() -> Command {
+    Command::DataDefineEntity {
+        namespace: Some("shared:yinz".into()),
+        def: store::project_def(),
+        allow_destructive: false,
+    }
+}
+
+fn define(test: &mut Test) {
+    test.expect(
+        schema(),
+        TypedReply::DataSchema(DataSchemaInfo {
+            namespace: "shared:yinz".into(),
+            entity: "project".into(),
+            version: 1,
+            created: true,
+            attrs_added: vec![],
+            indexes_created: vec![],
+            full_text_rebuilt: false,
+        }),
+    )
+    .unwrap();
+}
+
+fn rows(entries: &[(&str, &str, i64, i64)]) -> DataRows {
+    DataRows {
+        columns: ["id", "rev", "name", "root", "remote"]
+            .map(str::to_owned)
+            .to_vec(),
+        rows: entries
+            .iter()
+            .map(|&(name, root, id, rev)| {
+                vec![
+                    DataValue::Int(id),
+                    DataValue::Int(rev),
+                    DataValue::Text(name.into()),
+                    DataValue::Text(root.into()),
+                    DataValue::Text("git@example:repo".into()),
+                ]
+            })
+            .collect(),
+        ..DataRows::default()
+    }
+}
+
+fn fetch(test: &mut Test, name: &str, root: &str, result: DataRows) {
+    test.expect(
+        Command::DataFetch {
+            request: store::project_list_request()
+                .in_namespace("shared:yinz")
+                .filter(Pred::eq("name", name).or(Pred::eq("root", root))),
+        },
+        TypedReply::DataFetch(result),
+    )
+    .unwrap();
+}
+
+fn expect_providers(test: &mut Test) {
+    test.expect(
+        Command::GetAgentProviders,
+        TypedReply::AgentProviders(vec![]),
+    )
+    .unwrap();
+}
+
+fn enter_launch() -> Test {
+    let mut test = setup("/work");
+    edit(&mut test, "src", "", "");
+    let context = submit(&mut test, "/work/src");
+    define(&mut test);
+    fetch(
+        &mut test,
+        "real",
+        "/real",
+        rows(&[("project", "/real", 5, 7)]),
+    );
+    expect_providers(&mut test);
+    release_probe(&mut test);
+    deliver(&mut test, checked(context, "/real"));
+    assert_eq!(view(&test).project.unwrap().name, "project");
+    assert_eq!(view(&test).phase, Phase::LaunchChoice);
+    test
+}
+
+fn agent(test: &mut Test, request: AgentRequest) -> String {
+    let state = test.plugin().wizard.as_ref().unwrap().0.borrow();
+    let id = format!("project-wizard:{}:{}", state.wizard_id, state.request + 1);
+    drop(state);
+    unit(
+        test,
+        Command::AgentControl {
+            id: id.clone(),
+            request: serde_json::to_string(&request).unwrap(),
+        },
+    );
+    id
+}
+
+fn subscribe_agent(test: &mut Test) {
+    unit(test, Command::Subscribe([EventType::CustomMessage].into()));
+}
+
+fn spawn_request() -> AgentRequest {
+    AgentRequest::Spawn {
+        placement: Default::default(),
+        spec: AgentSpawnSpec {
+            kind: Some("codex".into()),
+            allow_outside_worktree: Some(true),
+            ..Default::default()
+        },
+        cwd: Some("/real".into()),
+        project: Some("project".into()),
+        remote_host: None,
+    }
+}
+
+fn launch_agent(test: &mut Test) -> String {
+    subscribe_agent(test);
+    let id = agent(test, spawn_request());
+    act(test, Action::LaunchAgent("codex".into()));
+    assert_eq!(view(test).phase, Phase::Pending);
+    id
+}
+
+fn response(id: &str, reply: Value) -> Event {
+    Event::CustomMessage(
+        "agent-response".into(),
+        json!({"id": id, "response": reply}).to_string(),
+    )
+}
+
+fn mismatches(test: &mut Test, id: &str, reply: &Value) {
+    deliver(test, response("other-request", reply.clone()));
+    let Event::CustomMessage(_, payload) = response(id, reply.clone()) else {
+        unreachable!()
+    };
+    deliver(test, Event::CustomMessage("other-topic".into(), payload));
+    for other in [
+        Actor { id: 2, ..actor() },
+        Actor {
+            generation: None,
+            ..actor()
+        },
+    ] {
+        test.update(other, response(id, reply.clone())).unwrap();
+    }
+    test.verify().unwrap();
+    assert_eq!(view(test).phase, Phase::Pending);
+}
+
+fn shell(test: &mut Test, id: Option<u32>) {
+    test.expect(
+        Command::OpenTerminalNearPlugin(FileToOpen::new("/host/real")),
+        TypedReply::Launch(LaunchReply::NullableTerminal(id.map(TerminalId::new))),
+    )
+    .unwrap();
+}
+
+fn close_and_focus(test: &mut Test, id: u32) {
+    unit(test, Command::CloseSelf);
+    unit(
+        test,
+        Command::FocusTerminalPane(TerminalId::new(id), false, false),
+    );
+}
+
+#[test]
+fn picker_cancel_mode_switch_and_late_completion_preserve_both_drafts() {
+    let mut test = setup("/start");
+    edit(&mut test, "src", "", "Old");
+    let id = picker(&mut test, "/start/src", 1);
+    release_picker(&mut test);
+    deliver(&mut test, pick_reply(&id, None));
+    assert_eq!(view(&test).draft, draft("src", "", "Old"));
+
+    act(&mut test, Action::Select(Mode::Create));
+    edit(&mut test, "parent", "new folder", "New");
+    let id = picker(&mut test, "/start/parent", 2);
+    test.expect(
+        Command::Pick(PickCommand::Cancel {
+            request_id: id.clone(),
+            timeout: false,
+        }),
+        TypedReply::Pick(None),
+    )
+    .unwrap();
+    release_picker(&mut test);
+    act(&mut test, Action::Select(Mode::Existing));
+    deliver(&mut test, pick_reply(&id, Some("/wrong")));
+    assert_eq!(view(&test).draft, draft("src", "", "Old"));
+    act(&mut test, Action::Select(Mode::Create));
+    assert_eq!(view(&test).draft, draft("parent", "new folder", "New"));
+    let id = picker(&mut test, "/start/parent", 3);
+    release_picker(&mut test);
+    deliver(&mut test, pick_reply(&id, Some("/chosen")));
+    assert_eq!(view(&test).draft, draft("/chosen", "new folder", "New"));
+}
+
+#[test]
+fn blank_path_remains_editable_in_both_modes_and_browse_uses_starting_folder() {
+    for mode in [Mode::Existing, Mode::Create] {
+        let mut test = setup("/start");
+        act(&mut test, Action::Select(mode));
+        for path in ["", " \t"] {
+            edit(&mut test, path, "valid", "Example");
+            act(&mut test, Action::Submit);
+            assert_eq!(view(&test).phase, Phase::Editing);
+            assert_eq!(view(&test).draft, draft(path, "valid", "Example"));
+            assert!(view(&test).status.contains("Enter a folder path"));
+        }
+        edit(&mut test, "", "valid", "Example");
+        let id = picker(&mut test, "/start", 1);
+        release_picker(&mut test);
+        deliver(&mut test, pick_reply(&id, None));
+    }
+}
+
+#[test]
+fn home_validation_precedes_browse_probe_mount_and_write() {
+    for mode in [Mode::Existing, Mode::Create] {
+        let mut test = setup("/start");
+        act(&mut test, Action::Select(mode));
+        edit(&mut test, "~/src", "folder", "Name");
+        for value in [None, Some(""), Some("relative"), Some("/bad\0path")] {
+            for action in [Action::Browse, Action::Submit] {
+                home(&mut test, value);
+                act(&mut test, action);
+                assert_eq!(view(&test).phase, Phase::Editing);
+                assert!(view(&test).status.contains("HOME"));
+                assert_eq!(view(&test).draft, draft("~/src", "folder", "Name"));
+            }
+        }
+        for action in [Action::Browse, Action::Submit] {
+            deny(&mut test, Command::GetSessionEnvironmentVariables, "denied");
+            act(&mut test, action);
+            assert!(view(&test).status.contains("denied"));
+        }
+    }
+}
+
+#[test]
+fn home_browse_and_submit_resolve_the_same_path() {
+    let mut test = setup("/start");
+    edit(&mut test, "~//src", "", "");
+    home(&mut test, Some("/session-home"));
+    let id = picker(&mut test, "/session-home/src", 1);
+    release_picker(&mut test);
+    deliver(&mut test, pick_reply(&id, None));
+    assert_eq!(view(&test).draft.directory, "~//src");
+    home(&mut test, Some("/session-home"));
+    unit(&mut test, mount());
+    act(&mut test, Action::Submit);
+    expect_probe(&mut test, "/session-home/src", 2);
+    deliver(&mut test, root_ready());
+    release_probe(&mut test);
+    deliver(&mut test, Event::BeforeClose);
+}
+
+#[test]
+fn potentially_lossy_cwd_requires_an_explicit_absolute_path() {
+    let mut test = setup("/start/bad\u{fffd}name");
+    assert!(view(&test).draft.directory.is_empty());
+    edit(&mut test, "child", "", "");
+    act(&mut test, Action::Browse);
+    act(&mut test, Action::Submit);
+    assert_eq!(view(&test).phase, Phase::Editing);
+    assert!(view(&test).status.contains("absolute folder path"));
+    edit(&mut test, "/start/valid\u{fffd}name", "", "");
+    let id = picker(&mut test, "/start/valid\u{fffd}name", 1);
+    release_picker(&mut test);
+    deliver(&mut test, pick_reply(&id, None));
+}
+
+#[test]
+fn mount_ack_and_matching_event_gate_probe_and_cancellation() {
+    let mut test = setup("/start");
+    edit(&mut test, "src", "", "Name");
+    deny(&mut test, mount(), "mount command denied");
+    act(&mut test, Action::Submit);
+    assert!(view(&test).status.contains("mount command denied"));
+    assert_eq!(view(&test).phase, Phase::Editing);
+
+    unit(&mut test, mount());
+    act(&mut test, Action::Submit);
+    act(&mut test, Action::Edit(draft("wrong", "", "Other")));
+    act(&mut test, Action::Submit);
+    act(&mut test, Action::OpenTerminal);
+    act(&mut test, Action::LaunchAgent("codex".into()));
+    deliver(&mut test, Event::HostFolderChanged("/elsewhere".into()));
+    test.update(
+        Actor {
+            generation: None,
+            ..actor()
+        },
+        root_ready(),
+    )
+    .unwrap();
+    assert_eq!(view(&test).phase, Phase::Pending);
+    deliver(
+        &mut test,
+        Event::FailedToChangeHostFolder(Some("mount error".into())),
+    );
+    assert!(view(&test).status.contains("mount error"));
+    assert_eq!(view(&test).draft, draft("src", "", "Name"));
+
+    unit(&mut test, mount());
+    act(&mut test, Action::Submit);
+    act(&mut test, Action::CancelDirectoryWork);
+    let id = picker(&mut test, "/start/src", 1);
+    deliver(&mut test, root_ready());
+    assert_eq!(view(&test).phase, Phase::Browsing);
+    release_picker(&mut test);
+    deliver(&mut test, pick_reply(&id, None));
+    expect_probe(&mut test, "/start/src", 2);
+    act(&mut test, Action::Submit);
+    let Some(Command::RunCommand(_, _, _, context, ..)) = &test.commands().last().unwrap().decoded
+    else {
+        panic!("expected probe")
+    };
+    let context = context.clone();
+    release_probe(&mut test);
+    act(&mut test, Action::CancelDirectoryWork);
+    edit(&mut test, "alternate", "", "Other");
+    deliver(&mut test, checked(context, "/late"));
+    assert_eq!(view(&test).draft, draft("alternate", "", "Other"));
+}
+
+#[test]
+fn real_probe_resolves_spaces_unicode_symlinks_and_literal_dash() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let real = root.join("héllo space ");
+    fs::create_dir(&real).unwrap();
+    fs::create_dir(root.join("-")).unwrap();
+    fs::write(root.join("file"), "file").unwrap();
+    symlink(&real, root.join("link")).unwrap();
+    for (path, expected) in [
+        (root.join("link"), Some(real.clone())),
+        (root.join("-"), Some(root.join("-"))),
+        (real.clone(), Some(real)),
+        (root.join("missing"), None),
+        (root.join("file"), None),
+    ] {
+        let mut test = setup(root.to_str().unwrap());
+        let relative = path.file_name().unwrap().to_str().unwrap();
+        edit(&mut test, relative, "", "");
+        submit(&mut test, path.to_str().unwrap());
+        let Some(Command::RunCommand(argv, _, cwd, ..)) = &test.commands().last().unwrap().decoded
+        else {
+            panic!("missing emitted probe")
+        };
+        assert_eq!(cwd, Path::new("/host"));
+        let [binary, args @ ..] = argv.as_slice() else {
+            panic!("empty argv")
+        };
+        let output = process::Command::new(binary)
+            .args(args)
+            .current_dir(&root)
+            .env_remove("HOME")
+            .output()
+            .unwrap();
+        let result = CommandResult {
+            exit_code: output.status.code(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            context: Default::default(),
+        };
+        assert_eq!(probe_root(&result).ok().map(Path::new), expected.as_deref());
+        release_probe(&mut test);
+        deliver(&mut test, Event::BeforeClose);
+    }
+    for malformed in [
+        b"relative\n".as_slice(),
+        b"/truncated\n[truncated]",
+        b"/a/../b\n",
+        b"/bad\xff\n",
+        b"/a\0\n",
+        b"\n",
+    ] {
+        let result = CommandResult {
+            exit_code: Some(0),
+            stdout: malformed.into(),
+            stderr: vec![],
+            context: Default::default(),
+        };
+        assert!(probe_root(&result).is_err());
+    }
+}
+
+#[test]
+fn failed_validation_and_skip_or_unload_prevent_late_registration() {
+    for close in ["skip", "before-close", "unload"] {
+        let mut test = setup("/start");
+        let context = submit(&mut test, "/start");
+        release_probe(&mut test);
+        deliver(
+            &mut test,
+            Event::RunCommandResult(Some(1), vec![], vec![], context),
+        );
+        assert_eq!(view(&test).phase, Phase::Editing);
+        assert!(view(&test).status.contains("Could not open"));
+
+        expect_probe(&mut test, "/start", 2);
+        act(&mut test, Action::Submit);
+        let Some(Command::RunCommand(_, _, _, context, ..)) =
+            &test.commands().last().unwrap().decoded
+        else {
+            panic!("expected probe")
+        };
+        let context = context.clone();
+        if close == "skip" {
+            unit(&mut test, Command::CloseSelf);
+        }
+        release_probe(&mut test);
+        match close {
+            "skip" => act(&mut test, Action::Skip),
+            "before-close" => deliver(&mut test, Event::BeforeClose),
+            _ => {
+                test.call(Some(actor()), Operation::Unload).unwrap();
+                test.verify().unwrap();
+            },
+        }
+        assert_eq!(view(&test).phase, Phase::Closed);
+        assert!(view(&test).project.is_none());
+        if close != "unload" {
+            deliver(&mut test, checked(context, "/late"));
+        }
+    }
+    let mut test = setup("/start");
+    unit(&mut test, Command::CloseSelf);
+    act(&mut test, Action::Skip);
+    assert_eq!(view(&test).phase, Phase::Closed);
+}
+
+#[test]
+fn collision_incomplete_invalid_and_schema_errors_leave_draft_open() {
+    for failure in ["collision", "incomplete", "invalid", "schema"] {
+        let mut test = setup("/start");
+        edit(&mut test, "src", "", "old");
+        let context = submit(&mut test, "/start/src");
+        if failure == "schema" {
+            deny(&mut test, schema(), "schema denied");
+        } else {
+            define(&mut test);
+            let result = match failure {
+                "collision" => rows(&[("old", "/elsewhere", 9, 2)]),
+                "incomplete" => DataRows {
+                    truncated: true,
+                    ..rows(&[])
+                },
+                _ => rows(&[("old", "/real", 9, 0)]),
+            };
+            fetch(&mut test, "old", "/real", result);
+        }
+        release_probe(&mut test);
+        deliver(&mut test, checked(context, "/real"));
+        let view = view(&test);
+        assert_eq!(view.phase, Phase::Editing);
+        assert_eq!(view.draft, draft("src", "", "old"));
+        assert!(
+            view.status.contains(match failure {
+                "collision" => "already registered at /elsewhere",
+                "invalid" => "missing revisions",
+                _ => failure,
+            }),
+            "{}",
+            view.status
+        );
+    }
+}
+
+#[test]
+fn deterministic_reuse_preserves_rows_and_finish_or_skip_preserves_project() {
+    for (name, expected, action) in [("", "a", Action::Finish), ("z", "z", Action::Skip)] {
+        let mut test = setup("/start");
+        edit(&mut test, "src", "", name);
+        let context = submit(&mut test, "/start/src");
+        define(&mut test);
+        fetch(
+            &mut test,
+            if name.is_empty() { "real" } else { name },
+            "/real",
+            rows(&[("z", "/real", 5, 10), ("a", "/real", 9, 7)]),
+        );
+        deny(
+            &mut test,
+            Command::GetAgentProviders,
+            "provider unavailable",
+        );
+        release_probe(&mut test);
+        deliver(&mut test, checked(context, "/real"));
+        assert_eq!(view(&test).phase, Phase::LaunchChoice);
+        assert_eq!(view(&test).project.unwrap().name, expected);
+        assert!(view(&test).status.contains("provider unavailable"));
+        unit(&mut test, Command::CloseSelf);
+        act(&mut test, action);
+        assert_eq!(view(&test).phase, Phase::Closed);
+        assert_eq!(view(&test).project.unwrap().name, expected);
+    }
+}
+
+#[test]
+fn alias_insert_uses_snapshot_guards_and_preserves_draft_on_conflict() {
+    use yinz_plugin_sdk::types::internal_ids::{DataRevision, DataRowId};
+
+    for conflict in [true, false] {
+        let mut test = setup("/start");
+        edit(&mut test, "/real", "", "Alias");
+        let context = submit(&mut test, "/real");
+        define(&mut test);
+        fetch(
+            &mut test,
+            "Alias",
+            "/real",
+            rows(&[("original", "/real", 5, 7)]),
+        );
+        let mut put = projects::to_mutation(&projects::validate("Alias", "/real").unwrap());
+        let Mutation::Put { expect_rev, .. } = &mut put else {
+            panic!("expected put")
+        };
+        *expect_rev = Some(REV_ABSENT);
+        let apply = Command::DataApply {
+            namespace: Some("shared:yinz".into()),
+            mutations: vec![
+                Mutation::AssertRows {
+                    entity: "project".into(),
+                    filter: Pred::is_in("name", ["Alias"]),
+                    rows: vec![],
+                },
+                Mutation::AssertRows {
+                    entity: "project".into(),
+                    filter: Pred::is_in("root", ["/real"]),
+                    rows: vec![(DataRowId::new(5), DataRevision::new(7))],
+                },
+                put,
+            ],
+        };
+        if conflict {
+            deny(&mut test, apply, "data conflict: matching rows changed");
+        } else {
+            test.expect(
+                apply,
+                TypedReply::DataApply(ApplyReport {
+                    rows_written: 1,
+                    ids: vec![DataRowId::new(9)],
+                    ..ApplyReport::default()
+                }),
+            )
+            .unwrap();
+            expect_providers(&mut test);
+        }
+        release_probe(&mut test);
+        deliver(&mut test, checked(context, "/real"));
+        if conflict {
+            assert_eq!(view(&test).phase, Phase::Editing);
+            assert_eq!(view(&test).draft, draft("/real", "", "Alias"));
+            assert!(view(&test).status.contains("data conflict"));
+        } else {
+            assert_eq!(view(&test).project.unwrap().name, "Alias");
+        }
+    }
+}
+
+#[test]
+fn create_checks_folder_and_subscription_before_dispatch() {
+    let mut test = setup("/start");
+    act(&mut test, Action::Select(Mode::Create));
+    for folder in [" ", ".", "..", "a/b", "a\0b"] {
+        edit(&mut test, "parent", folder, "new");
+        act(&mut test, Action::Submit);
+        assert!(view(&test).status.contains("single path component"));
+    }
+    edit(&mut test, "parent", "folder", "new");
+    let context = submit(&mut test, "/start/parent");
+    deny(
+        &mut test,
+        Command::Subscribe([EventType::CustomMessage].into()),
+        "subscription denied",
+    );
+    release_probe(&mut test);
+    deliver(&mut test, checked(context, "/parent"));
+    assert_eq!(view(&test).draft, draft("parent", "folder", "new"));
+    assert_eq!(view(&test).phase, Phase::Editing);
+    assert!(view(&test).status.contains("subscription denied"));
+}
+
+#[test]
+fn create_requires_a_matching_success_and_preserves_retained_directory_diagnostic() {
+    for outcome in ["success", "failure", "invalid", "skipped"] {
+        let mut test = setup("/start");
+        act(&mut test, Action::Select(Mode::Create));
+        edit(&mut test, "parent", "folder ", " New ");
+        let context = submit(&mut test, "/start/parent");
+        subscribe_agent(&mut test);
+        define(&mut test);
+        let id = agent(
+            &mut test,
+            AgentRequest::CreateProject {
+                name: "New".into(),
+                destination: "/parent/folder ".into(),
+            },
+        );
+        release_probe(&mut test);
+        deliver(&mut test, checked(context, "/parent"));
+        let ok = json!({"outcome":"ok", "project":{"name":"New","root":"/parent/folder "}});
+        mismatches(&mut test, &id, &ok);
+        assert!(view(&test).project.is_none());
+        match outcome {
+            "success" => {
+                expect_providers(&mut test);
+                deliver(&mut test, response(&id, ok));
+                assert_eq!(
+                    view(&test).project.unwrap().root,
+                    Path::new("/parent/folder ")
+                );
+            },
+            "failure" => {
+                deliver(
+                    &mut test,
+                    response(
+                        &id,
+                        json!({"outcome":"failed", "message":"Git failed; kept /parent/folder "}),
+                    ),
+                );
+                assert!(view(&test).status.contains("kept /parent/folder"));
+                assert_eq!(view(&test).draft, draft("parent", "folder ", " New "));
+                assert_eq!(view(&test).phase, Phase::Editing);
+            },
+            "invalid" => {
+                deliver(
+                    &mut test,
+                    response(
+                        &id,
+                        json!({"outcome":"ok", "project":{"name":"New","root":"/other"}}),
+                    ),
+                );
+                assert!(view(&test).status.contains("different project"));
+                assert_eq!(view(&test).phase, Phase::Editing);
+            },
+            _ => {
+                unit(&mut test, Command::CloseSelf);
+                act(&mut test, Action::Skip);
+                deliver(&mut test, response(&id, ok));
+                assert_eq!(view(&test).phase, Phase::Closed);
+                assert!(view(&test).project.is_none());
+            },
+        }
+    }
+}
+
+#[test]
+fn agent_success_closes_before_focus_and_ignores_duplicate_reply() {
+    let mut test = enter_launch();
+    let id = launch_agent(&mut test);
+    let ok = json!({"outcome":"ok", "spawned":{"pane_id":"terminal_42"}});
+    mismatches(&mut test, &id, &ok);
+    act(&mut test, Action::OpenTerminal);
+    act(&mut test, Action::LaunchAgent("codex".into()));
+    close_and_focus(&mut test, 42);
+    deliver(&mut test, response(&id, ok.clone()));
+    deliver(&mut test, response(&id, ok));
+    assert_eq!(view(&test).phase, Phase::Closed);
+}
+
+#[test]
+fn skip_after_agent_dispatch_prevents_late_focus() {
+    let mut test = enter_launch();
+    let id = launch_agent(&mut test);
+    unit(&mut test, Command::CloseSelf);
+    act(&mut test, Action::Skip);
+    let ok = json!({"outcome":"ok", "spawned":{"pane_id":"terminal_42"}});
+    deliver(&mut test, response(&id, ok));
+    assert_eq!(view(&test).phase, Phase::Closed);
+    assert_eq!(view(&test).project.unwrap().name, "project");
+}
+
+fn failed_launch(message: &str, cleanup_pending: bool) -> Value {
+    use yinz_plugin_sdk::types::agent::launch::{LaunchPhase, WorkerDisposition};
+
+    json!({
+        "outcome": "failed", "message": message,
+        "launch": LaunchReceipt {
+            version: 2,
+            launch_id: "test-launch".into(),
+            request_digest: "test-digest".into(),
+            server_instance: "test-instance".into(),
+            outcome: LaunchOutcome::Failed,
+            phase: LaunchPhase::Finished,
+            reason: None,
+            process: ProcessState::NotStarted,
+            resources: yinz_plugin_sdk::types::agent::launch::LaunchManifest {
+                cleanup_pending,
+                ..Default::default()
+            },
+            spawned: None,
+            disposition: WorkerDisposition::Closed,
+        },
+    })
+}
+
+#[test]
+fn agent_rejection_and_missing_subscription_keep_terminal_available() {
+    for rejected in [true, false] {
+        let mut test = enter_launch();
+        if rejected {
+            let id = launch_agent(&mut test);
+            deliver(
+                &mut test,
+                response(&id, failed_launch("project registry is incomplete", false)),
+            );
+            assert!(view(&test)
+                .status
+                .contains("project registry is incomplete"));
+        } else {
+            deny(
+                &mut test,
+                Command::Subscribe([EventType::CustomMessage].into()),
+                "subscription denied",
+            );
+            act(&mut test, Action::LaunchAgent("codex".into()));
+            assert!(view(&test).status.contains("subscription denied"));
+        }
+        assert_eq!(view(&test).phase, Phase::LaunchChoice);
+        deny(
+            &mut test,
+            Command::OpenTerminalNearPlugin(FileToOpen::new("/host/real")),
+            "'OpenTerminalNearPlugin' requires 'OpenTerminalsOrPlugins'",
+        );
+        act(&mut test, Action::OpenTerminal);
+        assert_eq!(view(&test).phase, Phase::LaunchChoice);
+        shell(&mut test, Some(8));
+        close_and_focus(&mut test, 8);
+        act(&mut test, Action::OpenTerminal);
+        assert_eq!(view(&test).phase, Phase::Closed);
+    }
+}
+
+#[test]
+fn ambiguous_results_block_repeated_launches_and_keep_finish_available() {
+    for reply in [
+        None,
+        Some(json!({"outcome":"ok", "spawned":{"pane_id":"terminal_01"}})),
+        Some(json!({"outcome":"failed", "message":"launch cleanup unconfirmed"})),
+        Some(failed_launch("launch cleanup still pending", true)),
+    ] {
+        let mut test = enter_launch();
+        if let Some(reply) = reply {
+            let id = launch_agent(&mut test);
+            deliver(&mut test, response(&id, reply));
+        } else {
+            shell(&mut test, None);
+            act(&mut test, Action::OpenTerminal);
+        }
+        assert_eq!(view(&test).phase, Phase::LaunchUnconfirmed);
+        assert!(view(&test).status.contains("Check existing panes"));
+        act(&mut test, Action::OpenTerminal);
+        act(&mut test, Action::LaunchAgent("codex".into()));
+        assert_eq!(view(&test).project.unwrap().name, "project");
+        unit(&mut test, Command::CloseSelf);
+        act(&mut test, Action::Finish);
+        assert_eq!(view(&test).phase, Phase::Closed);
+    }
+}
