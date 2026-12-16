@@ -2,6 +2,51 @@ use crate::{screen::ScreenInstruction, thread_bus::ThreadSenders, ClientId};
 use yinz_runtime::channels::{unbounded, Shutdown};
 
 #[test]
+fn reconfigure_queues_plugin_settings_before_screen_mode_updates() {
+    use crate::plugins::PluginInstruction;
+    use crossbeam::channel::{bounded, select};
+    use yinz_config::config::Config;
+
+    let (plugin_tx, plugin_rx) = bounded(0);
+    let (screen_tx, screen_rx) = bounded(0);
+    let shutdown = Shutdown::default();
+    let senders = ThreadSenders {
+        to_plugin: Some(shutdown.sender(plugin_tx)),
+        to_screen: Some(shutdown.sender(screen_tx)),
+        ..ThreadSenders::sink()
+    };
+    let client = ClientId::new(2);
+    let config = Config::from_default_assets().unwrap();
+    let keybinds = config.keybinds.clone();
+    let timeout = yinz_test_support::default_timeout();
+    std::thread::scope(|scope| {
+        scope.spawn(move || senders.reconfigure_threads(vec![(client, config)], None, None, false));
+        // The screen can immediately enqueue a ModeUpdate when its reconfigure send completes.
+        let first = select! {
+            recv(plugin_rx) -> message => message.unwrap().0,
+            recv(screen_rx) -> _ => panic!("screen reconfigured before the plugin snapshot"),
+            default(timeout) => panic!("configuration was not sent"),
+        };
+        assert!(matches!(
+            first,
+            PluginInstruction::Reconfigure { client_id, keybinds: Some(keys), .. }
+                if client_id == client && keys == keybinds
+        ));
+        assert!(matches!(
+            screen_rx.recv_timeout(timeout).unwrap().0,
+            ScreenInstruction::Reconfigure { client_id, keybinds: keys, .. }
+                if client_id == client && keys == keybinds
+        ));
+        assert!(matches!(
+            plugin_rx.recv_timeout(timeout).unwrap().0,
+            PluginInstruction::ReconcileBackgroundPlugins { .. }
+        ));
+        drop(screen_rx);
+        drop(plugin_rx);
+    });
+}
+
+#[test]
 fn save_session_preserves_delivery_errors_during_shutdown() {
     let shutdown = Shutdown::default();
     let (sender, receiver) = unbounded();

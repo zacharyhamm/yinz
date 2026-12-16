@@ -329,9 +329,8 @@ impl ThreadSenders {
             .context("publishing session plugin runners")
     }
 
-    /// Hand each client's new configuration to every thread that holds a part of it: the screen,
-    /// the plugins and the pty, in that order per client. When the configuration was written to
-    /// disk, the plugins are then asked to look for changes to their own configuration.
+    /// Hand each client's new configuration to the plugin, screen and pty threads in that
+    /// order. After a write to disk, ask the plugins to check their own configuration.
     ///
     /// Each config must already be the client's effective one, plugin default keybinds
     /// included: the threads adopt it as is. `config_dir` is the session's `--config-dir`, from
@@ -367,13 +366,8 @@ impl ThreadSenders {
             );
             let mut screen_config = ScreenConfig::for_client(&new_config, client_simplified_ui);
             screen_config.layout_dir = layout_dir.clone();
-            self.send_to_screen(ScreenInstruction::Reconfigure {
-                client_id,
-                keybinds: new_config.keybinds.clone(),
-                config: screen_config,
-            })
-            .context("reconfiguring the screen")
-            .non_fatal();
+            // Screen reconfiguration emits ModeUpdate, which reads the plugin thread's snapshot.
+            let screen_keybinds = new_config.keybinds.clone();
             self.send_to_plugin(PluginInstruction::Reconfigure {
                 plugin_aliases: new_config.plugins.clone(),
                 client_id,
@@ -397,6 +391,13 @@ impl ThreadSenders {
                 was_written_to_disk,
             })
             .context("reconfiguring the plugins")
+            .non_fatal();
+            self.send_to_screen(ScreenInstruction::Reconfigure {
+                client_id,
+                keybinds: screen_keybinds,
+                config: screen_config,
+            })
+            .context("reconfiguring the screen")
             .non_fatal();
             self.send_to_pty(PtyInstruction::Reconfigure {
                 client_id,

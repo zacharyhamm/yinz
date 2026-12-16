@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use yinz_bus::plugins::PluginId;
 use yinz_bus::route::NotificationEnd;
-use yinz_bus::screen::InitialTab;
+use yinz_bus::screen::{InitialTab, InitialTabOrigin};
 use yinz_bus::ClientId;
 use yinz_bus::PaneId;
 use yinz_types::geometry::Direction;
@@ -27,7 +27,7 @@ pub(super) fn close_tab(screen: &mut Screen, client_id: ClientId) -> Result<()> 
 
 pub(super) fn open_initial_tabs(
     screen: &mut Screen,
-    origin: yinz_bus::screen::InitialTabOrigin,
+    origin: InitialTabOrigin,
     cwd: Option<PathBuf>,
     default_shell: Option<TerminalAction>,
     mut tabs: Vec<InitialTab>,
@@ -46,7 +46,7 @@ pub(super) fn open_initial_tabs(
         })
         .and_then(|bytes| screen.check_metadata_capacity(bytes));
     if let Err(err) = capacity {
-        if origin == yinz_bus::screen::InitialTabOrigin::Startup
+        if origin == InitialTabOrigin::Startup
             && screen.core.tabs.is_empty()
             && !screen.core.opening_layout_landed
         {
@@ -68,6 +68,15 @@ pub(super) fn open_initial_tabs(
         }
         screen.report_layout_error(err.to_string(), client_id, &mut None);
         return Ok(());
+    }
+    if origin == InitialTabOrigin::Startup {
+        // A peer can reconfigure the fallback while the opening layout is still loading.
+        let mode_info = screen
+            .core
+            .mode_info
+            .entry(client_id)
+            .or_insert_with(|| screen.core.default_mode_info.clone());
+        mode_info.base_mode.get_or_insert_default();
     }
     for (index, tab) in tabs.into_iter().enumerate() {
         screen.open_new_tab(

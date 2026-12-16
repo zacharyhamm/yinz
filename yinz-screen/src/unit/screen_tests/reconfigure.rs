@@ -116,6 +116,89 @@ fn screen_with_one_tab() -> Screen {
     screen
 }
 
+#[test]
+fn all_client_mode_change_keeps_the_startup_clients_base_mode() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_bus::screen::{InitialTab, InitialTabOrigin};
+
+    let (mut screen, capture) = create_new_screen_with_theme_capture(Size {
+        cols: 121,
+        rows: 20,
+    });
+    let first = ClientId::new(1);
+    let peer = ClientId::new(2);
+    let plugin = yinz_types::internal_ids::PluginId::new(77);
+    let tab = TabId::new(0);
+    let mut state = EventLoopState::default();
+    let started = process_instruction(
+        &mut screen,
+        &mut state,
+        ScreenInstruction::OpenInitialTabs {
+            origin: InitialTabOrigin::Startup,
+            cwd: None,
+            default_shell: None,
+            tabs: vec![InitialTab {
+                name: None,
+                tiled: Some(TiledPaneLayout::default()),
+                floating: vec![],
+                completion: None,
+            }],
+            swap_tiled: vec![],
+            swap_floating: vec![],
+            focused: TabPosition::new(0),
+            client_id: first,
+        },
+    )
+    .unwrap();
+    assert!(started.is_continue());
+    screen
+        .apply_layout(
+            TiledPaneLayout::default(),
+            vec![],
+            vec![(TerminalId::new(1), None)],
+            vec![],
+            HashMap::new(),
+            tab,
+            true,
+            first,
+            None,
+        )
+        .unwrap();
+    add_pane_to_tab(&mut screen, tab, PaneId::Plugin(plugin), false);
+
+    // The first client has sent neither a mode change nor a terminal capability report.
+    screen.add_client(peer).unwrap();
+    let mut config = test_screen_config();
+    config.default_mode = Some(InputMode::Locked);
+    screen
+        .reconfigure(config, Keybinds::default(), peer)
+        .unwrap();
+    assert_eq!(
+        screen.core.default_mode_info.base_mode,
+        Some(InputMode::Locked)
+    );
+    capture.drain_plugin_updates();
+
+    screen
+        .change_mode_for_all_clients(InputMode::Normal)
+        .unwrap();
+    let mut delivered = HashMap::new();
+    for (target, client, event) in capture.drain_plugin_updates() {
+        if let (Some(target), Some(client), Event::ModeUpdate(info)) = (target, client, event)
+            && target == plugin
+        {
+            delivered.insert(client, (info.mode, info.base_mode));
+        }
+    }
+    assert_eq!(
+        delivered,
+        HashMap::from([
+            (first, (InputMode::Normal, Some(InputMode::Normal))),
+            (peer, (InputMode::Normal, Some(InputMode::Locked))),
+        ])
+    );
+}
+
 fn active_pane_replies(screen: &mut Screen, bytes: &[u8]) -> Vec<Vec<u8>> {
     let client_id = crate::ClientId::new(1);
     let pane = screen
