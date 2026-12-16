@@ -537,7 +537,8 @@ fn held_to_running_replacement_rejects_late_same_id_bootstrap_facts() {
 fn queued_replacement_resets_live_state_and_rejects_old_bootstrap() {
     let db = backend();
     let mut state = state();
-    let agent = pane(TERM, "command", Some("codex"));
+    let mut agent = pane(TERM, "command", Some("codex"));
+    agent.process.cwd = Some("/old".into());
     let tabs = vec![tab(0, FIRST, true)];
     state
         .session_update(
@@ -575,25 +576,45 @@ fn queued_replacement_resets_live_state_and_rejects_old_bootstrap() {
     assert!(settle(&mut state, vec![agent.clone()]).panes.is_empty());
     assert!(state.snapshot().activity.contains_key(&TERM.get()));
 
-    let shell = pane(TERM, "command", Some("/bin/sh"));
+    let mut shell = pane(TERM, "command", Some("/bin/sh"));
+    shell.process.cwd = agent.process.cwd.clone();
+    let new_location = (
+        TERM,
+        PaneChange::Location {
+            tab: Some(FIRST),
+            checkout: Some(Location::local("/new/checkout")),
+            bubblewrap: None,
+        },
+    );
+    assert_eq!(
+        state
+            .observe_event(Observation::Cwd {
+                pane: TERM,
+                cwd: "/new//checkout/".into(),
+            })
+            .panes,
+        std::slice::from_ref(&new_location),
+    );
+    assert_eq!(
+        payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
+        "/new/checkout"
+    );
     let effects = settle(&mut state, vec![shell.clone()]);
-    assert!(effects.panes.contains(&(TERM, PaneChange::Replaced)));
-    assert!(state.snapshot().activity.is_empty());
-    assert!(settle(&mut state, vec![shell]).panes.is_empty());
-    state
-        .bootstrap(
-            Some(session("A", report([(0, vec![agent])]), tabs)),
-            BTreeMap::from([(
+    assert_eq!(
+        effects.panes,
+        [
+            (TERM, PaneChange::Replaced),
+            (
                 TERM,
-                BootstrapLookup {
-                    command: Some(vec!["codex".into()]),
-                    cwd: Some("/old".into()),
+                PaneChange::Location {
+                    tab: Some(FIRST),
+                    checkout: None,
+                    bubblewrap: None,
                 },
-            )]),
-            &db,
-        )
-        .1
-        .unwrap();
+            ),
+        ]
+    );
+    assert!(state.snapshot().activity.is_empty());
     let messages = publish(&mut state);
     let snapshot = payload(&messages, AGENT_SNAPSHOT);
     let terminal = &snapshot["panes"][0];
@@ -601,6 +622,34 @@ fn queued_replacement_resets_live_state_and_rejects_old_bootstrap() {
     assert!(terminal["cwd"].is_null());
     assert!(terminal["detected"].is_null());
     assert_eq!(payload(&messages, AGENT_COUNTS)["total"], 0);
+
+    assert!(settle(&mut state, vec![shell.clone()]).panes.is_empty());
+    let (effects, metadata) = state.bootstrap(
+        Some(session("A", report([(0, vec![agent])]), tabs)),
+        BTreeMap::from([(
+            TERM,
+            BootstrapLookup {
+                command: Some(vec!["codex".into()]),
+                cwd: Some("/old".into()),
+            },
+        )]),
+        &db,
+    );
+    metadata.unwrap();
+    assert!(effects.panes.is_empty());
+    assert!(publish(&mut state).is_empty());
+
+    shell.process.cwd = Some("/new/checkout".into());
+    assert_eq!(
+        settle(&mut state, vec![shell.clone()]).panes,
+        [new_location]
+    );
+    assert_eq!(
+        payload(&publish(&mut state), AGENT_SNAPSHOT)["panes"][0]["cwd"],
+        "/new/checkout"
+    );
+    assert!(settle(&mut state, vec![shell]).panes.is_empty());
+    assert!(publish(&mut state).is_empty());
 }
 
 #[test]

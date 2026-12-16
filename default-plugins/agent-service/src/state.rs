@@ -50,6 +50,11 @@ pub struct Enrichment {
     pub weekly_stale_by_pane: BTreeMap<u32, bool>,
 }
 
+struct ScreenCheckout {
+    cwd: String,
+    deferred: bool,
+}
+
 pub struct State {
     owner: Owner,
     pub(crate) providers: Vec<AgentProvider>,
@@ -66,6 +71,7 @@ pub struct State {
     launch_commands: BTreeMap<u32, String>,
     pub(crate) commands: BTreeMap<u32, Option<String>>,
     pub(crate) pty_cwds: BTreeMap<u32, String>,
+    screen_checkouts: BTreeMap<u32, ScreenCheckout>,
     pub(crate) pending_release: BTreeSet<u32>,
     pub(crate) waits: BTreeMap<u32, PendingWait>,
     subscribers: Subscribers,
@@ -104,6 +110,7 @@ impl State {
             launch_commands: BTreeMap::new(),
             commands: BTreeMap::new(),
             pty_cwds: BTreeMap::new(),
+            screen_checkouts: BTreeMap::new(),
             pending_release: BTreeSet::new(),
             waits: BTreeMap::new(),
             subscribers: Subscribers::default(),
@@ -241,6 +248,7 @@ impl State {
             self.launch_commands.clear();
             self.commands.clear();
             self.pty_cwds.clear();
+            self.screen_checkouts.clear();
             self.pending_release.clear();
             self.waits.clear();
             self.tabs.clear();
@@ -301,6 +309,7 @@ impl State {
         let live = panes::manifest_pane_ids(manifest);
         self.commands.retain(|id, _| live.contains(id));
         self.pty_cwds.retain(|id, _| live.contains(id));
+        self.screen_checkouts.retain(|id, _| live.contains(id));
         let mut effects = Effects::default();
         let mut gone = Vec::new();
         for id in previous.keys().filter(|id| !live.contains(id)).copied() {
@@ -370,17 +379,41 @@ impl State {
             {
                 pane.command = None;
             }
-            if let Some(old) = old {
-                if pane.status == AgentStatus::Running
+            let replaced = old.is_some_and(|old| {
+                pane.status == AgentStatus::Running
                     && (old.status != AgentStatus::Running || launch_changed)
-                {
+            });
+            let same_host = old.is_some_and(|old| pane.host == old.host);
+            if !same_host {
+                self.screen_checkouts.remove(&id);
+            }
+            pane.cwd = pane.cwd.take().map(normalized).filter(|cwd| {
+                // Screen can repeat the retired checkout while a different PTY sample is
+                // already here. Neither sample identifies the new process in that interval.
+                if let Some(screen) = self.screen_checkouts.get_mut(&id).filter(|s| s.cwd == *cwd) {
+                    screen.deferred |=
+                        replaced && self.pty_cwds.get(&id).is_some_and(|pty| pty != cwd);
+                    !screen.deferred
+                } else {
+                    self.screen_checkouts.insert(
+                        id,
+                        ScreenCheckout {
+                            cwd: cwd.clone(),
+                            deferred: false,
+                        },
+                    );
+                    true
+                }
+            });
+            if let Some(old) = old {
+                if replaced {
                     self.reset_incarnation(id);
                     effects
                         .panes
                         .push((TerminalId::new(id), PaneChange::Replaced));
                 } else {
                     pane.command = pane.command.take().or_else(|| old.command.clone());
-                    if pane.host == old.host {
+                    if same_host {
                         pane.cwd = pane.cwd.take().or_else(|| old.cwd.clone());
                     } else {
                         self.pty_cwds.remove(&id);
@@ -395,17 +428,13 @@ impl State {
                     pane.command = Some(argv.join(" "));
                 }
                 if lookup.cwd.is_some() {
-                    pane.cwd = lookup.cwd;
+                    pane.cwd = lookup.cwd.map(normalized);
                 }
             }
             if let Some(command) = self.commands.get(&id) {
                 pane.command.clone_from(command);
             }
-            pane.cwd = self
-                .pty_cwds
-                .get(&id)
-                .cloned()
-                .or_else(|| pane.cwd.take().map(normalized));
+            pane.cwd = self.pty_cwds.get(&id).cloned().or_else(|| pane.cwd.take());
             let exited = |pane: &AgentPane| {
                 pane.status != AgentStatus::Running
                     || pane
