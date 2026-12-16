@@ -566,7 +566,7 @@ fn refreshed_kind_transition_requires_reopening() {
 }
 
 #[test]
-fn running_filter_keeps_shown_session_after_it_becomes_saved() {
+fn running_summary_filter_keeps_shown_session_after_it_becomes_saved() {
     let mut snapshot = SessionListSnapshot {
         live_sessions: vec![session("archive", false), session("work", false)],
         ..Default::default()
@@ -575,10 +575,22 @@ fn running_filter_keeps_shown_session_after_it_becomes_saved() {
         entry(Destination::CurrentServer, Some("archive"), "Running"),
         entry(Destination::CurrentServer, Some("work"), "Running"),
     ]);
+    inventory.entries.extend((0..PAGE_SIZE).map(|n| {
+        entry(
+            Destination::Remote("other".into()),
+            Some(&format!("reopen-switch-{n:03}")),
+            "Running",
+        )
+    }));
     let mut test = PickerTest::new(Kind::Sessions);
-    let before = test.page("running", observation(&snapshot, Some(&inventory)));
-    assert_eq!(before.len(), 2);
-    assert!(before[0].label.ends_with("archive"));
+    let before = || observation(&snapshot, Some(&inventory));
+    let running = test.page("running tabs", before());
+    assert_eq!(running.len(), 2);
+    assert!(running[0].label.ends_with("archive"));
+    let mut paged = PickerTest::new(Kind::Sessions);
+    assert_eq!(paged.page("archive", before()).len(), 1);
+    let full_page = paged.page("switch", before());
+    assert_eq!(full_page.len(), PAGE_SIZE);
 
     snapshot.live_sessions.remove(0);
     snapshot
@@ -587,14 +599,25 @@ fn running_filter_keeps_shown_session_after_it_becomes_saved() {
     inventory.entries[0].saved = true;
     inventory.entries[0].status = "Saved".into();
     let after = || observation(&snapshot, Some(&inventory));
-    let refreshed = test.page("running", after());
+    for query in ["switch", "reopen"] {
+        let refreshed = paged.page(query, after());
+        assert!(refreshed
+            .iter()
+            .map(|row| &row.id)
+            .eq(full_page.iter().map(|row| &row.id)));
+    }
+
+    let refreshed = test.page("running tabs", after());
     let archive = refreshed
         .iter()
-        .find(|row| row.id == before[0].id)
-        .expect("the highlighted row must survive the status filter");
+        .find(|row| row.id == running[0].id)
+        .expect("the highlighted row must survive the status and summary filter");
     assert!(archive.description.contains("Reopen Switch session"));
     assert_eq!(test.resolve(archive, after()), Err(CHANGED_KIND.into()));
-    let work = refreshed.iter().find(|row| row.id == before[1].id).unwrap();
+    let work = refreshed
+        .iter()
+        .find(|row| row.id == running[1].id)
+        .unwrap();
     assert_eq!(
         test.resolve(work, after()),
         Ok(candidate(Destination::CurrentServer, "work", false))

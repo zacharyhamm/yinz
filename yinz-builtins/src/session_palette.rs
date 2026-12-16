@@ -151,7 +151,7 @@ struct ActivePicker {
     pending: Option<(Invocation, bool)>,
     dispatched: bool,
     ids: HashMap<RowKey, u64>,
-    shown_server_kinds: HashMap<String, bool>,
+    shown_server_summaries: HashMap<String, (bool, String)>,
     next_id: u64,
 }
 
@@ -188,7 +188,7 @@ impl Pickers {
                 pending: None,
                 dispatched: false,
                 ids: HashMap::new(),
-                shown_server_kinds: HashMap::new(),
+                shown_server_summaries: HashMap::new(),
                 next_id: 0,
             },
         );
@@ -278,19 +278,28 @@ impl Pickers {
             let label = single_line(&row.label);
             let mut description = single_line(&row.description);
             let mut target = row.target;
-            // Keep a shown row searchable by its old kind after it changes.
-            if let Target::Named { target: named, .. } = &target
-                && named.destination == Destination::CurrentServer
-                && active
-                    .shown_server_kinds
-                    .get(&named.name)
-                    .is_some_and(|&saved| saved != named.saved)
+            // A changed row can still match the last ordinary summary the user saw.
+            let changed_from = match &target {
+                Target::Named { target: named, .. }
+                    if named.destination == Destination::CurrentServer =>
+                {
+                    active
+                        .shown_server_summaries
+                        .get(&named.name)
+                        .filter(|(saved, _)| *saved != named.saved)
+                },
+                _ => None,
+            };
+            let matches_query = |summary: &str| {
+                subsequence(&query_lower, &format!("{label} {summary}").to_lowercase())
+            };
+            if matches_query(&description)
+                || changed_from.is_some_and(|(_, summary)| matches_query(summary))
             {
-                description = format!("{CHANGED_KIND} · {description}");
-                target = Target::Status(CHANGED_KIND.into());
-            }
-            let search = format!("{label} {description}").to_lowercase();
-            if subsequence(&query_lower, &search) {
+                if changed_from.is_some() {
+                    description = format!("{CHANGED_KIND} · {description}");
+                    target = Target::Status(CHANGED_KIND.into());
+                }
                 matches.push((id, label, description, target));
             }
         }
@@ -312,9 +321,8 @@ impl Pickers {
                     && named.destination == Destination::CurrentServer
                 {
                     active
-                        .shown_server_kinds
-                        .entry(named.name.clone())
-                        .or_insert(named.saved);
+                        .shown_server_summaries
+                        .insert(named.name.clone(), (named.saved, description.clone()));
                 }
                 Choice {
                     id: format!("row:{id}"),
