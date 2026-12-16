@@ -43,6 +43,11 @@ impl Installation {
         Transaction::open(&self.binary, &self.data, "operation-1").unwrap()
     }
 
+    fn admit(&self) -> Result<()> {
+        let _read = yinz_runtime::builtin_generation::read_guard(&self.data)?;
+        yinz_runtime::install_transaction::verify_startup(&self.data, || Ok(self.binary.clone()))
+    }
+
     fn assert_old(&self) {
         assert_eq!(fs::read(&self.binary).unwrap(), b"old binary");
         assert_eq!(
@@ -107,19 +112,15 @@ fn update_transaction_recovers_every_publication_crash_window() {
     for exchanges in 0..=2 {
         let installation = Installation::new(true);
         let mut transaction = installation.prepare();
-        transaction.set_status(Status::Publishing).unwrap();
-        if exchanges >= 1 {
-            transaction.publish_builtins().unwrap();
-        }
-        if exchanges >= 2 {
-            transaction.publish_binary().unwrap();
-        }
+        transaction.publish_prefix_for_test(exchanges).unwrap();
         drop(transaction);
+        assert_eq!(installation.admit().is_ok(), exchanges != 1);
         let mut resumed = installation.open();
         resumed.rollback().unwrap();
         resumed.rollback().unwrap();
         installation.assert_old();
         drop(resumed);
+        installation.admit().unwrap();
         let mut receipt = installation.open();
         assert_eq!(receipt.status(), Status::RolledBack);
         receipt.rollback().unwrap();
@@ -132,13 +133,7 @@ fn update_transaction_can_finish_publication_after_either_exchange() {
     for exchanges in 0..=2 {
         let installation = Installation::new(true);
         let mut transaction = installation.prepare();
-        transaction.set_status(Status::Publishing).unwrap();
-        if exchanges >= 1 {
-            transaction.publish_builtins().unwrap();
-        }
-        if exchanges >= 2 {
-            transaction.publish_binary().unwrap();
-        }
+        transaction.publish_prefix_for_test(exchanges).unwrap();
         drop(transaction);
         let mut resumed = installation.open();
         resumed.publish().unwrap();
@@ -150,14 +145,38 @@ fn update_transaction_can_finish_publication_after_either_exchange() {
 #[test]
 fn update_transaction_first_builtin_installation_can_be_rolled_back() {
     let installation = Installation::new(false);
-    let mut transaction = installation.prepare();
+    let transaction = installation.prepare();
     assert!(!installation.data.join("plugins/builtins").exists());
-    transaction.publish().unwrap();
-    installation.assert_new();
+    let journal_path = transaction.location.journal.clone();
+    let original = fs::read(&journal_path).unwrap();
     drop(transaction);
+    installation.admit().unwrap();
+
+    let mut journal: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert!(journal
+        .as_object_mut()
+        .unwrap()
+        .remove("old_builtins")
+        .unwrap()
+        .is_null());
+    fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    assert!(
+        format!("{:#}", installation.admit().unwrap_err()).contains("missing field `old_builtins`")
+    );
+    assert_eq!(installation.open().status(), Status::Prepared);
+    fs::write(journal_path, original).unwrap();
+
+    let mut transaction = installation.open();
+    transaction.publish_prefix_for_test(1).unwrap();
+    drop(transaction);
+    assert!(installation.admit().is_err());
+    installation.open().publish().unwrap();
+    installation.admit().unwrap();
+    installation.assert_new();
     installation.open().rollback().unwrap();
     assert_eq!(fs::read(&installation.binary).unwrap(), b"old binary");
     assert!(!installation.data.join("plugins/builtins").exists());
+    installation.admit().unwrap();
 }
 
 #[test]
@@ -253,38 +272,147 @@ fn update_transaction_rejects_symlinks_before_touching_active_files() {
 
 #[test]
 fn update_transaction_recovery_resumes_interrupted_rollback_and_cleanup() {
+    for exchanges in 0..=2 {
+        let installation = Installation::new(true);
+        let mut transaction = installation.prepare();
+        transaction.publish().unwrap();
+        transaction.set_status(Status::RollingBack).unwrap();
+        if exchanges >= 1 {
+            transition(
+                &transaction.location.executable,
+                &transaction.binary(),
+                Some(transaction.journal.old_binary),
+                transaction.journal.new_binary.unwrap(),
+                false,
+            )
+            .unwrap();
+        }
+        if exchanges == 2 {
+            transition(
+                &transaction.location.plugins.join("builtins"),
+                &transaction.generation(),
+                transaction.journal.old_builtins,
+                transaction.journal.new_builtins.unwrap(),
+                false,
+            )
+            .unwrap();
+        }
+        drop(transaction);
+        assert_eq!(installation.admit().is_ok(), exchanges != 1);
+        let mut transaction = installation.open();
+        transaction.rollback().unwrap();
+        installation.assert_old();
+        transaction.location.claim("operation-1").unwrap();
+        drop(transaction);
+        installation.admit().unwrap();
+        installation.open().rollback().unwrap();
+    }
+
+    // A terminal receipt can still own the claim after a staging root was removed.
     let installation = Installation::new(true);
     let mut transaction = installation.prepare();
-    transaction.publish().unwrap();
-    transaction.set_status(Status::RollingBack).unwrap();
-    transition(
-        &transaction.location.executable,
-        &transaction.binary(),
-        Some(transaction.journal.old_binary),
-        transaction.journal.new_binary.unwrap(),
-        false,
-    )
-    .unwrap();
-    drop(transaction);
-    installation.open().rollback().unwrap();
-    installation.assert_old();
-    // A commit receipt is written before deleting either backup. Losing the
-    // helper during cleanup therefore never permits a subsequent rollback.
-    let mut transaction = Transaction::prepare(
-        &installation.source,
-        &installation.binary,
-        &installation.data,
-        "operation-2",
-    )
-    .unwrap();
     transaction.publish().unwrap();
     transaction.mark_committed_for_test().unwrap();
     fs::remove_dir_all(&transaction.journal.binary_root).unwrap();
     drop(transaction);
-    let mut resumed =
-        Transaction::open(&installation.binary, &installation.data, "operation-2").unwrap();
-    resumed.commit().unwrap();
+    installation.admit().unwrap();
+    installation.open().commit().unwrap();
     installation.assert_new();
+    installation.admit().unwrap();
+}
+
+#[test]
+fn update_transaction_startup_refuses_unverifiable_records_without_editing_them() {
+    use std::os::unix::fs::symlink;
+
+    let installation = Installation::new(true);
+    let transaction = installation.prepare();
+    let claim = transaction.location.claim.clone();
+    let journal = transaction.location.journal.clone();
+    let claim_bytes = fs::read(&claim).unwrap();
+    let journal_bytes = fs::read(&journal).unwrap();
+    drop(transaction);
+    installation.admit().unwrap();
+
+    let alternate = installation.binary.with_file_name("other-yinz");
+    fs::write(&alternate, "other image").unwrap();
+    let guard = yinz_runtime::builtin_generation::read_guard(&installation.data).unwrap();
+    let error =
+        yinz_runtime::install_transaction::verify_startup(&installation.data, || Ok(alternate))
+            .unwrap_err();
+    assert!(format!("{error:#}").contains(&format!(
+        "owned by {}",
+        installation.binary.canonicalize().unwrap().display()
+    )));
+    drop(guard);
+
+    for path in [&journal, &claim] {
+        let saved = path.with_extension("saved");
+        fs::rename(path, &saved).unwrap();
+        if path == &journal {
+            assert!(installation.admit().is_err());
+        } else {
+            installation.admit().unwrap();
+        }
+        symlink(&saved, path).unwrap();
+        assert!(installation.admit().is_err());
+        assert!(path.is_symlink());
+        fs::remove_file(path).unwrap();
+        fs::create_dir(path).unwrap();
+        assert!(installation.admit().is_err());
+        fs::remove_dir(path).unwrap();
+        fs::write(path, b"{ malformed").unwrap();
+        assert!(installation.admit().is_err());
+        assert_eq!(fs::read(path).unwrap(), b"{ malformed");
+        fs::rename(saved, path).unwrap();
+    }
+
+    if !nix::unistd::Uid::current().is_root() {
+        for path in [&claim, &journal] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            let error = installation.admit().unwrap_err();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(format!("{error:#}").contains("Permission denied"));
+        }
+    }
+
+    let original: serde_json::Value = serde_json::from_slice(&journal_bytes).unwrap();
+    for (field, value) in [
+        ("format", serde_json::json!(2)),
+        ("operation", serde_json::json!("foreign")),
+        ("executable", serde_json::json!("/other/yinz")),
+        ("plugins", serde_json::json!("/other/plugins")),
+        ("status", serde_json::json!("published")),
+        ("binary_root", serde_json::json!("/wrong-stage")),
+        ("data_root", serde_json::json!("/wrong-stage")),
+    ] {
+        let mut mismatch = original.clone();
+        mismatch[field] = value;
+        fs::write(&journal, serde_json::to_vec(&mismatch).unwrap()).unwrap();
+        assert!(installation.admit().is_err(), "{field}");
+    }
+    fs::write(&journal, journal_bytes).unwrap();
+    assert_eq!(fs::read(&claim).unwrap(), claim_bytes);
+    installation.admit().unwrap();
+
+    let builtins = installation.data.join("plugins/builtins");
+    let saved = builtins.with_extension("saved");
+    fs::rename(&builtins, &saved).unwrap();
+    fs::write(&builtins, "regular file").unwrap();
+    assert!(installation.admit().is_err());
+    fs::remove_file(&builtins).unwrap();
+    symlink(&saved, &builtins).unwrap();
+    assert!(installation.admit().is_err());
+    fs::remove_file(&builtins).unwrap();
+    fs::rename(&saved, &builtins).unwrap();
+
+    let mut transaction = installation.open();
+    transaction.journal.new_binary = None;
+    transaction.journal.new_builtins = None;
+    transaction.set_status(Status::Staging).unwrap();
+    drop(transaction);
+    installation.admit().unwrap();
+    installation.open().rollback().unwrap();
 }
 
 #[test]

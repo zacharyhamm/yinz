@@ -192,6 +192,15 @@ an installation journal without fetching another release, run `yinz update --rec
 using the original `--data-dir` if customized. When it finds a journal, the command
 names the installation update. If it was already committed or rolled back, the
 command reports whether it removed staging directories or released the installation claim.
+
+A new server refuses to start while an active claim describes a split or
+unverifiable executable and builtin installation. Use the executable that owns
+the claim for `update --recover`, with the same data directory. If another
+installation owns the claim, recover from that installation. If the claim or
+journal is missing, unreadable, or malformed, ask the installation owner to
+check the records and permissions before retrying. Existing servers keep using
+their pinned executable and builtin generation during recovery.
+
 A pending session update can have a different operation ID or have no installation
 journal yet. If a participant reports that it is busy, wait for preparation to
 finish. From a shell on the server host, run `yinz update --recover --session SESSION`

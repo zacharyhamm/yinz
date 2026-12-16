@@ -109,7 +109,10 @@ fn static_assets_track_edits_and_survive_exchange() {
     fs::create_dir_all(root.join("web/static")).unwrap();
     fs::write(root.join("web.scm"), "source").unwrap();
     fs::write(root.join("web/static/app.js"), "old").unwrap();
-    fs::write(root.join("web/app.js"), "outside").unwrap();
+    fs::create_dir(root.join("frontend")).unwrap();
+    fs::write(root.join("frontend/app.js"), "relative old").unwrap();
+    fs::write(root.join("frontend/ignored.exe"), "ignore").unwrap();
+    std::os::unix::fs::symlink("app.js", root.join("frontend/linked.js")).unwrap();
     let _generation = pin_session_generation(data.path()).unwrap();
     fs::write(root.join("web/static/app.js"), "edited old").unwrap();
     assert_eq!(
@@ -126,13 +129,13 @@ fn static_assets_track_edits_and_survive_exchange() {
         fs::read_to_string(retained.parent().unwrap().join("web/static/app.js")).unwrap(),
         "edited old"
     );
-    assert!(!retained.parent().unwrap().join("web/app.js").exists());
-    for path in ["static-ish/app.js", "outside/app.js", "static/app.exe"] {
-        assert!(!retained_source(
-            Path::new("/static/root"),
-            &Path::new("/static/root").join(path)
-        ));
-    }
+    let retained_root = retained.parent().unwrap();
+    assert_eq!(
+        fs::read(retained_root.join("frontend/app.js")).unwrap(),
+        b"relative old"
+    );
+    assert!(!retained_root.join("frontend/ignored.exe").exists());
+    assert!(!retained_root.join("frontend/linked.js").exists());
 }
 
 #[test]
@@ -177,4 +180,114 @@ fn nested_static_assets_survive_exchange_without_unserved_records() {
     }
     // The provenance record is installed but neither served nor retained.
     assert!(!retained.join("web/static/vendor/VENDOR.md").exists());
+}
+
+#[test]
+fn deferred_access_keeps_the_removed_inode_and_releases_the_generation() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("plugins/builtins");
+    let entry = root.join("tab-bar.scm");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&entry, "A").unwrap();
+    let pin = pin_session_generation(data.path()).unwrap();
+    let other_pin = pin_session_generation(data.path()).unwrap();
+    let generation = pin._generation.as_ref().unwrap();
+    let weak = Arc::downgrade(generation);
+    let identity = directory_identity(generation._root.as_ref()).unwrap();
+    for bytes in ["B", "C"] {
+        let backup = data.path().join("backup");
+        fs::rename(&root, &backup).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(&entry, bytes).unwrap();
+        fs::remove_dir_all(backup).unwrap();
+    }
+    assert_eq!(
+        directory_identity(generation._root.as_ref()).unwrap(),
+        identity
+    );
+    assert_eq!(
+        generation
+            ._root
+            .as_ref()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .nlink(),
+        0
+    );
+    let retained = source_path(&entry).unwrap();
+    assert_eq!(fs::read(&retained).unwrap(), b"A");
+    drop(pin);
+    assert!(retained.exists());
+    drop(other_pin);
+    assert!(weak.upgrade().is_none());
+    assert!(!retained.exists());
+}
+
+#[test]
+fn replaced_directory_path_cannot_redirect_snapshot_descent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("builtins");
+    let retired = temp.path().join("retired");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(root.join("frontend")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(root.join("frontend/app.js"), "confined").unwrap();
+    fs::write(outside.join("app.js"), "outside").unwrap();
+    fs::write(outside.join("escape.scm"), "outside").unwrap();
+
+    let mut retained = Vec::new();
+    let directory = crate::fs_beneath::open_root(&root).unwrap();
+    walk_sources(&directory, Path::new(""), 0, &mut 0, &mut |path, entry| {
+        if path == Path::new("frontend") {
+            fs::rename(root.join(path), &retired).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join(path)).unwrap();
+        }
+        if let Some((mut input, _)) = entry {
+            let mut contents = String::new();
+            input.read_to_string(&mut contents).unwrap();
+            retained.push((path.to_owned(), contents));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        retained,
+        vec![(PathBuf::from("frontend/app.js"), "confined".into())]
+    );
+    assert!(fingerprint(&directory).unwrap().is_empty());
+    let retained = snapshot(Some(&directory)).unwrap();
+    assert!(!retained.path().join("plugins/builtins/frontend").exists());
+}
+
+#[test]
+fn session_generation_distinguishes_invalid_roots_and_refuses_oversized_snapshots() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("plugins/builtins");
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    fs::write(&root, "").unwrap();
+    assert!(pin_session_generation(data.path()).is_err());
+    fs::remove_file(&root).unwrap();
+    std::os::unix::fs::symlink(data.path(), &root).unwrap();
+    assert!(pin_session_generation(data.path()).is_err());
+    fs::remove_file(&root).unwrap();
+    fs::create_dir(&root).unwrap();
+    let entry = root.join("tab-bar.scm");
+    fs::write(&entry, "old").unwrap();
+    let pin = pin_session_generation(data.path()).unwrap();
+    let custom = root.join("custom.json");
+    File::create(&custom)
+        .unwrap()
+        .set_len(9 * 1024 * 1024)
+        .unwrap();
+    let error = source_path(&entry).unwrap_err();
+    assert!(format!("{error:#}").contains("builtin source generation exceeds source limits"));
+    let backup = data.path().join("backup");
+    fs::rename(&root, &backup).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert_eq!(fs::read(source_path(&entry).unwrap()).unwrap(), b"old");
+    drop(pin);
+    fs::remove_dir(&root).unwrap();
+    fs::rename(&backup, &root).unwrap();
+    assert!(pin_session_generation(data.path()).is_err());
 }

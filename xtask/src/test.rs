@@ -28,6 +28,22 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
         .run()
         .context(err_context)?;
     let worker = run.retain_worker(&crate::project_root().join("target/debug/yinz"))?;
+    let _builtin_sdk = if std::env::var_os("YINZ_TEST_BUILD_BUILTIN_SDK_FIXTURE").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        cmd!(
+            sh,
+            "{cargo} build --bin yinz --features builtin-sdk-fixture"
+        )
+        .run()
+        .context("build SDK builtin fixture executable")?;
+        let fixture = run.path().join("worker/yinz-builtin-sdk-fixture");
+        std::fs::copy(crate::project_root().join("target/debug/yinz"), &fixture)
+            .context("retain SDK builtin fixture executable")?;
+        Some(sh.push_env("YINZ_TEST_BUILTIN_SDK_EXECUTABLE", fixture))
+    } else {
+        None
+    };
     let (selection, filtered) = selection(&flags.args);
     // Cargo only provides CARGO_BIN_EXE_v1_runner to the protocol crate's tests.
     // Retain the same independent peer for the CLI, Steel client and host process checks.

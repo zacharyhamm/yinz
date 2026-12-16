@@ -129,6 +129,13 @@ Keep journals and artifacts while recovery is pending. After successful commitme
 the server removes its operation-owned source checkout and staged archives while
 retaining the build record and log.
 
+A new server can start only from a coherent executable and builtin generation
+while an update claim is active. If it refuses to start, use the executable
+identified as the claim's owner and the original data directory. Follow the
+[installation and session recovery instructions](../README.md#publishing-a-release).
+Keep the update records for the installation owner to inspect if startup reports
+that they are missing, malformed, or unreadable.
+
 Source updates currently support Linux only. Cross-compilation and artifact-header
 validation do not establish execution on a different CPU; physical aarch64 and
 mixed-architecture validation must be reported separately from local x86_64 tests.

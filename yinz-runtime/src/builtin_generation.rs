@@ -1,8 +1,16 @@
 //! Keep old live servers on their builtin generation after installation exchange.
-use crate::errors::prelude::*;
+use crate::{
+    errors::prelude::*,
+    fs_beneath::{directory_entries, open_beneath},
+};
+use nix::{
+    fcntl::{openat, AtFlags, OFlag},
+    sys::stat::{fstatat, Mode, SFlag},
+};
 use std::{
     collections::HashMap,
-    fs,
+    fs::{self, File},
+    io::Read,
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
@@ -58,6 +66,7 @@ static GENERATIONS: LazyLock<Mutex<HashMap<PathBuf, Weak<Generation>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct Generation {
+    _root: Option<File>,
     identity: Option<(u64, u64)>,
     state: Mutex<State>,
 }
@@ -77,8 +86,7 @@ pub struct SessionGeneration {
 }
 
 pub fn pin_session_generation(data_dir: &Path) -> Result<SessionGeneration> {
-    let root = data_dir.join("plugins/builtins");
-    let _lock = read_guard(data_dir)?;
+    let lock = read_guard(data_dir)?;
     let data_dir = data_dir
         .canonicalize()
         .context("resolve builtin generation data directory")?;
@@ -90,29 +98,14 @@ pub fn pin_session_generation(data_dir: &Path) -> Result<SessionGeneration> {
             _generation: Some(generation),
         });
     }
-    let identity = match fs::symlink_metadata(&root) {
-        Ok(metadata) => {
-            anyhow::ensure!(
-                metadata.is_dir(),
-                "builtin generation is not a regular directory"
-            );
-            Some((metadata.dev(), metadata.ino()))
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context("inspect builtin generation"),
-    };
     // Absence is also a generation: an already running binary must never begin
     // loading files first installed by a later release.
-    let fingerprint = identity.map(|_| fingerprint(&root)).transpose()?;
-    let snapshot = if identity.is_some() {
-        snapshot(&root)?
-    } else {
-        tempfile::Builder::new()
-            .prefix("yinz-builtin-generation-")
-            .tempdir()
-            .context("retain missing builtin generation")?
-    };
+    let root = open_installed_root(&lock)?;
+    let identity = directory_identity(root.as_ref())?;
+    let fingerprint = root.as_ref().map(fingerprint).transpose()?;
+    let snapshot = snapshot(root.as_ref())?;
     let generation = Arc::new(Generation {
+        _root: root,
         identity,
         state: Mutex::new(State {
             snapshot,
@@ -163,30 +156,26 @@ pub fn source_path(source: &Path) -> Result<PathBuf> {
             .all(|component| matches!(component, Component::Normal(_) | Component::CurDir)),
         "builtin source escapes its generation"
     );
-    let _lock = read_guard(&data_dir)?;
+    let lock = read_guard(&data_dir)?;
     let mut state = generation
         .state
         .lock()
         .map_err(|_| anyhow!("builtin generation is poisoned"))?;
-    let current = fs::symlink_metadata(root)
-        .ok()
-        .filter(|metadata| metadata.is_dir())
-        .map(|metadata| (metadata.dev(), metadata.ino()));
-    if !state.switched && current == generation.identity {
-        // Refresh on source access so intentional edits reloaded before the
-        // update are carried into the old session's retained generation.
-        if current.is_some() {
-            // Fingerprint before copying: an edit racing the copy changes the
-            // next fingerprint, which then refreshes this snapshot again.
-            let fingerprint = Some(fingerprint(root)?);
-            if state.fingerprint != fingerprint {
-                state.snapshot = snapshot(root)?;
-                state.fingerprint = fingerprint;
+    if !state.switched {
+        let current = open_installed_root(&lock)?;
+        if directory_identity(current.as_ref())? == generation.identity {
+            // Inspect before copying so a racing edit triggers another refresh on access.
+            if let Some(current) = current {
+                let fingerprint = Some(fingerprint(&current)?);
+                if state.fingerprint != fingerprint {
+                    state.snapshot = snapshot(Some(&current))?;
+                    state.fingerprint = fingerprint;
+                }
             }
+            return Ok(source.to_owned());
         }
-        return Ok(source.to_owned());
+        state.switched = true;
     }
-    state.switched = true;
     Ok(state
         .snapshot
         .path()
@@ -194,142 +183,149 @@ pub fn source_path(source: &Path) -> Result<PathBuf> {
         .join(relative))
 }
 
-/// Metadata of every source `copy_sources` would retain, in a stable order.
-fn fingerprint(source: &Path) -> Result<Fingerprint> {
-    let root = source;
-    let mut pending = vec![(source.to_owned(), 0usize)];
-    let mut entries = Vec::new();
-    let mut files = 0usize;
-    while let Some((directory, depth)) = pending.pop() {
+fn open_installed_root(plugins: &File) -> Result<Option<File>> {
+    match openat(
+        plugins,
+        "builtins",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(File::from(fd))),
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(error) => Err(error).context("open installed builtin generation"),
+    }
+}
+
+fn directory_identity(directory: Option<&File>) -> Result<Option<(u64, u64)>> {
+    directory
+        .map(|directory| {
+            let metadata = directory.metadata().context("inspect builtin generation")?;
+            Ok((metadata.dev(), metadata.ino()))
+        })
+        .transpose()
+}
+
+pub fn web_asset_mime(path: &Path) -> Option<&'static str> {
+    Some(match path.extension()?.to_str()? {
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "shortcut" => "application/x-apple-shortcut",
+        "webmanifest" => "application/manifest+json",
+        "json" => "application/json",
+        "woff2" => "font/woff2",
+        "txt" => "text/plain; charset=utf-8",
+        _ => return None,
+    })
+}
+fn retained_source(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("scm" | "ss" | "sld")
+    ) || web_asset_mime(path).is_some()
+}
+
+fn walk_sources(
+    directory: &File,
+    relative: &Path,
+    depth: usize,
+    visited: &mut usize,
+    visit: &mut impl FnMut(&Path, Option<(File, fs::Metadata)>) -> Result<()>,
+) -> Result<()> {
+    anyhow::ensure!(
+        depth <= 64,
+        "builtin source generation exceeds maximum depth"
+    );
+    visit(relative, None)?;
+    for name in directory_entries(directory)? {
+        *visited += 1;
         anyhow::ensure!(
-            depth <= 64,
-            "builtin source generation exceeds maximum depth"
+            *visited <= 4096,
+            "builtin source generation has too many entries"
         );
-        for entry in fs::read_dir(&directory).context("read builtin source generation")? {
-            let entry = entry.context("read builtin generation entry")?;
-            files += 1;
+        let kind = SFlag::from_bits_truncate(
+            fstatat(directory, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+                .context("inspect builtin generation entry")?
+                .st_mode,
+        ) & SFlag::S_IFMT;
+        let name = Path::new(&name);
+        let path = relative.join(name);
+        if kind == SFlag::S_IFDIR {
+            let child = openat(
+                directory,
+                name,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .context("open builtin generation directory")?;
+            walk_sources(&File::from(child), &path, depth + 1, visited, visit)?;
+        } else if kind == SFlag::S_IFREG && retained_source(name) {
+            let input = open_beneath(directory, name)?;
+            let metadata = input.metadata().context("inspect opened builtin source")?;
             anyhow::ensure!(
-                files <= 4096,
-                "builtin source generation has too many entries"
+                metadata.is_file(),
+                "builtin source changed into a special file"
             );
-            let kind = entry
-                .file_type()
-                .context("inspect builtin generation entry")?;
-            if kind.is_dir() {
-                pending.push((entry.path(), depth + 1));
-            } else if kind.is_file() && retained_source(root, &entry.path()) {
-                let metadata = entry
-                    .metadata()
-                    .context("inspect builtin source metadata")?;
-                entries.push((
-                    entry.path(),
-                    metadata.ino(),
-                    metadata.len(),
-                    metadata.mtime(),
-                    metadata.mtime_nsec(),
-                    metadata.ctime(),
-                    metadata.ctime_nsec(),
-                ));
-            }
+            visit(&path, Some((input, metadata)))?;
         }
     }
-    entries.sort();
+    Ok(())
+}
+
+fn fingerprint(source: &File) -> Result<Fingerprint> {
+    let mut entries = Vec::new();
+    walk_sources(source, Path::new(""), 0, &mut 0, &mut |path, file| {
+        if let Some((_, metadata)) = file {
+            entries.push((
+                path.to_owned(),
+                metadata.ino(),
+                metadata.len(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ));
+        }
+        Ok(())
+    })?;
     Ok(entries)
 }
 
-/// Keep Scheme sources and allowlisted files beneath a relative `static` component.
-fn retained_source(root: &Path, path: &Path) -> bool {
-    let extension = path.extension().and_then(|extension| extension.to_str());
-    matches!(extension, Some("scm" | "ss" | "sld"))
-        || (path.strip_prefix(root).is_ok_and(|relative| {
-            relative
-                .components()
-                .any(|part| matches!(part, Component::Normal(name) if name == "static"))
-        }) && matches!(
-            extension,
-            Some(
-                "js" | "mjs"
-                    | "css"
-                    | "svg"
-                    | "png"
-                    | "ico"
-                    | "webmanifest"
-                    | "shortcut"
-                    | "json"
-                    | "woff2"
-                    | "txt"
-            )
-        ))
-}
-
-fn snapshot(source: &Path) -> Result<tempfile::TempDir> {
+fn snapshot(source: Option<&File>) -> Result<tempfile::TempDir> {
+    const FILE_LIMIT: u64 = 8 * 1024 * 1024;
+    const SNAPSHOT_LIMIT: u64 = 64 * 1024 * 1024;
     let snapshot = tempfile::Builder::new()
         .prefix("yinz-builtin-generation-")
         .tempdir()
         .context("create private builtin generation snapshot")?;
-    copy_sources(source, &snapshot.path().join("plugins/builtins"))?;
-    Ok(snapshot)
-}
-
-fn copy_sources(source: &Path, destination: &Path) -> Result<()> {
-    let root = source;
-    let mut pending = vec![(source.to_owned(), destination.to_owned(), 0usize)];
-    let mut bytes = 0u64;
-    let mut files = 0usize;
-    while let Some((source, destination, depth)) = pending.pop() {
-        anyhow::ensure!(
-            depth <= 64,
-            "builtin source generation exceeds maximum depth"
-        );
-        fs::create_dir_all(&destination).context("create builtin generation directory")?;
-        for entry in fs::read_dir(&source).context("read builtin source generation")? {
-            let entry = entry.context("read builtin generation entry")?;
-            files += 1;
+    if let Some(source) = source {
+        let destination = snapshot.path().join("plugins/builtins");
+        let mut bytes = 0;
+        walk_sources(source, Path::new(""), 0, &mut 0, &mut |path, file| {
+            let path = destination.join(path);
+            let Some((input, metadata)) = file else {
+                return fs::create_dir_all(path).context("create builtin generation directory");
+            };
             anyhow::ensure!(
-                files <= 4096,
-                "builtin source generation has too many entries"
+                metadata.len() <= FILE_LIMIT && bytes + metadata.len() <= SNAPSHOT_LIMIT,
+                "builtin source generation exceeds source limits at {}",
+                path.display()
             );
-            let kind = entry
-                .file_type()
-                .context("inspect builtin generation entry")?;
-            if kind.is_dir() {
-                pending.push((entry.path(), destination.join(entry.file_name()), depth + 1));
-            } else if kind.is_file() && retained_source(root, &entry.path()) {
-                let size = entry
-                    .metadata()
-                    .context("inspect builtin source size")?
-                    .len();
-                bytes = bytes.saturating_add(size);
-                anyhow::ensure!(
-                    size <= 8 * 1024 * 1024 && bytes <= 64 * 1024 * 1024,
-                    "builtin source generation exceeds source limits"
-                );
-                use std::{io::Read, os::unix::fs::OpenOptionsExt};
-                let input = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(entry.path())
-                    .context("open builtin generation source")?;
-                anyhow::ensure!(
-                    input
-                        .metadata()
-                        .context("inspect opened builtin source")?
-                        .is_file(),
-                    "builtin source changed into a special file"
-                );
-                let mut output = fs::File::create(destination.join(entry.file_name()))
-                    .context("create retained builtin source")?;
-                let copied = std::io::copy(&mut input.take(8 * 1024 * 1024 + 1), &mut output)
-                    .context("retain builtin source generation")?;
-                bytes = bytes.saturating_sub(size).saturating_add(copied);
-                anyhow::ensure!(
-                    copied <= 8 * 1024 * 1024 && bytes <= 64 * 1024 * 1024,
-                    "builtin source generation exceeds source limits"
-                );
-            }
-        }
+            let mut output = File::create(&path).context("create retained builtin source")?;
+            let copied = std::io::copy(&mut input.take(FILE_LIMIT + 1), &mut output)
+                .context("retain builtin source generation")?;
+            bytes += copied;
+            anyhow::ensure!(
+                copied <= FILE_LIMIT && bytes <= SNAPSHOT_LIMIT,
+                "builtin source generation exceeds source limits at {}",
+                path.display()
+            );
+            Ok(())
+        })?;
     }
-    Ok(())
+    Ok(snapshot)
 }
 
 #[cfg(test)]

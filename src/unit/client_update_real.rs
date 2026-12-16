@@ -34,6 +34,10 @@ mod source_build_real;
 #[path = "participant_recovery.rs"]
 mod participant_recovery;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "client_update_builtin_generation.rs"]
+mod builtin_generation;
+
 #[path = "client_update_cold.rs"]
 mod cold;
 
@@ -79,9 +83,6 @@ impl Fixture {
         )
     }
     fn with_root(root: real_fixture::RealFixture, installation: Option<&Path>) -> Self {
-        for name in ["home", "config", "data", "cache", "tmp", "runtime"] {
-            fs::create_dir(root.path().join(name)).unwrap();
-        }
         let built = Self::built_binary();
         assert!(
             built.is_file(),
@@ -97,7 +98,14 @@ impl Fixture {
         let data = installation
             .map(|directory| directory.join("data/yinz"))
             .unwrap_or_else(|| root.path().join("data"));
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data).unwrap();
+        let fixture = Self::with_installed(root, binary, data);
+        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &fixture.data).unwrap();
+        fixture
+    }
+    fn with_installed(root: real_fixture::RealFixture, binary: PathBuf, data: PathBuf) -> Self {
+        for name in ["home", "config", "data", "cache", "tmp", "runtime"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
         fs::write(
             root.path().join("config.kdl"),
             "detachable_panes false\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\n",

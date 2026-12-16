@@ -45,22 +45,37 @@ fn asset_file_tree_and_depth_limits() {
 fn builtin_assets_remain_in_the_retained_generation_after_exchange() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
-    std::fs::create_dir_all(root.join("web/static")).unwrap();
-    std::fs::write(root.join("tab-bar.scm"), "old source").unwrap();
-    std::fs::write(root.join("web/static/app.js"), "old bytes").unwrap();
-    let _generation =
-        yinz_runtime::builtin_generation::pin_session_generation(data.path()).unwrap();
-    std::fs::rename(&root, data.path().join("backup")).unwrap();
-    std::fs::create_dir_all(root.join("web/static")).unwrap();
-    std::fs::write(root.join("web/static/app.js"), "new bytes").unwrap();
-    std::fs::remove_dir_all(data.path().join("backup")).unwrap();
-    let user = data.path().join("user.scm");
-    std::fs::write(&user, "").unwrap();
-    for _ in 0..2 {
-        // Both initial load and reload must resolve the same session generation.
-        let files = load_directory(data.path(), &user, "builtin:web/static").unwrap();
-        assert_eq!(&*files["app.js"].bytes, b"old bytes");
+    let install = |bytes| {
+        for directory in ["web/static", "frontend"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::fs::write(root.join(directory).join("app.js"), bytes).unwrap();
+        }
+        std::fs::write(root.join("tab-bar.scm"), bytes).unwrap();
+    };
+    let source = root.join("tab-bar.scm");
+    let assert_assets = |expected: &[u8]| {
+        for directory in ["builtin:web/static", "frontend"] {
+            let files = load_directory(data.path(), &source, directory).unwrap();
+            assert_eq!(&*files["app.js"].bytes, expected);
+        }
+    };
+    for rollback in [true, false] {
+        install("old bytes");
+        let _generation =
+            yinz_runtime::builtin_generation::pin_session_generation(data.path()).unwrap();
+        let backup = data.path().join("backup");
+        std::fs::rename(&root, &backup).unwrap();
+        install("new bytes");
+        assert_assets(b"old bytes");
+        if rollback {
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::rename(&backup, &root).unwrap();
+        } else {
+            std::fs::remove_dir_all(backup).unwrap();
+        }
+        assert_assets(b"old bytes");
     }
+    assert_assets(b"new bytes");
 }
 
 #[test]

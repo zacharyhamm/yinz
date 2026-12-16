@@ -107,6 +107,11 @@ fn pin_generation(
 )> {
     let startup_generation = yinz_steel_builtins::read_guard(data_dir)
         .context("pin installation while this server starts")?;
+    yinz_runtime::install_transaction::verify_startup(data_dir, || {
+        yinz_runtime::own_binary::server_binary()
+            .cloned()
+            .context("resolve executable for builtin installation update")
+    })?;
     plugin_authoring::worker::verify_server_generation()
         .context("validate matching server and builtin generation")?;
     let builtin_generation = yinz_steel_builtins::pin_session_generation(data_dir)

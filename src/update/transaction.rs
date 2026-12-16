@@ -4,80 +4,20 @@
 //! journal records intent before each transition; inode identities distinguish a
 //! completed rename from a crash just before it. Binary and data-directory claims
 //! survive participant helper exits. Drop only releases advisory process locks.
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
-    ffi::{CString, OsString},
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt, fs::OpenOptionsExt, fs::PermissionsExt},
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, fs::PermissionsExt},
     path::{Path, PathBuf},
 };
 use yinz_runtime::errors::prelude::*;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Status {
-    Staging,
-    Prepared,
-    Publishing,
-    Published,
-    RollingBack,
-    RolledBack,
-    Committed,
-}
-
-impl Status {
-    fn terminal(self) -> bool {
-        matches!(self, Self::RolledBack | Self::Committed)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct Identity {
-    device: u64,
-    inode: u64,
-}
-
-fn identity(path: &Path) -> Result<Option<Identity>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            anyhow::ensure!(
-                metadata.is_file() || metadata.is_dir(),
-                "installation entry must be a regular file or directory: {}",
-                path.display()
-            );
-            Ok(Some(Identity {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            }))
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct Journal {
-    format: u32,
-    operation: String,
-    executable: PathBuf,
-    plugins: PathBuf,
-    status: Status,
-    binary_root: PathBuf,
-    binary_root_id: Identity,
-    data_root: PathBuf,
-    data_root_id: Identity,
-    old_binary: Identity,
-    old_builtins: Option<Identity>,
-    new_binary: Option<Identity>,
-    new_builtins: Option<Identity>,
-}
-
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct Claim {
-    operation: String,
-    executable: PathBuf,
-}
+use yinz_runtime::install_transaction::{
+    identity, sidecar, Claim, Identity, Journal, CLAIM_NAME, JOURNAL_SUFFIX,
+};
+pub(crate) use yinz_runtime::install_transaction::{read_json, Status};
 
 struct Location {
     executable: PathBuf,
@@ -85,17 +25,6 @@ struct Location {
     journal: PathBuf,
     claim: PathBuf,
     _locks: [File; 3],
-}
-
-fn sidecar(executable: &Path, suffix: &str) -> Result<PathBuf> {
-    let mut name = OsString::from(".");
-    name.push(
-        executable
-            .file_name()
-            .context("executable has no filename")?,
-    );
-    name.push(suffix);
-    Ok(executable.with_file_name(name))
 }
 
 /// Live servers hold the builtin lock shared while they read installed plugin
@@ -176,8 +105,8 @@ impl Location {
         // readers on the directory they can open without write permissions.
         let directory_lock = lock_directory(&plugins, SHARED_READER_WAIT)?;
         Ok(Self {
-            journal: sidecar(&executable, ".yinz-update.json")?,
-            claim: plugins.join(".yinz-update-active.json"),
+            journal: sidecar(&executable, JOURNAL_SUFFIX)?,
+            claim: plugins.join(CLAIM_NAME),
             executable,
             plugins,
             _locks: [binary_lock, data_lock, directory_lock],
@@ -198,29 +127,13 @@ impl Location {
             self.journal.display()
         );
         if journal.plugins != self.plugins {
-            let old_claim = read_json::<Claim>(&journal.plugins.join(".yinz-update-active.json"))?;
+            let old_claim = read_json::<Claim>(&journal.plugins.join(CLAIM_NAME))?;
             anyhow::ensure!(journal.status.terminal()
                 && !journal.binary_root.exists() && !journal.data_root.exists()
                 && old_claim.is_none_or(|claim| claim.operation != journal.operation || claim.executable != journal.executable),
                 "unfinished update belongs to data directory {}; recover it before using another data directory", journal.plugins.display());
         }
-        for (root, parent) in [
-            (
-                &journal.binary_root,
-                self.executable
-                    .parent()
-                    .context("executable has no parent")?,
-            ),
-            (&journal.data_root, journal.plugins.as_path()),
-        ] {
-            anyhow::ensure!(
-                root.parent() == Some(parent)
-                    && root
-                        .file_name()
-                        .is_some_and(|name| name.as_bytes().starts_with(b".yinz-update-")),
-                "invalid artifact path in installation journal"
-            );
-        }
+        journal.verify_artifact_paths()?;
         Ok(Some(journal))
     }
 
@@ -473,6 +386,19 @@ impl Transaction {
         self.set_status(Status::Published)
     }
 
+    #[cfg(test)]
+    pub(crate) fn publish_prefix_for_test(&mut self, exchanges: usize) -> Result<()> {
+        assert!(exchanges <= 2);
+        self.set_status(Status::Publishing)?;
+        if exchanges >= 1 {
+            self.publish_builtins()?;
+        }
+        if exchanges == 2 {
+            self.publish_binary()?;
+        }
+        Ok(())
+    }
+
     fn publish_builtins(&self) -> Result<()> {
         transition(
             &self.location.plugins.join("builtins"),
@@ -568,7 +494,7 @@ impl Transaction {
     }
 
     #[cfg(test)]
-    pub(super) fn backup_roots_for_test(&self) -> (PathBuf, PathBuf) {
+    pub(crate) fn backup_roots_for_test(&self) -> (PathBuf, PathBuf) {
         (
             self.journal.binary_root.clone(),
             self.journal.data_root.clone(),
@@ -703,27 +629,6 @@ fn transition(
     }
     sync_dir(active.parent().context("installation has no parent")?)?;
     sync_dir(staged.parent().context("staging has no parent")?)
-}
-
-pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("open update record {}", path.display()))
-        },
-    };
-    anyhow::ensure!(
-        file.metadata().context("inspect update record")?.is_file(),
-        "update record is not a regular file"
-    );
-    serde_json::from_reader(file)
-        .map(Some)
-        .with_context(|| format!("read update record {}", path.display()))
 }
 
 /// Directory permissions belong to the active generation; retained copies may
