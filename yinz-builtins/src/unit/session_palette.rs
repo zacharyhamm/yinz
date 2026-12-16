@@ -370,7 +370,7 @@ fn saved_only_uses_server_snapshot_without_discovery() {
                 inventory: Some(Err("Inventory timed out".into())),
             }
         ),
-        Ok(switch("old", None, None))
+        Ok(candidate(Destination::CurrentServer, "old", true))
     );
     snapshot.live_sessions.push(session("old", false));
     assert_eq!(
@@ -529,13 +529,38 @@ fn refreshed_kind_transition_requires_reopening() {
             let (reopened, cleanup) = test.model.open(&test.actor, &test.scope, Kind::Sessions);
             assert_cancel(cleanup, &test.actor, &test.source.picker.request_id);
             test.source = reopened;
-            let fresh = test.page("same", after());
-            let expected = if old_client {
-                switch("same", None, None)
-            } else {
-                candidate(Destination::CurrentServer, "same", new_saved)
+            let expected = || {
+                if old_client {
+                    switch("same", None, None)
+                } else {
+                    candidate(Destination::CurrentServer, "same", new_saved)
+                }
             };
-            assert_eq!(test.resolve(&fresh[0], after()), Ok(expected));
+            let fresh = test.page("same", after());
+            assert_eq!(test.resolve(&fresh[0], after()), Ok(expected()));
+
+            let mut filtered = PickerTest::new(Kind::Sessions);
+            assert!(filtered.page("zzz", before()).is_empty());
+            let first_visible = filtered.page("same", after());
+            assert_eq!(first_visible.len(), 1);
+            assert_eq!(filtered.resolve(&first_visible[0], after()), Ok(expected()));
+
+            let mut crowded = old_inventory.clone();
+            crowded.entries.extend((0..PAGE_SIZE).map(|n| {
+                entry(
+                    Destination::CurrentServer,
+                    Some(&format!("other-{n:03}")),
+                    "Running",
+                )
+            }));
+            let mut paged = PickerTest::new(Kind::Sessions);
+            let first_page = paged.page("", observation(old_snapshot, Some(&crowded)));
+            assert_eq!(first_page.len(), PAGE_SIZE + 1);
+            assert_eq!(first_page[PAGE_SIZE].id, "page:next");
+            assert!(first_page.iter().all(|row| !row.label.ends_with("same")));
+            let first_visible = paged.page("same", after());
+            assert_eq!(first_visible.len(), 1);
+            assert_eq!(paged.resolve(&first_visible[0], after()), Ok(expected()));
         }
     }
 }

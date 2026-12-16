@@ -113,6 +113,8 @@ pub enum Intent {
     FocusTab(TabId),
     FocusPane(PaneId),
     ServerSwitch(ConnectToSession),
+    /// Dispatch Prepare before handing off. For the saved-only picker, activation
+    /// may fall back to a server switch after an explicit unsupported-client reply.
     PrepareCandidate(SwitchTarget),
 }
 
@@ -149,7 +151,7 @@ struct ActivePicker {
     pending: Option<(Invocation, bool)>,
     dispatched: bool,
     ids: HashMap<RowKey, u64>,
-    initial_server_kinds: HashMap<String, bool>,
+    shown_server_kinds: HashMap<String, bool>,
     next_id: u64,
 }
 
@@ -186,7 +188,7 @@ impl Pickers {
                 pending: None,
                 dispatched: false,
                 ids: HashMap::new(),
-                initial_server_kinds: HashMap::new(),
+                shown_server_kinds: HashMap::new(),
                 next_id: 0,
             },
         );
@@ -255,11 +257,7 @@ impl Pickers {
         let active = self.finish(invocation)?;
         let source = &invocation.source;
         let rows = match source.picker.kind {
-            Kind::Sessions => inventory_rows(
-                observation.inventory()?,
-                observation.sessions,
-                &mut active.initial_server_kinds,
-            ),
+            Kind::Sessions => inventory_rows(observation.inventory()?, observation.sessions),
             Kind::Saved => saved_rows(observation.sessions),
             Kind::Tabs | Kind::Panes => local_rows(observation.sessions, source.picker.kind),
         };
@@ -297,14 +295,28 @@ impl Pickers {
             .into_iter()
             .skip(page * PAGE_SIZE)
             .take(PAGE_SIZE)
-            .map(|(id, label, description, target)| Choice {
-                id: format!("row:{id}"),
-                label: escape_literal(&clip_line(&label, "Unnamed destination")),
-                description: escape_literal(&clip_line(&description, "")),
-                action: Action::Select(Selection {
-                    picker: source.picker.clone(),
-                    target,
-                }),
+            .map(|(id, label, mut description, mut target)| {
+                // Enter can invoke a replacement immediately after refreshing a shown row.
+                if let Target::Named { target: named, .. } = &target
+                    && named.destination == Destination::CurrentServer
+                    && *active
+                        .shown_server_kinds
+                        .entry(named.name.clone())
+                        .or_insert(named.saved)
+                        != named.saved
+                {
+                    description = format!("{CHANGED_KIND} · {description}");
+                    target = Target::Status(CHANGED_KIND.into());
+                }
+                Choice {
+                    id: format!("row:{id}"),
+                    label: escape_literal(&clip_line(&label, "Unnamed destination")),
+                    description: escape_literal(&clip_line(&description, "")),
+                    action: Action::Select(Selection {
+                        picker: source.picker.clone(),
+                        target,
+                    }),
+                }
             })
             .collect();
         if page > 0 {
@@ -388,9 +400,7 @@ impl Pickers {
                 machine,
                 *legacy,
             ),
-            Target::Saved(name) => {
-                resolve_server_session(observation.sessions, name.as_str(), true)
-            },
+            Target::Saved(target) => resolve_server_session(observation.sessions, target, false),
             Target::Local { name, tab, pane } => {
                 resolve_local(observation.sessions, name, *tab, *pane)
             },
@@ -505,7 +515,7 @@ enum Target {
         machine: Destination,
         legacy: bool,
     },
-    Saved(SessionName),
+    Saved(SwitchTarget),
     Local {
         name: SessionName,
         tab: TabId,
@@ -560,7 +570,11 @@ fn saved_rows(snapshot: &SessionListSnapshot) -> Vec<Row> {
             key: RowKey::Session(Destination::CurrentServer, name.as_str().into()),
             label: name.as_str().into(),
             description: saved_summary(age.as_secs()),
-            target: Target::Saved(name.clone()),
+            target: Target::Saved(SwitchTarget {
+                destination: Destination::CurrentServer,
+                name: name.as_str().into(),
+                saved: true,
+            }),
         })
         .collect()
 }
@@ -578,11 +592,7 @@ fn eligible_panes<'a>(
         .filter(|pane| pane.focus.is_selectable && !pane.focus.is_suppressed)
 }
 
-fn inventory_rows(
-    inventory: &Inventory,
-    snapshot: &SessionListSnapshot,
-    initial_server_kinds: &mut HashMap<String, bool>,
-) -> Vec<Row> {
+fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<Row> {
     let running: HashSet<_> = inventory
         .entries
         .iter()
@@ -618,7 +628,6 @@ fn inventory_rows(
                 });
             };
             let mut description = entry.status.clone();
-            let mut changed_kind = false;
             if entry.destination == Destination::CurrentServer {
                 let live = live_session(snapshot, name);
                 if entry.saved {
@@ -633,31 +642,19 @@ fn inventory_rows(
                 } else if let Some(live) = live {
                     description = session_summary(live, entry.current);
                 }
-                // Enter can invoke the replacement row immediately after a refresh.
-                changed_kind = *initial_server_kinds
-                    .entry(name.clone())
-                    .or_insert(entry.saved)
-                    != entry.saved;
-                if changed_kind {
-                    description = format!("{CHANGED_KIND} · {description}");
-                }
             }
             Some(Row {
                 key: RowKey::Session(machine.clone(), name.clone()),
                 label: format!("{host} / {name}"),
                 description,
-                target: if changed_kind {
-                    Target::Status(CHANGED_KIND.into())
-                } else {
-                    Target::Named {
-                        target: SwitchTarget {
-                            destination: entry.destination.clone(),
-                            name: name.clone(),
-                            saved: entry.saved,
-                        },
-                        machine: machine.clone(),
-                        legacy: inventory.current_server_only,
-                    }
+                target: Target::Named {
+                    target: SwitchTarget {
+                        destination: entry.destination.clone(),
+                        name: name.clone(),
+                        saved: entry.saved,
+                    },
+                    machine: machine.clone(),
+                    legacy: inventory.current_server_only,
                 },
             })
         })
@@ -796,7 +793,7 @@ fn resolve_named(
         .filter(|entry| entry.saved == target.saved)
         .ok_or_else(|| STALE_SESSION.to_owned())?;
     if legacy {
-        return resolve_server_session(snapshot, &target.name, target.saved);
+        return resolve_server_session(snapshot, target, legacy);
     }
     if entry.current && !entry.saved {
         Ok(Intent::AlreadyAttached)
@@ -807,11 +804,12 @@ fn resolve_named(
 
 fn resolve_server_session(
     snapshot: &SessionListSnapshot,
-    name: &str,
-    saved: bool,
+    target: &SwitchTarget,
+    legacy: bool,
 ) -> Result<Intent, String> {
+    let name = target.name.as_str();
     let live = live_session(snapshot, name);
-    let still_eligible = if saved {
+    let still_eligible = if target.saved {
         live.is_none() && saved_age(snapshot, name).is_some()
     } else {
         live.is_some()
@@ -822,10 +820,14 @@ fn resolve_server_session(
     if live.is_some_and(|session| session.is_current_session) {
         return Ok(Intent::AlreadyAttached);
     }
-    Ok(Intent::ServerSwitch(ConnectToSession {
-        name: Some(SessionName::new(name)),
-        ..Default::default()
-    }))
+    if legacy {
+        Ok(Intent::ServerSwitch(ConnectToSession {
+            name: Some(SessionName::new(name)),
+            ..Default::default()
+        }))
+    } else {
+        Ok(Intent::PrepareCandidate(target.clone()))
+    }
 }
 
 fn resolve_local(
