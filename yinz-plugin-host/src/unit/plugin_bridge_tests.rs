@@ -1565,7 +1565,7 @@ fn background_subscription_updates_preserve_other_events_and_remove_unsubscribed
         .receiver::<PluginInstruction>()
         .try_iter()
         .filter_map(|(instruction, _)| match instruction {
-            PluginInstruction::PluginSubscribedToEvents(_, _, requested, Some(current), _, ..) => {
+            PluginInstruction::PluginSubscribedToEvents(_, _, requested, Some(current), ..) => {
                 Some((requested, current))
             },
             _ => None,
@@ -1617,7 +1617,6 @@ fn shared_background_subscriptions_follow_the_client_after_detach() {
                         client,
                         _,
                         Some(events),
-                        _,
                         ..,
                     ) if id == plugin => Some((client, events)),
                     _ => None,
