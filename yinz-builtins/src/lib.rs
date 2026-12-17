@@ -14,6 +14,7 @@ pub mod configuration_rebind;
 pub mod opencode;
 pub mod project_wizard;
 pub mod session_palette;
+pub mod shared_test;
 #[cfg(feature = "web-render")]
 pub mod web_render;
 
@@ -82,7 +83,11 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin::steel("layout-palette", PanePolicy::None),
     Builtin::steel("plugin-palette", PanePolicy::None),
     Builtin::steel("configuration-palette", PanePolicy::None),
-    Builtin::steel("shared-test", PanePolicy::Always),
+    Builtin {
+        tag: "shared-test",
+        destination: Destination::Sdk,
+        pane: PanePolicy::Always,
+    },
     Builtin {
         tag: "repl",
         destination: Destination::Repl,
@@ -143,6 +148,9 @@ mod model_tests;
 #[cfg(test)]
 #[path = "unit/parity.rs"]
 mod parity;
+#[cfg(test)]
+#[path = "unit/shared_test.rs"]
+mod shared_test_tests;
 #[cfg(test)]
 #[path = "unit/registry.rs"]
 mod tests;

@@ -1,74 +1,14 @@
+use crate::shared_test::SharedTest;
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
     types::{
-        data::{BareKey, EventType, HookPayload, InputMode, PaneId},
+        data::{EventType, HookPayload, PaneId},
         input::hooks::HookPoint,
-        internal_ids::ClientId,
     },
     v1::{Configuration, Finished, Operation, Port, Value},
     *,
 };
-
-#[derive(Default)]
-struct SharedTest {
-    owner: ClientId,
-    presses: usize,
-}
-
-impl Plugin for SharedTest {
-    const CAPABILITIES: Capabilities = Capabilities {
-        render: true,
-        ..Capabilities::NONE
-    };
-
-    fn load(&mut self, _: BTreeMap<String, String>, host: &mut Host<'_>) {
-        host.command(PluginCommand::Subscribe([EventType::Key].into()))
-            .unwrap();
-        host.request_permissions(vec![PermissionType::ChangeApplicationState], None)
-            .unwrap();
-        let ids = host.get_plugin_ids().unwrap();
-        self.owner = ids.client_id;
-        host.command(PluginCommand::RenamePluginPane(
-            ids.plugin_id,
-            "shared-test".into(),
-        ))
-        .unwrap();
-    }
-
-    fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
-        let Event::Key(key) = event else {
-            return false;
-        };
-        assert_eq!(host.get_plugin_ids().unwrap().client_id, self.owner);
-        self.presses += 1;
-        if key.bare_key == BareKey::Char('m') {
-            host.command(PluginCommand::SwitchToMode(InputMode::Locked))
-                .unwrap();
-        }
-        true
-    }
-
-    fn render(&mut self, rows: usize, columns: usize, host: &mut Host<'_>) -> String {
-        assert_eq!((rows, columns), (10, 120));
-        let ids = host.get_plugin_ids().unwrap();
-        let client = ids.client_id;
-        let presses = self.presses;
-        let (last, counts) = if presses == 0 {
-            ("-".into(), String::new())
-        } else {
-            (client.to_string(), format!("{client} -> {presses}"))
-        };
-        format!(
-            "\x1b[1mshared-test\x1b[0m   plugin_id={}\n\
-             you are client {client}\towner: {}\trendered for: [ClientId({client})]\n\
-             your presses: {presses}\ttotal: {presses}\tlast presser: {last}\n\
-             per client: {counts}\n\
-             [m] locked mode   [f] floating pane   [Esc] close\n",
-            ids.plugin_id, self.owner,
-        )
-    }
-}
 
 struct AgentPolicy;
 struct InertWorker;
@@ -163,7 +103,17 @@ fn compare_turn<P: Plugin>(
                 generation: None,
             })),
         );
-        assert_eq!(record.call.permission_id, None);
+        if matches!(
+            record.decoded,
+            Some(PluginCommand::RequestPluginPermissions(_))
+        ) {
+            assert_eq!(
+                record.call.permission_id.as_deref(),
+                Some("shared-test.rename")
+            );
+        } else {
+            assert_eq!(record.call.permission_id, None);
+        }
     }
     assert_eq!(finished.output, Port::Text(String::new()));
     finished
@@ -182,7 +132,24 @@ fn shared_test_pane() {
         let result = &step["result"];
         let finished = compare_turn(&mut test, &fixture, step, |test| {
             match input[0].as_str().unwrap() {
-                "load" => test.load(actor.clone(), BTreeMap::new(), false),
+                "load" => {
+                    let loaded = test.load(actor.clone(), BTreeMap::new(), false).unwrap();
+                    assert_eq!(test.commands().len(), 3);
+                    let id = test.commands()[1].call.permission_id.clone().unwrap();
+                    let completion = test
+                        .call(
+                            Some(actor.clone()),
+                            Operation::PermissionResult(Permission {
+                                id,
+                                outcome: Ok(PermissionStatus::Granted),
+                            }),
+                        )
+                        .unwrap();
+                    assert_eq!(completion.value, Ok(Value::Unit));
+                    assert!(!completion.render_requested);
+                    assert_eq!(completion.diagnostics, Port::Text(String::new()));
+                    Ok(loaded)
+                },
                 "update" => test.update(
                     actor.clone(),
                     protocol::decode_event(input[1].clone()).unwrap(),

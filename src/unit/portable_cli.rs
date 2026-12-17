@@ -530,10 +530,19 @@ impl AttachedClient {
     }
 
     fn with_options(dir: &Path, options: &[&str]) -> Self {
+        Self::attach(dir, options, 160, capture_tail).0
+    }
+
+    fn attach(
+        dir: &Path,
+        options: &[&str],
+        columns: u16,
+        capture: fn(std::fs::File, &Watched<Vec<u8>>),
+    ) -> (Self, std::fs::File) {
         let pty = nix::pty::openpty(
             Some(&nix::pty::Winsize {
                 ws_row: 60,
-                ws_col: 160,
+                ws_col: columns,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             }),
@@ -557,10 +566,10 @@ impl AttachedClient {
             .unwrap();
         let output = Watched::default();
         let captured = output.clone();
-        let reader = std::thread::spawn(move || {
-            capture_tail(std::fs::File::from(pty.master), &captured);
-        });
-        Self(child, Some(reader), output)
+        let input = std::fs::File::from(pty.master);
+        let reader_file = input.try_clone().unwrap();
+        let reader = std::thread::spawn(move || capture(reader_file, &captured));
+        (Self(child, Some(reader), output), input)
     }
 }
 impl Drop for AttachedClient {
@@ -5073,4 +5082,254 @@ fn builtin_sdk_shared_host_semantics() {
         [original_generation, replacement_generation],
         "{output}"
     );
+}
+
+fn shared_test_client(dir: &Path) -> (AttachedClient, std::fs::File) {
+    // Apply incremental terminal updates so waits inspect only the current frame.
+    AttachedClient::attach(dir, &[], 400, |mut reader, output| {
+        let mut grid = yinz_server::panes::Grid::new(
+            60,
+            400,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            false,
+            true,
+            true,
+            true,
+            false,
+        );
+        let mut parser = vte::Parser::new();
+        let mut buffer = [0; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    parser.advance(&mut grid, &buffer[..n]);
+                    *output.lock() = grid.dump_screen(false).into_bytes();
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+fn shared_test_session(stale: bool) -> Session {
+    let session = Session::start_with_command(
+        |dir, start| {
+            // SDK supervision verifies the running server executable.
+            start
+                .env_remove("YINZ_COMPILATION_WORKER")
+                .env_remove("YINZ_TEST_WORKER_GENERATION");
+            let old = dir.join("yinz/plugins/builtins/shared-test.scm");
+            assert!(!old.exists());
+            if stale {
+                std::fs::write(old, "(error \"obsolete entrypoint\")").unwrap();
+            }
+            std::fs::write(
+                dir.join("steel.scm"),
+                r#"(yinz-declare-pane) (define (render rows columns) "STEEL_ONE")"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("config.kdl"),
+                format!(
+                    r#"
+load_plugins clear-defaults=true {{}}
+detachable_panes false
+plugins {{
+    together location="yinz:shared-test" {{ shared true; }}
+    steel location="{}"
+}}
+keybinds {{ locked {{ bind "z" {{ SwitchToMode "Normal"; }}; }}; }}
+"#,
+                    url::Url::from_file_path(dir.join("steel.scm")).unwrap()
+                ),
+            )
+            .unwrap();
+        },
+        false,
+    );
+    let identity = json!({"location":"yinz:shared-test","runner_kind":"sdk"});
+    let list = success(session.run(&["plugins", "list"], None));
+    assert!(list["builtins"].as_array().unwrap().contains(&identity));
+    for target in ["together", "yinz:shared-test"] {
+        let report = success(session.run(&["plugins", "check", target, "--json"], None));
+        assert_eq!(report["builtin"], identity);
+        assert_eq!(report["pane"], "yes");
+    }
+    session
+}
+
+fn shared_test_clients(session: &Session, count: usize) -> Vec<u64> {
+    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    loop {
+        let text = session.plugin_cli(&["action", "list-clients"]);
+        let mut ids: Vec<u64> = text
+            .lines()
+            .skip(1)
+            .map(|line| line.split_whitespace().next().unwrap().parse().unwrap())
+            .collect();
+        if ids.len() == count {
+            ids.sort_unstable();
+            return ids;
+        }
+        assert!(std::time::Instant::now() < deadline, "{text}");
+    }
+}
+
+fn shared_test_frame(client: &AttachedClient, parts: &[&str]) {
+    let normalize = |bytes: &Vec<u8>| {
+        String::from_utf8_lossy(bytes)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    client.2.wait_until_described(
+        &format!("{parts:?}"),
+        yinz_test_support::default_timeout(),
+        |bytes| {
+            let text = normalize(bytes);
+            parts.iter().all(|part| text.contains(part)).then_some(())
+        },
+        normalize,
+    );
+}
+
+#[test]
+fn shared_test_attachments_and_departures() {
+    for remove_owner in [false, true] {
+        let session = shared_test_session(false);
+        let (owner, mut first) = shared_test_client(session.0.path());
+        let a = shared_test_clients(&session, 1)[0];
+        session.load_plugin("together");
+        shared_test_frame(
+            &owner,
+            &[&format!("you are client {a} owner: {a}"), "total: 0"],
+        );
+        let (peer, mut second) = shared_test_client(session.0.path());
+        let b = shared_test_clients(&session, 2)[1];
+        // Joining reuses the instance. The next key requests the first shared redraw.
+        shared_test_frame(&peer, &["shared-test"]);
+        first.write_all(b"x").unwrap();
+        shared_test_frame(
+            &peer,
+            &[
+                &format!("you are client {b}"),
+                &format!("your presses: 0 total: 1 last presser: {a}"),
+            ],
+        );
+        second.write_all(b"m").unwrap();
+        let sweep = format!("owner: {a} rendered for: [ClientId({a}), ClientId({b})]");
+        let counts = format!("per client: {a} -> 1 {b} -> 1");
+        for client in [&owner, &peer] {
+            shared_test_frame(
+                client,
+                &[
+                    &sweep,
+                    &counts,
+                    &format!("your presses: 1 total: 2 last presser: {b}"),
+                ],
+            );
+        }
+        // Only the locked peer consumes z as a mode switch.
+        first.write_all(b"z").unwrap();
+        shared_test_frame(
+            &peer,
+            &[&format!("your presses: 1 total: 3 last presser: {a}")],
+        );
+        second.write_all(b"zx").unwrap();
+        shared_test_frame(
+            &owner,
+            &[&format!("your presses: 2 total: 4 last presser: {b}")],
+        );
+        let (survivor, mut input, id) = if remove_owner {
+            drop(owner);
+            (peer, second, b)
+        } else {
+            drop(peer);
+            (owner, first, a)
+        };
+        assert_eq!(shared_test_clients(&session, 1), [id]);
+        input.write_all(b"x").unwrap();
+        shared_test_frame(&survivor, &["your presses: 3 total: 5"]);
+        input.write_all(b"x").unwrap();
+        let counts = if remove_owner {
+            format!("{a} -> 2 {b} -> 4")
+        } else {
+            format!("{a} -> 4 {b} -> 2")
+        };
+        shared_test_frame(
+            &survivor,
+            &[
+                &format!("owner: {id} rendered for: [ClientId({id})]"),
+                "your presses: 4 total: 6",
+                &counts,
+            ],
+        );
+    }
+}
+
+#[test]
+fn shared_test_private_reload_with_steel_and_stale_install() {
+    for stale in [false, true] {
+        let session = shared_test_session(stale);
+        let (owner, mut first) = shared_test_client(session.0.path());
+        let a = shared_test_clients(&session, 1)[0];
+        session.load_plugin("steel");
+        let steel = session.plugin_pane("steel");
+        session.rendered(&steel, "STEEL_ONE");
+        let url = "yinz:shared-test";
+        session.load_plugin(url);
+        let pane = session.plugin_pane(url);
+        shared_test_frame(&owner, &["STEEL_ONE", "your presses: 0 total: 0"]);
+        first.write_all(b"x").unwrap();
+        shared_test_frame(
+            &owner,
+            &[&format!("your presses: 1 total: 1 last presser: {a}")],
+        );
+        let panes = success(session.run(&["action", "list-panes", "--json"], None));
+        assert!(
+            panes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["plugin_url"] == url && p["title"] == "shared-test"),
+            "{panes}"
+        );
+        let (peer, mut second) = shared_test_client(session.0.path());
+        let b = shared_test_clients(&session, 2)[1];
+        shared_test_frame(
+            &peer,
+            &[&format!("you are client {b}"), "your presses: 0 total: 0"],
+        );
+        second.write_all(b"xx").unwrap();
+        shared_test_frame(
+            &peer,
+            &[&format!("your presses: 2 total: 2 last presser: {b}")],
+        );
+        drop(peer);
+        assert_eq!(shared_test_clients(&session, 1), [a]);
+        first.write_all(b"x").unwrap();
+        shared_test_frame(
+            &owner,
+            &[&format!("your presses: 2 total: 2 last presser: {a}")],
+        );
+        session.reload_plugin(url, &pane, "your presses: 0");
+        shared_test_frame(&owner, &["your presses: 0 total: 0 last presser: -"]);
+        first.write_all(b"x").unwrap();
+        shared_test_frame(&owner, &["your presses: 1 total: 1"]);
+        std::fs::write(
+            session.0.path().join("steel.scm"),
+            r#"(yinz-declare-pane) (define (render rows columns) "STEEL_TWO")"#,
+        )
+        .unwrap();
+        session.reload_plugin("steel", &steel, "STEEL_TWO");
+        shared_test_frame(&owner, &["STEEL_TWO", "your presses: 1 total: 1"]);
+    }
 }

@@ -45,6 +45,7 @@ builtin_cases! {
     installed_builtin_plugin_palette => "plugin-palette",
     installed_builtin_configuration_palette => "configuration-palette",
     installed_builtin_configuration => "configuration",
+    installed_builtin_shared_test => "shared-test",
 }
 
 fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
@@ -61,6 +62,7 @@ fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
         "plugin-palette",
         "configuration-palette",
         "configuration",
+        "shared-test",
     ]);
     let mut registered = BTreeSet::new();
     for &tag in cases {

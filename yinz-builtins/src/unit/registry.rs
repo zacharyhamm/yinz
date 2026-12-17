@@ -13,7 +13,10 @@ fn registry_lookup_is_exact() {
         assert_eq!(lookup(builtin.tag), Some(builtin));
         assert_eq!(
             builtin.destination,
-            if builtin.tag == "repl" {
+            if builtin.tag == "shared-test" {
+                assert_eq!(builtin.pane, PanePolicy::Always);
+                Destination::Sdk
+            } else if builtin.tag == "repl" {
                 Destination::Repl
             } else {
                 Destination::Steel

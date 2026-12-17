@@ -46,12 +46,15 @@ URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
 ## Installed builtin coverage
 
 Run any one case from the repository root. The inventory checks compare the
-case table with the required tags and installed drivers. The last command
+case table with the required tags and installed drivers. Only source-backed
+builtins have Scheme entrypoints. The shared-test driver exercises the bundled
+Rust SDK pane through its URL. The last command
 builds the feature-only Rust fixture and stages its driver in a temporary
 installation.
 
 ```sh
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_compact_bar$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_shared_test$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_tab_bar$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_status_bar$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_context_menu$/)' --no-tests fail

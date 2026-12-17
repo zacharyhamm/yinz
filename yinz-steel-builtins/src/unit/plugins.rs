@@ -18,6 +18,11 @@ fn registered_builtins_are_disk_entrypoints() {
         names.len(),
         "builtin names must be unique"
     );
+    let registered: BTreeSet<_> = yinz_builtins::BUILTINS
+        .iter()
+        .filter(|builtin| builtin.destination != yinz_builtins::Destination::Sdk)
+        .map(|builtin| builtin.tag)
+        .collect();
     let entrypoints: BTreeSet<_> = std::fs::read_dir(crate::asset_dir())
         .unwrap()
         .map(|entry| entry.unwrap())

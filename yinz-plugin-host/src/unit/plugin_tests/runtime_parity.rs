@@ -295,13 +295,6 @@ impl SteelReference {
             .unwrap()
             .replace("\n\r", "\n")
     }
-    pub(crate) fn grant_permissions(&mut self) {
-        self.runtime
-            .eval(
-                "(for-each (lambda (id) (yinz-async-permission id (hash \"Ok\" \"Granted\"))) (hash-keys->list %async-permissions))",
-            )
-            .unwrap();
-    }
     pub(crate) fn take_commands(&self) -> Vec<Value> {
         std::mem::take(&mut *self.commands.lock().unwrap())
     }

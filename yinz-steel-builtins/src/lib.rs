@@ -67,10 +67,6 @@ pub fn fixture_source(tag: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-#[path = "unit/shared.rs"]
-mod shared_tests;
-
-#[cfg(test)]
 #[path = "unit/plugins.rs"]
 mod tests;
 
