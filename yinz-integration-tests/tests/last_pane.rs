@@ -265,8 +265,6 @@ fn write_guard_plugin(name: &str) -> String {
 }
 
 fn expect_replacement_shell(yinz: &TestSession, what: &str) {
-    let shell = yinz.expect_pty_spawn();
-    shell.output(b"fresh shell$ ");
     yinz.wait_until(what, |grid_snapshot| {
         grid_snapshot.contains("fresh shell$ ")
             && grid_snapshot.contains("Quit Yinz?")
@@ -274,23 +272,58 @@ fn expect_replacement_shell(yinz: &TestSession, what: &str) {
     });
 }
 
-fn wait_for_guard(yinz: &TestSession) {
-    // The fixture renames the tab after installing the guard on the screen thread.
-    yinz.wait_until("the quit guard is installed", |s| s.contains("Guard ready"));
+// The first shell must also be able to exit while the client is detached.
+fn guarded_session(name: &str, replacement: &str) -> (TestSession, std::path::PathBuf) {
+    let url = write_guard_plugin(name);
+    let fifo = yinz_integration_tests::test_env::init()
+        .join("home")
+        .join(name);
+    let script = format!(
+        r#"
+set -e
+fifo="$HOME/{name}"
+if [ ! -p "$fifo" ]; then
+    mkfifo "$fifo"
+    exec 3<>"$fifo"
+    printf '$ '
+    read -r line <&3
+    exit 0
+fi
+if [ ! -d "$0.replaced" ]; then
+    mkdir "$0.replaced"
+    {replacement}
+fi
+printf 'fresh shell$ '
+exec cat"#
+    );
+    let yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(
+            "load_plugins clear-defaults=true {{ \"{url}\"; }}"
+        ))
+        .start_with_plugin_server(&script);
+    yinz.wait_until("initial shell and quit guard are ready", |s| {
+        s.contains("Guard ready")
+            && s.status_bar_appears()
+            && s.cursor_is_at(yinz_integration_tests::col(2).row(2))
+    });
+    (yinz, fifo)
+}
+
+fn exit_first_shell(fifo: &std::path::Path) {
+    use std::io::Write;
+    let mut pipe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .unwrap();
+    writeln!(pipe, "0").unwrap();
 }
 
 #[test]
 fn a_guarded_session_replaces_its_last_tab_and_asks_before_quitting() {
-    let url = write_guard_plugin("last-pane-guard");
-    let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(&format!(
-            "load_plugins clear-defaults=true {{ \"{url}\"; }}"
-        ))
-        .start();
-    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
-    wait_for_guard(&yinz);
+    let (mut yinz, fifo) = guarded_session("last-pane-guard", ":");
 
-    terminal.exit(Some(0));
+    exit_first_shell(&fifo);
 
     // A fresh tab with a shell, and the confirmation over it saying why it is asking.
     expect_replacement_shell(&yinz, "a fresh shell comes up under the confirmation");
@@ -323,14 +356,7 @@ fn a_guarded_session_replaces_its_last_tab_and_asks_before_quitting() {
 
 #[test]
 fn a_guarded_session_with_nobody_attached_waits_for_a_client() {
-    let url = write_guard_plugin("last-pane-guard-detached");
-    let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(&format!(
-            "load_plugins clear-defaults=true {{ \"{url}\"; }}"
-        ))
-        .start();
-    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
-    wait_for_guard(&yinz);
+    let (mut yinz, fifo) = guarded_session("last-pane-guard-detached", ":");
 
     yinz.detach_main_client();
     // The server drops the connection before the screen processes its detach instruction.
@@ -352,11 +378,9 @@ fn a_guarded_session_with_nobody_attached_waits_for_a_client() {
             "screen still has attached clients: {clients}"
         );
     }
-    terminal.exit(Some(0));
+    exit_first_shell(&fifo);
 
     let client = yinz.attach_client(Size { cols: 80, rows: 24 });
-    let shell = yinz.expect_pty_spawn();
-    shell.output(b"fresh shell$ ");
     client.wait_until("the attaching client gets a fresh shell", |s| {
         s.contains("fresh shell$ ") && s.contains("Quit Yinz?")
     });
@@ -369,25 +393,28 @@ fn a_guarded_session_with_nobody_attached_waits_for_a_client() {
 }
 
 fn replacement_exit_is_held(exit_before_render: bool) {
-    let url = write_guard_plugin("replacement-exit-held");
-    let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(&format!(
-            "load_plugins clear-defaults=true {{ \"{url}\"; }}"
-        ))
-        .start();
-    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
-    wait_for_guard(&yinz);
-    terminal.exit(Some(0));
-    let shell = yinz.expect_pty_spawn();
+    let replacement = if exit_before_render {
+        "exit 17"
+    } else {
+        "printf 'replacement ready$ '; read -r line; exit 17"
+    };
+    let (mut yinz, fifo) = guarded_session(
+        if exit_before_render {
+            "immediate"
+        } else {
+            "natural"
+        },
+        replacement,
+    );
+    exit_first_shell(&fifo);
     if !exit_before_render {
-        shell.output(b"replacement ready$ ");
         yinz.wait_until("replacement rendered with confirmation", |s| {
             s.contains("replacement ready$") && s.contains("Quit Yinz?")
         });
         yinz.send_stdin(&keys::ESC);
         yinz.wait_until("confirmation cancelled", |s| !s.contains("Quit Yinz?"));
+        yinz.send_stdin(&keys::ENTER);
     }
-    shell.exit(Some(17));
     yinz.wait_until("replacement exit is held", |s| s.contains("EXIT CODE: 17"));
     if exit_before_render {
         yinz.wait_until("confirmation over the held replacement", |s| {

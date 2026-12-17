@@ -7,6 +7,36 @@ fn installed_builtins() -> tempfile::TempDir {
     data
 }
 
+fn run_builtin(data: &Path, tag: &str) {
+    let report = yinz_server::plugin_testing::run_named(
+        data,
+        Path::new("/unused"),
+        tag,
+        &PluginTestOptions {
+            kind: PluginTestKind::Integration,
+            ..Default::default()
+        },
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap_or_else(|error| panic!("{tag}: {error:#}"));
+    assert!(
+        !report.tests.is_empty() && report.passed(),
+        "{tag}: {report:#?}"
+    );
+}
+
+#[test]
+fn installed_builtin_quit_confirmation_stale() {
+    let data = installed_builtins();
+    let entry = data.path().join("plugins/builtins/quit-confirmation.scm");
+    assert!(!entry.try_exists().unwrap());
+    std::fs::write(&entry, "(invalid").unwrap();
+    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(entry).unwrap(), "(invalid");
+    run_builtin(data.path(), "quit-confirmation");
+}
+
 macro_rules! builtin_cases {
     ($($case:ident => $tag:literal),+ $(,)?) => {
         const CASE_TAGS: &[&str] = &[$($tag),+];
@@ -14,19 +44,7 @@ macro_rules! builtin_cases {
             #[test]
             fn $case() {
                 let data = installed_builtins();
-                let report = yinz_server::plugin_testing::run_named(
-                    data.path(),
-                    Path::new("/unused"),
-                    $tag,
-                    &PluginTestOptions {
-                        kind: PluginTestKind::Integration,
-                        ..Default::default()
-                    },
-                    None,
-                    &AtomicBool::new(false),
-                )
-                .unwrap_or_else(|error| panic!("{}: {error:#}", $tag));
-                assert!(!report.tests.is_empty() && report.passed(), "{}: {report:#?}", $tag);
+                run_builtin(data.path(), $tag);
             }
         )+
     };
@@ -40,6 +58,7 @@ builtin_cases! {
     installed_builtin_agent_policy => "agent-policy",
     installed_builtin_agent_opencode => "agent-opencode",
     installed_builtin_agent_exit => "agent-exit",
+    installed_builtin_quit_confirmation => "quit-confirmation",
     installed_builtin_session_palette => "session-palette",
     installed_builtin_layout_palette => "layout-palette",
     installed_builtin_plugin_palette => "plugin-palette",
@@ -57,6 +76,7 @@ fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
         "agent-policy",
         "agent-opencode",
         "agent-exit",
+        "quit-confirmation",
         "session-palette",
         "layout-palette",
         "plugin-palette",

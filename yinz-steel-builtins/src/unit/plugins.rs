@@ -178,10 +178,6 @@ fn source() -> Value {
     })
 }
 
-fn key(name: Value, modifiers: &[&str]) -> Value {
-    json!({"Key": {"bare_key": name, "key_modifiers": modifiers}})
-}
-
 #[test]
 fn the_test_host_refuses_own_pane_commands_only_from_plugins_without_a_pane() {
     let load = |declaration: &str, configuration: Value| {
@@ -392,77 +388,6 @@ fn context_menu_opener_probes_queue_links_and_prefer_xdg_open() {
     );
 }
 
-#[test]
-fn quit_confirmation_defaults_to_cancel_and_quit_is_one_tab_away() {
-    for configuration in [
-        json!({}),
-        json!({"reason": "last_pane", "notice": "agent is working"}),
-    ] {
-        let (mut runtime, host) = plugin("quit-confirmation", configuration);
-        runtime.update(key(json!("Enter"), &[])).unwrap();
-        assert_eq!(
-            host.lock().unwrap().commands.last(),
-            Some(&json!("CloseSelf"))
-        );
-        assert!(!host.lock().unwrap().commands.contains(&json!("QuitYinz")));
-        assert!(runtime.update(key(json!("Tab"), &[])).unwrap());
-        runtime.update(key(json!("Enter"), &[])).unwrap();
-        assert!(host
-            .lock()
-            .unwrap()
-            .commands
-            .ends_with(&[json!("CloseSelf"), json!("QuitYinz")]));
-    }
-}
-
-#[test]
-fn quit_confirmation_requires_unmodified_activation_and_supports_cancel_keys() {
-    let (mut runtime, host) = plugin("quit-confirmation", json!({}));
-    for modifiers in [&["Ctrl"][..], &["Shift"][..], &["Alt"][..]] {
-        runtime.update(key(json!("Enter"), modifiers)).unwrap();
-    }
-    assert!(!host.lock().unwrap().commands.contains(&json!("CloseSelf")));
-    for event in [key(json!("Esc"), &[]), key(json!({"Char": "c"}), &["Ctrl"])] {
-        runtime.update(event).unwrap();
-        assert_eq!(
-            host.lock().unwrap().commands.last(),
-            Some(&json!("CloseSelf"))
-        );
-    }
-}
-
-#[test]
-fn quit_confirmation_mouse_requires_press_and_release_on_the_same_visible_button() {
-    let (mut runtime, host) = plugin("quit-confirmation", json!({}));
-    runtime
-        .update(json!({"Mouse": {"LeftClick": [4, 12]}}))
-        .unwrap();
-    runtime
-        .update(json!({"Mouse": {"Release": [4, 12]}}))
-        .unwrap();
-    assert!(!host.lock().unwrap().commands.contains(&json!("QuitYinz")));
-    runtime.render(7, 60).unwrap();
-    runtime
-        .update(json!({"Mouse": {"LeftClick": [4, 12]}}))
-        .unwrap();
-    assert!(!host.lock().unwrap().commands.contains(&json!("QuitYinz")));
-    runtime
-        .update(json!({"Mouse": {"Release": [4, 2]}}))
-        .unwrap();
-    assert!(!host.lock().unwrap().commands.contains(&json!("QuitYinz")));
-    runtime
-        .update(json!({"Mouse": {"LeftClick": [4, 12]}}))
-        .unwrap();
-    runtime
-        .update(json!({"Mouse": {"Release": [4, 12]}}))
-        .unwrap();
-    assert!(host
-        .lock()
-        .unwrap()
-        .commands
-        .ends_with(&[json!("CloseSelf"), json!("QuitYinz")]));
-}
-
 pub(super) fn rendered_text(output: &str) -> String {
     output
         .split("\u{1b}Py")
@@ -492,28 +417,6 @@ pub(super) fn rendered_text(output: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-#[test]
-fn quit_confirmation_shows_notices_and_last_pane_reason_and_fits_small_viewports() {
-    let (mut runtime, host) = plugin(
-        "quit-confirmation",
-        json!({"reason": "last_pane", "notice": "agent is working\nan agent is busy"}),
-    );
-    assert_eq!(
-        host.lock().unwrap().commands.last().unwrap()["ChangeOverlayCoordinates"]["placements"][0]
-            [1]["height"],
-        json!({"Fixed": 8})
-    );
-    let output = rendered_text(&runtime.render(8, 80).unwrap());
-    assert!(output.contains("That was the last pane. Quit Yinz?"));
-    assert!(output.contains("agent is working"));
-    assert!(output.contains("an agent is busy"));
-    for rows in 0..8 {
-        for columns in 0..20 {
-            runtime.render(rows, columns).unwrap();
-        }
-    }
 }
 
 #[test]

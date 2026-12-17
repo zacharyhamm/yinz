@@ -11,17 +11,15 @@ fn registry_lookup_is_exact() {
     }
     for builtin in BUILTINS {
         assert_eq!(lookup(builtin.tag), Some(builtin));
-        assert_eq!(
-            builtin.destination,
-            if builtin.tag == "shared-test" {
+        let expected = match builtin.tag {
+            "quit-confirmation" | "shared-test" => {
                 assert_eq!(builtin.pane, PanePolicy::Always);
                 Destination::Sdk
-            } else if builtin.tag == "repl" {
-                Destination::Repl
-            } else {
-                Destination::Steel
             },
-        );
+            "repl" => Destination::Repl,
+            _ => Destination::Steel,
+        };
+        assert_eq!(builtin.destination, expected);
     }
     for invalid in ["", "unknown", "Repl", "yinz:repl", "repl.scm", "../repl"] {
         assert_eq!(lookup(invalid), None, "{invalid:?}");

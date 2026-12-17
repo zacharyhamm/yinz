@@ -18,6 +18,9 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("shared-test", || {
         yinz_plugin_sdk::run(yinz_builtins::shared_test::SharedTest::default())
     }),
+    ("quit-confirmation", || {
+        yinz_plugin_sdk::run(yinz_builtins::quit_confirmation::QuitConfirmation::default())
+    }),
     #[cfg(feature = "builtin-sdk-fixture")]
     ("test-fixture", fixture::run::<false>),
     #[cfg(feature = "builtin-sdk-fixture")]

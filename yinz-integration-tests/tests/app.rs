@@ -23,8 +23,10 @@ keybinds clear-defaults=true {
 
 #[test]
 fn exit_yinz() {
-    let mut yinz = TestRunner::new(TERMINAL_SIZE).start();
-    claim_first_terminal_and_wait_for_prompt(&yinz);
+    let mut yinz = TestRunner::new(TERMINAL_SIZE).start_with_plugin_server("printf '$ '; exec cat");
+    yinz.wait_until("first terminal prompt rendered in loaded app", |s| {
+        s.tab_bar_appears() && s.status_bar_appears() && s.cursor_is_at(col(2).row(2))
+    });
 
     yinz.send_stdin(&keys::ctrl('q'));
     yinz.wait_until("quit confirmation appeared", |grid_snapshot| {

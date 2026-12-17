@@ -97,6 +97,25 @@ impl TestRunner {
     }
 
     pub fn start(self) -> TestSession {
+        self.start_session(None)
+    }
+
+    /// SDK builtins must run from a verified server image. Use real PTYs with a scripted shell.
+    pub fn start_with_plugin_server(self, script: &str) -> TestSession {
+        let shell = test_env::init().join(test_env::unique_session_name());
+        yinz_test_support::write_warm_script(&shell, script);
+        let binary = yinz_server::plugin_testing::binary().unwrap();
+        let mut server = std::process::Command::new(binary);
+        server
+            .arg("--plugin-test-server")
+            .env_remove("YINZ_COMPILATION_WORKER")
+            .env_remove("YINZ_TEST_WORKER_GENERATION")
+            .env("YINZ_TEST_CACHE_DIR", test_env::paths().cache_dir());
+        self.with_config(&format!("default_shell \"{}\"", shell.display()))
+            .start_session(Some(server))
+    }
+
+    fn start_session(self, server: Option<std::process::Command>) -> TestSession {
         test_env::init();
         let session_name = test_env::unique_session_name();
         let config_path = test_env::write_config(&session_name, &self.extra_config_kdl);
@@ -122,11 +141,26 @@ impl TestRunner {
 
         let fake_server_os_api = FakeServerOsApi::default();
         let server_thread: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-        let server_spawner = in_process_server_spawner(
-            fake_server_os_api.clone(),
-            &server_thread,
-            self.restored_observer.clone(),
-        );
+        let mut server_owner = None;
+        let server_spawner: Box<dyn FnOnce(PathBuf) + Send> = if let Some(mut server) = server {
+            let thread = server_thread.clone();
+            // Closing the pipe also shuts down the server if the test unwinds.
+            let (reader, writer) = std::io::pipe().unwrap();
+            server_owner = Some(writer);
+            server.stdin(reader).env("YINZ_SESSION_NAME", &session_name);
+            Box::new(move |socket| {
+                let mut child = server.arg(socket).spawn().unwrap();
+                *thread.lock().unwrap() = Some(std::thread::spawn(move || {
+                    assert!(child.wait().unwrap().success());
+                }));
+            })
+        } else {
+            in_process_server_spawner(
+                fake_server_os_api.clone(),
+                &server_thread,
+                self.restored_observer.clone(),
+            )
+        };
 
         let (fake_client_os_api, fake_client_handle) =
             FakeClientOsApi::new_with_env(self.size, Some(server_spawner), self.env);
@@ -157,6 +191,7 @@ impl TestRunner {
             config_options,
             fake_server_os_api,
             server_thread,
+            server_owner,
             main_client: TestClient {
                 fake_client_handle,
                 thread: Some(client_thread),
@@ -455,6 +490,7 @@ pub struct TestSession {
     config_options: Options,
     fake_server_os_api: FakeServerOsApi,
     server_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    server_owner: Option<std::io::PipeWriter>,
     main_client: TestClient,
     _concurrency_slot: Option<test_env::ConcurrencySlot>,
 }
@@ -1117,7 +1153,9 @@ impl TestSession {
         self.send_stdin(&keys::ctrl('o'));
         self.send_stdin(&keys::key('d'));
         self.main_client.join();
-        self.wait_for_server_to_release_a_client(connected_clients_before_detach);
+        if self.server_owner.is_none() {
+            self.wait_for_server_to_release_a_client(connected_clients_before_detach);
+        }
     }
 
     fn wait_for_server_to_release_a_client(&self, connected_clients_before_detach: usize) {
@@ -1166,7 +1204,11 @@ impl TestSession {
 
 impl Drop for TestSession {
     fn drop(&mut self) {
-        if self.main_client.thread.is_some() {
+        if self.server_owner.take().is_some() {
+            if let Some(thread) = self.server_thread.lock().unwrap().take() {
+                let _ = thread.join();
+            }
+        } else if self.main_client.thread.is_some() {
             self.send_quit_without_joining();
         }
     }

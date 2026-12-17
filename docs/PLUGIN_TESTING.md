@@ -14,6 +14,7 @@ yinz plugins test example
 yinz plugins test --file ./example.scm
 yinz plugins test --file ./plugins --kind unit
 yinz plugins test session-palette --kind integration
+yinz plugins test quit-confirmation --kind integration
 yinz plugins test --file ./example.test.scm --filter "timer" --json
 ```
 

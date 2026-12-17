@@ -110,10 +110,14 @@ fn open_modal_pane(yinz: &TestSession) -> yinz_integration_tests::FakePtyHandle 
 }
 
 /// Open an ordinary floating pane - no `--overlay` - in the tab's own area.
-fn open_plain_floating_pane(yinz: &TestSession) -> yinz_integration_tests::FakePtyHandle {
+fn open_plain_floating_pane(yinz: &TestSession) {
     yinz.run_cli_action(CliAction::NewPane {
         direction: None,
-        command: vec!["floating-cmd".to_string()],
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo HIDDEN-FLOATING; exec cat".into(),
+        ],
         remote_host: None,
 
         plugin: None,
@@ -146,7 +150,6 @@ fn open_plain_floating_pane(yinz: &TestSession) -> yinz_integration_tests::FakeP
         borderless: None,
         tab_id: None,
     });
-    yinz.expect_pty_spawn()
 }
 
 /// SGR mouse reports. Coordinates are 1-based; a release is the same button with a lowercase
@@ -290,10 +293,7 @@ fn open_popup(yinz: &TestSession) {
 fn a_modal_plugin_popup_can_be_dragged_with_the_mouse() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(&format!("{NO_BACKGROUND_PLUGINS}mouse_mode true\n"))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(b"tiled shell");
-    shell.output(PROMPT);
+        .start_with_plugin_server("printf 'tiled shell$ '; exec cat");
     yinz.wait_until("the shell loads", |snapshot| {
         snapshot.contains("tiled shell")
     });
@@ -336,16 +336,12 @@ fn a_modal_plugin_popup_can_be_dragged_with_the_mouse() {
 fn a_popup_does_not_reveal_a_hidden_floating_pane() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(NO_BACKGROUND_PLUGINS)
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(b"tiled shell");
-    shell.output(PROMPT);
+        .start_with_plugin_server("printf 'tiled shell$ '; exec cat");
     yinz.wait_until("the shell loads", |snapshot| {
         snapshot.contains("tiled shell")
     });
 
-    let floating = open_plain_floating_pane(&yinz);
-    floating.output(b"HIDDEN-FLOATING");
+    open_plain_floating_pane(&yinz);
     yinz.wait_until("the floating pane is up", |snapshot| {
         snapshot.contains("HIDDEN-FLOATING")
     });
@@ -376,16 +372,12 @@ fn a_popup_does_not_reveal_a_hidden_floating_pane() {
 fn closing_a_popup_leaves_the_hidden_floating_layer_hidden() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(NO_BACKGROUND_PLUGINS)
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(b"tiled shell");
-    shell.output(PROMPT);
+        .start_with_plugin_server("printf 'tiled shell$ '; exec cat");
     yinz.wait_until("the shell loads", |snapshot| {
         snapshot.contains("tiled shell")
     });
 
-    let floating = open_plain_floating_pane(&yinz);
-    floating.output(b"HIDDEN-FLOATING");
+    open_plain_floating_pane(&yinz);
     yinz.wait_until("the floating pane is up", |snapshot| {
         snapshot.contains("HIDDEN-FLOATING")
     });
