@@ -425,10 +425,10 @@ impl Controller {
             }
         }
         if let Some(name) = path.strip_prefix("yinz:") {
-            if yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&name) {
+            if yinz_runtime::builtins::lookup(name).is_some() {
                 return Ok(path.to_owned());
             }
-            bail!("integration test requires a shipped builtin: {path}");
+            bail!("integration test requires a registered builtin: {path}");
         }
         if path.starts_with("git:") {
             let mut plugin = yinz_runtime::plugin_location::git_plugin_from_descriptor(path)

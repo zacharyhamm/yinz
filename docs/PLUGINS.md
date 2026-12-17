@@ -346,7 +346,10 @@ Use `plugins check TAG` to verify an SDK builtin's factory registration and see
 its declared pane. JSON includes a `builtin` object with the same fields as the
 catalog. This check works offline. `--handshake` requires a manifest.
 To check a Steel builtin's source, pass its installed Scheme path with `--file`.
-SDK builtins have no Scheme source for `edit`, `write`, `format`, or `test`.
+SDK builtins have no Scheme source for `edit`, `write`, `format`, or unit tests.
+Use `plugins test TAG --kind integration` or `--kind all` to run the
+[installed Scheme driver](PLUGIN_TESTING.md#installed-builtin-coverage) against
+the Rust plugin. Use `--file ./TAG.scm` for a managed Scheme namesake.
 
 ### Check a manifest
 

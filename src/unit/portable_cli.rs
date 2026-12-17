@@ -3848,6 +3848,91 @@ fn plugin_status_interrupts_inspect() {
     }
 }
 
+#[cfg(all(
+    feature = "builtin-sdk-fixture",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn builtin_sdk_integration_driver() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let data = root.join("yinz");
+    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data).unwrap();
+    let installed = data.join("plugins/builtins");
+    let driver = installed.join("test-fixture.integration.test.scm");
+    let entry = installed.join("test-fixture.scm");
+    assert!(!entry.exists() && !driver.exists());
+    let managed = root.join("managed");
+    fs::create_dir(&managed).unwrap();
+    fs::write(
+        root.join("config.kdl"),
+        format!("user_plugin_dir {managed:?}\nplugins {{ sdk location=\"yinz:test-fixture\"; }}\n"),
+    )
+    .unwrap();
+    let run = |name: &str, kind: &str| {
+        command(&root)
+            .env_remove("YINZ_COMPILATION_WORKER")
+            .env_remove("YINZ_TEST_WORKER_GENERATION")
+            .args([
+                "--config",
+                "config.kdl",
+                "plugins",
+                "test",
+                name,
+                "--kind",
+                kind,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let fixture =
+        include_str!("../../yinz-steel-builtins/fixtures/test-fixture.integration.test.scm");
+    fs::write(&driver, fixture).unwrap();
+    for kind in ["integration", "all"] {
+        let report = success(run("test-fixture", kind));
+        let tests = report["tests"].as_array().unwrap();
+        assert_eq!(tests.len(), 1, "{report}");
+        assert_eq!(
+            tests[0]["name"],
+            "SDK fixture renders its configured label and size"
+        );
+        assert_eq!(tests[0]["status"], "passed");
+    }
+    failure(
+        run("test-fixture", "unit"),
+        "SDK builtin has no Scheme source",
+    );
+    failure(
+        run("sdk", "integration"),
+        "SDK builtin has no Scheme source",
+    );
+
+    fs::remove_file(&driver).unwrap();
+    fs::write(entry, "(error \"stale entry\")").unwrap();
+    fs::write(
+        installed.join("test-fixture.test.scm"),
+        "(error \"stale unit\")",
+    )
+    .unwrap();
+    fs::write(managed.join("test-fixture.scm"), "").unwrap();
+    let namesake = managed.join("test-fixture.integration.test.scm");
+    fs::write(&namesake, fixture).unwrap();
+    for kind in ["integration", "all"] {
+        failure(
+            run("test-fixture", kind),
+            "test-fixture.integration.test.scm",
+        );
+    }
+    symlink(&namesake, &driver).unwrap();
+    failure(run("test-fixture", "integration"), "without symlinks");
+    fs::remove_file(&driver).unwrap();
+    fs::create_dir(&driver).unwrap();
+    failure(run("test-fixture", "all"), "regular SDK integration driver");
+}
+
 #[cfg(feature = "builtin-sdk-fixture")]
 #[test]
 fn builtin_sdk_inspection_offline() {

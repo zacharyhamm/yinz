@@ -1,30 +1,54 @@
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::{collections::BTreeSet, path::Path, sync::atomic::AtomicBool};
 use yinz_types::authoring::{PluginTestKind, PluginTestOptions};
 
-#[test]
-fn first_run_configuration_integration_suite() {
+fn installed_builtins() -> tempfile::TempDir {
     let data = tempfile::tempdir().unwrap();
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
-    let report = yinz_server::plugin_testing::run_named(
-        data.path(),
-        Path::new("/unused"),
-        "configuration",
-        &PluginTestOptions {
-            kind: PluginTestKind::Integration,
-            ..Default::default()
-        },
-        None,
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    assert!(report.passed(), "{report:#?}");
+    data
 }
 
-#[test]
-fn installed_builtin_scheme_integration_suites() {
-    let data = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
-    for name in [
+macro_rules! builtin_cases {
+    ($($case:ident => $tag:literal),+ $(,)?) => {
+        const CASE_TAGS: &[&str] = &[$($tag),+];
+        $(
+            #[test]
+            fn $case() {
+                let data = installed_builtins();
+                let report = yinz_server::plugin_testing::run_named(
+                    data.path(),
+                    Path::new("/unused"),
+                    $tag,
+                    &PluginTestOptions {
+                        kind: PluginTestKind::Integration,
+                        ..Default::default()
+                    },
+                    None,
+                    &AtomicBool::new(false),
+                )
+                .unwrap_or_else(|error| panic!("{}: {error:#}", $tag));
+                assert!(!report.tests.is_empty() && report.passed(), "{}: {report:#?}", $tag);
+            }
+        )+
+    };
+}
+
+builtin_cases! {
+    installed_builtin_compact_bar => "compact-bar",
+    installed_builtin_tab_bar => "tab-bar",
+    installed_builtin_status_bar => "status-bar",
+    installed_builtin_context_menu => "context-menu",
+    installed_builtin_agent_policy => "agent-policy",
+    installed_builtin_agent_opencode => "agent-opencode",
+    installed_builtin_agent_exit => "agent-exit",
+    installed_builtin_session_palette => "session-palette",
+    installed_builtin_layout_palette => "layout-palette",
+    installed_builtin_plugin_palette => "plugin-palette",
+    installed_builtin_configuration_palette => "configuration-palette",
+    installed_builtin_configuration => "configuration",
+}
+
+fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
+    let required = BTreeSet::from([
         "compact-bar",
         "tab-bar",
         "status-bar",
@@ -36,35 +60,63 @@ fn installed_builtin_scheme_integration_suites() {
         "layout-palette",
         "plugin-palette",
         "configuration-palette",
-    ] {
-        assert!(
-            yinz_steel_builtins::asset_dir()
-                .join(format!("{name}.integration.test.scm"))
-                .exists(),
-            "missing migrated integration suite for {name}"
-        );
-    }
-    for name in yinz_runtime::consts::BUILTIN_PLUGIN_NAMES {
-        if !yinz_steel_builtins::asset_dir()
-            .join(format!("{name}.integration.test.scm"))
-            .exists()
-        {
-            continue;
+        "configuration",
+    ]);
+    let mut registered = BTreeSet::new();
+    for &tag in cases {
+        if !registered.insert(tag) || yinz_runtime::builtins::lookup(tag).is_none() {
+            return Err(format!("duplicate or unknown builtin case {tag}"));
         }
-        let report = yinz_server::plugin_testing::run_named(
-            data.path(),
-            Path::new("/unused"),
-            name,
-            &PluginTestOptions {
-                kind: PluginTestKind::Integration,
-                ..Default::default()
-            },
-            None,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        assert!(report.passed(), "{name}: {report:#?}");
     }
+    let mut drivers = BTreeSet::new();
+    for entry in std::fs::read_dir(data.join("plugins/builtins")).unwrap() {
+        let entry = entry.unwrap();
+        if let Some(tag) = entry
+            .file_name()
+            .to_str()
+            .unwrap()
+            .strip_suffix(".integration.test.scm")
+        {
+            if !entry.file_type().unwrap().is_file() {
+                return Err(format!("invalid driver for {tag}"));
+            }
+            drivers.insert(tag.to_owned());
+        }
+    }
+    for (what, actual) in [
+        ("cases", registered),
+        ("drivers", drivers.iter().map(String::as_str).collect()),
+    ] {
+        if actual != required {
+            return Err(format!(
+                "unexpected or missing {what}: {:?}",
+                actual.symmetric_difference(&required).collect::<Vec<_>>()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn builtin_inventory_matches_installed_drivers() {
+    validate_inventory(installed_builtins().path(), CASE_TAGS).unwrap();
+}
+
+#[test]
+fn builtin_inventory_rejects_missing_case_and_driver() {
+    let data = installed_builtins();
+    let (first, rest) = CASE_TAGS.split_first().unwrap();
+    assert!(validate_inventory(data.path(), rest)
+        .unwrap_err()
+        .contains(first));
+    std::fs::remove_file(
+        data.path()
+            .join(format!("plugins/builtins/{first}.integration.test.scm")),
+    )
+    .unwrap();
+    assert!(validate_inventory(data.path(), CASE_TAGS)
+        .unwrap_err()
+        .contains(first));
 }
 
 #[test]

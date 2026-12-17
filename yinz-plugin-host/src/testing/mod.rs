@@ -102,8 +102,29 @@ impl TestRunners<'_> {
         allowed: Option<&[PermissionType]>,
         cancel: &AtomicBool,
     ) -> Result<PluginTestReport> {
-        if yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&name) {
-            let path = yinz_steel_builtins::builtin_path(data_dir, name)?;
+        use yinz_runtime::builtins::{lookup, Destination};
+        if let Some(builtin) = lookup(name) {
+            let path = match builtin.destination {
+                Destination::Steel | Destination::Repl => {
+                    yinz_steel_builtins::builtin_path(data_dir, name)?
+                },
+                Destination::Sdk => {
+                    anyhow::ensure!(
+                        options.kind != PluginTestKind::Unit,
+                        "cannot test yinz:{name}: SDK builtin has no Scheme source for unit tests"
+                    );
+                    let driver = data_dir
+                        .join("plugins/builtins")
+                        .join(format!("{name}.integration.test.scm"));
+                    let driver = yinz_steel_builtins::source_path(&driver)?;
+                    anyhow::ensure!(
+                        driver.is_file() && !driver.is_symlink(),
+                        "expected a regular SDK integration driver without symlinks at {}",
+                        driver.display()
+                    );
+                    driver
+                },
+            };
             return self.run(data_dir, &path, options, allowed, cancel);
         }
         let path = named_target(dir, name).map_err(|error| match self.config_error {

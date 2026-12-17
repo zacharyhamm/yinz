@@ -17,9 +17,14 @@ yinz plugins test session-palette --kind integration
 yinz plugins test --file ./example.test.scm --filter "timer" --json
 ```
 
-A plugin name resolves inside `user_plugin_dir`. Steel builtin names use their
-bundled test sources first. Named SDK builtins have no Scheme test source. Use
-an explicit Scheme filename or `--file` to test a managed namesake.
+Bare builtin tags take precedence over names in `user_plugin_dir`. Steel and
+REPL tags select the installed entry and its adjacent suites. For SDK tags,
+`--kind integration` and `--kind all` select only the installed regular file
+`plugins/builtins/TAG.integration.test.scm`. A missing driver or symlink fails
+selection. The Scheme driver loads the Rust plugin through `yinz:TAG`. It needs
+no `TAG.scm`. SDK tags reject `--kind unit`. Use the Rust Harness for unit tests
+and `--file ./TAG.scm` to test a managed Scheme namesake.
+
 An existing Scheme entry takes precedence over a same-named
 manifest directory. A Scheme file selects its adjacent suites. A directory
 discovers suites recursively and skips hidden entries. If unit discovery finds
@@ -37,6 +42,39 @@ target relative to that file. Both work during discovery and in unit tests,
 without starting a session. Resolution stays inside the selected source root
 and rejects symlinks, special files, and unsupported extensions. Arguments use
 URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
+
+## Installed builtin coverage
+
+Run any one case from the repository root. The inventory checks compare the
+case table with the required tags and installed drivers. The last command
+builds the feature-only Rust fixture and stages its driver in a temporary
+installation.
+
+```sh
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_compact_bar$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_tab_bar$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_status_bar$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_context_menu$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_policy$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_opencode$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_exit$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_session_palette$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_layout_palette$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_palette$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^builtin_inventory_matches_installed_drivers$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^builtin_inventory_rejects_missing_case_and_driver$/)' --no-tests fail
+cargo x test -- -p yinz --features builtin-sdk-fixture --test portable_cli -E 'test(/^builtin_sdk_integration_driver$/)' --no-tests fail
+```
+
+When migrating a shipped builtin to Rust, retain its integration driver under
+`yinz-steel-builtins/assets/plugins/` and assert behavior from the running SDK
+plugin. Keep its case and required tag in `yinz-integration-tests/tests/plugin_testing.rs`.
+Add both entries for new drivers. When removing the Scheme entry, update
+`registered_builtins_are_disk_entrypoints` in `yinz-steel-builtins/src/unit/plugins.rs`
+to count only source-backed tags. Keep test-only drivers in
+`yinz-steel-builtins/fixtures/` and stage them beside `testing/common.scm`.
 
 ## Testing non-Steel plugins
 

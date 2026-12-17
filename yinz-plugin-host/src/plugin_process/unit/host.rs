@@ -430,15 +430,27 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
     let site = yinz_types::web::SiteHandle::default();
     for &name in yinz_runtime::consts::BUILTIN_PLUGIN_NAMES {
-        let source = yinz_steel_builtins::fixture_source(name).unwrap();
-        let declaration = pane_declaration(&source)
-            .unwrap_or_else(|error| panic!("{name} pane declaration: {error:#}"));
         let builtin = yinz_runtime::builtins::lookup(name).unwrap();
         assert_eq!(
             crate::builtin_sdk::pane_declaration(builtin.pane),
             expected_builtin_pane(name),
             "{name}"
         );
+        if builtin.destination == yinz_runtime::builtins::Destination::Sdk {
+            // The per-tag installed integration test exercises the SDK process.
+            let driver = data
+                .path()
+                .join("plugins/builtins")
+                .join(format!("{name}.integration.test.scm"));
+            assert!(
+                driver.is_file() && !driver.is_symlink(),
+                "missing SDK integration driver for {name}"
+            );
+            continue;
+        }
+        let source = yinz_steel_builtins::fixture_source(name).unwrap();
+        let declaration = pane_declaration(&source)
+            .unwrap_or_else(|error| panic!("{name} pane declaration: {error:#}"));
         assert_eq!(declaration, expected_builtin_pane(name), "{name}");
         let mut env = env();
         env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(

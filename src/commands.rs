@@ -1591,14 +1591,19 @@ fn run_plugins(
         json,
     } = command
     {
-        if let Some(name) = name.as_deref() {
-            offline.guard_sdk_source(name, "test")?;
-        }
         let options = yinz_types::authoring::PluginTestOptions {
             kind: serde_json::from_value(serde_json::Value::String(kind))?,
             filter,
             timeout_ms,
         };
+        if let Some(name) = name.as_deref() {
+            let sdk_driver = options.kind != yinz_types::authoring::PluginTestKind::Unit
+                && yinz_builtins::lookup(name)
+                    .is_some_and(|builtin| builtin.destination == Destination::Sdk);
+            if !sdk_driver {
+                offline.guard_sdk_source(name, "test")?;
+            }
+        }
         if options.kind == yinz_types::authoring::PluginTestKind::Unit
             && let Some(name) = name.as_deref()
             && !yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&name)

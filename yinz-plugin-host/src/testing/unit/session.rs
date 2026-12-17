@@ -101,8 +101,8 @@ fn locations_preserve_paths_and_confine_targets() {
     };
     let entry_url = url::Url::from_file_path(entry.canonicalize().unwrap()).unwrap();
     let controller = Controller::new(root.path().to_owned(), vec![]);
-    for name in yinz_runtime::consts::BUILTIN_PLUGIN_NAMES {
-        let target = format!("yinz:{name}");
+    for builtin in yinz_runtime::builtins::registrations() {
+        let target = format!("yinz:{}", builtin.tag);
         assert_eq!(controller.location(&target, &loader).unwrap(), target);
     }
     for name in [
