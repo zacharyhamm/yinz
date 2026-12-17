@@ -10,6 +10,7 @@ use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, keys, split_right_and_wait_for_prompt, start_yinz,
     LayoutInfo, TestRunner, TestSession, PROMPT, TERMINAL_SIZE,
 };
+use yinz_types::data::PaneListEntry;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::pane_size::Size;
 
@@ -379,6 +380,28 @@ fn a_guarded_session_with_nobody_attached_waits_for_a_client() {
         );
     }
     exit_first_shell(&fifo);
+
+    // The FIFO write can finish before the screen processes the shell exit.
+    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+    loop {
+        let (status, json) = yinz.run_cli_action_reporting(CliAction::ListPanes {
+            tab: false,
+            command: false,
+            state: true,
+            geometry: false,
+            all: true,
+            json: true,
+        });
+        assert_eq!(status, 0, "{json}");
+        let panes: Vec<PaneListEntry> = serde_json::from_str(&json).unwrap();
+        if panes.iter().all(|pane| pane.pane_info.is_plugin()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "terminal still present while detached: {json}"
+        );
+    }
 
     let client = yinz.attach_client(Size { cols: 80, rows: 24 });
     client.wait_until("the attaching client gets a fresh shell", |s| {

@@ -5,7 +5,10 @@ use yinz_plugin_sdk::{
         data::Mouse,
         keys::{BareKey, KeyModifier, KeyWithModifier},
     },
-    ui::take_columns,
+    ui::{
+        serialize_ribbon_with_coordinates as ribbon, serialize_text_with_coordinates as text,
+        take_columns, text::width,
+    },
     v1::Value,
     Actor, TypedReply,
 };
@@ -126,6 +129,31 @@ fn messages_emphasis_and_viewports() {
             } else {
                 "Are you sure you want to quit?"
             };
+            // At five rows a notice displaces the message. Neither layout fits help.
+            for (rows, columns) in [(5, 8usize), (6, 40)] {
+                let centered = |label: Text, y| {
+                    let x = columns.saturating_sub(width(label.content())) / 2;
+                    text(&label, x, y, Some(columns - x), None)
+                };
+                let (button_y, body) = match notice {
+                    Some(status) => (
+                        2,
+                        centered(Text::new(take_columns(status, columns)).color_all(3), 4),
+                    ),
+                    None => (4, centered(Text::new(message), 2)),
+                };
+                let buttons = if columns == 8 {
+                    text(&Text::new("Canc").selected(), 2, button_y, Some(4), Some(1))
+                } else {
+                    ribbon(&Text::new("Cancel").selected(), 2, button_y, None, None)
+                        + &ribbon(&Text::new("Quit"), 11, button_y, None, None)
+                };
+                assert_eq!(
+                    render(&mut pane, rows, columns),
+                    buttons + &centered(Text::new("Quit Yinz?").color_all(2), 0) + &body,
+                    "{rows}x{columns}, last={last}, notice={notice:?}"
+                );
+            }
             for text in [
                 Text::new("Quit Yinz?").color_all(2),
                 Text::new(message),
@@ -140,6 +168,13 @@ fn messages_emphasis_and_viewports() {
             }
             update(&mut pane, key(BareKey::Tab), true);
             assert!(render(&mut pane, 8, 80).contains(&Text::new("Quit").selected().serialize()));
+            assert!(render(&mut pane, 2, 8).contains(&text(
+                &Text::new("Quit").selected(),
+                2,
+                1,
+                Some(4),
+                Some(1)
+            )));
             pane.verify().unwrap();
         }
     }
