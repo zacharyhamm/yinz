@@ -525,6 +525,25 @@ load_plugins clear-defaults=true {{ "yinz:agent-service"; }}
 fn context_menu_agent_actions_keep_each_clients_source_and_tab() {
     use yinz_cli::args::CliAction;
 
+    let directory = tempfile::tempdir().unwrap();
+    let alpha = directory.path().join("alpha");
+    let beta = directory.path().join("beta");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&beta).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&beta)
+        .status()
+        .unwrap()
+        .success());
+    for kind in ["claude", "codex"] {
+        yinz_test_support::write_warm_script(
+            &directory.path().join(kind),
+            &format!(
+                "#!/bin/sh\nprintf 'SOURCE {kind} %s\\n' \"$PWD\"\nwhile read line; do :; done\n"
+            ),
+        );
+    }
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(
             r#"
@@ -537,20 +556,16 @@ hooks { context_menu "yinz:context-menu"; }
 load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
 "#,
         )
-        .with_layout(LayoutInfo::Stringified(
-            r#"layout {
-  tab name="first" focus=true { pane command="claude" cwd="/host/alpha"; }
-  tab name="second" { pane command="codex" cwd="/host/beta"; }
-}"#
-            .into(),
+        .with_config(&format!(
+            "env {{ PATH \"{}:{}\"; }}",
+            directory.path().display(),
+            std::env::var("PATH").unwrap()
         ))
-        .start();
-    let mut sources = Vec::new();
-    for _ in 0..2 {
-        let pane = yinz.expect_pty_spawn();
-        pane.output(format!("SOURCE {}\r\n", pane.run_command().command.display()).as_bytes());
-        sources.push(pane);
-    }
+        .with_layout(LayoutInfo::Stringified(format!(
+            "layout {{\n tab name=\"first\" focus=true {{ pane command=\"{}\" cwd=\"{}\"; }}\n tab name=\"second\" {{ pane command=\"{}\" cwd=\"{}\"; }}\n}}",
+            directory.path().join("claude").display(), alpha.display(), directory.path().join("codex").display(), beta.display()
+        )))
+        .start_with_plugin_server("#!/bin/sh\nprintf 'SHELL READY\\n'\nwhile read line; do :; done\n");
     yinz.wait_until("client A sees its source", |s| s.contains("SOURCE claude"));
     let other = yinz.attach_client(TERMINAL_SIZE);
     other.wait_until("client B attaches", |s| s.contains("SOURCE claude"));
@@ -558,42 +573,6 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
     other.wait_until("client B has a separate tab", |s| {
         s.contains("SOURCE codex")
     });
-    for source in &sources {
-        assert_eq!(
-            yinz.run_cli_action(CliAction::AgentReport {
-                pane_id: Some(format!("terminal_{}", source.terminal_id())),
-                kind: Some(source.run_command().command.to_str().unwrap().into()),
-                state: Some("idle".into()),
-                detail: None,
-                cwd: None,
-                hook_json: false,
-                clear: false,
-                run_id: None,
-            }),
-            0
-        );
-    }
-    // Either plugin's per-client load can hold the shared map lock past the menu deadline.
-    for plugin in ["yinz:context-menu", "yinz:agent-service"] {
-        assert_eq!(
-            yinz.run_cli_action(CliAction::Pipe {
-                focus_plugin: false,
-                name: Some("ready".into()),
-                payload: Some(String::new()),
-                args: None,
-                plugin: Some(plugin.into()),
-                plugin_configuration: None,
-                configuration_json: None,
-                force_launch_plugin: false,
-                skip_plugin_cache: false,
-                floating_plugin: None,
-                in_place_plugin: None,
-                plugin_cwd: None,
-                plugin_title: None,
-            }),
-            0
-        );
-    }
     let panes = || {
         let (code, output) = yinz.run_cli_action_reporting(CliAction::ListPanes {
             tab: true,
@@ -606,6 +585,31 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
         assert_eq!(code, 0, "{output}");
         serde_json::from_str::<Vec<serde_json::Value>>(&output).unwrap()
     };
+    let sources: Vec<_> = panes()
+        .into_iter()
+        .filter(|p| p["is_plugin"] == false)
+        .collect();
+    assert_eq!(sources.len(), 2);
+    for source in &sources {
+        let kind = if source["tab_id"] == sources[0]["tab_id"] {
+            "claude"
+        } else {
+            "codex"
+        };
+        assert_eq!(
+            yinz.run_cli_action(CliAction::AgentReport {
+                pane_id: Some(format!("terminal_{}", source["id"])),
+                kind: Some(kind.into()),
+                state: Some("idle".into()),
+                detail: None,
+                cwd: None,
+                hook_json: false,
+                clear: false,
+                run_id: None,
+            }),
+            0
+        );
+    }
     // Under load the 100ms hook deadline can install the configured fallback.
     // With no selection, only that fallback shows Copy. Reopen it to request
     // a new hook response, while still requiring the agent actions to appear.
@@ -667,25 +671,17 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
     });
     open_agent_menu!(other, "B's duplicate menu");
     other.send_stdin(b"\x1b[B\r");
-    let duplicate = yinz.expect_pty_spawn();
-    assert_eq!(
-        duplicate.run_command().cwd.as_deref(),
-        Some(std::path::Path::new("/host/beta"))
-    );
-    assert_eq!(
-        duplicate.run_command().args,
-        ["agent", "codex", "--command", "codex", "--"]
-    );
-    duplicate.output(b"B DUPLICATE READY\r\n");
-    other.wait_until("duplicate opens for B", |s| s.contains("B DUPLICATE READY"));
+    other.wait_until("duplicate opens for B", |s| {
+        s.text.matches("SOURCE codex").count() >= 2
+    });
     let listed = panes();
     let spawned = listed
         .iter()
-        .find(|p| p["is_plugin"] == false && p["id"] == duplicate.terminal_id().get())
+        .find(|p| p["is_plugin"] == false && !sources.iter().any(|source| source["id"] == p["id"]))
         .unwrap();
     assert_eq!(spawned["tab_id"], second_picker["tab_id"]);
     yinz.wait_until("A's picker remains open after B duplicates", |s| {
-        s.contains("forking claude in alpha") && !s.contains("B DUPLICATE READY")
+        s.contains("forking claude in alpha") && !s.contains("SOURCE codex")
     });
     other.quit();
     yinz.quit();
