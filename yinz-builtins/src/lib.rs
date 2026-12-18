@@ -75,7 +75,11 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin::steel("project-store", PanePolicy::None),
     Builtin::steel("multiple-select", PanePolicy::Always),
     Builtin::steel("link", PanePolicy::None),
-    Builtin::steel("context-menu", PanePolicy::None),
+    Builtin {
+        tag: "context-menu",
+        destination: Destination::Sdk,
+        pane: PanePolicy::None,
+    },
     Builtin::steel("agent-policy", PanePolicy::None),
     Builtin::steel("agent-opencode", PanePolicy::None),
     Builtin::steel("agent-exit", PanePolicy::Always),

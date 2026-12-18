@@ -16,6 +16,10 @@ fn registry_lookup_is_exact() {
                 assert_eq!(builtin.pane, PanePolicy::Always);
                 Destination::Sdk
             },
+            "context-menu" => {
+                assert_eq!(builtin.pane, PanePolicy::None);
+                Destination::Sdk
+            },
             "repl" => Destination::Repl,
             _ => Destination::Steel,
         };
