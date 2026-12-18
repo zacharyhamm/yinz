@@ -136,6 +136,7 @@ fn context_menu_selection_rejects_foreign_actor() {
                 item_context: BTreeMap::from([("action".into(), "duplicate_agent".into())]),
                 context: Box::new(ContextMenuContext {
                     client_id: yinz_plugin_sdk::types::internal_ids::ClientId::new(1),
+                    pane_ref: Some("abcdef012345".into()),
                     ..Default::default()
                 }),
             },
