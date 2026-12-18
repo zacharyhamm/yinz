@@ -2976,7 +2976,7 @@ impl Screen {
         self.agent_control_at(request, client, now - Duration::from_millis(251 + delay));
         if prompt && !clearing && self.clearing_draft(pane) {
             let marker = finish_paste(writes);
-            assert!(marker.starts_with(b"\x1b[200~yz") && marker.ends_with(b"\x1b[201~"));
+            assert_eq!(marker, PROMPT_CLEAR_SPACE);
             self.refresh_agent_controls_at(now - Duration::from_millis(250 + delay));
             self.refresh_agent_controls_at(now - Duration::from_millis(250));
             let clear = finish_paste(writes);
@@ -8001,6 +8001,7 @@ fn clear_draft_verifies_marker_then_stable_empty_before_recovery() {
             .unwrap()
             .strip_suffix("\x1b[201~")
             .unwrap();
+        assert!(marker.starts_with("yz"));
         screen.agent_control(
             AgentRequest::Status {
                 pane_id: PANE,
@@ -8932,6 +8933,8 @@ fn warp_replay_restores_paste_mode_and_buffered_output_wins() {
     }
 }
 
+const PROMPT_CLEAR_SPACE: &[u8] = b"\x1b[200~ \x1b[201~";
+
 #[test]
 fn prompt_automatically_replaces_idle_drafts() {
     for kind in ["claude", "codex", "pi", "agy", "muse"] {
@@ -8969,8 +8972,9 @@ fn prompt_automatically_replaces_idle_drafts() {
                 // No rendered acknowledgement of the marker or empty composer is needed.
                 screen.refresh_agent_controls_at(now + Duration::from_millis(1));
                 let bytes = finish_paste(&writes);
-                assert!(
-                    bytes.starts_with(b"\x1b[200~yz") && bytes.ends_with(b"\x1b[201~"),
+                assert_eq!(
+                    bytes,
+                    PROMPT_CLEAR_SPACE,
                     "{kind}/{draft}: {bytes:?}, {:?}",
                     replies(&messages, CLIENT)
                 );
@@ -9042,7 +9046,7 @@ fn first_derived_run_id_binding_before_or_during_prompt_preparation_delivers() {
                 now,
             );
             let marker = finish_paste(&writes);
-            assert!(marker.starts_with(b"\x1b[200~yz") && marker.ends_with(b"\x1b[201~"));
+            assert_eq!(marker, PROMPT_CLEAR_SPACE);
             if binding == "clearing" {
                 screen.refresh_agent_controls_at(now + Duration::from_millis(1));
                 assert_eq!(finish_paste(&writes), [3]);
@@ -9259,7 +9263,7 @@ fn pi_prompt_clear_waits_after_marker_delivery_and_honors_cancellation() {
         // Queue time does not count: the marker is still awaiting writer acknowledgement.
         screen.refresh_agent_controls_at(now + Duration::from_millis(1000));
         let marker = finish_paste(&writes);
-        assert!(marker.starts_with(b"\x1b[200~yz") && marker.ends_with(b"\x1b[201~"));
+        assert_eq!(marker, PROMPT_CLEAR_SPACE);
         screen.refresh_agent_controls_at(now + Duration::from_millis(1000));
         assert!(finish_paste(&writes).is_empty());
         if cancellation == "typing" {
@@ -9332,7 +9336,7 @@ fn pi_prompt_clear_is_spaced_after_new_or_cancelled_clear() {
             retry_at,
         );
         let marker = finish_paste(&writes);
-        assert!(marker.starts_with(b"\x1b[200~yz") && marker.ends_with(b"\x1b[201~"));
+        assert_eq!(marker, PROMPT_CLEAR_SPACE);
         screen.refresh_agent_controls_at(retry_at);
         screen.refresh_agent_controls_at(retry_at + Duration::from_millis(599));
         assert!(finish_paste(&writes).is_empty());
@@ -12583,7 +12587,7 @@ fn claude_steering_delivery_is_bounded_during_continuous_background_output() {
         claude_worker("SubagentStart", "worker"),
     );
     screen.agent_control(steering_prompt("next"), ClientId::new(2));
-    assert!(finish_paste(&writes).starts_with(b"\x1b[200~yz"));
+    assert_eq!(finish_paste(&writes), PROMPT_CLEAR_SPACE);
     let now = Instant::now();
     let mut delivered = Vec::new();
     // Advance a controlled clock; output is never quiet for the old 100 ms debounce.
@@ -12702,7 +12706,7 @@ fn claude_steering_preparation_stops_when_permission_or_question_hooks_arrive() 
 
             screen.agent_control(steering_prompt("next"), ClientId::new(2));
             if stage != "marker" {
-                assert!(finish_paste(&writes).starts_with(b"\x1b[200~yz"));
+                assert_eq!(finish_paste(&writes), PROMPT_CLEAR_SPACE);
                 screen.refresh_agent_controls();
             }
             // Keep the marker or clear acknowledgement pending across the hook.
@@ -12714,7 +12718,7 @@ fn claude_steering_preparation_stops_when_permission_or_question_hooks_arrive() 
             if stage != "marker" {
                 assert_eq!(bytes, b"\x03");
             } else {
-                assert!(bytes.starts_with(b"\x1b[200~yz"));
+                assert_eq!(bytes, PROMPT_CLEAR_SPACE);
             }
             if stage == "settling" {
                 // Acknowledge clearing before the hook; the report's initial refresh
@@ -12776,7 +12780,7 @@ fn claude_steering_preparation_reports_failures_without_sending_the_prompt() {
         screen.agent_control(steering_prompt("next"), CLIENT);
         for (instruction, _) in writes.try_iter() {
             if let PtyWriteInstruction::Write(bytes, _, Some(mut completion)) = instruction {
-                assert!(bytes.starts_with(b"\x1b[200~yz"));
+                assert_eq!(bytes, PROMPT_CLEAR_SPACE);
                 if failure == "writer" {
                     completion.set_error_message("marker delivery failed".into());
                 }
@@ -19887,7 +19891,7 @@ fn web_agents_guarded_prompt_delivers_once_and_preserves_submission_identity() {
     );
     screen.refresh_agent_controls_at(now + Duration::from_millis(1));
     let marker = finish_paste(&writes);
-    assert!(marker.starts_with(b"\x1b[200~yz") && marker.ends_with(b"\x1b[201~"));
+    assert_eq!(marker, PROMPT_CLEAR_SPACE);
     screen.refresh_agent_controls_at(now + Duration::from_millis(2));
     assert_eq!(finish_paste(&writes), [3]);
     screen.refresh_agent_controls_at(now + Duration::from_millis(3));
@@ -22075,10 +22079,7 @@ fn web_agents_slash_commands_use_command_input_and_never_claim_prompt_completion
                 now,
             );
             let marker = finish_paste(&writes);
-            assert!(
-                marker.starts_with(b"\x1b[200~yz"),
-                "{kind}: {text}: {marker:?}"
-            );
+            assert_eq!(marker, PROMPT_CLEAR_SPACE, "{kind}: {text}");
             // Advance the existing draft-clear protocol, acknowledging each queued write.
             screen.refresh_agent_controls_at(now + Duration::from_millis(1));
             screen.refresh_agent_controls_at(now + Duration::from_secs(1));
@@ -22221,7 +22222,7 @@ fn web_agents_command_delivery_blocks_recovery() {
         };
         let now = Instant::now();
         screen.agent_control_at(request.clone(), Reply::Client(CLIENT), now);
-        assert!(finish_paste(&writes).starts_with(b"\x1b[200~yz"));
+        assert_eq!(finish_paste(&writes), PROMPT_CLEAR_SPACE);
         // Complete draft clearing before testing the command delivery itself.
         screen.refresh_agent_controls_at(now + Duration::from_millis(1));
         screen.refresh_agent_controls_at(now + Duration::from_secs(1));
@@ -22679,7 +22680,7 @@ fn held_prompt_is_released_as_claude_steering_after_acknowledgement() {
         "the held prompt is being prepared"
     );
     let marker = finish_paste(&writes);
-    assert!(marker.starts_with(b"\x1b[200~yz"), "{marker:?}");
+    assert_eq!(marker, PROMPT_CLEAR_SPACE);
     let now = Instant::now();
     screen.refresh_agent_controls_at(now + Duration::from_millis(300));
     assert_eq!(finish_paste(&writes), vec![3]);
@@ -23162,7 +23163,7 @@ fn a_released_prompt_whose_preparation_fails_keeps_later_held_prompts() {
     );
     assert!(screen.clearing_draft(PANE), "first is being prepared");
     let marker = finish_paste(&writes);
-    assert!(marker.starts_with(b"\x1b[200~yz"), "{marker:?}");
+    assert_eq!(marker, PROMPT_CLEAR_SPACE);
     // Its preparation runs out of time before any later pass saw it.
     screen.refresh_agent_controls_at(now + Duration::from_secs(62));
     let first = replies(&messages, ClientId::new(2)).pop().unwrap();

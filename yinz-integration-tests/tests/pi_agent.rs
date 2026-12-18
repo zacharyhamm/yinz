@@ -191,10 +191,7 @@ fn exercise_pi_launch(suppressed: bool) {
             else {
                 return false;
             };
-            assert!(bytes[..at]
-                .windows(b"\x1b[200~yz".len())
-                .any(|bytes| bytes == b"\x1b[200~yz"));
-            assert!(bytes[..at].ends_with(b"\x1b[201~\x03"));
+            assert!(bytes[..at].ends_with(b"\x1b[200~ \x1b[201~\x03"));
             true
         },
     );

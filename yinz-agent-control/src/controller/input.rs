@@ -201,7 +201,12 @@ impl super::AgentController {
             revision: host.agent_input_revision(pane),
             report: lifecycle.last_report,
             deadline,
-            marker: format!("yz{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            // Automatic replacement never verifies the marker, so keep it out of prompt text.
+            marker: if prompt.is_some() {
+                " ".into()
+            } else {
+                format!("yz{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+            },
             stage,
             wrote_at: None,
             delivery: None,

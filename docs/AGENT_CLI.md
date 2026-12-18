@@ -1469,9 +1469,9 @@ The legacy `--preserve-draft` flag is accepted but ignored.
 Active work and dialogs still prevent prompt delivery; a prompt sent behind a pending submission is held.
 
 The prompt validates all arguments and reserves its submission ID before writing.
-It pastes a marker and waits for the write to complete. Then it sends the provider’s clear key.
+It pastes a single space and waits for the write to complete. Then it sends the provider’s clear key.
 After that write completes, it waits 250ms before delivering the requested text.
-The marker makes an empty composer nonempty before clearing. Clearing does not require visual verification.
+The space gives the clear key something to remove without adding a random prefix to the prompt. Clearing does not require visual verification.
 Providers must bind `clear_key` to clear the whole composer.
 One timeout covers clearing and submission. Clearing failures are available through `wait --submission`, with acknowledgement false.
 New input, conversation replacement, agent activity, caller disconnection, or writer failure cancels further delivery.
