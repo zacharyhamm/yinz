@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
-    types::data::{ContextMenuItem, EventType},
-    Event, Host, Plugin, PluginCommand,
+    types::data::{ContextMenuContext, ContextMenuItem, EventType},
+    Event, Host, Plugin, PluginCommand, TypedReply,
 };
 
 #[derive(Default)]
@@ -40,6 +40,11 @@ impl Plugin for ContextMenu {
 
     fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
         let command = match event {
+            Event::ContextMenuRequested(context)
+                if host.actor().id != 0 && host.actor().id == context.client_id.get() =>
+            {
+                Some(menu_requested(*context, host))
+            },
             Event::RunCommandResult(code, _, _, context) => context
                 .get("probe")
                 .and_then(|executable| self.opener.probe_result(executable, code)),
@@ -60,6 +65,55 @@ impl Plugin for ContextMenu {
             }
         }
         false
+    }
+}
+
+fn menu_requested(context: ContextMenuContext, host: &mut Host<'_>) -> PluginCommand {
+    let mut items = Vec::new();
+    if context.pane_ref.is_some()
+        && matches!(
+            context.pane_id,
+            yinz_plugin_sdk::types::pane_id::PaneId::Terminal(_)
+        )
+    {
+        match host.command(PluginCommand::GetPaneInfo(context.pane_id)) {
+            Ok(TypedReply::PaneInfo(Some(pane))) if pane.process.agent.is_some() => {
+                for (label, action) in [
+                    ("Duplicate agent", "duplicate_agent"),
+                    ("Fork agent", "fork_agent"),
+                ] {
+                    let mut item = ContextMenuItem::new(label, vec![]);
+                    item.context.insert("action".into(), action.into());
+                    items.push(item);
+                }
+                items.push(ContextMenuItem::separator());
+            },
+            Err(error) => host.log(&error.to_string()),
+            _ => {},
+        }
+    }
+    if let Some(link) = context.link.filter(|link| !link.matched.is_empty()) {
+        let label = shorten(&link.matched);
+        let mut item = ContextMenuItem::new(
+            format!(
+                "Open {}",
+                if label.is_empty() {
+                    &link.matched
+                } else {
+                    &label
+                }
+            ),
+            vec![],
+        );
+        item.context.insert("action".into(), "open_link".into());
+        item.context.insert("url".into(), link.matched);
+        items.push(item);
+        items.push(ContextMenuItem::separator());
+    }
+    items.extend(context.items);
+    PluginCommand::SetContextMenu {
+        request_id: context.request_id,
+        items: configured_items(items, context.selected_text.as_deref()),
     }
 }
 

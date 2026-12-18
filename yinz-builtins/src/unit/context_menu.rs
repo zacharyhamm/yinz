@@ -84,3 +84,36 @@ fn context_menu_sdk_flushes_pending_link_after_probe() {
     )
     .unwrap();
 }
+
+#[test]
+fn context_menu_request_preserves_configured_copy() {
+    use yinz_plugin_sdk::{
+        testing::{parent, Harness},
+        Actor, TypedReply,
+    };
+    let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
+    let copy = ContextMenuItem::new("Copy", vec![]);
+    let context = ContextMenuContext {
+        client_id: yinz_plugin_sdk::types::internal_ids::ClientId::new(1),
+        selected_text: Some("hello".into()),
+        items: vec![copy],
+        ..Default::default()
+    };
+    menu.expect(
+        PluginCommand::SetContextMenu {
+            request_id: context.request_id,
+            items: vec![ContextMenuItem::new("Copy \"hello\"", vec![])],
+        },
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    menu.update(
+        Actor {
+            id: 1,
+            generation: None,
+        },
+        Event::ContextMenuRequested(Box::new(context)),
+    )
+    .unwrap();
+    menu.verify().unwrap();
+}
