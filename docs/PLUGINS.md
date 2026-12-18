@@ -114,8 +114,9 @@ Starting B separately can leave both installations running.
 Scheme sources use `.scm`, `.ss`, or `.sld`.
 Yinz ships both Steel plugins and Rust SDK builtins. The shared
 `yinz:quit-confirmation` pane and the background `yinz:layout-palette` provider
-run in the bundled Rust runner. Their Scheme files only drive integration tests. See [plugin testing](PLUGIN_TESTING.md)
-for Rust Harness unit tests and the installed driver.
+run in the bundled Rust runner. Their Scheme files only drive integration tests.
+See [plugin testing](PLUGIN_TESTING.md) for Rust Harness unit tests and the
+installed drivers.
 
 Read [the SDK reference](PLUGIN_SDK.md) for values, host commands, asynchronous
 work, workers, data, and terminal UI. Read [the test API](PLUGIN_TESTING.md) for
