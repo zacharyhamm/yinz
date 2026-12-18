@@ -178,6 +178,27 @@ fn builtin_resolution_loader() {
         }
     }
 
+    let menu_source = root.join("context-menu.scm");
+    assert!(!menu_source.exists());
+    for exists in [false, true] {
+        if exists {
+            fs::write(&menu_source, stale).unwrap();
+        }
+        let mut config = builtin_plugin("context-menu");
+        let runner = registry.select(&mut config, None).unwrap().unwrap();
+        let prepared = read(&config, runner.as_ref());
+        assert_eq!(prepared.path, Path::new("context-menu"));
+        assert!(prepared.source.is_none() && prepared.guard.is_none());
+        assert!(runner.resolved_source_path(&prepared.path).is_none());
+        assert!(matches!(
+            runner.spec(&prepared, &registry).unwrap().recipe,
+            crate::plugin_process::Recipe::BuiltinSdk {
+                tag: "context-menu",
+                ..
+            }
+        ));
+    }
+
     let mut direct = PluginConfig::from_run_plugin(&RunPlugin {
         location: RunPluginLocation::File(source.clone()),
         ..Default::default()
