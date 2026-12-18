@@ -15,6 +15,9 @@ pub(crate) fn factory(identity: &OsStr) -> Option<Runner> {
 
 // Factories must construct inert plugins until the SDK claims the protocol pipes.
 static RUNNERS: &[(&str, Runner)] = &[
+    ("context-menu", || {
+        yinz_plugin_sdk::run(yinz_builtins::context_menu::ContextMenu::default())
+    }),
     ("shared-test", || {
         yinz_plugin_sdk::run(yinz_builtins::shared_test::SharedTest::default())
     }),

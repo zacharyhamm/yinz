@@ -5,7 +5,7 @@ use yinz_plugin_sdk::{
 };
 
 #[derive(Default)]
-struct ContextMenu {
+pub struct ContextMenu {
     opener: LinkOpener,
 }
 

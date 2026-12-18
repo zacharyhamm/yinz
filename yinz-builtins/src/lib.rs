@@ -160,5 +160,4 @@ mod shared_test_tests;
 #[path = "unit/registry.rs"]
 mod tests;
 
-#[cfg(test)]
-mod context_menu;
+pub mod context_menu;
