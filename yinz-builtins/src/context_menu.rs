@@ -1,4 +1,39 @@
-use yinz_plugin_sdk::types::data::ContextMenuItem;
+use std::collections::BTreeMap;
+use yinz_plugin_sdk::{types::data::ContextMenuItem, PluginCommand};
+
+#[derive(Default)]
+struct LinkOpener {
+    executable: Option<String>,
+    pending: Option<String>,
+}
+
+impl LinkOpener {
+    fn open(&mut self, url: String) -> Option<PluginCommand> {
+        let Some(executable) = &self.executable else {
+            self.pending = Some(url);
+            return None;
+        };
+        Some(PluginCommand::RunCommand(
+            vec![executable.clone(), url],
+            BTreeMap::new(),
+            Default::default(),
+            BTreeMap::new(),
+            Some(64),
+            None,
+        ))
+    }
+
+    fn probe_result(&mut self, executable: &str, exit_code: Option<i32>) -> Option<PluginCommand> {
+        if exit_code != Some(0) || !matches!(executable, "open" | "xdg-open") {
+            return None;
+        }
+        if executable == "xdg-open" || self.executable.is_none() {
+            self.executable = Some(executable.to_owned());
+        }
+        let url = self.pending.take()?;
+        self.open(url)
+    }
+}
 
 fn menu_whitespace(character: char) -> bool {
     matches!(character as u32, 9..=13 | 32 | 160 | 5760 | 8192..=8202 | 8232 | 8233 | 8239 | 8287 | 12288 | 65279)

@@ -27,3 +27,24 @@ fn context_menu_copy_preserves_metadata_and_cleans_separators() {
     assert_eq!(result[0], copy);
     assert_eq!(result.len(), 3);
 }
+
+#[test]
+fn context_menu_opener_preserves_pending_and_probe_order() {
+    for order in [["open", "xdg-open"], ["xdg-open", "open"]] {
+        let mut opener = LinkOpener::default();
+        assert!(opener.open("old".into()).is_none());
+        assert!(opener.open("latest".into()).is_none());
+        assert!(opener.probe_result(order[0], Some(1)).is_none());
+        assert!(opener.probe_result(order[1], None).is_none());
+        let Some(PluginCommand::RunCommand(argv, ..)) = opener.probe_result(order[0], Some(0))
+        else {
+            panic!("successful probe must flush pending URL");
+        };
+        assert_eq!(argv, vec![order[0], "latest"]);
+        assert!(opener.probe_result(order[1], Some(0)).is_none());
+        let Some(PluginCommand::RunCommand(argv, ..)) = opener.open("next".into()) else {
+            panic!("known opener must dispatch immediately");
+        };
+        assert_eq!(argv, vec!["xdg-open", "next"]);
+    }
+}
