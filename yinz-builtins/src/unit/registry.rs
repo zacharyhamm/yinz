@@ -5,7 +5,6 @@ fn registry_lookup_is_exact() {
     for (tag, pane) in [
         ("compact-bar", PanePolicy::Always),
         ("file-finder", PanePolicy::None),
-        ("link", PanePolicy::None),
     ] {
         assert_eq!(lookup(tag), Some(&Builtin::steel(tag, pane)));
     }
@@ -16,7 +15,7 @@ fn registry_lookup_is_exact() {
                 assert_eq!(builtin.pane, PanePolicy::Always);
                 Destination::Sdk
             },
-            "context-menu" | "agent-policy" | "layout-palette" => {
+            "context-menu" | "agent-policy" | "layout-palette" | "link" => {
                 assert_eq!(builtin.pane, PanePolicy::None);
                 Destination::Sdk
             },

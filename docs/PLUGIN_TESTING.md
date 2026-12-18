@@ -61,6 +61,8 @@ cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_bui
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_tab_bar$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_status_bar$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_context_menu$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_link$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_link_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_policy$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_policy_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_opencode$/)' --no-tests fail
