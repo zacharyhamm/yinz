@@ -525,6 +525,8 @@ load_plugins clear-defaults=true {{ "yinz:agent-service"; }}
 fn context_menu_agent_actions_keep_each_clients_source_and_tab() {
     use yinz_cli::args::CliAction;
 
+    // The harness prepends provider-bin to PATH; replace its failing Codex stub.
+    let provider_bin = yinz_integration_tests::test_env::init().join("provider-bin");
     let directory = tempfile::tempdir().unwrap();
     let alpha = directory.path().join("alpha");
     let beta = directory.path().join("beta");
@@ -538,9 +540,9 @@ fn context_menu_agent_actions_keep_each_clients_source_and_tab() {
         .success());
     for kind in ["claude", "codex"] {
         yinz_test_support::write_warm_script(
-            &directory.path().join(kind),
+            &provider_bin.join(kind),
             &format!(
-                "#!/bin/sh\nprintf 'SOURCE {kind} %s\\n' \"$PWD\"\nwhile read line; do :; done\n"
+                "#!/bin/sh\n[ \"$*\" = 'app-server daemon start' ] && exit 0\n[ \"$1\" = app-server ] && exit 1\nif [ \"$1\" = --remote ]; then printf '%s\\n' \"$PWD\" \"$@\" > duplicate-launch; fi\nprintf 'SOURCE {kind} %s\\n' \"$PWD\"\nwhile read line; do :; done\n"
             ),
         );
     }
@@ -556,14 +558,9 @@ hooks { context_menu "yinz:context-menu"; }
 load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
 "#,
         )
-        .with_config(&format!(
-            "env {{ PATH \"{}:{}\"; }}",
-            directory.path().display(),
-            std::env::var("PATH").unwrap()
-        ))
         .with_layout(LayoutInfo::Stringified(format!(
             "layout {{\n tab name=\"first\" focus=true {{ pane command=\"{}\" cwd=\"{}\"; }}\n tab name=\"second\" {{ pane command=\"{}\" cwd=\"{}\"; }}\n}}",
-            directory.path().join("claude").display(), alpha.display(), directory.path().join("codex").display(), beta.display()
+            provider_bin.join("claude").display(), alpha.display(), provider_bin.join("codex").display(), beta.display()
         )))
         .start_with_plugin_server("#!/bin/sh\nprintf 'SHELL READY\\n'\nwhile read line; do :; done\n");
     yinz.wait_until("client A sees its source", |s| s.contains("SOURCE claude"));
@@ -674,6 +671,12 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
     other.wait_until("duplicate opens for B", |s| {
         s.text.matches("SOURCE codex").count() >= 2
     });
+    let launch = std::fs::read_to_string(beta.join("duplicate-launch")).unwrap();
+    let arguments: Vec<_> = launch.lines().collect();
+    assert_eq!(arguments[0], beta.to_str().unwrap());
+    assert_eq!(arguments[1], "--remote");
+    assert!(arguments[2].starts_with("unix://"));
+    assert_eq!(&arguments[3..], ["--cd", beta.to_str().unwrap()]);
     let listed = panes();
     let spawned = listed
         .iter()

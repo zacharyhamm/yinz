@@ -1,4 +1,188 @@
 use super::*;
+use serde_json::json;
+use yinz_plugin_sdk::{
+    testing::{parent, Harness},
+    types::{
+        data::PaneInfo,
+        input::{actions::Action, layout::RunPluginOrAlias},
+        internal_ids::{ClientId, PluginId, TerminalId},
+        pane_id::PaneId,
+    },
+    Actor,
+};
+
+fn agent_context() -> ContextMenuContext {
+    ContextMenuContext {
+        client_id: ClientId::new(2),
+        pane_id: PaneId::Terminal(TerminalId::new(7)),
+        pane_ref: Some("abcdef012345".into()),
+        ..Default::default()
+    }
+}
+
+fn agent_pane() -> PaneInfo {
+    let mut pane = PaneInfo {
+        id: agent_context().pane_id,
+        ..Default::default()
+    };
+    pane.process.agent = Some(
+        serde_json::from_value(json!({
+            "kind": "codex", "state": "Idle"
+        }))
+        .unwrap(),
+    );
+    pane
+}
+
+#[test]
+fn context_menu_agent_actions_recheck_source_before_dispatch() {
+    use yinz_plugin_sdk::types::input::layout::{RunPlugin, RunPluginLocation};
+    for (action, flag) in [
+        ("duplicate_agent", "duplicate_focused"),
+        ("fork_agent", "fork_focused"),
+    ] {
+        let actor = Actor {
+            id: 2,
+            generation: None,
+        };
+        let context = agent_context();
+        let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
+        let selected = Event::ContextMenuItemSelected {
+            label: String::new(),
+            item_context: BTreeMap::from([("action".into(), action.into())]),
+            context: Box::new(context.clone()),
+        };
+        menu.expect(
+            PluginCommand::GetPaneInfo(context.pane_id),
+            TypedReply::PaneInfo(Some(agent_pane())),
+        )
+        .unwrap();
+        menu.expect(
+            PluginCommand::RunAction(
+                Action::LaunchPlugin {
+                    plugin: RunPluginOrAlias::RunPlugin(
+                        RunPlugin {
+                            location: RunPluginLocation::Yinz(
+                                yinz_plugin_sdk::types::data::PluginTag::new("new-agent"),
+                            ),
+                            ..Default::default()
+                        }
+                        .with_configuration(BTreeMap::from([
+                            ("caller_terminal_pane_id".into(), "7".into()),
+                            ("caller_terminal_pane_ref".into(), "abcdef012345".into()),
+                            (flag.into(), "true".into()),
+                            ("overlay".into(), "true".into()),
+                            ("modal".into(), "true".into()),
+                        ])),
+                    ),
+                    should_float: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    cwd: None,
+                    no_focus: false,
+                    tab_id: None,
+                },
+                BTreeMap::new(),
+            ),
+            TypedReply::Unit(()),
+        )
+        .unwrap();
+        menu.update(actor.clone(), selected.clone()).unwrap();
+        assert!(menu
+            .commands()
+            .iter()
+            .all(|call| call.call.actor == Some(Some(actor.clone()))));
+        // A previously valid selection must stop when its pane disappears or loses its agent.
+        for missing in [None, Some(PaneInfo::default())] {
+            menu.expect(
+                PluginCommand::GetPaneInfo(context.pane_id),
+                TypedReply::PaneInfo(missing),
+            )
+            .unwrap();
+            menu.update(actor.clone(), selected.clone()).unwrap();
+        }
+        menu.expect_raw(
+            json!({"GetPaneInfo": {"Terminal": 7}}),
+            Err("pane lookup failed".into()),
+        );
+        menu.update(actor, selected).unwrap();
+        menu.verify().unwrap();
+    }
+}
+
+#[test]
+fn context_menu_agent_entries_require_a_current_terminal_and_reference() {
+    for pane in [None, Some(PaneInfo::default()), Some(agent_pane())] {
+        for (id, reference) in [
+            (agent_context().pane_id, Some("abcdef012345".into())),
+            (
+                PaneId::Plugin(PluginId::new(7)),
+                Some("abcdef012345".into()),
+            ),
+            (agent_context().pane_id, None),
+        ] {
+            let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
+            let context = ContextMenuContext {
+                pane_id: id,
+                pane_ref: reference,
+                ..agent_context()
+            };
+            let mut items = vec![];
+            if id == agent_context().pane_id && context.pane_ref.is_some() {
+                menu.expect(
+                    PluginCommand::GetPaneInfo(id),
+                    TypedReply::PaneInfo(pane.clone()),
+                )
+                .unwrap();
+                if pane
+                    .as_ref()
+                    .is_some_and(|pane| pane.process.agent.is_some())
+                {
+                    for (label, action) in [
+                        ("Duplicate agent", "duplicate_agent"),
+                        ("Fork agent", "fork_agent"),
+                    ] {
+                        let mut item = ContextMenuItem::new(label, vec![]);
+                        item.context.insert("action".into(), action.into());
+                        items.push(item);
+                    }
+                }
+            }
+            menu.expect(
+                PluginCommand::SetContextMenu {
+                    request_id: context.request_id,
+                    items,
+                },
+                TypedReply::Unit(()),
+            )
+            .unwrap();
+            let actor = Actor {
+                id: 2,
+                generation: None,
+            };
+            menu.update(
+                actor.clone(),
+                Event::ContextMenuRequested(Box::new(context.clone())),
+            )
+            .unwrap();
+            if id != agent_context().pane_id || context.pane_ref.is_none() {
+                for action in ["duplicate_agent", "fork_agent"] {
+                    menu.update(
+                        actor.clone(),
+                        Event::ContextMenuItemSelected {
+                            label: String::new(),
+                            item_context: BTreeMap::from([("action".into(), action.into())]),
+                            context: Box::new(context.clone()),
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+            menu.verify().unwrap();
+        }
+    }
+}
 
 #[test]
 fn context_menu_shortening_preserves_scheme_whitespace_and_codepoints() {
