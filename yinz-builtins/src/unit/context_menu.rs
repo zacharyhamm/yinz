@@ -48,3 +48,39 @@ fn context_menu_opener_preserves_pending_and_probe_order() {
         assert_eq!(argv, vec!["xdg-open", "next"]);
     }
 }
+
+#[test]
+fn context_menu_sdk_flushes_pending_link_after_probe() {
+    use yinz_plugin_sdk::{
+        testing::{parent, Harness},
+        Actor, TypedReply,
+    };
+    let mut plugin = ContextMenu::default();
+    plugin.opener.open("https://example.com".into());
+    let mut menu = Harness::start(plugin, parent()).unwrap();
+    menu.expect(
+        PluginCommand::RunCommand(
+            vec!["open".into(), "https://example.com".into()],
+            BTreeMap::new(),
+            Default::default(),
+            BTreeMap::new(),
+            Some(64),
+            None,
+        ),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    menu.update(
+        Actor {
+            id: 1,
+            generation: None,
+        },
+        Event::RunCommandResult(
+            Some(0),
+            vec![],
+            vec![],
+            BTreeMap::from([("probe".into(), "open".into())]),
+        ),
+    )
+    .unwrap();
+}

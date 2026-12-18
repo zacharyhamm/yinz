@@ -1,5 +1,67 @@
 use std::collections::BTreeMap;
-use yinz_plugin_sdk::{types::data::ContextMenuItem, PluginCommand};
+use yinz_plugin_sdk::{
+    types::data::{ContextMenuItem, EventType},
+    Event, Host, Plugin, PluginCommand,
+};
+
+#[derive(Default)]
+struct ContextMenu {
+    opener: LinkOpener,
+}
+
+impl Plugin for ContextMenu {
+    fn load(&mut self, _: BTreeMap<String, String>, host: &mut Host<'_>) {
+        self.opener = LinkOpener::default();
+        let subscription = PluginCommand::Subscribe(
+            [
+                EventType::ContextMenuRequested,
+                EventType::ContextMenuItemSelected,
+                EventType::RunCommandResult,
+            ]
+            .into(),
+        );
+        if let Err(error) = host.command(subscription) {
+            host.log(&error.to_string());
+        }
+        for executable in ["xdg-open", "open"] {
+            let command = PluginCommand::RunCommand(
+                vec![executable.into(), "--help".into()],
+                BTreeMap::new(),
+                Default::default(),
+                BTreeMap::from([("probe".into(), executable.into())]),
+                Some(64),
+                None,
+            );
+            if let Err(error) = host.command(command) {
+                host.log(&error.to_string());
+            }
+        }
+    }
+
+    fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
+        let command = match event {
+            Event::RunCommandResult(code, _, _, context) => context
+                .get("probe")
+                .and_then(|executable| self.opener.probe_result(executable, code)),
+            Event::ContextMenuItemSelected { item_context, .. }
+                if item_context
+                    .get("action")
+                    .is_some_and(|action| action == "open_link") =>
+            {
+                item_context
+                    .get("url")
+                    .and_then(|url| self.opener.open(url.clone()))
+            },
+            _ => None,
+        };
+        if let Some(command) = command {
+            if let Err(error) = host.command(command) {
+                host.log(&error.to_string());
+            }
+        }
+        false
+    }
+}
 
 #[derive(Default)]
 struct LinkOpener {
