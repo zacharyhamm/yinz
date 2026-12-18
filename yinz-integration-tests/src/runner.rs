@@ -149,9 +149,29 @@ impl TestRunner {
             server_owner = Some(writer);
             server.stdin(reader).env("YINZ_SESSION_NAME", &session_name);
             Box::new(move |socket| {
+                // PTY hosts can outlive the server. Each nextest process owns one such session.
+                #[cfg(target_os = "linux")]
+                let was_subreaper = {
+                    let previous = nix::sys::prctl::get_child_subreaper().unwrap();
+                    nix::sys::prctl::set_child_subreaper(true).unwrap();
+                    previous
+                };
                 let mut child = server.arg(socket).spawn().unwrap();
                 *thread.lock().unwrap() = Some(std::thread::spawn(move || {
-                    assert!(child.wait().unwrap().success());
+                    let status = child.wait().unwrap();
+                    #[cfg(target_os = "linux")]
+                    {
+                        use nix::errno::Errno;
+                        loop {
+                            match nix::sys::wait::waitpid(None, None) {
+                                Ok(_) | Err(Errno::EINTR) => {},
+                                Err(Errno::ECHILD) => break,
+                                Err(error) => panic!("reap plugin server descendants: {error}"),
+                            }
+                        }
+                        nix::sys::prctl::set_child_subreaper(was_subreaper).unwrap();
+                    }
+                    assert!(status.success());
                 }));
             })
         } else {

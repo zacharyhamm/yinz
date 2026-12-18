@@ -31,6 +31,7 @@ crossbeam = { version = "0.8", default-features = false, features = ["crossbeam-
 interprocess = { workspace = true }
 insta = "1.48"
 log = { workspace = true }
+nix = { workspace = true, features = ["process"] }
 regex = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 vte = { workspace = true }
@@ -39,7 +40,6 @@ yinz-test-support = { path = "../yinz-test-support" }
 
 [dev-dependencies]
 yinz-native-terminal = { path = "../yinz-native-terminal" }
-nix = { workspace = true }
 yinz-web = { workspace = true }
 zeroize = { workspace = true }
 yinz-bus = { path = "../yinz-bus" }
