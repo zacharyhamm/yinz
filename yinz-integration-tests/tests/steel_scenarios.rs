@@ -173,26 +173,10 @@ context_menu {
 }
 "#,
         )
-        .start();
-    yinz_integration_tests::claim_first_terminal_and_wait_for_prompt(&yinz);
-    // Pipe completion waits for this background instance to finish loading before the
-    // right-click starts the production menu fallback deadline.
-    let (code, output) = yinz.run_cli_action_reporting(CliAction::Pipe {
-        focus_plugin: false,
-        name: Some("ready".into()),
-        payload: Some(String::new()),
-        args: None,
-        plugin: Some("yinz:context-menu".into()),
-        plugin_configuration: None,
-        configuration_json: None,
-        force_launch_plugin: false,
-        skip_plugin_cache: false,
-        floating_plugin: None,
-        in_place_plugin: None,
-        plugin_cwd: None,
-        plugin_title: None,
+        .start_with_plugin_server("printf 'context menu shell$ '; exec cat");
+    yinz.wait_until("the real shell loads", |grid| {
+        grid.contains("context menu shell$")
     });
-    assert_eq!(code, 0, "{output}");
     yinz.send_stdin(b"\x1b[<2;5;5M\x1b[<2;5;5m");
     yinz.wait_until("embedded hook filters Copy from the menu", |grid| {
         grid.contains("Scheme menu action") && !grid.contains("Copy")
