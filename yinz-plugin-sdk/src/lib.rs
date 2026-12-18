@@ -317,6 +317,8 @@ pub enum Error {
     Host(String),
     Reply(String),
     Wire(String),
+    /// Text for the user, displayed without a prefix.
+    Message(String),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -326,6 +328,7 @@ impl std::fmt::Display for Error {
             Self::Host(s) => write!(f, "host: {s}"),
             Self::Reply(s) => write!(f, "invalid success: {s}"),
             Self::Wire(s) => write!(f, "runner transport: {s}"),
+            Self::Message(s) => f.write_str(s),
         }
     }
 }

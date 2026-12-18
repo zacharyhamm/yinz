@@ -1004,6 +1004,22 @@ mod managed {
         }
     }
     #[test]
+    fn message_errors_reach_the_user_without_a_prefix() {
+        let mut t = opened(|_, _| {
+            Err(Error::Message(format!(
+                " \x1b[31mName\ntaken\x07 {}",
+                "界".repeat(2100)
+            )))
+        });
+        reply(
+            &mut t,
+            scope(),
+            Err(format!("Name taken {}", "界".repeat(2037))),
+        );
+        choose(&mut t, actor(1), scope());
+        t.verify().unwrap();
+    }
+    #[test]
     fn failed_callbacks_resume_and_clip_errors_and_dropped_continuations_settle() {
         let mut t = opened(|h, r| {
             r.suspend(h, true)?;

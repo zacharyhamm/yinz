@@ -49,7 +49,9 @@ URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
 Run any one case from the repository root. The inventory checks compare the
 case table with the required tags and installed drivers. Only source-backed
 builtins have Scheme entrypoints. The shared-test driver exercises the bundled
-Rust SDK pane through its URL. The last command
+Rust SDK pane through its URL. The layout-palette driver does the same for a
+background palette provider. Its unit tests are in
+`yinz-builtins/src/unit/layout_palette.rs`. The last command
 builds the feature-only Rust fixture and stages its driver in a temporary
 installation.
 

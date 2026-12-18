@@ -26,15 +26,25 @@ fn run_builtin(data: &Path, tag: &str) {
     );
 }
 
-#[test]
-fn installed_builtin_quit_confirmation_stale() {
+/// A Scheme entrypoint left by an older installation must not replace the SDK plugin.
+fn run_builtin_with_stale_source(tag: &str) {
     let data = installed_builtins();
-    let entry = data.path().join("plugins/builtins/quit-confirmation.scm");
+    let entry = data.path().join(format!("plugins/builtins/{tag}.scm"));
     assert!(!entry.try_exists().unwrap());
     std::fs::write(&entry, "(invalid").unwrap();
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
     assert_eq!(std::fs::read_to_string(entry).unwrap(), "(invalid");
-    run_builtin(data.path(), "quit-confirmation");
+    run_builtin(data.path(), tag);
+}
+
+#[test]
+fn installed_builtin_quit_confirmation_stale() {
+    run_builtin_with_stale_source("quit-confirmation");
+}
+
+#[test]
+fn installed_builtin_layout_palette_stale() {
+    run_builtin_with_stale_source("layout-palette");
 }
 
 macro_rules! builtin_cases {

@@ -95,6 +95,11 @@ with a submit closure, or a `Page::Text` inside `Outcome::View`. Form actions
 and submissions receive `request.values`. Return `Outcome::Complete` for a
 notification with an optional page.
 
+A callback that returns `Err` shows the error in the palette and keeps the
+view open. Return `Error::Message(text)` for wording meant for the user. The
+other variants add a prefix such as `SDK:` or `host:`. The SDK removes
+terminal controls and limits every error to 2,048 characters.
+
 Move the request into a command, sleep or other deferred callback and
 return `Outcome::Pending(task_id)` with its fresh ID. In the callback call
 `request.finish(host, result)` to settle or chain another pending task.

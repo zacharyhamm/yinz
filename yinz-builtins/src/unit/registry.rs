@@ -16,7 +16,7 @@ fn registry_lookup_is_exact() {
                 assert_eq!(builtin.pane, PanePolicy::Always);
                 Destination::Sdk
             },
-            "context-menu" => {
+            "context-menu" | "layout-palette" => {
                 assert_eq!(builtin.pane, PanePolicy::None);
                 Destination::Sdk
             },

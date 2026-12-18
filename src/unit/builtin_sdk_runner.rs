@@ -64,6 +64,17 @@ fn builtin_sdk_runner_default_cli() -> Result<()> {
     assert!(builtins.iter().all(|row| {
         row["location"] != "yinz:test-fixture" && row["location"] != "yinz:test-fixture-unknown"
     }));
+    for builtin in yinz_builtins::BUILTINS {
+        if builtin.destination != yinz_builtins::Destination::Sdk {
+            continue;
+        }
+        // The check fails when this executable has no factory for a registered SDK builtin.
+        let check = command(root)
+            .args(["plugins", "check", &format!("yinz:{}", builtin.tag)])
+            .output()
+            .with_context(|| format!("check {}", builtin.tag))?;
+        assert!(check.status.success(), "{}: {check:?}", builtin.tag);
+    }
     let invalid_utf8 = OsStr::from_bytes(b"\xff");
     for identity in [
         OsStr::new("unknown"),

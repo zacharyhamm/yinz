@@ -106,9 +106,9 @@ fn default_background_plugins_add_no_pane_beside_the_layout_bars() {
         "configuration-palette",
         "link",
     ];
-    let mut yinz = TestRunner::new(TERMINAL_SIZE).start();
-    let terminal = yinz.expect_pty_spawn();
-    terminal.output(PROMPT);
+    // SDK builtins run from the server's own binary, which in-process servers do not have.
+    let mut yinz = TestRunner::new(TERMINAL_SIZE).start_with_plugin_server("printf '$ '; exec cat");
+    yinz.wait_until("terminal ready", |grid| grid.contains("$ "));
     yinz.wait_for_app_load();
     let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
     let running = loop {

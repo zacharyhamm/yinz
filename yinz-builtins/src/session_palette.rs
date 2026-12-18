@@ -657,7 +657,7 @@ fn host_excerpt(hosts: &[(&str, usize)], i: usize) -> String {
     format!("{before}{excerpt}{after}")
 }
 
-fn subsequence(query: &str, text: &str) -> bool {
+pub(crate) fn subsequence(query: &str, text: &str) -> bool {
     let mut chars = text.chars();
     query.chars().all(|wanted| chars.any(|c| c == wanted))
 }

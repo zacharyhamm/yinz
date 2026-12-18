@@ -12,6 +12,21 @@ fn fresh_install_omits_retired_notes_and_todos() {
 }
 
 #[test]
+fn fresh_install_omits_retired_layout_palette_sources() {
+    let data = tempfile::tempdir().unwrap();
+    install(&asset_dir(), data.path()).unwrap();
+    let root = data.path().join("plugins/builtins");
+    assert!(!root.join("layout-palette.scm").exists());
+    assert!(!root.join("layout-palette.test.scm").exists());
+    assert!(root.join("layout-palette.integration.test.scm").is_file());
+    let error = builtin_path(data.path(), "layout-palette").unwrap_err();
+    assert!(
+        error.to_string().contains("has no Scheme source"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn install_replaces_shipped_files_and_preserves_unrelated_files() {
     let source = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();

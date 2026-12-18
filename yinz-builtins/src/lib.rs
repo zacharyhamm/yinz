@@ -5,6 +5,7 @@ pub mod bar_tips;
 pub mod common_ui;
 pub mod compact_bar;
 pub mod file_finder;
+pub mod layout_palette;
 pub mod status_render;
 pub mod web_actions;
 
@@ -89,7 +90,11 @@ pub const BUILTINS: &[Builtin] = &[
         pane: PanePolicy::Always,
     },
     Builtin::steel("session-palette", PanePolicy::None),
-    Builtin::steel("layout-palette", PanePolicy::None),
+    Builtin {
+        tag: "layout-palette",
+        destination: Destination::Sdk,
+        pane: PanePolicy::None,
+    },
     Builtin::steel("plugin-palette", PanePolicy::None),
     Builtin::steel("configuration-palette", PanePolicy::None),
     Builtin {

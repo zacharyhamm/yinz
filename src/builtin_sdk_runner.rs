@@ -18,6 +18,13 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("context-menu", || {
         yinz_plugin_sdk::run(yinz_builtins::context_menu::ContextMenu::default())
     }),
+    ("layout-palette", || {
+        use yinz_config::layout_diagnostics::{format_error, format_source};
+        yinz_plugin_sdk::run(yinz_builtins::layout_palette::LayoutPalette::new(
+            format_error,
+            format_source,
+        ))
+    }),
     ("shared-test", || {
         yinz_plugin_sdk::run(yinz_builtins::shared_test::SharedTest::default())
     }),
