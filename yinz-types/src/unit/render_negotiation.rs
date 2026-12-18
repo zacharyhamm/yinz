@@ -10,12 +10,19 @@ fn render_negotiation_intersects_versions_features_and_media() {
     assert_eq!(
         selected,
         Agreement {
-            features: LEGACY | SHIFTS | SCROLL,
+            features: LEGACY | SHIFTS | SCROLL | DISPLAY_CUTOUT,
             media: INLINE | CHUNKED,
             ..Agreement::default()
         }
     );
     assert!(offer.accepts(&selected, None));
+    // A server from before display cutouts leaves the feature out, and the reader accepts
+    // that, so a native window never sends it a cutout.
+    let older = offer
+        .intersect(&[4], PRODUCED & !DISPLAY_CUTOUT, None, true)
+        .unwrap();
+    assert_eq!(older.features & DISPLAY_CUTOUT, 0);
+    assert!(offer.accepts(&older, None));
     let synthetic = offer
         .intersect(&[2, 3], SHIFTS | SCROLL | GEOMETRY, None, true)
         .unwrap();

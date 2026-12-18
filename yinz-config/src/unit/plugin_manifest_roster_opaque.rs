@@ -694,7 +694,7 @@ pub(in super::super) fn dispatch(site: &Site, r: Request<'_>) -> Option<NativeRe
                     panic!("{site:?}")
                 };
                 assert_eq!(m.object(), held(r.fd).object());
-                Action::Live(parent, *count)
+                Action::Live(parent, u64::from(*count))
             },
             Call::ReadLink { name: n, capacity } => {
                 let Ok(Reply::Link(t)) = &result else {

@@ -2987,3 +2987,75 @@ fn opacity_modes_apply_alpha_per_layer() {
         }
     });
 }
+
+/// Notch mode draws the first row centred in the band and every other row below it: the
+/// band around the first row shows the window background, and the first row's ordinary slot
+/// at the frame origin (still inside the band) is clipped away.
+#[test]
+fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
+    use crate::testing::painter::Painter;
+    use crate::text::font::FontOptions;
+    use yinz_types::structured_render::WireColor;
+
+    with_renderer(|renderer| {
+        let state = Painter::state(3, 4, |p| {
+            for col in 0..4 {
+                p.styled(0, col, " ", |cell| {
+                    cell.bg = WireColor::Rgb(200, 0, 0).pack();
+                });
+                p.styled(1, col, " ", |cell| {
+                    cell.bg = WireColor::Rgb(0, 0, 200).pack();
+                });
+            }
+        });
+        let mut cache = fixture_cache(&FontOptions::default());
+        let mut retained = RetainedScene::new();
+        let plain = font_pixels(renderer, &mut retained, &state, &mut cache);
+        let cell = cache.metrics().height as i32;
+        let pixel = |pixels: &[u8], y: i32| baseline_offset_atlas_retry_pixel(pixels, 2, y as u32);
+        let red = pixel(&plain, cell / 2);
+        let blue = pixel(&plain, cell + cell / 2);
+        let background = pixel(&plain, 3 * cell + cell / 2);
+        assert_ne!(red, blue);
+        assert_ne!(red, background);
+
+        let band = 2 * cell + 6;
+        let row_y = (band - cell) / 2;
+        renderer.draw_retained(
+            &retained,
+            cache.atlases(),
+            (768, 384),
+            Frame {
+                origin: (0, band - cell),
+                band: Some(Band {
+                    origin: (0, row_y),
+                    height: band as u32,
+                    row_height: cell as u32,
+                }),
+                ..Default::default()
+            },
+        );
+        let banded = read_framebuffer(renderer);
+        assert_eq!(pixel(&banded, 0), background, "band above the first row");
+        assert_eq!(pixel(&banded, row_y), red, "first row's top");
+        assert_eq!(pixel(&banded, row_y + cell - 1), red, "first row's bottom");
+        assert_eq!(
+            pixel(&banded, row_y + cell),
+            background,
+            "band below the first row"
+        );
+        assert_eq!(
+            pixel(&banded, band - 1),
+            background,
+            "the first row's clipped slot"
+        );
+        assert_eq!(pixel(&banded, band), blue, "second row at the band's edge");
+        assert_eq!(pixel(&banded, band + cell - 1), blue);
+        assert_eq!(pixel(&banded, band + cell), background, "third row");
+        // The scissor is off again: an ordinary frame matches the first one.
+        assert_eq!(
+            draw_and_read(renderer, &retained, cache.atlases(), (768, 384)),
+            plain
+        );
+    });
+}

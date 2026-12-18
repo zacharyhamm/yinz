@@ -9796,6 +9796,15 @@ mod padding_reconfigure {
                 ("", "blur true;", vec!["blur"]),
                 ("blur true;", "blur false;", vec!["blur"]),
                 ("", "opacity 0.5; blur true;", vec!["opacity", "blur"]),
+                ("", "notch_mode true;", vec!["notch_mode"]),
+                ("notch_mode true;", "notch_mode false;", vec!["notch_mode"]),
+                ("", "notch_width 200;", vec!["notch_width"]),
+                ("notch_height 30;", "notch_height 32;", vec!["notch_height"]),
+                (
+                    "",
+                    "padding 2; notch_mode true; notch_height 30; opacity 0.5;",
+                    vec!["padding", "notch_mode", "notch_height", "opacity"],
+                ),
             ] {
                 let fixture = with_current(&clients, current);
                 let before = fixture.snapshot();
@@ -9833,6 +9842,9 @@ mod padding_reconfigure {
                 ("padding_color \"extend\";", "padding_color \"extend\";"),
                 ("padding_color \"extend\";", "padding_color \"EXTEND\";"),
                 ("padding_color \"extend\";", "padding 0;"),
+                ("", "notch_mode false;"),
+                ("notch_mode true; notch_width 200;", "padding 0;"),
+                ("notch_mode true; notch_width 200;", "notch_width 200;"),
                 ("", "minimum_contrast 1;"),
                 ("", "minimum_contrast 1.0;"),
                 ("minimum_contrast 4.5;", "minimum_contrast 4.5;"),

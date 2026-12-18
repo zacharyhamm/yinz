@@ -238,7 +238,7 @@ mod fontconfig {
                 return None;
             }
             let directory = CString::new(directory.to_str()?).ok()?;
-            let added = unsafe { add_font_dir(config, directory.as_ptr() as *const u8) };
+            let added = unsafe { add_font_dir(config, directory.as_ptr().cast::<u8>()) };
             (added != 0).then_some(Self { api, config })
         }
 
@@ -352,7 +352,7 @@ mod fontconfig {
                 (api.pattern_add_string)(
                     pattern,
                     FAMILY.as_ptr() as *const c_char,
-                    requested.as_ptr() as *const u8,
+                    requested.as_ptr().cast::<u8>(),
                 );
                 (api.pattern_add_integer)(
                     pattern,

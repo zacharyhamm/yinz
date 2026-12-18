@@ -7,6 +7,7 @@ message ClientToServerMsg {
   reserved 14, 15, 21, 26;
   optional bytes attachment_generation = 46;
   oneof message {
+    TopRowCutoutMsg top_row_cutout = 49;
     string native_transition_json = 48;
     string native_update_control_json = 47;
     NativeRenderRequestMsg native_render_request = 45;
@@ -59,6 +60,17 @@ message DetachSessionMsg {
 
 message TerminalPixelDimensionsMsg {
   PixelDimensions pixel_dimensions = 1;
+}
+
+// The first-row columns a native window's display cutout (a camera notch)
+// hides. Absent columns clear an earlier report.
+message TopRowCutoutMsg {
+  CutoutColumnsMsg columns = 1;
+}
+
+message CutoutColumnsMsg {
+  uint64 start = 1;
+  uint64 end = 2;
 }
 
 message BackgroundColorMsg {

@@ -64,6 +64,7 @@ use yinz_types::update_client;
 mod blur;
 use blur::BlurState;
 
+mod notch;
 mod placement;
 mod reader_queue;
 pub(crate) mod reopen;
@@ -226,6 +227,8 @@ struct App {
     /// alone, so the loop redraws when the current text differs from this.
     drawn_recovery: Option<RecoveryNotice>,
     scale: f64,
+    /// The built-in panel's notch as the device tree describes it, read once.
+    detected_notch: notch::DetectedNotch,
     zoom: f32,
     startup_mode: StartupMode,
     opening: Option<OpeningGeometry>,
@@ -1719,6 +1722,8 @@ struct ConnectionGeometry {
     first_frame_deadline: Instant,
     received_frame: bool,
     reported: Option<Geometry>,
+    /// The top-row cutout last sent on this connection; the server starts with none.
+    cutout: Option<yinz_types::data::CutoutColumns>,
 }
 
 impl ConnectionGeometry {
@@ -1728,6 +1733,7 @@ impl ConnectionGeometry {
             first_frame_deadline: now + FIRST_FRAME_TIMEOUT,
             received_frame: false,
             reported: None,
+            cutout: None,
         }
     }
 
@@ -1764,10 +1770,13 @@ fn remembered_size(mode: StartupMode, path: &std::path::Path) -> Option<(u32, u3
 
 /// Physical padding for one scale: each side resolved by
 /// [`TerminalConfig::padding_sides`] and rounded on its own, plus balancing.
+/// With a notch `band`, the band replaces the top margin: the first row is
+/// centred in it and the remaining rows start below it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PaddingLayout {
     margins: Margins,
     balance: bool,
+    band: Option<notch::NotchBand>,
 }
 
 impl PaddingLayout {
@@ -1779,9 +1788,31 @@ impl PaddingLayout {
         self.margins.top.saturating_add(self.margins.bottom)
     }
 
+    /// The band's height for `metrics`, when notch mode is active.
+    fn band_height(self, metrics: crate::text::font::CellMetrics) -> Option<u32> {
+        self.band.map(|band| band.height(metrics.height))
+    }
+
+    fn rows(self, height: u32, metrics: crate::text::font::CellMetrics) -> u32 {
+        let cell = metrics.height.max(1);
+        match self.band_height(metrics) {
+            Some(band) => {
+                1 + height
+                    .saturating_sub(band)
+                    .saturating_sub(self.margins.bottom)
+                    / cell
+            },
+            None => height.saturating_sub(self.vertical()) / cell,
+        }
+    }
+
     /// Top-left pixel of the grid inside a `width`×`height` window. Balancing
     /// adds half of the leftover room on each axis; integer division leaves
     /// an odd pixel on the right or bottom.
+    ///
+    /// With a band this is the origin of every row but the first: it puts the
+    /// second row at the band's bottom edge, and rows are not balanced
+    /// vertically. [`Self::band_origin`] places the first row.
     fn origin(
         self,
         width: u32,
@@ -1797,7 +1828,25 @@ impl PaddingLayout {
             y +=
                 room_y.saturating_sub((grid.rows as u32).saturating_mul(metrics.height.max(1))) / 2;
         }
-        (x as i32, y as i32)
+        match self.band_height(metrics) {
+            Some(band) => (x as i32, band as i32 - metrics.height.max(1) as i32),
+            None => (x as i32, y as i32),
+        }
+    }
+
+    /// Where the first row is drawn in notch mode: [`Self::origin`]'s x, and
+    /// the y that centres the row in the band.
+    fn band_origin(
+        self,
+        origin: (i32, i32),
+        metrics: crate::text::font::CellMetrics,
+    ) -> Option<crate::render::renderer::Band> {
+        let band = self.band?;
+        Some(crate::render::renderer::Band {
+            origin: (origin.0, band.first_row_y(metrics.height) as i32),
+            height: band.height(metrics.height),
+            row_height: metrics.height.max(1),
+        })
     }
 }
 
@@ -1812,6 +1861,7 @@ fn padding_layout(settings: &TerminalConfig, scale: f64) -> PaddingLayout {
             bottom: physical(sides.bottom),
         },
         balance: settings.padding_balance_enabled(),
+        band: None,
     }
 }
 
@@ -1951,8 +2001,7 @@ impl Geometry {
         Size {
             cols: (width.saturating_sub(padding.horizontal()) / metrics.width.max(1)).clamp(1, 4096)
                 as usize,
-            rows: (height.saturating_sub(padding.vertical()) / metrics.height.max(1)).clamp(1, 4096)
-                as usize,
+            rows: padding.rows(height, metrics).clamp(1, 4096) as usize,
         }
     }
 
@@ -2209,6 +2258,7 @@ impl App {
             next_blink: None,
             drawn_recovery: None,
             scale: 1.0,
+            detected_notch: notch::DetectedNotch::detect(),
             zoom: 1.0,
             startup_mode,
             opening: None,
@@ -3123,8 +3173,41 @@ impl App {
         if self.connection_geometry.received_frame {
             self.connection_geometry.reported = Some(geometry);
         }
+        self.sync_cutout()?;
         self.pacer.schedule();
         Ok(())
+    }
+
+    /// Tells the session which first-row columns the notch hides, once it has
+    /// rendered and when the answer changes. Servers that did not select
+    /// `DISPLAY_CUTOUT` are never told.
+    fn sync_cutout(&mut self) -> Result<()> {
+        if !self.connection_geometry.received_frame
+            || !self
+                .state
+                .negotiated(yinz_types::render_negotiation::DISPLAY_CUTOUT)
+        {
+            return Ok(());
+        }
+        let columns = self.top_row_cutout();
+        if self.connection_geometry.cutout == columns {
+            return Ok(());
+        }
+        self.send(ClientToServerMsg::TopRowCutout { columns })?;
+        self.connection_geometry.cutout = columns;
+        Ok(())
+    }
+
+    /// The first-row columns the notch covers in the current window, if notch mode is active.
+    fn top_row_cutout(&self) -> Option<yinz_types::data::CutoutColumns> {
+        let window = self.surfaces.as_ref()?.size();
+        let layout = self.padding_layout();
+        let band = layout.band?;
+        let metrics = self.cache.metrics();
+        let geometry = Geometry::calculate(window.0, window.1, layout, metrics)?;
+        let origin = layout.origin(window.0, window.1, geometry.grid, metrics);
+        let (start, end) = band.cutout(origin.0, metrics.width, geometry.grid.cols)?;
+        Some(yinz_types::data::CutoutColumns { start, end })
     }
     fn live_geometry(&self) -> Result<Option<Geometry>> {
         match &self.surfaces {
@@ -3133,7 +3216,39 @@ impl App {
         }
     }
     fn padding_layout(&self) -> PaddingLayout {
-        padding_layout(&self.settings, self.scale)
+        PaddingLayout {
+            band: self.notch_band(),
+            ..padding_layout(&self.settings, self.scale)
+        }
+    }
+
+    /// The notch band, while notch mode is on and the window is fullscreen
+    /// over a whole panel that has a known notch.
+    fn notch_band(&self) -> Option<notch::NotchBand> {
+        if !self.settings.notch_mode_enabled() {
+            return None;
+        }
+        let window = &self.surfaces.as_ref()?.window;
+        window.fullscreen()?;
+        let size = window.inner_size();
+        let monitor = window.current_monitor()?;
+        if !notch::builtin_panel(monitor.name().as_deref()) {
+            return None;
+        }
+        let monitor = monitor.size();
+        // Fractional scales round the fullscreen size to logical pixels, which can
+        // leave the window a physical pixel short of the panel.
+        let slack = self.scale.ceil().max(1.0) as u32;
+        if size.width.saturating_add(slack) < monitor.width
+            || size.height.saturating_add(slack) < monitor.height
+        {
+            return None;
+        }
+        let notch = self.detected_notch.geometry(&self.settings, self.scale)?;
+        Some(notch::NotchBand {
+            notch,
+            window_width: size.width,
+        })
     }
     /// The configured `opacity` and `opacity_mode`.
     fn configured_transparency(&self) -> crate::render::scene::Transparency {
@@ -3214,6 +3329,26 @@ impl App {
                 .map(|surfaces| move |enabled| surfaces.window.set_blur(enabled)),
         )
     }
+    /// Notch mode's band fill for one frame: the first row's colours across the
+    /// whole band, so the bar reads as one strip beside the notch.
+    fn band_fill(&self, target: (u32, u32), origin: (i32, i32)) -> Vec<crate::render::scene::Rect> {
+        let metrics = self.cache.metrics();
+        let grid_width = metrics.width.saturating_mul(self.state.size().cols as u32);
+        let left = origin.0.max(0) as u32;
+        crate::render::scene::band_rects(
+            &self.state,
+            &self.paints,
+            metrics,
+            self.effective_transparency(),
+            Margins {
+                left,
+                top: origin.1.max(0) as u32,
+                right: target.0.saturating_sub(left.saturating_add(grid_width)),
+                bottom: 0,
+            },
+        )
+    }
+
     /// Padding fill for one frame, from the drawn grid at `origin` inside a
     /// `target`-sized surface (pinned source `draw.rs`). The right and bottom
     /// margins include the partial-cell remainder and balancing offset.
@@ -3275,12 +3410,16 @@ impl App {
     /// Whether [`App::cell`] clamped the pointer to an edge cell.
     fn pointer_past_grid(&self) -> bool {
         let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
-        pointer_past_grid(
-            self.pointer,
-            self.content_origin(window),
-            self.cache.metrics(),
-            self.state.size(),
-        )
+        let origin = self.content_origin(window);
+        let metrics = self.cache.metrics();
+        // In notch mode the whole band above the second row belongs to the first row.
+        if let Some(band) = self.padding_layout().band_height(metrics)
+            && (0.0..f64::from(band)).contains(&self.pointer.1)
+        {
+            let pointer = (self.pointer.0, f64::from(origin.1));
+            return pointer_past_grid(pointer, origin, metrics, self.state.size());
+        }
+        pointer_past_grid(self.pointer, origin, metrics, self.state.size())
     }
 
     /// Sends a session mouse event. Pointer events arrive per pixel, but the session takes
@@ -3941,6 +4080,8 @@ impl App {
             surfaces.window.set_title("Yinz");
         }
         self.present_frame(first.applied, Instant::now());
+        // The new attachment starts without a cutout.
+        self.sync_cutout()?;
         if pending.reload {
             self.reload()?;
         }
@@ -4034,7 +4175,13 @@ impl App {
         };
         let scrolling = self.build_scroll_layer(Instant::now(), preedit.as_ref());
         let origin = self.content_origin(size);
-        let margins = self.padding_margins(size, origin);
+        let band = self
+            .padding_layout()
+            .band_origin(origin, self.cache.metrics());
+        let mut margins = self.padding_margins(size, origin);
+        if band.is_some() {
+            margins.extend(self.band_fill(size, origin));
+        }
         let splash = self.splash_scene(
             Instant::now(),
             geometry.map(|geometry| geometry.grid),
@@ -4054,6 +4201,7 @@ impl App {
                 size,
                 Frame {
                     origin,
+                    band,
                     margins: &margins,
                     trail: trail_active.then_some(&self.trail_mesh),
                     notice: notice.as_ref(),
@@ -4063,10 +4211,14 @@ impl App {
             );
             let (row, col) = self.state.cursor_position();
             let metrics = self.cache.metrics();
+            let row_y = match band {
+                Some(band) if row == 0 => band.origin.1,
+                _ => origin.1 + (row as u32 * metrics.height) as i32,
+            };
             surfaces.window.set_ime_cursor_area(
                 winit::dpi::PhysicalPosition::new(
                     origin.0 + (col as u32 * metrics.width) as i32,
-                    origin.1 + (row as u32 * metrics.height) as i32,
+                    row_y,
                 ),
                 winit::dpi::PhysicalSize::new(metrics.width, metrics.height),
             );

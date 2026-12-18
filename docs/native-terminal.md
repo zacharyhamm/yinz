@@ -184,6 +184,7 @@ terminal {
     padding_left 6.0
     padding_balance false
     padding_color "background"
+    notch_mode false
     minimum_contrast 1.0
     opacity 1.0
     opacity_mode "background"
@@ -244,6 +245,30 @@ default (`false`) the grid starts at the top-left padding and every leftover
 pixel goes to the right and bottom. With balancing, half of each axis's
 leftover (rounded down) goes before the grid, and an odd pixel goes after it.
 `padding_balance` takes one plain boolean.
+
+`notch_mode true` lays a fullscreen window out around a laptop camera notch. It
+applies only while the window is fullscreen and covers a whole panel with a known
+notch. The tab bar's row is then drawn vertically centred in a band as tall as
+the notch (or one cell, if cells are taller), so it sits beside the notch rather
+than under it. The rest of the grid starts below the band. The window tells the
+session which columns of that first row the notch hides, and the builtin tab bar
+lays its parts out around them: a part that would cross the notch moves to just
+after it, the new-tab button and the swap-layout, scroll and hint indicators stay
+right-aligned, and clicks over the notch do nothing. Other content in the first
+row, such as a terminal pane in a layout without a top bar, is simply hidden
+behind the notch. The band shows the first row's colours whatever
+`padding_color` says. Vertical `padding_balance` does not apply below the band,
+and `padding_top` gives way to it. Leaving fullscreen restores the normal layout.
+`notch_mode` takes one plain boolean and defaults to `false`. Sessions from before
+notch mode never receive the cutout; their tab bar draws under the notch.
+
+On Asahi Linux, boot with `appledrm.show_notch=1` so the panel includes the notch
+area. The notch height comes from the display controller's device-tree node
+(`apple,notch-height`). The width is not recorded there, so Yinz uses a measured
+value for known models (currently the 13-inch MacBook Air M2).
+`notch_width` and `notch_height` override either dimension in logical pixels
+(plain numbers from 0 to 1024); on an unlisted model set `notch_width` for notch
+mode to take effect.
 
 `padding_color` chooses what the padding shows. `"background"` (the default when
 the key is omitted) leaves the padding as the window clear colour. `"extend"`
@@ -649,7 +674,7 @@ Changing `cell_width`, `line_height`, `baseline_offset`, `underline_offset`,
 `underline_thickness`, `ligatures`, `font_ligatures`, `font_features`, effective
 padding (`padding`, `padding_top`, `padding_right`, `padding_bottom`,
 `padding_left`), `padding_balance`, effective `padding_color`, effective
-`minimum_contrast`, effective `opacity`, effective `opacity_mode` or effective
+`notch_mode`, `notch_width`, `notch_height`, effective `minimum_contrast`, effective `opacity`, effective `opacity_mode` or effective
 `blur` with `action reconfigure` requires
 `--write`, or an edit to the session's saved configuration/drop-in. An unsaved
 change to any effective value refuses the entire fragment, including sibling

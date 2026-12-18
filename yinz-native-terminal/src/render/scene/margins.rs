@@ -15,6 +15,76 @@ pub struct Margins {
     pub bottom: u32,
 }
 
+/// The colour that continues the cell at `row`, `col` into the padding, or
+/// `None` where the window background already shows the same thing.
+fn edge_fill(
+    state: &TerminalState,
+    paints: &Paints,
+    transparency: Transparency,
+    row: usize,
+    col: usize,
+) -> Option<Srgb> {
+    let cell = state.screen().cell(row, col);
+    let paint = paint_of(cell, state.occupancy(row, col), paints, None);
+    let explicit = cell.has(ATTR_REVERSE) || !shows_window_background(cell, paints);
+    let fills = if transparency.see_through_background() {
+        explicit
+    } else {
+        paint.background != paints.background
+    };
+    fills.then_some(paint.background)
+}
+
+/// Fills notch mode's band with the first row's colours, column by column,
+/// whatever the padding colour mode. The band spans from the window top,
+/// `margins.top` above the grid origin, down to the bottom of the first row's
+/// slot at the origin; `left` and `right` extend it to the window edges. The
+/// renderer draws the first row itself centred in the band, over this fill.
+pub fn band_rects(
+    state: &TerminalState,
+    paints: &Paints,
+    metrics: CellMetrics,
+    transparency: Transparency,
+    margins: Margins,
+) -> Vec<Rect> {
+    let size = state.size();
+    if size.rows == 0 || size.cols == 0 {
+        return Vec::new();
+    }
+    let (width, top) = (metrics.width as i32, margins.top as i32);
+    let height = margins.top + metrics.height;
+    let mut rects: Vec<Rect> = Vec::new();
+    let mut push = |row_col: (usize, usize), x: i32, w: u32| {
+        let Some(color) = edge_fill(state, paints, transparency, row_col.0, row_col.1) else {
+            return;
+        };
+        if w == 0 || height == 0 {
+            return;
+        }
+        if let Some(previous) = rects.last_mut()
+            && previous.color == color
+            && previous.x + previous.width as i32 == x
+        {
+            previous.width += w;
+            return;
+        }
+        rects.push(Rect {
+            x,
+            y: -top,
+            width: w,
+            height,
+            color,
+        });
+    };
+    let last_col = size.cols - 1;
+    push((0, 0), -(margins.left as i32), margins.left);
+    for col in 0..size.cols {
+        push((0, col), col as i32 * width, metrics.width);
+    }
+    push((0, last_col), width * size.cols as i32, margins.right);
+    rects
+}
+
 /// Paints the window padding around the grid. A caller must pass margins
 /// relative to the drawn grid, not the configured padding: `left`/`top` are the
 /// grid origin (including any `padding_balance` offset) and `right`/`bottom` are
@@ -31,17 +101,7 @@ pub fn padding_rects(
     if size.rows == 0 || size.cols == 0 {
         return rects;
     }
-    let edge = |row: usize, col: usize| -> Option<Srgb> {
-        let cell = state.screen().cell(row, col);
-        let paint = paint_of(cell, state.occupancy(row, col), paints, None);
-        let explicit = cell.has(ATTR_REVERSE) || !shows_window_background(cell, paints);
-        let fills = if transparency.see_through_background() {
-            explicit
-        } else {
-            paint.background != paints.background
-        };
-        fills.then_some(paint.background)
-    };
+    let edge = |row: usize, col: usize| edge_fill(state, paints, transparency, row, col);
     let (width, height) = (metrics.width as i32, metrics.height as i32);
     let (grid_width, grid_height) = (width * size.cols as i32, height * size.rows as i32);
     let (left, top) = (margins.left as i32, margins.top as i32);

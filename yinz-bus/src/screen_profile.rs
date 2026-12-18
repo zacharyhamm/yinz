@@ -307,6 +307,7 @@ impl ScreenInstruction {
             | I::SwitchTabPrev(client, _)
             | I::ToggleTab(client, _)
             | I::TerminalPixelDimensions(client, _)
+            | I::TopRowCutout(client, _)
             | I::TerminalBackgroundColor(client, _)
             | I::TerminalForegroundColor(client, _)
             | I::TerminalColorRegisters(client, _)

@@ -910,10 +910,12 @@ impl Tab {
             mode_info.pane_frame_style = Some(self.pane_frame_style);
             mode_info.max_agent_width = Some(self.max_agent_width);
             for plugin_id in &tab_plugin_ids {
+                let mut mode_info = mode_info.clone();
+                mode_info.top_cutout = self.plugin_top_cutout(*plugin_id, *client_id);
                 plugin_updates.push((
                     Some(*plugin_id),
                     Some(*client_id),
-                    Event::ModeUpdate(mode_info.clone()),
+                    Event::ModeUpdate(mode_info),
                 ));
             }
         }
@@ -1397,6 +1399,24 @@ impl Tab {
 
     pub fn change_mode_info(&mut self, mode_info: ModeInfo, client_id: ClientId) {
         self.mode_info.insert(client_id, mode_info);
+    }
+
+    /// The part of `client_id`'s top-row cutout that falls in plugin `plugin_id`'s
+    /// first row, in the pane's own columns. A client's `ModeInfo` here holds its
+    /// cutout in screen columns; only a pane whose content starts on the screen's
+    /// top row overlaps it. Every `ModeUpdate` a plugin pane receives carries
+    /// this value instead of the screen-wide one.
+    pub fn plugin_top_cutout(
+        &self,
+        plugin_id: PluginId,
+        client_id: ClientId,
+    ) -> Option<yinz_types::data::CutoutColumns> {
+        let cutout = self.mode_info.get(&client_id)?.top_cutout?;
+        let pane = self.get_pane_with_id(PaneId::Plugin(plugin_id))?;
+        if pane.get_content_y() != 0 {
+            return None;
+        }
+        cutout.within(pane.get_content_x(), pane.get_content_columns())
     }
 
     pub fn add_multiple_clients(

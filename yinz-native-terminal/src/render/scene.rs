@@ -34,7 +34,7 @@ use runs::{next_run, push_run, run_key, ShapedRun};
 use units::{mark_units, push_unit, UnitCols};
 
 pub use images::{image_area, images_of, resident_images};
-pub use margins::{padding_rects, Margins};
+pub use margins::{band_rects, padding_rects, Margins};
 
 const OPAQUE: Srgb = [255, 255, 255];
 const WHOLE_GRID: usize = usize::MAX;

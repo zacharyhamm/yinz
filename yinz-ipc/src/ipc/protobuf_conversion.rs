@@ -70,10 +70,17 @@ use {
     crate::client_server_contract::client_server_contract::UnblockCliPipeInputMsg,
     crate::client_server_contract::client_server_contract::UnblockInputThreadMsg,
     crate::client_server_contract::client_server_contract::WarpPlacement as ProtobufWarpPlacement,
-    crate::ipc::ClientToServerMsg, crate::ipc::ColorRegister, crate::ipc::ExitReason,
-    crate::ipc::PixelDimensions, crate::ipc::ServerToClientMsg, yinz_runtime::errors::prelude::*,
-    yinz_types::data::ClientId, yinz_types::data::HostTerminalThemeMode,
-    yinz_types::data::InputMode, yinz_types::data::PaneId,
+    crate::client_server_contract::client_server_contract::{CutoutColumnsMsg, TopRowCutoutMsg},
+    crate::ipc::ClientToServerMsg,
+    crate::ipc::ColorRegister,
+    crate::ipc::ExitReason,
+    crate::ipc::PixelDimensions,
+    crate::ipc::ServerToClientMsg,
+    yinz_runtime::errors::prelude::*,
+    yinz_types::data::ClientId,
+    yinz_types::data::HostTerminalThemeMode,
+    yinz_types::data::InputMode,
+    yinz_types::data::PaneId,
 };
 
 /// Converts `ClientToServerMsg` to its protobuf representation.
@@ -163,6 +170,14 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
             ClientToServerMsg::TerminalPixelDimensions { pixel_dimensions } => {
                 client_to_server_msg::Message::TerminalPixelDimensions(TerminalPixelDimensionsMsg {
                     pixel_dimensions: Some(pixel_dimensions.into()),
+                })
+            },
+            ClientToServerMsg::TopRowCutout { columns } => {
+                client_to_server_msg::Message::TopRowCutout(TopRowCutoutMsg {
+                    columns: columns.map(|columns| CutoutColumnsMsg {
+                        start: columns.start as u64,
+                        end: columns.end as u64,
+                    }),
                 })
             },
             ClientToServerMsg::BackgroundColor { color } => {
@@ -428,6 +443,22 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                         .ok_or_else(|| anyhow!("Missing pixel_dimensions"))?
                         .try_into()?,
                 })
+            },
+            Some(client_to_server_msg::Message::TopRowCutout(cutout)) => {
+                let columns = cutout
+                    .columns
+                    .map(|columns| -> Result<_> {
+                        let start = usize::try_from(columns.start)
+                            .context("top row cutout start does not fit")?;
+                        let end = usize::try_from(columns.end)
+                            .context("top row cutout end does not fit")?;
+                        if start >= end {
+                            return Err(anyhow!("empty top row cutout {start}..{end}"));
+                        }
+                        Ok(yinz_types::data::CutoutColumns { start, end })
+                    })
+                    .transpose()?;
+                Ok(ClientToServerMsg::TopRowCutout { columns })
             },
             Some(client_to_server_msg::Message::BackgroundColor(bg_color)) => {
                 Ok(ClientToServerMsg::BackgroundColor {

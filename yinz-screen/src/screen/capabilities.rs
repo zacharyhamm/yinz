@@ -219,6 +219,41 @@ impl Screen {
         }
     }
 
+    /// Records the screen columns of the first row that `client_id`'s display
+    /// cutout hides, in the same per-client `ModeInfo` copies as the kitty
+    /// capability above, and re-fans `ModeUpdate`. Each tab hands a plugin only
+    /// the part that falls in its own first row (`Tab::plugin_top_cutout`).
+    pub fn update_top_row_cutout(
+        &mut self,
+        client_id: ClientId,
+        columns: Option<yinz_types::data::CutoutColumns>,
+    ) -> Result<()> {
+        // A report that arrives after its client left must not recreate the
+        // client's `ModeInfo`: a later client reusing the id would inherit it.
+        if !self.connected_clients_contains(&client_id) {
+            return Ok(());
+        }
+        let default_for_new = self.core.default_mode_info.clone();
+        let mode_info = self
+            .core
+            .mode_info
+            .entry(client_id)
+            .or_insert(default_for_new);
+        if mode_info.top_cutout == columns {
+            return Ok(());
+        }
+        mode_info.top_cutout = columns;
+        let mode_info = mode_info.clone();
+        for tab in self.core.tabs.values_mut() {
+            tab.change_mode_info(mode_info.clone(), client_id);
+        }
+        for tab in self.core.tabs.values_mut() {
+            tab.update_input_modes()
+                .context("failed to push the top row cutout to plugins")?;
+        }
+        Ok(())
+    }
+
     pub fn update_sixel_support(&mut self, client_id: ClientId, supported: bool) -> Result<()> {
         let previous = self.core.sixel_probe_answers.insert(client_id, supported);
         self.apply_sixel_answer(client_id);

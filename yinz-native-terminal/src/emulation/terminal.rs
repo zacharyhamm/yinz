@@ -311,6 +311,13 @@ impl TerminalState {
         self.negotiation_generation
     }
 
+    /// Whether the attachment's agreement selected `feature`.
+    pub(crate) fn negotiated(&self, feature: u32) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|(agreement, _)| agreement.features & feature != 0)
+    }
+
     pub(crate) fn pane_associations(&self) -> &[structured_render::PaneAssociation] {
         &self.pane_associations
     }

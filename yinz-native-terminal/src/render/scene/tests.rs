@@ -1216,6 +1216,41 @@ fn extended_padding_continues_the_colour_of_the_nearest_edge_cell() {
     }));
 }
 
+/// Notch mode fills the band, from the window top down to the bottom of the first row's
+/// slot at the origin, with each first-row cell's own background, whatever the padding mode.
+#[test]
+fn notch_band_continues_the_first_row_across_the_band() {
+    let state = edge_state();
+    let metrics = cache().metrics();
+    let rects = band_rects(
+        &state,
+        &Paints::default(),
+        metrics,
+        Transparency::OPAQUE,
+        margins(),
+    );
+    let (w, h) = (metrics.width as i32, metrics.height as i32);
+    let red = color::test_helpers::indexed(1);
+    assert_eq!(
+        painted(&rects, 0, -3),
+        Some(red),
+        "band top above the red cell"
+    );
+    assert_eq!(
+        painted(&rects, 0, h - 1),
+        Some(red),
+        "bottom of the red cell's slot"
+    );
+    assert_eq!(painted(&rects, -5, -3), Some(red), "left edge of the band");
+    assert_eq!(
+        painted(&rects, 0, h),
+        None,
+        "the second row is not part of the band"
+    );
+    assert_eq!(painted(&rects, w, 0), None, "a default cell needs no fill");
+    assert_eq!(painted(&rects, 3 * w, 0), None, "right of a default cell");
+}
+
 #[test]
 fn see_through_padding_paints_only_cells_with_their_own_background() {
     let state = Painter::state(1, 2, |painter| {

@@ -3859,7 +3859,7 @@ impl ThemeHue {
 pub struct ClientToServerMsg {
     #[prost(bytes="vec", optional, tag="46")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="client_to_server_msg::Message", tags="48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 25, 27, 29, 30, 31")]
+    #[prost(oneof="client_to_server_msg::Message", tags="49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 25, 27, 29, 30, 31")]
     pub message: ::core::option::Option<client_to_server_msg::Message>,
 }
 /// Nested message and enum types in `ClientToServerMsg`.
@@ -3867,6 +3867,8 @@ pub mod client_to_server_msg {
     #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Message {
+        #[prost(message, tag="49")]
+        TopRowCutout(super::TopRowCutoutMsg),
         #[prost(string, tag="48")]
         NativeTransitionJson(::prost::alloc::string::String),
         #[prost(string, tag="47")]
@@ -3966,6 +3968,22 @@ pub struct DetachSessionMsg {
 pub struct TerminalPixelDimensionsMsg {
     #[prost(message, optional, tag="1")]
     pub pixel_dimensions: ::core::option::Option<PixelDimensions>,
+}
+/// The first-row columns a native window's display cutout (a camera notch)
+/// hides. Absent columns clear an earlier report.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TopRowCutoutMsg {
+    #[prost(message, optional, tag="1")]
+    pub columns: ::core::option::Option<CutoutColumnsMsg>,
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CutoutColumnsMsg {
+    #[prost(uint64, tag="1")]
+    pub start: u64,
+    #[prost(uint64, tag="2")]
+    pub end: u64,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

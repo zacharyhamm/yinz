@@ -82,6 +82,16 @@ pub struct TerminalConfig {
     pub padding_balance: Option<bool>,
     /// Padding paint mode; unset means [`PaddingColor::Background`].
     pub padding_color: Option<PaddingColor>,
+    /// In fullscreen on a panel with a camera notch, draws the first grid row
+    /// beside the notch and starts the rest below it; unset means `false`, see
+    /// [`TerminalConfig::notch_mode_enabled`].
+    pub notch_mode: Option<bool>,
+    /// Notch width in logical pixels, overriding the detected or built-in
+    /// value; KDL accepts 0..=1024.
+    pub notch_width: Option<f32>,
+    /// Notch height in logical pixels, overriding the detected value; KDL
+    /// accepts 0..=1024.
+    pub notch_height: Option<f32>,
     /// Minimum WCAG contrast ratio between displayed text and its background;
     /// KDL accepts [`MIN_CONTRAST`]`..=`[`MAX_CONTRAST`]. Unset means 1.0 (off),
     /// see [`TerminalConfig::minimum_contrast_ratio`].
@@ -161,6 +171,11 @@ impl TerminalConfig {
 
     pub fn padding_balance_enabled(&self) -> bool {
         self.padding_balance.unwrap_or(false)
+    }
+
+    /// Whether fullscreen windows lay out around a camera notch; unset means `false`.
+    pub fn notch_mode_enabled(&self) -> bool {
+        self.notch_mode.unwrap_or(false)
     }
 
     /// Whether copies use the separate Linux clipboard publisher; unset means `false`.

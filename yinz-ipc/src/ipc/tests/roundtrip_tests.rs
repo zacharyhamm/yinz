@@ -855,6 +855,10 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::DetachSession {
         client_ids: vec![ClientId::new(1), ClientId::new(2), ClientId::new(999)],
     });
+    test_client_roundtrip!(ClientToServerMsg::TopRowCutout { columns: None });
+    test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
+        columns: Some(yinz_types::data::CutoutColumns { start: 55, end: 72 }),
+    });
     test_client_roundtrip!(ClientToServerMsg::TerminalPixelDimensions {
         pixel_dimensions: PixelDimensions {
             text_area_grid_size: None,
@@ -7036,4 +7040,21 @@ fn notify_if_yielded_agent_control_roundtrip() {
     for outcome in [AgentOutcome::Expired, AgentOutcome::InputRevisionMismatch] {
         test_server_roundtrip!(ServerToClientMsg::AgentControl(AgentResponse::new(outcome)));
     }
+}
+
+#[test]
+fn an_empty_top_row_cutout_is_rejected() {
+    use crate::client_server_contract::client_server_contract::{
+        client_to_server_msg, ClientToServerMsg as ProtoClientToServerMsg, CutoutColumnsMsg,
+        TopRowCutoutMsg,
+    };
+    let message = ProtoClientToServerMsg {
+        message: Some(client_to_server_msg::Message::TopRowCutout(
+            TopRowCutoutMsg {
+                columns: Some(CutoutColumnsMsg { start: 9, end: 9 }),
+            },
+        )),
+        ..Default::default()
+    };
+    assert!(ClientToServerMsg::try_from(message).is_err());
 }

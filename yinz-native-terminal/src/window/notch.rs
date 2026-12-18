@@ -1,0 +1,142 @@
+//! Notch mode: in fullscreen on a panel with a camera notch, the first grid row
+//! is drawn in the strip beside the notch and the rest of the grid starts below
+//! it. The columns of that first row under the notch form the top-row cutout,
+//! which the session passes to the tab bar so it lays its parts out around it.
+//!
+//! Asahi Linux shows the notch area when `appledrm.show_notch=1` and records the
+//! notch height in the display controller's device-tree node. The width is not
+//! recorded anywhere, so it comes from a table of measured models or from the
+//! `notch_width` setting.
+
+use std::path::Path;
+use yinz_types::input::native_terminal::TerminalConfig;
+
+/// The notch in physical pixels, centred horizontally at the top of its panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NotchGeometry {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What the device tree says about the built-in panel's notch, before settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DetectedNotch {
+    /// `apple,notch-height` in physical pixels.
+    pub height: Option<u32>,
+    /// The machine's model string, used to look up the notch width.
+    pub model: Option<String>,
+}
+
+/// Measured notch widths in physical pixels, by device-tree model string.
+const KNOWN_WIDTHS: &[(&str, u32)] = &[("Apple MacBook Air (13-inch, M2, 2022)", 330)];
+
+impl DetectedNotch {
+    /// Reads the notch from the running system's device tree.
+    pub(crate) fn detect() -> Self {
+        Self::detect_in(Path::new("/sys/firmware/devicetree/base"))
+    }
+
+    /// Reads the notch from a device tree rooted at `base`: the model string and
+    /// the first display controller (`soc/dcp*`) with an `apple,notch-height`.
+    pub(crate) fn detect_in(base: &Path) -> Self {
+        let model = std::fs::read(base.join("model")).ok().map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .trim_end_matches('\0')
+                .trim()
+                .to_owned()
+        });
+        let height = std::fs::read_dir(base.join("soc"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("dcp"))
+            .find_map(|entry| std::fs::read(entry.path().join("apple,notch-height")).ok())
+            .and_then(|bytes| Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?)))
+            .filter(|height| *height > 0);
+        Self { height, model }
+    }
+
+    /// The notch for `settings` at `scale`. Logical `notch_width` and
+    /// `notch_height` settings win over the device tree and the width table.
+    /// `None` when either dimension is unknown or zero.
+    pub(crate) fn geometry(&self, settings: &TerminalConfig, scale: f64) -> Option<NotchGeometry> {
+        let physical = |logical: f32| (f64::from(logical) * scale).round().max(0.0) as u32;
+        let height = settings.notch_height.map(physical).or(self.height)?;
+        let width = settings.notch_width.map(physical).or_else(|| {
+            let model = self.model.as_deref()?;
+            KNOWN_WIDTHS
+                .iter()
+                .find(|(known, _)| *known == model)
+                .map(|(_, width)| *width)
+        })?;
+        (width > 0 && height > 0).then_some(NotchGeometry { width, height })
+    }
+}
+
+/// Whether a monitor named `name` may be the built-in panel the notch belongs
+/// to. External outputs (DisplayPort, HDMI and the like) never are. A monitor
+/// that reports no name gets the benefit of the doubt.
+pub(crate) fn builtin_panel(name: Option<&str>) -> bool {
+    const BUILTIN_CONNECTORS: &[&str] = &["eDP", "LVDS", "DSI"];
+    name.is_none_or(|name| {
+        BUILTIN_CONNECTORS
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || name.contains("Built-in")
+    })
+}
+
+/// The band notch mode reserves at the top of the window, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NotchBand {
+    pub notch: NotchGeometry,
+    /// The window width the notch is centred in.
+    pub window_width: u32,
+}
+
+impl NotchBand {
+    /// The band's height: the notch height, or one cell when cells are taller.
+    pub(crate) fn height(self, cell_height: u32) -> u32 {
+        self.notch.height.max(cell_height.max(1))
+    }
+
+    /// The y of the first row inside the band, centring it on the band.
+    pub(crate) fn first_row_y(self, cell_height: u32) -> u32 {
+        (self.height(cell_height) - cell_height.max(1)) / 2
+    }
+
+    /// The notch's horizontal pixel span `[left, right)` in the window.
+    pub(crate) fn notch_span(self) -> (u32, u32) {
+        let width = self.notch.width.min(self.window_width);
+        let left = (self.window_width - width) / 2;
+        (left, left + width)
+    }
+
+    /// The grid columns of the first row that the notch covers, even partly,
+    /// for a grid whose left edge is at `grid_left` with `cols` columns of
+    /// `cell_width` pixels. `None` when the notch misses the grid.
+    pub(crate) fn cutout(
+        self,
+        grid_left: i32,
+        cell_width: u32,
+        cols: usize,
+    ) -> Option<(usize, usize)> {
+        let cell_width = i64::from(cell_width.max(1));
+        let (left, right) = self.notch_span();
+        let (left, right) = (
+            i64::from(left) - i64::from(grid_left),
+            i64::from(right) - i64::from(grid_left),
+        );
+        let cols = cols as i64;
+        let start = left.div_euclid(cell_width).clamp(0, cols);
+        // Ceiling division so a column the notch covers only partly is included.
+        let end = (right + cell_width - 1)
+            .div_euclid(cell_width)
+            .clamp(0, cols);
+        (start < end).then_some((start as usize, end as usize))
+    }
+}
+
+#[cfg(test)]
+#[path = "../unit/notch_tests.rs"]
+mod tests;

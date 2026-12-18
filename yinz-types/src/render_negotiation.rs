@@ -11,6 +11,10 @@ pub const SIXEL: u32 = 8;
 pub const SHIFTS: u32 = 16;
 pub const SCROLL: u32 = 32;
 pub const PANE_ASSOCIATIONS: u32 = 64;
+/// The server accepts `ClientToServerMsg::TopRowCutout` from a native window. It
+/// marks no frame content; an older server leaves it out, so the window never
+/// sends it a message it cannot decode.
+pub const DISPLAY_CUTOUT: u32 = 128;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -19,7 +23,7 @@ pub const CHUNKED: u32 = 4;
 /// What a server selected before row shifts and scroll metadata were produced. The legacy
 /// boolean profile and older shipped readers reject scroll records, so they keep this set.
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
-const PRODUCED: u32 = LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS;
+const PRODUCED: u32 = LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT;
 const READABLE: u32 = PRODUCED;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

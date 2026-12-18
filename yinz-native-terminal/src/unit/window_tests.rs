@@ -13,6 +13,7 @@ fn uniform(padding: u32) -> PaddingLayout {
             bottom: padding,
         },
         balance: false,
+        band: None,
     }
 }
 
@@ -4942,7 +4943,8 @@ fn padding_layout_rounds_each_side_independently_at_fractional_scales() {
                 bottom: 4,
                 left: 4
             },
-            balance: false
+            balance: false,
+            band: None
         }
     );
     assert_eq!(
@@ -4961,7 +4963,11 @@ fn padding_fit_grid_balance() {
         bottom: 5,
     };
     for balance in [false, true] {
-        let layout = PaddingLayout { margins, balance };
+        let layout = PaddingLayout {
+            margins,
+            balance,
+            band: None,
+        };
         // Leftover: odd (7) horizontally, even (10) vertically.
         for window in [
             (6 + 2 + 10 * 9 + 7, 3 + 5 + 4 * 17 + 10),
@@ -5070,6 +5076,7 @@ fn padding_startup_extent_uses_axis_sums() {
             bottom: 11,
         },
         balance: true,
+        band: None,
     };
     let target = StartupSize {
         width: StartupAxis::Cells(40),
@@ -12699,4 +12706,72 @@ fn blink_idle_recovery_overlay_redraws_as_its_countdown_advances() {
         .contains("connecting"));
     assert_recovery_redraws_follow_the_overlay(&mut window.app, next_retry, 3, "attempt");
     window.finish();
+}
+
+/// Notch mode: the band replaces the top margin, the first row is centred in it,
+/// every other row starts at its bottom edge, and the pointer anywhere in the band
+/// is on the first row.
+#[test]
+fn notch_band_geometry_origins_and_pointer() {
+    let metrics = padding_test_metrics(20, 30);
+    let band = notch::NotchBand {
+        notch: notch::NotchGeometry {
+            width: 330,
+            height: 64,
+        },
+        window_width: 2560,
+    };
+    for balance in [false, true] {
+        let layout = PaddingLayout {
+            margins: Margins {
+                left: 10,
+                top: 12,
+                right: 10,
+                bottom: 4,
+            },
+            balance,
+            band: Some(band),
+        };
+        // 1664 high: one band row, then (1664 - 64 - 4) / 30 = 53 rows.
+        let geometry = Geometry::calculate(2560, 1664, layout, metrics).unwrap();
+        assert_eq!(geometry.grid.rows, 54);
+        assert_eq!(geometry.grid.cols, (2560 - 20) / 20);
+        let origin = layout.origin(2560, 1664, geometry.grid, metrics);
+        assert_eq!(origin.1, 64 - 30, "rows are not balanced vertically");
+        let first = layout.band_origin(origin, metrics).unwrap();
+        assert_eq!(first.origin, (origin.0, 17));
+        assert_eq!((first.height, first.row_height), (64, 30));
+
+        let size = crate::emulation::screen_buffer::TermSize {
+            rows: geometry.grid.rows,
+            cols: geometry.grid.cols,
+        };
+        let x = f64::from(origin.0) + 5.0;
+        for y in [0.0, 16.0, 17.0, 46.0, 63.9] {
+            assert_eq!(pointer_cell((x, y), origin, metrics, size).0, 0, "y = {y}");
+        }
+        assert_eq!(pointer_cell((x, 64.0), origin, metrics, size).0, 1);
+        assert_eq!(pointer_cell((x, 93.9), origin, metrics, size).0, 1);
+        assert_eq!(pointer_cell((x, 94.0), origin, metrics, size).0, 2);
+    }
+    // Cells taller than the notch make the band one cell high.
+    let tall = padding_test_metrics(20, 80);
+    let layout = PaddingLayout {
+        band: Some(band),
+        ..PaddingLayout::default()
+    };
+    let geometry = Geometry::calculate(2560, 1664, layout, tall).unwrap();
+    let origin = layout.origin(2560, 1664, geometry.grid, tall);
+    assert_eq!(origin.1, 0);
+    assert_eq!(layout.band_origin(origin, tall).unwrap().origin.1, 0);
+    // Without a band nothing changes.
+    let plain = PaddingLayout::default();
+    assert_eq!(plain.band_origin((0, 0), metrics), None);
+    assert_eq!(
+        Geometry::calculate(2560, 1664, plain, metrics)
+            .unwrap()
+            .grid
+            .rows,
+        1664 / 30
+    );
 }

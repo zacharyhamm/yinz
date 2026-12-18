@@ -1113,6 +1113,15 @@ pub(crate) fn route_thread_main(
                             )
                             .with_context(err_context)?;
                         },
+                        ClientToServerMsg::TopRowCutout { columns } => {
+                            send_to_screen_or_retry_queue!(
+                                senders,
+                                ScreenInstruction::TopRowCutout(client_id, columns),
+                                instruction,
+                                retry_queue
+                            )
+                            .with_context(err_context)?;
+                        },
                         ClientToServerMsg::BackgroundColor {
                             color: ref background_color_instruction,
                         } => {

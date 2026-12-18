@@ -338,11 +338,12 @@ impl Screen {
         let mut bg_updates = vec![];
         for ((bg_pid, bg_cid), subs) in &self.core.background_plugin_subscriptions {
             if subs.contains(&EventType::ModeUpdate) && *bg_cid == client_id {
-                bg_updates.push((
-                    Some(*bg_pid),
-                    Some(*bg_cid),
-                    Event::ModeUpdate(mode_info.clone()),
-                ));
+                // A background plugin has no row of its own to avoid a cutout in.
+                let mode_info = ModeInfo {
+                    top_cutout: None,
+                    ..mode_info.clone()
+                };
+                bg_updates.push((Some(*bg_pid), Some(*bg_cid), Event::ModeUpdate(mode_info)));
             }
         }
         if !bg_updates.is_empty() {
@@ -513,11 +514,23 @@ impl Screen {
         };
         for client_id in client_ids {
             let plugin_ids = self.targeted_plugin_ids(client_id, EventType::ModeUpdate);
+            let active_tab = self
+                .core
+                .active_tab_ids
+                .get(&client_id)
+                .and_then(|tab_id| self.core.tabs.get(tab_id));
             for plugin_id in plugin_ids {
+                // Each plugin sees only the cutout in its own first row, as from
+                // `Tab::update_input_modes`.
+                let mode_info = ModeInfo {
+                    top_cutout: active_tab
+                        .and_then(|tab| tab.plugin_top_cutout(plugin_id, client_id)),
+                    ..mode_info.clone()
+                };
                 plugin_updates.push((
                     Some(plugin_id),
                     Some(client_id),
-                    Event::ModeUpdate(mode_info.clone()),
+                    Event::ModeUpdate(mode_info),
                 ));
             }
         }

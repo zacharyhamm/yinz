@@ -1044,6 +1044,9 @@ pub(super) fn dispatch(
         ScreenInstruction::RecomputeTabSize(client_id, new_size) => {
             layout::recompute_tab_size(screen, client_id, new_size)?
         },
+        ScreenInstruction::TopRowCutout(client_id, columns) => {
+            screen.update_top_row_cutout(client_id, columns)?;
+        },
         ScreenInstruction::TerminalPixelDimensions(client_id, pixel_dimensions) => {
             let character_cell_size_changed =
                 screen.update_pixel_dimensions(client_id, pixel_dimensions);

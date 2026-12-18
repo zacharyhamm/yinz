@@ -197,6 +197,12 @@ pub enum ClientToServerMsg {
     TerminalPixelDimensions {
         pixel_dimensions: PixelDimensions,
     },
+    /// The first-row columns a native window's display cutout hides, or `None`
+    /// once it no longer covers any. Sent only to servers that select
+    /// `render_negotiation::DISPLAY_CUTOUT`.
+    TopRowCutout {
+        columns: Option<yinz_types::data::CutoutColumns>,
+    },
     BackgroundColor {
         color: String,
     },

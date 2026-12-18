@@ -2406,3 +2406,98 @@ fn native_graphics_single_session_cell_size_scales_every_recipient() {
         );
     }
 }
+
+/// Each plugin's `ModeUpdate` carries only the part of the client's top-row cutout in its own
+/// first row, in its own columns: a pane below the top row gets none.
+#[test]
+fn plugins_receive_the_top_row_cutout_in_their_own_columns() {
+    use yinz_types::data::CutoutColumns;
+    let (mut screen, capture) = create_new_screen_with_theme_capture(Size { cols: 80, rows: 20 });
+    new_tab(&mut screen, 1, TabId::new(0));
+    let plugins = [77, 78, 79].map(crate::PluginId::new);
+    for plugin in plugins {
+        add_pane_to_tab(&mut screen, TabId::new(0), PaneId::Plugin(plugin), false);
+    }
+    let cutout = CutoutColumns { start: 30, end: 50 };
+    let expected: BTreeMap<_, _> = {
+        let tab = screen.get_active_tab(CLIENT_1).expect("TEST");
+        plugins
+            .iter()
+            .map(|plugin| {
+                let pane = tab.get_pane_with_id(PaneId::Plugin(*plugin)).expect("TEST");
+                let own = (pane.get_content_y() == 0)
+                    .then(|| cutout.within(pane.get_content_x(), pane.get_content_columns()))
+                    .flatten();
+                (*plugin, own)
+            })
+            .collect()
+    };
+    // The split layout must put a plugin in the top row and one below it.
+    assert!(expected.values().any(Option::is_some), "{expected:?}");
+    assert!(expected.values().any(Option::is_none), "{expected:?}");
+    let received = |capture: &ThemeCapture| -> BTreeMap<_, _> {
+        capture
+            .drain_plugin_updates()
+            .into_iter()
+            .filter_map(|(plugin, client, event)| match (plugin, client, event) {
+                (Some(plugin), Some(CLIENT_1), Event::ModeUpdate(mode_info)) => {
+                    Some((plugin, mode_info.top_cutout))
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    capture.drain_plugin_updates();
+
+    screen
+        .update_top_row_cutout(CLIENT_1, Some(cutout))
+        .expect("TEST");
+    assert_eq!(received(&capture), expected);
+    // An unchanged report sends nothing.
+    screen
+        .update_top_row_cutout(CLIENT_1, Some(cutout))
+        .expect("TEST");
+    assert!(received(&capture).is_empty());
+    // A mode change keeps the cutout, and a direct broadcast translates it the same way.
+    screen
+        .change_mode(InputMode::Locked, None, CLIENT_1)
+        .expect("TEST");
+    assert_eq!(received(&capture), expected);
+    let mode_info = screen.core.mode_info.get(&CLIENT_1).cloned().expect("TEST");
+    assert_eq!(mode_info.top_cutout, Some(cutout));
+    screen
+        .broadcast_mode_update(mode_info, Some(CLIENT_1))
+        .expect("TEST");
+    assert_eq!(received(&capture), expected);
+
+    screen.update_top_row_cutout(CLIENT_1, None).expect("TEST");
+    assert_eq!(
+        received(&capture),
+        plugins.iter().map(|plugin| (*plugin, None)).collect()
+    );
+
+    // A late report for a client that is not attached leaves no `ModeInfo` behind for a
+    // later client that reuses its id.
+    let departed = ClientId::new(42);
+    screen
+        .update_top_row_cutout(departed, Some(cutout))
+        .expect("TEST");
+    assert!(!screen.core.mode_info.contains_key(&departed));
+}
+
+#[test]
+fn cutout_columns_translate_into_a_pane_or_miss_it() {
+    use yinz_types::data::CutoutColumns;
+    let cutout = CutoutColumns { start: 30, end: 50 };
+    assert_eq!(cutout.within(0, 80), Some(cutout));
+    assert_eq!(
+        cutout.within(40, 40),
+        Some(CutoutColumns { start: 0, end: 10 })
+    );
+    assert_eq!(
+        cutout.within(20, 20),
+        Some(CutoutColumns { start: 10, end: 20 })
+    );
+    assert_eq!(cutout.within(0, 30), None);
+    assert_eq!(cutout.within(50, 30), None);
+}

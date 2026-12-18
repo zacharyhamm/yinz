@@ -1244,6 +1244,13 @@ impl Screen {
         };
         let mut mode = focus.mode_info.clone();
         mode.session_name = Some(self.core.session_name.clone());
+        // The cutout belongs to the destination's own window, which reports it once
+        // and again only when it changes: keep any report it already made.
+        mode.top_cutout = self
+            .core
+            .mode_info
+            .get(&destination)
+            .and_then(|mode_info| mode_info.top_cutout);
         self.core.mode_info.insert(destination, mode.clone());
         for tab in self.core.tabs.values_mut() {
             tab.change_mode_info(mode.clone(), destination);

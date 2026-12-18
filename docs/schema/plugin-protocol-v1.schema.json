@@ -11085,6 +11085,28 @@
         },
         "tab_groups": {
           "type": "boolean"
+        },
+        "top_cutout": {
+          "additionalProperties": false,
+          "properties": {
+            "end": {
+              "format": "uint",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "start": {
+              "format": "uint",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "start",
+            "end"
+          ],
+          "type": "object"
         }
       },
       "required": [

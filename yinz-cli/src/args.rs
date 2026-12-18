@@ -2591,7 +2591,8 @@ pub enum CliAction {
     /// cursor_trail, cursor_unfocused_hollow, smooth_scrolling, scroll_animation_duration,
     /// ligatures/font_ligatures, font_features, padding
     /// (padding, padding_top, padding_right, padding_bottom, padding_left), padding_balance,
-    /// padding_color, minimum_contrast, opacity, opacity_mode or blur requires --write or editing the saved
+    /// padding_color, notch_mode, notch_width, notch_height, minimum_contrast, opacity, opacity_mode
+    /// or blur requires --write or editing the saved
     /// configuration/drop-in for file reload. An unsupported unsaved change refuses the entire
     /// fragment, including sibling settings. Omissions and equivalent values remain valid
     /// runtime requests. Underline values are compared with the session's effective saved files.
@@ -2610,7 +2611,8 @@ pub enum CliAction {
         /// cursor_unfocused_hollow, smooth_scrolling, scroll_animation_duration,
         /// ligatures/font_ligatures, font_features, padding (padding,
         /// padding_top, padding_right, padding_bottom, padding_left), padding_balance,
-        /// padding_color, minimum_contrast, opacity, opacity_mode or blur changes. Writes the session's managed drop-in.
+        /// padding_color, notch_mode, notch_width, notch_height, minimum_contrast, opacity,
+        /// opacity_mode or blur changes. Writes the session's managed drop-in.
         /// Native windows apply the live change when file reload succeeds and the edited layer
         /// wins. Startup dimensions apply to new windows.
         #[clap(long)]

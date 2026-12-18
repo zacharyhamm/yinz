@@ -46,6 +46,16 @@ fn validate_unsaved_native_settings(
         &current.terminal,
         &requested.terminal,
     ));
+    // Native windows read the notch layout only from files, like padding.
+    if current.terminal.notch_mode_enabled() != requested.terminal.notch_mode_enabled() {
+        changed.push("notch_mode");
+    }
+    if current.terminal.notch_width != requested.terminal.notch_width {
+        changed.push("notch_width");
+    }
+    if current.terminal.notch_height != requested.terminal.notch_height {
+        changed.push("notch_height");
+    }
     // Effective values, so omission and an explicit 1 (off) are equivalent.
     if current.terminal.minimum_contrast_ratio() != requested.terminal.minimum_contrast_ratio() {
         changed.push("minimum_contrast");
@@ -1842,7 +1852,8 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         font_family, font_bold, font_italic, font_bold_italic, font_size, font_weight,
         font_ligatures, font_features, system_fonts, line_height, cell_width, baseline_offset,
         underline_offset, underline_thickness, padding, padding_top, padding_right,
-        padding_bottom, padding_left, padding_balance, padding_color, minimum_contrast, opacity,
+        padding_bottom, padding_left, padding_balance, padding_color, notch_mode, notch_width,
+        notch_height, minimum_contrast, opacity,
         opacity_mode, blur, startup_mode, initial_columns, initial_rows, cursor_style,
         macos_option_as_alt, cursor_blink, cursor_trail, cursor_unfocused_hollow,
         smooth_scrolling, scroll_animation_duration, open_links, middle_click_paste,

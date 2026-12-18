@@ -34,5 +34,6 @@ pub fn get_mode_info(
         nested_ascend_keys: vec![],
         session_ascended: None,
         nested_descend_keys: vec![],
+        top_cutout: None,
     }
 }

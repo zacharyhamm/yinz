@@ -34,9 +34,19 @@ const VERTICES_PER_QUAD: usize = 6;
 const SLOT_QUADS: usize = 4;
 const WHOLE_BUFFER_DIVISOR: usize = 2;
 
+/// Notch mode's top band: the first row is drawn at `origin` inside the band's
+/// `height`, and every other row is drawn with the frame's own origin below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Band {
+    pub origin: (i32, i32),
+    pub height: u32,
+    pub row_height: u32,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Frame<'a> {
     pub origin: (i32, i32),
+    pub band: Option<Band>,
     pub margins: &'a [crate::render::scene::Rect],
     pub layer: Option<&'a crate::render::scroll_animation::ScrollLayer>,
     pub trail: Option<&'a crate::render::cursor_trail::TrailMesh>,
@@ -278,6 +288,54 @@ impl Renderer {
                     origin,
                 );
             }
+            match frame.band {
+                Some(band) => {
+                    let target_height = target.1 as i32;
+                    let row_top = band.origin.1.clamp(0, target_height);
+                    let row_bottom =
+                        (band.origin.1 + band.row_height as i32).clamp(row_top, target_height);
+                    let band_bottom = (band.height as i32).clamp(0, target_height);
+                    self.gl.enable(glow::SCISSOR_TEST);
+                    // GL scissor boxes count rows from the bottom of the target.
+                    self.gl.scissor(
+                        0,
+                        target_height - row_bottom,
+                        target.0 as i32,
+                        row_bottom - row_top,
+                    );
+                    let band_origin = (band.origin.0 as f32, band.origin.1 as f32);
+                    self.draw_grid(layer, frame.trail, &atlases, viewport, band_origin);
+                    self.gl
+                        .scissor(0, 0, target.0 as i32, target_height - band_bottom);
+                    self.draw_grid(layer, frame.trail, &atlases, viewport, origin);
+                    self.gl.disable(glow::SCISSOR_TEST);
+                },
+                None => self.draw_grid(layer, frame.trail, &atlases, viewport, origin),
+            }
+            if let Some(splash) = frame.splash {
+                self.draw_overlay(splash, &atlases, viewport, origin);
+            }
+            if let Some(opacity) = transparency.fade() {
+                self.fade_everything(opacity, viewport);
+            }
+            if let Some(notice) = frame.notice {
+                self.draw_overlay(notice, &atlases, viewport, origin);
+            }
+            self.gl.bind_vertex_array(None);
+        }
+    }
+
+    /// Draws the grid's rows, the scroll layer, images and the cursor trail with
+    /// the grid at `origin`.
+    unsafe fn draw_grid(
+        &mut self,
+        layer: Option<&crate::render::scroll_animation::ScrollLayer>,
+        trail: Option<&crate::render::cursor_trail::TrailMesh>,
+        atlases: &Atlases<'_>,
+        viewport: (f32, f32),
+        origin: (f32, f32),
+    ) {
+        unsafe {
             self.gl.active_texture(glow::TEXTURE0);
             self.draw_images(viewport, origin, ImageDepth::BelowBackground);
             if let Some(layer) = layer {
@@ -306,7 +364,7 @@ impl Renderer {
             if let Some(layer) = layer {
                 self.draw_layer_images(&layer.images, viewport, origin, ImageDepth::BelowText);
             }
-            if let Some(trail) = frame.trail.filter(|trail| !trail.is_empty()) {
+            if let Some(trail) = trail.filter(|trail| !trail.is_empty()) {
                 self.layer_vertices.clear();
                 push_trail_vertices(&mut self.layer_vertices, trail);
                 draw_pass(
@@ -352,16 +410,6 @@ impl Renderer {
             if let Some(layer) = layer {
                 self.draw_layer_images(&layer.images, viewport, origin, ImageDepth::AboveText);
             }
-            if let Some(splash) = frame.splash {
-                self.draw_overlay(splash, &atlases, viewport, origin);
-            }
-            if let Some(opacity) = transparency.fade() {
-                self.fade_everything(opacity, viewport);
-            }
-            if let Some(notice) = frame.notice {
-                self.draw_overlay(notice, &atlases, viewport, origin);
-            }
-            self.gl.bind_vertex_array(None);
         }
     }
 

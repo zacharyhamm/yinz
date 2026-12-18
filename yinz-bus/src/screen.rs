@@ -455,6 +455,8 @@ pub enum ScreenInstruction {
     RequestRepaint(ClientId),
     RecomputeTabSize(ClientId, Size),
     TerminalPixelDimensions(ClientId, PixelDimensions),
+    /// The first-row columns the client's display cutout hides, if any.
+    TopRowCutout(ClientId, Option<yinz_types::data::CutoutColumns>),
     TerminalBackgroundColor(ClientId, String),
     TerminalForegroundColor(ClientId, String),
     TerminalColorRegisters(ClientId, Vec<(usize, String)>),

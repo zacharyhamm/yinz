@@ -1507,3 +1507,48 @@ fn smooth_scrolling_and_scroll_animation_duration_validate_roundtrip_and_overlay
         );
     }
 }
+
+#[test]
+fn notch_settings_parse_validate_merge_and_roundtrip() {
+    let config = Config::from_kdl(
+        "terminal { notch_mode true; notch_width 210.5; notch_height 32; }",
+        None,
+    )
+    .unwrap();
+    assert!(config.terminal.notch_mode_enabled());
+    assert_eq!(config.terminal.notch_width, Some(210.5));
+    assert_eq!(config.terminal.notch_height, Some(32.0));
+    let text = config.to_string(false).unwrap();
+    for key in ["notch_mode true", "notch_width 210.5", "notch_height 32"] {
+        assert!(text.contains(key), "{key} missing from {text}");
+    }
+    assert_eq!(
+        Config::from_kdl(&text, None).unwrap().terminal,
+        config.terminal
+    );
+
+    // Unset is off; a later layer can turn it off while keeping the dimensions.
+    assert!(!Config::from_kdl("terminal { padding 1; }", None)
+        .unwrap()
+        .terminal
+        .notch_mode_enabled());
+    let merged = Config::from_kdl("terminal { notch_mode false; }", Some(config)).unwrap();
+    assert!(!merged.terminal.notch_mode_enabled());
+    assert_eq!(merged.terminal.notch_width, Some(210.5));
+
+    for invalid in [
+        "notch_mode 1",
+        "notch_mode \"true\"",
+        "notch_width -1",
+        "notch_width 1025",
+        "notch_height \"40\"",
+        "notch_height 40 41",
+    ] {
+        let error = Config::from_kdl(&format!("terminal {{ {invalid}; }}"), None).unwrap_err();
+        let name = invalid.split_whitespace().next().unwrap();
+        assert!(
+            error.to_string().contains(name) || format!("{error:?}").contains(name),
+            "{invalid}: {error:?}"
+        );
+    }
+}
