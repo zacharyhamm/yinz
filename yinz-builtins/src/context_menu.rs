@@ -65,10 +65,10 @@ impl Plugin for ContextMenu {
             },
             _ => None,
         };
-        if let Some(command) = command {
-            if let Err(error) = host.command(command) {
-                host.log(&error.to_string());
-            }
+        if let Some(command) = command
+            && let Err(error) = host.command(command)
+        {
+            host.log(&error.to_string());
         }
         false
     }
