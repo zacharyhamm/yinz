@@ -48,14 +48,20 @@ impl Plugin for ContextMenu {
             Event::RunCommandResult(code, _, _, context) => context
                 .get("probe")
                 .and_then(|executable| self.opener.probe_result(executable, code)),
-            Event::ContextMenuItemSelected { item_context, .. }
-                if item_context
-                    .get("action")
-                    .is_some_and(|action| action == "open_link") =>
-            {
-                item_context
-                    .get("url")
-                    .and_then(|url| self.opener.open(url.clone()))
+            Event::ContextMenuItemSelected {
+                item_context,
+                context,
+                ..
+            } if host.actor().id != 0 && host.actor().id == context.client_id.get() => {
+                match item_context.get("action").map(String::as_str) {
+                    Some("open_link") => item_context
+                        .get("url")
+                        .and_then(|url| self.opener.open(url.clone())),
+                    Some(action @ ("duplicate_agent" | "fork_agent")) => {
+                        agent_selected(*context, action, host)
+                    },
+                    _ => None,
+                }
             },
             _ => None,
         };
@@ -66,6 +72,68 @@ impl Plugin for ContextMenu {
         }
         false
     }
+}
+
+fn agent_selected(
+    context: ContextMenuContext,
+    action: &str,
+    host: &mut Host<'_>,
+) -> Option<PluginCommand> {
+    use yinz_plugin_sdk::types::{
+        input::{
+            actions::Action,
+            layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias},
+        },
+        pane_id::PaneId,
+    };
+    let reference = context.pane_ref?;
+    let PaneId::Terminal(id) = context.pane_id else {
+        return None;
+    };
+    match host.command(PluginCommand::GetPaneInfo(context.pane_id)) {
+        Ok(TypedReply::PaneInfo(Some(pane))) if pane.process.agent.is_some() => {},
+        Err(error) => {
+            host.log(&error.to_string());
+            return None;
+        },
+        _ => return None,
+    }
+    let configuration = BTreeMap::from([
+        ("caller_terminal_pane_id".into(), id.to_string()),
+        ("caller_terminal_pane_ref".into(), reference.to_string()),
+        (
+            if action == "fork_agent" {
+                "fork_focused"
+            } else {
+                "duplicate_focused"
+            }
+            .into(),
+            "true".into(),
+        ),
+        ("overlay".into(), "true".into()),
+        ("modal".into(), "true".into()),
+    ]);
+    Some(PluginCommand::RunAction(
+        Action::LaunchPlugin {
+            plugin: RunPluginOrAlias::RunPlugin(
+                RunPlugin {
+                    location: RunPluginLocation::Yinz(
+                        yinz_plugin_sdk::types::data::PluginTag::new("new-agent"),
+                    ),
+                    ..Default::default()
+                }
+                .with_configuration(configuration),
+            ),
+            should_float: true,
+            should_open_in_place: false,
+            close_replaced_pane: false,
+            skip_cache: false,
+            cwd: None,
+            no_focus: false,
+            tab_id: None,
+        },
+        BTreeMap::new(),
+    ))
 }
 
 fn menu_requested(context: ContextMenuContext, host: &mut Host<'_>) -> PluginCommand {

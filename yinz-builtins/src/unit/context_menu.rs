@@ -117,3 +117,30 @@ fn context_menu_request_preserves_configured_copy() {
     .unwrap();
     menu.verify().unwrap();
 }
+
+#[test]
+fn context_menu_selection_rejects_foreign_actor() {
+    use yinz_plugin_sdk::{
+        testing::{parent, Harness},
+        Actor,
+    };
+    let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
+    for id in [0, 2] {
+        menu.update(
+            Actor {
+                id,
+                generation: None,
+            },
+            Event::ContextMenuItemSelected {
+                label: "Duplicate agent".into(),
+                item_context: BTreeMap::from([("action".into(), "duplicate_agent".into())]),
+                context: Box::new(ContextMenuContext {
+                    client_id: yinz_plugin_sdk::types::internal_ids::ClientId::new(1),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+    }
+    menu.verify().unwrap();
+}
