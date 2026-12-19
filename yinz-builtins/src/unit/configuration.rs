@@ -2020,6 +2020,111 @@ fn a_long_question_keeps_its_context_in_a_small_pane() {
 }
 
 #[test]
+fn a_short_question_says_what_was_found_in_the_rows_left_over() {
+    let frames = |info: ModeInfo, expected: &[(usize, &[&str])]| {
+        let mut pane = Pane::edit(info);
+        pane.presses(&["Down", "SPACE"]);
+        pane.sizes();
+        for (columns, lines) in expected {
+            let frame = pane.rows(lines.len(), *columns);
+            let shown: Vec<_> = frame.iter().map(|line| line.trim_end()).collect();
+            assert_eq!(&shown, lines, "{columns}x{}", lines.len());
+        }
+    };
+    // The sentence is whole if it fits. It gives way to the choice and what is left out.
+    frames(
+        customized(),
+        &[
+            (
+                38,
+                &[
+                    "Confirm the primary leader",
+                    "One primary leader was found: Ctrl g.",
+                    "Its shortcuts differ from the presets,",
+                    "so check what it manages.",
+                    "1. Ctrl g",
+                    "  Manages 128 shortcuts.",
+                    "  Left out:",
+                    "    Ctrl q: not bound (15 modes)",
+                    "↑↓ choose · Enter confirm · Esc back",
+                ],
+            ),
+            (
+                38,
+                &[
+                    "Confirm primary leader: 1 of 1",
+                    "One primary leader was found: Ctrl g.",
+                    "Its shortcuts differ from the…",
+                    "1. Ctrl g",
+                    "  Manages 128 shortcuts.",
+                    "  Left out:",
+                    "    Ctrl q: not bound (15 modes)",
+                    "↑↓ choose · Enter confirm · Esc back",
+                ],
+            ),
+            (
+                60,
+                &[
+                    "Confirm primary leader: 1 of 1",
+                    "One primary leader was found: Ctrl g. Its shortcuts differ…",
+                    "1. Ctrl g",
+                    "  Manages 128 shortcuts.",
+                    "  Left out:",
+                    "    Ctrl q: not bound (15 modes)",
+                    "↑↓ choose · Enter confirm, nothing is applied yet · Esc back",
+                ],
+            ),
+            (
+                38,
+                &[
+                    "Confirm primary leader: 1 of 1",
+                    "1. Ctrl g",
+                    "  Manages 128 shortcuts.",
+                    "  Left out:",
+                    "    Ctrl q: not bound (15 modes)",
+                    "↑↓ choose · Enter confirm · Esc back",
+                ],
+            ),
+        ],
+    );
+    let mut info = customized();
+    let other = Some(vec![KeyAction::NoOp]);
+    bind(&mut info, InputMode::Normal, key("Ctrl p"), other);
+    frames(
+        info,
+        &[
+            (
+                38,
+                &[
+                    "Confirm primary leader: 1 of 1",
+                    "One primary leader was found: Ctrl g.…",
+                    "1. Ctrl g",
+                    "  Manages 127 shortcuts.",
+                    "  Left out:",
+                    "    Ctrl p: runs another action (1",
+                    "mode)",
+                    "    Ctrl q: not bound (15 modes)",
+                    "↑↓ choose · Enter confirm · Esc back",
+                ],
+            ),
+            (
+                38,
+                &[
+                    "Confirm primary leader: 1 of 1",
+                    "1. Ctrl g",
+                    "  Manages 127 shortcuts.",
+                    "  Left out:",
+                    "    Ctrl p: runs another action (1",
+                    "mode)",
+                    "    Ctrl q: not bound (15 modes)",
+                    "↑↓ choose · Enter confirm · Esc back",
+                ],
+            ),
+        ],
+    );
+}
+
+#[test]
 fn the_question_follows_the_keymap_while_it_is_open() {
     let mut pane = Pane::edit(customized());
     pane.presses(&["Down", "SPACE"]);

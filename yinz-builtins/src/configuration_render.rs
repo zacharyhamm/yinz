@@ -861,7 +861,8 @@ pub(crate) fn confirmation(
         .iter()
         .filter_map(|choice| choice.leader.as_ref().map(ToString::to_string))
         .collect();
-    page.wrapped(&found(view.name, &leaders), form, |line| line);
+    let found = found(view.name, &leaders);
+    page.wrapped(&found, form, |line| line);
     page.gap(gaps);
     let introduction = page.lines.len();
     for (index, choice) in view.choices.iter().enumerate() {
@@ -891,10 +892,17 @@ pub(crate) fn confirmation(
         } else {
             vec![]
         };
+        // Rows that the choices leave free say why this is asked.
+        let free = budget.saturating_sub(1 + others.len() + page.lines.len());
+        let pinned = shortened(&found, form, free)
+            .into_iter()
+            .map(Text::new)
+            .chain(others)
+            .collect();
         page.draw_below(
             &mut canvas,
             |hidden| short_heading(view, hidden, form),
-            others,
+            pinned,
             view.offset,
             form,
         )
@@ -924,6 +932,30 @@ fn choice_title(index: usize, choice: &Choice, name: &str) -> String {
         .as_ref()
         .map_or_else(|| format!("No {name}"), ToString::to_string);
     format!("{}. {title}", index + 1)
+}
+
+/// `text` in at most `rows` lines. An ellipsis after a whole word marks where it was cut.
+fn shortened(text: &str, columns: usize, rows: usize) -> Vec<String> {
+    let mut lines = wrap(text, columns);
+    if lines.len() <= rows {
+        return lines;
+    }
+    lines.truncate(rows);
+    if let Some(line) = lines.last_mut() {
+        while width(line) >= columns {
+            // A word that fills the line has to be split.
+            let end = line.rfind(' ');
+            *line = end.map_or_else(
+                || take_columns(line, columns.saturating_sub(1)),
+                |end| line[..end].to_owned(),
+            );
+            if end.is_none() {
+                break;
+            }
+        }
+        line.push('…');
+    }
+    lines
 }
 
 /// What is asked, which choice is selected and where the page goes on, in one line.
