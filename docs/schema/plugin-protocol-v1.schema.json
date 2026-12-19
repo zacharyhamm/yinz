@@ -14853,6 +14853,12 @@
         },
         "kitty_graphics": {
           "type": "boolean"
+        },
+        "kitty_keyboard": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [

@@ -2093,6 +2093,10 @@ fn attachment_reports(client: ClientId) -> Vec<ScreenInstruction> {
             client_id: client,
             supported: true,
         },
+        I::SetKeyboardCapability {
+            client_id: client,
+            kitty: true,
+        },
         I::SetSixelSupport {
             client_id: client,
             supported: true,

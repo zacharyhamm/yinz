@@ -281,6 +281,7 @@ fn paused_session() -> (SessionMetaData, PausedThreads) {
         locked_escapes: HashMap::new(),
         command_palette_restore_modes: HashMap::new(),
         pending_mouse_updates: Vec::new(),
+        keyboards: HashMap::new(),
         screen_thread: None,
         pty_thread: None,
         plugin_thread: None,
@@ -794,6 +795,7 @@ fn kitty_probe_routing_preserves_client_lifecycle_order() {
             },
             ClientToServerMsg::KittyGraphicsSupport { supported: false },
             ClientToServerMsg::KittyGraphicsSupport { supported: true },
+            ClientToServerMsg::KittyKeyboardSupport { supported: true },
             ClientToServerMsg::ClientExited,
         ] {
             sender.send_client_msg(message).unwrap();
@@ -831,6 +833,10 @@ fn kitty_probe_routing_preserves_client_lifecycle_order() {
                         supported: false
                     },
                     ServerInstruction::KittyGraphicsSupport {
+                        client_id: CLIENT_1,
+                        supported: true
+                    },
+                    ServerInstruction::KittyKeyboardSupport {
                         client_id: CLIENT_1,
                         supported: true
                     },

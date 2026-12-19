@@ -30,6 +30,8 @@ pub enum HostReply {
     /// terminal's color-palette theme mode (CSI 2031).
     HostTerminalThemeChanged(HostTerminalThemeMode),
     KittyGraphicsSupport(bool),
+    /// Whether the keyboard flags this client pushed took effect.
+    KittyKeyboardSupport(bool),
     SixelSupport(bool),
 }
 
@@ -72,7 +74,7 @@ impl HostReply {
     ///
     /// Recognised final bytes: `t` (pixel-dims reply, `CSI 4/6 ; H ; W t`),
     /// `y` (DECRPM reply to `CSI ?2026$p` — sync-output support
-    /// advertisement).
+    /// advertisement), `u` (reply to `CSI ? u`, with the keyboard flags in effect).
     pub fn from_csi_report(raw: &[u8]) -> Option<HostReply> {
         let s = std::str::from_utf8(raw).ok()?;
         lazy_static! {
@@ -84,6 +86,12 @@ impl HostReply {
             // to CSI ?996n, or unsolicited host-theme notification when
             // CSI ?2031h is enabled.
             static ref THEME_RE: Regex = Regex::new(r"^\u{1b}\[\?997;([12])n$").unwrap();
+        }
+        if let Some(flags) = s.strip_prefix("\u{1b}[?").and_then(|s| s.strip_suffix('u')) {
+            // Bit 1 is "disambiguate escape codes", which the client always asks for. A terminal
+            // that knows the query but refused the flag answers without it.
+            let flags: u32 = flags.parse().ok()?;
+            return Some(HostReply::KittyKeyboardSupport(flags & 1 != 0));
         }
         if let Some(caps) = PIX_RE.captures(s) {
             let which: usize = caps[1].parse().ok()?;

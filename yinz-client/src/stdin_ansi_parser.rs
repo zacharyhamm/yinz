@@ -936,7 +936,7 @@ impl StdinAnsiParser {
         // other bytes pass through unchanged. The walk is stateful so
         // an OSC/CSI sequence split across `feed()` calls is buffered
         // rather than leaking into residue.
-        let (stripped, overflowed) = self.strip_replies(&sanitized);
+        let (stripped, overflowed) = self.strip_replies(&sanitized, &mut out.replies);
         residue.extend(stripped);
         if overflowed {
             // The decoder also buffers unfinished replies. Abandon both copies together.
@@ -1378,7 +1378,9 @@ impl StdinAnsiParser {
     /// next call's input — so the corresponding bytes never reach
     /// residue (and never appear as spurious keypresses) while waiting
     /// for the rest of the sequence.
-    fn strip_replies(&mut self, bytes: &[u8]) -> (Vec<u8>, bool) {
+    ///
+    /// The decoder drops `CSI ? flags u` as an unsupported sequence, so this walk reports it.
+    fn strip_replies(&mut self, bytes: &[u8], replies: &mut Vec<HostReply>) -> (Vec<u8>, bool) {
         // Prepend any pending partial. At most one of (partial_osc,
         // partial_csi) is non-empty at any time — the previous walk
         // either completed all sequences or stopped at exactly one
@@ -1460,6 +1462,9 @@ impl StdinAnsiParser {
             if rest.len() >= 2 && rest[0] == 0x1b && rest[1] == b'[' {
                 match csi_status(rest) {
                     SeqStatus::Complete(len) => {
+                        if rest[len - 1] == b'u' {
+                            replies.extend(HostReply::from_csi_report(&rest[..len]));
+                        }
                         i += len;
                         continue;
                     },

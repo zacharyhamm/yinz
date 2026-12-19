@@ -3859,7 +3859,7 @@ impl ThemeHue {
 pub struct ClientToServerMsg {
     #[prost(bytes="vec", optional, tag="46")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="client_to_server_msg::Message", tags="49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 25, 27, 29, 30, 31")]
+    #[prost(oneof="client_to_server_msg::Message", tags="49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
     pub message: ::core::option::Option<client_to_server_msg::Message>,
 }
 /// Nested message and enum types in `ClientToServerMsg`.
@@ -3945,6 +3945,8 @@ pub mod client_to_server_msg {
         SubscribeToEvents(super::SubscribeToEventsMsg),
         #[prost(message, tag="24")]
         SixelSupport(super::SixelSupportMsg),
+        #[prost(message, tag="50")]
+        KittyKeyboardSupport(super::KittyKeyboardSupportMsg),
         #[prost(message, tag="25")]
         RequestSessionList(super::RequestSessionListMsg),
         #[prost(message, tag="27")]
@@ -4129,6 +4131,12 @@ pub struct NestedSessionFrameFromHostMsg {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct KittyGraphicsSupportMsg {
+    #[prost(bool, tag="1")]
+    pub supported: bool,
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KittyKeyboardSupportMsg {
     #[prost(bool, tag="1")]
     pub supported: bool,
 }

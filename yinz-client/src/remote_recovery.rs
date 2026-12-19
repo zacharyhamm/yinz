@@ -142,6 +142,7 @@ impl RecoveryControl {
                 | ClientToServerMsg::HostTerminalThemeChanged { .. }
                 | ClientToServerMsg::HostTerminalFocusChanged { .. }
                 | ClientToServerMsg::KittyGraphicsSupport { .. }
+                | ClientToServerMsg::KittyKeyboardSupport { .. }
                 | ClientToServerMsg::SixelSupport { .. }
                 | ClientToServerMsg::SynchronizedOutputSupport { .. }
         ) {

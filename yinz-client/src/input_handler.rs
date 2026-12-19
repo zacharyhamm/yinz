@@ -487,6 +487,10 @@ impl InputHandler {
                 self.os_input
                     .send_to_server(ClientToServerMsg::KittyGraphicsSupport { supported });
             },
+            AnsiStdinInstruction::KittyKeyboardSupport(supported) => {
+                self.os_input
+                    .send_to_server(ClientToServerMsg::KittyKeyboardSupport { supported });
+            },
             AnsiStdinInstruction::SixelSupport(supported) => {
                 self.os_input
                     .send_to_server(ClientToServerMsg::SixelSupport { supported });

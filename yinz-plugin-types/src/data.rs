@@ -2213,6 +2213,11 @@ pub struct PluginCapabilities {
     /// not known at startup: it is learned from the client's probe reply and pushed out in a later
     /// `ModeUpdate`, so it starts `false` and turns on.
     pub kitty_graphics: bool,
+    /// Whether this client can send exact Kitty keyboard chords, such as Ctrl Shift letters.
+    /// `None` until its terminal answers, and for hosts that predate this field: treat it as a
+    /// legacy keyboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kitty_keyboard: Option<bool>,
 }
 
 impl Default for PluginCapabilities {
@@ -2220,6 +2225,7 @@ impl Default for PluginCapabilities {
         PluginCapabilities {
             arrow_fonts: true,
             kitty_graphics: false,
+            kitty_keyboard: None,
         }
     }
 }

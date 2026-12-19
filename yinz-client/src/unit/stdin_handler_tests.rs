@@ -537,10 +537,10 @@ fn pixel_size_query_probes_text_area_and_character_cell() {
 
 #[test]
 fn startup_query_has_no_palette_register_loop() {
-    let query = build_startup_query_string(true);
+    let query = build_startup_query_string(true, true);
     assert_eq!(
             query,
-            "\u{1b}[14t\u{1b}[16t\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p\u{1b}_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\u{1b}\u{5c}\u{1b}[c"
+            "\u{1b}[14t\u{1b}[16t\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p\u{1b}[?u\u{1b}_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\u{1b}\u{5c}\u{1b}[c"
         );
     assert!(
         !query.contains("\u{1b}]4;"),
@@ -551,7 +551,7 @@ fn startup_query_has_no_palette_register_loop() {
 
 #[test]
 fn startup_query_contains_kitty_probe_before_barrier() {
-    let query = build_startup_query_string(true);
+    let query = build_startup_query_string(true, true);
     assert!(query.contains("\u{1b}_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\u{1b}\u{5c}"));
     let probe_pos = query.find("\u{1b}_Ga=q,i=31,").unwrap();
     let barrier_pos = query.find("\u{1b}[c").unwrap();
@@ -560,8 +560,19 @@ fn startup_query_contains_kitty_probe_before_barrier() {
 
 #[test]
 fn startup_query_omits_kitty_probe_when_the_protocol_is_disabled() {
-    let query = build_startup_query_string(false);
+    let query = build_startup_query_string(false, true);
     assert!(!query.contains("\u{1b}_G"));
     assert!(query.ends_with("\u{1b}[c"));
     assert!(query.starts_with("\u{1b}[14t\u{1b}[16t"));
+}
+
+#[test]
+fn startup_query_asks_for_the_keyboard_flags_before_the_barrier_only_when_enabled() {
+    for graphics in [false, true] {
+        let query = build_startup_query_string(graphics, true);
+        assert_eq!(query.matches("\u{1b}[?u").count(), 1);
+        assert!(query.find("\u{1b}[?u").unwrap() < query.find("\u{1b}[c").unwrap());
+        let disabled = build_startup_query_string(graphics, false);
+        assert_eq!(disabled, query.replace("\u{1b}[?u", ""));
+    }
 }

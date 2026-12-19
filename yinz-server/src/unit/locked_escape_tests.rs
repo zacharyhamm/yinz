@@ -22,6 +22,7 @@ fn key(value: &str) -> KeyWithModifier {
 
 fn session() -> SessionMetaData {
     SessionMetaData {
+        keyboards: HashMap::new(),
         shutdown: Default::default(),
         senders: ThreadSenders {
             context: Some(crate::test_context()),

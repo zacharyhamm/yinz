@@ -2577,3 +2577,50 @@ fn cutout_columns_translate_into_a_pane_or_miss_it() {
     assert_eq!(cutout.within(0, 30), None);
     assert_eq!(cutout.within(50, 30), None);
 }
+
+#[test]
+fn keyboard_capability_reaches_only_its_clients_plugins_and_leaves_with_the_client() {
+    let (mut screen, capture) = create_new_screen_with_theme_capture(Size { cols: 80, rows: 20 });
+    let other = ClientId::new(2);
+    // Before the first layout, like the graphics answer.
+    screen.set_keyboard_capability(CLIENT_1, true);
+    new_tab(&mut screen, 1, TabId::new(0));
+    screen.add_client(other).expect("TEST");
+    add_pane_to_tab(&mut screen, TabId::new(0), PaneId::Plugin(PLUGIN_77), false);
+    let modes = |capture: &ThemeCapture| -> BTreeMap<ClientId, Option<bool>> {
+        capture
+            .drain_plugin_updates()
+            .into_iter()
+            .filter_map(|update| match update {
+                (Some(PLUGIN_77), Some(client), Event::ModeUpdate(mode)) => {
+                    Some((client, mode.capabilities.kitty_keyboard))
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    capture.drain_plugin_updates();
+    screen
+        .get_active_tab_mut(CLIENT_1)
+        .expect("TEST")
+        .update_input_modes()
+        .expect("TEST");
+    assert_eq!(
+        modes(&capture),
+        BTreeMap::from([(CLIENT_1, Some(true)), (other, None)])
+    );
+    screen.set_keyboard_capability(other, false);
+    assert_eq!(
+        modes(&capture),
+        BTreeMap::from([(CLIENT_1, Some(true)), (other, Some(false))])
+    );
+    // The screen stores the server's decision and does not derive it from the render profile.
+    screen.legacy_render_support(CLIENT_1, true);
+    screen.legacy_render_support(CLIENT_1, false);
+    let capabilities = screen.core.mode_info[&CLIENT_1].capabilities;
+    assert_eq!(capabilities.kitty_keyboard, Some(true));
+
+    screen.remove_client(other).expect("TEST");
+    screen.set_keyboard_capability(other, true);
+    assert!(!screen.core.mode_info.contains_key(&other));
+}

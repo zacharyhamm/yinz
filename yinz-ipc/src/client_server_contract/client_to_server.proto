@@ -46,6 +46,7 @@ message ClientToServerMsg {
     KittyGraphicsSupportMsg kitty_graphics_support = 23;
     SubscribeToEventsMsg subscribe_to_events = 28;
     SixelSupportMsg sixel_support = 24;
+    KittyKeyboardSupportMsg kitty_keyboard_support = 50;
     RequestSessionListMsg request_session_list = 25;
     HostTerminalFocusChangedMsg host_terminal_focus_changed = 27;
     AgentReportMsg agent_report = 29;
@@ -171,6 +172,10 @@ message NestedSessionFrameFromHostMsg {
 }
 
 message KittyGraphicsSupportMsg {
+  bool supported = 1;
+}
+
+message KittyKeyboardSupportMsg {
   bool supported = 1;
 }
 

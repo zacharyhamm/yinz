@@ -46,6 +46,7 @@ use {
     crate::client_server_contract::client_server_contract::KillSessionProgressMsg,
     crate::client_server_contract::client_server_contract::KillSessionWithCompletionMsg,
     crate::client_server_contract::client_server_contract::KittyGraphicsSupportMsg,
+    crate::client_server_contract::client_server_contract::KittyKeyboardSupportMsg,
     crate::client_server_contract::client_server_contract::LayoutMetadata as ProtoLayoutMetadata,
     crate::client_server_contract::client_server_contract::LogErrorMsg,
     crate::client_server_contract::client_server_contract::LogMsg,
@@ -322,6 +323,11 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
             },
             ClientToServerMsg::StructuredRenderSupport { supported } => client_to_server_msg::Message::StructuredRenderSupport(crate::client_server_contract::client_server_contract::StructuredRenderSupportMsg { supported }),
             ClientToServerMsg::RenderFrameAck { seq } => client_to_server_msg::Message::RenderFrameAck(crate::client_server_contract::client_server_contract::RenderFrameAckMsg { seq }),
+            ClientToServerMsg::KittyKeyboardSupport { supported } => {
+                client_to_server_msg::Message::KittyKeyboardSupport(KittyKeyboardSupportMsg {
+                    supported,
+                })
+            },
             ClientToServerMsg::SixelSupport { supported } => {
                 client_to_server_msg::Message::SixelSupport(SixelSupportMsg { supported })
             },
@@ -624,6 +630,11 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
             },
             Some(client_to_server_msg::Message::RenderFrameAck(msg)) => {
                 Ok(ClientToServerMsg::RenderFrameAck { seq: msg.seq })
+            },
+            Some(client_to_server_msg::Message::KittyKeyboardSupport(msg)) => {
+                Ok(ClientToServerMsg::KittyKeyboardSupport {
+                    supported: msg.supported,
+                })
             },
             Some(client_to_server_msg::Message::SixelSupport(msg)) => {
                 Ok(ClientToServerMsg::SixelSupport {

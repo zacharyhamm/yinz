@@ -275,6 +275,56 @@ impl KeyWithModifier {
     pub fn is_key_with_super_modifier(&self, key: BareKey) -> bool {
         self.bare_key == key && self.key_modifiers.contains(&KeyModifier::Super)
     }
+    /// Whether a terminal without the Kitty keyboard protocol can deliver this chord while it is
+    /// bound in the current mode.
+    ///
+    /// A chord passes when its legacy bytes decode back to exactly that chord. The codec lives in
+    /// `yinz-key-codec`, whose `legacy_terminal_delivery_matches_the_codec` test keeps the two in
+    /// step in both directions. These are excluded:
+    /// - Ctrl m, Ctrl i and Ctrl [ arrive as Enter, Tab and Esc, and Super has no legacy encoding.
+    /// - Ctrl with Shift. Control bytes have no Shift. Arrows, Home, End and F1 to F24 do encode
+    ///   it, but many terminals keep those chords or send something else. This is the only place
+    ///   where the rule is stricter than the codec.
+    pub fn legacy_terminal_can_send(&self) -> bool {
+        let has = |modifier| self.key_modifiers.contains(&modifier);
+        let (ctrl, alt) = (has(KeyModifier::Ctrl), has(KeyModifier::Alt));
+        let uppercase = matches!(self.bare_key, BareKey::Char(c) if c.is_ascii_uppercase());
+        let shift = has(KeyModifier::Shift) || uppercase;
+        if has(KeyModifier::Super) || (ctrl && shift) {
+            return false;
+        }
+        match self.bare_key {
+            BareKey::Char(c) if ctrl => match c {
+                'i' | 'm' => false,
+                // A bare line feed resolves to a bound Ctrl j. With Alt it is Alt Enter.
+                'j' => !alt,
+                ' ' | 'a'..='z' => true,
+                _ => false,
+            },
+            BareKey::Char(c) if shift => c.is_ascii_alphabetic(),
+            // U+001C to U+001F pass: a legacy Ctrl \ and its neighbors arrive as those.
+            BareKey::Char(c) => !matches!(c, '\0'..='\u{1b}' | '\u{7f}'),
+            BareKey::Left
+            | BareKey::Down
+            | BareKey::Up
+            | BareKey::Right
+            | BareKey::Home
+            | BareKey::End
+            | BareKey::F(1..=24) => true,
+            BareKey::Tab => !ctrl,
+            BareKey::Esc | BareKey::Enter | BareKey::Backspace => !ctrl && !shift,
+            BareKey::PageUp | BareKey::PageDown | BareKey::Insert | BareKey::Delete => {
+                !ctrl && !shift && !alt
+            },
+            BareKey::F(_)
+            | BareKey::CapsLock
+            | BareKey::ScrollLock
+            | BareKey::NumLock
+            | BareKey::PrintScreen
+            | BareKey::Pause
+            | BareKey::Menu => false,
+        }
+    }
     pub fn is_cancel_key(&self) -> bool {
         // self.bare_key == BareKey::Esc || self.is_key_with_ctrl_modifier(BareKey::Char('c'))
         self.bare_key == BareKey::Esc

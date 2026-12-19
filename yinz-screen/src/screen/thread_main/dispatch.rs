@@ -1079,6 +1079,9 @@ pub(super) fn dispatch(
             screen.update_kitty_graphics_support(client_id, supported);
             screen.render()?;
         },
+        ScreenInstruction::SetKeyboardCapability { client_id, kitty } => {
+            screen.set_keyboard_capability(client_id, kitty);
+        },
         ScreenInstruction::SetStructuredRenderSupport {
             client_id,
             supported,

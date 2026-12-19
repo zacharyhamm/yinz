@@ -212,6 +212,7 @@ fn reconfiguration_session(senders: ThreadSenders) -> SessionMetaData {
         locked_escapes: HashMap::new(),
         command_palette_restore_modes: HashMap::new(),
         pending_mouse_updates: Vec::new(),
+        keyboards: HashMap::new(),
         screen_thread: None,
         pty_thread: None,
         plugin_thread: None,
@@ -221,6 +222,130 @@ fn reconfiguration_session(senders: ThreadSenders) -> SessionMetaData {
         config_file_path: None,
         config_dir: Some(PathBuf::from("/yinz-config")),
     }
+}
+
+/// A session with `CLIENT` attached, whose screen channel can be read.
+fn keyboard_session() -> (
+    SessionMetaData,
+    channels::Receiver<(ScreenInstruction, yinz_types::diagnostics::ErrorContext)>,
+) {
+    let (to_screen, screen) = channels::unbounded();
+    let mut session = reconfiguration_session(
+        ThreadSenders {
+            context: Some(crate::test_context()),
+            to_screen: Some(SenderWithContext::new(to_screen)),
+            ..Default::default()
+        }
+        .or_sink(),
+    );
+    session
+        .session_configuration
+        .set_client_runtime_configuration(CLIENT, Config::default());
+    (session, screen)
+}
+
+fn configure_keyboard_protocol(session: &mut SessionMetaData, enabled: Option<bool>) {
+    let mut config = Config::default();
+    config.options.support_kitty_keyboard_protocol = enabled;
+    let changes = session.session_configuration.change_saved_config(config);
+    session.propagate_configuration_changes(changes, false);
+}
+
+/// The capabilities the screen was told since the last call.
+fn sent_keyboard_capabilities(
+    screen: &channels::Receiver<(ScreenInstruction, yinz_types::diagnostics::ErrorContext)>,
+) -> Vec<bool> {
+    screen
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ScreenInstruction::SetKeyboardCapability { client_id, kitty } => {
+                assert_eq!(client_id, CLIENT);
+                Some(kitty)
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn native_selected() -> yinz_types::render_negotiation::Decision {
+    use yinz_types::render_negotiation::{Agreement, Decision};
+    Decision::Selected(Agreement::default())
+}
+
+#[test]
+fn keyboard_capability_of_a_native_client_needs_no_report() {
+    let (mut session, screen) = keyboard_session();
+    session.observe_native_decision(CLIENT, &native_selected());
+    assert!(session.keyboard_capability(CLIENT));
+    assert_eq!(sent_keyboard_capabilities(&screen), [true]);
+}
+
+#[test]
+fn keyboard_capability_of_a_native_client_ignores_the_disabled_protocol() {
+    let (mut session, screen) = keyboard_session();
+    configure_keyboard_protocol(&mut session, Some(false));
+    session.observe_native_decision(CLIENT, &native_selected());
+    configure_keyboard_protocol(&mut session, None);
+    configure_keyboard_protocol(&mut session, Some(false));
+    assert!(session.keyboard_capability(CLIENT));
+    assert_eq!(sent_keyboard_capabilities(&screen), [true]);
+}
+
+#[test]
+fn keyboard_capability_follows_the_protocol_setting_over_a_positive_report() {
+    let (mut session, screen) = keyboard_session();
+    session.report_keyboard_support(CLIENT, true);
+    assert_eq!(sent_keyboard_capabilities(&screen), [true]);
+    configure_keyboard_protocol(&mut session, Some(false));
+    assert!(!session.keyboard_capability(CLIENT));
+    assert_eq!(sent_keyboard_capabilities(&screen), [false]);
+    // An unrelated change sends nothing, and a report cannot override the setting.
+    configure_keyboard_protocol(&mut session, Some(false));
+    session.report_keyboard_support(CLIENT, true);
+    assert!(sent_keyboard_capabilities(&screen).is_empty());
+    configure_keyboard_protocol(&mut session, Some(true));
+    assert!(session.keyboard_capability(CLIENT));
+    assert_eq!(sent_keyboard_capabilities(&screen), [true]);
+}
+
+#[test]
+fn keyboard_capability_of_a_silent_client_is_legacy() {
+    let (mut session, screen) = keyboard_session();
+    configure_keyboard_protocol(&mut session, Some(true));
+    assert!(!session.keyboard_capability(CLIENT));
+    assert!(sent_keyboard_capabilities(&screen).is_empty());
+    session.report_keyboard_support(CLIENT, false);
+    assert!(!session.keyboard_capability(CLIENT));
+    assert_eq!(sent_keyboard_capabilities(&screen), [false]);
+}
+
+#[test]
+fn keyboard_capability_returns_to_the_report_after_native_withdrawal() {
+    use yinz_types::render_negotiation::Decision;
+    for (report, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
+        let (mut session, screen) = keyboard_session();
+        if let Some(supported) = report {
+            session.report_keyboard_support(CLIENT, supported);
+        }
+        session.observe_native_decision(CLIENT, &native_selected());
+        session.observe_native_decision(CLIENT, &Decision::Rejected("used".into()));
+        assert!(session.keyboard_capability(CLIENT));
+        session.observe_native_decision(CLIENT, &Decision::Withdrawn(3));
+        assert_eq!(session.keyboard_capability(CLIENT), expected);
+        assert_eq!(sent_keyboard_capabilities(&screen).last(), Some(&expected));
+    }
+}
+
+#[test]
+fn keyboard_capability_is_forgotten_with_the_client() {
+    let (mut session, screen) = keyboard_session();
+    session.report_keyboard_support(CLIENT, true);
+    session.forget_client(CLIENT);
+    assert!(!session.keyboard_capability(CLIENT));
+    assert!(session.keyboards.is_empty());
+    sent_keyboard_capabilities(&screen);
+    configure_keyboard_protocol(&mut session, Some(false));
+    assert!(sent_keyboard_capabilities(&screen).is_empty());
 }
 
 fn normal_mode_keybinds(bindings: &[(&str, Action)]) -> Keybinds {

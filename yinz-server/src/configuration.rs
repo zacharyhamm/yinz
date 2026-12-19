@@ -2223,6 +2223,7 @@ impl SessionMetaData {
             self.session_configuration.site_plugin_dir.as_deref(),
             config_was_written_to_disk,
         );
+        self.republish_keyboard_capabilities();
         Ok(())
     }
 }

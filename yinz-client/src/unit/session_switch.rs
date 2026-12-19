@@ -1989,6 +1989,7 @@ fn exercise_switched_clipboard(ambiguous_key: bool, blocked_output: bool) {
                 IpcRecv::Msg(
                     ClientToServerMsg::TerminalResize { .. }
                     | ClientToServerMsg::KittyGraphicsSupport { .. }
+                    | ClientToServerMsg::KittyKeyboardSupport { .. }
                     | ClientToServerMsg::SynchronizedOutputSupport { .. },
                     _,
                 ) => {},
@@ -2044,7 +2045,18 @@ fn exercise_switched_clipboard(ambiguous_key: bool, blocked_output: bool) {
     } else {
         terminal.write_all(b"\x1b]52;c;b2xk\x07").unwrap();
         wait_for(DEST_QUERY);
+        // Each attachment asked the terminal for its keyboard flags. The answer to the
+        // destination's query belongs to the destination.
+        const KEYBOARD_QUERY: &[u8] = b"\x1b[?u";
+        let queries = screen
+            .lock()
+            .windows(KEYBOARD_QUERY.len())
+            .filter(|bytes| *bytes == KEYBOARD_QUERY)
+            .count();
+        assert_eq!(queries, 2);
+        terminal.write_all(b"\x1b[?1u").unwrap();
         terminal.write_all(b"\x1b]52;p;bmV3\x07").unwrap();
+        let mut keyboard = None;
         loop {
             match from_b.recv_client_msg() {
                 IpcRecv::Msg(
@@ -2055,10 +2067,14 @@ fn exercise_switched_clipboard(ambiguous_key: bool, blocked_output: bool) {
                     assert_eq!(reply_bytes, b"\x1b]52;p;bmV3\x1b\\");
                     break;
                 },
+                IpcRecv::Msg(ClientToServerMsg::KittyKeyboardSupport { supported }, _) => {
+                    keyboard = Some(supported);
+                },
                 IpcRecv::Msg(_, _) => {},
                 _ => panic!("destination did not receive its clipboard reply"),
             }
         }
+        assert_eq!(keyboard, Some(true));
         b.send_server_msg(ServerToClientMsg::Exit {
             exit_reason: yinz_ipc::ipc::ExitReason::Normal,
         })

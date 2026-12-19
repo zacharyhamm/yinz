@@ -1081,6 +1081,14 @@ pub(crate) fn route_thread_main(
                                 })
                                 .with_context(err_context)?;
                         },
+                        ClientToServerMsg::KittyKeyboardSupport { supported } => {
+                            to_server
+                                .send(ServerInstruction::KittyKeyboardSupport {
+                                    client_id,
+                                    supported,
+                                })
+                                .with_context(err_context)?;
+                        },
                         ClientToServerMsg::SynchronizedOutputSupport { supported } => {
                             // Through the server's main loop rather than straight to Screen, so
                             // that it keeps its place in the queue relative to this client's own

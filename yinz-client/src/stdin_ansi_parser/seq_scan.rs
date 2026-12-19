@@ -115,6 +115,12 @@ pub(super) fn apc_status(buf: &[u8]) -> SeqStatus {
     SeqStatus::NeedMore
 }
 
+fn is_keyboard_flags(params: &[u8]) -> bool {
+    params
+        .strip_prefix(b"?")
+        .is_some_and(|flags| !flags.is_empty() && flags.iter().all(u8::is_ascii_digit))
+}
+
 /// Walk a whitelisted CSI report starting at the head of `buf`.
 pub(super) fn csi_status(buf: &[u8]) -> SeqStatus {
     if buf.first() != Some(&0x1b) || buf.get(1) != Some(&b'[') {
@@ -127,6 +133,8 @@ pub(super) fn csi_status(buf: &[u8]) -> SeqStatus {
         match b {
             0x20..=0x3F => i += 1,
             b't' | b'y' | b'c' | b'n' => return SeqStatus::Complete(i + 1),
+            // `CSI ? flags u` answers the keyboard query. Without the `?` it is a key.
+            b'u' if is_keyboard_flags(&buf[2..i]) => return SeqStatus::Complete(i + 1),
             0x40..=0x7E => return SeqStatus::Malformed, // non-whitelisted final
             _ => return SeqStatus::Malformed,
         }

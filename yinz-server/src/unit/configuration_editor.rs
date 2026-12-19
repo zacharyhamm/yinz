@@ -525,6 +525,7 @@ fn session(
         locked_escapes: Default::default(),
         command_palette_restore_modes: Default::default(),
         pending_mouse_updates: Vec::new(),
+        keyboards: HashMap::new(),
         screen_thread: None,
         pty_thread: None,
         plugin_thread: None,

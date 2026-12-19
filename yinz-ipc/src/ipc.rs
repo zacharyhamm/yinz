@@ -281,6 +281,11 @@ pub enum ClientToServerMsg {
     KittyGraphicsSupport {
         supported: bool,
     },
+    /// The host terminal answered the keyboard query: whether the Kitty keyboard flags this
+    /// client pushed took effect. A terminal that stays silent sends nothing.
+    KittyKeyboardSupport {
+        supported: bool,
+    },
     SixelSupport {
         supported: bool,
     },

@@ -127,11 +127,17 @@ fn replay_contains_capabilities_and_current_size_but_never_keyboard_input() {
     control.cache(&ClientToServerMsg::KittyGraphicsSupport { supported: false });
     control.cache(&ClientToServerMsg::KittyGraphicsSupport { supported: true });
     control.cache(&ClientToServerMsg::SixelSupport { supported: true });
+    control.cache(&ClientToServerMsg::KittyKeyboardSupport { supported: true });
+    control.cache(&ClientToServerMsg::KittyKeyboardSupport { supported: false });
     control.cache(&ClientToServerMsg::Paste("OFFLINE".into()));
     let os = crate::test_support::FakeClientOsApi::new();
     control.replay(&os);
     let messages = os.sent_messages();
-    assert_eq!(messages.len(), 4);
+    assert_eq!(messages.len(), 5);
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        ClientToServerMsg::KittyKeyboardSupport { supported: false }
+    )));
     assert!(matches!(
         messages[0],
         ClientToServerMsg::TerminalResize { .. }

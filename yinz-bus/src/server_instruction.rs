@@ -159,6 +159,12 @@ pub enum ServerInstruction {
         client_id: ClientId,
         supported: bool,
     },
+    /// The host terminal's answer to this client's keyboard query, ordered like
+    /// `KittyGraphicsSupport`.
+    KittyKeyboardSupport {
+        client_id: ClientId,
+        supported: bool,
+    },
     /// Whether this client's host terminal presents each frame atomically (DECSET 2026).
     ///
     /// It comes the long way round, through this loop rather than straight from the router to

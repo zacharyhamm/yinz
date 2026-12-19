@@ -314,6 +314,9 @@ impl ScreenInstruction {
             | I::SetKittyGraphicsSupport {
                 client_id: client, ..
             }
+            | I::SetKeyboardCapability {
+                client_id: client, ..
+            }
             | I::SetSixelSupport {
                 client_id: client, ..
             }

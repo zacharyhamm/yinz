@@ -9,7 +9,7 @@ use yinz_ipc::ipc::PixelDimensions;
 use yinz_runtime::errors::prelude::*;
 use yinz_terminal::output::NativeRenderState;
 use yinz_types::colors::PaletteColor;
-use yinz_types::data::Event;
+use yinz_types::data::{Event, PluginCapabilities};
 use yinz_types::internal_ids::PluginId;
 use yinz_types::pane_size::SizeInPixels;
 use yinz_types::render_negotiation as caps;
@@ -199,13 +199,35 @@ impl Screen {
     /// the client's probe reply, so it has to be written back into each copy and re-fanned out.
     /// Same shape as the host-theme swap in `Screen::apply_host_terminal_theme_mode`.
     fn push_kitty_capability_to_plugins(&mut self, client_id: ClientId, supported: bool) {
+        self.push_capability_to_plugins(client_id, |capabilities| {
+            capabilities.kitty_graphics = supported;
+        });
+    }
+
+    /// Store the keyboard capability the server decided for this client and tell its plugins.
+    pub(super) fn set_keyboard_capability(&mut self, client_id: ClientId, kitty: bool) {
+        // Registered like the graphics answer: from the first size until the client leaves.
+        if self.connected_clients_contains(&client_id)
+            || self.core.client_sizes.contains_key(&client_id)
+        {
+            self.push_capability_to_plugins(client_id, |capabilities| {
+                capabilities.kitty_keyboard = Some(kitty);
+            });
+        }
+    }
+
+    fn push_capability_to_plugins(
+        &mut self,
+        client_id: ClientId,
+        set: impl FnOnce(&mut PluginCapabilities),
+    ) {
         let default_for_new = self.core.default_mode_info.clone();
         let mode_info = self
             .core
             .mode_info
             .entry(client_id)
             .or_insert(default_for_new);
-        mode_info.capabilities.kitty_graphics = supported;
+        set(&mut mode_info.capabilities);
         let mode_info = mode_info.clone();
         // `update_input_modes` fans out `ModeUpdate` from the tabs' per-client map, not from
         // Screen's, so without this step plugins would keep being told the old answer.
@@ -214,7 +236,7 @@ impl Screen {
         }
         for tab in self.core.tabs.values_mut() {
             tab.update_input_modes()
-                .context("failed to push kitty graphics support to plugins")
+                .context("failed to push a terminal capability to plugins")
                 .non_fatal();
         }
     }

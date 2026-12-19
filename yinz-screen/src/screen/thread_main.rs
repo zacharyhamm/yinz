@@ -106,6 +106,7 @@ pub fn screen_thread_main(
             // Not known until a client's startup probe answers; see
             // `Screen::update_kitty_graphics_support`.
             kitty_graphics: false,
+            kitty_keyboard: None,
         },
         &config.keybinds,
         default_mode,

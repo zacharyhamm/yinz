@@ -907,13 +907,13 @@ fn unsupported_or_malformed_input_does_not_wedge_subsequent_forward_reply() {
         b"\x1b[27;129u",    // captured from Ghostty user
         b"\x1b[102;133u",   // captured from Konsole user
         b"\x1b[A",          // legacy CSI key
-        b"\x1b[?1u",
+        b"\x1b[?1;2u",      // private, but not the keyboard-flags reply
         b"\x1b[?6;1R",
         b"\x1b[<u",
         b"\x1b[<0;1M",
         b"\x1b[<0;;1m",
         b"\x1b[<999;1;1M",
-        b"\x1b]11;interrupted\x1b[?1u",
+        b"\x1b]11;interrupted\x1b[?1;2u",
         b"\x1b]11;interrupted",
         b"\x1b[?1\x01",
     ];
@@ -3209,4 +3209,89 @@ fn repaint_color_disambiguated_escape_uses_the_normal_keyboard_deadline() {
     assert!(
         matches!(&out.replies[..], [HostReply::BackgroundColor(value)] if value == "rgb:1/2/3")
     );
+}
+
+fn keyboard_support(replies: &[HostReply]) -> Vec<bool> {
+    replies
+        .iter()
+        .filter_map(|reply| match reply {
+            HostReply::KittyKeyboardSupport(supported) => Some(*supported),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn keyboard_flags_reply_reports_whether_the_pushed_flags_took_effect() {
+    for (flags, supported) in [
+        ("0", false),
+        ("1", true),
+        ("2", false),
+        ("5", true),
+        ("31", true),
+    ] {
+        let reply = format!("\x1b[?{flags}u");
+        // Whole, at every split and one byte at a time.
+        let chunkings = (0..reply.len())
+            .map(|split| {
+                let (head, tail) = reply.as_bytes().split_at(split);
+                vec![head, tail]
+            })
+            .chain([reply.as_bytes().chunks(1).collect()]);
+        for chunks in chunkings {
+            let mut parser = StdinAnsiParser::new();
+            let mut replies = Vec::new();
+            for chunk in &chunks {
+                let out = parser.feed(chunk);
+                assert!(out.residue.is_empty(), "{chunks:?}");
+                replies.extend(out.replies);
+            }
+            assert_eq!(keyboard_support(&replies), [supported], "{chunks:?}");
+            assert_eq!(parser.pending_partial(), PendingPartial::None);
+        }
+    }
+}
+
+#[test]
+fn keyboard_flags_reply_stays_apart_from_keys_pastes_and_forwarded_queries() {
+    // Keys in the same encoding, and near misses, stay keyboard input.
+    for keys in [
+        "\x1b[97;5u",
+        "\x1b[27u",
+        "\x1b[?u",
+        "\x1b[?1;2u",
+        "\x1b[>1u",
+    ] {
+        let out = StdinAnsiParser::new().feed(keys.as_bytes());
+        assert_eq!(out.residue, keys.as_bytes());
+        assert!(out.replies.is_empty(), "{keys:?}: {:?}", out.replies);
+    }
+    let pasted = b"\x1b[200~\x1b[?1u\x1b[201~";
+    let out = StdinAnsiParser::new().feed(pasted);
+    assert_eq!(out.residue, pasted);
+    assert!(out.replies.is_empty());
+
+    // Typing around the reply survives, and the next key is not swallowed.
+    let out = StdinAnsiParser::new().feed(b"a\x1b[?1u\x1b[97;5ub");
+    assert_eq!(keyboard_support(&out.replies), [true]);
+    assert_eq!(out.residue, b"a\x1b[97;5ub");
+
+    // A pane's forwarded query never receives it.
+    let mut parser = StdinAnsiParser::new();
+    parser.open_forward(7);
+    let out = parser.feed(b"\x1b[?1u\x1b[?62c");
+    assert_eq!(keyboard_support(&out.replies), [true]);
+    assert_eq!(out.completed_forward, Some((7, vec![])));
+}
+
+#[test]
+fn a_terminal_without_the_keyboard_protocol_reports_nothing_and_does_not_delay_the_barrier() {
+    let mut parser = StdinAnsiParser::new();
+    parser.expect_kitty_probe_reply();
+    let out = parser.feed(b"\x1b[?2026;1$y\x1b[?62;4c");
+    assert!(keyboard_support(&out.replies).is_empty());
+    assert!(out
+        .replies
+        .iter()
+        .any(|reply| matches!(reply, HostReply::KittyGraphicsSupport(false))));
 }

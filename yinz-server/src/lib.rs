@@ -172,6 +172,7 @@ pub(crate) struct SessionMetaData {
     // Holds Locked through palette note editing; final dismissal resumes notification browsing.
     command_palette_restore_modes: HashMap<ClientId, InputMode>,
     pending_mouse_updates: Vec<(ClientId, bool)>,
+    keyboards: HashMap<ClientId, KeyboardState>,
     screen_thread: Option<thread::JoinHandle<()>>,
     pty_thread: Option<thread::JoinHandle<()>>,
     plugin_thread: Option<thread::JoinHandle<()>>,
@@ -184,7 +185,75 @@ pub(crate) struct SessionMetaData {
     config_dir: Option<PathBuf>,
 }
 
+/// What a client's keyboard is known to express.
+#[derive(Debug, Default)]
+struct KeyboardState {
+    /// The client renders natively. It sends exact keys and never queries a terminal.
+    native: bool,
+    /// The terminal's last answer to the keyboard query.
+    reported: Option<bool>,
+    /// The capability the screen was last told.
+    sent: Option<bool>,
+}
+
 impl SessionMetaData {
+    /// Whether this client can send exact Kitty keyboard chords. The only place that decides it;
+    /// the screen and plugins are told the result.
+    fn keyboard_capability(&self, client_id: ClientId) -> bool {
+        let Some(keyboard) = self.keyboards.get(&client_id) else {
+            return false;
+        };
+        keyboard.native
+            || (keyboard.reported == Some(true)
+                && self
+                    .session_configuration
+                    .get_client_configuration(&client_id)
+                    .options
+                    .support_kitty_keyboard_protocol
+                    != Some(false))
+    }
+
+    fn observe_native_decision(
+        &mut self,
+        client_id: ClientId,
+        decision: &yinz_types::render_negotiation::Decision,
+    ) {
+        use yinz_types::render_negotiation::Decision;
+        let native = match decision {
+            Decision::Selected(_) => true,
+            Decision::Withdrawn(_) => false,
+            Decision::Rejected(_) => return,
+        };
+        self.keyboards.entry(client_id).or_default().native = native;
+        self.publish_keyboard_capability(client_id);
+    }
+
+    fn report_keyboard_support(&mut self, client_id: ClientId, supported: bool) {
+        self.keyboards.entry(client_id).or_default().reported = Some(supported);
+        self.publish_keyboard_capability(client_id);
+    }
+
+    fn publish_keyboard_capability(&mut self, client_id: ClientId) {
+        let kitty = self.keyboard_capability(client_id);
+        if let Some(keyboard) = self.keyboards.get_mut(&client_id)
+            && keyboard.sent != Some(kitty)
+        {
+            keyboard.sent = Some(kitty);
+            self.senders
+                .send_to_screen(ScreenInstruction::SetKeyboardCapability { client_id, kitty })
+                .context("reporting the client's keyboard capability")
+                .non_fatal();
+        }
+    }
+
+    /// A configuration change can enable or disable the protocol for any client.
+    fn republish_keyboard_capabilities(&mut self) {
+        let clients: Vec<_> = self.keyboards.keys().copied().collect();
+        for client_id in clients {
+            self.publish_keyboard_capability(client_id);
+        }
+    }
+
     fn change_input_mode(
         &mut self,
         client_id: ClientId,
@@ -266,6 +335,7 @@ impl SessionMetaData {
         self.remove_key_passthrough_client(client_id);
         self.current_input_modes.remove(&client_id);
         self.command_palette_restore_modes.remove(&client_id);
+        self.keyboards.remove(&client_id);
         self.pending_mouse_updates
             .retain(|(client, _)| *client != client_id);
         self.session_configuration.remove_client(client_id);
@@ -2696,6 +2766,12 @@ fn run_server(
                     }
                 },
                 ServerInstruction::NativeRenderResult(client_id, decision) => {
+                    // The screen's answer can arrive after the client has gone.
+                    if session_state.read().to_anyhow()?.is_interactive(&client_id)
+                        && let Some(session) = session_data.write().to_anyhow()?.as_mut()
+                    {
+                        session.observe_native_decision(client_id, &decision);
+                    }
                     send_to_client!(
                         client_id,
                         os_input,
@@ -3300,6 +3376,16 @@ fn run_server(
                             .non_fatal();
                     })?;
                 },
+                ServerInstruction::KittyKeyboardSupport {
+                    client_id,
+                    supported,
+                } => {
+                    if session_state.read().to_anyhow()?.is_interactive(&client_id)
+                        && let Some(session) = session_data.write().to_anyhow()?.as_mut()
+                    {
+                        session.report_keyboard_support(client_id, supported);
+                    }
+                },
                 ServerInstruction::SynchronizedOutputSupport {
                     client_id,
                     supported,
@@ -3849,6 +3935,7 @@ fn init_session(
         locked_escapes: HashMap::new(),
         command_palette_restore_modes: HashMap::new(),
         pending_mouse_updates: Vec::new(),
+        keyboards: HashMap::new(),
         config_file_path: cli_assets.config_file_path.clone(),
         config_dir: cli_assets.config_dir.clone(),
     });

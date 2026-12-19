@@ -994,7 +994,7 @@ interface Duration {secs: Integer; nanos: number;}
 type Keybinds = [InputMode, [KeyWithModifier, Action[]][]][];
 
 interface ModeInfo {
-  mode: InputMode; base_mode: InputMode | null; keybinds: Keybinds; style: Style; capabilities: {arrow_fonts: boolean; kitty_graphics: boolean};
+  mode: InputMode; base_mode: InputMode | null; keybinds: Keybinds; style: Style; capabilities: {arrow_fonts: boolean; kitty_graphics: boolean; kitty_keyboard?: boolean | null};
   session_name: string | null; editor: string | null; shell: string | null; currently_marking_pane_group: boolean | null;
   pane_frame_style: PaneFrameStyle | null; session_dimmed: boolean | null; session_ancestry: string[]; host_fullscreen: boolean | null;
   nested_ascend_keys: KeyWithModifier[]; session_ascended: boolean | null; nested_descend_keys: KeyWithModifier[];

@@ -155,6 +155,7 @@ impl ScreenInstruction {
             | Self::TerminalForegroundColor(..)
             | Self::TerminalColorRegisters(..)
             | Self::SetKittyGraphicsSupport { .. }
+            | Self::SetKeyboardCapability { .. }
             | Self::SetSixelSupport { .. }
             | Self::SetSynchronizedOutputSupport { .. }
             | Self::ForwardHostQuery { .. }

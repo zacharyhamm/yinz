@@ -87,3 +87,74 @@ fn key_with_modifier_roundtrips_through_its_string_form(tc: hegel::TestCase) {
         ),
     }
 }
+
+fn chord(text: &str) -> KeyWithModifier {
+    KeyWithModifier::from_str(text).unwrap()
+}
+
+#[test]
+fn legacy_terminal_delivery_accepts_chords_with_their_own_bytes() {
+    for text in [
+        "Ctrl g",
+        "Alt g",
+        "Alt Esc",
+        "Ctrl Space",
+        "Ctrl j",
+        "Ctrl b",
+        "Alt b",
+        "g",
+        "G",
+        "Shift g",
+        "Alt Shift g",
+        "F1",
+        "Ctrl F24",
+        "Alt Left",
+        "Shift Tab",
+        "Enter",
+        "PageUp",
+    ] {
+        assert!(chord(text).legacy_terminal_can_send(), "{text}");
+    }
+    let ctrl_backslash = KeyWithModifier::new(BareKey::Char('\u{1c}'));
+    assert!(ctrl_backslash.legacy_terminal_can_send());
+}
+
+#[test]
+fn legacy_terminal_delivery_rejects_chords_that_arrive_as_another_key() {
+    for text in [
+        "Ctrl m",
+        "Ctrl i",
+        "Ctrl [",
+        "Super g",
+        "Super Left",
+        "Ctrl Shift g",
+        "Ctrl G",
+        "Ctrl Shift Left",
+        "Ctrl Shift F1",
+        "Ctrl Shift Home",
+        "Ctrl 1",
+        "Ctrl \\",
+        "Ctrl Enter",
+        "Shift Enter",
+        "Ctrl Tab",
+        "Ctrl PageUp",
+        "Shift 1",
+        "F25",
+        "Menu",
+    ] {
+        assert!(!chord(text).legacy_terminal_can_send(), "{text}");
+    }
+    assert!(!KeyWithModifier::new(BareKey::Char('\u{1b}')).legacy_terminal_can_send());
+}
+
+#[test]
+fn legacy_terminal_delivery_covers_every_ctrl_alt_letter() {
+    for letter in 'a'..='z' {
+        let key = KeyWithModifier::new(BareKey::Char(letter))
+            .with_ctrl_modifier()
+            .with_alt_modifier();
+        // Their bytes are those of Alt Tab and Alt Enter.
+        let expected = !matches!(letter, 'i' | 'j' | 'm');
+        assert_eq!(key.legacy_terminal_can_send(), expected, "{key}");
+    }
+}

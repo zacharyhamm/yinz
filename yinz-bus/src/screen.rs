@@ -464,6 +464,12 @@ pub enum ScreenInstruction {
         client_id: ClientId,
         supported: bool,
     },
+    /// Whether this client can send exact Kitty keyboard chords, as the server decided it from
+    /// the client's kind, configuration and terminal.
+    SetKeyboardCapability {
+        client_id: ClientId,
+        kitty: bool,
+    },
     SetSixelSupport {
         client_id: ClientId,
         supported: bool,

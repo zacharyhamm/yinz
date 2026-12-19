@@ -64,7 +64,10 @@ pub(crate) fn stdin_loop(
             .lock()
             .unwrap()
             .startup_barrier_sent(recovery.as_ref().map(|control| control.stamp().0));
-        let query_string = build_startup_query_string(support_kitty_graphics_protocol);
+        let query_string = build_startup_query_string(
+            support_kitty_graphics_protocol,
+            !explicitly_disable_kitty_keyboard_protocol,
+        );
         // `write_all` + `flush`, not `write`: the query holds no newline, and stdout is a
         // `LineWriter`, so a bare write would sit in the buffer until some other thread flushed
         // it - and a short write would cut a query in half mid-escape-sequence.
@@ -560,7 +563,10 @@ fn drain_partial_to_keyboard(
 /// Build the fire-and-forget host-query batch sent at client startup.
 /// The host's replies refine `Screen`'s cached state asynchronously as
 /// they arrive; the UI does not block on them.
-fn build_startup_query_string(support_kitty_graphics_protocol: bool) -> String {
+fn build_startup_query_string(
+    support_kitty_graphics_protocol: bool,
+    support_kitty_keyboard_protocol: bool,
+) -> String {
     // <ESC>[14t => get text area size in pixels,
     // <ESC>[16t => get character cell size in pixels
     // <ESC>]11;?<ESC>\ => get background color
@@ -570,14 +576,21 @@ fn build_startup_query_string(support_kitty_graphics_protocol: bool) -> String {
     // protocol is disabled), answered by capable terminals only; the trailing
     // Primary DA provisionally reports no support when the probe is still
     // unanswered; a delayed graphics reply can still confirm support
+    // <ESC>[?u => get the kitty keyboard flags in effect (omitted when that protocol is
+    // disabled); a terminal without the protocol stays silent, and nothing waits for it
+    let kitty_keyboard_query = if support_kitty_keyboard_protocol {
+        "\u{1b}[?u"
+    } else {
+        ""
+    };
     let kitty_graphics_probe = if support_kitty_graphics_protocol {
         "\u{1b}_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\u{1b}\u{5c}"
     } else {
         ""
     };
     format!(
-        "{}\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p{}\u{1b}[c",
-        PIXEL_SIZE_QUERY, kitty_graphics_probe
+        "{}\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p{}{}\u{1b}[c",
+        PIXEL_SIZE_QUERY, kitty_keyboard_query, kitty_graphics_probe
     )
 }
 
