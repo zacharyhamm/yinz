@@ -140,6 +140,17 @@ fn wait_for_tab(yinz: &TestSession, name: &str, absent: &[&str]) {
     });
 }
 
+/// Wait until the server has detected the program of a shell started by [`start`].
+///
+/// Detection needs output, and a CWD report discards output not yet inspected, so a shell that
+/// reports a CWD first may stay undetected. Once detected, its program outranks the project name
+/// and `Tab #1` in the title of a lone pane outside a checkout.
+fn wait_for_shell_program(yinz: &TestSession, title: &str) {
+    yinz.wait_until(&format!("the shell's program reaches {title}"), |screen| {
+        screen.contains(title)
+    });
+}
+
 #[test]
 fn ordinary_checkout_panes_follow_program_osc_and_manual_titles() {
     let repository = write_git_repository("titles", "topic");
@@ -383,11 +394,12 @@ fn a_lone_pane_title_takes_priority_over_its_project() {
 "#,
         folder.path().display()
     );
-    let yinz = start(
-        TestRunner::new(TERMINAL_SIZE)
-            .with_config(AGENT_PROJECT_CONFIG)
-            .with_layout(LayoutInfo::Stringified(layout)),
-    );
+    // This shell prints nothing. After any output the server would detect its program, and a lone
+    // pane's program takes priority over its project too.
+    let yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(AGENT_PROJECT_CONFIG)
+        .with_layout(LayoutInfo::Stringified(layout))
+        .start_with_plugin_server("exec cat");
     let shell = Program::new(&yinz, 0);
     yinz.wait_until("the shell tab has its default name", |screen| {
         screen
@@ -501,6 +513,7 @@ fn tab_projects_follow_cwd_changes_and_pane_closure_without_agent() {
     );
     let [first, second] = [0, 1].map(|id| Program::new(&yinz, id));
     wait_for_tab(&yinz, "project-alpha", &["project-beta"]);
+    wait_for_shell_program(&yinz, "[1] sh");
 
     let worktree = a.join("topic-tree");
     let status = std::process::Command::new("git")
@@ -551,7 +564,7 @@ fn tab_projects_follow_cwd_changes_and_pane_closure_without_agent() {
     );
     wait_for_tab(&yinz, "project-beta", &["project-alpha"]);
     second.change_directory(unknown.path());
-    wait_for_tab(&yinz, "Tab #1", &["project-beta"]);
+    wait_for_tab(&yinz, "[1] sh", &["project-beta"]);
 }
 
 #[test]
@@ -581,6 +594,7 @@ fn hidden_panes_keep_naming_the_tab_and_follow_cwd_changes() {
         screen.contains("SCROLLBACK_SOURCE")
     });
     wait_for_tab(&yinz, "hidden-alpha", &[]);
+    wait_for_shell_program(&yinz, "[0] hidden-alpha:main: sh");
     assert_eq!(
         yinz.run_cli_action(CliAction::EditScrollback {
             pane_id: Some(shell.id.to_string()),
@@ -608,7 +622,7 @@ fn hidden_panes_keep_naming_the_tab_and_follow_cwd_changes() {
     shell.change_directory(unknown.path());
     wait_for_tab(&yinz, "editor-beta", &["hidden-alpha"]);
     editor.run("exit");
-    wait_for_tab(&yinz, "Tab #1", &["editor-beta", "hidden-alpha"]);
+    wait_for_tab(&yinz, "[0] sh", &["editor-beta", "hidden-alpha"]);
 }
 
 #[test]
