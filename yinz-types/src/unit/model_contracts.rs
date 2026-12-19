@@ -55,6 +55,35 @@ fn geometry_preserves_persisted_fields_and_rounding() {
 }
 
 #[test]
+fn percent_parser_rejects_non_ascii_without_panicking() {
+    // U+FF17 is a fullwidth digit. Both are wider in bytes than in characters.
+    for invalid in ["\u{ff17}0%", "\u{e9}%", "8\u{e9}0%", "%", "-1%", "80 %"] {
+        assert!(invalid.parse::<PercentOrFixed>().is_err(), "{invalid}");
+        assert!(invalid.parse::<SplitSize>().is_err(), "{invalid}");
+    }
+    assert_eq!(
+        "80%".parse::<PercentOrFixed>().unwrap(),
+        PercentOrFixed::Percent(80)
+    );
+    assert_eq!("80%".parse::<SplitSize>().unwrap(), SplitSize::Percent(80));
+    let coordinates = FloatingPaneCoordinates::new(
+        None,
+        Some("15%".into()),
+        Some("\u{ff17}0%".into()),
+        Some("\u{e9}%".into()),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        coordinates,
+        FloatingPaneCoordinates::default()
+            .with_y_percent(15)
+            .unwrap()
+    );
+}
+
+#[test]
 fn agent_records_preserve_defaults_and_explicit_waits() {
     let old: AgentInfo = serde_json::from_str(r#"{"kind":"codex","state":"Idle"}"#).unwrap();
     assert_eq!(old.source, AgentSource::Spawned);

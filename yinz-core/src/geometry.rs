@@ -374,9 +374,8 @@ impl PercentOrFixed {
 impl FromStr for PercentOrFixed {
     type Err = Box<dyn std::error::Error>;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.ends_with('%') {
-            let char_count = s.chars().count();
-            let percent_size = s[..char_count.saturating_sub(1)].parse::<usize>()?;
+        if let Some(percent) = s.strip_suffix('%') {
+            let percent_size = percent.parse::<usize>()?;
             if percent_size <= 100 {
                 Ok(PercentOrFixed::Percent(percent_size))
             } else {
@@ -525,9 +524,8 @@ impl FromStr for SplitDirection {
 impl FromStr for SplitSize {
     type Err = Box<dyn std::error::Error>;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.ends_with('%') {
-            let char_count = s.chars().count();
-            let percent_size = s[..char_count.saturating_sub(1)].parse::<usize>()?;
+        if let Some(percent) = s.strip_suffix('%') {
+            let percent_size = percent.parse::<usize>()?;
             if percent_size > 0 && percent_size <= 100 {
                 Ok(SplitSize::Percent(percent_size))
             } else {
