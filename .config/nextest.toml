@@ -216,9 +216,12 @@ filter = 'binary(agent_report) & test(claude_observer)'
 threads-required = "num-test-threads"
 priority = 100
 
-# These parity tests replay 8,784 and 8,976 terminal renders, respectively.
+# These parity tests replay hundreds to thousands of renders and events through an
+# unoptimized plugin runner: 8,976 renders in one, 17,376 mouse events in another. The longest
+# take 23 to 34 seconds beside five other tests and reached 45 to 60 in full runs. No step
+# waits on a deadline, so the time only follows the machine's speed.
 [[profile.unit.overrides]]
-filter = 'test(=plugin_tests::compact_bar::compact_bar_wasm_deno_markers_nested_hints_and_themes) | test(=plugin_tests::tab_bar::tab_bar_wasm_deno_mouse_ranges_and_breadcrumbs)'
+filter = 'package(=yinz-plugin-host) & test(/^plugin_tests::(compact_bar|status_bar|tab_bar)::[a-z_]+_wasm_deno_/)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 # The builtin agent-exit driver loads the plugin afresh for each of its 17 integration cases, which
@@ -238,9 +241,17 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 
 # Streams this checkout's symbol-stripped executable to a separate client installation.
 # Archive compression, per-chunk helper processes, and real re-exec dominate this regression.
+# The archive is about 1,000 chunks, and each one starts a debug helper and syncs four times:
+# 203 seconds alone at load 25. The test's own 420-second limit ends before this kill.
 [[profile.unit.overrides]]
 filter = 'test(same_version_source_update_streams_to_client_and_preserves_processes)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 9 }
+
+# Creates and resurrects five sessions in turn, each through the remote bootstrap: 35 seconds
+# alone and 53 beside five other tests.
+[[profile.unit.overrides]]
+filter = 'binary(session_recreation) & test(=remote_startup::remote_creation_and_resurrection_preserve_or_default_term)'
+slow-timeout = { period = "60s", terminate-after = 3 }
 
 # The coordinator fixtures own their worker cleanup and can wait 180 seconds
 # after startup for migration. Allow them to reap the worker and report errors.
@@ -275,10 +286,13 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # in each fixture's storage tree under this worktree's target/, not the shared /tmp tmpfs
 # (see src/unit/real_fixture.rs). This cap bounds their peak disk use on filesystems that
 # cannot share extents between copies. It must follow the native-coordinator override:
-# the first matching override assigns a test's group.
+# the first matching override assigns a test's group. Copying and syncing those executables
+# takes most of a minute on a busy disk, and the fixtures' own 180-second worker limit reports
+# what was stuck and reaps it, so it must end before this kill.
 [[profile.unit.overrides]]
 filter = 'binary(yinz) & test(/^live_update::tests::client_update_real::/)'
 test-group = 'real-update-fixtures'
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 # The real listener/host regression crosses the production 60-second unpublished deadline
 # before the first backoff and replacement. Its condition wait is explicitly 90 seconds.
