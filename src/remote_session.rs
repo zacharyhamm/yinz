@@ -338,15 +338,14 @@ fn remote_server_env(
     configured: &yinz_types::envs::EnvironmentVariables,
     inherited_term: Option<std::ffi::OsString>,
 ) -> yinz_types::envs::EnvironmentVariables {
-    // SSH without a PTY may omit TERM; set the fallback on the server child only.
-    let missing = match configured.inner().get("TERM") {
-        Some(term) => term.is_empty(),
-        None => inherited_term.is_none_or(|term| term.is_empty() || term == "dumb"),
-    };
-    if missing {
-        yinz_runtime::pane_term::with_pane_term(configured)
-    } else {
+    // SSH without a PTY may omit TERM; describe the panes' terminal on the server child only.
+    // A configured TERM is kept, but still needs the COLORTERM that nothing else supplies.
+    let inherited = inherited_term.is_some_and(|term| !term.is_empty() && term != "dumb");
+    let blanked = configured.inner().get("TERM").is_some_and(String::is_empty);
+    if inherited && !blanked {
         configured.clone()
+    } else {
+        yinz_runtime::pane_term::with_pane_term(configured)
     }
 }
 
