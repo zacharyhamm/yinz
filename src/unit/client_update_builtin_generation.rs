@@ -123,15 +123,11 @@ fn configure_sdk(fixture: &Fixture) {
     .unwrap();
 }
 
+/// The web app is compiled into the executable. Only its static tree is installed, so a
+/// release marks one of the files there.
 fn install_web(data: &Path, release: &str) {
     let builtins = data.join("plugins/builtins");
     fs::create_dir_all(builtins.join("web/static")).unwrap();
-    fs::write(
-        builtins.join("web.scm"),
-        r#"(define (load config)
-  (yinz-command (hash "HttpAssets" (hash "prefix" "/static/" "directory" "web/static"))))"#,
-    )
-    .unwrap();
     fs::write(
         builtins.join("web/static/generation.js"),
         format!("/* generation {release} */"),
@@ -163,18 +159,23 @@ fn assert_web(fixture: &Fixture, session: &str, release: &str, previous: Option<
                     .then_some((generation, listener.record.address))
             })
     });
-    let mut connection = TcpStream::connect_timeout(&address, TIMEOUT).unwrap();
-    connection.set_read_timeout(Some(TIMEOUT)).unwrap();
-    write!(
-        connection,
-        "GET /static/generation.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut reply = String::new();
-    connection.read_to_string(&mut reply).unwrap();
-    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let get = |path: &str| {
+        let mut connection = TcpStream::connect_timeout(&address, TIMEOUT).unwrap();
+        connection.set_read_timeout(Some(TIMEOUT)).unwrap();
+        write!(
+            connection,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        connection.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{path}: {reply}");
+        reply.split_once("\r\n\r\n").unwrap().1.to_owned()
+    };
+    assert!(get("/").contains(r#"<div id="app"></div>"#));
+    assert!(get("/login").contains(r#"id="login-form""#));
     assert_eq!(
-        reply.split_once("\r\n\r\n").unwrap().1,
+        get("/static/generation.js"),
         format!("/* generation {release} */")
     );
     generation
@@ -454,6 +455,7 @@ fn exchange(rollback: bool) {
     install_scheme(&a.data, "A");
     install_scheme(&release, "B");
     install_web(&a.data, "A");
+    assert!(!a.data.join("plugins/builtins/web.scm").exists());
     install_web(&release, "B");
     configure_web(&a);
     configure_web(&b);

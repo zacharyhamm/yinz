@@ -1313,7 +1313,7 @@ fn launch(
 }
 
 fn launch_reply(response: AgentResponse, kind: &str, senders: &ThreadSenders) -> Result<Value> {
-    use yinz_types::agent::launch::{LaunchOutcome, LaunchReason};
+    use yinz_types::agent::launch::{LaunchOutcome, LaunchReason, ProcessState};
     let receipt = response
         .launch
         .ok_or_else(|| error("unavailable", "Launch receipt unavailable"))?;
@@ -1350,6 +1350,22 @@ fn launch_reply(response: AgentResponse, kind: &str, senders: &ThreadSenders) ->
             Err(error(
                 "destination_closed",
                 "The launch destination has closed.",
+            ))
+        },
+        // Preparation failed and everything it reserved is gone, so a corrected launch under a
+        // new ID cannot start a second agent. The receipt omits Git's message: a replay has none.
+        LaunchOutcome::Failed
+            if receipt.reason == Some(LaunchReason::PrepareFailed)
+                && receipt.process == ProcessState::NotStarted
+                && !receipt.resources.cleanup_pending =>
+        {
+            Err(error(
+                "launch_rejected",
+                response.message.unwrap_or_else(|| {
+                    "No agent was started: preparing the checkout failed. \
+                     Check the branch and worktree, then start again."
+                        .into()
+                }),
             ))
         },
         outcome => {
@@ -2091,6 +2107,5 @@ fn execute(
 #[path = "unit/web_agents.rs"]
 pub(crate) mod tests;
 
-#[cfg(test)]
 #[path = "web_routes.rs"]
-mod web_routes;
+pub(crate) mod web_routes;

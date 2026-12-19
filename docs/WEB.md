@@ -10,9 +10,9 @@ Native auth endpoints and rejected requests never dispatch to the plugin.
 ## Local startup and smoke test
 
 From this checkout, install both its binary and builtin files into private
-scratch directories. `--data-dir` installs the builtin Scheme plugins, including
-`web.scm` and the app's frontend under `plugins/builtins/web/static/`, before the
-binary. Do not copy a binary from another worktree or share `target/`.
+scratch directories. `--data-dir` installs the builtin plugin files, including
+the web app's frontend under `plugins/builtins/web/static/`, before the
+binary. The app's server side is part of the binary. Do not copy a binary from another worktree or share `target/`.
 The development profile avoids a release build for this local check:
 
 ```sh
@@ -353,12 +353,20 @@ connection's place under the connection limit and its five-minute lifetime.
 The default web plugin is the builtin `web` plugin (`yinz:web`, through the
 default `web` alias with `shared true`). Only the session that serves
 `web { enabled true }` loads it, headless. Builtins already hold `RunCommands`,
-so it publishes without a permission prompt. Its `load` calls
-`(yinz-web-agent-app configuration)`, which registers the routes and render
-hooks, freezes `builtin:web/static` under `/static/` and publishes `/` and
-`/login`. The route and hook contract is in
-[the SDK reference](PLUGIN_SDK.md#standard-agent-app); replace the plugin with
-`web { plugin "…" }` to customize it.
+so it publishes without a permission prompt. It is a Rust SDK plugin inside the
+Yinz executable. The server runs its own verified image as the plugin process,
+so a live update or rollback keeps the app and the server on the same version.
+Its `load` subscribes to the agent-view replies, freezes `builtin:web/static`
+under `/static/` and publishes `/` and `/login`. If a step fails, the load fails
+and the server retries it within the startup budget above. Only the static files
+are installed separately. A `web.scm` left in `plugins/builtins/` by an older
+installation is ignored.
+
+Replace the plugin with `web { plugin "…" }` to customize the app. The builtin
+has no render hooks. A custom Steel plugin gets the same routes, pages and
+overridable hooks from
+[`yinz-web-agent-app`](PLUGIN_SDK.md#standard-agent-app), which the builtin
+does not call.
 
 The only plugin configuration the app reads is `title`: 1–64 characters, not
 blank and without control characters. Anything else keeps the default `yinz`.
@@ -525,7 +533,14 @@ plugin configuration or secrets.
   the choices: in a sheet on narrower screens, inline in the Start panel at
   1100 CSS pixels and wider. **Cancel** keeps it available. If Yinz confirms
   the destination group closed, **Start in active group** opens a fresh
-  submission for the serving session’s active group. At 1100 CSS pixels and
+  submission for the serving session’s active group. If Yinz reports that no
+  agent was started, for example because the branch name is taken, the form
+  stays open with your choices and the error. Correct them and choose
+  **Start agent** to send a new submission. This also works after a lost
+  response: **Check launch** then says “No agent was started: preparing the
+  checkout failed. Check the branch and worktree, then start again.” and
+  restores the form. The original Git error is shown only in the first response.
+  Other failures keep **Check launch**, because an agent may be running. At 1100 CSS pixels and
   wider, an open Start panel stays open while you browse agents and groups, and
   launches into the group the list shows when you submit it.
 - On phones, **More actions** offers **Dupe agent**, which starts a fresh
@@ -540,7 +555,11 @@ plugin configuration or secrets.
   window narrows or when you switch the Timeline, Term or (on phones) Details tab. If a
   toolbar Dupe or Fork is sent but not confirmed, its error names the action,
   says the launch is saved and offers **Check launch**. At 1100 CSS pixels and
-  wider, this recovery opens in the Right Inspector.
+  wider, this recovery opens in the Right Inspector. If Yinz reports that no
+  agent was started, the saved launch is cleared, the error appears where you
+  started the launch, and nothing is sent again until you press **Dupe agent**
+  or **Fork agent**. If the saved launch came from **Start agent**, choose
+  **Edit start form** to reopen that form with the same choices.
 - In a serving-session agent's **More actions** menu (phones) or action toolbar
   (720px and wider), **Move agent** (**Move**) shows its
   location and lets you choose a group and tab by name and ID. You can also
@@ -995,24 +1014,30 @@ are recorded in the implementation evidence, not here.
 
 | Layer | Command | Real | Mocked |
 | --- | --- | --- | --- |
-| Scheme routes, validation, hooks and pages | `cargo x test -p yinz-plugin-host -E 'test(scheme_builtin_web_)'` | Builtin `web.scm` and SDK in a plugin worker | Every host command: `AgentView` replies, `HttpRespond`, `HttpAssets`, `HttpPublish` |
+| Builtin plugin: publication, routes, replies, expiry and unload | `cargo x test -- -p yinz-builtins --features web-render --no-tests fail -E 'test(/web/)'` | The Rust `web` plugin, its actions and page rendering in the SDK harness | Every host command: `AgentView` replies, `HttpRespond`, `HttpAssets`, `HttpPublish`; timers |
+| Builtin request decoding and SDK parity | `cargo x test -p yinz-plugin-host -E 'test(/web_routes/)'` | Production decoder and the Rust and Steel apps' requests and responses | Agent-view replies |
+| Public Steel app: routes, hooks, sections and pages | `cargo x test -p yinz-plugin-host -E 'test(scheme_web_agent_app_unit)'` | `yinz-web-agent-app` and the custom fixtures in a plugin worker | Every host command, as above |
 | Builtin loading | `cargo x test -p yinz-plugin-host -E 'test(migrated_builtins_load_through_the_real_host_dispatcher)'` | Host dispatcher publishing the installed `web` tree | No listener |
 | SDK installation and JSON checks | `cargo x test -p yinz-steel -E 'test(/web/)'` | Steel runtime | Host command sink |
 | Static tree | `cargo x test -p yinz-steel-builtins -E 'test(/web_tests::/)'` | Shipped `web/static` files: installation, served-file allowlist and limits, page and manifest references, import graph, vendor provenance and digests, the single HTML sink, CSP-safe templates | — |
 | Retained builtin assets | `cargo x test -p yinz-runtime -E 'test(nested_static_assets_survive_exchange_without_unserved_records)'` | Nested `web/static` files across installation exchange | Temporary data directory |
 | Frontend logic | `node --test yinz-steel-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs` | `api.js`, `app-route.js`, `section-host.js`, `timeline.js`, `submission.js`, `push.js` | Injected fetch, storage, clocks, timers and section modules |
 | Plugin sections | `cargo x integration-test -E 'test(web_sections_)' -j 16` | Listener, auth, plugin host and the `testing-fixtures/web-sections.scm` wrapper: sections bootstrap, nested `/static/plugins/` assets, authenticated section route, unchanged CSP | Fake PTY |
-| Production HTTP | `cargo x integration-test -E 'test(web_builtin_production_http)' -j 16` | Listener, password and bearer auth, plugin host, worker and the default builtin from this checkout | Pane OS and processes (TestRunner's fake PTY) |
-| Startup recovery | `cargo x integration-test -E 'test(web_startup_)' -j 16` | Production listener/pulse/host/publication, GET/login/HEAD recovery, finite budget, real 60-second unpublished deadline, native auth/subscriptions | Disposable builtin fault; fake PTY |
+| Production HTTP | `cargo x integration-test -E 'test(web_builtin_production_http)' -j 16` | Listener, password and bearer auth, plugin host, the default builtin from this checkout in its own process, real terminals | Scripted shell |
+| Clean and stale installations | `cargo x integration-test -E 'test(/web_builtin_(clean_install_without_scheme\|ignores_stale_scheme)/)' -j 16` | Default app without Scheme files, and beside a stale `web.scm` | Scripted shell |
+| Rejected checkout and detached client | `cargo x integration-test -E 'test(/web_builtin_(rejected_checkout\|answers_a_launch)/)' -j 16` | Launches through Git in a real server: `launch_rejected`, its replay, one corrected agent, and a reply after the only terminal detaches | Scripted provider executables |
+| Startup recovery | `cargo x integration-test -E 'test(web_startup_)' -j 16` | Production listener/pulse/host/publication, GET/login/HEAD recovery, finite budget, real 60-second unpublished deadline, native auth/subscriptions | Disposable fault in a custom app or in the builtin's static tree; fake PTY for the custom app |
 | Live update and rollback | `cargo x test -p yinz -E 'test(web_startup_live_update_)' -j 4` | Real source/destination binaries, headless inventory, paused restoration, pages/assets and existing browser identity | Disposable local installation |
 | Custom app compatibility | `cargo x integration-test -- -E 'test(enabled_health_starting_rename_clear_and_terminal_usable) \| test(missing_invalid_password_then_write_binds_and_config_waits_for_next_start) \| test(web_transport_authenticated_steel_and_native_frozen_site) \| test(web_sdk_authenticated_routes_pages_assets_and_failures)' -j 16` | Existing auth, permission, publication, reload/stop and startup-only configuration callers | Disposable sessions; fake PTY |
 | Deferred load readiness | `cargo x test -- -p yinz-steel -E 'test(web_startup_load_completion_waits_for_its_deferred_and_rejects_failure)'` | Successful and failed deferred load completion consumed by host readiness | Confined runtime |
 | Browser flows | `web_builtin_browser_phone_flows` and `web_builtin_browser_phone_flows_plugin_sections`, see below | Headless Firefox via Playwright, frozen pages, native login; the sections test also runs the fixture's modules and live section route | Agent-data API, intercepted with fixed fixtures |
 
-Against the fake PTY, the production test records native behavior rather than
-success paths: keys return HTTP `200` with outcome `status_unavailable` (the
-process cannot be verified, so nothing is delivered); a prompt with a wrong
-`session_id` returns `409 target_changed` before delivery; focus returns
+The default app runs the server's executable, which in-process test sessions do
+not have, so its tests use `TestRunner::start_with_plugin_server` with scripted
+shells and provider executables. The production test records native behavior
+rather than success paths: keys return HTTP `200` with outcome
+`status_unavailable` (the pane runs a plain shell, so no agent process can be
+verified and nothing is delivered); a prompt with a wrong `session_id` returns `409 target_changed` before delivery; focus returns
 `{"ok":true}` with a terminal attached and `409 unavailable` "No terminal
 attached" after detaching.
 

@@ -776,7 +776,7 @@ fn web_agent_launch_rechecks_the_repository_after_reserving_a_pane() {
                 host.senders.send_to_pty(instruction).unwrap();
             }
             let failure = pending.join().unwrap();
-            assert_eq!(failure["error"]["code"], "launch_failed", "{failure}");
+            assert_eq!(failure["error"]["code"], "launch_rejected", "{failure}");
             let expected = if new_worktree {
                 "checkout changed"
             } else {
@@ -800,6 +800,48 @@ fn web_agent_launch_rechecks_the_repository_after_reserving_a_pane() {
         assert!(host.commands.lock().is_empty());
         assert!(!root.path().join("custom-checkouts/topic").exists());
     }
+}
+
+#[test]
+fn web_agent_launch_rejects_a_failed_checkout_and_starts_one_corrected_agent() {
+    use super::super::{launch_transaction::tests::Host, web_agents};
+
+    // Git cannot create main/topic while the branch main exists.
+    let (root, data) = repository();
+    let host = Host::new(false, true, false);
+    let launch = |id: &str, branch: &str| {
+        let input = serde_json::json!({
+            "op":"launch", "kind":"codex", "project":"project",
+            "checkout":{"type":"new","branch":branch},
+            "submission_id":format!("{}.{id}", yinz_bus::agent_launch::server_instance())
+        });
+        web_agents::handle(
+            &input.to_string(),
+            true,
+            ClientId::new(1),
+            &host.senders,
+            &data,
+        )
+    };
+    let first = launch("rejected", "main/topic");
+    assert_eq!(first["error"]["code"], "launch_rejected", "{first}");
+    let message = first["error"]["message"].as_str().unwrap();
+    assert!(message.contains("refs/heads/main"), "{message}");
+    let replay = launch("rejected", "main/topic");
+    assert_eq!(
+        replay["error"],
+        serde_json::json!({
+            "code":"launch_rejected",
+            "message":"No agent was started: preparing the checkout failed. \
+                       Check the branch and worktree, then start again.",
+        })
+    );
+    assert!(host.commands.lock().is_empty());
+    let started = launch("corrected", "topic");
+    assert!(started["ok"]["pane_id"].is_string(), "{started}");
+    assert_eq!(launch("corrected", "topic"), started);
+    assert_eq!(host.commands.lock().len(), 1);
+    assert!(root.path().join("custom-checkouts/topic/.git").is_file());
 }
 
 #[test]

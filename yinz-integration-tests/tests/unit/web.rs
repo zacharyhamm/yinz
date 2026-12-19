@@ -7,7 +7,7 @@ use std::{
 };
 use yinz_integration_tests::{claim_first_terminal_and_wait_for_prompt, TestRunner, TERMINAL_SIZE};
 use yinz_test_support::{default_timeout, Watched};
-use yinz_types::input::actions::Action;
+use yinz_types::{input::actions::Action, internal_ids::TerminalId};
 use yinz_web::{auth::password, listener_file::ListenerRecord};
 use zeroize::Zeroizing;
 
@@ -614,16 +614,13 @@ fn seed_run(
     run
 }
 /// Establish a live codex identity, session ID `web-native`, on a fake terminal pane.
-fn report_codex_session_start(
-    session: &yinz_integration_tests::TestSession,
-    terminal: &yinz_integration_tests::FakePtyHandle,
-) {
+fn report_codex_session_start(session: &yinz_integration_tests::TestSession, terminal: TerminalId) {
     report_session_start(session, terminal, "codex", "web-native");
 }
 
 fn report_session_start(
     session: &yinz_integration_tests::TestSession,
-    terminal: &yinz_integration_tests::FakePtyHandle,
+    terminal: TerminalId,
     kind: &str,
     conversation: &str,
 ) {
@@ -632,7 +629,7 @@ fn report_session_start(
 
 fn report_session_start_in(
     session: &yinz_integration_tests::TestSession,
-    terminal: &yinz_integration_tests::FakePtyHandle,
+    terminal: TerminalId,
     kind: &str,
     conversation: &str,
     cwd: Option<&std::path::Path>,
@@ -666,14 +663,14 @@ fn report_session_start_in(
     sender
         .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
             report_id: trace.report_id,
-            pane_id: yinz_types::pane_id::PaneId::Terminal(terminal.terminal_id()),
+            pane_id: yinz_types::pane_id::PaneId::Terminal(terminal),
             state: match hook_outcome(kind, &hook) {
                 HookOutcome::Reported(agent) => AgentReportState::Set(agent),
                 _ => panic!("session start"),
             },
             event: Some(AgentEvent::from_hook(
                 kind,
-                terminal.terminal_id(),
+                terminal,
                 &hook,
                 serde_json::to_string(&hook).unwrap(),
             )),
@@ -732,7 +729,7 @@ fn web_agents_configured_steel_native_list_history_guarded_screen_and_detached_f
         "Native web retained conversation"
     );
     assert_eq!(history["ok"]["previous_run"], "previous");
-    report_codex_session_start(&session, &terminal);
+    report_codex_session_start(&session, terminal.terminal_id());
     terminal.output(b"WEB GUARDED READ CONTENT\r\n");
     session.wait_until("native agent screen content", |s| {
         s.contains("WEB GUARDED READ CONTENT")
@@ -915,6 +912,9 @@ document.querySelector('form').addEventListener('submit', async (event) => {
 #[path = "web_http.rs"]
 mod http;
 use http::*;
+#[path = "web_panes.rs"]
+mod panes;
+use panes::{Pane, Panes};
 impl Reply {
     #[track_caller]
     fn error_code(&self, status: u16) -> String {
@@ -958,7 +958,7 @@ fn terminal_socket_streams_the_builtin_terminal(
     addr: SocketAddr,
     token: &str,
     reference: &serde_json::Value,
-    terminal: &yinz_integration_tests::FakePtyHandle,
+    terminal: &Pane,
     session: &yinz_integration_tests::TestSession,
 ) {
     use serde_json::json;
@@ -1033,7 +1033,7 @@ fn terminal_socket_streams_the_builtin_terminal(
         assert_eq!(frame["terminal"]["snapshot"], false, "{frame}");
         streamed.extend(decode(&frame));
     }
-    // The fake PTY's process is unmanaged, so the guarded write is refused and the
+    // The pane runs a shell rather than the agent, so the guarded write is refused and the
     // socket reports why before closing.
     let input = json!({"type": "input", "data": "eA=="});
     socket.send(Message::text(input.to_string())).unwrap();
@@ -1061,11 +1061,10 @@ fn terminal_socket_streams_the_builtin_terminal(
 #[test]
 fn web_builtin_production_http() {
     use serde_json::json;
-    // Pane OS and process execution is fake: TestRunner's FakeServerOsApi and fake PTY stand in
-    // for real shells. The HTTP listener, native password and bearer authentication, plugin host,
-    // supervised compilation worker and the builtin yinz:web plugin, installed from this checkout
-    // with its frontend, are the production paths. No custom web plugin is configured.
-    yinz_integration_tests::test_env::init();
+    // The server is the real `yinz` binary, so the builtin yinz:web plugin runs from its verified
+    // executable. The listener, authentication, plugin host, PTYs and the frontend installed from
+    // this checkout are the production paths. Only the shell in the pane is scripted.
+    let panes = Panes::install(&[]);
     let dir = private_data();
     set(dir.path());
     let checkout = tempfile::tempdir().unwrap();
@@ -1087,8 +1086,8 @@ fn web_builtin_production_http() {
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
         .with_config("web { enabled true; port 0; }")
-        .start();
-    let terminal = claim_first_terminal_and_wait_for_prompt(&session);
+        .start_with_plugin_server(&panes.script());
+    let terminal = panes.shell();
     let addr = records.serving(session.session_name());
 
     // Frozen pages, waiting on published content rather than publication counts.
@@ -1259,7 +1258,7 @@ fn web_builtin_production_http() {
     }
 
     // A live agent identity through the real report IPC, on a fake terminal.
-    report_codex_session_start(&session, &terminal);
+    report_codex_session_start(&session, terminal.terminal_id());
     terminal.output(b"WEB BUILTIN SCREEN CONTENT\r\n");
     session.wait_until("builtin agent screen content", |s| {
         s.contains("WEB BUILTIN SCREEN CONTENT")
@@ -1442,7 +1441,7 @@ fn web_builtin_production_http() {
     .unwrap();
     assert!(bytes.windows(update.len()).any(|window| window == update));
 
-    // Exercise the full native → Steel → HTTP response path at the maximum part size.
+    // Exercise the full native → plugin → HTTP response path at the maximum part size.
     let pair = "\x1b[38;2;123;145;167mA\x1b[38;2;201;211;221mB";
     let row = format!("{}\r\n", pair.repeat(40));
     let marker = "WEB MULTIPART COMPLETE";
@@ -1519,8 +1518,7 @@ fn web_builtin_production_http() {
     );
     assert_eq!(invalid.error_code(400), "invalid");
 
-    // Guarded keys need a verifiable live agent process. The fake PTY's process is unmanaged
-    // and has no bracketed paste, so native preserves a non-success outcome inside HTTP 200
+    // Guarded keys need a verifiable live agent process. The pane runs a plain shell, so native preserves a non-success outcome inside HTTP 200
     // and sends nothing; the client reads response.outcome, never the status alone.
     let keys = call_ok(
         addr,
@@ -1614,6 +1612,7 @@ fn web_builtin_siri_pair_search_and_launch_once() {
     use agent_proto::{projects, store};
     use serde_json::json;
 
+    let panes = Panes::install(&[]);
     let root = yinz_integration_tests::test_env::write_git_repository("siri-swamp", "trunk")
         .canonicalize()
         .unwrap();
@@ -1632,8 +1631,8 @@ fn web_builtin_siri_pair_search_and_launch_once() {
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
         .with_config("web { enabled true; port 0; }")
-        .start();
-    let first = claim_first_terminal_and_wait_for_prompt(&session);
+        .start_with_plugin_server(&panes.script());
+    let first = panes.shell();
     let addr = records.serving(session.session_name());
     wait_public(addr, "/", r#"<div id="app"></div>"#);
     let asset = fetch(addr, "GET", "/static/talk-to-yinz.shortcut", "");
@@ -1675,7 +1674,7 @@ fn web_builtin_siri_pair_search_and_launch_once() {
         session.session_name(),
         first.terminal_id().get(),
     );
-    report_codex_session_start(&session, &first);
+    report_codex_session_start(&session, first.terminal_id());
     let mut entry = run.entries[0].clone();
     entry.revision += 1;
     entry.text = format!("{} session renewal", "word ".repeat(130));
@@ -1721,8 +1720,8 @@ fn web_builtin_siri_pair_search_and_launch_once() {
     let launch = "Open a new Claude agent in a swamp worktree";
     let receipt = say(launch);
     assert_eq!(command(launch_id, launch), receipt);
-    let claude = session.expect_pty_spawn();
-    let cwd = claude.run_command().cwd.unwrap();
+    let claude = panes.next("claude");
+    let cwd = claude.cwd();
     assert_eq!(cwd.parent().unwrap(), root.join("branches"));
     assert!(cwd
         .file_name()
@@ -1731,7 +1730,7 @@ fn web_builtin_siri_pair_search_and_launch_once() {
         .unwrap()
         .starts_with("siri-"));
     assert_eq!(std::fs::read_dir(root.join("branches")).unwrap().count(), 1);
-    report_session_start(&session, &claude, "claude", "siri-claude");
+    report_session_start(&session, claude.terminal_id(), "claude", "siri-claude");
     let open = say("Show me that agent");
     assert!(
         open["path"]
@@ -1873,6 +1872,10 @@ fn web_builtin_manage_agent_routes() {
         .canonicalize()
         .unwrap();
     let detached = root.join("side");
+    let unrelated = write_git_repository("unregistered-source", "main")
+        .canonicalize()
+        .unwrap();
+    let panes = Panes::install(&[&root, &unrelated]);
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")
             .args(args)
@@ -1898,8 +1901,8 @@ fn web_builtin_manage_agent_routes() {
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
         .with_config("web { enabled true; port 0; }")
-        .start();
-    let _shell = claim_first_terminal_and_wait_for_prompt(&session);
+        .start_with_plugin_server(&panes.script());
+    panes.shell();
     let addr = records.serving(session.session_name());
     wait_public(addr, "/", r#"<div id="app"></div>"#);
     let token = login(addr);
@@ -1946,7 +1949,7 @@ fn web_builtin_manage_agent_routes() {
         "unauthenticated"
     );
     let launched = call_ok(addr, "POST", "/api/agent/launch", &token, &body);
-    let agent = session.expect_pty_spawn();
+    let agent = panes.next("codex");
     assert_eq!(
         launched["pane_id"],
         yinz_types::pane_id::PaneId::Terminal(agent.terminal_id()).to_string()
@@ -1956,7 +1959,7 @@ fn web_builtin_manage_agent_routes() {
         session.session_name(),
         agent.terminal_id().get(),
     );
-    assert_eq!(agent.run_command().cwd, Some(detached.clone()));
+    assert_eq!(agent.cwd(), detached);
     assert_eq!(
         git(&[
             "-C",
@@ -1993,11 +1996,11 @@ fn web_builtin_manage_agent_routes() {
         created
     );
     assert!(!root.join("branches/topic-2").exists());
-    let second = session.expect_pty_spawn();
-    assert_eq!(second.run_command().cwd, Some(root.join("branches/topic")));
+    let second = panes.next("codex");
+    assert_eq!(second.cwd(), root.join("branches/topic"));
     assert_eq!(git(&["rev-parse", "topic"]), git(&["rev-parse", "trunk"]));
 
-    report_codex_session_start(&session, &agent);
+    report_codex_session_start(&session, agent.terminal_id());
     let list = || call_ok(addr, "GET", "/api/agents", &token, "");
     let rows = list();
     let row = rows["agents"]
@@ -2035,7 +2038,7 @@ fn web_builtin_manage_agent_routes() {
         json!({"session":launched["session"],"pane_id":launched["pane_id"],"agent":reference})
     );
     assert_eq!(
-        status("retired.first", reference).error_code(409),
+        status("b0a5aea3-c1bf-4ac7-8df0-76127f928c2c.first", reference).error_code(409),
         "target_changed"
     );
     assert_eq!(
@@ -2098,8 +2101,8 @@ fn web_builtin_manage_agent_routes() {
             call_ok(addr, "POST", "/api/agent/launch", &token, &body),
             started
         );
-        let pane = session.expect_pty_spawn();
-        report_session_start(&session, &pane, "codex", id);
+        let pane = panes.next("codex");
+        report_session_start(&session, pane.terminal_id(), "codex", id);
         let rows = list();
         let row = rows["agents"]
             .as_array()
@@ -2124,8 +2127,12 @@ fn web_builtin_manage_agent_routes() {
             &token,
             &source_body.to_string(),
         );
-        let child = session.expect_pty_spawn();
-        assert_eq!(child.run_command().cwd.as_deref(), Some(root.as_path()));
+        let child = panes.next(if operation == "fork" {
+            "cursor-agent"
+        } else {
+            "codex"
+        });
+        assert_eq!(child.cwd(), root);
         assert_eq!(
             child_launch["pane_id"],
             format!("terminal_{}", child.terminal_id())
@@ -2159,11 +2166,10 @@ fn web_builtin_manage_agent_routes() {
         );
     }
 
-    let unrelated = write_git_repository("unregistered-source", "main");
     let non_git = tempfile::tempdir().unwrap();
     let worktree = non_git.path().join("worktree");
     assert!(std::process::Command::new("git")
-        .current_dir(unrelated)
+        .current_dir(&unrelated)
         .args(["worktree", "add", "--detach"])
         .arg(&worktree)
         .status()
@@ -2174,7 +2180,13 @@ fn web_builtin_manage_agent_routes() {
         ("dupe", "codex", worktree.as_path()),
         ("fork", "cursor", non_git.path()),
     ] {
-        report_session_start_in(&session, &agent, "codex", "web-native", Some(cwd));
+        report_session_start_in(
+            &session,
+            agent.terminal_id(),
+            "codex",
+            "web-native",
+            Some(cwd),
+        );
         let endpoint = format!("/api/agent/{op}");
         let mut request = json!({"agent":reference, "submission_id":format!("{instance}.{op}")});
         if op == "fork" {
@@ -2187,16 +2199,13 @@ fn web_builtin_manage_agent_routes() {
         );
         let reply = call_ok(addr, "POST", &endpoint, &token, &body);
         assert_eq!(reply["kind"], kind);
-        let pane = session.expect_pty_spawn();
-        assert_eq!(pane.run_command().cwd.as_deref(), Some(cwd));
-        assert!(pane.run_command().target.is_local());
-        let executable = if kind == "cursor" {
+        let pane = panes.next(if kind == "cursor" {
             "cursor-agent"
         } else {
             kind
-        };
-        assert!(pane.run_command().args.iter().any(|arg| arg == executable));
-        report_session_start(&session, &pane, kind, op);
+        });
+        assert_eq!(pane.cwd(), cwd.canonicalize().unwrap());
+        report_session_start(&session, pane.terminal_id(), kind, op);
         let rows = list();
         let child = rows["agents"]
             .as_array()
@@ -2226,10 +2235,9 @@ fn web_builtin_manage_agent_routes() {
                 "launch_conflict"
             );
         }
+        // A fork from its own provider is invalid before its ID is compared, so the cursor
+        // child keeps the claude request above.
         request["agent"] = child["ref"].clone();
-        if op == "fork" {
-            request["kind"] = json!(kind);
-        }
         assert_eq!(
             call(addr, "POST", &endpoint, Some(&token), &request.to_string()).error_code(409),
             "launch_conflict"
@@ -2238,7 +2246,7 @@ fn web_builtin_manage_agent_routes() {
     }
     report_session_start_in(
         &session,
-        &agent,
+        agent.terminal_id(),
         "codex",
         "web-native",
         Some(&root.join("gone")),
@@ -2254,53 +2262,6 @@ fn web_builtin_manage_agent_routes() {
         .error_code(400),
         "invalid"
     );
-
-    let ssh = yinz_types::command::PaneTarget::ssh("build-box").unwrap();
-    let remote_dir = Path::new("/remote-only/project");
-    assert_eq!(
-        session
-            .run_actions_reporting(vec![Action::NewTiledPane {
-                direction: None,
-                command: Some(yinz_types::input::command::RunCommandAction {
-                    command: "codex".into(),
-                    target: ssh.clone(),
-                    ..Default::default()
-                }),
-                pane_name: None,
-                near_current_pane: false,
-                no_focus: true,
-                borderless: None,
-                tab_id: None,
-            }])
-            .0,
-        0
-    );
-    let remote = session.expect_pty_spawn();
-    report_session_start_in(
-        &session,
-        &remote,
-        "codex",
-        "remote-source",
-        Some(remote_dir),
-    );
-    let rows = list();
-    let source = rows["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["ref"]["session_id"] == "remote-source")
-        .unwrap();
-    let request = json!({"submission_id":format!("{instance}.remote"),"agent":source["ref"]});
-    call_ok(
-        addr,
-        "POST",
-        "/api/agent/dupe",
-        &token,
-        &request.to_string(),
-    );
-    let child = session.expect_pty_spawn();
-    assert_eq!(child.run_command().target, ssh);
-    assert_eq!(child.run_command().cwd.as_deref(), Some(remote_dir));
 
     close_reserved_web_tab_during_checkout(
         &session,
@@ -2353,6 +2314,240 @@ fn web_builtin_manage_agent_routes() {
     assert_eq!(archived["run"], run.id, "{archived}");
     assert_eq!(archived["events"][0]["markdown"], run.entries[0].text);
     session.quit();
+}
+
+#[test]
+fn web_builtin_rejected_checkout_starts_nothing_and_a_corrected_launch_starts_one() {
+    use agent_proto::{projects, store};
+    use serde_json::json;
+
+    let root = yinz_integration_tests::test_env::write_git_repository("web-rejected", "main")
+        .canonicalize()
+        .unwrap();
+    let panes = Panes::install(&[&root]);
+    let dir = private_data();
+    set(dir.path());
+    let mut project = projects::validate("web-project", root.to_str().unwrap()).unwrap();
+    project.worktree_dir = Some("branches".into());
+    let data = yinz_storage::data_access::DataAccess::sqlite(dir.path());
+    data.plugin_data()
+        .define_entity(store::SHARED, "test", &store::project_def(), false)
+        .unwrap();
+    data.plugin_data()
+        .apply(store::SHARED, &[projects::to_mutation(&project)])
+        .unwrap();
+    let records = Records::new(dir.path().to_owned());
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_config("web { enabled true; port 0; }")
+        .start_with_plugin_server(&panes.script());
+    let shell = panes.shell();
+    let addr = records.serving(session.session_name());
+    wait_public(addr, "/", r#"<div id="app"></div>"#);
+    let token = login(addr);
+    let choices = call_ok(addr, "GET", "/api/agent/launch-choices", &token, "");
+    let instance = choices["server_instance"].as_str().unwrap();
+    let launch = |id: &str, branch: &str| {
+        let body = json!({"submission_id":format!("{instance}.{id}"), "kind":"codex",
+            "project":"web-project", "checkout":{"type":"new","branch":branch}});
+        call(
+            addr,
+            "POST",
+            "/api/agent/launch",
+            Some(&token),
+            &body.to_string(),
+        )
+    };
+    let terminals = || {
+        let (code, listed) =
+            session.run_cli_action_reporting(yinz_cli::args::CliAction::ListPanes {
+                tab: false,
+                command: false,
+                state: false,
+                geometry: false,
+                all: true,
+                json: true,
+            });
+        assert_eq!(code, 0, "{listed}");
+        serde_json::from_str::<Vec<serde_json::Value>>(&listed)
+            .unwrap()
+            .into_iter()
+            .filter(|pane| pane["is_plugin"] == false)
+            .map(|pane| pane["id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let shell = u64::from(shell.terminal_id().get());
+
+    // Git cannot create main/topic while the branch main exists.
+    let first = launch("rejected", "main/topic");
+    assert_eq!(first.error_code(409), "launch_rejected");
+    let message = first.json()["error"]["message"].clone();
+    assert!(
+        message.as_str().unwrap().contains("refs/heads/main"),
+        "{message}"
+    );
+    let replay = launch("rejected", "main/topic");
+    assert_eq!(replay.error_code(409), "launch_rejected");
+    assert_eq!(
+        replay.json()["error"]["message"],
+        "No agent was started: preparing the checkout failed. \
+         Check the branch and worktree, then start again."
+    );
+    assert_eq!(terminals(), [shell]);
+
+    let started = launch("corrected", "topic");
+    assert_eq!(started.status, 200, "{started}");
+    let agent = panes.next("codex");
+    assert_eq!(agent.cwd(), root.join("branches/topic"));
+    assert_eq!(launch("corrected", "topic").json(), started.json());
+    let mut listed = terminals();
+    listed.sort_unstable();
+    assert_eq!(listed, [shell, u64::from(agent.terminal_id().get())]);
+    panes.assert_none_unclaimed();
+    session.quit();
+    records.empty();
+}
+
+/// A request runs under the actor of an attached terminal, but its answer goes to a browser. A
+/// checkout hook holds a launch across the detach of the only terminal client.
+#[test]
+fn web_builtin_answers_a_launch_after_the_only_client_detaches() {
+    use agent_proto::{projects, store};
+    use serde_json::json;
+
+    let root = yinz_integration_tests::test_env::write_git_repository("web-detached", "main")
+        .canonicalize()
+        .unwrap();
+    let panes = Panes::install(&[&root]);
+    let dir = private_data();
+    set(dir.path());
+    let (held, release) = (dir.path().join("held"), dir.path().join("release"));
+    let hook = root.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    yinz_test_support::write_warm_script(
+        &hook,
+        &format!(
+            ": > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n",
+            held.display(),
+            release.display()
+        ),
+    );
+    let mut project = projects::validate("web-project", root.to_str().unwrap()).unwrap();
+    project.worktree_dir = Some("branches".into());
+    let data = yinz_storage::data_access::DataAccess::sqlite(dir.path());
+    data.plugin_data()
+        .define_entity(store::SHARED, "test", &store::project_def(), false)
+        .unwrap();
+    data.plugin_data()
+        .apply(store::SHARED, &[projects::to_mutation(&project)])
+        .unwrap();
+    let records = Records::new(dir.path().to_owned());
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_config("web { enabled true; port 0; }")
+        .start_with_plugin_server(&panes.script());
+    panes.shell();
+    let addr = records.serving(session.session_name());
+    wait_public(addr, "/", r#"<div id="app"></div>"#);
+    let token = login(addr);
+    let choices = call_ok(addr, "GET", "/api/agent/launch-choices", &token, "");
+    let instance = choices["server_instance"].as_str().unwrap();
+    let body = json!({"submission_id":format!("{instance}.held"), "kind":"codex",
+        "project":"web-project", "checkout":{"type":"new","branch":"held"}})
+    .to_string();
+    let launch = {
+        let (token, body) = (token.clone(), body.clone());
+        std::thread::spawn(move || call(addr, "POST", "/api/agent/launch", Some(&token), &body))
+    };
+    wait_http("the checkout hook to hold the launch", || held.exists());
+    session.detach_main_client();
+    // Admitted with no terminal attached, while the earlier request is still open.
+    assert_eq!(
+        call(addr, "GET", "/api/agents", Some(&token), "").status,
+        200
+    );
+    assert!(!launch.is_finished());
+    std::fs::write(&release, "").unwrap();
+    let launched = launch.join().unwrap();
+    assert_eq!(launched.status, 200, "{launched}");
+    let agent = panes.next("codex");
+    assert_eq!(agent.cwd(), root.join("branches/held"));
+    assert_eq!(
+        launched.json()["pane_id"],
+        format!("terminal_{}", agent.terminal_id().get())
+    );
+    assert_eq!(
+        call(addr, "POST", "/api/agent/launch", Some(&token), &body).json(),
+        launched.json()
+    );
+    panes.assert_none_unclaimed();
+    session.quit();
+    records.empty();
+}
+
+/// The in-process server's fake PTYs record the target of a launch without contacting its host.
+/// A custom app serves the routes there, because the builtin needs the server executable.
+#[test]
+fn web_custom_app_dupes_a_remote_agent_on_its_host() {
+    use serde_json::json;
+    let dir = private_data();
+    set(dir.path());
+    let (_, url) = custom_app(dir.path());
+    let records = Records::new(dir.path().to_owned());
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_config(&format!("web {{ enabled true; port 0; plugin {url:?}; }}"))
+        .start();
+    claim_first_terminal_and_wait_for_prompt(&session);
+    let addr = records.serving(session.session_name());
+    wait_public(addr, "/", r#"<div id="app"></div>"#);
+    let token = login(addr);
+    let choices = call_ok(addr, "GET", "/api/agent/launch-choices", &token, "");
+    let instance = choices["server_instance"].as_str().unwrap();
+    let ssh = yinz_types::command::PaneTarget::ssh("build-box").unwrap();
+    let remote_dir = Path::new("/remote-only/project");
+    let pane = Action::NewTiledPane {
+        direction: None,
+        command: Some(yinz_types::input::command::RunCommandAction {
+            command: "codex".into(),
+            target: ssh.clone(),
+            ..Default::default()
+        }),
+        pane_name: None,
+        near_current_pane: false,
+        no_focus: true,
+        borderless: None,
+        tab_id: None,
+    };
+    assert_eq!(session.run_actions_reporting(vec![pane]).0, 0);
+    let remote = session.expect_pty_spawn();
+    report_session_start_in(
+        &session,
+        remote.terminal_id(),
+        "codex",
+        "remote-source",
+        Some(remote_dir),
+    );
+    let rows = call_ok(addr, "GET", "/api/agents", &token, "");
+    let source = rows["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["ref"]["session_id"] == "remote-source")
+        .unwrap();
+    let request = json!({"submission_id":format!("{instance}.remote"),"agent":source["ref"]});
+    call_ok(
+        addr,
+        "POST",
+        "/api/agent/dupe",
+        &token,
+        &request.to_string(),
+    );
+    let child = session.expect_pty_spawn();
+    assert_eq!(child.run_command().target, ssh);
+    assert_eq!(child.run_command().cwd.as_deref(), Some(remote_dir));
+    session.quit();
+    records.empty();
 }
 
 /// The worktree root, the browser package and the provisioned Playwright browsers.
@@ -2507,7 +2702,7 @@ fn web_builtin_browser_phone_flows() {
     // the provisioning command and never skips.
     let tooling = browser_tooling();
 
-    yinz_integration_tests::test_env::init();
+    let panes = Panes::install(&[]);
     let dir = private_data();
     set(dir.path());
     let checkout = tempfile::tempdir().unwrap();
@@ -2529,8 +2724,8 @@ fn web_builtin_browser_phone_flows() {
     let session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
         .with_config("web { enabled true; port 0; }")
-        .start();
-    let _terminal = claim_first_terminal_and_wait_for_prompt(&session);
+        .start_with_plugin_server(&panes.script());
+    panes.shell();
     let addr = records.serving(session.session_name());
     wait_public(addr, "/", r#"<div id="app"></div>"#);
     wait_public(addr, "/login", r#"id="login-form""#);
@@ -2543,6 +2738,10 @@ fn configured_fixture_url(name: &str, grants: Vec<yinz_types::data::PermissionTy
         .unwrap()
         .join("yinz-steel-builtins/assets/plugins/testing-fixtures")
         .join(name);
+    granted_url(&source, grants)
+}
+
+fn granted_url(source: &Path, grants: Vec<yinz_types::data::PermissionType>) -> String {
     let url = format!("file:{}", source.display());
     let cache_path = yinz_integration_tests::test_env::paths()
         .permissions_cache()
@@ -2650,18 +2849,44 @@ fn web_builtin_browser_phone_flows_plugin_sections() {
     run_browser_checks(tooling, addr, BrowserSuite::Sections, session, records);
 }
 
+/// The public standard app as a custom plugin, whose source a test can break and repair. The
+/// builtin app has no source: [`web_startup_builtin_recovers_with_its_static_tree`] covers it.
+fn custom_app(dir: &Path) -> (PathBuf, String) {
+    let entry = dir.join("custom-web.scm");
+    std::fs::write(
+        &entry,
+        r#"(define (load configuration)
+  (yinz-then (yinz-wait-for-permissions '("RunCommands"))
+    (lambda (_) (yinz-web-agent-app configuration) #f)))"#,
+    )
+    .unwrap();
+    let url = granted_url(&entry, vec![yinz_types::data::PermissionType::RunCommands]);
+    (entry, url)
+}
+
+/// Native reserves /api/, so this app's only publication is refused.
+const UNPUBLISHABLE_APP: &str = r#"(define (load configuration)
+  (yinz-then (yinz-wait-for-permissions '("RunCommands")) (lambda (_)
+    (yinz-command (hash "HttpPublish" (hash "path" "/api/private"
+      "content_type" "text/plain; charset=utf-8"
+      "body" "private startup fixture /secret/path token"))))))"#;
+
 fn startup_recovery(method: &str, path: &str, unpublished: bool) {
     use yinz_types::web::ApplicationPhase as Phase;
     yinz_integration_tests::test_env::init();
     let dir = private_data();
     set(dir.path());
-    let entry = dir.path().join("plugins/builtins/web.scm");
+    let (entry, url) = custom_app(dir.path());
     let healthy = std::fs::read(&entry).unwrap();
-    std::fs::write(&entry, if unpublished { "(define (load config) #f)" } else { r#"(define (load config) (yinz-command (hash "HttpPublish" (hash "path" "/api/private" "content_type" "text/plain; charset=utf-8" "body" "private startup fixture /secret/path token"))))"# }).unwrap();
+    if unpublished {
+        std::fs::write(&entry, "(define (load config) #f)").unwrap();
+    } else {
+        std::fs::write(&entry, UNPUBLISHABLE_APP).unwrap();
+    }
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
-        .with_config("web { enabled true; port 0; }")
+        .with_config(&format!("web {{ enabled true; port 0; plugin {url:?}; }}"))
         .start();
     let addr = records.serving(session.session_name());
     records.values.wait_until(
@@ -2746,19 +2971,117 @@ fn web_startup_unpublished_deadline_recovers() {
 }
 
 #[test]
+fn web_startup_builtin_recovers_with_its_static_tree() {
+    use yinz_types::web::ApplicationPhase as Phase;
+    let panes = Panes::install(&[]);
+    let dir = private_data();
+    set(dir.path());
+    let assets = dir.path().join("plugins/builtins/web/static");
+    let missing = dir.path().join("static-elsewhere");
+    std::fs::rename(&assets, &missing).unwrap();
+    let records = Records::new(dir.path().to_owned());
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_config("web { enabled true; port 0; }")
+        .start_with_plugin_server(&panes.script());
+    let addr = records.serving(session.session_name());
+    let failure = records.values.wait_until(
+        "builtin app failed without its assets",
+        default_timeout(),
+        |rows| {
+            rows.iter().find_map(|row| {
+                row.application
+                    .as_ref()
+                    .filter(|status| status.phase == Phase::Retrying)
+                    .cloned()
+            })
+        },
+    );
+    assert!(failure.failure.is_some(), "{failure:?}");
+    let reply = fetch(addr, "GET", "/", "");
+    assert_eq!(reply.status, 503, "{reply}");
+    assert!(!reply.text().contains("static"), "{reply}");
+    std::fs::rename(&missing, &assets).unwrap();
+    wait_public(addr, "/login", r#"id="login-form""#);
+    assert_builtin_site(addr);
+    let status =
+        records
+            .values
+            .wait_until("recovered builtin application", default_timeout(), |rows| {
+                rows.iter()
+                    .find_map(|row| row.application.as_ref().filter(|s| s.ready()).cloned())
+            });
+    assert!((2..=4).contains(&status.attempts), "{status:?}");
+    call_ok(addr, "GET", "/api/agents", &login(addr), "");
+    session.quit();
+    records.empty();
+}
+
+/// The builtin app with `scheme` planted where earlier releases installed its entrypoint.
+fn assert_builtin_app_without(scheme: Option<&str>) {
+    let panes = Panes::install(&[]);
+    let dir = private_data();
+    set(dir.path());
+    let entry = dir.path().join("plugins/builtins/web.scm");
+    assert!(!entry.exists(), "the installation ships no web entrypoint");
+    if let Some(scheme) = scheme {
+        std::fs::write(&entry, scheme).unwrap();
+    }
+    let records = Records::new(dir.path().to_owned());
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_config("web { enabled true; port 0; }")
+        .start_with_plugin_server(&panes.script());
+    let addr = records.serving(session.session_name());
+    wait_public(addr, "/login", r#"id="login-form""#);
+    assert_builtin_site(addr);
+    let status = records
+        .values
+        .wait_until("builtin app ready", default_timeout(), |rows| {
+            rows.iter()
+                .find_map(|row| row.application.as_ref().filter(|s| s.ready()).cloned())
+        });
+    assert_eq!(status.attempts, 1, "{status:?}");
+    let agents = call_ok(addr, "GET", "/api/agents", &login(addr), "");
+    assert_eq!(agents["session"], session.session_name());
+    session.quit();
+    records.empty();
+}
+
+#[test]
+fn web_builtin_clean_install_without_scheme() {
+    assert_builtin_app_without(None);
+}
+
+#[test]
+fn web_builtin_ignores_stale_scheme() {
+    for scheme in [
+        r#"(define (load configuration)
+  (for-each (lambda (path)
+      (yinz-command (hash "HttpPublish" (hash "path" path
+        "content_type" "text/html; charset=utf-8" "body" "stale scheme app"))))
+    '("/" "/login")))"#,
+        r#"(define (load configuration) (error "stale scheme app"))"#,
+    ] {
+        assert_builtin_app_without(Some(scheme));
+    }
+}
+
+#[test]
 fn web_startup_exhaustion_stays_terminal_under_public_polling() {
     use yinz_types::web::ApplicationPhase as Phase;
     let dir = private_data();
     set(dir.path());
+    let (entry, url) = custom_app(dir.path());
     std::fs::write(
-        dir.path().join("plugins/builtins/web.scm"),
+        &entry,
         "(define (load config) (error \"permanent private fixture\"))",
     )
     .unwrap();
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
-        .with_config("web { enabled true; port 0; }")
+        .with_config(&format!("web {{ enabled true; port 0; plugin {url:?}; }}"))
         .start();
     let addr = records.serving(session.session_name());
     let failed = std::thread::scope(|scope| {
@@ -2812,12 +3135,12 @@ fn web_startup_recovery_preserves_existing_bearer_and_push_subscription() {
     };
     let dir = private_data();
     set(dir.path());
-    let entry = dir.path().join("plugins/builtins/web.scm");
+    let (entry, url) = custom_app(dir.path());
     let healthy = std::fs::read(&entry).unwrap();
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
-        .with_config("web { enabled true; port 0; }")
+        .with_config(&format!("web {{ enabled true; port 0; plugin {url:?}; }}"))
         .start();
     let addr = records.serving(session.session_name());
     wait_public(addr, "/", r#"<div id="app"></div>"#);
@@ -2836,7 +3159,7 @@ fn web_startup_recovery_preserves_existing_bearer_and_push_subscription() {
         200
     );
     let before = std::fs::read(dir.path().join("web/push.json")).unwrap();
-    std::fs::write(&entry, r#"(define (load config) (yinz-command (hash "HttpPublish" (hash "path" "/api/private" "content_type" "text/plain; charset=utf-8" "body" "private fixture"))))"#).unwrap();
+    std::fs::write(&entry, UNPUBLISHABLE_APP).unwrap();
     // Explicit reload induces the failure, after creating the sign-in. It does not repair it.
     yinz_client::store_client::plugin_request(
         &yinz_client::session_target::SessionTarget::local(
@@ -2910,13 +3233,14 @@ fn configured_operation(
 #[test]
 fn web_startup_peer_two_clients_reload_keeps_site_and_bearer() {
     use yinz_types::cli::PluginOperation;
+    let panes = Panes::install(&[]);
     let dir = private_data();
     set(dir.path());
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
         .with_config("web { enabled true; port 0; plugin \"yinz:web\"; }")
-        .start();
+        .start_with_plugin_server(&panes.script());
     let addr = records.serving(session.session_name());
     wait_public(addr, "/", r#"<div id="app"></div>"#);
     assert_builtin_site(addr);
@@ -2963,13 +3287,14 @@ fn web_startup_peer_two_clients_reload_keeps_site_and_bearer() {
 #[test]
 fn web_startup_stopped_app_requires_explicit_start_and_preserves_bearer() {
     use yinz_types::{cli::PluginOperation, web::ApplicationPhase as Phase};
+    let panes = Panes::install(&[]);
     let dir = private_data();
     set(dir.path());
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
         .with_config("web { enabled true; port 0; plugin \"yinz:web\"; }")
-        .start();
+        .start_with_plugin_server(&panes.script());
     let addr = records.serving(session.session_name());
     wait_public(addr, "/", r#"<div id="app"></div>"#);
     let token = login(addr);
@@ -3239,7 +3564,7 @@ fn web_agents_annotations_http() {
     let addr = records.serving(session.session_name());
     wait_public(addr, "/", r#"<div id="app"></div>"#);
     let token = login(addr);
-    report_codex_session_start(&session, &terminal);
+    report_codex_session_start(&session, terminal.terminal_id());
     let check_private = |body: &str| {
         for marker in [
             "pane_annotations",

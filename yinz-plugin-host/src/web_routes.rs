@@ -1,7 +1,12 @@
 //! Request admission for the standard app at the normalized WebRequest boundary.
+//! The SDK builtin calls this in its runner process, so decoding holds no session state.
 use super::{invalid, screen_lines, Checkout, MoveDestination, Operation, WebLaunch};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::path::{Component, Path as FilePath};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path as FilePath},
+};
 use uuid::{Uuid, Variant, Version};
 use yinz_builtins::web_actions::{agent_error, response, Response as WebResponse, ViewFailure};
 use yinz_process::questions::PromptSubmission;
@@ -10,7 +15,10 @@ use yinz_types::{
         control::{valid_web_identity, validate_submission_id, WebTerminalInput, WEB_KEYS},
         provider::valid_kind,
     },
-    web::{decode_terminal_bytes, json_has_unique_keys, WebMethod, WebRequest, MAX_REQUEST_BODY},
+    web::{
+        decode_terminal_bytes, json_has_unique_keys, WebAuth, WebMethod, WebRequest,
+        MAX_REQUEST_BODY,
+    },
 };
 
 type Fields = Map<String, Value>;
@@ -266,6 +274,52 @@ const ROUTES: &[Route] = &[
         Required(&["agent", "keys"])
     ),
 ];
+
+/// The parts of [`crate::web_requests::guest_request`] that admission reads.
+#[derive(Deserialize)]
+struct GuestRequest {
+    id: u64,
+    method: WebMethod,
+    path: String,
+    segments: Vec<String>,
+    /// Ordered, with repeated keys. The guest's `query` map keeps only one value per key.
+    query_pairs: Vec<(String, String)>,
+    headers: BTreeMap<String, String>,
+    body: Option<String>,
+    auth: WebAuth,
+    deadline_ms: i64,
+}
+
+impl From<GuestRequest> for WebRequest {
+    fn from(guest: GuestRequest) -> Self {
+        Self {
+            id: guest.id,
+            method: guest.method,
+            path: guest.path,
+            segments: guest.segments,
+            query: guest.query_pairs,
+            headers: guest.headers.into_iter().collect(),
+            body: guest.body,
+            auth: guest.auth,
+            deadline_ms: guest.deadline_ms,
+        }
+    }
+}
+
+/// Admit one guest web request to the builtin app, which owns every standard route and asks for
+/// no pane annotations. Returns the native agent-view operation, or the response that refuses it.
+pub fn decode_web_request(guest: &Value) -> Result<Value, WebResponse> {
+    decode_guest(guest, &[], true)
+}
+
+fn decode_guest(
+    guest: &Value,
+    annotation_keys: &[String],
+    owns_terminal_read: bool,
+) -> Result<Value, WebResponse> {
+    let guest = GuestRequest::deserialize(guest).map_err(|_| internal())?;
+    decode(&guest.into(), annotation_keys, owns_terminal_read)
+}
 
 /// A successful stream response must reselect POST /api/agent/term/input on the owning
 /// app at reply time and grant input only if the standard handler is still selected.
@@ -672,5 +726,6 @@ fn internal() -> WebResponse {
     response(500, "internal", None)
 }
 
+#[cfg(test)]
 #[path = "unit/web_routes.rs"]
 mod tests;

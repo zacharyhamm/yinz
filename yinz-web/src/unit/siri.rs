@@ -856,6 +856,11 @@ async fn siri_launch_retries_pending_and_finishes_terminal_failure() {
     let reply = phone.say(command).await;
     assert_eq!(reply["speech"], "Launch did not finish.");
     assert_eq!(phone.send(&launch_cursor, command).await, reply);
+    phone.backend.0.lock().unwrap().launch_error = Some((409, "launch_rejected"));
+    let rejected_cursor = phone.cursor.clone();
+    let reply = phone.say(command).await;
+    assert_eq!(reply["speech"], "Launch did not finish.");
+    assert_eq!(phone.send(&rejected_cursor, command).await, reply);
     // The launch answered the unmatched send's prompt, so a later description cannot resume it.
     phone.say("the one on mobile login 2").await;
     assert!(phone.backend.0.lock().unwrap().sends.is_empty());
@@ -870,13 +875,15 @@ async fn siri_launch_retries_pending_and_finishes_terminal_failure() {
         "Agent launched and selected."
     );
     let live = phone.backend.0.lock().unwrap();
-    assert_eq!(live.launches.len(), 4);
+    assert_eq!(live.launches.len(), 5);
     assert_eq!(live.launches[0], live.launches[1]);
-    assert_eq!(live.launches[2], live.launches[3]);
-    assert_ne!(
-        live.launches[0]["submission_id"],
-        live.launches[2]["submission_id"]
-    );
+    assert_eq!(live.launches[3], live.launches[4]);
+    for (earlier, later) in [(0, 2), (0, 3), (2, 3)] {
+        assert_ne!(
+            live.launches[earlier]["submission_id"],
+            live.launches[later]["submission_id"]
+        );
+    }
 }
 
 #[tokio::test]

@@ -175,6 +175,23 @@ impl Steel {
         }
     }
 
+    /// Decode the request natively and from the JSON a plugin receives. Both must agree.
+    fn decode(&self, request: &WebRequest) -> Result<Value, WebResponse> {
+        let guest = guest_request(request, None, &ServerSession::Fixed("test".into()));
+        let decoded = decode(request, &self.keys, self.owns_read);
+        let adapted = decode_guest(&guest, &self.keys, self.owns_read);
+        match (&decoded, &adapted) {
+            (Ok(decoded), Ok(adapted)) => assert_eq!(decoded, adapted, "{request:?}"),
+            (Err(decoded), Err(adapted)) => assert_eq!(
+                (decoded.status, &decoded.headers, &decoded.body),
+                (adapted.status, &adapted.headers, &adapted.body),
+                "{request:?}"
+            ),
+            _ => panic!("{request:?}: {decoded:?} but {adapted:?} from guest JSON"),
+        }
+        decoded
+    }
+
     fn send(&mut self, request: &WebRequest) -> Vec<Value> {
         self.id += 1;
         let mut request = request.clone();
@@ -221,7 +238,7 @@ impl Steel {
     }
 
     fn accepted(&mut self, request: &WebRequest, op: &str) -> Value {
-        let rust = decode(request, &self.keys, self.owns_read).unwrap();
+        let rust = self.decode(request).unwrap();
         let (id, steel) = self.view(request);
         assert_eq!(rust, steel, "{request:?}");
         assert_eq!(rust["op"], op);
@@ -236,7 +253,7 @@ impl Steel {
     }
 
     fn rejected(&mut self, request: &WebRequest, status: u16, code: &str, message: Option<&str>) {
-        let rust = envelope(decode(request, &self.keys, self.owns_read).unwrap_err());
+        let rust = envelope(self.decode(request).unwrap_err());
         check_error(&rust, status, code, message, false);
         let commands = self.send(request);
         assert_eq!(rust, self.response(commands), "{request:?}");
@@ -254,7 +271,7 @@ impl Steel {
         reply: Value,
         status: u16,
     ) {
-        let rust = envelope(decode(request, &self.keys, self.owns_read).unwrap_err());
+        let rust = envelope(self.decode(request).unwrap_err());
         check_error(&rust, 400, "invalid", Some(message), false);
         let (id, operation) = self.view(request);
         assert_eq!(
@@ -941,6 +958,8 @@ fn encoded_operation_limit_and_agent_errors() {
         (&list, "list", "paused", 503, true),
         (&list, "list", "launch_unknown", 503, false),
         (&list, "list", "launch_conflict", 409, false),
+        (&list, "list", "launch_rejected", 409, false),
+        (&list, "list", "launch_failed", 502, false),
         (&list, "list", "target_changed", 409, false),
         (&list, "list", "destination_closed", 409, false),
         (&list, "list", "question_closed", 409, false),
@@ -1323,5 +1342,43 @@ fn question_admission_checks_token_variant_and_typed_size() {
                 400,
             );
         }
+    }
+}
+
+#[test]
+fn guest_requests_keep_repeated_keys_and_absent_bodies() {
+    let guest =
+        |request: &WebRequest| guest_request(request, None, &ServerSession::Fixed("test".into()));
+    let refused = |guest: &Value| envelope(decode_web_request(guest).unwrap_err());
+
+    // The guest's query map keeps one of these. Only the ordered pairs show the repetition.
+    let repeated = guest(&get("/api/history", &[("run", "a"), ("run", "b")]));
+    assert_eq!(repeated["query"], json!({"run":"b"}));
+    check_error(
+        &refused(&repeated),
+        400,
+        "invalid",
+        Some("duplicate parameter"),
+        false,
+    );
+    let absent = guest(&request(WebMethod::Post, "/api/agent/focus"));
+    assert_eq!(absent["body"], Value::Null);
+    check_error(&refused(&absent), 400, "bad_json", None, false);
+
+    // The builtin owns its terminal routes and asks for no pane annotations.
+    assert_eq!(
+        decode_web_request(&guest(&get("/api/agents", &[]))).unwrap(),
+        json!({"op":"list"})
+    );
+    let stream = guest(&post("/api/agent/term/stream", json!({"agent":agent()})));
+    assert_eq!(
+        decode_web_request(&stream).unwrap(),
+        json!({"op":"terminal_stream","agent":agent()})
+    );
+
+    for key in ["method", "segments", "query_pairs", "headers"] {
+        let mut malformed = guest(&get("/api/agents", &[]));
+        malformed.as_object_mut().unwrap().remove(key);
+        check_error(&refused(&malformed), 500, "internal", None, false);
     }
 }

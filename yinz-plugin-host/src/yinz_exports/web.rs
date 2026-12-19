@@ -104,14 +104,13 @@ fn safe_location(value: &str) -> bool {
         })
 }
 pub(super) fn assets(env: &mut PluginEnv, prefix: String, directory: String) -> Result<()> {
-    let source = env
-        .resolved_source_path
-        .clone()
-        .context("plugin has no resolved source")?;
+    // SDK builtins have no source file, so they can publish only `builtin:` directories.
+    let source = env.resolved_source_path.clone();
     let data_dir = env.yinz_data_dir.clone();
     let generation = env.generation.context("plugin has no generation")?;
-    let task = yinz_bus::global_async_runtime::get_tokio_runtime()
-        .spawn_blocking(move || crate::web_assets::load_directory(&data_dir, &source, &directory));
+    let task = yinz_bus::global_async_runtime::get_tokio_runtime().spawn_blocking(move || {
+        crate::web_assets::load_directory(&data_dir, source.as_deref(), &directory)
+    });
     // This callback remains part of the pinned executor's tracked job through completion.
     let files = yinz_bus::global_async_runtime::get_tokio_runtime()
         .block_on(task)

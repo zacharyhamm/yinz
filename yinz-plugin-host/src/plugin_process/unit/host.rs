@@ -423,10 +423,9 @@ fn expected_builtin_pane(name: &str) -> PaneDeclaration {
 fn migrated_builtins_load_through_the_real_host_dispatcher() {
     let plain = BTreeMap::new();
     let duplicate = BTreeMap::from([("duplicate_focused".to_owned(), "true".to_owned())]);
-    // The web builtin publishes from the installed tree to the session's site.
     let data = tempfile::tempdir().unwrap();
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
-    let site = yinz_types::web::SiteHandle::default();
+    let installed = data.path().join("plugins/builtins");
     for &name in yinz_runtime::consts::BUILTIN_PLUGIN_NAMES {
         let builtin = yinz_runtime::builtins::lookup(name).unwrap();
         assert_eq!(
@@ -435,11 +434,21 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
             "{name}"
         );
         if builtin.destination == yinz_runtime::builtins::Destination::Sdk {
+            let driver = installed.join(format!("{name}.integration.test.scm"));
+            if name == "web" {
+                // The disposable plugin-test session has no web listener, so this app has no
+                // publication target there and its load fails. The whole-app web suite covers it.
+                for retired in ["web.scm", "web.test.scm"] {
+                    assert!(!installed.join(retired).exists(), "installed {retired}");
+                }
+                assert!(!driver.exists(), "web has no plugin-test session to run in");
+                for file in ["app.js", "login.js", "app.css", "manifest.webmanifest"] {
+                    let file = installed.join("web/static").join(file);
+                    assert!(file.is_file(), "missing {}", file.display());
+                }
+                continue;
+            }
             // The per-tag installed integration test exercises the SDK process.
-            let driver = data
-                .path()
-                .join("plugins/builtins")
-                .join(format!("{name}.integration.test.scm"));
             assert!(
                 driver.is_file() && !driver.is_symlink(),
                 "missing SDK integration driver for {name}"
@@ -459,12 +468,6 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
         )
         .unwrap();
         env.data_owner = yinz_runtime::plugin_location::location_url(&env.plugin_config.location);
-        if name == "web" {
-            env.web = crate::web_host::WebHost::new(Some(site.clone()));
-            env.web.set_target(Some(env.plugin_id));
-            env.yinz_data_dir = data.path().to_owned();
-            env.resolved_source_path = Some(data.path().join("plugins/builtins/web.scm"));
-        }
         let mut plugin = PluginProcess::new(
             &source,
             &yinz_steel_builtins::asset_dir().join(format!("{name}.scm")),
@@ -472,16 +475,6 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
             Arc::default(),
         )
         .unwrap_or_else(|error| panic!("{name} initialization: {error:#}"));
-        if name == "web" {
-            // Named workers own this registration in production; a direct instance has none.
-            let env = plugin.env();
-            env.web.register(
-                env.plugin_id,
-                plugin.generation(),
-                env.web_pending.clone(),
-                env.unavailable.clone(),
-            );
-        }
         for configuration in [&plain, &duplicate] {
             assert_eq!(
                 plugin
@@ -497,14 +490,6 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
         plugin
             .render(20, 80)
             .unwrap_or_else(|error| panic!("{name} render: {error:#}"));
-        if name == "web" {
-            let published = site.current().expect("web builtin published its site");
-            assert_eq!(published.pages.keys().collect::<Vec<_>>(), ["/", "/login"]);
-            let assets = &published.assets["/static/"];
-            for file in ["app.js", "login.js", "app.css", "manifest.webmanifest"] {
-                assert!(assets.contains_key(file), "missing static {file}");
-            }
-        }
         plugin.dispose_with_cleanup(true);
     }
 }
@@ -546,6 +531,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
                 | "notification-history.scm"
                 | "palette-table.scm"
                 | "marker-project.scm"
+                | "web-app.scm"
                 | "web-custom.scm"
                 | "web-annotations.scm"
                 | "web-sections.scm" => PaneDeclaration::None,
@@ -559,7 +545,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
         }
     }
     assert_eq!(
-        checked, 19,
+        checked, 20,
         "every fixture and example entry file was classified"
     );
 }

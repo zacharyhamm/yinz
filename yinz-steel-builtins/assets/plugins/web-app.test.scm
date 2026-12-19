@@ -1,7 +1,7 @@
 (require "./testing/common.scm")
 ;; Every host operation is stubbed explicitly; AgentView replies are correlated CustomMessages.
 (define (w-load . arguments)
-  (test-load-plugin (if (> (length arguments) 1) (cadr arguments) "./web.scm")
+  (test-load-plugin (if (> (length arguments) 1) (cadr arguments) "./testing-fixtures/web-app.scm")
     (hash "grants" '("RunCommands") "configuration" (if (null? arguments) (hash) (car arguments))
       "replies" (hash "HttpAssets" json-null "HttpPublish" json-null)))
   (test-stub "HttpRespond" json-null)

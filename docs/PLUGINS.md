@@ -117,10 +117,10 @@ Yinz ships both Steel plugins and Rust SDK builtins. The shared
 the `yinz:multiple-select` pane-group overlay, the `yinz:new-agent` launcher, the
 `yinz:strider` file browser, the `yinz:configuration` pane, the background
 `yinz:session-palette`, `yinz:layout-palette`,
-`yinz:plugin-palette` and `yinz:configuration-palette` providers and the headless `yinz:agent-policy`,
-`yinz:link`, `yinz:file-finder` and `yinz:project-store` plugins run in the
-bundled Rust runner.
-Their Scheme files only drive integration tests. See
+`yinz:plugin-palette` and `yinz:configuration-palette` providers and the headless
+`yinz:agent-policy`, `yinz:link`, `yinz:file-finder`, `yinz:project-store` and
+`yinz:web` plugins run in the bundled Rust runner. Their Scheme files, where
+they have any, only drive integration tests. `yinz:web` has none. See
 [plugin testing](PLUGIN_TESTING.md) for Rust Harness unit tests and the
 installed drivers.
 
@@ -331,7 +331,7 @@ To check a Steel builtin's source, pass its installed Scheme path with `--file`.
 SDK builtins have no Scheme source for `edit`, `write`, `format`, or unit tests.
 Use `plugins test TAG --kind integration` or `--kind all` to run the
 [installed Scheme driver](PLUGIN_TESTING.md#installed-builtin-coverage) against
-the Rust plugin. Use `--file ./TAG.scm` for a managed Scheme namesake.
+the Rust plugin. `web` has no driver, so `plugins test web` has nothing to run. Use `--file ./TAG.scm` for a managed Scheme namesake.
 
 ### Check a manifest
 

@@ -1444,7 +1444,7 @@ Long-running and headless plugins receive the same subscription snapshots.
 fields. Listing requires `ReadApplicationState`; palette contexts reflect the
 requesting client's current report at discovery, refresh and execution.
 
-The native HTTP-to-Steel transport is available to the configured web plugin via
+The native HTTP transport is available to a configured Steel web plugin via
 `yinz-web-dispatch` and the raw `HttpRespond`, `HttpAssets` and `HttpPublish`
 commands. See [the protocol](PLUGIN_PROTOCOL.md#authenticated-http-transport)
 for request hashes, permission gates, limits and generation ownership. Assets
@@ -1631,7 +1631,7 @@ cannot be unarmed; later events are harmless.
 ```
 
 `yinz-web-agent-error->status` accepts the decoded hash or encoded error:
-invalid=400, not_found=404, target_changed/launch_conflict/destination_closed=409, paused/unavailable/launch_unknown=503,
+invalid=400, not_found=404, target_changed/launch_conflict/launch_rejected/destination_closed=409, paused/unavailable/launch_unknown=503,
 failed/unknown=502. Native unavailable for focus=409; SDK timeout for focus=503.
 An uncaught rejection still returns generic 500; explicit catches opt into
 expected-error mapping without exposing arbitrary exception text.
@@ -1883,6 +1883,7 @@ because a Scheme hash would keep only the last value.
 | Native `invalid`, `not_found`, `target_changed` | `400`, `404`, `409` with the native message |
 | Native `paused` or `unavailable` | `503` with `Retry-After: 5` |
 | Native `destination_closed` (requested group had no open tab at reservation) or `launch_conflict` (ID reused with different choices) | `409` with the native message |
+| Native `launch_rejected` (preparing the checkout failed, so no agent was started; drop the saved submission and retry with a new ID) | `409` with the native message |
 | Native `launch_unknown` (uncertain launch; resend the same body) | `503` with the native message |
 | Native `launch_failed` (including a reserved tab closing during preparation), `failed` or unknown codes | `502` |
 | Focus with no attached terminal (native `unavailable`) | `409` with the native message |

@@ -9697,6 +9697,38 @@ fn web_sdk_timer_failure_keeps_generation_publication_and_concurrent_requests_al
     test.bridge.unload_plugin(plugin).unwrap();
 }
 
+/// A custom web plugin in the bridge's data directory. The builtin app needs a verified server
+/// executable, so these tests of the host drive a Scheme plugin with a cached grant.
+fn custom_web_plugin(test: &TestBridge, source: &str) -> RunPluginOrAlias {
+    let path = test._dirs[0].path().join("custom-web.scm");
+    std::fs::write(
+        &path,
+        format!(
+            r#"(define (request-grants)
+                 (yinz-command (hash "RequestPluginPermissions" '("RunCommands"))))
+               {source}"#
+        ),
+    )
+    .unwrap();
+    let mut cache = PermissionCache::from_path(
+        crate::test_env::test_paths()
+            .permissions_cache()
+            .to_path_buf(),
+    );
+    cache.grant(
+        path.to_string_lossy().into_owned(),
+        vec![PermissionType::RunCommands],
+    );
+    cache.write_to_file().unwrap();
+    RunPluginOrAlias::RunPlugin(RunPlugin {
+        location: RunPluginLocation::File(path),
+        ..Default::default()
+    })
+}
+
+const CUSTOM_WEB_APP: &str =
+    "(define (load configuration) (request-grants) (yinz-web-agent-app configuration))";
+
 #[test]
 fn web_startup_restored_background_publishes_before_listener_activation() {
     web_restoration(false);
@@ -9713,9 +9745,7 @@ fn web_restoration(paused: bool) {
     test.connect(&[client]);
     let site = SiteHandle::default();
     test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
-    let declaration =
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url("yinz:web", &None, None, None)
-            .unwrap();
+    let declaration = custom_web_plugin(&test, CUSTOM_WEB_APP);
     let mut requests = crate::web_requests::WebRequests::new(
         Some(WebPluginParams {
             plugin: declaration.clone(),
@@ -9792,11 +9822,9 @@ fn web_startup_listener_pins_alias_and_keeps_independent_background_ownership() 
     let mut test = TestBridge::new();
     let client = ClientId::new(1);
     test.connect(&[client]);
-    let run =
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url("yinz:web", &None, None, None)
-            .unwrap()
-            .get_run_plugin()
-            .unwrap();
+    let run = custom_web_plugin(&test, CUSTOM_WEB_APP)
+        .get_run_plugin()
+        .unwrap();
     test.bridge
         .plugin_aliases
         .lock()
@@ -9846,9 +9874,7 @@ fn web_startup_peer_failure_keeps_primary_on_load_reload_and_attach() {
     test.connect(&[client, ClientId::new(2)]);
     let site = yinz_types::web::SiteHandle::default();
     test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
-    let declaration =
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url("yinz:web", &None, None, None)
-            .unwrap();
+    let declaration = custom_web_plugin(&test, CUSTOM_WEB_APP);
     let mut requests = crate::web_requests::WebRequests::new(
         Some(yinz_bus::web::WebPluginParams {
             plugin: declaration.clone(),
@@ -10008,17 +10034,17 @@ fn web_startup_peer_pending_primary_keeps_deadline_and_later_failure_retries() {
     let mut test = TestBridge::new();
     let client = ClientId::new(1);
     test.connect(&[client, ClientId::new(2)]);
-    let source = test._dirs[0].path().join("plugins/builtins/web.scm");
-    std::fs::write(&source, r#"
+    let declaration = custom_web_plugin(
+        &test,
+        r#"
 (define pending (yinz-deferred))
 (define (load config)
+  (request-grants)
   (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/plain; charset=utf-8" "body" "partial")))
   pending)
 (define (pipe message) (yinz-reject! pending "primary deferred failed"))
-"#).unwrap();
-    let declaration =
-        yinz_runtime::plugin_location::run_plugin_or_alias_from_url("yinz:web", &None, None, None)
-            .unwrap();
+"#,
+    );
     let site = yinz_types::web::SiteHandle::default();
     test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
     let mut requests = crate::web_requests::WebRequests::new(
@@ -11251,25 +11277,25 @@ fn typed_deferred_load_publishes_only_after_successful_delivery() {
         let mut test = TestBridge::new();
         let client = ClientId::new(1);
         test.connect(&[client]);
-        let source = test._dirs[0].path().join("plugins/builtins/web.scm");
-        std::fs::write(&source, r#"
+        let plugin = custom_web_plugin(
+            &test,
+            r#"
             (define gate (yinz-deferred))
             (define (load config)
+              (request-grants)
               (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/plain; charset=utf-8" "body" "partial")))
               gate)
             (define (pipe message)
               (if (equal? (hash-ref message "name") "resolve")
                   (yinz-resolve! gate #t)
                   (yinz-reject! gate "load rejected"))
-              #f)"#).unwrap();
+              #f)"#,
+        );
         let site = SiteHandle::default();
         test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
         let mut requests = crate::web_requests::WebRequests::new(
             Some(yinz_bus::web::WebPluginParams {
-                plugin: yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-                    "yinz:web", &None, None, None,
-                )
-                .unwrap(),
+                plugin,
                 site: site.clone(),
                 application: Default::default(),
             }),

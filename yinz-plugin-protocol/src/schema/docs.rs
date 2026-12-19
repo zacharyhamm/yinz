@@ -323,7 +323,7 @@ pub(crate) fn tables(document: &Value) -> Result<[String; 3]> {
                 "  /** Pass a theme name to load its fields; null returns searchable theme names. */\n",
             ),
             "HttpAssets" => args.push_str(
-                "  /** Steel-only web interface commands; see \"Web interface commands\". */\n",
+                "  /** Web interface commands for the configured web plugin; see \"Web interface commands\". */\n",
             ),
             _ => {},
         }

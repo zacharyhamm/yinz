@@ -44,6 +44,10 @@ impl Html {
         &self.markup
     }
 
+    pub fn into_string(self) -> String {
+        self.markup
+    }
+
     /// Append sibling markup and keep the recorded depth of both fragments.
     pub fn append(&mut self, fragment: &Self) -> Result<()> {
         self.push(fragment.as_str())?;
@@ -579,6 +583,13 @@ pub fn details(context: &Value) -> Result<Html> {
         string(field(context, "details")?),
         "</pre>",
     )?;
+    Ok(out)
+}
+
+/// Render a captured terminal screen.
+pub fn screen(text: &str) -> Result<Html> {
+    let mut out = Html::default();
+    out.element("<pre class=\"screen\">", text, "</pre>")?;
     Ok(out)
 }
 

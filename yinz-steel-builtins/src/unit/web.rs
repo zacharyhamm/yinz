@@ -119,35 +119,32 @@ fn count(haystack: &str, needle: &str) -> usize {
 
 #[test]
 fn web_is_a_registered_builtin_that_installs_its_whole_tree() {
-    assert!(yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&"web"));
+    let builtin = yinz_runtime::builtins::lookup("web").unwrap();
+    assert_eq!(builtin.destination, yinz_builtins::Destination::Sdk);
     let source = asset_dir();
-    assert!(source.join("web.scm").is_file());
-    assert!(source.join("web.test.scm").is_file());
     let data = tempfile::tempdir().unwrap();
     install(&source, data.path()).unwrap();
     let installed = data.path().join("plugins/builtins");
-    assert_eq!(
-        builtin_path(data.path(), "web").unwrap(),
-        installed.join("web.scm")
+    for root in [&source, &installed] {
+        for retired in ["web.scm", "web.test.scm"] {
+            assert!(!root.join(retired).exists(), "{retired} in {root:?}");
+        }
+    }
+    let error = builtin_path(data.path(), "web").unwrap_err();
+    assert!(
+        error.to_string().contains("has no Scheme source"),
+        "{error:#}"
     );
-    let mut shipped = vec!["web.scm".to_owned(), "web.test.scm".to_owned()];
-    shipped.extend(
-        tree_files(&source.join("web"))
-            .into_iter()
-            .map(|path| format!("web/{path}")),
-    );
-    assert!(shipped.contains(&"web/static/app.js".to_owned()));
+    let shipped = tree_files(&source.join("web"));
+    assert!(shipped.contains(&"static/app.js".to_owned()));
+    assert_eq!(tree_files(&installed.join("web")), shipped);
     for path in &shipped {
         assert_eq!(
-            std::fs::read(installed.join(path)).unwrap(),
-            std::fs::read(source.join(path)).unwrap(),
-            "installed {path} differs from the shipped file"
+            std::fs::read(installed.join("web").join(path)).unwrap(),
+            std::fs::read(source.join("web").join(path)).unwrap(),
+            "installed web/{path} differs from the shipped file"
         );
     }
-    assert_eq!(
-        tree_files(&installed.join("web")),
-        tree_files(&source.join("web"))
-    );
 }
 
 // ---------------------------------------------------------------- tree checks
@@ -717,6 +714,27 @@ fn application_scripts_avoid_other_dynamic_html_and_code_sinks() {
 
 #[test]
 fn page_templates_load_external_modules_without_inline_code() {
+    // The builtin app's pages.
+    let tags = Regex::new("<script[^>]*>").unwrap();
+    let inline = Regex::new(r#"<[^>]*\s(?:style|on[a-z]+)="#).unwrap();
+    for (page, module) in [("app", "/static/app.js"), ("login", "/static/login.js")] {
+        let context = rust::standard_context(page, &json!({}), &[]);
+        let html = rust::document(&context).unwrap().into_string();
+        let external = format!(r#"<script src="{module}" type="module">"#);
+        assert_eq!(
+            tags.find_iter(&html)
+                .map(|tag| tag.as_str())
+                .collect::<Vec<_>>(),
+            [CONFIG_TAG, &external],
+            "pages must load only external module scripts"
+        );
+        assert!(html.contains(&format!("{external}</script>")), "{html}");
+        assert!(html.contains("viewport-fit=cover"), "{html}");
+        assert!(!html.contains("<style"), "{html}");
+        assert!(!inline.is_match(&html), "{html}");
+    }
+
+    // The public Steel app's templates.
     let source = web_app_source();
     // Raw HTML is permitted only from string literals written in this file.
     for (offset, _) in source.match_indices("(yinz-html-raw") {
@@ -758,7 +776,14 @@ const HTML_LIMIT: usize = 4 * MIB;
 const CONFIG_TAG: &str = r#"<script type="application/json" id="yinz-config">"#;
 
 fn renderer_oracle() -> Runtime {
-    let (mut runtime, _) = crate::tests::plugin_with_replies("web", json!({}), BTreeMap::new());
+    // The public Steel app is the reference for the Rust renderer.
+    let (mut runtime, _) = crate::tests::plugin_with_source(
+        "web-app",
+        &crate::fixture_source("testing-fixtures/web-app").unwrap(),
+        json!({}),
+        BTreeMap::new(),
+        "",
+    );
     runtime
         .eval(
             r#"

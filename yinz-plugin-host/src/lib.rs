@@ -46,6 +46,8 @@ mod web_startup;
 mod yinz_exports;
 use log::info;
 pub use yinz_bus::plugins::*;
+#[doc(hidden)]
+pub use yinz_exports::web_agents::web_routes::decode_web_request;
 pub use yinz_exports::web_agents::{WebTerminal, WebTerminalRefusal};
 pub use yinz_exports::{control_agent, spawn_agent_for_cli};
 

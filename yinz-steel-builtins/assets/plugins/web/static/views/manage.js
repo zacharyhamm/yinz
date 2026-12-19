@@ -90,23 +90,26 @@ export function useSubmitLock() {
 /**
  * The shared form of the management tasks. host="sheet" renders today's modal
  * <Sheet>; host="panel" renders the bare form for an inspector task, wrapped
- * by the owner's `frame` when it supplies one.
+ * by the owner's `frame` when it supplies one. `message` is an error the owner
+ * keeps outside the lock. Without `submit` the form only reports: it offers
+ * Close and an optional `extraAction`.
  */
-function ActionForm({ id, title, host = 'sheet', frame, lock, onClose, submit, label, disabled, danger, autoSubmit, fallbackFocusRef, children }) {
-  const form = useRef(null);
-  const { busy, error } = lock;
-  useEffect(() => { if (autoSubmit && !disabled) form.current?.requestSubmit(); }, [autoSubmit, disabled]);
+function ActionForm({ id, title, host = 'sheet', frame, formRef, lock, message, onClose, submit, label, disabled, danger, extraAction,
+  fallbackFocusRef, children }) {
+  const { busy } = lock;
+  const error = lock.error || message;
   function onSubmit(event) {
     event.preventDefault();
-    if (disabled || lock.locked()) return;
+    if (!submit || disabled || lock.locked()) return;
     lock.run(submit);
   }
   const dismiss = () => { if (!lock.locked()) onClose(); };
-  const body = html`<form ref=${form} class="agent-form" onSubmit=${onSubmit}>
+  const body = html`<form ref=${formRef} class="agent-form" onSubmit=${onSubmit}>
       <fieldset disabled=${busy}>${children}</fieldset>
       ${error ? html`<p class="error-text" role="alert">${error}</p>` : null}
-      <div class="form-actions"><button type="button" class="button" onClick=${dismiss} disabled=${busy}>Cancel</button>
-        <button type="submit" class=${danger ? 'button button-danger' : 'button button-primary'} disabled=${disabled || busy}>${label}</button></div>
+      <div class="form-actions"><button type="button" class="button" onClick=${dismiss} disabled=${busy}>${submit ? 'Cancel' : 'Close'}</button>
+        ${submit ? html`<button type="submit" class=${danger ? 'button button-danger' : 'button button-primary'} disabled=${disabled || busy}>${label}</button>`
+          : extraAction}</div>
     </form>`;
   if (host === 'panel') return frame ? frame(body) : body;
   return html`<${Sheet} id=${id} title=${title} onClose=${dismiss} fallbackFocusRef=${fallbackFocusRef}>${body}<//>`;
@@ -146,6 +149,20 @@ function persistLaunch(env, submission) {
   return env.session.set(pendingLaunchKey, JSON.stringify(submission)).ok;
 }
 
+// Codes that say no agent was started. A 400 counts only for the first POST of
+// a submission: when an older one is checked again, a newer server may refuse a
+// body that had already launched.
+function definiteRejection(reply, first) {
+  return reply.code === 'launch_rejected' || (first && reply.status === 400 && reply.code === 'invalid');
+}
+
+// Remove the saved launch if it is still this submission. A newer one stays.
+// Returns false when storage kept it, so Check launch must stay available.
+function dropSubmission(env, submission) {
+  if (savedLaunch(env.session)?.body.submission_id !== submission.body.submission_id) return true;
+  return env.session.remove(pendingLaunchKey).ok;
+}
+
 const storageMessage = 'Allow session storage so this launch can be recovered.';
 
 // A reply names the launched pane, or it is reported as malformed.
@@ -162,7 +179,8 @@ function launchReply(submission, r) {
 /**
  * Dupe or fork an agent without a sheet. Any saved launch is returned for
  * recovery instead, and the submission is persisted before the request.
- * The caller decides whether the result still applies.
+ * A definite rejection drops it again (`rejected`). The caller decides whether
+ * the result still applies.
  */
 export async function submitAgentLaunch(env, { operation, agent, kind, serverInstance }) {
   const saved = savedLaunch(env.session);
@@ -171,7 +189,18 @@ export async function submitAgentLaunch(env, { operation, agent, kind, serverIns
     ...(operation === 'fork' ? { kind } : {}) } };
   if (!persistLaunch(env, submission)) return { reply: { message: storageMessage }, launch: null };
   const r = await env.api.post('/api/agent/' + operation, submission.body);
+  if (definiteRejection(r, true) && dropSubmission(env, submission)) return { reply: r, launch: null, rejected: true };
   return launchReply(submission, r);
+}
+
+function submissionSummary({ operation, body }) {
+  return operation === 'launch' ? `${body.kind} in ${body.project} · ${body.checkout.branch ?? body.checkout.path}`
+    : `${operation === 'fork' ? 'Fork' : 'Dupe'} agent · ${body.kind ?? body.agent.kind}`;
+}
+
+// The Worktree field's value for a submitted checkout.
+function attemptedCheckout({ checkout }) {
+  return checkout.type === 'new' ? 'new' : checkout.path;
 }
 
 /**
@@ -180,19 +209,33 @@ export async function submitAgentLaunch(env, { operation, agent, kind, serverIns
  * panel, so crossing 1100 px keeps its fields, pending launch and focused
  * control. `current` fences a reply: by default it applies only in the history
  * entry the form opened in; owners pass their own task fence.
+ *
+ * A definite rejection ({ submission, message }) drops the saved launch and
+ * shows its error on the editable form. DetailView keeps it (`rejection`,
+ * `onRejection`, which returns whether its task is still open), because
+ * crossing 1100 px remounts this component there; AgentPages lets it live here.
+ * `attempted` is a rejected Start body whose fields a new form starts with.
+ *
+ * Nothing is submitted without a press. `takeSubmit` returns true once, for the
+ * press that opened this task.
  */
-export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 'sheet', frame, lock, current,
-  onUseActiveGroup, onClose, onLaunched, fallbackFocusRef }) {
+export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 'sheet', frame, lock, current, attempted,
+  rejection: ownerRejection, onRejection, takeSubmit, onEditStart, editDisabled, onUseActiveGroup, onClose, onLaunched, fallbackFocusRef }) {
   const mounted = useRef(true);
   useLayoutEffect(() => () => { mounted.current = false; }, []);
-  const [pending, setPending] = useState(() => savedLaunch(env.session));
+  const [localRejection, setLocalRejection] = useState(null);
+  const rejection = onRejection ? ownerRejection : localRejection;
+  const rejected = rejection?.submission;
+  const [held, setPending] = useState(() => savedLaunch(env.session));
+  // The reply can reach the owner after a remount read the saved launch.
+  const pending = held && held.body.submission_id !== rejected?.body.submission_id ? held : null;
   const [destinationClosed, setDestinationClosed] = useState(false);
   const [confirmForget, setConfirmForget] = useState(false);
   const [forgetError, setForgetError] = useState('');
-  const [provider, setProvider] = useState('');
-  const [project, setProject] = useState('');
-  const [checkout, setCheckout] = useState('');
-  const [branch, setBranch] = useState('');
+  const [provider, setProvider] = useState(attempted?.kind ?? '');
+  const [project, setProject] = useState(attempted?.project ?? '');
+  const [checkout, setCheckout] = useState(attempted ? attemptedCheckout(attempted) : '');
+  const [branch, setBranch] = useState(attempted?.checkout.branch ?? '');
   const [choices, retry] = useChoices(project, (signal) => env.api.get(
     '/api/agent/launch-choices' + (project ? `?project=${encodeURIComponent(project)}` : ''), { signal }), validLaunchChoices);
   const initial = useRef(null);
@@ -226,6 +269,47 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     (named ?? container?.querySelector(CONTROLS))?.focus({ preventScroll: true });
   }, [host]);
 
+  // A new rejection restores the attempted fields, refreshes the choices (and with
+  // them the server instance of the next submission ID) and keeps focus in the form.
+  const formRef = useRef(null);
+  const applied = useRef(null);
+  const focusRejected = useRef(false);
+  const ownRejection = !!rejected && rejected.operation === operation && (!agent || sameTarget(rejected.body.agent, agent));
+  const mountedWith = useRef(rejection);
+  useLayoutEffect(() => {
+    if (!rejection || applied.current === rejection) return;
+    applied.current = rejection;
+    if (ownRejection) {
+      const { body } = rejected;
+      if (operation !== 'dupe') setProvider(body.kind);
+      if (operation === 'launch') {
+        setProject(body.project);
+        setCheckout(attemptedCheckout(body));
+        setBranch(body.checkout.branch ?? '');
+      }
+    }
+    if (mountedWith.current === rejection) return;
+    focusRejected.current = true;
+    retry();
+  }, [rejection]);
+  useLayoutEffect(() => {
+    if (!focusRejected.current || lock.busy) return;
+    focusRejected.current = false;
+    const container = document.querySelector(START_HOSTS);
+    const active = document.activeElement;
+    if (active && active !== document.body && !container?.contains(active)) return;
+    (container?.querySelector('[name="branch"]:not([disabled])') ?? formRef.current?.querySelector(CONTROLS))?.focus({ preventScroll: true });
+  });
+
+  // The owner's one-shot submits a first Dupe as soon as it can. Taking it here,
+  // just before the submit, means no refresh, Retry or remount submits again; a
+  // saved launch discards it.
+  const submittable = !!agent && !pending && !rejection && operation === 'dupe' && !!choices?.ok;
+  useEffect(() => {
+    if (pending) takeSubmit?.();
+    else if (submittable && takeSubmit?.()) formRef.current?.requestSubmit();
+  }, [!!pending, submittable]);
+
   // The panel's inline Forget confirmation moves focus in and back out.
   const forgetLink = useRef(null);
   const confirmBox = useRef(null);
@@ -238,11 +322,20 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     else if (next === 'first') document.getElementById('task-start')?.querySelector(CONTROLS)?.focus({ preventScroll: true });
   });
 
+  // Returns whether the form that should show the rejection is still open.
+  function reject(value) {
+    if (onRejection) return onRejection(value);
+    if (!mounted.current || !fence()) return false;
+    setLocalRejection(value);
+    return true;
+  }
   async function launch() {
     setForgetError('');
     let submission = pending || savedLaunch(env.session);
+    const first = !submission;
     if (!pending && submission) {
       setPending(submission);
+      reject(null);
       return { ok: true };
     }
     if (!submission) {
@@ -250,14 +343,23 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
       const submission_id = newSubmissionId(choices.data.server_instance);
       const body = agent ? { submission_id, agent, ...(operation === 'fork' ? { kind: provider } : {}) }
         : { submission_id, kind: provider, project,
-        ...(group != null && session === choices.data.session ? { group } : {}),
+        // A null session is the one this server serves.
+        ...(group != null && (session ?? choices.data.session) === choices.data.session ? { group } : {}),
         checkout: create ? { type: 'new', branch: branch.trim() } : { type: 'existing', path: checkout } };
       submission = { operation, body };
       if (!persistLaunch(env, submission)) return { message: storageMessage };
       setPending(submission);
+      reject(null);
     }
     const { body } = submission;
     const r = await env.api.post('/api/agent/' + submission.operation, body);
+    // This comes before the mounted check: a remount while the POST was held
+    // must still find the rejection, not the saved launch.
+    if (definiteRejection(r, first) && dropSubmission(env, submission)) {
+      const message = describeError(r);
+      if (!reject({ submission, message })) env.toast(message);
+      return { ok: true }; // The rejection carries the error, not the lock.
+    }
     if (!mounted.current || !fence()) return r;
     setDestinationClosed(body.group != null && r.code === 'destination_closed');
     const { reply, launch } = launchReply(submission, r);
@@ -298,15 +400,14 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     event.preventDefault();
     cancelForget();
   }
-  const form = (props, children) => html`<${ActionForm} id="sheet-start" host=${host} frame=${frame} lock=${lock}
+  const form = (props, children) => html`<${ActionForm} id="sheet-start" host=${host} frame=${frame} formRef=${formRef} lock=${lock}
+    message=${rejection?.message}
     onClose=${onClose} fallbackFocusRef=${fallbackFocusRef} ...${props}>${children}<//>`;
   if (confirmForget && !panel) return html`<${ConfirmSheet} id="sheet-forget-launch" title="Forget launch?"
     message="The original agent may already be running. Starting again could create a second agent."
     confirmLabel="Forget launch" danger onConfirm=${forget} onClose=${() => setConfirmForget(false)} />`;
   if (pending) return form({ title: 'Start agent', label: 'Check launch', submit: launch, disabled: panel && confirmForget }, html`
-    <p>${pending.operation === 'launch'
-      ? `${pending.body.kind} in ${pending.body.project} · ${pending.body.checkout.branch ?? pending.body.checkout.path}`
-      : `${pending.operation === 'fork' ? 'Fork' : 'Dupe'} agent · ${pending.body.kind ?? pending.body.agent.kind}`}</p>
+    <p>${submissionSummary(pending)}</p>
     ${destinationClosed && onUseActiveGroup ? html`<button type="button" class="button" onClick=${() => forget(true)}>Start in active group</button>` : null}
     ${panel && confirmForget ? html`<div role="group" id="task-forget-launch" class="forget-confirm"
       aria-labelledby="task-forget-launch-title" aria-describedby="task-forget-launch-message" ref=${confirmBox} onKeyDown=${onConfirmKey}>
@@ -317,11 +418,16 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
           onClick=${() => { setConfirmForget(false); forget(); }}>Forget launch</button></div>
     </div>` : html`<button type="button" class="link-button" ref=${forgetLink} onClick=${askForget}>Forget launch</button>`}
     ${forgetError ? html`<p class="error-text" role="alert">${forgetError}</p>` : null}`);
+  // A rejected launch that this agent's task did not ask for is only reported.
+  if (agent && rejected && !ownRejection) return form({ title: 'Start agent',
+    extraAction: rejected.operation === 'launch' && onEditStart ? html`<button type="button" class="button button-primary" id="edit-start-form"
+      disabled=${editDisabled} onClick=${() => onEditStart(rejected.body)}>Edit start form</button>` : null }, html`
+    <p>${submissionSummary(rejected)}</p>`);
   if (agent) {
     const fork = operation === 'fork';
     const title = fork ? 'Fork agent' : 'Dupe agent';
     const alternatives = providers.filter((kind) => kind !== agent.kind);
-    return form({ title, label: title, autoSubmit: !fork, disabled: !choices?.ok || (fork && !alternatives.includes(provider)), submit: launch }, html`
+    return form({ title, label: title, disabled: !choices?.ok || (fork && !alternatives.includes(provider)), submit: launch }, html`
       ${fork ? html`<label>Provider<select name="provider" required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
         <option value="">Choose a provider</option>${alternatives.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
       </select></label>` : null}

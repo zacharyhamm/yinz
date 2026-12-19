@@ -1,5 +1,5 @@
 ;; Plugin-section fixture: the standard app with registered sections, used by
-;; web.test.scm, yinz-integration-tests' web tests and the browser suite.
+;; web-app.test.scm, yinz-integration-tests' web tests and the browser suite.
 ;; It registers the maximum of eight sections. Six fillers with 32-character
 ;; labels exercise the desktop command bar at its narrowest width.
 (define (filler n)

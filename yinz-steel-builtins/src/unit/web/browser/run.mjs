@@ -159,7 +159,7 @@ function row(fx, id, state, extra = {}) {
   };
   if (r.detail_id && r.ref) r.ref = { ...r.ref, id: r.detail_id };
   // Mirror the default Scheme hook's structure, paired with real /api/agents Scheme
-  // assertions in web.test.scm; this fixture is not evidence of Scheme execution.
+  // assertions in web-app.test.scm; this fixture is not evidence of Scheme execution.
   const source = r.last_reply?.text || '';
   const chars = Array.from(source);
   const preview = chars.slice(0, 160).join('') + (chars.length > 160 || r.last_reply?.truncated ? '…' : '');
@@ -354,7 +354,10 @@ function agentRoute(fx, entry) {
       return [503, { error: { code: 'unavailable', message: 'Launch outcome unknown after restart.' } }];
     }
     const paneId = launchPanes.get(body.kind);
-    if (!paneId || body.project !== 'Review' || body.checkout?.path !== '/review') return invalid('checkout');
+    const { checkout } = body;
+    const existing = exactKeys(checkout, ['type', 'path']) && checkout.type === 'existing' && checkout.path === '/review';
+    const created = exactKeys(checkout, ['type', 'branch']) && checkout.type === 'new' && typeof checkout.branch === 'string' && !!checkout.branch.trim();
+    if (!paneId || body.project !== 'Review' || !(existing || created)) return invalid('checkout');
     return [200, { session: 'browser-check', pane_id: paneId, kind: body.kind }];
   }
   if (p === '/api/agent/dupe' || p === '/api/agent/fork') {
@@ -10146,6 +10149,394 @@ async function inspectorTasksBusyRecovery(open) {
 }
 
 // ---------------------------------------------------------------------------------------
+// Launch rejections: the host says that no agent was started, so the saved launch
+// is dropped and the form can be corrected. Nothing is sent again without a press.
+
+const LAUNCH_REJECTED = 'No agent was started: preparing the checkout failed. Check the branch and worktree, then start again.';
+const LAUNCH_POSTS = ['/api/agent/launch', '/api/agent/dupe', '/api/agent/fork'];
+const launchPosts = (fx) => LAUNCH_POSTS.reduce((total, path) => total + fx.count(path, 'POST'), 0);
+const launchReplyOnce = (status, code, message) => ({ mode: 'reply', times: 1, status, body: { error: { code, message } } });
+const rejectedOnce = () => launchReplyOnce(409, 'launch_rejected', LAUNCH_REJECTED);
+const launchHost = (width) => width >= 1100 ? '#task-start' : '#sheet-start';
+
+/**
+ * Wait until the choices requested after a rejection have arrived and the form is
+ * idle, which is when a replayed automatic submit would fire, then check that no
+ * launch, dupe or fork was sent.
+ */
+async function nothingMoreSent(page, fx, container, choicesBefore, posts, where) {
+  await until(`${where}: refreshed choices`, () => fx.count('/api/agent/launch-choices', 'GET') > choicesBefore);
+  await formIdle(page, container, where);
+  check(launchPosts(fx) === posts, `${where}: sent ${launchPosts(fx) - posts} launches without a press`);
+}
+
+async function formIdle(page, container, where) {
+  await until(`${where}: idle form`, () => page.evaluate((selector) => {
+    const form = document.querySelector(selector + ' form');
+    return !!form && !form.querySelector('fieldset').disabled && !form.textContent.includes('Loading choices');
+  }, container));
+  await idle(page);
+  // Passive effects run after a paint; give two of them the chance to submit.
+  await nextFrame(page);
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve)));
+  await nextFrame(page);
+  await idle(page);
+}
+
+async function startFields(form) {
+  return {
+    provider: await form.getByLabel('Provider').inputValue(), project: await form.getByLabel('Project').inputValue(),
+    worktree: await form.getByLabel('Worktree').inputValue(), branch: await form.getByLabel('Branch name').inputValue(),
+  };
+}
+
+/** An agent in another pane than the fixture's launches, so a launch keeps waiting. */
+function agentElsewhere(fx) {
+  fx.rows = [row(fx, AGENT_ID, 'idle', { pane_id: 'terminal_1' })];
+}
+
+const ATTEMPTED = { provider: 'codex', project: 'Review', worktree: 'new', branch: 'taken-branch' };
+
+async function attemptedFields(form, where) {
+  await form.getByLabel('Worktree').waitFor();
+  const fields = await startFields(form);
+  check(JSON.stringify(fields) === JSON.stringify(ATTEMPTED), `${where}: fields were ${JSON.stringify(fields)}`);
+}
+
+async function fillNewBranch(form) {
+  await fillStart(form, 'new');
+  await form.getByLabel('Branch name').fill(ATTEMPTED.branch);
+}
+
+/** Correct the branch and press once: one POST, a new ID, and the launch wait. */
+async function correctedLaunch(page, fx, form, rejectedIds, where) {
+  const posts = launchPosts(fx);
+  await form.getByLabel('Branch name').fill('free-branch');
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await textUntil(page, '.banner', 'Waiting for codex', `${where}: corrected launch`);
+  const body = fx.bodies('/api/agent/launch').at(-1);
+  check(launchPosts(fx) === posts + 1, `${where}: the corrected launch sent ${launchPosts(fx) - posts} POSTs`);
+  check(!rejectedIds.includes(body.submission_id), `${where}: the corrected launch reused a rejected ID`);
+  check(JSON.stringify(body.checkout) === JSON.stringify({ type: 'new', branch: 'free-branch' })
+    && body.kind === 'codex' && body.project === 'Review', `${where}: corrected body ${JSON.stringify(body)}`);
+  return body;
+}
+
+async function rejectedStart(open, width) {
+  const { page, fx } = await open({ viewport: { width, height: 800 } });
+  const container = launchHost(width);
+  if (width >= 1100) await noModalEver(page);
+  agentElsewhere(fx);
+  await useSlowPolling(page);
+  await openList(page);
+  await page.click('#start-agent');
+  const form = page.locator(container);
+  const start = form.getByRole('button', { name: 'Start agent', exact: true });
+  await fillNewBranch(form);
+
+  // First POSTs: the checkout failed, then the body itself was refused.
+  const ids = [];
+  for (const [reply, text] of [[rejectedOnce(), LAUNCH_REJECTED], [launchReplyOnce(400, 'invalid', 'Invalid branch name'), 'Invalid branch name']]) {
+    fx.fail.set('/api/agent/launch', reply);
+    const choices = fx.count('/api/agent/launch-choices', 'GET');
+    await start.click();
+    await textUntil(page, `${container} [role=alert]`, text, `rejected Start: ${text}`);
+    ids.push(fx.bodies('/api/agent/launch').at(-1).submission_id);
+    check(await savedPendingLaunch(page) === null, `${text}: the rejected launch stayed saved`);
+    await nothingMoreSent(page, fx, container, choices, ids.length, text);
+    await attemptedFields(form, text);
+    check(await focusInside(page, container.slice(1)), `${text}: focus left the form`);
+    check(await form.getByRole('button', { name: 'Check launch' }).count() === 0 && await start.isEnabled(), `${text}: the form stayed locked`);
+  }
+  check(new Set(ids).size === ids.length, 'a retry reused the rejected submission ID');
+  await correctedLaunch(page, fx, form, ids, 'Start');
+  if (width >= 1100) await noModalSeen(page, 'rejected Start');
+}
+
+async function recheckedStart(open, width) {
+  const { page, fx } = await open({ viewport: { width, height: 800 } });
+  const container = launchHost(width);
+  agentElsewhere(fx);
+  await useSlowPolling(page);
+  await openList(page);
+  await page.click('#start-agent');
+  const form = page.locator(container);
+  await fillNewBranch(form);
+  fx.fail.set('/api/agent/launch', { mode: 'abort', times: 1 });
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await textUntil(page, `${container} [role=alert]`, 'Cannot reach', 'lost Start reply');
+  const saved = await savedPendingLaunch(page);
+  // A reload leaves only the saved submission to restore the fields from.
+  await page.reload();
+  await until('the app after a reload', () => exists(page, '#start-agent'), NAVIGATION_TIMEOUT);
+  await page.click('#start-agent');
+  const checkLaunch = form.getByRole('button', { name: 'Check launch' });
+
+  // None of these says that the first POST started nothing.
+  for (const [status, code, message] of [[502, 'launch_failed', 'The reserved tab closed.'], [400, 'invalid', 'Invalid request body'],
+    [503, 'unavailable', 'Launch outcome unknown.']]) {
+    fx.fail.set('/api/agent/launch', launchReplyOnce(status, code, message));
+    await checkLaunch.click();
+    await textUntil(page, `${container} [role=alert]`, message, `uncertain ${code}`);
+    check(await checkLaunch.isVisible() && await savedPendingLaunch(page) === saved, `${code} gave up the saved launch`);
+  }
+
+  // Without storage to drop it from, the saved launch stays recoverable.
+  await page.evaluate((key) => {
+    window.__yinzOriginalRemoveItem = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function (name) {
+      if (name === key) throw new DOMException('Fixture storage failure', 'InvalidStateError');
+      return window.__yinzOriginalRemoveItem.call(this, name);
+    };
+  }, PENDING_LAUNCH);
+  fx.fail.set('/api/agent/launch', rejectedOnce());
+  await checkLaunch.click();
+  await textUntil(page, `${container} [role=alert]`, LAUNCH_REJECTED, 'rejection that storage kept');
+  check(await checkLaunch.isVisible() && await savedPendingLaunch(page) === saved, 'failed removal lost Check launch');
+  await page.evaluate(() => { Storage.prototype.removeItem = window.__yinzOriginalRemoveItem; });
+
+  fx.fail.set('/api/agent/launch', rejectedOnce());
+  const choices = fx.count('/api/agent/launch-choices', 'GET');
+  const posts = launchPosts(fx);
+  await checkLaunch.click();
+  await until('the rejected launch unlocks the form', async () => await savedPendingLaunch(page) === null && await form.getByLabel('Provider').isVisible());
+  await textUntil(page, `${container} [role=alert]`, LAUNCH_REJECTED, 'rejection found by Check launch');
+  await nothingMoreSent(page, fx, container, choices, posts + 1, 'Check launch');
+  await attemptedFields(form, 'Check launch');
+  check(await focusInside(page, container.slice(1)), 'Check launch lost focus from the form');
+  check(fx.bodies('/api/agent/launch').every((body) => JSON.stringify(body) === JSON.stringify(JSON.parse(saved).body)), 'Check launch changed the submission');
+  await correctedLaunch(page, fx, form, [JSON.parse(saved).body.submission_id], 'Check launch');
+}
+
+/** Press an agent action: the overflow menu on a phone, the toolbar elsewhere. */
+async function agentAction(page, name) {
+  await page.locator('#overflow-button, .action-toolbar').first().waitFor();
+  if (await exists(page, '#overflow-button')) {
+    await page.click('#overflow-button');
+    await page.click('#action-' + name);
+  } else await page.click('#toolbar-' + name);
+}
+
+/** Lose the reply of a Dupe, and leave its recovery open on the agent page. */
+async function lostDupe(page, fx, width) {
+  fx.fail.set('/api/agent/dupe', { mode: 'abort', times: 1 });
+  await agentAction(page, 'dupe');
+  if (width < 720) {
+    await textUntil(page, '#sheet-start [role=alert]', 'Cannot reach', 'lost Dupe reply');
+    await page.locator('#sheet-start').getByRole('button', { name: 'Cancel' }).click();
+  } else await textUntil(page, '.action-bar [role="alert"]', 'Dupe was not confirmed', 'lost Dupe reply');
+  await agentAction(page, 'dupe');
+  await page.locator(launchHost(width)).getByRole('button', { name: 'Check launch' }).waitFor();
+  check(fx.count('/api/agent/dupe') === 1, 'reopening a saved Dupe posted again');
+  return fx.bodies('/api/agent/dupe')[0];
+}
+
+/** One press of Dupe agent sends one POST with a new submission ID. */
+async function pressDupe(page, fx, container, rejected) {
+  const posts = launchPosts(fx);
+  await page.locator(container).getByRole('button', { name: 'Dupe agent', exact: true }).click();
+  await textUntil(page, '.banners', 'Waiting for codex', 'Dupe after a rejection');
+  const body = fx.bodies('/api/agent/dupe').at(-1);
+  check(launchPosts(fx) === posts + 1 && fx.count('/api/agent/dupe') === posts + 1, `one press sent ${launchPosts(fx) - posts} POSTs`);
+  check(body.submission_id !== rejected.submission_id && body.agent.session_id === REF7.session_id, 'the new Dupe reused the rejected submission');
+}
+
+async function dupeRejectionShown(page, container, where) {
+  await textUntil(page, `${container} [role=alert]`, LAUNCH_REJECTED, `${where}: rejection`);
+  check(await savedPendingLaunch(page) === null, `${where}: the rejected Dupe stayed saved`);
+  const title = await page.evaluate((selector) => {
+    const root = document.querySelector(selector);
+    return document.getElementById(root.getAttribute('aria-labelledby'))?.textContent;
+  }, container);
+  check(title === 'Dupe agent', `${where}: task title ${title}`);
+  check(await page.locator(container).getByRole('button', { name: 'Dupe agent', exact: true }).isEnabled(), `${where}: Dupe agent is disabled`);
+}
+
+async function rejectedSavedDupe(open, width) {
+  const { page, fx } = await open({ viewport: { width, height: 800 } });
+  await useSlowPolling(page);
+  await openDetail(page);
+  const container = launchHost(width);
+  const lost = await lostDupe(page, fx, width);
+  fx.fail.set('/api/agent/dupe', rejectedOnce());
+  const choices = fx.count('/api/agent/launch-choices', 'GET');
+  await page.locator(container).getByRole('button', { name: 'Check launch' }).click();
+  await textUntil(page, `${container} [role=alert]`, LAUNCH_REJECTED, 'saved Dupe rejected');
+  await nothingMoreSent(page, fx, container, choices, 2, 'saved Dupe');
+  await dupeRejectionShown(page, container, 'saved Dupe');
+  check(await focusInside(page, container.slice(1)), 'the rejected Dupe lost focus');
+  if (width >= 1100) {
+    for (const next of [1000, width]) {
+      const before = fx.count('/api/agent/launch-choices', 'GET');
+      await page.setViewportSize({ width: next, height: 800 });
+      await page.locator(launchHost(next)).waitFor();
+      await nothingMoreSent(page, fx, launchHost(next), before, 2, `saved Dupe at ${next}px`);
+      await dupeRejectionShown(page, launchHost(next), `saved Dupe at ${next}px`);
+    }
+  }
+  await pressDupe(page, fx, container, lost);
+}
+
+async function rejectedPhoneDupe(open, status) {
+  const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
+  await useSlowPolling(page);
+  await openDetail(page);
+  const [reply, text] = status === 409 ? [rejectedOnce(), LAUNCH_REJECTED]
+    : [launchReplyOnce(400, 'invalid', 'Invalid request body'), 'Invalid request body'];
+  fx.fail.set('/api/agent/dupe', reply);
+  await agentAction(page, 'dupe');
+  await textUntil(page, '#sheet-start [role=alert]', text, 'first phone Dupe rejected');
+  // One read for the press and one after its rejection.
+  await nothingMoreSent(page, fx, '#sheet-start', 1, 1, 'phone Dupe');
+  check(await savedPendingLaunch(page) === null, 'the rejected phone Dupe stayed saved');
+  await pressDupe(page, fx, '#sheet-start', fx.bodies('/api/agent/dupe')[0]);
+}
+
+// A saved Start launch recovered from an agent page is neither a Dupe nor lost.
+async function rejectedSavedStartOnAgent(open, width) {
+  const { page, fx } = await open({ viewport: { width, height: 800 } });
+  agentElsewhere(fx);
+  await useSlowPolling(page);
+  const container = launchHost(width);
+  const form = page.locator(container);
+  await openList(page);
+  await page.click('#start-agent');
+  await fillNewBranch(form);
+  fx.fail.set('/api/agent/launch', { mode: 'abort', times: 1 });
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await textUntil(page, `${container} [role=alert]`, 'Cannot reach', 'lost Start reply');
+  const [lost] = fx.bodies('/api/agent/launch');
+  await form.getByRole('button', { name: 'Cancel' }).click();
+  await openDetail(page);
+  await agentAction(page, 'dupe');
+  fx.fail.set('/api/agent/launch', rejectedOnce());
+  const choices = fx.count('/api/agent/launch-choices', 'GET');
+  await form.getByRole('button', { name: 'Check launch' }).click();
+  await textUntil(page, `${container} [role=alert]`, LAUNCH_REJECTED, 'saved Start rejected on an agent page');
+  await nothingMoreSent(page, fx, container, choices, 2, 'saved Start');
+  check((await form.textContent()).includes('codex in Review · taken-branch'), 'the rejected Start lost its summary');
+  check(await form.locator('button[type="submit"]').count() === 0 && await form.locator('form').getByRole('button', { name: 'Close' }).isVisible(),
+    'a rejected Start offered a launch from the agent page');
+  check(await savedPendingLaunch(page) === null && await focusInside(page, container.slice(1)), 'the rejected Start stayed saved or lost focus');
+  const index = await page.evaluate(() => history.state.yinzIndex);
+  const before = fx.count('/api/agent/launch-choices', 'GET');
+  await form.getByRole('button', { name: 'Edit start form' }).click();
+  await form.getByLabel('Provider').waitFor();
+  await nothingMoreSent(page, fx, container, before, 2, 'Edit start form');
+  await attemptedFields(form, 'Edit start form');
+  check(await focusInside(page, container.slice(1)), 'Edit start form did not take focus');
+  if (width < 720) {
+    check(hashOf(page).startsWith('#/g/') && await page.evaluate(() => history.state.yinzIndex) === index + 1, 'the phone form did not open in a list entry');
+  } else check(await exists(page, '.detail-page') && hashOf(page) === detailHash(), 'the form did not open beside the agent');
+  const corrected = await correctedLaunch(page, fx, form, [lost.submission_id], 'Edit start form');
+  check(corrected.group === lost.group, `the corrected launch moved from group ${lost.group} to ${corrected.group}`);
+  check(fx.count('/api/agent/dupe') === 0 && fx.count('/api/agent/fork') === 0, 'a saved Start became a Dupe or Fork');
+}
+
+// A saved Dupe rejected from the Start form leaves that form alone. A saved Fork
+// rejected from the Dupe task is only reported, and Fork keeps its provider.
+async function rejectedSavedElsewhere(open) {
+  const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
+  await useSlowPolling(page);
+  await openDetail(page);
+  const form = page.locator('#sheet-start');
+  const submit = form.locator('button[type="submit"]');
+  await lostDupe(page, fx, 320);
+  await form.getByRole('button', { name: 'Cancel' }).click();
+  await page.evaluate(() => { window.location.hash = '#/'; });
+  await page.click('#start-agent');
+  fx.fail.set('/api/agent/dupe', rejectedOnce());
+  let choices = fx.count('/api/agent/launch-choices', 'GET');
+  await form.getByRole('button', { name: 'Check launch' }).click();
+  await textUntil(page, '#sheet-start [role=alert]', LAUNCH_REJECTED, 'saved Dupe rejected from Start');
+  await nothingMoreSent(page, fx, '#sheet-start', choices, 2, 'saved Dupe from Start');
+  check(await savedPendingLaunch(page) === null && await form.getByLabel('Provider').inputValue() === ''
+    && await form.getByLabel('Project').inputValue() === '', 'a rejected Dupe changed the Start form');
+  await fillStart(form);
+  check(await submit.isEnabled(), 'the Start form stayed locked after a rejected Dupe');
+  await form.getByRole('button', { name: 'Cancel' }).click();
+
+  await openDetail(page);
+  const loseFork = async () => {
+    await agentAction(page, 'fork');
+    await form.getByLabel('Provider').selectOption('cursor');
+    fx.fail.set('/api/agent/fork', { mode: 'abort', times: 1 });
+    await submit.click();
+    await textUntil(page, '#sheet-start [role=alert]', 'Cannot reach', 'lost Fork reply');
+    await form.getByRole('button', { name: 'Cancel' }).click();
+  };
+  await loseFork();
+  await agentAction(page, 'dupe');
+  fx.fail.set('/api/agent/fork', rejectedOnce());
+  choices = fx.count('/api/agent/launch-choices', 'GET');
+  await form.getByRole('button', { name: 'Check launch' }).click();
+  await textUntil(page, '#sheet-start [role=alert]', LAUNCH_REJECTED, 'saved Fork rejected from Dupe');
+  await nothingMoreSent(page, fx, '#sheet-start', choices, 4, 'saved Fork from Dupe');
+  check((await form.textContent()).includes('Fork agent · cursor') && await submit.count() === 0
+    && await form.getByRole('button', { name: 'Edit start form' }).count() === 0, 'a rejected Fork offered a launch from the Dupe task');
+  await form.locator('form').getByRole('button', { name: 'Close' }).click();
+
+  await loseFork();
+  await agentAction(page, 'fork');
+  fx.fail.set('/api/agent/fork', rejectedOnce());
+  choices = fx.count('/api/agent/launch-choices', 'GET');
+  await form.getByRole('button', { name: 'Check launch' }).click();
+  await textUntil(page, '#sheet-start [role=alert]', LAUNCH_REJECTED, 'saved Fork rejected');
+  await nothingMoreSent(page, fx, '#sheet-start', choices, 6, 'saved Fork');
+  check(await form.getByLabel('Provider').inputValue() === 'cursor' && await submit.isEnabled(), 'the rejected Fork lost its provider');
+  await submit.click();
+  await textUntil(page, '.banners', 'Waiting for cursor', 'Fork after a rejection');
+  check(launchPosts(fx) === 7 && new Set(fx.bodies('/api/agent/fork').map((body) => body.submission_id)).size === 3, 'the corrected Fork reused an ID');
+}
+
+// The rejection arrives after crossing 1100px replaced the form that asked for it.
+async function rejectionAcrossRemount(open) {
+  for (const [from, to] of [[1280, 1000], [1000, 1280]]) {
+    const { page, fx } = await open({ viewport: { width: from, height: 800 } });
+    await useSlowPolling(page);
+    await openDetail(page);
+    const lost = await lostDupe(page, fx, from);
+    const choices = fx.count('/api/agent/launch-choices', 'GET');
+    fx.fail.set('/api/agent/dupe', { mode: 'hold', times: 1 });
+    await page.locator(launchHost(from)).getByRole('button', { name: 'Check launch' }).click();
+    await until('the recheck in flight', () => fx.held.length === 1);
+    await page.setViewportSize({ width: to, height: 800 });
+    const form = page.locator(launchHost(to));
+    await form.waitFor();
+    check(await form.getByRole('button', { name: 'Check launch' }).isDisabled(), `the form at ${to}px can submit during the recheck`);
+    await fx.held.shift().fulfill({ status: 409, json: { error: { code: 'launch_rejected', message: LAUNCH_REJECTED } } });
+    await textUntil(page, `${launchHost(to)} [role=alert]`, LAUNCH_REJECTED, `rejection after crossing to ${to}px`);
+    await nothingMoreSent(page, fx, launchHost(to), choices + 1, 2, `crossing to ${to}px`);
+    await dupeRejectionShown(page, launchHost(to), `crossing to ${to}px`);
+    await pressDupe(page, fx, launchHost(to), lost);
+  }
+}
+
+// The toolbar sends Dupe and Fork without a form. A rejection there is reported in
+// the toolbar with nothing left to check, or as a toast once the toolbar is gone.
+async function rejectedToolbarLaunch(open) {
+  const { page, fx } = await openToolbarDetail(open, { width: 1280, height: 800 });
+  for (const [operation, reply, text] of [['dupe', rejectedOnce(), LAUNCH_REJECTED],
+    ['fork', launchReplyOnce(400, 'invalid', 'Invalid request body'), 'Invalid request body']]) {
+    fx.fail.set('/api/agent/' + operation, reply);
+    await page.click('#toolbar-' + operation);
+    if (operation === 'fork') await page.locator('#toolbar-fork-strip [data-provider="cursor"]').click();
+    const label = operation === 'fork' ? 'Fork' : 'Dupe';
+    await textUntil(page, '.action-bar [role="alert"]', `${label} did not start. ${text}`, `rejected toolbar ${label}`);
+    check(await savedPendingLaunch(page) === null && !await exists(page, '#toolbar-check-launch'), `a rejected ${label} offered Check launch`);
+    check(fx.count('/api/agent/' + operation) === 1, `a rejected ${label} was sent again`);
+  }
+  fx.fail.set('/api/agent/dupe', { mode: 'hold', times: 1 });
+  await page.click('#toolbar-dupe');
+  await until('toolbar Dupe in flight', () => fx.held.length === 1);
+  await page.evaluate(() => { window.location.hash = '#/'; });
+  await until('left the agent page', () => hashOf(page).startsWith('#/g/'));
+  await fx.held.shift().fulfill({ status: 409, json: { error: { code: 'launch_rejected', message: LAUNCH_REJECTED } } });
+  await textUntil(page, '#toast', `Dupe did not start. ${LAUNCH_REJECTED}`, 'rejection after leaving the agent');
+  check(await savedPendingLaunch(page) === null && launchPosts(fx) === 3, 'the departed Dupe stayed saved or was sent again');
+}
+
+// ---------------------------------------------------------------------------------------
 // Desktop workbench: Split, the Term and Split fallbacks and the composer chord
 
 const SPLIT_UNAVAILABLE = 'Actions are disabled while the agent is unavailable.';
@@ -10786,6 +11177,18 @@ async function main() {
   for (const op of ['dupe', 'fork']) {
     await scenario('Agents ' + op + ' on a phone', (open) => launchFromAgent(open, op));
   }
+  for (const width of [320, 1280]) {
+    await scenario(`launch rejection: Start corrected and retried at ${width}px`, (open) => rejectedStart(open, width));
+    await scenario(`launch rejection: lost Start reply then Check launch at ${width}px`, (open) => recheckedStart(open, width));
+    await scenario(`launch rejection: saved Dupe at ${width}px`, (open) => rejectedSavedDupe(open, width));
+    await scenario(`launch rejection: saved Start from an agent page at ${width}px`, (open) => rejectedSavedStartOnAgent(open, width));
+  }
+  for (const status of [409, 400]) {
+    await scenario(`launch rejection: first phone Dupe with ${status}`, (open) => rejectedPhoneDupe(open, status));
+  }
+  await scenario('launch rejection: saved Dupe and Fork from another form', rejectedSavedElsewhere);
+  await scenario('launch rejection: reply after crossing 1100px', rejectionAcrossRemount);
+  await scenario('launch rejection: toolbar Dupe and Fork', rejectedToolbarLaunch);
   await scenario('Agents split launch wait after list unmounts', (open) => splitLaunchWait(open, false));
   await scenario('Agents split launch wait dismissed from detail', dismissDetailLaunch);
   await scenario('Agents split launch wait after forgetting Muse', (open) => splitLaunchWait(open, true));

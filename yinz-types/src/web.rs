@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The largest request body forwarded to the plugin.
 pub const MAX_REQUEST_BODY: usize = 64 * 1024;
@@ -121,7 +121,7 @@ fn valid_mouse_reports(mut bytes: &[u8]) -> bool {
 }
 
 /// The methods that can reach a plugin. Everything else is refused natively.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum WebMethod {
     Get,
@@ -131,7 +131,7 @@ pub enum WebMethod {
 
 /// The authenticated browser session a request belongs to. The bearer token itself never
 /// leaves native code; the plugin sees only the session's public id and label.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebAuth {
     pub session: String,
     pub label: String,

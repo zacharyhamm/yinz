@@ -381,10 +381,11 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &[
             // Read-only local account quota RPC through Codex's app-server transport.
             "yinz-codex",
-            // The web action fixture drives the unregistered Rust builtin through the SDK.
+            // The route decoder answers with the Rust web app's response type.
             "yinz-builtins",
             // Replays its recordings against the Rust builtin.
             "project-store",
+            // The web action fixture drives the Rust web app through the SDK.
             "yinz-plugin-sdk",
             "yinz-panes",
             "yinz-terminal",
@@ -484,12 +485,7 @@ const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-steel-builtins", &["yinz-plugin-sdk"]),
     (
         "yinz-plugin-host",
-        &[
-            "project-store",
-            "yinz-builtins",
-            "yinz-panes",
-            "yinz-plugin-sdk",
-        ],
+        &["project-store", "yinz-panes", "yinz-plugin-sdk"],
     ),
     ("yinz-routing", &["yinz-runtime"]),
     ("yinz-muse", &["yinz-test-support"]),

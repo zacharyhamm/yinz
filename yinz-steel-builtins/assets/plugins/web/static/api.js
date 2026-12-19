@@ -277,6 +277,7 @@ const CODE_TEXT = {
   not_found: 'Not found.',
   target_changed: 'The agent disappeared or changed identity.',
   failed: 'The host could not complete the request.',
+  launch_rejected: 'No agent was started. Check the launch, then start again.',
   method_not_allowed: 'That request method is not allowed.',
   internal: 'The web app hit an internal error.',
 };

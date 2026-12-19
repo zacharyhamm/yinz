@@ -25,26 +25,30 @@ pub(crate) fn freeze(bytes: Vec<u8>, content_type: &'static str) -> StaticFile {
         etag: format!("\"{hex}\""),
     }
 }
-/// Resolve only normal relative components from an already trusted source parent.
+/// Resolve only normal relative components: `builtin:` directories from the installed builtins,
+/// others from the plugin's trusted source parent. Both follow the session's pinned generation.
 pub(crate) fn load_directory(
     data_dir: &Path,
-    source: &Path,
+    source: Option<&Path>,
     directory: &str,
 ) -> Result<BTreeMap<String, StaticFile>> {
-    let _guard = yinz_runtime::builtin_generation::source_read_guard(source)?;
-    let _builtin_guard = if directory.starts_with("builtin:") {
-        Some(yinz_runtime::builtin_generation::read_guard(data_dir)?)
-    } else {
-        None
-    };
-    let (installed_source, relative) = if let Some(relative) = directory.strip_prefix("builtin:") {
-        (
-            data_dir.join("plugins/builtins/web.scm"),
-            Path::new(relative),
-        )
-    } else {
-        (source.to_owned(), Path::new(directory))
-    };
+    let _guard = source
+        .map(yinz_runtime::builtin_generation::source_read_guard)
+        .transpose()?;
+    let (installed_base, relative, _builtin_guard) =
+        if let Some(relative) = directory.strip_prefix("builtin:") {
+            (
+                data_dir.join("plugins/builtins"),
+                Path::new(relative),
+                Some(yinz_runtime::builtin_generation::read_guard(data_dir)?),
+            )
+        } else {
+            let base = source
+                .context("plugin has no resolved source")?
+                .parent()
+                .context("plugin source has no parent")?;
+            (base.to_owned(), Path::new(directory), None)
+        };
     anyhow::ensure!(
         !relative.as_os_str().is_empty()
             && relative
@@ -52,15 +56,9 @@ pub(crate) fn load_directory(
                 .all(|part| matches!(part, Component::Normal(_))),
         "asset directory must be a confined relative path"
     );
-    let installed_base = installed_source
-        .parent()
-        .context("plugin source has no parent")?;
     (|| {
-        let selected_source = yinz_runtime::builtin_generation::source_path(&installed_source)?;
-        let base = selected_source
-            .parent()
-            .context("plugin source has no parent")?;
-        let root = open_root(base).and_then(|base| open_beneath(&base, relative));
+        let base = yinz_runtime::builtin_generation::source_path(&installed_base)?;
+        let root = open_root(&base).and_then(|base| open_beneath(&base, relative));
         check_retained_web_assets(&base.join(relative), root.as_ref().ok())?;
         let root = root?;
         anyhow::ensure!(

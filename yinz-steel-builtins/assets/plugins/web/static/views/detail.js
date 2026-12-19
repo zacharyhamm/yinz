@@ -696,7 +696,7 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy }) {
+export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy, onEditStart }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   const overflowButton = useRef(null);
@@ -736,6 +736,12 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   // Move, Close and Dupe/Fork recovery share one submit lock at every width, so
   // a sheet becoming an inspector task (or back) never releases a pending request.
   const taskLock = useSubmitLock();
+  // A Dupe, Fork or recovery definitely rejected in the open task:
+  // { task, submission, message }. StartSheet remounts at 1100 px, after the
+  // saved launch is gone, so the error and attempted fields live here.
+  const [taskRejection, setTaskRejection] = useState(null);
+  const sheetRef = useRef(sheet);
+  sheetRef.current = sheet;
   // The inspector's selected tab, and what its Reader and Keys tabs keep across
   // tab switches and drawer dismissal. The DetailView key (agent and run) and
   // every narrowing below 720 px reset them.
@@ -1075,12 +1081,22 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     } finally {
       launchLock.current = false;
     }
-    if (!mounted.current) return 'dropped';
+    // A rejected launch leaves nothing to check, so it is reported even when the
+    // toolbar that started it is gone.
+    const reportDropped = () => {
+      if (outcome.rejected) env.toast(`${action} did not start. ${describeError(outcome.reply)}`);
+    };
+    if (!mounted.current) {
+      reportDropped();
+      return 'dropped';
+    }
     const now = launchContext.current;
     const clear = () => setInlineLaunch((value) => value === record ? null : value);
+    const action = operation === 'fork' ? 'Fork' : 'Dupe';
     // A dropped reply leaves the saved launch for Check launch, as StartSheet does.
     if (now.scope !== launchScope || !now.manage || !sameTarget(agent, now.currentRef)) {
       clear();
+      reportDropped();
       return 'dropped';
     }
     if (outcome.recover) {
@@ -1096,7 +1112,6 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     }
     // A failed POST keeps its saved submission: say so, and offer Check launch.
     const saved = !!savedLaunch(env.session);
-    const action = operation === 'fork' ? 'Fork' : 'Dupe';
     const message = saved
       ? `${action} was not confirmed. ${describeError(outcome.reply)} The launch is saved; check it before starting another.`
       : `${action} did not start. ${describeError(outcome.reply)}`;
@@ -1515,8 +1530,15 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     if (terminal) terminal.focus();
     else setTab('term');
   }
-  const taskTitle = (type) => type === 'move' ? 'Move agent' : type === 'close' ? 'Close agent?'
-    : savedLaunch(env.session) ? 'Start agent' : type === 'fork' ? 'Fork agent' : 'Dupe agent';
+  const rejectionOf = (task) => taskRejection?.task === task ? taskRejection : null;
+  const taskTitle = (task) => {
+    if (task.type === 'move') return 'Move agent';
+    if (task.type === 'close') return 'Close agent?';
+    const rejected = rejectionOf(task)?.submission;
+    const own = !rejected || (rejected.operation === task.type && sameTarget(rejected.body.agent, task.agent));
+    if (savedLaunch(env.session) || !own) return 'Start agent';
+    return task.type === 'fork' ? 'Fork agent' : 'Dupe agent';
+  };
   const manageSheet = (host) => {
     const task = host === 'panel' ? columnTask : taskValid && !column ? manageTask : null;
     if (!task) return null;
@@ -1531,11 +1553,24 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
         const now = launchContext.current;
         return now.scope === task.scope && now.manage && sameTarget(task.agent, now.currentRef);
       }}
+      rejection=${rejectionOf(task)}
+      onRejection=${(value) => {
+        const now = launchContext.current;
+        const open = mounted.current && sheetRef.current === task && now.scope === task.scope && now.manage && sameTarget(task.agent, now.currentRef);
+        if (open) setTaskRejection(value && { task, ...value });
+        return open;
+      }}
+      takeSubmit=${() => {
+        const armed = !!task.submitOnce?.armed;
+        if (armed) task.submitOnce.armed = false;
+        return armed;
+      }}
+      onEditStart=${(body) => { setSheet(null); onEditStart(body); }} editDisabled=${tasksBusy}
       onLaunched=${(launch) => { setPendingLaunch({ launch, entry: launchContext.current.entry }); setSheet(null); refreshAgents(); }} />`;
   };
   const inspectorTask = columnTask ? {
     id: columnTask.type === 'move' ? 'task-move' : columnTask.type === 'close' ? 'task-close-agent' : 'task-start',
-    title: taskTitle(columnTask.type), back: true, busy: taskLock.busy, onExit: exitTask,
+    title: taskTitle(columnTask), back: true, busy: taskLock.busy, onExit: exitTask,
     fallbackFocus: () => sheetFallback.current, render: () => manageSheet('panel'),
   } : null;
   const centerTabs = tier === 'desktop' ? ['timeline', 'term', 'split'] : tier === 'split' ? ['timeline', 'term'] : ['timeline', 'term', 'details'];
@@ -1625,7 +1660,10 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       agentId=${route.id} scoped=${recoverScoped} dock=${true} />` : null}
     ${actions && sheet?.type === 'overflow' ? html`<${OverflowSheet} env=${env} live=${live} target=${currentRef} onClose=${() => setSheet(null)}
       fallbackFocusRef=${sheetFallback}
-      onManage=${manage ? (type) => openTask({ type, agent: currentRef }) : null}
+      onManage=${manage ? (type) => openTask({ type, agent: currentRef,
+        // This press is the only one that submits without another: a Dupe has no
+        // fields. A saved launch is recovered first, and that needs its own press.
+        ...(type === 'dupe' && !savedLaunch(env.session) ? { submitOnce: { armed: true } } : {}) }) : null}
       onInterrupt=${() => setSheet({ type: 'interrupt' })} onKeys=${() => setSheet({ type: 'keys' })} onTargetGone=${onTargetGone} />` : null}
     ${manageSheet('sheet')}
     ${actions && sheet?.type === 'interrupt' ? html`<${ConfirmSheet} id="sheet-interrupt-confirm" title="Interrupt the agent?" danger=${true}

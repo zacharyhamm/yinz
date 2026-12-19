@@ -24,7 +24,8 @@ fn registry_lookup_is_exact() {
             | "file-finder"
             | "project-store"
             | "session-palette"
-            | "configuration-palette" => {
+            | "configuration-palette"
+            | "web" => {
                 assert_eq!(builtin.pane, PanePolicy::None);
                 Destination::Sdk
             },

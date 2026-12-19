@@ -29,6 +29,8 @@ pub mod quit_confirmation;
 pub mod session_palette;
 pub mod shared_test;
 #[cfg(feature = "web-render")]
+pub mod web;
+#[cfg(feature = "web-render")]
 pub mod web_render;
 
 /// Private first argument for running a registered SDK builtin in a child.
@@ -157,7 +159,11 @@ pub const BUILTINS: &[Builtin] = &[
         destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
-    Builtin::steel("web", PanePolicy::None),
+    Builtin {
+        tag: "web",
+        destination: Destination::Sdk,
+        pane: PanePolicy::None,
+    },
 ];
 
 pub const BUILTIN_PLUGIN_NAMES: &[&str] = &builtin_names();

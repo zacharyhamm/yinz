@@ -39,3 +39,8 @@ insta v1.48.0 [default]
         ["  syn v2.0.119: binary [derive] [derive,full], suite [derive,full] [full]"]
     );
 }
+
+#[test]
+fn workspace_graphs_resolve_shared_features() {
+    check_shared_features(&Shell::new().unwrap()).unwrap();
+}

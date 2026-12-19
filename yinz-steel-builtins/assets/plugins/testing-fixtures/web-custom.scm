@@ -1,4 +1,4 @@
-;; web.test.scm fixture: the standard app with short wrappers over its default hooks.
+;; web-app.test.scm fixture: the standard app with short wrappers over its default hooks.
 (define (load configuration)
   (yinz-web-agent-app configuration)
   (yinz-web-agent-app (hash "title" "ignored after installation"))

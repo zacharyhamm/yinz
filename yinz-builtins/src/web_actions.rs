@@ -1,6 +1,10 @@
-//! Standard web agent actions after route admission. Activation must deliver
-//! ordered exact-actor retirement for headless requests or fence and release
-//! equivalent work at the delivery boundary.
+//! Standard web agent actions after route admission.
+//!
+//! A web app has no render owner, so the host never sends it `RetireClient`. A request belongs
+//! to a browser, not to the terminal client it ran under, and can still complete after that
+//! client detaches. Each request is therefore fenced where its answer is delivered: only a reply
+//! for its view under its original actor settles it, once. The HTTP deadline, the 40 second view
+//! cap and unload release the rest, and the host drops answers from a replaced generation.
 
 use serde_json::{json, Value};
 use std::{
@@ -75,7 +79,8 @@ pub fn agent_error(op: &str, failure: ViewFailure<'_>) -> Response {
     let status = match code.as_str() {
         "invalid" => 400,
         "not_found" => 404,
-        "target_changed" | "launch_conflict" | "destination_closed" | "question_closed" => 409,
+        "target_changed" | "launch_conflict" | "launch_rejected" | "destination_closed"
+        | "question_closed" => 409,
         "unavailable" if op == "focus" && matches!(failure, ViewFailure::Native(..)) => 409,
         "paused" | "unavailable" | "launch_unknown" => 503,
         _ => 502,

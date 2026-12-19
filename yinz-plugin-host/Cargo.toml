@@ -11,6 +11,9 @@ workspace = true
 [dependencies]
 agent-proto = { path = "../default-plugins/agent-proto" }
 project-data = { path = "../default-plugins/project-data" }
+# The yinz binary and the integration suite both reach yinz-builtins through this crate, so
+# requesting `web-render` here resolves the same features in both graphs.
+yinz-builtins = { path = "../yinz-builtins", features = ["web-render"] }
 yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.43" }
 vte = { workspace = true }
 yinz-routing = { path = "../yinz-routing", version = "0.1.2-alpha.43" }
@@ -57,7 +60,6 @@ close_fds = "0.3.2"
 nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "signal", "socket", "term", "uio", "user"] }
 
 [dev-dependencies]
-yinz-builtins = { path = "../yinz-builtins" }
 project-store = { path = "../default-plugins/project-store" }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["test-support"] }
 yinz-panes = { path = "../yinz-panes" }

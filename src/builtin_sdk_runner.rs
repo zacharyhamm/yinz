@@ -62,6 +62,11 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("strider", || {
         yinz_plugin_sdk::run(yinz_builtins::strider::Strider::default())
     }),
+    ("web", || {
+        yinz_plugin_sdk::run(yinz_builtins::web::Web::new(
+            yinz_server::decode_web_request,
+        ))
+    }),
     ("shared-test", || {
         yinz_plugin_sdk::run(yinz_builtins::shared_test::SharedTest::default())
     }),

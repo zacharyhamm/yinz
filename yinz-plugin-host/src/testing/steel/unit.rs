@@ -630,7 +630,6 @@ builtin_scheme_suites! {
     scheme_builtin_tab_bar_unit => "tab-bar",
     scheme_builtin_compact_bar_unit => "compact-bar",
     scheme_builtin_status_bar_unit => "status-bar",
-    scheme_builtin_web_unit => "web",
 }
 builtin_scheme_suites! {
     Integration;
@@ -644,6 +643,27 @@ builtin_scheme_suites! {
     scheme_builtin_plugin_palette_integration => "plugin-palette",
     scheme_builtin_configuration_palette_integration => "configuration-palette",
     scheme_builtin_agent_exit_integration => "agent-exit",
+}
+
+/// `yinz-web-agent-app` is public SDK for custom web plugins. The builtin app does not load it.
+#[test]
+fn scheme_web_agent_app_unit() {
+    let data = tempfile::tempdir().unwrap();
+    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    let report = super::super::run(
+        data.path(),
+        &data.path().join("plugins/builtins/web-app.test.scm"),
+        &PluginTestOptions {
+            kind: PluginTestKind::Unit,
+            timeout_ms: 30000,
+            ..Default::default()
+        },
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(report.passed(), "{report:#?}");
+    assert_eq!(report.tests.len(), 24, "{report:#?}");
 }
 
 #[test]

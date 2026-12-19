@@ -271,7 +271,7 @@ function AgentPages({ route, env }) {
 
   // Start agent belongs to AgentPages: at 1100 px and wider its task panel needs
   // the inspector column even when no detail is shown. `launcher` is an open
-  // Start form ({ id, entry, activeGroup, groupKey }) or a launch wait
+  // Start form ({ id, entry, activeGroup, groupKey, attempted }) or a launch wait
   // ({ id, entry, launch }). A form below 1100 px is entry-scoped, as its modal
   // sheet always was; at desktop it belongs to the workbench and carries across
   // navigation. A launch wait stays entry-scoped everywhere.
@@ -392,6 +392,18 @@ function AgentPages({ route, env }) {
       setStartClaim((n) => n + 1);
     }
   } : null;
+  // Reopen a rejected Start launch, found on an agent page, in the Start form. The
+  // form opens beside the agent, or over the list in a new entry on a phone.
+  const editStart = (body) => {
+    if (anyBusy) return;
+    if (!showList) env.pushHash('#/');
+    setLauncher({ id: ++startSeq.current, entry: window.history.state?.yinzIndex, activeGroup: false, attempted: body,
+      groupKey: body.group == null ? undefined : JSON.stringify([null, body.group]) });
+    if (desktop) {
+      setInspectorOpen(true);
+      setStartClaim((n) => n + 1);
+    }
+  };
   const startFallback = () => {
     const button = document.querySelector('#workbench-bar #start-agent');
     return button && !button.disabled ? button : document.getElementById('main');
@@ -404,7 +416,7 @@ function AgentPages({ route, env }) {
   } : null;
   const startSheet = startForm ? html`<${StartSheet} key=${startForm.id} env=${env}
     groupKey=${startForm.activeGroup ? undefined : desktop ? livePageKey : startForm.groupKey}
-    host=${desktop ? 'panel' : 'sheet'} lock=${startLock} fallbackFocusRef=${listMain}
+    host=${desktop ? 'panel' : 'sheet'} lock=${startLock} attempted=${startForm.attempted} fallbackFocusRef=${listMain}
     frame=${desktop ? (form) => html`<${Inspector} mode="column" open=${true} tabs=${[]} setOpen=${endStart}
       consumeFocus=${() => {}} task=${{ id: 'task-start', key: `task-start:${startForm.id}`, title: 'Start agent', back: !!detail,
         busy: startLock.busy, onExit: endStart, fallbackFocus: startFallback, render: () => form }} />` : undefined}
@@ -436,7 +448,7 @@ function AgentPages({ route, env }) {
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
       refreshAgents=${refresh} agentsRequestId=${agentsRequestId} inspector=${inspectorProps}
-      reportBusy=${setDetailBusy} />`}
+      reportBusy=${setDetailBusy} onEditStart=${editStart} />`}
     ${startSheet}
   </div>`;
 }

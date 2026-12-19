@@ -483,21 +483,40 @@ rebase and merge are reserved for the controller.
 
 ### Builtin web app
 
-The builtin `web` plugin's adjacent suite, `web.test.scm`, loads `web.scm` (or
-the `testing-fixtures/web-custom.scm` wrapper fixture) with `RunCommands` and
-explicit stubs for `HttpRespond`, `AgentView`, `HttpAssets` and `HttpPublish`.
-It drives routes with `test-web` and answers agent views with correlated
-`agent-view-response` messages, so no native agent code runs. It covers
-installation, escaped pages and bootstrap, enrichment, strict query and body
-validation, error mapping, `405` handling, wrappers and sanitized failures.
+The builtin `web` plugin is a Rust SDK plugin. Its tests in
+`yinz-builtins/src/unit/web.rs` and `web_actions.rs` run it in the SDK harness,
+which answers its host commands. They cover publication order and bytes, the
+title fallback, load failures, each enriched route, refused and malformed
+requests, replies under the original actor, expiry of all 64 request slots and
+unload. The plugin-host tests check the production request decoder and compare
+the builtin's requests and responses with the public Steel app's:
+
+```sh
+cargo x test -- -p yinz-builtins --features web-render --no-tests fail -E 'test(/web/)'
+cargo x test -- -p yinz-plugin-host --no-tests fail -E 'test(/web_routes/)'
+```
+
+`web` has no installed driver. A driver runs in a disposable plugin-test session,
+but the app does its work only in the session that serves `web { enabled true }`,
+in answer to authenticated HTTP requests that a driver cannot send. So
+`yinz plugins test web` has nothing to run. The integration tests below drive the
+installed app through the real listener instead.
+
+Custom web plugins use the public Steel app, `yinz-web-agent-app`. Its suite,
+`web-app.test.scm`, loads `testing-fixtures/web-app.scm`, which only calls that
+function, or the `testing-fixtures/web-custom.scm` wrapper fixture, with
+`RunCommands` and explicit stubs for `HttpRespond`, `AgentView`, `HttpAssets` and
+`HttpPublish`. It drives routes with `test-web` and answers agent views with
+correlated `agent-view-response` messages, so no native agent code runs. It
+covers installation, escaped pages and bootstrap, enrichment, strict query and
+body validation, error mapping, `405` handling, wrappers and sanitized failures.
 The `testing-fixtures/web-sections.scm` wrapper registers plugin sections; its
 case answers the stubbed `RequestPluginPermissions` with a granted
 `PermissionRequestResult` and checks nested assets, the published sections and
 an authenticated section route:
 
 ```sh
-cargo x test -p yinz-plugin-host -E 'test(scheme_builtin_web_)'
-yinz plugins test web
+cargo x test -- -p yinz-plugin-host --no-tests fail -E 'test(scheme_web_agent_app_unit)'
 ```
 
 For `testing-fixtures/web-annotations.scm`, stub `RequestPluginPermissions`,
@@ -510,7 +529,7 @@ tagged pane and checks the rendered issue alongside the absence of private
 markers on authenticated responses and both unauthenticated pages.
 
 ```sh
-cargo x test -- -p yinz-plugin-host -E 'test(scheme_builtin_web_unit)' --no-tests fail
+cargo x test -- -p yinz-plugin-host -E 'test(scheme_web_agent_app_unit)' --no-tests fail
 cargo x integration-test -- -E 'test(web_agents_annotations_http)' -j 16 --no-tests fail
 ```
 
@@ -541,8 +560,8 @@ cargo x test -p yinz-panes --run-ignored only -E 'test(replays_cells_and_cursor_
 ```
 
 `web_builtin_production_http` runs the real listener, password and bearer
-authentication, plugin host, worker and default builtin installed from the
-checkout, with TestRunner's fake pane OS. `web_builtin_browser_phone_flows`
+authentication, plugin host, plugin process and default builtin installed from the
+checkout, with a scripted shell in a real terminal. `web_builtin_browser_phone_flows`
 drives headless Firefox through Playwright against the real frozen pages and
 native login, intercepting the agent-data API with fixed fixtures. Playwright is
 a pinned, test-only package under `yinz-steel-builtins/src/unit/web/browser`;
@@ -594,6 +613,14 @@ launch ownership across resizes and retargets, fit and header clearance at
 split and desktop widths (armed, Fork strip, banners, the inspector drawer and
 enlarged text), contrast and roving keyboard focus. At 1024px the collapsed
 header budget adds one toolbar row.
+The 13 `launch rejection:` scenarios cover a launch that Yinz says started no
+agent, at 320px and 1280px: Start corrected and retried with a new submission ID,
+**Check launch** after a lost reply and a reload, uncertain failures and failed
+storage removal that keep **Check launch**, saved Dupe, Fork and Start launches
+rejected from another form, a first phone Dupe answered with `409` and `400`,
+toolbar launches, and a reply that arrives after crossing 1100px. Each counts the
+launch, Dupe and Fork requests after the rejection and expects none until the
+next press.
 The `right inspector` scenarios cover the Right Inspector at 720px and wider:
 Info at 1280px and 1440px for previews and explicit routes (usage card with
 stale and error states, default and custom headers, run details and lineage,

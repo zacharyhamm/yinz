@@ -384,7 +384,7 @@ interface CommandArgs {
   HidePaneWithId: Wire<"PaneId">;
   HideSelf: undefined;
   HighlightAndUnhighlightPanes: [Wire<"PaneId">[], Wire<"PaneId">[]];
-  /** Steel-only web interface commands; see "Web interface commands". */
+  /** Web interface commands for the configured web plugin; see "Web interface commands". */
   HttpAssets: { directory: string; prefix: string };
   HttpPublish: { body: string; content_type: string; path: string };
   HttpRespond: { request_id: Integer; response: string };
@@ -1867,7 +1867,8 @@ rate-limited checks back off from 15 minutes to one hour while honoring longer
 
 ## Web interface commands
 
-Four Steel commands serve the mobile web interface. Each requires `RunCommands`.
+Four commands serve the mobile web interface. Only the configured web plugin can
+use them, from the Steel SDK or the Rust builtin. Each requires `RunCommands`.
 
 - `HttpRespond {request_id, response}` answers one web request delivered to
   this instance. `response` is JSON:
@@ -1950,7 +1951,12 @@ Reusing the ID with different choices, across CLI and web, or for a web retry
 against an untagged historical receipt returns `launch_conflict`. Historical receipts
 remain available by ID through CLI `launch-status`. If the requested group has
 no open tabs at reservation, `destination_closed` permits a fresh submission
-with a new ID and an omitted group to use the active group. If the reserved tab
+with a new ID and an omitted group to use the active group. `launch_rejected`
+means that preparing the checkout failed before any agent was started, with no
+cleanup left to do. Correct the choices and submit them with a new ID. The first
+response carries the preparation error. Repeating the submission returns the same
+code with a fixed message, because the receipt does not keep the error. Other
+failures leave the outcome to the receipt. If the reserved tab
 closes during preparation, the browser keeps the failed submission for inspection.
 
 After a successful launch, poll `list` for a complete local `AgentRef` whose row matches the receipt's `session`,

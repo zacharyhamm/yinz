@@ -8,23 +8,65 @@ fn asset_freezing_confines_paths_and_refuses_links_special_files() {
     std::fs::write(&source, "").unwrap();
     std::fs::write(temp.path().join("static/app.js"), "old").unwrap();
     std::fs::write(temp.path().join("static/ignored.exe"), "skip").unwrap();
-    let files = load_directory(temp.path(), &source, "static").unwrap();
+    let files = load_directory(temp.path(), Some(&source), "static").unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files["app.js"].etag.len(), 34);
     std::fs::write(temp.path().join("static/app.js"), "new").unwrap();
     assert_eq!(&*files["app.js"].bytes, b"old");
     for path in ["/tmp", "../static", "static/../static"] {
-        assert!(load_directory(temp.path(), &source, path).is_err());
+        assert!(load_directory(temp.path(), Some(&source), path).is_err());
     }
     symlink("static", temp.path().join("link")).unwrap();
-    assert!(load_directory(temp.path(), &source, "link").is_err());
+    assert!(load_directory(temp.path(), Some(&source), "link").is_err());
     symlink("app.js", temp.path().join("static/leaf.js")).unwrap();
-    assert!(load_directory(temp.path(), &source, "static").is_err());
+    assert!(load_directory(temp.path(), Some(&source), "static").is_err());
     std::fs::remove_file(temp.path().join("static/leaf.js")).unwrap();
     let fifo =
         std::ffi::CString::new(temp.path().join("static/fifo").as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    assert!(load_directory(temp.path(), &source, "static").is_err());
+    assert!(load_directory(temp.path(), Some(&source), "static").is_err());
+}
+#[test]
+fn a_builtin_without_a_source_path_publishes_only_installed_builtin_assets() {
+    use std::{fs, os::unix::fs::symlink};
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("plugins/builtins");
+    let message = |directory: &str| {
+        format!(
+            "{:#}",
+            load_directory(data.path(), None, directory).unwrap_err()
+        )
+    };
+    fs::create_dir(data.path().join("plugins")).unwrap();
+    let missing = message("builtin:web/static");
+    assert!(
+        missing.contains(root.join("web/static").to_str().unwrap()),
+        "{missing}"
+    );
+
+    fs::create_dir_all(root.join("web/static/views")).unwrap();
+    fs::write(root.join("web/static/app.js"), "app").unwrap();
+    fs::write(root.join("web/static/views/agents.js"), "agents").unwrap();
+    fs::write(data.path().join("plugins/outside.js"), "outside").unwrap();
+    assert!(!root.join("web.scm").exists());
+    let files = load_directory(data.path(), None, "builtin:web/static").unwrap();
+    assert_eq!(
+        files.keys().collect::<Vec<_>>(),
+        ["app.js", "views/agents.js"]
+    );
+    assert_eq!(&*files["app.js"].bytes, b"app");
+
+    assert!(message("web/static").contains("plugin has no resolved source"));
+    for directory in [
+        "builtin:",
+        "builtin:/tmp",
+        "builtin:..",
+        "builtin:web/../..",
+    ] {
+        assert!(message(directory).contains("confined relative path"));
+    }
+    symlink("../..", root.join("web/up")).unwrap();
+    assert!(load_directory(data.path(), None, "builtin:web/up").is_err());
 }
 #[test]
 fn asset_file_tree_and_depth_limits() {
@@ -59,15 +101,21 @@ fn builtin_assets_remain_in_the_retained_generation_after_exchange() {
     };
     let source = root.join("tab-bar.scm");
     let assert_assets = |expected: &[u8]| {
-        for directory in ["builtin:web/static", "static/sibling"] {
-            let files = load_directory(data.path(), &source, directory).unwrap();
+        // An SDK builtin has no source; a Scheme plugin publishes both kinds of directory.
+        for (source, directory) in [
+            (None, "builtin:web/static"),
+            (Some(source.as_path()), "builtin:web/static"),
+            (Some(source.as_path()), "static/sibling"),
+        ] {
+            let files = load_directory(data.path(), source, directory).unwrap();
             assert_eq!(&*files["app.js"].bytes, expected);
         }
-        let files = load_directory(data.path(), &custom.join("site.scm"), "frontend").unwrap();
+        let files =
+            load_directory(data.path(), Some(&custom.join("site.scm")), "frontend").unwrap();
         assert_eq!(&*files["app.js"].bytes, b"custom bytes");
     };
     let assert_invalid_site = || {
-        let error = load_directory(data.path(), &source, "static/invalid").unwrap_err();
+        let error = load_directory(data.path(), Some(&source), "static/invalid").unwrap_err();
         assert!(format!("{error:#}").contains("alias.txt"), "{error:#}");
     };
     for rollback in [true, false] {
@@ -77,7 +125,7 @@ fn builtin_assets_remain_in_the_retained_generation_after_exchange() {
         let _generation =
             yinz_runtime::builtin_generation::pin_session_generation(data.path()).unwrap();
         assert_invalid_site();
-        let live_frontend = load_directory(data.path(), &source, "frontend").unwrap();
+        let live_frontend = load_directory(data.path(), Some(&source), "frontend").unwrap();
         assert_eq!(&*live_frontend["app.js"].bytes, b"old bytes");
 
         let backup = data.path().join("backup");
@@ -92,7 +140,7 @@ fn builtin_assets_remain_in_the_retained_generation_after_exchange() {
         assert!(!retained.with_file_name("static/invalid/alias.txt").exists());
         assert!(format!(
             "{:#}",
-            load_directory(data.path(), &source, "frontend").unwrap_err()
+            load_directory(data.path(), Some(&source), "frontend").unwrap_err()
         )
         .contains("outside the retained builtin static directories"));
         if rollback {
@@ -121,8 +169,7 @@ fn builtin_assets_remain_invalid_when_an_oversized_file_is_requested() {
     let _generation =
         yinz_runtime::builtin_generation::pin_session_generation(data.path()).unwrap();
     let assert_invalid_site = || {
-        let error =
-            load_directory(data.path(), &root.join("web.scm"), "builtin:web/static").unwrap_err();
+        let error = load_directory(data.path(), None, "builtin:web/static").unwrap_err();
         let error = format!("{error:#}");
         assert!(
             error.contains(root.join("web/static").to_str().unwrap()),
@@ -162,7 +209,7 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
         .unwrap();
     let set_mode = |mode| fs::set_permissions(&custom, Permissions::from_mode(mode)).unwrap();
     let assert_invalid_site = |source: &Path, directory| {
-        let error = load_directory(data.path(), source, directory).unwrap_err();
+        let error = load_directory(data.path(), Some(source), directory).unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("open asset custom.json"), "{message}");
         assert_eq!(
@@ -200,7 +247,7 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
     if retained.with_file_name("static/Private").is_dir() {
         assert_invalid_site(&retained, "static/Private");
     }
-    let files = load_directory(data.path(), &retained, "static/public").unwrap();
+    let files = load_directory(data.path(), Some(&retained), "static/public").unwrap();
     assert!(files["empty.js"].bytes.is_empty());
 }
 
