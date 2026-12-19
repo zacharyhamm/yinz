@@ -95,10 +95,6 @@ mod compact_bar_tests;
 mod bar_tips_tests;
 
 #[cfg(test)]
-#[path = "unit/strider.rs"]
-mod strider_tests;
-
-#[cfg(test)]
 #[path = "unit/fixture.rs"]
 mod fixture_tests;
 

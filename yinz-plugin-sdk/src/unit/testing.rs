@@ -386,6 +386,12 @@ fn sdk_typed_subscriptions_match_event_sets() {
             assert_eq!(&t.commands()[0].call.command, wire);
             assert_eq!(t.commands()[0].decoded.as_ref(), Some(&expected));
             t.verify().unwrap();
+
+            let mut t = Harness::start(Emit(wire.clone()), parent()).unwrap();
+            t.expect_refused(expected.clone(), "denied").unwrap();
+            t.update(actor(1), Event::InputReceived).unwrap();
+            assert_eq!(&t.commands()[0].call.command, wire);
+            t.verify_script().unwrap();
         }
 
         let different = json!({(tag): ["PaneUpdate", "InputReceived"]});

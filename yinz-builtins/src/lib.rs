@@ -13,6 +13,7 @@ pub mod multiple_select;
 pub mod new_agent;
 pub mod plugin_palette;
 pub mod status_render;
+pub mod strider;
 pub mod web_actions;
 
 pub mod configuration_drafts;
@@ -67,7 +68,11 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin::steel("compact-bar", PanePolicy::Always),
     Builtin::steel("tab-bar", PanePolicy::Always),
     Builtin::steel("status-bar", PanePolicy::Always),
-    Builtin::steel("strider", PanePolicy::Always),
+    Builtin {
+        tag: "strider",
+        destination: Destination::Sdk,
+        pane: PanePolicy::Always,
+    },
     Builtin::steel("configuration", PanePolicy::Always),
     Builtin {
         tag: "file-finder",

@@ -1,10 +1,12 @@
 #![cfg(unix)]
 
 use insta::assert_snapshot;
+use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, col, keys, normalized,
-    split_right_and_wait_for_prompt, Size, TestRunner, PROMPT, TERMINAL_SIZE,
+    split_right_and_wait_for_prompt, test_env, LayoutInfo, Size, TestRunner, PROMPT, TERMINAL_SIZE,
 };
+use yinz_types::geometry::Direction;
 
 const CHANGED_KEYS_CONFIG: &str = r#"
 keybinds clear-defaults=true {
@@ -51,6 +53,44 @@ fn exit_yinz() {
         !grid_snapshot.status_bar_appears() && grid_snapshot.contains("Bye from Yinz!")
     });
     yinz.wait_for_exit();
+}
+
+#[test]
+fn strider_layout_opens_terminal_in_selected_folder() {
+    let folder = test_env::init().join("cwd/strider-layout");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("inside.txt"), "").unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_layout(LayoutInfo::BuiltIn("strider".into()))
+        .start_with_plugin_server("printf 'IN<%s>$ ' \"${PWD##*/}\"; exec cat");
+    yinz.wait_until("browser beside the shell", |grid| {
+        let row = |text| {
+            grid.row_of_line(text)
+                .and_then(|row| grid.text.lines().nth(row))
+        };
+        let browser = row("strider-layout/").and_then(|line| line.find("strider-layout/"));
+        let shell = row("IN<cwd>$").and_then(|line| line.find("IN<cwd>$"));
+        // The browser takes the left fifth of the tab.
+        grid.tab_bar_appears()
+            && browser.is_some_and(|column| column < 24)
+            && shell.is_some_and(|column| column >= 24)
+    });
+    yinz.run_cli_action(CliAction::MoveFocus {
+        direction: Direction::Left,
+    });
+    yinz.send_stdin(b"layout");
+    yinz.wait_until("search in the focused browser", |grid| {
+        grid.contains("FIND: layout_")
+    });
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("selected folder", |grid| {
+        grid.contains("inside.txt") && grid.contains("FIND: _")
+    });
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("terminal in the selected folder", |grid| {
+        grid.contains("IN<strider-layout>$") && grid.contains("IN<cwd>$")
+    });
+    yinz.quit();
 }
 
 #[test]

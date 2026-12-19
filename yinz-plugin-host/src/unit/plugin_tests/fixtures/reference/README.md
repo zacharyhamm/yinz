@@ -123,6 +123,23 @@ identity read instead of two; the run check before a search of one run and the s
 of an absent run; the provider agent of live panes; and the ignored requests from plugins. Any
 other difference, or another count, fails. The fixture files are not edited.
 
+The strider recordings also replay against the Rust plugin that replaced its Scheme port. They
+compare commands, update decisions and cells, with four differences:
+
+- The plugin rejects clicks on the header, as the Scheme port did. The original opened the first
+  entry instead.
+- Three recorded listings arrive without the `HostFolderChanged` event that a real host sends
+  first: after Left, Ctrl+E and `/`. The plugin ignores listings until the host confirms the
+  folder, so the replay delivers that event and expects its `ScanHostFolder`.
+- The `new.txt` listing in the hidden-files recording answers no scan. Listings do not name their
+  folder, so an extra one can come from an earlier folder. The plugin reads the folder again, and
+  the replay expects one more `ScanHostFolder`.
+- The original matched the pointer against a window two rows taller than the visible list. The
+  plugin selects the row under the pointer, so the two renders after the recorded hover and click
+  compare their three list rows with explicit expected rows.
+
+The fixture files are not edited.
+
 ## Run the comparisons
 
 The tests always replay the checked reference fixtures.

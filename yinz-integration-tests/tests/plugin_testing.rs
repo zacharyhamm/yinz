@@ -87,6 +87,11 @@ fn installed_builtin_project_store_stale() {
     run_builtin_with_stale_source("project-store");
 }
 
+#[test]
+fn installed_builtin_strider_stale() {
+    run_builtin_with_stale_source("strider");
+}
+
 macro_rules! builtin_cases {
     ($($case:ident => $tag:literal),+ $(,)?) => {
         const CASE_TAGS: &[&str] = &[$($tag),+];
@@ -120,6 +125,7 @@ builtin_cases! {
     installed_builtin_configuration_palette => "configuration-palette",
     installed_builtin_configuration => "configuration",
     installed_builtin_shared_test => "shared-test",
+    installed_builtin_strider => "strider",
 }
 
 fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
@@ -143,6 +149,7 @@ fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
         "configuration-palette",
         "configuration",
         "shared-test",
+        "strider",
     ]);
     let mut registered = BTreeSet::new();
     for &tag in cases {

@@ -107,6 +107,17 @@ fn sdk_ui_widgets_table_and_styled_text_match_steel_and_tile() {
 }
 
 #[test]
+fn sdk_ui_list_helpers_rank_highlight_and_window() {
+    let names = ["zebra.txt", "alpha.rs", "日本語.txt"].map(str::to_owned);
+    let found: Vec<Match> = fuzzy_filter(&names, "本t");
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].index, &found[0].indices[..]), (2, &[1, 4][..]));
+    assert_eq!(fuzzy_filter(&names, "").len(), names.len());
+    assert_eq!(list_window(100, 5, Some(50)), (48, Some(50), 53));
+    assert_eq!(list_window(2, 5, None), (0, None, 2));
+}
+
+#[test]
 fn sdk_ui_widgets_compose_strings() {
     let direct = tile::Text::new("a");
     let expected = [

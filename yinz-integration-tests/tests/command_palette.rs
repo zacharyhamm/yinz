@@ -1966,8 +1966,7 @@ fn session_palette_directory_picker_keeps_notifications_suspended_until_close() 
         .with_layout(LayoutInfo::Stringified(format!(
             "layout {{ pane cwd={root_path:?}; }}",
         )))
-        .start();
-    yinz.expect_pty_spawn().output(PROMPT);
+        .start_with_plugin_server("printf '$ '; exec cat");
     yinz.wait_until("shell ready", |s| s.contains("$"));
     assert_eq!(
         yinz.run_cli_action(CliAction::Notify {

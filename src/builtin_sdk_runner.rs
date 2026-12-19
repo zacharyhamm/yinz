@@ -50,6 +50,9 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("plugin-palette", || {
         yinz_plugin_sdk::run(yinz_builtins::plugin_palette::PluginPalette)
     }),
+    ("strider", || {
+        yinz_plugin_sdk::run(yinz_builtins::strider::Strider::default())
+    }),
     ("shared-test", || {
         yinz_plugin_sdk::run(yinz_builtins::shared_test::SharedTest::default())
     }),

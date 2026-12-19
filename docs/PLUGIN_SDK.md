@@ -233,6 +233,7 @@ pending work except an open picker. Save its selection for a fresh render.
 | Steel palette callbacks | `palette::{Choice, Source, Form, Request, Outcome}` |
 | Steel palette form fields | `palette::{text, directory, multiline, number, file, key, choice}`. Managed forms include **Browse…**. |
 | `yinz-markdown-escape`, `yinz-text-sanitize` | `palette::escape_literal`, `palette::sanitize` |
+| `yinz-ui-fuzzy-filter`, `yinz-ui-list-window` | `ui::fuzzy_filter`, `ui::list_window` with the `ui` feature |
 | `yinz-register-workers` | `Plugin::register_workers` |
 | `yinz-post-worker`, `yinz-post-plugin` | `Host::post_worker`, `Host::post_plugin` |
 | `yinz-wait-for-event` | No general wait helper. Subscribe and match in `update`. |

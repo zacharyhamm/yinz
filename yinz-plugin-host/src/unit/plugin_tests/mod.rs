@@ -901,6 +901,7 @@ mod link_parity;
 mod multiple_select_parity;
 pub(crate) mod runtime_parity;
 mod runtime_parity_dialogs;
+mod strider_parity;
 
 mod project_store_parity;
 

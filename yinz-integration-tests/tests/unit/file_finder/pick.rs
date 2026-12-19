@@ -1,5 +1,8 @@
 use super::*;
 
+/// The picker is an SDK builtin, so these tests need the real plugin server and its PTYs.
+const SHELL: &str = "printf '$ '; exec cat";
+
 #[test]
 fn absolute_roots_work_from_an_exited_pane_but_relative_roots_require_a_cwd() {
     let root = tempfile::tempdir().unwrap();
@@ -73,6 +76,70 @@ fn absolute_roots_work_from_an_exited_pane_but_relative_roots_require_a_cwd() {
     assert!(report.passed(), "{report:#?}");
 }
 
+/// The shell's folder cannot be named in a reply, so the picker cannot read its request.
+// macOS does not allow such a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_setup_answers_the_caller_and_allows_another_pick() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("failing-picker.scm"),
+        r#"
+(define (pick label root)
+  (yinz-then
+    (yinz-catch
+      (yinz-then (yinz-pick (hash "kind" "file" "roots" (list root)))
+        (lambda (file) "picked without an error"))
+      (lambda (failure) failure))
+    (lambda (result) (yinz-log (string-append label "<" result ">")) #f)))
+(define (load config)
+  (define root (hash-ref config "root"))
+  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState"))
+    (lambda (ignored)
+      (yinz-then (pick "FIRST PICK" root) (lambda (ignored) (pick "SECOND PICK" root))))))
+"#,
+    )
+    .unwrap();
+    let path = root.path().join("failing-picker.integration.test.scm");
+    std::fs::write(
+        &path,
+        r#"
+(test "a pick whose setup fails"
+  (hash "grants" '("RunCommands" "ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState"))
+  (lambda ()
+    (define home (test-session "fixture" (hash "files" (hash "project/book.pdf" "") "commands" (hash))))
+    (test-session "start")
+    (test-wait-for-text "yinz-test>")
+    (test-session "text" "bad=$(printf 'bad\\377') && mkdir \"$bad\" && cd \"$bad\" && echo MOVED_$((40 + 2))")
+    (test-session "key" "Enter")
+    (test-wait-for-text "MOVED_42")
+    (test-session "load" (hash "path" "./failing-picker.scm" "headless" #t "configuration" (hash "root" (string-append home "/project"))))
+    (define (result label)
+      (define parts (split-many (test-session "logs") (string-append label "<")))
+      (and (pair? (cdr parts)) (car (split-many (cadr parts) ">"))))
+    (test-wait-for "both picks are answered" (lambda () (and (result "FIRST PICK") (result "SECOND PICK"))))
+    (for-each (lambda (label)
+        (assert (string-contains? (result label) "invalid UTF-8") (result label)))
+      '("FIRST PICK" "SECOND PICK"))
+    (test-wait-for "no picker remains" (lambda ()
+      (null? (filter (lambda (pane) (hash-ref pane "is_plugin")) (test-session "panes")))))
+    (test-session "text" "echo RESUMED_$((40 + 2))")
+    (test-session "key" "Enter")
+    (test-wait-for-text "RESUMED_42")))
+"#,
+    )
+    .unwrap();
+    let report = yinz_server::plugin_testing::run(
+        &yinz_integration_tests::test_env::init().join("data"),
+        &path,
+        &Default::default(),
+        None,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(report.passed(), "{report:#?}");
+}
+
 #[test]
 fn awaited_folder_then_pdf_restores_focus_before_second_picker() {
     let root = tempfile::tempdir().unwrap();
@@ -123,9 +190,8 @@ load_plugins clear-defaults=true {{ "picker"; }}
         .with_layout(yinz_types::data::LayoutInfo::Stringified(
             "layout { pane cwd=\"/tmp\"; }".into(),
         ))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(PROMPT);
+        .start_with_plugin_server(SHELL);
+    yinz.wait_until("shell ready", |grid| grid.contains("$ "));
     yinz.wait_until("picker permissions", |grid| {
         grid.contains("Plugin permissions")
     });
@@ -194,7 +260,7 @@ fn focused_plugin_can_pick_then_query_plugin_ids_in_the_same_callback() {
             "layout {{ pane cwd=\"{}\" {{ plugin location=\"{url}\"; }}; }}",
             root.path().display()
         )))
-        .start();
+        .start_with_plugin_server(SHELL);
     yinz.wait_until("focused picker permissions", |grid| {
         grid.contains("Plugin permissions")
     });
@@ -345,9 +411,7 @@ fn first_run_wizard_browses_selects_cancels_and_reopens_strider() {
             }}"#,
             root.display()
         )))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(PROMPT);
+        .start_with_plugin_server(SHELL);
     yinz.wait_until("first-run preset wizard", |grid| grid.contains("Step 1/3"));
     assert_centered_wizard(&yinz, TERMINAL_SIZE);
     yinz.send_stdin(b"\x1b[B");

@@ -79,9 +79,9 @@ use crate::{types::data::Mouse, Error, Event, Host, PluginCommand, TypedReply};
 
 pub use yinz_tile::ui_components::{
     forms::{
-        column_to_cursor, take_columns, viewport, viewport_window, Button, ButtonStyle, Checkbox,
-        Combo, Dialog, Field, FieldId, Form, FormEvent, InputAction, Label, RadioGroup, Rect,
-        RenderBuffer, Select, TextInput,
+        column_to_cursor, fuzzy_filter, list_window, take_columns, viewport, viewport_window,
+        Button, ButtonStyle, Checkbox, Combo, Dialog, Field, FieldId, Form, FormEvent, InputAction,
+        Label, Match, RadioGroup, Rect, RenderBuffer, Select, TextInput,
     },
     image_row, place_image_sequence, png_transmit_sequence, serialize_nested_list,
     serialize_nested_list_with_coordinates, serialize_ribbon, serialize_ribbon_line,
