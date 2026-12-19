@@ -334,6 +334,14 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 impl Error {
+    /// Show a local refusal or host error as written. Turns [Error::Local] and
+    /// [Error::Host] into [Error::Message] and leaves every other variant unchanged.
+    pub fn into_user(self) -> Self {
+        match self {
+            Self::Local(text) | Self::Host(text) => Self::Message(text),
+            other => other,
+        }
+    }
     fn wire(e: impl std::fmt::Display) -> Self {
         Self::Wire(format!("{e:#}"))
     }

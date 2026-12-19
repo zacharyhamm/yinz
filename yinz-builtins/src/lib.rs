@@ -9,6 +9,7 @@ pub mod file_finder;
 pub mod layout_palette;
 pub mod link;
 pub mod multiple_select;
+pub mod plugin_palette;
 pub mod status_render;
 pub mod web_actions;
 
@@ -110,7 +111,11 @@ pub const BUILTINS: &[Builtin] = &[
         destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
-    Builtin::steel("plugin-palette", PanePolicy::None),
+    Builtin {
+        tag: "plugin-palette",
+        destination: Destination::Sdk,
+        pane: PanePolicy::None,
+    },
     Builtin::steel("configuration-palette", PanePolicy::None),
     Builtin {
         tag: "shared-test",

@@ -15,7 +15,7 @@ fn registry_lookup_is_exact() {
                 assert_eq!(builtin.pane, PanePolicy::Always);
                 Destination::Sdk
             },
-            "context-menu" | "agent-policy" | "layout-palette" | "link" => {
+            "context-menu" | "agent-policy" | "layout-palette" | "plugin-palette" | "link" => {
                 assert_eq!(builtin.pane, PanePolicy::None);
                 Destination::Sdk
             },

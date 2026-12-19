@@ -522,7 +522,7 @@ fn display(value: &str, fallback: &str) -> String {
     clip_line(&single_line(value), fallback, TEXT_BYTES)
 }
 
-fn single_line(value: &str) -> String {
+pub(crate) fn single_line(value: &str) -> String {
     sanitize(value).replace(['\n', '\u{2028}', '\u{2029}'], " ")
 }
 

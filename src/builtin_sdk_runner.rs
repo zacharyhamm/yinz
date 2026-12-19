@@ -34,6 +34,9 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("multiple-select", || {
         yinz_plugin_sdk::run(yinz_builtins::multiple_select::MultipleSelect::default())
     }),
+    ("plugin-palette", || {
+        yinz_plugin_sdk::run(yinz_builtins::plugin_palette::PluginPalette)
+    }),
     ("shared-test", || {
         yinz_plugin_sdk::run(yinz_builtins::shared_test::SharedTest::default())
     }),

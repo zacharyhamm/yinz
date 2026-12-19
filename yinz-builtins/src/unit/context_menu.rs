@@ -185,6 +185,131 @@ fn context_menu_agent_entries_require_a_current_terminal_and_reference() {
 }
 
 #[test]
+fn context_menu_combines_agent_link_and_configured_items_and_opens_the_link() {
+    use yinz_plugin_sdk::types::{
+        data::ContextMenuLink,
+        internal_ids::{ContextMenuItemId, ContextMenuRequestId},
+    };
+    const URL: &str = "https://example.test";
+    let actor = Actor {
+        id: 2,
+        generation: None,
+    };
+    let run = |argv: [&str; 2], context| {
+        PluginCommand::RunCommand(
+            argv.map(String::from).into(),
+            BTreeMap::new(),
+            Default::default(),
+            context,
+            Some(64),
+            None,
+        )
+    };
+    let dispatching = |label: &str, action: &str| {
+        let mut item = ContextMenuItem::new(label, vec![]);
+        item.context.insert("action".into(), action.into());
+        item
+    };
+    let mut open = dispatching(&format!("Open {URL}"), "open_link");
+    open.context.insert("url".into(), URL.into());
+    let copy = |label: &str| ContextMenuItem::new(label, vec![]).with_id(ContextMenuItemId::new(1));
+    let close = ContextMenuItem::new("Close pane", vec![]).with_id(ContextMenuItemId::new(2));
+
+    let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
+    let events = [
+        EventType::ContextMenuRequested,
+        EventType::ContextMenuItemSelected,
+        EventType::RunCommandResult,
+    ];
+    menu.expect(
+        PluginCommand::Subscribe(events.into()),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    for executable in ["xdg-open", "open"] {
+        let context = BTreeMap::from([("probe".into(), executable.into())]);
+        menu.expect(run([executable, "--help"], context), TypedReply::Unit(()))
+            .unwrap();
+    }
+    menu.load(actor.clone(), BTreeMap::new(), false).unwrap();
+
+    for pane in [None, Some(PaneInfo::default()), Some(agent_pane())] {
+        for (selected_text, label) in [
+            (None, None),
+            (Some("hello".into()), Some("Copy \"hello\"".into())),
+            (
+                Some(format!("  {}\n", "🙂".repeat(25))),
+                Some(format!("Copy \"{}…\"", "🙂".repeat(24))),
+            ),
+        ] {
+            let context = ContextMenuContext {
+                request_id: ContextMenuRequestId::new(73),
+                items: vec![
+                    ContextMenuItem::separator(),
+                    copy("Copy"),
+                    ContextMenuItem::separator(),
+                    close.clone(),
+                    ContextMenuItem::separator(),
+                ],
+                selected_text,
+                link: Some(ContextMenuLink {
+                    matched: URL.into(),
+                    ..Default::default()
+                }),
+                ..agent_context()
+            };
+            let mut items = vec![];
+            if pane
+                .as_ref()
+                .is_some_and(|pane| pane.process.agent.is_some())
+            {
+                items.extend([
+                    dispatching("Duplicate agent", "duplicate_agent"),
+                    dispatching("Fork agent", "fork_agent"),
+                    ContextMenuItem::separator(),
+                ]);
+            }
+            items.extend([open.clone(), ContextMenuItem::separator()]);
+            if let Some(label) = label {
+                items.extend([copy(&label), ContextMenuItem::separator()]);
+            }
+            items.push(close.clone());
+            menu.expect(
+                PluginCommand::GetPaneInfo(context.pane_id),
+                TypedReply::PaneInfo(pane.clone()),
+            )
+            .unwrap();
+            menu.expect(
+                PluginCommand::SetContextMenu {
+                    request_id: context.request_id,
+                    items,
+                },
+                TypedReply::Unit(()),
+            )
+            .unwrap();
+            let event = Event::ContextMenuRequested(Box::new(context));
+            menu.update(actor.clone(), event).unwrap();
+        }
+    }
+
+    let context = BTreeMap::from([("probe".into(), "xdg-open".into())]);
+    let probed = Event::RunCommandResult(Some(0), vec![], vec![], context);
+    menu.update(actor.clone(), probed).unwrap();
+    menu.expect(
+        run(["xdg-open", URL], BTreeMap::new()),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    let selected = Event::ContextMenuItemSelected {
+        label: String::new(),
+        item_context: open.context,
+        context: Box::new(agent_context()),
+    };
+    menu.update(actor, selected).unwrap();
+    menu.verify().unwrap();
+}
+
+#[test]
 fn context_menu_shortening_preserves_scheme_whitespace_and_codepoints() {
     assert_eq!(shorten("\u{feff} hello\u{a0}\tworld \n"), "hello world");
     assert_eq!(shorten("\u{85}a"), "\u{85}a");

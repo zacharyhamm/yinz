@@ -587,7 +587,8 @@ fn browse(field: &Field) -> Option<Choice> {
                 })
                 .filter(|s| !s.is_empty())
                 .map(|s| vec![s.into()]);
-            request.suspend(h, true)?;
+            // Users see the picker's own words. Only the returned copy loses its prefix.
+            request.suspend(h, true).map_err(Error::into_user)?;
             h.pick(
                 PickOptions {
                     kind,
@@ -606,11 +607,12 @@ fn browse(field: &Field) -> Option<Choice> {
                                 }
                                 Outcome::Fields(values)
                             })
-                            .map_err(Error::Local),
+                            .map_err(Error::Message),
                     )
                 },
             )
             .map(Outcome::Pending)
+            .map_err(Error::into_user)
         },
     ))
 }

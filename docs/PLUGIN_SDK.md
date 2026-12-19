@@ -97,8 +97,9 @@ notification with an optional page.
 
 A callback that returns `Err` shows the error in the palette and keeps the
 view open. Return `Error::Message(text)` for wording meant for the user. The
-other variants add a prefix such as `SDK:` or `host:`. The SDK removes
-terminal controls and limits every error to 2,048 characters.
+other variants add a prefix such as `SDK:` or `host:`. Use
+`map_err(Error::into_user)` to show refusals and host errors as written. The SDK
+removes terminal controls and limits every error to 2,048 characters.
 
 Move the request into a command, sleep or other deferred callback and
 return `Outcome::Pending(task_id)` with its fresh ID. In the callback call
@@ -121,7 +122,8 @@ state without running guest cleanup hooks.
 
 Managed forms add **Browse…** for file and directory fields. Grant
 `MessageAndLaunchOtherPlugins` for the picker. The SDK preserves drafts,
-including on cancellation. See the managed example in the crate docs.
+including on cancellation, and shows picker errors as the host wrote them.
+See the managed example in the crate docs.
 In tests, script the host commands with `testing::Harness::expect` and use
 `register_provider`, `discover`, `execute`, `choose` and `submit`. The last
 two take the index of a recorded reply in `commands()`.

@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use yinz_cli::args::CliAction;
-use yinz_integration_tests::{LayoutInfo, TestRunner, TERMINAL_SIZE};
+use yinz_integration_tests::{keys, LayoutInfo, TestRunner, TERMINAL_SIZE};
 
 fn lifecycle(
     session: &yinz_integration_tests::TestSession,
@@ -169,7 +169,7 @@ hooks { context_menu "yinz:context-menu"; }
 context_menu {
     "Copy" { Copy; }
     separator
-    "Scheme menu action" { NewTab; }
+    "Scheme menu action" { NewTab { name "opened by the menu"; }; }
 }
 "#,
         )
@@ -177,13 +177,28 @@ context_menu {
     yinz.wait_until("the real shell loads", |grid| {
         grid.contains("context menu shell$")
     });
-    yinz.send_stdin(b"\x1b[<2;5;5M\x1b[<2;5;5m");
-    yinz.wait_until("embedded hook filters Copy from the menu", |grid| {
-        grid.contains("Scheme menu action") && !grid.contains("Copy")
-    });
+    // Under load the 100ms hook deadline can install the configured fallback, which keeps Copy.
+    // Dismiss it and ask again. A hook that stopped removing Copy still fails.
+    let mut attempts = 0;
+    loop {
+        yinz.send_stdin(b"\x1b[<2;5;5M\x1b[<2;5;5m");
+        let menu = yinz.wait_until("context menu opens", |grid| {
+            grid.contains("Scheme menu action")
+        });
+        if !menu.contains("Copy") {
+            break;
+        }
+        attempts += 1;
+        assert!(attempts < 5, "the hook never removed Copy:\n{}", menu.text);
+        yinz.send_stdin(&keys::ESC);
+        yinz.wait_until("configured fallback dismissed", |grid| {
+            !grid.contains("Scheme menu action")
+        });
+    }
     yinz.send_stdin(b"\x1b[B\r");
+    // An unnamed tab soon shows its program instead of "Tab #2", so a slow client never sees that.
     yinz.wait_until("configured menu action opens a second tab", |grid| {
-        grid.contains("Tab #2")
+        grid.contains("opened by the menu")
     });
     yinz.quit();
 }

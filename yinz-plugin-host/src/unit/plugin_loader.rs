@@ -182,6 +182,7 @@ fn builtin_resolution_loader() {
         "context-menu",
         "agent-policy",
         "layout-palette",
+        "plugin-palette",
         "link",
         "multiple-select",
     ] {

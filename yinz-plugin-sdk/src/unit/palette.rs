@@ -670,7 +670,7 @@ mod managed {
                         values: values.clone(),
                     })
                 },
-                Err(_) => Err("SDK: bad path".into()),
+                Err(_) => Err("bad path".into()),
             };
             reply(&mut t, scope(), expected);
             ack(&mut t, unsub(EventType::PickResult));
@@ -711,7 +711,7 @@ mod managed {
                 ack(&mut t, sub(EventType::PickResult));
                 deny(&mut t, pick(PickKind::File, None));
                 command(&mut t, suspend(false));
-                reply(&mut t, scope(), Err("host: denied".into()));
+                reply(&mut t, scope(), Err("denied".into()));
                 cancel_pick(&mut t);
                 t.choose(
                     actor(1),
@@ -1018,6 +1018,40 @@ mod managed {
         );
         choose(&mut t, actor(1), scope());
         t.verify().unwrap();
+    }
+    #[test]
+    fn only_local_and_host_errors_convert_to_user_text() {
+        for (error, before, after) in [
+            (Error::Local("no".into()), "SDK: no", "no"),
+            (Error::Host("no".into()), "host: no", "no"),
+            (Error::Message("no".into()), "no", "no"),
+            (
+                Error::Reply("no".into()),
+                "invalid success: no",
+                "invalid success: no",
+            ),
+            (
+                Error::Wire("no".into()),
+                "runner transport: no",
+                "runner transport: no",
+            ),
+            (
+                Error::GrantExhausted,
+                "no further callback grant available",
+                "no further callback grant available",
+            ),
+        ] {
+            for (convert, expected) in [(false, before), (true, after)] {
+                let error = error.clone();
+                let mut t = opened(move |_, _| {
+                    let error = error.clone();
+                    Err(if convert { error.into_user() } else { error })
+                });
+                reply(&mut t, scope(), Err(expected.into()));
+                choose(&mut t, actor(1), scope());
+                t.verify().unwrap();
+            }
+        }
     }
     #[test]
     fn failed_callbacks_resume_and_clip_errors_and_dropped_continuations_settle() {

@@ -49,11 +49,12 @@ URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
 Run any one case from the repository root. The inventory checks compare the
 case table with the required tags and installed drivers. Only source-backed
 builtins have Scheme entrypoints. The shared-test driver exercises the bundled
-Rust SDK pane through its URL. The layout-palette driver does the same for a
-background palette provider. Its unit tests are in
-`yinz-builtins/src/unit/layout_palette.rs`. The last command
-builds the feature-only Rust fixture and stages its driver in a temporary
-installation.
+Rust SDK pane through its URL. The layout-palette and plugin-palette drivers do
+the same for background palette providers. Their unit tests are in
+`yinz-builtins/src/unit/layout_palette.rs` and `plugin_palette.rs` beside it. A
+stale case repeats the driver with a Scheme file left by an older installation.
+The last command builds the feature-only Rust fixture and stages its driver in a
+temporary installation.
 
 ```sh
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_compact_bar$/)' --no-tests fail
@@ -71,6 +72,7 @@ cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_bui
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_session_palette$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_layout_palette$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_palette$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^builtin_inventory_matches_installed_drivers$/)' --no-tests fail

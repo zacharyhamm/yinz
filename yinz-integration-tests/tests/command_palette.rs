@@ -1878,6 +1878,37 @@ fn session_palette_loads_by_default_and_keeps_clients_independent() {
 }
 
 #[test]
+fn plugin_palette_loads_by_default_and_keeps_clients_independent() {
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server("printf '$ '; exec cat");
+    yinz.wait_until("shell ready", |s| s.contains("$"));
+    palette_query(&yinz, "Load plugin…");
+    yinz.wait_until("load form opened by default", |s| {
+        s.contains("Plugin URL or alias:")
+    });
+    yinz.send_stdin(b"private-first-client");
+    yinz.wait_until("first input", |s| s.contains("private-first-client"));
+    let other = yinz.attach_client(TERMINAL_SIZE);
+    other.wait_until("other client ready", |s| s.contains("$"));
+    other.send_stdin(DO);
+    other.send_stdin(b"Load plugin");
+    other.wait_until("shared provider serves second client", |s| {
+        s.contains("› Load plugin…")
+    });
+    other.send_stdin(&keys::ENTER);
+    other.wait_until("independent form", |s| {
+        s.contains("Plugin URL or alias:") && !s.contains("private-first-client")
+    });
+    other.send_stdin(b"private-second-client");
+    other.wait_until("second input", |s| s.contains("private-second-client"));
+    assert!(yinz.snapshot().contains("private-first-client"));
+    assert!(!yinz.snapshot().contains("private-second-client"));
+    other.quit();
+    yinz.quit();
+}
+
+#[test]
 fn session_palette_notifications_and_cancel_first_disconnect_confirmation() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(

@@ -62,6 +62,11 @@ fn installed_builtin_multiple_select_stale() {
     run_builtin_with_stale_source("multiple-select");
 }
 
+#[test]
+fn installed_builtin_plugin_palette_stale() {
+    run_builtin_with_stale_source("plugin-palette");
+}
+
 macro_rules! builtin_cases {
     ($($case:ident => $tag:literal),+ $(,)?) => {
         const CASE_TAGS: &[&str] = &[$($tag),+];

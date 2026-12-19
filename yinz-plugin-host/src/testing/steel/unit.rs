@@ -631,7 +631,6 @@ builtin_scheme_suites! {
     scheme_builtin_compact_bar_unit => "compact-bar",
     scheme_builtin_status_bar_unit => "status-bar",
     scheme_builtin_session_palette_unit => "session-palette",
-    scheme_builtin_plugin_palette_unit => "plugin-palette",
     scheme_builtin_configuration_palette_unit => "configuration-palette",
     scheme_builtin_agent_exit_unit => "agent-exit",
     scheme_builtin_web_unit => "web",
