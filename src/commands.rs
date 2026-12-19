@@ -595,27 +595,66 @@ fn command_session_ready(
     paths: &yinz_runtime::RuntimePaths,
     session_name: &SessionName,
     within: Duration,
-    mut probe: impl FnMut(&SessionName) -> Result<SessionProbe, std::io::ErrorKind>,
+    probe: impl FnMut(&SessionName) -> Result<SessionProbe, std::io::ErrorKind>,
 ) -> Result<(), String> {
     validate_session_name(session_name.as_str())?;
+    let status = settled_status(session_name, within, probe);
+    match named_session_exists_or_error(paths, session_name, status)? {
+        true => Ok(()),
+        false => Err(format!("Session '{session_name}' not found.")),
+    }
+}
+
+/// Probe until the session does more than fail to answer, or `within` runs out.
+fn settled_status(
+    session_name: &SessionName,
+    within: Duration,
+    mut probe: impl FnMut(&SessionName) -> Result<SessionProbe, std::io::ErrorKind>,
+) -> Result<SessionProbe, std::io::ErrorKind> {
     let deadline = std::time::Instant::now() + within;
     loop {
         let status = probe(session_name);
-        if status != Ok(SessionProbe::Unresponsive) {
-            return match named_session_exists_or_error(paths, session_name, status)? {
-                true => Ok(()),
-                false => Err(format!("Session '{session_name}' not found.")),
-            };
-        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(unresponsive_session_message(session_name.as_str()));
+        if status != Ok(SessionProbe::Unresponsive) || remaining.is_zero() {
+            return status;
         }
         std::thread::sleep(remaining.min(Duration::from_millis(100)));
         if std::time::Instant::now() >= deadline {
-            return Err(unresponsive_session_message(session_name.as_str()));
+            return status;
         }
     }
+}
+
+/// How long attaching waits for a busy session, such as one still starting on a slow disk.
+const ATTACH_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether a session to attach to or watch exists. Exits if it cannot be used.
+fn attachable_session_exists(paths: &yinz_runtime::RuntimePaths, name: &SessionName) -> bool {
+    let status = settled_status(name, ATTACH_READY_TIMEOUT, |name| {
+        session_status(paths, name)
+    });
+    named_session_exists_or_error(paths, name, status).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        crate::remote_commands::exit(1);
+    })
+}
+
+/// Match a session to attach to or watch. Listings leave out a session that is too busy to
+/// answer, so one named in full is waited for. Otherwise it would
+/// be reported missing, or a longer name starting with it would be chosen instead.
+fn match_ready_session(
+    paths: &yinz_runtime::RuntimePaths,
+    prefix: &str,
+) -> Result<SessionNameMatch, std::io::ErrorKind> {
+    let matched = match_session_name(paths, prefix)?;
+    if matches!(matched, SessionNameMatch::Exact(_)) || validate_session_name(prefix).is_err() {
+        return Ok(matched);
+    }
+    let name = SessionName::new(prefix);
+    Ok(match attachable_session_exists(paths, &name) {
+        true => SessionNameMatch::Exact(name),
+        false => matched,
+    })
 }
 
 #[cfg(test)]
@@ -816,19 +855,13 @@ fn attach_with_session_name(
 ) -> ClientInfo {
     match &session_name {
         Some(session) if create => {
-            let session_exists =
-                named_session_exists_or_error(paths, session, session_status(paths, session))
-                    .unwrap_or_else(|error| {
-                        eprintln!("{error}");
-                        crate::remote_commands::exit(1);
-                    });
-            if session_exists {
+            if attachable_session_exists(paths, session) {
                 ClientInfo::Attach(session_name.unwrap(), config_options)
             } else {
                 ClientInfo::New(session_name.unwrap(), None, None)
             }
         },
-        Some(prefix) => match match_session_name(paths, prefix.as_str()) {
+        Some(prefix) => match match_ready_session(paths, prefix.as_str()) {
             Ok(SessionNameMatch::UniquePrefix(s)) | Ok(SessionNameMatch::Exact(s)) => {
                 ClientInfo::Attach(s, config_options)
             },
@@ -1065,17 +1098,7 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, opts: CliArgs) {
             } else {
                 let session_exists = session_name
                     .as_ref()
-                    .map(|session_name| {
-                        named_session_exists_or_error(
-                            paths,
-                            session_name,
-                            session_status(paths, session_name),
-                        )
-                        .unwrap_or_else(|error| {
-                            eprintln!("{error}");
-                            crate::remote_commands::exit(1);
-                        })
-                    })
+                    .map(|session_name| attachable_session_exists(paths, session_name))
                     .unwrap_or(false);
                 let resurrection_layout =
                     session_name
@@ -1305,7 +1328,7 @@ pub(crate) fn watch_session(
         ClientInfo::RemoteWatch(target.clone())
     } else {
         match &session_name {
-            Some(prefix) => match match_session_name(paths, prefix.as_str()) {
+            Some(prefix) => match match_ready_session(paths, prefix.as_str()) {
                 Ok(SessionNameMatch::UniquePrefix(s)) | Ok(SessionNameMatch::Exact(s)) => {
                     ClientInfo::Watch(s, config_options.clone())
                 },

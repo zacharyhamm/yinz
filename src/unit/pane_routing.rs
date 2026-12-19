@@ -739,6 +739,26 @@ fn named_actions_and_commands_wait_for_readiness_without_probing_other_sessions(
     }
 }
 
+#[test]
+fn attach_and_watch_wait_for_a_busy_named_session() {
+    for command in ["attach", "watch"] {
+        let dir = tempfile::tempdir().unwrap();
+        // `attach` checks the name before listing sessions; `watch` finds it busy in both.
+        let owner = Session::with_unresponsive_probes(dir.path(), "owner", 2);
+        // A longer name must not stand in for the busy session.
+        let longer = Session::new(dir.path(), "owner-old");
+        let output = outside_command(dir.path())
+            .args([command, "owner"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("No session with the name"), "{stderr}");
+        assert!(!stderr.contains("not responding"), "{stderr}");
+        assert!(owner.probes.load(Ordering::SeqCst) >= 3, "{output:?}");
+        assert!(longer.messages.try_recv().is_err(), "{output:?}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[path = "bubblewrap_cli.rs"]
 mod bubblewrap_cli;
