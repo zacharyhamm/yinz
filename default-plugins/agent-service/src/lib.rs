@@ -3,8 +3,10 @@
 //! [`State`] owns what the screen and the hooks report. [`Probes`], [`Usage`], [`Completions`] and
 //! [`Summaries`] each own one kind of asynchronous work and read the state. They return that work
 //! as intents or ordered commands, and the driver feeds each result back through a method call.
-//! [`Runs`] owns the stored runs this server holds and which pane each one is on.
+//! [`Runs`] owns the runs this server holds and which pane each one is on. It records agent events on
+//! them, writes them to the store, and repairs stored history.
 
+mod capture;
 mod completions;
 mod observe;
 mod operations;
@@ -21,7 +23,7 @@ pub use completions::Completions;
 pub use observe::{Observation, WaitingNotification};
 pub use operations::operation;
 pub use probes::{Identify, ProbeStep, Probes};
-pub use runs::Runs;
+pub use runs::{RepairReport, RepairRequest, RepairSnapshot, RepairedMessage, Runs};
 pub use state::{BootstrapLookup, Effects, Enrichment, PaneChange, State};
 pub use summaries::{Summaries, SummaryInput, SummaryTarget};
 pub use usage::Usage;

@@ -99,6 +99,7 @@ dependencies = [
  "agent-proto",
  "log",
  "project-data",
+ "serde",
  "serde_json",
  "yinz-plugin-protocol",
  "yinz-tile",

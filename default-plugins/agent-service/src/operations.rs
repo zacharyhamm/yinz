@@ -151,7 +151,7 @@ pub fn operation(
             host.command(PluginCommand::SetFloatingPanePinned(pane, op == "pane_pin"))?;
             Ok(json!({"pane_id": pane, "dispatched": true}))
         },
-        // History repair works on stored runs, which belong to the history writer.
+        // `Runs` repairs history, and the driver has to route the two repair operations to it.
         _ => Err(anyhow!("unknown agent operation {op}")),
     }
 }

@@ -1,8 +1,14 @@
 //! The runs this server holds, and which pane each one is on.
 //!
-//! [`Runs`] reads stored runs, restores and adopts them, and prepares guarded writes. It never
-//! applies a write: the caller applies a batch from [`Runs::pending_writes`].
+//! [`Runs`] reads stored runs, restores and adopts them, records agent events on them, and writes
+//! them back. A run's header belongs to the server that owns the run. Its timeline takes entries
+//! from every server that captured some.
 
+mod persist;
+mod record;
+mod repair;
+
+use crate::capture::Capture;
 use crate::{Effects, PaneChange, State};
 use agent_proto::{
     agents::{self, rows, AgentPane, AgentRun, AgentStatus, RunEntry, RunEntryKind, RunOutcome},
@@ -10,6 +16,8 @@ use agent_proto::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use yinz_tile::prelude::*;
+
+pub use repair::{RepairReport, RepairRequest, RepairSnapshot, RepairedMessage};
 
 /// Why a held run has an unsaved change. A later reason replaces an earlier one, never the
 /// reverse: closing a run whose adoption is unsaved leaves the adoption pending.
@@ -31,24 +39,78 @@ struct Held {
     revision: DataRevision,
     /// The last revision that has an entry row. Entries above it are unsaved.
     stored_through: u64,
+    /// The run's revision when it was loaded or last written. Entries above it were added here.
+    known_through: u64,
     /// Revisions of stored tool entries whose content is no longer held, by event id.
     tool_ids: BTreeMap<String, u64>,
     pending: Option<Pending>,
+    /// A stored copy may exist, but reading it failed. Its owner is not known.
+    is_unread: bool,
 }
 
 impl Held {
+    /// A run that is not stored, as far as is known.
+    fn new(run: AgentRun) -> Self {
+        Self {
+            base: run.clone(),
+            run,
+            revision: REV_ABSENT,
+            stored_through: 0,
+            known_through: 0,
+            tool_ids: BTreeMap::new(),
+            pending: None,
+            is_unread: false,
+        }
+    }
+
     fn mark(&mut self, pending: Pending) {
         self.pending = self.pending.max(Some(pending));
     }
 
-    /// The pane's location is also the run's while its agent is on the run.
-    fn relocate(&mut self, pane: &AgentPane) {
-        if self.run.host != pane.host || self.run.bubblewrap != pane.bubblewrap {
-            self.run.host.clone_from(&pane.host);
-            self.run.bubblewrap.clone_from(&pane.bubblewrap);
-            self.mark(Pending::Edit);
+    /// Change the header. Nothing changes, and this returns false, if `owner` does not own the
+    /// run. Adoption and the claim of a legacy run are the only header changes made without this.
+    fn edit_header(
+        &mut self,
+        owner: &Owner,
+        pending: Pending,
+        edit: impl FnOnce(&mut AgentRun),
+    ) -> bool {
+        if self.run.owner() != *owner {
+            return false;
         }
+        let before = header_of(&mut self.run);
+        edit(&mut self.run);
+        if header_of(&mut self.run) != before {
+            self.mark(pending);
+        }
+        true
     }
+
+    /// The pane's location is also the run's while its agent is on the run.
+    fn relocate(&mut self, owner: &Owner, pane: &AgentPane) {
+        self.edit_header(owner, Pending::Edit, |run| {
+            run.host.clone_from(&pane.host);
+            run.bubblewrap.clone_from(&pane.bubblewrap);
+        });
+    }
+
+    /// The revision of the entry with this event id, including tool entries no longer held.
+    fn recorded(&self, event_id: &str) -> Option<u64> {
+        self.run
+            .entries
+            .iter()
+            .find(|entry| entry.event_id.as_deref() == Some(event_id))
+            .map(|entry| entry.revision)
+            .or_else(|| self.tool_ids.get(event_id).copied())
+    }
+}
+
+/// A copy of everything but the entries, without copying those first.
+fn header_of(run: &mut AgentRun) -> AgentRun {
+    let entries = std::mem::take(&mut run.entries);
+    let header = run.clone();
+    run.entries = entries;
+    header
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +131,12 @@ struct LastRun {
     ended: bool,
 }
 
+impl LastRun {
+    fn is_on(&self, run: &str) -> bool {
+        !self.ended && self.run == run
+    }
+}
+
 /// At most one pane holds a run. It keeps the run while its agent is on it, and every other live
 /// pane on the run, visible or suppressed, waits. Who waits is read from each view, not stored.
 #[derive(Clone, Debug, Default)]
@@ -80,22 +148,27 @@ pub struct Runs {
     /// For each pane with a published run id, or a clear, that no view has shown yet: the id its
     /// record last showed, then every id published since. A view can be older than any of these.
     unseen: BTreeMap<u32, Vec<Option<String>>>,
+    /// Messages that are still arriving.
+    capture: Capture,
+    /// Events that came before a view they can be judged by.
+    queued: Vec<record::Queued>,
+    /// The last run that each pane's agent left while the pane stayed, for a context clear.
+    predecessors: BTreeMap<u32, record::Predecessor>,
+    /// Runs to summarize, in the order they ended.
+    finished: Vec<String>,
 }
 
-/// The panes of one settled view, with the run each agent is on.
-struct View<'a> {
-    panes: BTreeMap<u32, &'a AgentPane>,
+/// The run each agent of one settled view is on.
+struct View {
     /// The run each pane's record names, even if its agent has gone.
     named: BTreeMap<u32, String>,
     /// The live panes on a run, in the order they take one: visible panes first, then by id.
     live: Vec<(u32, String)>,
     /// Panes whose run could not be determined because a read failed.
     unresolved: BTreeSet<u32>,
-    /// Panes whose record does not show the latest published id yet.
-    unseen: BTreeSet<u32>,
 }
 
-impl View<'_> {
+impl View {
     fn is_on(&self, pane: u32, run: &str) -> bool {
         self.live.iter().any(|(id, on)| *id == pane && on == run)
     }
@@ -103,6 +176,26 @@ impl View<'_> {
     /// Like `is_on`, but also true for an agent that has gone.
     fn names(&self, pane: u32, run: &str) -> bool {
         self.named.get(&pane).is_some_and(|id| id == run)
+    }
+}
+
+/// Work in progress while one view settles or one event is recorded.
+struct Update<'a> {
+    panes: BTreeMap<u32, &'a AgentPane>,
+    now_ms: i64,
+    commands: Vec<PluginCommand>,
+    /// Panes whose run another pane took, because no record showed their agent on it.
+    displaced: BTreeSet<(u32, String)>,
+}
+
+impl<'a> Update<'a> {
+    fn new(state: &'a State, now_ms: i64) -> Self {
+        Self {
+            panes: state.all_panes().map(|pane| (pane.pane_id, pane)).collect(),
+            now_ms,
+            commands: Vec::new(),
+            displaced: BTreeSet::new(),
+        }
     }
 
     /// The run id in a pane's record.
@@ -113,74 +206,22 @@ impl View<'_> {
     }
 }
 
-/// Work in progress while one view settles.
-struct Settling<'a> {
-    view: View<'a>,
-    now_ms: i64,
-    /// The run ids to give to panes, in order. `None` clears a pane's id.
-    published: Vec<(u32, Option<String>)>,
-}
-
-impl Settling<'_> {
-    fn publish(&mut self, pane: u32, run: Option<&str>) {
-        self.published.push((pane, run.map(str::to_owned)));
-    }
-
-    /// Clear the run id this binding gave its pane, or one the record kept from an earlier
-    /// server, but not the id of another run.
-    fn unpublish(&mut self, pane: u32, binding: &Binding) {
-        let unseen = binding.confirmed && self.view.unseen.contains(&pane);
-        if unseen || self.view.recorded(pane) == Some(&binding.run) {
-            self.publish(pane, None);
-        }
-    }
-}
-
 impl Runs {
-    /// The stored header and the revision it was read at. A run loaded with entries above its
-    /// header holds a later run revision than this one until its next write.
-    pub fn baseline(&self, run_id: &str) -> Option<(&AgentRun, DataRevision)> {
-        self.held
-            .get(run_id)
-            .map(|held| (&held.base, held.revision))
-    }
-
     /// The revision of the entry with this event id, including tool entries no longer held.
     pub fn recorded_revision(&self, run_id: &str, event_id: &str) -> Option<u64> {
-        let held = self.held.get(run_id)?;
-        held.run
-            .entries
-            .iter()
-            .find(|entry| entry.event_id.as_deref() == Some(event_id))
-            .map(|entry| entry.revision)
-            .or_else(|| held.tool_ids.get(event_id).copied())
+        self.held.get(run_id)?.recorded(event_id)
     }
 
-    /// Runs with a change to write.
-    pub fn pending_ids(&self) -> impl Iterator<Item = &str> {
-        self.held
-            .iter()
-            .filter(|(_, held)| held.pending.is_some())
-            .map(|(id, _)| id.as_str())
+    /// The run bound to a pane.
+    pub fn run_on(&self, pane: TerminalId) -> Option<&str> {
+        self.bindings
+            .get(&pane.get())
+            .map(|binding| binding.run.as_str())
     }
 
-    /// The batch that saves this run, guarded by the revision its base was read at. The held
-    /// state does not change, so a failed write can be prepared again.
-    pub fn pending_writes(&self, run_id: &str) -> Option<Vec<Mutation>> {
-        let held = self.held.get(run_id)?;
-        let header = if held.pending? == Pending::Release && held.revision != REV_ABSENT {
-            // After an unsaved rename the stored row still has the old owner.
-            rows::run_owned_mutation(&held.run, &held.base.owner(), held.revision)
-        } else {
-            rows::run_mutation(&held.run, held.revision)
-        };
-        let entries = held
-            .run
-            .entries
-            .iter()
-            .filter(|entry| entry.revision > held.stored_through)
-            .map(|entry| rows::entry_mutation(run_id, &held.run.host_id, entry));
-        Some(std::iter::once(header).chain(entries).collect())
+    /// The runs of this server that ended since the last call and can be summarized.
+    pub fn take_finished(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.finished)
     }
 
     /// Bind this server's stored active runs to the panes in their rows. Call it before
@@ -210,10 +251,9 @@ impl Runs {
             {
                 continue;
             }
-            match hydrate(header, revision, backend) {
+            match hydrate(header, revision, &BTreeSet::new(), backend) {
                 Ok(mut held) => {
-                    // The base keeps the empty host, and the claim goes out with the next write.
-                    rows::claim_unowned_runs(std::slice::from_mut(&mut held.run), &self.owner);
+                    self.claim_legacy(&mut held);
                     self.bindings.insert(
                         held.run.pane_id,
                         Binding {
@@ -229,7 +269,8 @@ impl Runs {
         combined(errors)
     }
 
-    /// Apply one state update. Call it after every update, with that update's effects.
+    /// Apply one state update, then the events that waited for it. Call it after every update, with
+    /// that update's effects.
     ///
     /// The commands are valid even when an error is returned. Work that needed a failed read is
     /// tried again at the next settle.
@@ -244,12 +285,9 @@ impl Runs {
             return (Vec::new(), Ok(()));
         }
         self.follow_owner(state.owner());
-        let Some(visible) = &state.snapshot().panes else {
+        let Some(visible) = settled_panes(state) else {
             return (Vec::new(), Ok(()));
         };
-        if state.is_settling() {
-            return (Vec::new(), Ok(()));
-        }
 
         let ended: BTreeMap<u32, RunOutcome> = effects
             .panes
@@ -261,17 +299,24 @@ impl Runs {
             })
             .collect();
         let mut errors = Vec::new();
-        let mut settling = Settling {
-            view: self.view(state, visible, &ended, backend, &mut errors),
-            now_ms,
-            published: Vec::new(),
-        };
-        let (mut settled, closing) = self.keep_held(&ended, &mut settling);
+        let mut update = Update::new(state, now_ms);
+        self.observe_published(&update);
+        let view = self.view(&update, visible, &ended, backend, &mut errors);
+        let (mut settled, closing) = self.keep_held(&ended, &view, &mut update);
         // A waiting pane that takes one of these runs opens it again before this returns.
         for (pane, outcome, pending) in closing {
-            self.finish(pane, outcome, pending, &mut settling);
+            self.finish(pane, outcome, pending, &mut update);
         }
-        let takers = self.takers(&settling.view, &mut settled, backend, &mut errors);
+        // A pane that was rerun has a new agent, which continues nothing. Decide this by the change:
+        // a run that another conversation displaced has the same outcome.
+        self.predecessors.retain(|pane, _| {
+            !ended.contains_key(pane)
+                && update
+                    .panes
+                    .get(pane)
+                    .is_some_and(|pane| pane.status == AgentStatus::Running && !has_exited(pane))
+        });
+        let takers = self.takers(&view, &mut settled, backend, &mut errors);
         // Unbind every run that moves before binding any: two panes can have each other's runs.
         for (_, run) in &takers {
             let holder = self
@@ -281,24 +326,28 @@ impl Runs {
             if let Some(holder) = holder.map(|(pane, _)| *pane)
                 && let Some(binding) = self.bindings.remove(&holder)
             {
-                settling.unpublish(holder, &binding);
+                self.unpublish(holder, &binding, &mut update);
+                update.displaced.insert((holder, binding.run));
             }
         }
         for (pane, run) in takers {
-            self.finish(pane, RunOutcome::Replaced, Pending::Edit, &mut settling);
-            self.adopt(pane, &run, &mut settling);
+            self.finish(pane, RunOutcome::Replaced, Pending::Edit, &mut update);
+            self.adopt(pane, &run, &mut update);
         }
-        (self.send(settling), combined(errors))
+        self.record_queued(&mut update, backend, &mut errors);
+        update.now_ms = now_ms;
+        self.end_streams(&update);
+        (update.commands, combined(errors))
     }
 
-    /// Forget the published ids that this view shows or that can no longer reach their pane.
-    /// Returns the panes whose latest one is still to come.
-    fn observe_published(&mut self, view: &View) -> BTreeSet<u32> {
+    /// Forget the published ids that this view shows or that can no longer reach their pane. The
+    /// panes that are left have one still to come.
+    fn observe_published(&mut self, update: &Update) {
         self.unseen.retain(|pane, ids| {
-            if !view.panes.contains_key(pane) {
+            if !update.panes.contains_key(pane) {
                 return false;
             }
-            let recorded = view.recorded(*pane);
+            let recorded = update.recorded(*pane);
             match ids.iter().position(|id| id.as_deref() == recorded) {
                 Some(shown) => {
                     ids.drain(..shown);
@@ -310,63 +359,88 @@ impl Runs {
             }
             ids.len() > 1
         });
-        self.unseen.keys().copied().collect()
     }
 
-    fn send(&mut self, settling: Settling) -> Vec<PluginCommand> {
-        let Settling {
-            view, published, ..
-        } = settling;
-        published
-            .into_iter()
-            .map(|(pane, run_id)| {
-                let ids = self
-                    .unseen
-                    .entry(pane)
-                    .or_insert_with(|| vec![view.recorded(pane).map(str::to_owned)]);
-                if ids.last() != Some(&run_id) {
-                    ids.push(run_id.clone());
-                }
-                PluginCommand::SetPaneAgentRun {
-                    pane_id: PaneId::Terminal(TerminalId::new(pane)),
-                    run_id,
-                }
-            })
-            .collect()
+    /// Give a pane its run id. `None` clears it.
+    fn publish(&mut self, pane: u32, run: Option<&str>, update: &mut Update) {
+        let run_id = run.map(str::to_owned);
+        let ids = self
+            .unseen
+            .entry(pane)
+            .or_insert_with(|| vec![update.recorded(pane).map(str::to_owned)]);
+        if ids.last() != Some(&run_id) {
+            ids.push(run_id.clone());
+        }
+        update.commands.push(PluginCommand::SetPaneAgentRun {
+            pane_id: PaneId::Terminal(TerminalId::new(pane)),
+            run_id,
+        });
     }
 
-    /// Follow a session rename. Bases keep the old owner until a write is acknowledged.
+    /// Clear the run id this binding gave its pane, or one the record kept from an earlier
+    /// server, but not the id of another run.
+    fn unpublish(&mut self, pane: u32, binding: &Binding, update: &mut Update) {
+        let unseen = binding.confirmed && self.unseen.contains_key(&pane);
+        if unseen || update.recorded(pane) == Some(&binding.run) {
+            self.publish(pane, None, update);
+        }
+    }
+
+    /// Follow a session rename. Bases keep the old owner until a write is acknowledged, and another
+    /// server's runs keep theirs.
     fn follow_owner(&mut self, owner: &Owner) {
         if self.owner == *owner {
             return;
         }
-        self.owner = owner.clone();
+        let previous = std::mem::replace(&mut self.owner, owner.clone());
         for held in self.held.values_mut() {
+            if held.run.owner() != previous {
+                continue;
+            }
             held.run.host_id = owner.host_id.clone();
             held.run.yinz_session_name = owner.yinz_session_name.clone();
             held.mark(Pending::Edit);
         }
+        for predecessor in self.predecessors.values_mut() {
+            if predecessor.owner == previous {
+                predecessor.owner = owner.clone();
+            }
+        }
+    }
+
+    /// A run from before rows named a host is this host's, if it has this session's name. The base
+    /// keeps the empty host, and the claim goes out with the next write.
+    fn claim_legacy(&self, held: &mut Held) {
+        if held.run.yinz_session_name == self.owner.yinz_session_name {
+            rows::claim_unowned_runs(std::slice::from_mut(&mut held.run), &self.owner);
+        }
+    }
+
+    /// Load a run to hold. `None` only when the store has no such run.
+    fn load(&self, run_id: &str, backend: &impl Backend) -> Result<Option<Held>> {
+        let mut held = load(run_id, backend)?;
+        if let Some(held) = &mut held {
+            self.claim_legacy(held);
+        }
+        Ok(held)
     }
 
     /// Read which run each pane's agent is on, and note the agents that have gone.
-    fn view<'a>(
+    fn view(
         &mut self,
-        state: &'a State,
+        update: &Update,
         visible: &[AgentPane],
         ended: &BTreeMap<u32, RunOutcome>,
         backend: &impl Backend,
         errors: &mut Vec<String>,
-    ) -> View<'a> {
+    ) -> View {
         let mut view = View {
-            panes: state.all_panes().map(|pane| (pane.pane_id, pane)).collect(),
             named: BTreeMap::new(),
             live: Vec::new(),
             unresolved: BTreeSet::new(),
-            unseen: BTreeSet::new(),
         };
-        view.unseen = self.observe_published(&view);
-        self.last_runs.retain(|id, _| view.panes.contains_key(id));
-        for (&id, pane) in &view.panes {
+        self.last_runs.retain(|id, _| update.panes.contains_key(id));
+        for (&id, &pane) in &update.panes {
             let needed = is_active(pane) || self.bindings.contains_key(&id);
             if let Some(agent) = pane.provider_agent.as_ref().filter(|_| needed) {
                 match self.agent_run(agent, backend) {
@@ -434,38 +508,42 @@ impl Runs {
     fn keep_held(
         &mut self,
         ended: &BTreeMap<u32, RunOutcome>,
-        settling: &mut Settling,
+        view: &View,
+        update: &mut Update,
     ) -> (BTreeSet<String>, Vec<(u32, RunOutcome, Pending)>) {
         let mut settled = BTreeSet::new();
         let mut closing = Vec::new();
+        let mut confirmed = Vec::new();
         for (&id, binding) in &mut self.bindings {
-            let Some(pane) = settling.view.panes.get(&id).copied() else {
+            let Some(pane) = update.panes.get(&id).copied() else {
                 closing.push((id, RunOutcome::Closed, Pending::Release));
                 continue;
             };
-            if settling.view.is_on(id, &binding.run) {
+            if view.is_on(id, &binding.run) {
                 if let Some(held) = self.held.get_mut(&binding.run) {
-                    held.relocate(pane);
+                    held.relocate(&self.owner, pane);
                 }
                 if !binding.confirmed {
                     binding.confirmed = true;
-                    settling.publish(id, Some(&binding.run));
+                    confirmed.push((id, binding.run.clone()));
                 }
                 settled.insert(binding.run.clone());
                 continue;
             }
             // An exited agent ends an unconfirmed run only if it was on that run.
-            let exited =
-                has_exited(pane) && (binding.confirmed || settling.view.names(id, &binding.run));
+            let exited = has_exited(pane) && (binding.confirmed || view.names(id, &binding.run));
             let outcome = ended
                 .get(&id)
                 .copied()
                 .or_else(|| exited.then_some(RunOutcome::Closed));
             if let Some(outcome) = outcome {
                 closing.push((id, outcome, Pending::Edit));
-            } else if settling.view.unresolved.contains(&id) {
+            } else if view.unresolved.contains(&id) {
                 settled.insert(binding.run.clone());
             }
+        }
+        for (pane, run) in confirmed {
+            self.publish(pane, Some(&run), update);
         }
         (settled, closing)
     }
@@ -485,7 +563,7 @@ impl Runs {
                 continue;
             }
             if !self.held.contains_key(run) {
-                match load(run, backend) {
+                match self.load(run, backend) {
                     Ok(Some(held)) => {
                         self.held.insert(run.clone(), held);
                     },
@@ -502,15 +580,20 @@ impl Runs {
     }
 
     /// Bind a held run to a pane whose agent is on it.
-    fn adopt(&mut self, pane: u32, run: &str, settling: &mut Settling) {
+    fn adopt(&mut self, pane: u32, run: &str, update: &mut Update) {
         let Some(held) = self.held.get_mut(run) else {
             return;
         };
         held.run = held.run.clone().adopted_by(pane, &self.owner);
         held.mark(Pending::Adopt);
-        if let Some(pane) = settling.view.panes.get(&pane) {
-            held.relocate(pane);
+        if let Some(pane) = update.panes.get(&pane) {
+            held.relocate(&self.owner, pane);
         }
+        self.predecessors.remove(&pane);
+        self.bind(pane, run, update);
+    }
+
+    fn bind(&mut self, pane: u32, run: &str, update: &mut Update) {
         self.bindings.insert(
             pane,
             Binding {
@@ -518,27 +601,43 @@ impl Runs {
                 confirmed: true,
             },
         );
-        settling.publish(pane, Some(run));
+        self.publish(pane, Some(run), update);
     }
 
-    /// Close the run on this pane, if it has one.
-    fn finish(
-        &mut self,
-        pane: u32,
-        outcome: RunOutcome,
-        pending: Pending,
-        settling: &mut Settling,
-    ) {
+    /// Close the run on this pane, if it has one. The run of a released pane can continue on
+    /// another server, so this one does not summarize it. Whether it was released is up to
+    /// `pending`: the run itself can still be marked as adopted.
+    fn finish(&mut self, pane: u32, outcome: RunOutcome, pending: Pending, update: &mut Update) {
         let Some(binding) = self.bindings.remove(&pane) else {
             return;
         };
         if let Some(held) = self.held.get_mut(&binding.run) {
-            held.run.outcome = outcome;
-            held.run.ended_at_ms = Some(settling.now_ms);
-            held.mark(pending);
+            held.edit_header(&self.owner, pending, |run| {
+                run.outcome = outcome;
+                run.ended_at_ms = Some(update.now_ms);
+            });
+            if binding.confirmed && pending != Pending::Release {
+                let predecessor = record::Predecessor::of(&held.run);
+                self.predecessors.insert(pane, predecessor);
+            }
         }
-        settling.unpublish(pane, &binding);
+        if pending != Pending::Release && self.is_ours(&binding.run) {
+            self.summarize(&binding.run);
+        }
+        self.unpublish(pane, &binding, update);
     }
+
+    fn summarize(&mut self, run: &str) {
+        if !self.finished.iter().any(|id| id == run) {
+            self.finished.push(run.to_owned());
+        }
+    }
+}
+
+/// The visible panes of a view that nothing newer is about to replace.
+fn settled_panes(state: &State) -> Option<&[AgentPane]> {
+    let panes = state.snapshot().panes.as_deref();
+    panes.filter(|_| state.owner().is_known() && !state.is_settling())
 }
 
 fn has_exited(pane: &AgentPane) -> bool {
@@ -610,18 +709,60 @@ fn read_header(run_id: &str, backend: &impl Backend) -> Result<Option<(AgentRun,
 }
 
 fn load(run_id: &str, backend: &impl Backend) -> Result<Option<Held>> {
+    load_keeping(run_id, &BTreeSet::new(), backend)
+}
+
+/// Load a run, with the tool entries at these revisions that only their content can identify.
+fn load_keeping(
+    run_id: &str,
+    keep: &BTreeSet<u64>,
+    backend: &impl Backend,
+) -> Result<Option<Held>> {
     read_header(run_id, backend)?
-        .map(|(header, revision)| hydrate(header, revision, backend))
+        .map(|(header, revision)| hydrate(header, revision, keep, backend))
         .transpose()
+}
+
+/// Drop stored tool entries and keep their ids. Tool payloads are most of a long run's size. The
+/// latest one stays, by revision, since row order can differ after an import.
+fn compact(
+    entries: &mut Vec<RunEntry>,
+    tool_ids: &mut BTreeMap<String, u64>,
+    keep: &BTreeSet<u64>,
+) {
+    let is_tool = |entry: &RunEntry| {
+        matches!(
+            entry.kind,
+            RunEntryKind::ToolCall | RunEntryKind::ToolResult
+        )
+    };
+    let tools = entries.iter().filter(|entry| is_tool(entry));
+    let latest = tools.map(|entry| entry.revision).max();
+    entries.retain(|entry| {
+        if !is_tool(entry) || Some(entry.revision) == latest {
+            return true;
+        }
+        match &entry.event_id {
+            Some(id) => {
+                tool_ids.insert(id.clone(), entry.revision);
+                false
+            },
+            None => keep.contains(&entry.revision),
+        }
+    });
 }
 
 /// Read and validate a run's whole timeline. Nothing is returned unless every page was read
 /// and the run did not change meanwhile.
-fn hydrate(mut header: AgentRun, revision: DataRevision, backend: &impl Backend) -> Result<Held> {
+fn hydrate(
+    mut header: AgentRun,
+    revision: DataRevision,
+    keep: &BTreeSet<u64>,
+    backend: &impl Backend,
+) -> Result<Held> {
     let inline = std::mem::take(&mut header.entries);
     let id = header.id.clone();
     let mut entries = Vec::new();
-    let mut last_tool: Option<RunEntry> = None;
     let mut tool_ids = BTreeMap::new();
     let mut stored_through = 0;
     let mut request = rows::entries_request([id.clone()]);
@@ -630,35 +771,12 @@ fn hydrate(mut header: AgentRun, revision: DataRevision, backend: &impl Backend)
         for row in &page.rows {
             stored_through = stored_through.max(entry_revision(&page, row, &id)?);
         }
-        // Tool payloads are most of a long run's size. Keep the latest by revision, since row
-        // order can differ after an import, and only the ids of the others.
-        for entry in rows::entries_from_rows(&page)
-            .remove(&id)
-            .unwrap_or_default()
-        {
-            if !matches!(
-                entry.kind,
-                RunEntryKind::ToolCall | RunEntryKind::ToolResult
-            ) {
-                entries.push(entry);
-                continue;
-            }
-            let older = match last_tool.take() {
-                Some(last) if last.revision > entry.revision => {
-                    last_tool = Some(last);
-                    Some(entry)
-                },
-                last => {
-                    last_tool = Some(entry);
-                    last
-                },
-            };
-            if let Some(older) = older
-                && let Some(event_id) = older.event_id
-            {
-                tool_ids.insert(event_id, older.revision);
-            }
-        }
+        entries.extend(
+            rows::entries_from_rows(&page)
+                .remove(&id)
+                .unwrap_or_default(),
+        );
+        compact(&mut entries, &mut tool_ids, keep);
         if !page.truncated {
             break;
         }
@@ -668,7 +786,6 @@ fn hydrate(mut header: AgentRun, revision: DataRevision, backend: &impl Backend)
             .ok_or_else(|| anyhow!("run {id} has more entries but its page did not advance"))?;
         request = request.after_id(cursor);
     }
-    entries.extend(last_tool);
 
     // A run recorded before entries had rows keeps them in its payload until its next write.
     for entry in inline {
@@ -699,6 +816,7 @@ fn hydrate(mut header: AgentRun, revision: DataRevision, backend: &impl Backend)
         .max(stored_through)
         .max(run.revision);
     run.entries = entries;
+    let known_through = run.revision;
     Ok(Held {
         run,
         base: header,
@@ -706,6 +824,8 @@ fn hydrate(mut header: AgentRun, revision: DataRevision, backend: &impl Backend)
         stored_through,
         tool_ids,
         pending: None,
+        known_through,
+        is_unread: false,
     })
 }
 

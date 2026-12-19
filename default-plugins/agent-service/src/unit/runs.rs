@@ -1,43 +1,84 @@
 use super::*;
 use crate::state::tests::{pane, report, tab};
+use agent_proto::wire::AgentEvent;
 use project_data::store::Local;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 
-type Reply = std::result::Result<DataRows, String>;
-type Hook = Box<dyn FnMut(&Db, &FetchRequest, Reply) -> Reply>;
-type Commands = Vec<(u32, Option<String>)>;
+pub(super) type Reply = std::result::Result<DataRows, String>;
+pub(super) type Hook = Box<dyn FnMut(&Db, &FetchRequest, Reply) -> Reply>;
+pub(super) type Written = std::result::Result<ApplyReport, WriteError>;
+type WriteHook = Box<dyn FnMut(&Db, Vec<Mutation>) -> Written>;
+pub(super) type Commands = Vec<(u32, Option<String>)>;
 
-/// The real store, with small pages and a hook that can change a reply or commit during a read.
-struct Db {
-    local: Local,
-    page: Cell<u32>,
+impl Runs {
+    /// The stored header and the revision it was read at. A run loaded with entries above its
+    /// header holds a later run revision than this one until its next write.
+    pub(super) fn baseline(&self, run_id: &str) -> Option<(&AgentRun, DataRevision)> {
+        let held = self.held.get(run_id)?;
+        Some((&held.base, held.revision))
+    }
+}
+
+/// The real store, with small pages, a hook that can change a reply or commit during a read, and one
+/// that carries out this server's writes.
+pub(super) struct Db {
+    pub(super) local: Local,
+    pub(super) page: Cell<u32>,
     hook: RefCell<Option<Hook>>,
+    write_hook: RefCell<Option<WriteHook>>,
     reads: Cell<usize>,
 }
 
 impl Db {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let local = Local::shared("agent-service");
         local.define_all(&store::shared_defs()).unwrap();
         Self {
             local,
             page: Cell::new(u32::MAX),
             hook: RefCell::default(),
+            write_hook: RefCell::default(),
             reads: Cell::new(0),
         }
     }
 
-    fn on_read(&self, hook: impl FnMut(&Db, &FetchRequest, Reply) -> Reply + 'static) {
+    pub(super) fn on_read(&self, hook: impl FnMut(&Db, &FetchRequest, Reply) -> Reply + 'static) {
         *self.hook.borrow_mut() = Some(Box::new(hook));
     }
 
-    fn heal(&self) {
+    pub(super) fn on_write(&self, hook: impl FnMut(&Db, Vec<Mutation>) -> Written + 'static) {
+        *self.write_hook.borrow_mut() = Some(Box::new(hook));
+    }
+
+    /// Fail every read of this run, or only those of its entries.
+    pub(super) fn unreadable(&self, run: &'static str) {
+        self.on_read(move |_, request, reply| {
+            if request.filter == rows::run_by_id_request(run).filter {
+                return Err("injected".to_owned());
+            }
+            reply
+        });
+    }
+
+    pub(super) fn heal(&self) {
         *self.hook.borrow_mut() = None;
+        *self.write_hook.borrow_mut() = None;
+    }
+
+    /// Before this server's next writes, commit these runs as another server would, one for each.
+    pub(super) fn race(&self, runs: Vec<AgentRun>) {
+        let mut runs = runs.into_iter();
+        self.on_write(move |db, mutations| {
+            if let Some(run) = runs.next() {
+                db.save(&run);
+            }
+            db.local.apply(mutations)
+        });
     }
 
     /// Write as another server would, through its own connection.
-    fn write(&self, mutations: Vec<Mutation>) {
+    pub(super) fn write(&self, mutations: Vec<Mutation>) {
         self.local
             .joined(store::SHARED, "other-server")
             .apply(mutations)
@@ -45,7 +86,7 @@ impl Db {
     }
 
     /// Every stored column of a run and its entries.
-    fn rows(&self, id: &str) -> (DataRows, DataRows) {
+    pub(super) fn rows(&self, id: &str) -> (DataRows, DataRows) {
         let select = |entity, column| {
             self.local
                 .fetch(&FetchRequest::entity(entity).filter(Pred::eq(column, id)))
@@ -57,7 +98,7 @@ impl Db {
         )
     }
 
-    fn revision(&self, id: &str) -> DataRevision {
+    pub(super) fn revision(&self, id: &str) -> DataRevision {
         let current = self
             .local
             .fetch(&rows::run_revisions_request([id.to_owned()]))
@@ -68,15 +109,15 @@ impl Db {
         }
     }
 
-    fn save(&self, run: &AgentRun) {
+    pub(super) fn save(&self, run: &AgentRun) {
         self.write(rows::run_mutations(run, self.revision(&run.id)));
     }
 
-    fn header(&self, id: &str) -> AgentRun {
+    pub(super) fn header(&self, id: &str) -> AgentRun {
         read_header(id, &self.local).unwrap().unwrap().0
     }
 
-    fn texts(&self, id: &str) -> Vec<(u64, String)> {
+    pub(super) fn texts(&self, id: &str) -> Vec<(u64, String)> {
         texts(&load(id, &self.local).unwrap().unwrap().run)
     }
 }
@@ -104,8 +145,13 @@ impl Backend for Db {
         self.local.count(request)
     }
 
-    fn apply(&self, mutations: Vec<Mutation>) -> std::result::Result<ApplyReport, WriteError> {
-        self.local.apply(mutations)
+    fn apply(&self, mutations: Vec<Mutation>) -> Written {
+        let Some(mut hook) = self.write_hook.borrow_mut().take() else {
+            return self.local.apply(mutations);
+        };
+        let written = hook(self, mutations);
+        *self.write_hook.borrow_mut() = Some(hook);
+        written
     }
 
     fn watch(
@@ -118,15 +164,15 @@ impl Backend for Db {
 }
 
 /// One server's state and runs over the shared store.
-struct Server<'a> {
-    db: &'a Db,
-    name: &'static str,
-    state: State,
-    runs: Runs,
+pub(super) struct Server<'a> {
+    pub(super) db: &'a Db,
+    pub(super) name: &'static str,
+    pub(super) state: State,
+    pub(super) runs: Runs,
 }
 
 impl<'a> Server<'a> {
-    fn new(db: &'a Db, host: &str, name: &'static str) -> Self {
+    pub(super) fn new(db: &'a Db, host: &str, name: &'static str) -> Self {
         Self {
             db,
             name,
@@ -136,7 +182,7 @@ impl<'a> Server<'a> {
     }
 
     /// A server that restores its runs with this first view.
-    fn started(db: &'a Db, panes: Vec<PaneInfo>) -> (Self, Commands) {
+    pub(super) fn started(db: &'a Db, panes: Vec<PaneInfo>) -> (Self, Commands) {
         let mut server = Self::new(db, "h1", "main");
         let effects = server.observe(panes);
         server.runs.restore(&server.state, db).unwrap();
@@ -144,7 +190,7 @@ impl<'a> Server<'a> {
         (server, commands)
     }
 
-    fn observe(&mut self, panes: Vec<PaneInfo>) -> Effects {
+    pub(super) fn observe(&mut self, panes: Vec<PaneInfo>) -> Effects {
         let session = SessionInfo {
             name: SessionName::new(self.name),
             is_current_session: true,
@@ -157,20 +203,64 @@ impl<'a> Server<'a> {
             .0
     }
 
-    fn settle(&mut self, effects: &Effects) -> std::result::Result<Commands, String> {
+    pub(super) fn settle(&mut self, effects: &Effects) -> std::result::Result<Commands, String> {
         let (commands, result) = self.runs.settle(&self.state, effects, 99, self.db);
         result
             .map(|()| published(commands))
             .map_err(|err| err.to_string())
     }
 
-    fn update(&mut self, panes: Vec<PaneInfo>) -> Commands {
+    pub(super) fn update(&mut self, panes: Vec<PaneInfo>) -> Commands {
         let effects = self.observe(panes);
         self.settle(&effects).unwrap()
     }
 
+    /// Record a hook of a Claude agent. An error is returned beside the commands it did not stop.
+    pub(super) fn event(
+        &mut self,
+        pane: u32,
+        fields: serde_json::Value,
+    ) -> (Commands, std::result::Result<(), String>) {
+        self.event_at(pane, fields, 50)
+    }
+
+    pub(super) fn event_at(
+        &mut self,
+        pane: u32,
+        fields: serde_json::Value,
+        now_ms: i64,
+    ) -> (Commands, std::result::Result<(), String>) {
+        let hook = crate::capture::tests::hook(fields);
+        let json = serde_json::to_string(&hook).unwrap();
+        let event = AgentEvent::from_hook("claude", TerminalId::new(pane), &hook, json);
+        let (commands, result) = self.runs.record(&self.state, &event, now_ms, self.db);
+        (published(commands), result.map_err(|err| err.to_string()))
+    }
+
+    /// Record a hook that must not fail.
+    pub(super) fn hook(&mut self, pane: u32, fields: serde_json::Value) -> Commands {
+        let (commands, result) = self.event(pane, fields);
+        result.unwrap();
+        commands
+    }
+
+    pub(super) fn persist(&mut self) -> std::result::Result<(), String> {
+        self.runs.persist(self.db).map_err(|err| err.to_string())
+    }
+
+    /// Hold back a tab report, so that the state is staged until [`Server::unstage`].
+    pub(super) fn stage(&mut self, panes: Vec<PaneInfo>) {
+        self.state.stage_panes(report([(0, panes)]));
+        assert!(self.state.is_settling());
+    }
+
+    pub(super) fn unstage(&mut self) -> Commands {
+        let effects = self.state.settle_tabs(&[tab(0, TabId::new(10), true)]);
+        self.settle(&effects).unwrap()
+    }
+
     /// Which pane holds each run.
-    fn bound(&self) -> Vec<(u32, &str)> {
+    pub(super) fn bound(&self) -> Vec<(u32, &str)> {
         self.runs
             .bindings
             .iter()
@@ -178,11 +268,11 @@ impl<'a> Server<'a> {
             .collect()
     }
 
-    fn held(&self, id: &str) -> &Held {
+    pub(super) fn held(&self, id: &str) -> &Held {
         &self.runs.held[id]
     }
 
-    fn outcome(&self, id: &str) -> (RunOutcome, Option<Pending>) {
+    pub(super) fn outcome(&self, id: &str) -> (RunOutcome, Option<Pending>) {
         let held = self.held(id);
         assert_eq!(
             held.run.ended_at_ms.is_some(),
@@ -192,7 +282,7 @@ impl<'a> Server<'a> {
     }
 
     /// Record an entry the way event assembly will.
-    fn append(&mut self, id: &str, text: &str) -> u64 {
+    pub(super) fn append(&mut self, id: &str, text: &str) -> u64 {
         let held = self.runs.held.get_mut(id).unwrap();
         held.run.revision += 1;
         held.run.entries.push(entry(held.run.revision, text));
@@ -200,13 +290,13 @@ impl<'a> Server<'a> {
         held.run.revision
     }
 
-    fn write(&self, id: &str) -> std::result::Result<ApplyReport, WriteError> {
+    pub(super) fn write(&self, id: &str) -> std::result::Result<ApplyReport, WriteError> {
         self.db.apply(self.runs.pending_writes(id).unwrap())
     }
 }
 
 /// The run id each command gives to a pane.
-fn published(commands: Vec<PluginCommand>) -> Commands {
+pub(super) fn published(commands: Vec<PluginCommand>) -> Commands {
     commands
         .into_iter()
         .map(|command| match command {
@@ -219,7 +309,7 @@ fn published(commands: Vec<PluginCommand>) -> Commands {
         .collect()
 }
 
-fn entry(revision: u64, text: &str) -> RunEntry {
+pub(super) fn entry(revision: u64, text: &str) -> RunEntry {
     RunEntry {
         worker_id: None,
         conversation_turn_id: None,
@@ -232,7 +322,7 @@ fn entry(revision: u64, text: &str) -> RunEntry {
     }
 }
 
-fn tool(revision: u64) -> RunEntry {
+pub(super) fn tool(revision: u64) -> RunEntry {
     RunEntry {
         kind: RunEntryKind::ToolResult,
         event_id: Some(format!("tool-{revision}")),
@@ -240,7 +330,7 @@ fn tool(revision: u64) -> RunEntry {
     }
 }
 
-fn texts(run: &AgentRun) -> Vec<(u64, String)> {
+pub(super) fn texts(run: &AgentRun) -> Vec<(u64, String)> {
     run.entries
         .iter()
         .map(|entry| (entry.revision, entry.text.clone()))
@@ -248,7 +338,7 @@ fn texts(run: &AgentRun) -> Vec<(u64, String)> {
 }
 
 /// An active run of `session` in `pane` on server `h1`/`main`, with one entry.
-fn stored_run(session: &str, pane: u32) -> AgentRun {
+pub(super) fn stored_run(session: &str, pane: u32) -> AgentRun {
     serde_json::from_value(json!({
         "id": format!("claude:{session}"), "pane_id": pane, "kind": "claude",
         "session_id": session, "host_id": "h1", "yinz_session_name": "main",
@@ -257,22 +347,22 @@ fn stored_run(session: &str, pane: u32) -> AgentRun {
     .unwrap()
 }
 
-fn owned_by(mut run: AgentRun, host: &str, session: &str) -> AgentRun {
+pub(super) fn owned_by(mut run: AgentRun, host: &str, session: &str) -> AgentRun {
     run.host_id = HostId::new(host);
     run.yinz_session_name = SessionName::new(session);
     run
 }
 
-fn shell(id: u32) -> PaneInfo {
+pub(super) fn shell(id: u32) -> PaneInfo {
     pane(TerminalId::new(id), "shell", Some("zsh"))
 }
 
 /// A pane whose provider record reports this conversation.
-fn agent(id: u32, session: &str) -> PaneInfo {
+pub(super) fn agent(id: u32, session: &str) -> PaneInfo {
     record(id, json!({"session_id": session}))
 }
 
-fn record(id: u32, fields: serde_json::Value) -> PaneInfo {
+pub(super) fn record(id: u32, fields: serde_json::Value) -> PaneInfo {
     let mut agent = json!({"kind": "claude", "state": "Busy", "source": "Reported"});
     agent
         .as_object_mut()
@@ -284,19 +374,78 @@ fn record(id: u32, fields: serde_json::Value) -> PaneInfo {
     pane
 }
 
-fn hidden(mut pane: PaneInfo) -> PaneInfo {
+pub(super) fn hidden(mut pane: PaneInfo) -> PaneInfo {
     pane.focus.is_suppressed = true;
     pane
 }
 
-fn set(pane: u32, run: &str) -> (u32, Option<String>) {
+pub(super) fn set(pane: u32, run: &str) -> (u32, Option<String>) {
     (pane, Some(run.to_owned()))
 }
 
-const X: &str = "claude:x";
-const Y: &str = "claude:y";
-const ADOPTED: (RunOutcome, Option<Pending>) = (RunOutcome::Active, Some(Pending::Adopt));
-const UNCHANGED: (RunOutcome, Option<Pending>) = (RunOutcome::Active, None);
+/// The event `name` of a conversation, with these fields.
+pub(super) fn event(name: &str, session: &str, mut fields: serde_json::Value) -> serde_json::Value {
+    fields["hook_event_name"] = json!(name);
+    fields["session_id"] = json!(session);
+    fields
+}
+
+pub(super) fn start(session: &str, source: &str) -> serde_json::Value {
+    event("SessionStart", session, json!({"source": source}))
+}
+
+pub(super) fn prompt(session: &str, text: &str) -> serde_json::Value {
+    event(
+        "UserPromptSubmit",
+        session,
+        json!({"prompt_id": "p", "prompt": text}),
+    )
+}
+
+/// One part of the message `m`.
+pub(super) fn part(session: &str, index: u64, is_last: bool) -> serde_json::Value {
+    let delta = format!("part{index} ");
+    let fields = json!({"prompt_id": "p", "message_id": "m", "index": index, "final": is_last,
+        "delta": delta});
+    event("MessageDisplay", session, fields)
+}
+
+/// The end of a conversation, with the worker messages recovered from its transcript.
+pub(super) fn end(session: &str, recovered: &[&str]) -> serde_json::Value {
+    if recovered.is_empty() {
+        return event("SessionEnd", session, json!({}));
+    }
+    let messages: Vec<_> = recovered
+        .iter()
+        .map(|text| {
+            json!({"source_id": format!("claude:{session}:w:{text}"), "turn_id": "work",
+                "worker_id": "w", "created_at_ms": 5, "text": text, "incomplete": false})
+        })
+        .collect();
+    event(
+        "SessionEnd",
+        session,
+        json!({"assistant_messages": messages}),
+    )
+}
+
+pub(super) fn words(run: &AgentRun) -> Vec<&str> {
+    run.entries
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect()
+}
+
+pub(super) fn exited(id: u32, session: &str) -> PaneInfo {
+    record(id, json!({"session_id": session, "state": "Exited"}))
+}
+
+pub(super) const X: &str = "claude:x";
+pub(super) const Y: &str = "claude:y";
+pub(super) const INCOMPLETE: &str = "\n[incomplete message: missing or truncated content]";
+pub(super) const ADOPTED: (RunOutcome, Option<Pending>) =
+    (RunOutcome::Active, Some(Pending::Adopt));
+pub(super) const UNCHANGED: (RunOutcome, Option<Pending>) = (RunOutcome::Active, None);
 
 #[test]
 fn hydration_reads_every_page_and_keeps_only_the_latest_tool() {
