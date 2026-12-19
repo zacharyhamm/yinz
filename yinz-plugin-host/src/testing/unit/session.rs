@@ -52,14 +52,14 @@ fn bounded_post_shutdown_diagnostics_keep_the_owned_pid() {
     );
     case.error = Some("assertion".repeat(OUTPUT_LIMIT));
     case.output = "case output".repeat(OUTPUT_LIMIT);
-    session.finish(&mut case, None);
+    session.finish(&mut case, None, &AtomicBool::new(false));
     let error = case.error.unwrap();
     assert!(error.len() <= OUTPUT_LIMIT && error.starts_with("assertion"));
     assert!(
         error.contains("unexpectedly") && error.contains("exit status: 0"),
         "{error}"
     );
-    session.shutdown().unwrap();
+    session.shutdown(&AtomicBool::new(false)).unwrap();
     assert!(session.stopped);
     assert!(session.child.try_wait().unwrap().is_some());
     let output = case.output;
@@ -68,40 +68,113 @@ fn bounded_post_shutdown_diagnostics_keep_the_owned_pid() {
     assert!(output.ends_with(&format!("owned server pid: {}\n", session.child.id())));
 }
 
-#[test]
-fn shutdown_reaps_the_child_even_when_ipc_connection_fails() {
-    let root = tempfile::tempdir().unwrap();
-    let child = Command::new("/bin/sh")
-        .args(["-c", "read release"])
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut session = OwnedSession {
-        root,
-        child,
+/// A server that never exits by itself, so a shutdown limit only sets how long a test waits.
+fn stuck_session() -> OwnedSession {
+    OwnedSession {
+        root: tempfile::tempdir().unwrap(),
+        child: Command::new("/bin/sh")
+            .args(["-c", "read release"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
         stopped: false,
-    };
-    // This child never exits by itself, so the limit only sets how long the test waits.
-    let error = format!(
-        "{:#}",
-        session
-            .shutdown_within(Duration::from_millis(100))
-            .unwrap_err()
-    );
-    assert!(
-        error.contains("did not shut down within 100ms")
-            && error.contains("shutdown IPC: connect to owned test session"),
-        "{error}"
-    );
+    }
+}
+
+fn assert_killed(session: &mut OwnedSession) {
     assert!(session.stopped);
     let status = session.child.try_wait().unwrap().unwrap();
     assert_eq!(
         std::os::unix::process::ExitStatusExt::signal(&status),
         Some(nix::libc::SIGKILL)
     );
+}
+
+// Far longer than the limit a test expects to apply, so using the wrong one is unmistakable.
+const UNUSED_LIMIT: Duration = Duration::from_secs(600);
+
+#[test]
+fn shutdown_reaps_the_child_even_when_ipc_connection_fails() {
+    let mut session = stuck_session();
+    let limits = ShutdownLimits {
+        normal: Duration::from_millis(100),
+        cancelled: Duration::from_millis(1),
+    };
+    let error = session
+        .shutdown_within(limits, &AtomicBool::new(false))
+        .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("did not shut down within 100ms;")
+            && error.contains("shutdown IPC: connect to owned test session"),
+        "{error}"
+    );
+    assert_killed(&mut session);
     assert!(session.root().exists());
     assert!(session.diagnostics().contains("owned server pid:"));
+}
+
+#[test]
+fn shutdown_after_cancellation_uses_the_short_limit() {
+    let mut session = stuck_session();
+    let limits = ShutdownLimits {
+        normal: UNUSED_LIMIT,
+        cancelled: Duration::from_millis(100),
+    };
+    let started = Instant::now();
+    let error = session
+        .shutdown_within(limits, &AtomicBool::new(true))
+        .unwrap_err();
+    assert!(started.elapsed() >= limits.cancelled);
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("did not shut down within 100ms of cancellation;"),
+        "{error}"
+    );
+    assert_killed(&mut session);
+}
+
+#[test]
+fn cancellation_during_shutdown_starts_the_short_limit() {
+    let mut session = stuck_session();
+    let limits = ShutdownLimits {
+        normal: UNUSED_LIMIT,
+        cancelled: Duration::from_millis(100),
+    };
+    let cancel = AtomicBool::new(false);
+    let (error, waited) = std::thread::scope(|scope| {
+        let shutdown = scope.spawn(|| session.shutdown_within(limits, &cancel).unwrap_err());
+        // Outlasts the short limit, which must not run before the cancellation. A slow start of
+        // the other thread only turns this into the cancelled-first case, which also passes.
+        std::thread::sleep(limits.cancelled * 2);
+        assert!(!shutdown.is_finished(), "killed before the cancellation");
+        let cancelled = Instant::now();
+        cancel.store(true, Ordering::Release);
+        (shutdown.join().unwrap(), cancelled.elapsed())
+    });
+    assert!(waited >= limits.cancelled, "{waited:?}");
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("did not shut down within 100ms of cancellation;"),
+        "{error}"
+    );
+    assert_killed(&mut session);
+}
+
+#[test]
+fn cancellation_never_extends_the_normal_limit() {
+    let mut session = stuck_session();
+    let limits = ShutdownLimits {
+        normal: Duration::from_millis(100),
+        cancelled: UNUSED_LIMIT,
+    };
+    let error = session
+        .shutdown_within(limits, &AtomicBool::new(true))
+        .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("did not shut down within 100ms;"), "{error}");
+    assert_killed(&mut session);
 }
 
 #[test]
@@ -320,7 +393,7 @@ fn disposable_sessions_do_not_schedule_durable_metadata_checkpoints() {
     };
     let mut controller = Controller::new(session.root().to_owned(), vec![]);
     controller.call("start", json!({}), &loader).unwrap();
-    session.shutdown().unwrap();
+    session.shutdown(&AtomicBool::new(false)).unwrap();
     let diagnostics = session.diagnostics();
     assert!(
         diagnostics.contains("background jobs received Exit"),
@@ -403,7 +476,7 @@ fn test_agent_requests_reject_remote_spawn_and_launch_before_forwarding() {
         .unwrap()
         .unwrap();
     assert_eq!(response["launch"]["outcome"], "rejected");
-    session.shutdown().unwrap();
+    session.shutdown(&AtomicBool::new(false)).unwrap();
 }
 
 #[test]
@@ -433,7 +506,7 @@ fn connected_cli_fixture_reaches_the_owned_session() {
     );
     let panes: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(!panes.as_array().unwrap().is_empty(), "{panes}");
-    session.shutdown().unwrap();
+    session.shutdown(&AtomicBool::new(false)).unwrap();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -531,7 +604,7 @@ fn manifest_location_and_server_reread_preserve_the_ceiling() {
         assert!(Instant::now() < end, "{result:?} {}", session.diagnostics());
         controller.collect(true).unwrap();
     }
-    session.shutdown().unwrap();
+    session.shutdown(&AtomicBool::new(false)).unwrap();
     assert!(!suite.join("calls").exists());
 }
 
@@ -551,7 +624,7 @@ fn zero_exit_before_owned_shutdown_fails_a_passing_case() {
         error: None,
         output: String::new(),
     };
-    session.finish(&mut case, None);
+    session.finish(&mut case, None, &AtomicBool::new(false));
     assert_eq!(case.status, "failed");
     assert!(case.error.unwrap().contains("exit status: 0"));
     assert!(case.output.contains("owned server pid:"));

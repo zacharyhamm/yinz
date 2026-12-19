@@ -358,7 +358,8 @@ not need to retry database-open errors.
 The default worker deadline is 30 seconds per discovery operation or case.
 Set `--timeout-ms` to an integer from 1 through 3600000. A timeout or cancellation
 terminates and reaps the worker. Integration cleanup also shuts down the owned
-server. On success, assertion failure and cancellation the server's normal
+server. A server that does not exit is killed after 30 seconds, or five seconds
+after a cancellation if that comes first. On success, assertion failure and cancellation the server's normal
 supervisor retires the runner and its process group. Cleanup failures and
 unexpected server exits fail the case and include bounded diagnostics with
 the owned server PID. External termination of the server can prevent cleanup

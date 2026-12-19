@@ -82,10 +82,21 @@ fn session_socket(root: &Path) -> PathBuf {
 
 /// How long a disposable server may take to exit before it is killed as stuck.
 ///
-/// The server syncs its recovery acknowledgement to disk before it stops its workers, and a
-/// stalled disk can hold each sync for seconds. This only bounds a server that never exits; a
-/// healthy one returns as soon as it is reaped.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// These only bound a server that never exits; a healthy one returns as soon as it is reaped.
+#[derive(Clone, Copy)]
+struct ShutdownLimits {
+    /// The server syncs its recovery acknowledgement to disk before it stops its workers, and a
+    /// stalled disk can hold each sync for seconds.
+    normal: Duration,
+    /// Counts from the cancellation, or from the start of a shutdown that follows it. It never
+    /// extends `normal`.
+    cancelled: Duration,
+}
+
+const SHUTDOWN_LIMITS: ShutdownLimits = ShutdownLimits {
+    normal: Duration::from_secs(30),
+    cancelled: Duration::from_secs(5),
+};
 
 pub(super) struct OwnedSession {
     root: tempfile::TempDir,
@@ -160,8 +171,13 @@ impl OwnedSession {
         );
         text
     }
-    pub fn finish(&mut self, test: &mut PluginTestResult, suite: Option<&str>) {
-        let shutdown = self.shutdown();
+    pub fn finish(
+        &mut self,
+        test: &mut PluginTestResult,
+        suite: Option<&str>,
+        cancel: &AtomicBool,
+    ) {
+        let shutdown = self.shutdown(cancel);
         if let Some(prefix) = suite
             && (test.error.is_some() || shutdown.is_err())
         {
@@ -185,11 +201,12 @@ impl OwnedSession {
         }
     }
 
-    pub fn shutdown(&mut self) -> Result<()> {
-        self.shutdown_within(SHUTDOWN_TIMEOUT)
+    /// Stops and reaps the server. Once `cancel` is set, a stuck server is killed sooner.
+    pub fn shutdown(&mut self, cancel: &AtomicBool) -> Result<()> {
+        self.shutdown_within(SHUTDOWN_LIMITS, cancel)
     }
 
-    fn shutdown_within(&mut self, timeout: Duration) -> Result<()> {
+    fn shutdown_within(&mut self, limits: ShutdownLimits, cancel: &AtomicBool) -> Result<()> {
         if self.stopped {
             return Ok(());
         }
@@ -197,6 +214,22 @@ impl OwnedSession {
             self.stopped = true;
             bail!("test server exited unexpectedly before shutdown with {status}");
         }
+        let mut end = Instant::now() + limits.normal;
+        let mut applied = format!("{:?}", limits.normal);
+        let mut cancel_seen = false;
+        let mut observe_cancel = || {
+            if !cancel_seen && cancel.load(Ordering::Acquire) {
+                cancel_seen = true;
+                let cancelled_end = Instant::now() + limits.cancelled;
+                if cancelled_end < end {
+                    end = cancelled_end;
+                    applied = format!("{:?} of cancellation", limits.cancelled);
+                }
+            }
+            end
+        };
+        // A cancellation that came first counts from here, not from after the delivery below.
+        observe_cancel();
         let delivery = ipc_connect(&session_socket(self.root.path()))
             .context("connect to owned test session for shutdown")
             .and_then(|stream| {
@@ -204,8 +237,7 @@ impl OwnedSession {
                     .send_client_msg(ClientMsg::KillSession)
                     .context("stop owned test session")
             });
-        let end = Instant::now() + timeout;
-        while Instant::now() < end {
+        while Instant::now() < observe_cancel() {
             if let Some(status) = self.child.try_wait().context("reap test server")? {
                 self.stopped = true;
                 if !status.success() {
@@ -228,12 +260,13 @@ impl OwnedSession {
             .err()
             .map(|error| format!("; shutdown IPC: {error:#}"))
             .unwrap_or_default();
-        bail!("test server did not shut down within {timeout:?}{delivery}")
+        bail!("test server did not shut down within {applied}{delivery}")
     }
 }
 impl Drop for OwnedSession {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        // Runs return through `shutdown` with their own flag; this covers a panic or early error.
+        let _ = self.shutdown(&AtomicBool::new(false));
     }
 }
 

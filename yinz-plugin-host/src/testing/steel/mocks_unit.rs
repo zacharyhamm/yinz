@@ -218,7 +218,7 @@ fn scheme_installed_instance_cancellation_stops_a_running_worker_and_reaps_its_s
     let (sender, receiver) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let result = invoke(&request, Duration::from_secs(60), &cancel);
-        let cleanup = owned.shutdown();
+        let cleanup = owned.shutdown(&cancel);
         drop(owned);
         sender.send((result, cleanup)).unwrap();
     });

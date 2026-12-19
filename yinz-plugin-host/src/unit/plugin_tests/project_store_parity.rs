@@ -1234,7 +1234,7 @@ fn project_store_shows_a_legacy_timeline_that_only_its_payload_holds() {
     );
 }
 
-/// `yinz project remember` adopts a discovered project while discovery decides to absorb it.
+/// `yinz action project-remember` adopts a discovered project while discovery decides to absorb it.
 #[test]
 fn project_store_discovery_never_deletes_a_project_remembered_meanwhile() {
     let root = tempfile::tempdir().unwrap();

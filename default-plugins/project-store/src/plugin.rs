@@ -1,5 +1,6 @@
-//! The headless service behind `yinz project`, the archive queries of `yinz agent`, and the
-//! project names on panes and tabs.
+//! The headless service behind `yinz action project-list`, `project-remember`, `project-rename`,
+//! `project-merge` and `project-forget`, the archive queries of `yinz agent`, and the project
+//! names on panes and tabs.
 //!
 //! It makes projects from the checkouts in the agent service's snapshots. Those snapshots cause
 //! shared writes, so they count only when they come from the session's one agent service.

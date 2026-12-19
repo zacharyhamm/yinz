@@ -560,12 +560,12 @@ const TEST_ONLY_FEATURES: &[&str] = &["test-support"];
 /// `yinz-config` provides the manifest validator to consumers without pulling in an engine.
 /// `yinz-plugin-protocol` provides command decoding and byte positions to runners and SDKs.
 const ENGINE_FREE: &[&str] = &[
+    "project-store",
     "yinz-plugin-authoring",
     "yinz-config",
     "yinz-plugin-protocol",
     "yinz-plugin-sdk",
     "yinz-builtins",
-    "project-store",
 ];
 const ENGINES: &[&str] = &[
     "yinz-steel",

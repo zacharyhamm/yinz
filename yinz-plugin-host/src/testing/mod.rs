@@ -314,12 +314,17 @@ impl TestRunners<'_> {
                 request.case = Some(case.clone());
                 let result = invoke(&request, timeout, cancel);
                 let mut test = match result {
-                    Ok(value) => serde_json::from_value(value).context("decode test result")?,
-                    Err(error) => failed(case.name, kind, error),
+                    Ok(value) => serde_json::from_value(value).context("decode test result"),
+                    Err(error) => Ok(failed(case.name, kind, error)),
                 };
                 if let Some(mut owned) = owned {
-                    owned.finish(&mut test, suite.as_deref());
+                    match &mut test {
+                        Ok(test) => owned.finish(test, suite.as_deref(), cancel),
+                        // The decoding error is reported; cleanup still observes cancellation.
+                        Err(_) => drop(owned.shutdown(cancel)),
+                    }
                 }
+                let mut test = test?;
                 test.kind = kind;
                 test.duration_ms = started.elapsed().as_millis() as u64;
                 if let Some(error) = &mut test.error {
