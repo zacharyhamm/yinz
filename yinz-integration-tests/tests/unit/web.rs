@@ -2381,9 +2381,16 @@ fn web_builtin_rejected_checkout_starts_nothing_and_a_corrected_launch_starts_on
     // Git cannot create main/topic while the branch main exists.
     let first = launch("rejected", "main/topic");
     assert_eq!(first.error_code(409), "launch_rejected");
-    let message = first.json()["error"]["message"].clone();
+    let rejected = first.json();
+    let message = rejected["error"]["message"].as_str().unwrap();
     assert!(
-        message.as_str().unwrap().contains("refs/heads/main"),
+        message.starts_with("No agent was started: git could not create the worktree: ")
+            && message.contains("refs/heads/main"),
+        "{message}"
+    );
+    // Nothing is left to inspect, so the message must not ask for it before a retry.
+    assert!(
+        !message.contains("inspect") && !message.contains("tab"),
         "{message}"
     );
     let replay = launch("rejected", "main/topic");

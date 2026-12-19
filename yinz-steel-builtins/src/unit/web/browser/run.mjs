@@ -10153,6 +10153,8 @@ async function inspectorTasksBusyRecovery(open) {
 // is dropped and the form can be corrected. Nothing is sent again without a press.
 
 const LAUNCH_REJECTED = 'No agent was started: preparing the checkout failed. Check the branch and worktree, then start again.';
+// A first reply also carries Git's reason, whose line break the page shows as a space.
+const GIT_REJECTED = "No agent was started: git could not create the worktree: Preparing worktree (new branch 'main/topic')\nfatal: cannot lock ref 'refs/heads/main/topic': 'refs/heads/main' exists; cannot create 'refs/heads/main/topic'";
 const LAUNCH_POSTS = ['/api/agent/launch', '/api/agent/dupe', '/api/agent/fork'];
 const launchPosts = (fx) => LAUNCH_POSTS.reduce((total, path) => total + fx.count(path, 'POST'), 0);
 const launchReplyOnce = (status, code, message) => ({ mode: 'reply', times: 1, status, body: { error: { code, message } } });
@@ -10236,7 +10238,7 @@ async function rejectedStart(open, width) {
 
   // First POSTs: the checkout failed, then the body itself was refused.
   const ids = [];
-  for (const [reply, text] of [[rejectedOnce(), LAUNCH_REJECTED], [launchReplyOnce(400, 'invalid', 'Invalid branch name'), 'Invalid branch name']]) {
+  for (const [reply, text] of [[launchReplyOnce(409, 'launch_rejected', GIT_REJECTED), GIT_REJECTED.replace('\n', ' ')], [launchReplyOnce(400, 'invalid', 'Invalid branch name'), 'Invalid branch name']]) {
     fx.fail.set('/api/agent/launch', reply);
     const choices = fx.count('/api/agent/launch-choices', 'GET');
     await start.click();
@@ -10534,6 +10536,29 @@ async function rejectedToolbarLaunch(open) {
   await fx.held.shift().fulfill({ status: 409, json: { error: { code: 'launch_rejected', message: LAUNCH_REJECTED } } });
   await textUntil(page, '#toast', `Dupe did not start. ${LAUNCH_REJECTED}`, 'rejection after leaving the agent');
   check(await savedPendingLaunch(page) === null && launchPosts(fx) === 3, 'the departed Dupe stayed saved or was sent again');
+}
+
+// Opening another agent replaces the whole agent page, toolbar included, while the
+// launch is in flight. Its rejection still has to reach the user.
+async function rejectedToolbarLaunchOnAnotherAgent(open) {
+  const { page, fx } = await openToolbarDetail(open, { width: 1280, height: 800 });
+  for (const [operation, to, status, code, text] of [['dupe', 'live:dev:8', 409, 'launch_rejected', LAUNCH_REJECTED],
+    ['fork', AGENT_ID, 400, 'invalid', 'Invalid request body']]) {
+    const label = operation === 'fork' ? 'Fork' : 'Dupe';
+    const from = hashOf(page);
+    fx.fail.set('/api/agent/' + operation, { mode: 'hold', times: 1 });
+    await page.click('#toolbar-' + operation);
+    if (operation === 'fork') await page.locator('#toolbar-fork-strip [data-provider="cursor"]').click();
+    await until(`toolbar ${label} in flight`, () => fx.held.length === 1);
+    await page.locator(`${cardSelector(to)} .agent-open-area`).click();
+    await until(`${label}: the other agent opened`, async () => hashOf(page) !== from
+      && await page.locator(`${cardSelector(to)} .agent-open-area[aria-current="page"]`).count() === 1);
+    await fx.held.shift().fulfill({ status, json: { error: { code, message: text } } });
+    await textUntil(page, '#toast', `${label} did not start. ${text}`, `rejected ${label} after opening another agent`);
+    check(await savedPendingLaunch(page) === null && !await exists(page, '#toolbar-check-launch'), `the departed ${label} stayed saved`);
+    check(fx.count('/api/agent/' + operation) === 1, `the departed ${label} was sent again`);
+    await until(`${label} is available again`, () => page.locator('#toolbar-fork').isEnabled());
+  }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -11189,6 +11214,7 @@ async function main() {
   await scenario('launch rejection: saved Dupe and Fork from another form', rejectedSavedElsewhere);
   await scenario('launch rejection: reply after crossing 1100px', rejectionAcrossRemount);
   await scenario('launch rejection: toolbar Dupe and Fork', rejectedToolbarLaunch);
+  await scenario('launch rejection: toolbar Dupe and Fork after opening another agent', rejectedToolbarLaunchOnAnotherAgent);
   await scenario('Agents split launch wait after list unmounts', (open) => splitLaunchWait(open, false));
   await scenario('Agents split launch wait dismissed from detail', dismissDetailLaunch);
   await scenario('Agents split launch wait after forgetting Muse', (open) => splitLaunchWait(open, true));

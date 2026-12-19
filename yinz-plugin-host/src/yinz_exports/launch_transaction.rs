@@ -299,7 +299,7 @@ pub(super) fn launch(
     )
 }
 
-type Preparation<'a> = Box<
+pub(super) type Preparation<'a> = Box<
     dyn FnOnce(
             &mut yinz_types::agent::AgentSpawnSpec,
         ) -> Result<super::agent_launch::PreparedAgent, AgentSpawnError>

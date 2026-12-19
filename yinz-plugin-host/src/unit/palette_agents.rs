@@ -782,11 +782,11 @@ fn web_agent_launch_rechecks_the_repository_after_reserving_a_pane() {
             } else {
                 "another repository"
             };
+            let message = failure["error"]["message"].as_str().unwrap();
             assert!(
-                failure["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains(expected),
+                message.starts_with("No agent was started: ")
+                    && message.contains(expected)
+                    && !message.contains("inspect"),
                 "{failure}"
             );
             let gate = host
@@ -826,7 +826,16 @@ fn web_agent_launch_rejects_a_failed_checkout_and_starts_one_corrected_agent() {
     let first = launch("rejected", "main/topic");
     assert_eq!(first["error"]["code"], "launch_rejected", "{first}");
     let message = first["error"]["message"].as_str().unwrap();
-    assert!(message.contains("refs/heads/main"), "{message}");
+    // Only Git's reason: the form beside this message is ready for a corrected launch.
+    assert!(
+        message.starts_with("No agent was started: git could not create the worktree: ")
+            && message.contains("refs/heads/main"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("inspect") && !message.contains("tab"),
+        "{message}"
+    );
     let replay = launch("rejected", "main/topic");
     assert_eq!(
         replay["error"],

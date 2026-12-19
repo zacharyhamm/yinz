@@ -1067,6 +1067,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     launchLock.current = true;
     const agent = currentRef;
     const launchScope = actionEntry;
+    const action = operation === 'fork' ? 'Fork' : 'Dupe';
     const record = { operation, agent, scope: launchScope, phase: 'pending', message: '', saved: false };
     setInlineLaunch(record);
     let outcome = null;
@@ -1092,7 +1093,6 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     }
     const now = launchContext.current;
     const clear = () => setInlineLaunch((value) => value === record ? null : value);
-    const action = operation === 'fork' ? 'Fork' : 'Dupe';
     // A dropped reply leaves the saved launch for Check launch, as StartSheet does.
     if (now.scope !== launchScope || !now.manage || !sameTarget(agent, now.currentRef)) {
       clear();

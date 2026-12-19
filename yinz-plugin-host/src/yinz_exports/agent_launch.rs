@@ -147,6 +147,8 @@ impl PreparedAgent {
 pub(super) struct AgentSpawnError {
     pub(super) response: Box<AgentResponse>,
     pub(super) reason: Option<LaunchReason>,
+    /// What went wrong, without the advice about leftover resources that `response` adds.
+    pub(super) cause: String,
 }
 
 impl AgentSpawnError {
@@ -159,15 +161,16 @@ impl AgentSpawnError {
         message: impl Into<String>,
         resources: Option<AgentLaunchResources>,
     ) -> Self {
+        let cause = message.into();
         let mut response = AgentResponse::new(AgentOutcome::Failed);
         response.message = Some(format!(
-            "{}; inspect the launch resources and agent list before retrying",
-            message.into()
+            "{cause}; inspect the launch resources and agent list before retrying"
         ));
         response.launch_resources = resources;
         Self {
             response: Box::new(response),
             reason: None,
+            cause,
         }
     }
 
@@ -179,10 +182,11 @@ impl AgentSpawnError {
 impl From<String> for AgentSpawnError {
     fn from(message: String) -> Self {
         let mut response = AgentResponse::new(AgentOutcome::Rejected);
-        response.message = Some(message);
+        response.message = Some(message.clone());
         Self {
             response: Box::new(response),
             reason: None,
+            cause: message,
         }
     }
 }
@@ -444,6 +448,7 @@ pub(super) fn spawn_agent_prepared(
             .ok_or_else(|| "launch omitted its pane".into())
     } else {
         Err(AgentSpawnError {
+            cause: response.message.clone().unwrap_or_default(),
             response: Box::new(response),
             reason: None,
         })

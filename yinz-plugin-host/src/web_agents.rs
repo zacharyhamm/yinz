@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeMap, HashSet},
     io::{self, Read},
     path::Path,
@@ -1271,6 +1272,7 @@ fn launch(
     let project = palette::AgentProject::Registered(project);
     let resolve =
         || palette_agents::project_launch(&kind, &project, path.as_deref(), branch.clone(), data);
+    let cause = RefCell::new(None);
     let response = super::launch_transaction::launch_with_preflight(
         id,
         request,
@@ -1290,7 +1292,7 @@ fn launch(
             Ok(LaunchPreflight {
                 source_pane: None,
                 placeholder: Some(placeholder),
-                prepare: Some(Box::new(move |spec| {
+                prepare: Some(keep_cause(&cause, move |spec| {
                     let (current, cwd) = resolve()?;
                     original.verify(&cwd)?;
                     *spec = current;
@@ -1309,10 +1311,32 @@ fn launch(
             })
         },
     );
-    launch_reply(response, &kind, senders)
+    launch_reply(response, cause.into_inner(), &kind, senders)
 }
 
-fn launch_reply(response: AgentResponse, kind: &str, senders: &ThreadSenders) -> Result<Value> {
+/// Keep why `prepare` failed. The transaction's message adds advice to inspect the launch
+/// before retrying, which is wrong once the receipt says that nothing started.
+fn keep_cause<'a>(
+    cause: &'a RefCell<Option<String>>,
+    prepare: impl FnOnce(
+            &mut yinz_types::agent::AgentSpawnSpec,
+        ) -> std::result::Result<
+            super::agent_launch::PreparedAgent,
+            super::agent_launch::AgentSpawnError,
+        > + 'a,
+) -> super::launch_transaction::Preparation<'a> {
+    Box::new(move |spec| {
+        prepare(spec).inspect_err(|error| *cause.borrow_mut() = Some(error.cause.clone()))
+    })
+}
+
+/// `cause` is why preparation failed, known only to the call that ran it.
+fn launch_reply(
+    response: AgentResponse,
+    cause: Option<String>,
+    kind: &str,
+    senders: &ThreadSenders,
+) -> Result<Value> {
     use yinz_types::agent::launch::{LaunchOutcome, LaunchReason, ProcessState};
     let receipt = response
         .launch
@@ -1353,7 +1377,7 @@ fn launch_reply(response: AgentResponse, kind: &str, senders: &ThreadSenders) ->
             ))
         },
         // Preparation failed and everything it reserved is gone, so a corrected launch under a
-        // new ID cannot start a second agent. The receipt omits Git's message: a replay has none.
+        // new ID cannot start a second agent. The receipt omits the cause: a replay has none.
         LaunchOutcome::Failed
             if receipt.reason == Some(LaunchReason::PrepareFailed)
                 && receipt.process == ProcessState::NotStarted
@@ -1361,11 +1385,12 @@ fn launch_reply(response: AgentResponse, kind: &str, senders: &ThreadSenders) ->
         {
             Err(error(
                 "launch_rejected",
-                response.message.unwrap_or_else(|| {
-                    "No agent was started: preparing the checkout failed. \
-                     Check the branch and worktree, then start again."
-                        .into()
-                }),
+                match cause {
+                    Some(cause) => format!("No agent was started: {cause}"),
+                    None => "No agent was started: preparing the checkout failed. \
+                             Check the branch and worktree, then start again."
+                        .into(),
+                },
             ))
         },
         outcome => {
@@ -1432,6 +1457,7 @@ fn launch_from_agent(
         )?;
         Ok((source, cwd.to_owned(), live.pane.process.target))
     };
+    let cause = RefCell::new(None);
     let response = super::launch_transaction::launch_with_preflight(
         id,
         LaunchRequest {
@@ -1490,7 +1516,7 @@ fn launch_from_agent(
             Ok(LaunchPreflight {
                 source_pane: Some(source_pane.clone()),
                 placeholder: Some(prepared.command.clone()),
-                prepare: Some(Box::new(move |_| {
+                prepare: Some(keep_cause(&cause, move |_| {
                     if resolve()? != pinned {
                         return Err(AgentSpawnError::from(
                             "Source agent changed during pane reservation",
@@ -1508,7 +1534,7 @@ fn launch_from_agent(
             })
         },
     );
-    launch_reply(response, kind, senders)
+    launch_reply(response, cause.into_inner(), kind, senders)
 }
 
 fn launch_status(
