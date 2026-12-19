@@ -227,12 +227,12 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # The builtin agent-exit driver loads the plugin afresh for each of its 17 integration cases, which
 # drive real git and shell processes. It takes about 33 seconds at moderate load, longer than any
 # other builtin suite, and crossed the 60-second kill in full plugin-host runs on a saturated
-# machine (load 30 to 80 on 32 cores). Each case keeps its own 30-second runner timeout, so a
-# stuck case still fails with its report before this kill.
+# machine (load 30 to 80 on 32 cores). It took 117 seconds in another full run. Each case keeps
+# its own 30-second runner timeout, so several stuck cases still fail with their reports first.
 [[profile.unit.overrides]]
 filter = 'package(=yinz-plugin-host) & test(=testing::steel::tests::scheme_builtin_agent_exit_integration)'
 priority = 50
-slow-timeout = { period = "30s", terminate-after = 4 }
+slow-timeout = { period = "30s", terminate-after = 6 }
 
 # Text/JSON parity checks every target spelling through separate strict compiler workers.
 [[profile.unit.overrides]]
@@ -316,4 +316,6 @@ priority = 50
 steel-native = { max-threads = 1 }
 protocol-large = { max-threads = 3 }
 native-coordinator = { max-threads = 2 }
-real-update-fixtures = { max-threads = 8 }
+# Each fixture writes and syncs up to 1.5 GB. With eight at once on a busy disk, other writes
+# on the filesystem stalled for four seconds and session probes timed out.
+real-update-fixtures = { max-threads = 4 }
