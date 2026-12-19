@@ -670,6 +670,11 @@ pub(in super::super::super) fn entry(name: &CStr) {
     });
 }
 
+/// `nlink_t` is 32 bits on some targets and 64 on others.
+fn link_count(count: impl Into<u64>) -> u64 {
+    count.into()
+}
+
 pub(in super::super) fn dispatch(site: &Site, r: Request<'_>) -> Option<NativeResult> {
     let parent = capture(|c| c.handle(r.fd))?;
     let result = native::dispatch(r);
@@ -694,7 +699,7 @@ pub(in super::super) fn dispatch(site: &Site, r: Request<'_>) -> Option<NativeRe
                     panic!("{site:?}")
                 };
                 assert_eq!(m.object(), held(r.fd).object());
-                Action::Live(parent, *count)
+                Action::Live(parent, link_count(*count))
             },
             Call::ReadLink { name: n, capacity } => {
                 let Ok(Reply::Link(t)) = &result else {
