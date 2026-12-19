@@ -542,6 +542,23 @@ async function liveFetch(context, pathname, method, headers, data) {
   return context.request.fetch(`${ORIGIN}${pathname}`, { method, headers, data, maxRedirects: 0, timeout: 15000 });
 }
 
+const errorCode = (response) => response.json().then((reply) => reply?.error?.code, () => null);
+
+/**
+ * Check the bearer with the real server. Every check takes the session store's lock
+ * and gives up after 2 s, so a write stalled on a busy disk, such as the one that Log
+ * out all makes, answers 503 session_store_unavailable. That says nothing about the
+ * bearer: ask again, within a bound. Any other answer is returned as it is.
+ */
+async function liveSession(context, auth) {
+  const deadline = Date.now() + 10000;
+  for (;;) {
+    const session = await liveFetch(context, '/api/session', 'GET', { ...auth, accept: 'application/json' });
+    if (session.status() !== 503 || Date.now() > deadline || await errorCode(session) !== 'session_store_unavailable') return session;
+    await pause(100);
+  }
+}
+
 async function handle(context, route, fx) {
   const req = route.request();
   const u = new URL(req.url());
@@ -561,9 +578,9 @@ async function handle(context, route, fx) {
       const out = await liveFetch(context, '/api/logout', 'POST', { ...auth, 'content-type': 'application/json', origin: ORIGIN }, '{}');
       if (out.status() !== 204) fx.problems.push(`live revocation returned ${out.status()}`);
     }
-    const session = await liveFetch(context, '/api/session', 'GET', { ...auth, accept: 'application/json' });
+    const session = await liveSession(context, auth);
     if (session.status() !== 200) {
-      if (session.status() !== 401) fx.problems.push(`live session check returned ${session.status()}`);
+      if (session.status() !== 401) fx.problems.push(`live session check for ${entry.path} returned ${session.status()} ${await errorCode(session)}`);
       await route.fulfill({ response: session });
       return;
     }
