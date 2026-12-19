@@ -60,9 +60,10 @@ Subscribe to `NotificationRequested` in the policy. Reply with
 Decisions are `"Pass"`, `"Suppress"`, or a `"Replace"` hash with optional
 `"title"`, `"body"`, and `"delivery"` fields. Omitted fields retain
 the original values. Delivery is `"Toast"`, `"Desktop"`, or `"Both"`.
-Only the assigned policy instance may resolve a request. Each request has a
-one-second deadline including loading; failure, reload, removal, timeout, and
-buffer overflow deliver the original content and record a fallback reason.
+Only the assigned policy instance may resolve a request. The policy has one
+second to decide once it receives a request; a request waits up to 15 seconds
+for a policy that is still loading or busy. Failure, reload, removal, timeout,
+and buffer overflow deliver the original content and record a fallback reason.
 Oversized replacements also fall back. Input and rendering continue while the
 policy works. Outcomes commit in arrival order.
 

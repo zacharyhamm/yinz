@@ -26,7 +26,10 @@ use yinz_types::units::UnixMillis;
 const MAX_PENDING: usize = 256;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ASSEMBLY: usize = 64 * 1024;
+/// The policy's time to decide, from when the host hands it the request.
 const POLICY_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a request waits for the policy to receive it, while the policy loads or is busy.
+const POLICY_DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Resolution reason for Claude's idle reminder, suppressed before policy.
 const CLAUDE_IDLE_REMINDER: &str = "claude_idle_reminder";
 
@@ -847,6 +850,7 @@ impl crate::screen::NotificationController {
             && Instant::now() < pending.deadline
         {
             pending.instance = Some(instance);
+            pending.deadline = Instant::now() + POLICY_TIMEOUT;
         }
     }
     pub(in crate::screen) fn forget_notification_assemblies(&mut self, pane: PaneId) {
@@ -990,7 +994,7 @@ impl NotificationPolicy {
             _completion: completion,
             policy,
             instance: None,
-            deadline: Instant::now() + POLICY_TIMEOUT,
+            deadline: Instant::now() + POLICY_DELIVERY_TIMEOUT,
             decision: None,
             fallback,
         }

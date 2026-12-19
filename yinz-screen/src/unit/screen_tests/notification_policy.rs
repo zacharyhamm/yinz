@@ -392,6 +392,56 @@ fn forged_stale_duplicate_and_expired_replies_cannot_decide_notifications() {
     assert!(!outcome.suppressed);
 }
 
+fn policy_timeout_recorded(screen: &Screen) -> bool {
+    screen.notices.notification_history.len() == 1
+        && screen.notices.notification_history[0]
+            .info
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.fallback_reason.as_deref() == Some("policy_timeout"))
+}
+
+#[test]
+fn a_policy_that_has_not_received_a_request_keeps_it_past_the_decision_budget() {
+    let (mut screen, _held1, _held2, instance) = policy_screen();
+    screen
+        .receive_toast("while loading".into(), None, None, None, None)
+        .unwrap();
+    // A policy still loading has not been handed the request, so one second is not its budget.
+    screen
+        .expire_notification_requests(Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    assert!(screen.notices.notification_history.is_empty());
+    let bound = Instant::now();
+    screen
+        .notices
+        .bind_notification_request(NotificationId::new(0), POLICY, instance);
+    screen
+        .expire_notification_requests(bound + Duration::from_millis(500))
+        .unwrap();
+    assert!(screen.notices.notification_history.is_empty());
+    screen
+        .expire_notification_requests(Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    assert!(policy_timeout_recorded(&screen));
+}
+
+#[test]
+fn a_request_the_policy_never_receives_falls_back_after_the_delivery_bound() {
+    let (mut screen, _held1, _held2, _instance) = policy_screen();
+    screen
+        .receive_toast("never delivered".into(), None, None, None, None)
+        .unwrap();
+    screen
+        .expire_notification_requests(Instant::now() + Duration::from_secs(14))
+        .unwrap();
+    assert!(screen.notices.notification_history.is_empty());
+    screen
+        .expire_notification_requests(Instant::now() + Duration::from_secs(16))
+        .unwrap();
+    assert!(policy_timeout_recorded(&screen));
+}
+
 #[test]
 fn all_delivery_choices_and_policy_origin_bypass_keep_metadata() {
     for delivery in [
