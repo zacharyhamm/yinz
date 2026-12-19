@@ -3052,6 +3052,35 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
         assert_eq!(pixel(&banded, band), blue, "second row at the band's edge");
         assert_eq!(pixel(&banded, band + cell - 1), blue);
         assert_eq!(pixel(&banded, band + cell), background, "third row");
+
+        // A notice starts below the band, where the notch cannot hide its first line.
+        let frame_band = Band {
+            origin: (0, row_y),
+            height: band as u32,
+            row_height: cell as u32,
+        };
+        let notice = crate::render::scene::notice_scene(
+            crate::render::scene::Notice::Text("notice"),
+            &mut cache,
+            (768, 384),
+            frame_band.notice_origin(),
+            crate::render::scene::Margins::default(),
+        );
+        renderer.draw_retained(
+            &retained,
+            cache.atlases(),
+            (768, 384),
+            Frame {
+                origin: (0, band - cell),
+                band: Some(frame_band),
+                notice: Some(&notice),
+                ..Default::default()
+            },
+        );
+        let noticed = read_framebuffer(renderer);
+        assert_eq!(pixel(&noticed, row_y), red, "the band keeps the first row");
+        assert_eq!(pixel(&noticed, band - 1), background, "nothing in the band");
+        assert_eq!(pixel(&noticed, band), [35, 29, 23, 255], "notice's top");
         // The scissor is off again: an ordinary frame matches the first one.
         assert_eq!(
             draw_and_read(renderer, &retained, cache.atlases(), (768, 384)),

@@ -30,7 +30,8 @@ fn notch_detection_reads_the_first_display_controller_and_model() {
     )
     .unwrap();
 
-    let detected = DetectedNotch::detect_in(base);
+    // A driver without the parameter says nothing about the notch area.
+    let detected = DetectedNotch::detect_in(base, &base.join("show_notch"));
     assert_eq!(
         detected,
         DetectedNotch {
@@ -39,20 +40,33 @@ fn notch_detection_reads_the_first_display_controller_and_model() {
         }
     );
     assert_eq!(
-        detected.geometry(&TerminalConfig::default(), 1.5),
+        detected.geometry(&TerminalConfig::default(), 1.5, 1.0),
         Some(NotchGeometry {
             width: 330,
             height: 64
         })
     );
+
+    // The device tree keeps the height even when the driver crops the notch off the display.
+    let show_notch = base.join("show_notch");
+    std::fs::write(&show_notch, "Y\n").unwrap();
+    assert_eq!(DetectedNotch::detect_in(base, &show_notch), detected);
+    std::fs::write(&show_notch, "N\n").unwrap();
+    let cropped = DetectedNotch::detect_in(base, &show_notch);
+    assert_eq!(cropped.height, None);
+    assert_eq!(cropped.geometry(&TerminalConfig::default(), 1.5, 1.0), None);
 }
 
 #[test]
 fn notch_detection_without_a_device_tree_finds_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let detected = DetectedNotch::detect_in(dir.path());
+    let show_notch = dir.path().join("show_notch");
+    let detected = DetectedNotch::detect_in(dir.path(), &show_notch);
     assert_eq!(detected, DetectedNotch::default());
-    assert_eq!(detected.geometry(&TerminalConfig::default(), 2.0), None);
+    assert_eq!(
+        detected.geometry(&TerminalConfig::default(), 2.0, 1.0),
+        None
+    );
     // A zero height is no notch.
     std::fs::create_dir_all(dir.path().join("soc/dcp@0")).unwrap();
     std::fs::write(
@@ -60,7 +74,10 @@ fn notch_detection_without_a_device_tree_finds_nothing() {
         0u32.to_be_bytes(),
     )
     .unwrap();
-    assert_eq!(DetectedNotch::detect_in(dir.path()).height, None);
+    assert_eq!(
+        DetectedNotch::detect_in(dir.path(), &show_notch).height,
+        None
+    );
 }
 
 #[test]
@@ -70,13 +87,16 @@ fn notch_settings_override_detection_in_logical_pixels() {
         model: Some("Unknown laptop".to_owned()),
     };
     // An unknown model has no width until the setting gives one.
-    assert_eq!(detected.geometry(&TerminalConfig::default(), 1.5), None);
+    assert_eq!(
+        detected.geometry(&TerminalConfig::default(), 1.5, 1.0),
+        None
+    );
     let settings = TerminalConfig {
         notch_width: Some(200.0),
         ..TerminalConfig::default()
     };
     assert_eq!(
-        detected.geometry(&settings, 1.5),
+        detected.geometry(&settings, 1.5, 1.0),
         Some(NotchGeometry {
             width: 300,
             height: 64
@@ -88,7 +108,7 @@ fn notch_settings_override_detection_in_logical_pixels() {
         ..TerminalConfig::default()
     };
     assert_eq!(
-        detected.geometry(&settings, 2.0),
+        detected.geometry(&settings, 2.0, 1.0),
         Some(NotchGeometry {
             width: 400,
             height: 60
@@ -98,7 +118,44 @@ fn notch_settings_override_detection_in_logical_pixels() {
         notch_width: Some(0.0),
         ..TerminalConfig::default()
     };
-    assert_eq!(detected.geometry(&settings, 2.0), None);
+    assert_eq!(detected.geometry(&settings, 2.0, 1.0), None);
+}
+
+/// A 2560-wide panel at 1.5 shown through a surface drawn at 2 is 3414 window pixels wide:
+/// detected panel pixels grow with it, while logical settings already follow the scale.
+#[test]
+fn detected_notch_follows_a_surface_the_compositor_shrinks() {
+    let detected = DetectedNotch {
+        height: Some(64),
+        model: Some("Apple MacBook Air (13-inch, M2, 2022)".to_owned()),
+    };
+    let ratio = 3414.0 / 2560.0;
+    assert_eq!(
+        detected.geometry(&TerminalConfig::default(), 2.0, ratio),
+        Some(NotchGeometry {
+            width: 440,
+            height: 85
+        })
+    );
+    let settings = TerminalConfig {
+        notch_width: Some(220.0),
+        ..TerminalConfig::default()
+    };
+    assert_eq!(
+        detected.geometry(&settings, 2.0, ratio),
+        Some(NotchGeometry {
+            width: 440,
+            height: 85
+        })
+    );
+    // A window a pixel short of the panel keeps the measured size.
+    assert_eq!(
+        detected.geometry(&TerminalConfig::default(), 1.5, 2559.0 / 2560.0),
+        Some(NotchGeometry {
+            width: 330,
+            height: 64
+        })
+    );
 }
 
 #[test]

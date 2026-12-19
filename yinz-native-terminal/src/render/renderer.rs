@@ -43,6 +43,13 @@ pub struct Band {
     pub row_height: u32,
 }
 
+impl Band {
+    /// Where a notice starts: at the band's bottom edge, so the notch hides none of it.
+    pub fn notice_origin(self) -> (i32, i32) {
+        (self.origin.0, self.height as i32)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Frame<'a> {
     pub origin: (i32, i32),
@@ -319,7 +326,8 @@ impl Renderer {
                 self.fade_everything(opacity, viewport);
             }
             if let Some(notice) = frame.notice {
-                self.draw_overlay(notice, &atlases, viewport, origin);
+                let (x, y) = frame.band.map_or(frame.origin, Band::notice_origin);
+                self.draw_overlay(notice, &atlases, viewport, (x as f32, y as f32));
             }
             self.gl.bind_vertex_array(None);
         }

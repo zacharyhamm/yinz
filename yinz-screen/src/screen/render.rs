@@ -298,6 +298,11 @@ impl Screen {
                 self.permissions
                     .presentation_changed(client, presentation.offset());
             }
+            if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
+                tab.sync_top_cutouts(client, presentation.offset())
+                    .context(err_context)
+                    .non_fatal();
+            }
         }
         let surface = self.surface_size();
         if trace_attach {

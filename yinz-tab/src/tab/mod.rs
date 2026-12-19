@@ -460,6 +460,11 @@ pub struct Tab {
     /// Each connected client's mode. Only the tab writes it; the pane collections read it when
     /// the tab passes it to their `render`.
     mode_info: HashMap<ClientId, ModeInfo>,
+    /// Where this tab starts in each client's terminal, as of that client's last frame: a tab
+    /// smaller than the terminal is centred in it.
+    client_offsets: HashMap<ClientId, (usize, usize)>,
+    /// The cutout each plugin pane was last told about, for the panes that have one.
+    sent_top_cutouts: HashMap<(ClientId, PluginId), yinz_types::data::CutoutColumns>,
     default_mode_info: ModeInfo,
     style: Style,
     /// Only the tab adds and removes clients; the pane collections hold read-only views.
@@ -733,6 +738,8 @@ impl Tab {
             client_repaints: HashMap::new(),
             style,
             mode_info,
+            client_offsets: HashMap::new(),
+            sent_top_cutouts: HashMap::new(),
             default_mode_info,
             pane_frame_style,
             auto_layout,
@@ -896,6 +903,7 @@ impl Tab {
         // this updates only this tab's plugins with the client's input mode
         let mode_infos = &self.mode_info;
         let mut plugin_updates = vec![];
+        let mut sent_top_cutouts = vec![];
         let currently_marking_pane_group = self.currently_marking_pane_group.borrow();
         let tab_plugin_ids = self.get_plugin_ids_including_suppressed();
         for client_id in &self.connected_clients.to_vec() {
@@ -912,6 +920,9 @@ impl Tab {
             for plugin_id in &tab_plugin_ids {
                 let mut mode_info = mode_info.clone();
                 mode_info.top_cutout = self.plugin_top_cutout(*plugin_id, *client_id);
+                if let Some(cutout) = mode_info.top_cutout {
+                    sent_top_cutouts.push(((*client_id, *plugin_id), cutout));
+                }
                 plugin_updates.push((
                     Some(*plugin_id),
                     Some(*client_id),
@@ -924,6 +935,10 @@ impl Tab {
                 .send_to_plugin(PluginInstruction::Update(plugin_updates))
                 .with_context(|| "failed to update plugins with mode info".to_string())?;
         }
+        // A client elsewhere was told nothing, so what its plugins here last heard still stands.
+        self.sent_top_cutouts
+            .retain(|(client_id, _), _| !self.connected_clients.contains(client_id));
+        self.sent_top_cutouts.extend(sent_top_cutouts);
         Ok(())
     }
     fn resolve_hint_text(&self, client_id: ClientId) -> BTreeMap<usize, StyledText> {
@@ -1403,9 +1418,10 @@ impl Tab {
 
     /// The part of `client_id`'s top-row cutout that falls in plugin `plugin_id`'s
     /// first row, in the pane's own columns. A client's `ModeInfo` here holds its
-    /// cutout in screen columns; only a pane whose content starts on the screen's
-    /// top row overlaps it. Every `ModeUpdate` a plugin pane receives carries
-    /// this value instead of the screen-wide one.
+    /// cutout in its terminal's columns, where this tab may be centred; only a pane
+    /// whose content starts on the terminal's top row overlaps it. Every
+    /// `ModeUpdate` a plugin pane receives carries this value instead of the
+    /// terminal-wide one.
     pub fn plugin_top_cutout(
         &self,
         plugin_id: PluginId,
@@ -1413,10 +1429,55 @@ impl Tab {
     ) -> Option<yinz_types::data::CutoutColumns> {
         let cutout = self.mode_info.get(&client_id)?.top_cutout?;
         let pane = self.get_pane_with_id(PaneId::Plugin(plugin_id))?;
-        if pane.get_content_y() != 0 {
+        let (dx, dy) = self
+            .client_offsets
+            .get(&client_id)
+            .copied()
+            .unwrap_or_default();
+        if dy + pane.get_content_y() != 0 {
             return None;
         }
-        cutout.within(pane.get_content_x(), pane.get_content_columns())
+        cutout.within(dx + pane.get_content_x(), pane.get_content_columns())
+    }
+
+    /// Records where this tab starts in `client_id`'s terminal and, when that or a layout
+    /// change moved what the client's cutout covers of a plugin pane, tells the plugins.
+    /// Called for every frame: no `ModeUpdate` follows a resize on its own.
+    pub fn sync_top_cutouts(&mut self, client_id: ClientId, offset: (usize, usize)) -> Result<()> {
+        // `update_input_modes` tells only connected clients' plugins, so a client that is not one
+        // would look unsynced on every frame.
+        if !self.connected_clients.contains(&client_id) {
+            return Ok(());
+        }
+        self.client_offsets.insert(client_id, offset);
+        let has_cutout = self
+            .mode_info
+            .get(&client_id)
+            .is_some_and(|mode_info| mode_info.top_cutout.is_some());
+        let sent = self
+            .sent_top_cutouts
+            .keys()
+            .filter(|(client, _)| *client == client_id)
+            .count();
+        if !has_cutout && sent == 0 {
+            return Ok(());
+        }
+        let current: Vec<_> = self
+            .get_plugin_ids_including_suppressed()
+            .into_iter()
+            .filter_map(|plugin_id| {
+                Some((plugin_id, self.plugin_top_cutout(plugin_id, client_id)?))
+            })
+            .collect();
+        if current.len() == sent
+            && current.iter().all(|(plugin_id, cutout)| {
+                self.sent_top_cutouts.get(&(client_id, *plugin_id)) == Some(cutout)
+            })
+        {
+            return Ok(());
+        }
+        self.update_input_modes()
+            .context("failed to tell plugins their top row cutout moved")
     }
 
     pub fn add_multiple_clients(
@@ -1449,6 +1510,9 @@ impl Tab {
         // The entry goes, as `drain_single_client` does: `add_client` supplies a fresh
         // `ModeInfo` on reattach, and one left behind per detach lived as long as the tab.
         self.mode_info.remove(&client_id);
+        self.client_offsets.remove(&client_id);
+        self.sent_top_cutouts
+            .retain(|(client, _), _| *client != client_id);
         self.connected_clients.remove(&client_id);
         self.client_repaints.remove(&client_id);
         self.mouse_help_text_visible.remove(&client_id);

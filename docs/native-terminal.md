@@ -263,7 +263,8 @@ and `padding_top` gives way to it. Leaving fullscreen restores the normal layout
 notch mode never receive the cutout; their tab bar draws under the notch.
 
 On Asahi Linux, boot with `appledrm.show_notch=1` so the panel includes the notch
-area. The notch height comes from the display controller's device-tree node
+area. Without it the display stops below the notch, and notch mode does nothing
+unless `notch_height` is set. The notch height comes from the display controller's device-tree node
 (`apple,notch-height`). The width is not recorded there, so Yinz uses a measured
 value for known models (currently the 13-inch MacBook Air M2).
 `notch_width` and `notch_height` override either dimension in logical pixels

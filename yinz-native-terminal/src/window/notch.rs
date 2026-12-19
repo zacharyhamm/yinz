@@ -11,7 +11,7 @@
 use std::path::Path;
 use yinz_types::input::native_terminal::TerminalConfig;
 
-/// The notch in physical pixels, centred horizontally at the top of its panel.
+/// The notch in the window's physical pixels, centred horizontally at the top of its panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NotchGeometry {
     pub width: u32,
@@ -21,7 +21,8 @@ pub(crate) struct NotchGeometry {
 /// What the device tree says about the built-in panel's notch, before settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DetectedNotch {
-    /// `apple,notch-height` in physical pixels.
+    /// `apple,notch-height` in physical pixels, unless the driver keeps the notch area off
+    /// the display.
     pub height: Option<u32>,
     /// The machine's model string, used to look up the notch width.
     pub model: Option<String>,
@@ -31,21 +32,29 @@ pub(crate) struct DetectedNotch {
 const KNOWN_WIDTHS: &[(&str, u32)] = &[("Apple MacBook Air (13-inch, M2, 2022)", 330)];
 
 impl DetectedNotch {
-    /// Reads the notch from the running system's device tree.
+    /// Reads the notch from the running system's device tree and display driver.
     pub(crate) fn detect() -> Self {
-        Self::detect_in(Path::new("/sys/firmware/devicetree/base"))
+        Self::detect_in(
+            Path::new("/sys/firmware/devicetree/base"),
+            Path::new("/sys/module/appledrm/parameters/show_notch"),
+        )
     }
 
     /// Reads the notch from a device tree rooted at `base`: the model string and
     /// the first display controller (`soc/dcp*`) with an `apple,notch-height`.
-    pub(crate) fn detect_in(base: &Path) -> Self {
+    /// The device tree records that height whether or not the display shows the
+    /// notch area: `show_notch` is the driver parameter that says, `N` by default.
+    pub(crate) fn detect_in(base: &Path, show_notch: &Path) -> Self {
         let model = std::fs::read(base.join("model")).ok().map(|bytes| {
             String::from_utf8_lossy(&bytes)
                 .trim_end_matches('\0')
                 .trim()
                 .to_owned()
         });
-        let height = std::fs::read_dir(base.join("soc"))
+        let cropped = std::fs::read_to_string(show_notch).is_ok_and(|shown| shown.trim() == "N");
+        let height = (!cropped)
+            .then(|| std::fs::read_dir(base.join("soc")).ok())
+            .flatten()
             .into_iter()
             .flatten()
             .flatten()
@@ -57,17 +66,27 @@ impl DetectedNotch {
     }
 
     /// The notch for `settings` at `scale`. Logical `notch_width` and
-    /// `notch_height` settings win over the device tree and the width table.
+    /// `notch_height` settings win over the device tree and the width table, whose
+    /// panel pixels `pixel_ratio` window pixels each cover.
     /// `None` when either dimension is unknown or zero.
-    pub(crate) fn geometry(&self, settings: &TerminalConfig, scale: f64) -> Option<NotchGeometry> {
+    pub(crate) fn geometry(
+        &self,
+        settings: &TerminalConfig,
+        scale: f64,
+        pixel_ratio: f64,
+    ) -> Option<NotchGeometry> {
         let physical = |logical: f32| (f64::from(logical) * scale).round().max(0.0) as u32;
-        let height = settings.notch_height.map(physical).or(self.height)?;
+        let measured = |panel: u32| (f64::from(panel) * pixel_ratio).round() as u32;
+        let height = settings
+            .notch_height
+            .map(physical)
+            .or(self.height.map(measured))?;
         let width = settings.notch_width.map(physical).or_else(|| {
             let model = self.model.as_deref()?;
             KNOWN_WIDTHS
                 .iter()
                 .find(|(known, _)| *known == model)
-                .map(|(_, width)| *width)
+                .map(|(_, width)| measured(*width))
         })?;
         (width > 0 && height > 0).then_some(NotchGeometry { width, height })
     }

@@ -2485,6 +2485,82 @@ fn plugins_receive_the_top_row_cutout_in_their_own_columns() {
     assert!(!screen.core.mode_info.contains_key(&departed));
 }
 
+/// Only a `ModeUpdate` carries the cutout, so a frame that moved a pane under it sends one: a
+/// smaller viewer centres the tab in the client's terminal, and its departure grows the panes.
+#[test]
+fn plugins_hear_a_top_row_cutout_again_when_the_tab_moves_under_it() {
+    use yinz_types::data::CutoutColumns;
+    let full = Size {
+        cols: 100,
+        rows: 20,
+    };
+    let (mut screen, capture) = create_new_screen_with_theme_capture(full);
+    let _server = screen_wired_to_server(&mut screen);
+    new_tab(&mut screen, 1, TabId::new(0));
+    let plugins = [77, 78, 79].map(crate::PluginId::new);
+    for plugin in plugins {
+        add_pane_to_tab(&mut screen, TabId::new(0), PaneId::Plugin(plugin), false);
+    }
+    let other = ClientId::new(2);
+    screen.add_client(other).expect("TEST");
+    let cutout = CutoutColumns { start: 60, end: 95 };
+    let expected = |screen: &Screen, dx: usize| -> BTreeMap<_, _> {
+        let tab = screen.get_active_tab(CLIENT_1).expect("TEST");
+        plugins
+            .iter()
+            .map(|plugin| {
+                let pane = tab.get_pane_with_id(PaneId::Plugin(*plugin)).expect("TEST");
+                let own = (pane.get_content_y() == 0)
+                    .then(|| cutout.within(dx + pane.get_content_x(), pane.get_content_columns()))
+                    .flatten();
+                (*plugin, own)
+            })
+            .collect()
+    };
+    let received = |capture: &ThemeCapture| -> BTreeMap<_, _> {
+        capture
+            .drain_plugin_updates()
+            .into_iter()
+            .filter_map(|(plugin, client, event)| match (plugin, client, event) {
+                (Some(plugin), Some(CLIENT_1), Event::ModeUpdate(mode_info)) => {
+                    Some((plugin, mode_info.top_cutout))
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let nothing: BTreeMap<_, _> = plugins.iter().map(|plugin| (*plugin, None)).collect();
+
+    // The other viewer's 80 columns sit 10 columns into this client's terminal.
+    screen
+        .set_client_size(other, Size { cols: 80, rows: 20 })
+        .expect("TEST");
+    screen.render_to_clients().expect("TEST");
+    screen
+        .update_top_row_cutout(CLIENT_1, Some(cutout))
+        .expect("TEST");
+    let centred = expected(&screen, 10);
+    assert_ne!(centred, nothing, "a plugin must sit under the cutout");
+    assert_eq!(received(&capture), centred);
+    // A frame that moves nothing sends nothing.
+    screen.render_to_clients().expect("TEST");
+    assert!(received(&capture).is_empty());
+
+    // A shorter viewer leaves a blank row at the top of this client's terminal.
+    screen
+        .set_client_size(other, Size { cols: 80, rows: 16 })
+        .expect("TEST");
+    screen.render_to_clients().expect("TEST");
+    assert_eq!(received(&capture), nothing);
+
+    // Alone again, this client's panes fill its terminal.
+    screen.remove_client(other).expect("TEST");
+    screen.render_to_clients().expect("TEST");
+    let alone = expected(&screen, 0);
+    assert_ne!(alone, centred);
+    assert_eq!(received(&capture), alone);
+}
+
 #[test]
 fn cutout_columns_translate_into_a_pane_or_miss_it() {
     use yinz_types::data::CutoutColumns;

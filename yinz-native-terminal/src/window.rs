@@ -14,7 +14,7 @@ use crate::platform::Platform;
 use crate::render::atlas::GlyphCache;
 use crate::render::cursor_trail::{CursorTrail, TrailMesh};
 use crate::render::pacing::{Decision, Pacer};
-use crate::render::renderer::{Frame, Renderer};
+use crate::render::renderer::{Band, Frame, Renderer};
 use crate::render::retained::{blink_active, blink_damage, RetainedScene};
 use crate::render::scene::{
     notice_scene, BlinkPhase, CursorOptions, Margins, Notice, NoticeScroll, RecoveryNotice,
@@ -229,6 +229,8 @@ struct App {
     scale: f64,
     /// The built-in panel's notch as the device tree describes it, read once.
     detected_notch: notch::DetectedNotch,
+    /// The band the last published geometry was laid out with.
+    published_band: Option<notch::NotchBand>,
     zoom: f32,
     startup_mode: StartupMode,
     opening: Option<OpeningGeometry>,
@@ -2259,6 +2261,7 @@ impl App {
             drawn_recovery: None,
             scale: 1.0,
             detected_notch: notch::DetectedNotch::detect(),
+            published_band: None,
             zoom: 1.0,
             startup_mode,
             opening: None,
@@ -3157,8 +3160,19 @@ impl App {
         self.publish_geometry(geometry)
     }
 
+    /// Lays the window out again when the panel under it changed which band applies. A
+    /// Wayland window learns its output only after its first frame, and moving a fullscreen
+    /// window between outputs of one size and scale sends no resize.
+    fn follow_notch_band(&mut self) -> Result<()> {
+        if self.notch_band() == self.published_band {
+            return Ok(());
+        }
+        self.refresh_geometry()
+    }
+
     fn publish_geometry(&mut self, geometry: Geometry) -> Result<()> {
         self.last_measured_geometry = Some(geometry);
+        self.published_band = self.notch_band();
         // Before its baseline is acknowledged, a reopened window reports each resize.
         self.reopen_remeasure(geometry)?;
         self.state
@@ -3244,7 +3258,12 @@ impl App {
         {
             return None;
         }
-        let notch = self.detected_notch.geometry(&self.settings, self.scale)?;
+        // Without fractional scaling, a Wayland compositor has the window draw at the next
+        // whole scale and shrinks it onto the panel.
+        let pixel_ratio = f64::from(size.width) / f64::from(monitor.width.max(1));
+        let notch = self
+            .detected_notch
+            .geometry(&self.settings, self.scale, pixel_ratio)?;
         Some(notch::NotchBand {
             notch,
             window_width: size.width,
@@ -4189,7 +4208,7 @@ impl App {
             origin,
         );
         let notice = if splash.is_none() {
-            self.switch_overlay(size, origin)
+            self.switch_overlay(size, band.map_or(origin, Band::notice_origin))
         } else {
             None
         };
@@ -5183,6 +5202,10 @@ impl ApplicationHandler<u64> for App {
             return;
         }
         if let Err(error) = self.settle_opening(now) {
+            self.fail(error, event_loop);
+            return;
+        }
+        if let Err(error) = self.follow_notch_band() {
             self.fail(error, event_loop);
             return;
         }
