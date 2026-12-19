@@ -944,11 +944,12 @@ See `HookPayload` and `AgentInfo` in [the protocol reference](PLUGIN_PROTOCOL.md
 for the full types. The `context_menu` and `notification` points deliver
 `ContextMenuRequested` and `NotificationRequested` instead of `Hook`.
 
-Receiving hooks needs no permission, but host commands in the handler do. This
-example requests `ChangeApplicationState` for `Notify`, so Yinz asks the user the
-first time it runs. It subscribes before the answer arrives: a handler registered
-only after approval misses the firing that loaded the plugin. After a denial,
-notifications stay off until the plugin is reloaded and the user allows them.
+Receiving hooks needs no permission, but many host commands in the handler do.
+This example requests `ChangeApplicationState` for `Notify`, so Yinz asks the user
+when the plugin loads, unless they have already allowed it. It subscribes before
+the answer arrives: a handler registered only after approval misses the firing
+that loaded the plugin. After a denial, notifications stay off until the plugin
+is reloaded and the user allows them.
 
 ```scheme
 ;; Bind with: hooks { agent_waiting "file:/path/to/agent-waiting.scm"; }
