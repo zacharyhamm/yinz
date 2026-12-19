@@ -155,6 +155,7 @@
     (test-event (hash "TabUpdate" (map (lambda (i) (t-tab (hash "position" i "name" (list-ref names i) "active" (= i 0)))) (range 0 5))))
     (test-event (hash "HintText" (hash "4" (hash "text" "HINT" "indices" '()))))
     (define plain (test-render 1 100))
+    (define narrow (test-render 1 10))
     (assert-equal (trim (substring plain 95 99)) "HINT")
     (test-event (hash "ModeUpdate" (cutout 30 50)))
     (define row (test-render 1 100))
@@ -185,6 +186,10 @@
         (test-event (hash "ModeUpdate" (cutout (car span) (cadr span))))
         (for-each (lambda (width) (test-render 1 width)) '(1 10 25 40 100)))
       '((0 20) (90 140) (5 6)))
+    ;; A row that cannot fit beside the cutout is laid out without it, not left wider
+    ;; than the bar for the pane to wrap.
+    (test-event (hash "ModeUpdate" (cutout 0 20)))
+    (assert-equal (test-render 1 10) narrow)
     ;; A status that cannot fit right of a cutout near the end stays left of it.
     (test-event (hash "ModeUpdate" (cutout 90 140)))
     (define near-end (test-render 1 100))

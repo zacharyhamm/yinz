@@ -326,12 +326,16 @@
       (if (not laid) #f
         (let* ((flowed (flow-around laid (car cutout) (cadr cutout)))
             (over (- (parts-width flowed) cols)))
-          (if (and (> over 0) (< tries 4) (> budget 0))
-            (loop (max 0 (- budget over)) (+ tries 1))
-            (let ((widened (widen-pad flowed (- cols (parts-width flowed)))))
-              (if (covers-cutout? widened (car cutout) (cadr cutout))
-                (widen-pad flowed (- (car cutout) (parts-width flowed)))
-                widened))))))))
+          (cond
+            ((and (> over 0) (< tries 4) (> budget 0)) (loop (max 0 (- budget over)) (+ tries 1)))
+            ;; Still wider than the row: the pane would wrap it and show only its tail, so
+            ;; lay the row out as if there were no cutout.
+            ((> over 0) (layout cols))
+            (else
+              (let ((widened (widen-pad flowed (- cols (parts-width flowed)))))
+                (if (covers-cutout? widened (car cutout) (cadr cutout))
+                  (widen-pad flowed (- (car cutout) (parts-width flowed)))
+                  widened)))))))))
 
 ;; The most columns a tab title may use.
 (define tab-title-ceiling 45)
