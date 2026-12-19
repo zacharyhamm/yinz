@@ -323,7 +323,7 @@ fn models_status_rows_and_server_metadata_without_merging_equal_display_names() 
     assert_eq!(page.len(), 2);
     assert_eq!(page[0].label, page[1].label);
     assert_ne!(page[0].id, page[1].id);
-    let running = test.page("clients 2", obs());
+    let running = test.page("current session", obs());
     assert_eq!(running.len(), 1);
     assert!(running[0]
         .description
@@ -333,9 +333,10 @@ fn models_status_rows_and_server_metadata_without_merging_equal_display_names() 
         test.resolve(&running[0], obs()),
         Ok(Intent::AlreadyAttached)
     );
-    let saved = test.page("created 7s", obs());
+    let saved = test.page("saved", obs());
     assert_eq!(saved.len(), 1);
     assert!(saved[0].label.ends_with("old"));
+    assert!(saved[0].description.contains("Created 7s ago"));
     assert_eq!(test.page("nolivesessions", obs()).len(), 1);
     let loading_id = test.page("Loading", obs())[0].id.clone();
     for message in ["Loading", "Discovery failed"] {
@@ -362,6 +363,75 @@ fn models_status_rows_and_server_metadata_without_merging_equal_display_names() 
         test.page("finished", observation(&snapshot, Some(&inventory)))
             .len(),
         1
+    );
+}
+
+#[test]
+fn a_search_for_a_name_does_not_match_the_counts_and_ages_of_other_rows() {
+    let names = ["alpha", "beta", "test", "work"];
+    let age = Duration::from_secs(8);
+    let live = names.map(|name| {
+        let mut state = session(name, name == "work");
+        state.connected_clients = 1;
+        state.creation_time = age;
+        state.tabs = vec![tab(0, 0, "logs"), tab(1, 1, "panes")];
+        state
+    });
+    let running = SessionListSnapshot {
+        live_sessions: live.into(),
+        ..Default::default()
+    };
+    let saved = SessionListSnapshot {
+        resurrectable_sessions: names.map(|name| (SessionName::new(name), age)).into(),
+        ..Default::default()
+    };
+    for (kind, snapshot, is_saved, current_server_only) in [
+        (Kind::Sessions, &running, false, false),
+        (Kind::Sessions, &running, false, true),
+        (Kind::Sessions, &saved, true, false),
+        (Kind::Sessions, &saved, true, true),
+        (Kind::Saved, &saved, true, false),
+    ] {
+        let status = if is_saved { "Saved" } else { "Running" };
+        let inventory = Inventory {
+            current_machine: Destination::Local,
+            current_server_only,
+            entries: names
+                .map(|name| Entry {
+                    current: !is_saved && name == "work",
+                    saved: is_saved,
+                    ..entry(Destination::CurrentServer, Some(name), status)
+                })
+                .into(),
+        };
+        let obs = || observation(snapshot, kind.uses_inventory().then_some(&inventory));
+        let mut test = PickerTest::new(kind);
+        let all = test.page("", obs());
+        assert_eq!(all.len(), names.len());
+        assert!(all
+            .iter()
+            .all(|row| row.description.contains("Created 8s ago")));
+        for name in ["beta", "test"] {
+            let found = test.page(name, obs());
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            let expected = if current_server_only {
+                switch(name)
+            } else {
+                candidate(Destination::CurrentServer, name, is_saved)
+            };
+            assert_eq!(test.resolve(&found[0], obs()), Ok(expected));
+        }
+        assert_eq!(test.page(status, obs()).len(), names.len());
+        assert!(test.page("created 8s", obs()).is_empty());
+    }
+
+    let mut tabs = PickerTest::new(Kind::Tabs);
+    let found = tabs.page("work panes", observation(&running, None));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].description, "Panes\\: 0");
+    assert_eq!(
+        tabs.resolve(&found[0], observation(&running, None)),
+        Ok(Intent::FocusTab(TabId::new(1)))
     );
 }
 
@@ -1630,6 +1700,9 @@ fn a_machine_that_has_not_answered_keeps_its_sessions_until_it_does() {
         assert_eq!(kept.description, "Running · Not confirmed");
         let found = test.page("running", observation(&snapshot, Some(&reply)));
         assert_eq!(found[0].id, held.id);
+        // The reason why the machine did not answer is searched, but not "Not confirmed".
+        let core = test.page("core", observation(&snapshot, Some(&reply)));
+        assert!(core.iter().all(|row| row.status), "{core:?}");
         let answered = test.resolve(kept, observation(&snapshot, Some(&reply)));
         assert_eq!(answered, answer);
     }

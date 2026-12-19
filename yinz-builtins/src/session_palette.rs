@@ -38,6 +38,7 @@ const STILL_LOADING: &str = "Still checking this machine. Try again in a moment.
 const STALE_TAB: &str = "Tab no longer exists";
 const UNCONFIRMED: &str =
     "Use Switch session instead. This session runs an older Yinz that cannot confirm a tab or pane.";
+const SAVED: &str = "Saved";
 const AMBIGUOUS_TAB: &str = "This tab cannot be identified uniquely";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,10 +453,11 @@ impl Pickers {
                 query_lower.is_empty()
                     || subsequence(&query_lower, &format!("{label} {summary}").to_lowercase())
             };
-            if matches_query(&full_label, &description)
+            let searched = row.search.unwrap_or(&description);
+            if matches_query(&full_label, searched)
                 || pane_search.is_some_and(|summary| matches_query(&full_label, &summary))
-                || (display_label != full_label && matches_query(display_label, &description))
-                || matches_query(&label, &clip_line(&description, "", TEXT_BYTES))
+                || (display_label != full_label && matches_query(display_label, searched))
+                || matches_query(&label, &clip_line(searched, "", TEXT_BYTES))
             {
                 matches.push((format!("row:{id}"), label, description, status, row.target));
             }
@@ -733,6 +735,9 @@ struct Row {
     label: String,
     tab_number: Option<usize>,
     description: String,
+    /// What a query matches in addition to the label, if that is not the whole description.
+    /// Counts and ages are only shown: their words contain the letters of many names in order.
+    search: Option<&'static str>,
     pane_status: Option<(usize, String)>,
     target: Target,
 }
@@ -781,7 +786,7 @@ fn saved_age(snapshot: &SessionListSnapshot, name: &str) -> Option<u64> {
 }
 
 fn saved_summary(age: u64) -> String {
-    format!("Saved · Created {age}s ago")
+    format!("{SAVED} · Created {age}s ago")
 }
 
 fn saved_rows(snapshot: &SessionListSnapshot) -> Vec<Row> {
@@ -795,6 +800,7 @@ fn saved_rows(snapshot: &SessionListSnapshot) -> Vec<Row> {
             label: name.as_str().into(),
             tab_number: None,
             description: saved_summary(age.as_secs()),
+            search: Some(SAVED),
             pane_status: None,
             target: Target::Saved(SwitchTarget {
                 destination: Destination::CurrentServer,
@@ -850,6 +856,7 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                     label: host.into(),
                     tab_number: None,
                     description: entry.status.clone(),
+                    search: None,
                     pane_status: None,
                     target: Target::Status(entry.status.clone()),
                 });
@@ -875,6 +882,11 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                 label: format!("{host}{HOST_SEPARATOR}{name}"),
                 tab_number: None,
                 description,
+                search: Some(match (entry.saved, entry.current) {
+                    (true, _) => SAVED,
+                    (false, true) => "Running Current session",
+                    (false, false) => "Running",
+                }),
                 pane_status: None,
                 target: Target::Named {
                     target: SwitchTarget {
@@ -953,6 +965,7 @@ fn local_rows(
                 label,
                 tab_number: pane.is_none().then_some(tab_number),
                 description,
+                search: pane.is_none().then_some(""),
                 pane_status,
                 target: if ambiguous && pane.is_none() {
                     Target::Status(AMBIGUOUS_TAB.into())
