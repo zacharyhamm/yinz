@@ -10281,7 +10281,8 @@ async function rejectedStart(open, width) {
 }
 
 // The rejection arrives after the user left the page whose form asked for it. The
-// toast names the action, and the next Start form offers the attempted fields once.
+// toast names the action, and the next Start form offers the attempted fields once,
+// with the reason until the user edits or submits it.
 // A failure that may have started an agent offers only Check launch.
 async function rejectedStartAfterLeaving(open) {
   const { page, fx } = await open({ viewport: { width: 390, height: 800 } });
@@ -10303,6 +10304,13 @@ async function rejectedStartAfterLeaving(open) {
     await fx.held.shift().fulfill(reply);
   };
   const rejection = { status: 409, json: { error: { code: 'launch_rejected', message: LAUNCH_REJECTED } } };
+  const kept = 'No agent was started, but worktree review was kept: choose it under Worktree to use it.';
+  const keptRejection = { status: 409, json: { error: { code: 'launch_rejected', message: kept } } };
+  const reasons = async () => (await form.locator('[role=alert]').allTextContents()).join('|');
+  const reason = async (text, where) => {
+    const shown = await reasons();
+    check(shown === text, `${where}: the form showed ${JSON.stringify(shown)}`);
+  };
   const back = async () => {
     await page.goBack();
     await page.locator('#start-agent').waitFor();
@@ -10318,6 +10326,7 @@ async function rejectedStartAfterLeaving(open) {
   const checkLaunch = form.getByRole('button', { name: 'Check launch' });
   check(await checkLaunch.isVisible() && await form.getByLabel('Provider').count() === 0 && launchPosts(fx) === 1,
     'an unconfirmed launch offered its fields again');
+  await reason('', 'an unconfirmed launch');
   const saved = JSON.parse(await savedPendingLaunch(page)).body;
 
   // Its recheck is rejected, also after leaving.
@@ -10328,17 +10337,48 @@ async function rejectedStartAfterLeaving(open) {
   await reopen();
   await attemptedFields(form, 'reopened Start');
   check(launchPosts(fx) === 2, 'reopening Start sent a launch');
+  await reason(`Start agent did not start. ${LAUNCH_REJECTED}`, 'reopened Start');
+  await form.getByLabel('Branch name').fill('edited-branch');
+  await reason('', 'an edited branch');
+  check(await form.getByLabel('Branch name').inputValue() === 'edited-branch', 'clearing the reason undid the edit');
 
   // The fields are offered once; a later form starts empty, as after Cancel.
   await form.getByRole('button', { name: 'Cancel' }).click();
   await reopen();
   check(await form.getByLabel('Provider').inputValue() === '' && await form.getByLabel('Project').inputValue() === '', 'a later Start form kept old fields');
+  await reason('', 'a later Start form');
+
+  // The reason says which worktree was left behind. Choosing it ends the reason.
   await fillNewBranch(form);
-  await leaveDuring('Start agent', rejection);
-  await textUntil(page, '#toast', 'Start agent did not start.', 'second rejection after leaving');
+  await leaveDuring('Start agent', keptRejection);
+  await textUntil(page, '#toast', `Start agent did not start. ${kept}`, 'second rejection after leaving');
   await back();
   await reopen();
   await attemptedFields(form, 'reopened Start again');
+  await reason(`Start agent did not start. ${kept}`, 'a kept worktree');
+  await form.getByLabel('Worktree').selectOption('/review');
+  await reason('', 'a chosen worktree');
+  check(await form.getByLabel('Worktree').inputValue() === '/review', 'clearing the reason undid the chosen worktree');
+
+  // Submitting unchanged also ends it, and an unconfirmed answer does not bring it back.
+  await form.getByLabel('Worktree').selectOption('new');
+  await leaveDuring('Start agent', keptRejection);
+  await until('the third rejection', async () => await savedPendingLaunch(page) === null);
+  await back();
+  await reopen();
+  await reason(`Start agent did not start. ${kept}`, 'a third attempt');
+  fx.fail.set('/api/agent/launch', { mode: 'hold', times: 1 });
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await until('the unchanged launch in flight', () => fx.held.length === 1);
+  await reason('', 'a launch in flight');
+  await fx.held.shift().fulfill({ status: 502, json: { error: { code: 'launch_failed', message: 'The reserved tab closed.' } } });
+  await textUntil(page, '#sheet-start [role=alert]', 'The reserved tab closed.', 'an unconfirmed retry');
+  await formIdle(page, '#sheet-start', 'an unconfirmed retry');
+  check(!(await reasons()).includes('did not start'), 'an unconfirmed launch showed the earlier rejection');
+  fx.fail.set('/api/agent/launch', rejectedOnce());
+  await checkLaunch.click();
+  await textUntil(page, '#sheet-start [role=alert]', LAUNCH_REJECTED, 'the rechecked retry');
+  await attemptedFields(form, 'the rechecked retry');
   await correctedLaunch(page, fx, form, fx.bodies('/api/agent/launch').map((body) => body.submission_id), 'reopened Start');
   check(fx.bodies('/api/agent/launch')[1].submission_id === saved.submission_id, 'Check launch changed the submission');
 }

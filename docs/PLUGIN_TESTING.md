@@ -618,7 +618,8 @@ The 19 `launch rejection:` scenarios cover a launch that Yinz says started no
 agent, at 320px and 1280px: Start corrected and retried with a new submission ID,
 **Check launch** after a lost reply and a reload, uncertain failures and failed
 storage removal that keep **Check launch**, saved Dupe, Fork and Start launches
-rejected from another form, Start answered after leaving its form, a first phone
+rejected from another form, Start answered after leaving its form and reopened with
+its choices and reason, a first phone
 Dupe answered with `409` and `400`, toolbar launches, toolbar launches answered
 after opening another agent, and a reply that arrives after crossing 1100px. Four
 reopen a Start form or an agent page launch before a `409` or a `400` arrives and

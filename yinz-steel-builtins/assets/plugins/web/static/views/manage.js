@@ -163,16 +163,19 @@ function dropSubmission(env, submission) {
   return env.session.remove(pendingLaunchKey).ok;
 }
 
-// The fields of a Start launch whose rejection arrived after its form was gone.
-// They live in this page only: the saved launch they came from is already dropped.
+// A Start launch ({ attempted, attemptedError }) whose rejection arrived after its form
+// was gone. It lives in this page only: its saved launch is already dropped.
 let leftStart = null;
 
-/** The attempted fields for the next Start form, once. A saved launch is checked first. */
+/**
+ * The attempted fields and their rejection for the next Start form, once. A saved
+ * launch is checked first.
+ */
 export function takeLeftStart(env) {
-  if (savedLaunch(env.session)) return undefined;
-  const body = leftStart;
+  if (savedLaunch(env.session)) return null;
+  const left = leftStart;
   leftStart = null;
-  return body ?? undefined;
+  return left;
 }
 
 const ACTION_NAMES = { launch: 'Start agent', dupe: 'Dupe', fork: 'Fork' };
@@ -248,13 +251,14 @@ function attemptedCheckout({ checkout }) {
  * `attempted` is a rejected Start body whose fields a new form starts with. If the
  * form that sent the launch is gone, an open form holding the same submission takes
  * the rejection over. One that finds no open form is a toast, and `takeLeftStart`
- * gives its fields to the next Start form.
+ * gives its fields and error (`attemptedError`) to the next Start form. The owner
+ * drops that error on `onAttemptedDone`, when the user edits or submits the form.
  *
  * Nothing is submitted without a press. `takeSubmit` returns true once, for the
  * press that opened this task.
  */
 export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 'sheet', frame, lock, current, attempted,
-  rejection: ownerRejection, onRejection, takeSubmit, onEditStart, editDisabled, onUseActiveGroup, onClose, onLaunched, fallbackFocusRef }) {
+  attemptedError, onAttemptedDone, rejection: ownerRejection, onRejection, takeSubmit, onEditStart, editDisabled, onUseActiveGroup, onClose, onLaunched, fallbackFocusRef }) {
   const mounted = useRef(true);
   useLayoutEffect(() => () => { mounted.current = false; }, []);
   const [localRejection, setLocalRejection] = useState(null);
@@ -381,6 +385,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   }, []);
   async function launch() {
     setForgetError('');
+    onAttemptedDone?.();
     let submission = pending || savedLaunch(env.session);
     const first = !submission;
     if (!pending && submission) {
@@ -411,7 +416,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
         // The form is gone. Name the action, and keep its fields for the next form.
         const message = notStarted(submission, r);
         if (!handOverRejection(submission, message)) {
-          if (submission.operation === 'launch') leftStart = body;
+          if (submission.operation === 'launch') leftStart = { attempted: body, attemptedError: message };
           env.toast(message);
         }
       }
@@ -458,7 +463,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     cancelForget();
   }
   const form = (props, children) => html`<${ActionForm} id="sheet-start" host=${host} frame=${frame} formRef=${formRef} lock=${lock}
-    message=${rejection?.message}
+    message=${rejection?.message ?? attemptedError}
     onClose=${onClose} fallbackFocusRef=${fallbackFocusRef} ...${props}>${children}<//>`;
   if (confirmForget && !panel) return html`<${ConfirmSheet} id="sheet-forget-launch" title="Forget launch?"
     message="The original agent may already be running. Starting again could create a second agent."
@@ -490,19 +495,21 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
       </select></label>` : null}
       <${LoadStatus} reply=${choices} retry=${retry} />`);
   }
+  // An edit also ends a restored attempt's error.
+  const edit = (set) => (e) => { onAttemptedDone?.(); set(e.target.value); };
   return form({ title: 'Start agent', label: 'Start agent', disabled: !ready, submit: launch }, html`
-    <label>Provider<select name="provider" required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
+    <label>Provider<select name="provider" required value=${provider} onChange=${edit(setProvider)}>
       <option value="">Choose a provider</option>${providers.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>
-    <label>Project<select name="project" required value=${project} onChange=${(e) => { setProject(e.target.value); setCheckout(''); }}>
+    <label>Project<select name="project" required value=${project} onChange=${edit((value) => { setProject(value); setCheckout(''); })}>
       <option value="">Choose a project</option>${projects.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>
     ${choices?.ok && !projects.length ? html`<p>Register a project in Yinz to start an agent.</p>` : null}
-    ${project && choices?.ok ? html`<label>Worktree<select name="worktree" required value=${checkout} onChange=${(e) => setCheckout(e.target.value)}>
+    ${project && choices?.ok ? html`<label>Worktree<select name="worktree" required value=${checkout} onChange=${edit(setCheckout)}>
       <option value="">Choose a worktree</option>
       ${trees.map((w) => html`<option key=${w.path} value=${w.path}>${w.branch ?? 'Detached HEAD'} · ${w.path}</option>`)}
       <option value="new">Create new worktree</option></select></label>` : null}
-    ${create ? html`<label>Branch name<input name="branch" required value=${branch} onInput=${(e) => setBranch(e.target.value)} /></label>` : null}
+    ${create ? html`<label>Branch name<input name="branch" required value=${branch} onInput=${edit(setBranch)} /></label>` : null}
     <${LoadStatus} reply=${choices} retry=${retry} />`);
 }
 

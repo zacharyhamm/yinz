@@ -271,7 +271,7 @@ function AgentPages({ route, env }) {
 
   // Start agent belongs to AgentPages: at 1100 px and wider its task panel needs
   // the inspector column even when no detail is shown. `launcher` is an open
-  // Start form ({ id, entry, activeGroup, groupKey, attempted }) or a launch wait
+  // Start form ({ id, entry, activeGroup, groupKey, attempted, attemptedError }) or a launch wait
   // ({ id, entry, launch }). A form below 1100 px is entry-scoped, as its modal
   // sheet always was; at desktop it belongs to the workbench and carries across
   // navigation. A launch wait stays entry-scoped everywhere.
@@ -310,6 +310,8 @@ function AgentPages({ route, env }) {
   // for an ended task is fenced out, as it was when each sheet had its own form.
   useLayoutEffect(() => startLock.reset({ release: true }), [startTask]);
   const endStart = useCallback(() => setLauncher((value) => value && !value.launch ? null : value), []);
+  const dropAttemptedError = useCallback(() => setLauncher((value) =>
+    value?.attemptedError ? { ...value, attemptedError: undefined } : value), []);
 
   useLayoutEffect(() => {
     if (explicit || route.groupKey !== undefined || waitingForHomeRead) return;
@@ -386,7 +388,7 @@ function AgentPages({ route, env }) {
       focusStartTask();
       return;
     }
-    setLauncher({ id: ++startSeq.current, entry, activeGroup: false, groupKey: livePageKey, attempted: takeLeftStart(env) });
+    setLauncher({ id: ++startSeq.current, entry, activeGroup: false, groupKey: livePageKey, ...takeLeftStart(env) });
     if (desktop) {
       setInspectorOpen(true);
       setStartClaim((n) => n + 1);
@@ -417,6 +419,7 @@ function AgentPages({ route, env }) {
   const startSheet = startForm ? html`<${StartSheet} key=${startForm.id} env=${env}
     groupKey=${startForm.activeGroup ? undefined : desktop ? livePageKey : startForm.groupKey}
     host=${desktop ? 'panel' : 'sheet'} lock=${startLock} attempted=${startForm.attempted} fallbackFocusRef=${listMain}
+    attemptedError=${startForm.attemptedError} onAttemptedDone=${dropAttemptedError}
     frame=${desktop ? (form) => html`<${Inspector} mode="column" open=${true} tabs=${[]} setOpen=${endStart}
       consumeFocus=${() => {}} task=${{ id: 'task-start', key: `task-start:${startForm.id}`, title: 'Start agent', back: !!detail,
         busy: startLock.busy, onExit: endStart, fallbackFocus: startFallback, render: () => form }} />` : undefined}
