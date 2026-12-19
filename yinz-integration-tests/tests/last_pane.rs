@@ -347,10 +347,23 @@ fn a_guarded_session_replaces_its_last_tab_and_asks_before_quitting() {
                 && s.contains("fresh shell$ ")
                 // The replacement holds a later pane than the one that closed. Its name
                 // changes from "Tab #2" to the shell's command once that is discovered.
-                && s.project_bar_line().is_some_and(|line| line.contains(" [1] "))
+                && s.tab_bar_line().is_some_and(|bar| bar.contains(" [1] "))
                 && s.status_bar_appears()
         },
     );
+    // The replacement is a later tab than the one that closed.
+    let (status, json) = yinz.run_cli_action_reporting(CliAction::ListTabs {
+        state: false,
+        dimensions: false,
+        panes: false,
+        layout: false,
+        all: false,
+        json: true,
+    });
+    assert_eq!(status, 0, "{json}");
+    let tabs: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+    assert_eq!(tabs.len(), 1, "{json}");
+    assert_eq!(tabs[0]["tab_id"], 1, "{json}");
 
     // Closing that shell with the guard still up asks again.
     yinz.send_stdin(&keys::ctrl('p'));

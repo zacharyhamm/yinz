@@ -42,8 +42,24 @@ fn builtin_resolution_sdk_worker_origin() {
         assert_refused(&env);
         let pin = worker::pin_server_executable().unwrap();
         assert!(!pin.verified_image().unwrap());
-        env.worker_image = Some(pin);
+        env.worker_image = Some(pin.clone());
         assert_refused(&env);
+        let companion = pin.into_test_companion();
+        env.worker_image = Some(companion.clone());
+        let (_, launch, role) = prepare(&env).unwrap();
+        assert_eq!(role, v::Role::Parent);
+        let Launch::Command {
+            program,
+            args,
+            image,
+            ..
+        } = launch
+        else {
+            panic!("expected public v1 launch")
+        };
+        assert_eq!(program, companion.path());
+        assert_eq!(args, [BUILTIN_SDK_RUNNER_ARG, "test-fixture"]);
+        assert!(image.is_none());
         crate::steel::launch_tests::exact_child(NAME);
     }
 }

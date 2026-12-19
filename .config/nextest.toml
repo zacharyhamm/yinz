@@ -228,7 +228,7 @@ priority = 100
 # takes 14 seconds alone, took 62 to 122 in four full runs and exceeded 180 in a fifth. No step
 # waits on a deadline, so the time only follows the machine's speed.
 [[profile.unit.overrides]]
-filter = 'package(=yinz-plugin-host) & test(/^plugin_tests::(compact_bar|status_bar|tab_bar)::[a-z_]+_wasm_deno_/)'
+filter = 'package(=yinz-plugin-host) & test(/^plugin_tests::(compact_bar|status_bar|tab_bar)::[a-z_]+_(wasm_deno|rust_plugin)_/)'
 priority = 50
 slow-timeout = { period = "60s", terminate-after = 5 }
 

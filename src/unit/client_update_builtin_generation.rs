@@ -18,7 +18,7 @@ fn install_scheme(data: &Path, release: &str) {
         format!(r#"(provide generation-value) (define generation-value "import-{release}")"#),
     )
     .unwrap();
-    for tag in ["tab-bar", "status-bar"] {
+    for tag in ["status-bar", "configuration"] {
         fs::write(
             tree.join(format!("{tag}.scm")),
             format!(
@@ -481,18 +481,18 @@ fn exchange(rollback: bool) {
     if rollback {
         open().publish_prefix_for_test(1).unwrap();
         assert_refused(&peer_fixture(&a));
-        load_scheme(&a, "generation-a", "tab-bar", "A");
+        load_scheme(&a, "generation-a", "status-bar", "A");
         sdk(&a, "generation-a", false, "split");
         open().publish_prefix_for_test(2).unwrap();
     } else {
         open().publish().unwrap();
-        load_scheme(&a, "generation-a", "tab-bar", "A");
+        load_scheme(&a, "generation-a", "status-bar", "A");
     }
 
     let b_inventory = start(&b, "generation-b", &operation);
     assert_ne!(a_inventory.server_pid, b_inventory.server_pid);
     let attached_b = attach(&b, "generation-b");
-    load_scheme(&b, "generation-b", "tab-bar", "B");
+    load_scheme(&b, "generation-b", "status-bar", "B");
     let b_web = assert_web(&b, "generation-b", "B", None);
     #[cfg(target_os = "linux")]
     let published_b = fs::metadata(&b.binary).unwrap();
@@ -510,9 +510,9 @@ fn exchange(rollback: bool) {
 
     sdk(&a, "generation-a", true, "cleaned");
     attached.wait_for("cleaned:");
-    load_scheme(&a, "generation-a", "status-bar", "A");
+    load_scheme(&a, "generation-a", "configuration", "A");
     let before: BTreeSet<_> = steel_children(b_inventory.server_pid).into_keys().collect();
-    load_scheme(&b, "generation-b", "status-bar", "B");
+    load_scheme(&b, "generation-b", "configuration", "B");
     if rollback {
         let (pid, path) = wait_for("fresh replacement Steel worker", || {
             let mut fresh = steel_children(b_inventory.server_pid);
@@ -552,7 +552,7 @@ fn exchange(rollback: bool) {
         let restored = peer_fixture(&a);
         let inventory = start(&restored, "restored-a", &operation);
         let attached_restored = attach(&restored, "restored-a");
-        load_scheme(&restored, "restored-a", "tab-bar", "A");
+        load_scheme(&restored, "restored-a", "status-bar", "A");
         drop(attached_restored);
         stop(&restored, "restored-a", &inventory);
     }

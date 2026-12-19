@@ -133,15 +133,16 @@ struct Bar<'a> {
 }
 
 #[derive(Clone, Default)]
-struct Line {
-    ansi: String,
+pub(super) struct Line {
+    pub(super) ansi: String,
     // Steel selects candidates using scalars, bytes or text width depending on the component.
-    len: usize,
-    cols: usize,
+    pub(super) len: usize,
+    /// The columns the terminal fills when it draws this.
+    pub(super) cols: usize,
 }
 
 impl Line {
-    fn encoded(ansi: String, len: usize, cols: usize) -> Self {
+    pub(super) fn encoded(ansi: String, len: usize, cols: usize) -> Self {
         Self { ansi, len, cols }
     }
 
@@ -150,7 +151,7 @@ impl Line {
         Self::encoded(ansi, visible.chars().count(), grid_width(&visible))
     }
 
-    fn add(&mut self, other: Self) {
+    pub(super) fn add(&mut self, other: Self) {
         self.ansi.push_str(&other.ansi);
         self.len += other.len;
         self.cols += other.cols;
@@ -162,7 +163,7 @@ impl Line {
 }
 
 // Grid advances by code point even when a whole grapheme takes fewer columns.
-fn grid_width(text: &str) -> usize {
+pub(super) fn grid_width(text: &str) -> usize {
     text.chars()
         .map(|ch| cluster_width(ch.encode_utf8(&mut [0; 4])))
         .sum()
@@ -242,7 +243,7 @@ fn key_label(key: &KeyWithModifier) -> String {
     strip_control_characters(&key.to_string()).into_owned()
 }
 
-fn component_keys(keys: &[KeyWithModifier], emphasis: usize, dimmed: bool) -> Line {
+pub(super) fn component_keys(keys: &[KeyWithModifier], emphasis: usize, dimmed: bool) -> Line {
     let group = group_keys(keys);
     let common = modifier_label(&group.common_modifiers);
     if keys.len() == 1 || common.is_empty() {

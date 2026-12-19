@@ -73,6 +73,9 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("project-store", || {
         yinz_plugin_sdk::run(project_store::ProjectStorePlugin::default())
     }),
+    ("tab-bar", || {
+        yinz_plugin_sdk::run(yinz_builtins::tab_bar::TabBar::default())
+    }),
     ("quit-confirmation", || {
         yinz_plugin_sdk::run(yinz_builtins::quit_confirmation::QuitConfirmation::default())
     }),

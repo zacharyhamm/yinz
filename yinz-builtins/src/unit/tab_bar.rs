@@ -1,0 +1,957 @@
+use super::*;
+use yinz_plugin_sdk::{
+    testing::{parent, Harness},
+    types::{
+        data::{ClientId, KeyWithModifier, StyledText},
+        internal_ids::{SessionName, TabPosition},
+        multiplayer::ColorSlot,
+    },
+    v1::Value,
+    Actor, TypedReply,
+};
+
+const CLIENT: Actor = Actor {
+    id: 1,
+    generation: None,
+};
+const ARROW: char = '\u{e0b0}';
+
+/// One terminal column: its character, or a space after a wide one, and its style.
+type Cell = (char, String);
+
+struct Bar(Harness<TabBar>);
+
+impl Bar {
+    fn new() -> Self {
+        let mut bar = Harness::start(TabBar::default(), parent()).unwrap();
+        bar.expect_raw(
+            serde_json::json!("GetPluginIds"),
+            Ok(
+                serde_json::json!({"plugin_id": 0, "yinz_pid": 1, "initial_cwd": "/",
+                "client_id": 0, "hostname": "host", "host_id": "test"}),
+            ),
+        );
+        for command in [
+            PluginCommand::SetSelectable(false),
+            PluginCommand::Subscribe(
+                [
+                    EventType::TabUpdate,
+                    EventType::ModeUpdate,
+                    EventType::Mouse,
+                    EventType::InitialKeybinds,
+                    EventType::ActivePaneScroll,
+                    EventType::HintText,
+                    EventType::Timer,
+                    EventType::InputReceived,
+                ]
+                .into(),
+            ),
+        ] {
+            bar.expect(command, TypedReply::Unit(())).unwrap();
+        }
+        assert!(bar.load(CLIENT, BTreeMap::new(), false).unwrap().loaded);
+        bar.verify().unwrap();
+        Self(bar)
+    }
+
+    /// Delivers an event, which must send only the scripted commands. Returns whether the bar
+    /// asked to be drawn again.
+    fn event(&mut self, event: Event) -> bool {
+        let done = self.0.update(CLIENT, event).unwrap();
+        self.0.verify().unwrap();
+        done.render_requested
+    }
+
+    fn tabs(&mut self, tabs: &[TabInfo]) -> bool {
+        self.event(Event::TabUpdate(tabs.to_vec()))
+    }
+
+    fn mode(&mut self, mode: &ModeInfo) -> bool {
+        self.event(Event::ModeUpdate(mode.clone()))
+    }
+
+    fn hint(&mut self, columns: usize, text: &str) {
+        let hint = StyledText {
+            text: text.into(),
+            // Out-of-range indices are ignored.
+            indices: vec![vec![0, 1000], vec![], vec![], vec![], vec![2]],
+        };
+        self.0
+            .expect(
+                PluginCommand::SetTimeout(FractionalSeconds::new(5.0)),
+                TypedReply::Unit(()),
+            )
+            .unwrap();
+        self.event(Event::HintText([(columns, hint)].into()));
+    }
+
+    fn timer(&mut self) -> bool {
+        self.event(Event::Timer(FractionalSeconds::new(5.0)))
+    }
+
+    fn hover(&mut self, (row, column): (usize, usize)) -> bool {
+        self.event(Event::Mouse(Mouse::Hover(row as isize, column)))
+    }
+
+    fn click(&mut self, at: (usize, usize), command: PluginCommand) {
+        self.sends(Mouse::LeftClick(at.0 as isize, at.1), command);
+    }
+
+    fn click_does_nothing(&mut self, (row, column): (usize, usize)) {
+        self.event(Event::Mouse(Mouse::LeftClick(row as isize, column)));
+    }
+
+    fn sends(&mut self, mouse: Mouse, command: PluginCommand) {
+        let reply = match command {
+            PluginCommand::NewTab { .. } => TypedReply::NullableTabId(None),
+            _ => TypedReply::Unit(()),
+        };
+        self.0.expect(command, reply).unwrap();
+        self.event(Event::Mouse(mouse));
+    }
+
+    fn raw(&mut self, rows: usize, columns: usize) -> String {
+        let done = self.0.render(CLIENT, rows, columns).unwrap();
+        self.0.verify().unwrap();
+        let Ok(Value::Frame(frame)) = done.value else {
+            panic!("missing frame: {done:?}")
+        };
+        frame
+    }
+
+    fn cells(&mut self, rows: usize, columns: usize) -> Vec<Vec<Cell>> {
+        let frame = self.raw(rows, columns);
+        if frame.is_empty() {
+            return vec![];
+        }
+        frame.split("\r\n").map(cells).collect()
+    }
+
+    fn render(&mut self, rows: usize, columns: usize) -> Vec<String> {
+        let rows = self.cells(rows, columns);
+        rows.iter().map(|row| text(row)).collect()
+    }
+
+    /// Where the last frame drew a target.
+    fn at(&self, target: Target) -> (usize, Range<usize>) {
+        let mut regions = self.0.plugin().regions.iter();
+        let region = regions
+            .find(|region| region.target == target)
+            .unwrap_or_else(|| panic!("{target:?} is not drawn"));
+        (region.row, region.columns.clone())
+    }
+
+    fn start(&self, target: Target) -> (usize, usize) {
+        let (row, columns) = self.at(target);
+        (row, columns.start)
+    }
+
+    fn drawn(&self, target: Target) -> bool {
+        let regions = &self.0.plugin().regions;
+        regions.iter().any(|region| region.target == target)
+    }
+}
+
+/// Places characters the way the terminal does: one at a time, each at its own width.
+fn cells(row: &str) -> Vec<Cell> {
+    let mut cells = vec![];
+    let mut rest = row;
+    let mut style = String::new();
+    let mut place = |text: &str, style: &str| {
+        for character in text.chars() {
+            for column in 0..width(&character.to_string()) {
+                cells.push((if column == 0 { character } else { ' ' }, style.to_owned()));
+            }
+        }
+    };
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("\x1b[") {
+            let end = after.find(['m', 'K']).unwrap();
+            if after.as_bytes()[end] == b'm' {
+                style = after[..end].to_owned();
+            }
+            rest = &after[end + 1..];
+        } else if let Some(after) = rest.strip_prefix("\x1bPy") {
+            let (component, after) = after.split_once("\x1b\\").unwrap();
+            for field in component.split(';').skip(1) {
+                let (marks, bytes) = field.rsplit_once('$').unwrap_or(("", field));
+                let bytes = bytes.trim_start_matches(['x', 'z', 'd', '|']).split(',');
+                let bytes = bytes.filter(|byte| !byte.is_empty());
+                let text = bytes.map(|byte| byte.parse().unwrap()).collect();
+                place(&String::from_utf8(text).unwrap(), marks);
+            }
+            rest = after;
+        } else {
+            let end = rest.find('\x1b').unwrap_or(rest.len());
+            place(&rest[..end], &style);
+            rest = &rest[end..];
+        }
+    }
+    cells
+}
+
+fn text(cells: &[Cell]) -> String {
+    cells.iter().map(|(character, _)| character).collect()
+}
+
+fn tab(position: usize, name: &str, active: bool) -> TabInfo {
+    TabInfo {
+        position: TabPosition::new(position),
+        name: name.into(),
+        active,
+        ..Default::default()
+    }
+}
+
+fn grouped(tab: TabInfo, id: u32, name: &str) -> TabInfo {
+    TabInfo {
+        group: Some(TabGroupInfo {
+            id,
+            name: name.into(),
+        }),
+        ..tab
+    }
+}
+
+/// `arrow_fonts` is set by clients whose fonts lack the arrows.
+fn mode(arrow_fonts: bool) -> ModeInfo {
+    let mut mode = ModeInfo::default();
+    mode.capabilities.arrow_fonts = arrow_fonts;
+    mode
+}
+
+fn nested(mut mode: ModeInfo) -> ModeInfo {
+    mode.session_name = Some(SessionName::from("child"));
+    mode.session_ancestry = vec![SessionName::from("parent")];
+    mode.host_fullscreen = Some(true);
+    mode
+}
+
+fn swap_keybinds() -> KeybindsVec {
+    let bind = |key: &str, action| (key.parse::<KeyWithModifier>().unwrap(), vec![action]);
+    vec![(
+        InputMode::Normal,
+        vec![
+            bind("Alt [", Action::PreviousSwapLayout),
+            bind("Alt ]", Action::NextSwapLayout),
+        ],
+    )]
+}
+
+fn switch(number: u32) -> PluginCommand {
+    PluginCommand::SwitchTabTo(TabNumber::new(number))
+}
+
+fn run(action: Action) -> PluginCommand {
+    PluginCommand::RunAction(action, BTreeMap::new())
+}
+
+const NEW_TAB: PluginCommand = PluginCommand::NewTab {
+    name: None,
+    cwd: None,
+};
+
+fn cutout(start: usize, end: usize) -> ModeInfo {
+    let mut mode = mode(true);
+    mode.session_name = Some(SessionName::from("s"));
+    mode.top_cutout = Some(yinz_plugin_sdk::types::data::CutoutColumns { start, end });
+    mode
+}
+
+#[test]
+fn tab_bar_flows_its_parts_around_a_top_row_cutout() {
+    let mut bar = Bar::new();
+    let mut plain = cutout(30, 50);
+    plain.top_cutout = None;
+    bar.mode(&plain);
+    let names = ["alpha", "bravo", "charlie", "delta", "echo"];
+    bar.tabs(&names.iter().enumerate().map(|(i, name)| tab(i, name, i == 0)).collect::<Vec<_>>());
+    bar.hint(4, "HINT");
+    let original = bar.raw(1, 100);
+    assert_eq!(bar.render(1, 100)[0].find("HINT"), Some(95));
+    bar.mode(&cutout(30, 50));
+    let row = &bar.render(1, 100)[0];
+    assert!(row[30..50].trim().is_empty());
+    for name in names {
+        let at = row.find(name).unwrap();
+        assert!(at + name.len() <= 30 || at >= 50);
+    }
+    assert!(row.find("bravo").unwrap() < 30);
+    assert!(row.find("charlie").unwrap() >= 50);
+    assert_eq!(row.find("HINT"), Some(95));
+    bar.click((0, row.find("bravo").unwrap()), switch(2));
+    bar.click((0, row.find("echo").unwrap()), switch(5));
+    for col in 30..50 {
+        bar.click_does_nothing((0, col));
+    }
+    bar.click((0, row.find('+').unwrap()), NEW_TAB);
+    for (start, end) in [(0, 20), (90, 140), (5, 6)] {
+        bar.mode(&cutout(start, end));
+        for width in [1, 10, 25, 40, 100] {
+            let rows = bar.cells(1, width);
+            let cells = rows.first().map_or(&[][..], Vec::as_slice);
+            assert!(cells.len() < width);
+            assert!(cells.iter().take(end).skip(start).all(|c| c.0 == ' '));
+            if start == 0 && width <= end {
+                assert!(bar.0.plugin().regions.is_empty());
+            }
+        }
+    }
+    bar.mode(&cutout(90, 140));
+    assert_eq!(bar.render(1, 100)[0].find("HINT"), Some(86));
+    bar.mode(&plain);
+    assert_eq!(bar.raw(1, 100), original);
+}
+
+#[test]
+fn top_row_cutout_applies_to_groups_only() {
+    let mut bar = Bar::new();
+    let mut plain = cutout(12, 30);
+    plain.top_cutout = None;
+    bar.mode(&plain);
+    bar.tabs(&[
+        grouped(tab(0, "first", true), 0, "Project"),
+        grouped(tab(1, "second", false), 1, "Other"),
+    ]);
+    let original = bar.raw(2, 100);
+    bar.mode(&cutout(12, 30));
+    let rows = bar.render(2, 100);
+    assert!(rows[0][12..30].trim().is_empty());
+    assert!(rows[0].find("Project").unwrap() >= 30);
+    assert_eq!(bar.raw(2, 100).lines().nth(1), original.lines().nth(1));
+    bar.click_does_nothing((0, 12));
+    bar.click(bar.start(Target::NewGroup), run(Action::NewTabGroup));
+    bar.click(bar.start(Target::NewTab), NEW_TAB);
+    bar.mode(&plain);
+    assert_eq!(bar.raw(2, 100), original);
+}
+
+#[test]
+fn tab_bar_starts_empty_then_handles_hints_frames_and_input() {
+    let mut bar = Bar::new();
+    assert!(bar.render(1, 80).is_empty());
+    assert!(bar.tabs(&[tab(0, "main", true)]));
+    let shows = |bar: &mut Bar, text: &str| bar.render(1, 80)[0].contains(text);
+    bar.hint(8, "hint-one");
+    assert!(shows(&mut bar, "hint-one"));
+    bar.hint(8, "hint-two");
+    // The first hint's timer leaves its replacement alone.
+    assert!(!bar.timer());
+    assert!(shows(&mut bar, "hint-two"));
+    assert!(bar.timer());
+    assert!(!shows(&mut bar, "hint-two"));
+    bar.hint(8, "hint-one");
+    for (style, visible) in [
+        (PaneFrameStyle::Full, false),
+        (PaneFrameStyle::Titles, true),
+    ] {
+        bar.mode(&ModeInfo {
+            pane_frame_style: Some(style),
+            ..Default::default()
+        });
+        assert_eq!(shows(&mut bar, "hint-one"), visible, "{style:?}");
+    }
+    assert!(bar.event(Event::InputReceived));
+    assert!(!shows(&mut bar, "hint-one"));
+    assert!(!bar.event(Event::InputReceived));
+}
+
+#[test]
+fn tab_bar_scrolls_to_the_same_tabs_before_and_after_the_first_update() {
+    let mut bar = Bar::new();
+    bar.sends(Mouse::ScrollUp(1), switch(0));
+    bar.sends(Mouse::ScrollDown(1), switch(1));
+    bar.tabs(&[tab(0, "main", true), tab(1, "other", false)]);
+    bar.sends(Mouse::ScrollUp(1), switch(2));
+    bar.sends(Mouse::ScrollDown(1), switch(1));
+}
+
+#[test]
+fn tab_bar_only_the_first_tab_below_a_visible_group_row_has_a_flat_left_edge() {
+    let mut bar = Bar::new();
+    for (arrow_fonts, active, multiplayer) in (0..8).map(|i| (i & 1 == 1, i >> 1 & 1, i >> 2 == 1))
+    {
+        let mut mode = mode(arrow_fonts);
+        let colors = &mut mode.style.colors;
+        colors.text_unselected.background = PaletteColor::EightBit(1);
+        colors.ribbon_unselected.background = PaletteColor::EightBit(2);
+        colors.ribbon_selected.background = PaletteColor::EightBit(3);
+        let mut tabs = vec![
+            tab(0, "main", active == 0),
+            tab(1, "other", active == 1),
+            grouped(tab(2, "hidden", false), 1, "Other"),
+        ];
+        if multiplayer {
+            for tab in &mut tabs {
+                tab.other_focused_clients = vec![ClientId::new(1)];
+            }
+        }
+        for (groups_enabled, count, rows) in [
+            (true, 3, 1),
+            (true, 3, 2),
+            (true, 2, 1),
+            (true, 2, 2),
+            (false, 3, 1),
+            (false, 3, 2),
+        ] {
+            mode.tab_groups = Some(groups_enabled);
+            bar.mode(&mode);
+            bar.tabs(&tabs[..count]);
+            let frame = bar.cells(rows, 120);
+            let group_row = groups_enabled && count == 3 && rows == 2;
+            assert_eq!(frame.len(), 1 + usize::from(group_row));
+            let edges = |bar: &Bar, target| {
+                let (row, columns) = bar.at(target);
+                let tile = &frame[row][columns];
+                (tile[0].clone(), tile.last().unwrap().clone())
+            };
+            if arrow_fonts {
+                assert!(!frame.iter().any(|row| text(row).contains(ARROW)));
+                continue;
+            }
+            let arrow = |fg, bg| (ARROW, format!("38;5;{fg};48;5;{bg}"));
+            for index in 0..2 {
+                let background = if index == active { 3 } else { 2 };
+                let outer = if index == 0 && group_row {
+                    background
+                } else {
+                    1
+                };
+                assert_eq!(
+                    edges(&bar, Target::Tab(index)),
+                    (arrow(outer, background), arrow(background, 1))
+                );
+            }
+            assert_eq!(edges(&bar, Target::NewTab), (arrow(1, 2), arrow(2, 1)));
+            if group_row {
+                assert_eq!(edges(&bar, Target::Group(0)), (arrow(1, 3), arrow(3, 1)));
+            }
+        }
+        for columns in [0, 1, 10, 20] {
+            bar.render(1, columns);
+        }
+    }
+}
+
+#[test]
+fn tab_bar_mouse_targets_visible_tabs_button_and_breadcrumb() {
+    let mut bar = Bar::new();
+    bar.mode(&nested(mode(false)));
+    bar.tabs(&[tab(0, "main", true), tab(1, "other", false)]);
+    bar.render(1, 120);
+    let other = bar.start(Target::Tab(1));
+    assert!(bar.hover(other));
+    assert!(!bar.hover(other));
+    bar.click(other, switch(2));
+    bar.click(bar.start(Target::NewTab), NEW_TAB);
+    bar.click(
+        bar.start(Target::HostSession),
+        PluginCommand::FocusHostSession,
+    );
+    bar.click_does_nothing(bar.start(Target::Tab(0)));
+    bar.sends(Mouse::ScrollUp(1), switch(2));
+    bar.sends(Mouse::ScrollDown(1), switch(1));
+}
+
+/// The terminal places each code point by itself, so a joined emoji fills more columns than its
+/// text width. The targets follow the terminal.
+#[test]
+fn tab_bar_pointer_targets_end_exactly_where_wide_and_combining_text_does() {
+    let mut bar = Bar::new();
+    bar.mode(&nested(mode(true)));
+    let names = ["界", "e\u{301}x", "👩\u{200d}💻", "main"];
+    let mut tabs: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| grouped(tab(index + 1, name, index == 3), 7, "工程e\u{301}"))
+        .collect();
+    tabs.insert(0, grouped(tab(0, "away", false), 2, "界"));
+    bar.tabs(&tabs);
+    let frame = bar.render(2, 120);
+    assert!(
+        frame[0].starts_with(" host (parent ▸ child)  界   工 程 e  + "),
+        "{frame:?}"
+    );
+    assert!(
+        frame[1].starts_with(" 界   ex  👩 💻   main  + "),
+        "{frame:?}"
+    );
+    let expected = [
+        (0, 6..16, Target::HostSession),
+        (0, 23..27, Target::Group(0)),
+        (0, 27..34, Target::Group(1)),
+        (0, 34..37, Target::NewGroup),
+        (1, 0..4, Target::Tab(0)),
+        (1, 4..8, Target::Tab(1)),
+        (1, 8..14, Target::Tab(2)),
+        (1, 14..20, Target::Tab(3)),
+        (1, 20..23, Target::NewTab),
+    ];
+    let command = |target| match target {
+        Target::HostSession => Some(PluginCommand::FocusHostSession),
+        Target::Group(0) => Some(run(Action::SwitchTabGroup { id: 2 })),
+        Target::Group(_) => Some(run(Action::SwitchTabGroup { id: 7 })),
+        Target::NewGroup => Some(run(Action::NewTabGroup)),
+        Target::Tab(3) => None,
+        Target::Tab(index) => Some(switch(index as u32 + 2)),
+        Target::NewTab => Some(NEW_TAB),
+    };
+    for (row, columns, target) in &expected {
+        assert_eq!(bar.at(*target), (*row, columns.clone()), "{target:?}");
+    }
+    // Click every column, including the ones just outside a target, and one row past the bar.
+    for row in 0..3 {
+        for column in 0..60 {
+            let hit = expected
+                .iter()
+                .find(|(at, columns, _)| *at == row && columns.contains(&column));
+            match hit.and_then(|(_, _, target)| command(*target)) {
+                Some(command) => bar.click((row, column), command),
+                None => bar.click_does_nothing((row, column)),
+            }
+        }
+    }
+    bar.event(Event::Mouse(Mouse::LeftClick(-1, 4)));
+}
+
+#[test]
+fn tab_bar_displays_names_up_to_45_columns() {
+    let mut bar = Bar::new();
+    let name = "a".repeat(45);
+    bar.tabs(&[tab(0, &name, true)]);
+    let frame = bar.render(1, 200).remove(0);
+    assert!(frame.contains(&name) && !frame.contains('…'), "{frame}");
+    bar.tabs(&[tab(0, &"a".repeat(46), true)]);
+    let frame = bar.render(1, 200).remove(0);
+    assert!(frame.contains(&format!(" {}… ", "a".repeat(44))), "{frame}");
+    assert_eq!(ellipsize("e\u{301}界x", 3), "e\u{301}…");
+    assert_eq!(ellipsize("界界", 0), "");
+}
+
+#[test]
+fn tab_bar_fits_the_active_tab_with_unicode_flags_and_collapsed_neighbors() {
+    let mut bar = Bar::new();
+    let mut tabs: Vec<_> = (0..12)
+        .map(|i| tab(i, &format!("long-tab-{i}-界界界界界界界界界"), i == 6))
+        .collect();
+    tabs[6].is_fullscreen_active = true;
+    tabs[6].has_bell_notification = true;
+    tabs[6].other_focused_clients = [1, 10, 11].map(ClientId::new).into();
+    assert!(bar.tabs(&tabs));
+    assert!(!bar.tabs(&tabs));
+    // An update without an active tab keeps the last valid one.
+    assert!(!bar.tabs(&[]));
+    assert!(!bar.tabs(&[tab(0, "gone", false)]));
+    let frame = bar.render(1, 100).remove(0);
+    for text in ["(FULLSCREEN) [!]", "…", "← +", " → "] {
+        assert!(frame.contains(text), "{text}: {frame}");
+    }
+    assert!(bar.drawn(Target::Tab(6)));
+    // The markers stand for the nearest hidden tabs.
+    let (row, columns) = bar.at(Target::Tab(7));
+    assert!(frame.contains("+5 → "), "{frame}");
+    bar.click((row, columns.start), switch(8));
+    bar.click((row, columns.end - 1), switch(8));
+    for columns in [0, 1, 8, 20, 200] {
+        bar.render(1, columns);
+    }
+    tabs[6].is_fullscreen_active = false;
+    tabs[6].is_sync_panes_active = true;
+    bar.tabs(&tabs);
+    assert!(bar.render(1, 100)[0].contains("(SYNC) [!]"));
+}
+
+#[test]
+fn tab_bar_colors_other_clients_by_their_slot_or_by_id_from_an_older_host() {
+    let mut bar = Bar::new();
+    let mut mode = ModeInfo::default();
+    let users = &mut mode.style.colors.multiplayer_user_colors;
+    users.player_3 = PaletteColor::Rgb((3, 3, 3));
+    users.player_10 = PaletteColor::Rgb((10, 10, 10));
+    bar.mode(&mode);
+    let cursors = |bar: &mut Bar| {
+        let frame = bar.cells(1, 80).remove(0);
+        [3, 10].map(|n| {
+            let color = format!("48;2;{n};{n};{n}");
+            frame.iter().any(|(_, style)| style.contains(&color))
+        })
+    };
+    let mut focused = tab(0, "main", true);
+    focused.other_focused_clients = [40, 41, 42].map(ClientId::new).into();
+    focused.other_focused_client_slots = vec![ColorSlot::new(3), None, ColorSlot::new(10)];
+    bar.tabs(std::slice::from_ref(&focused));
+    assert_eq!(cursors(&mut bar), [true, true]);
+    // An older host's ID is the slot.
+    focused.other_focused_clients = [3, 40].map(ClientId::new).into();
+    focused.other_focused_client_slots = vec![];
+    bar.tabs(&[focused]);
+    assert_eq!(cursors(&mut bar), [true, false]);
+}
+
+#[test]
+fn tab_bar_swap_and_scroll_indicators_keep_cached_keys_and_dimmed_state() {
+    let mut bar = Bar::new();
+    let mut active = tab(0, "main", true);
+    active.active_swap_layout_name = Some("stacked".into());
+    bar.tabs(std::slice::from_ref(&active));
+    bar.event(Event::InitialKeybinds(swap_keybinds()));
+    // A mode update without a keymap keeps the one the bar has.
+    bar.mode(&ModeInfo::default());
+    let frame = bar.render(1, 100).remove(0);
+    assert!(
+        frame.contains("Alt <[]>") && frame.contains("STACKED"),
+        "{frame}"
+    );
+    bar.mode(&ModeInfo {
+        session_dimmed: Some(true),
+        ..Default::default()
+    });
+    let cells = bar.cells(1, 100).remove(0);
+    let (_, style) = cells
+        .iter()
+        .find(|(character, _)| *character == 'm')
+        .unwrap();
+    assert!(style.starts_with("3;"), "{style}");
+    active.active_swap_layout_name = None;
+    bar.tabs(std::slice::from_ref(&active));
+    bar.event(Event::ActivePaneScroll(Some((2, 20))));
+    assert!(bar.render(1, 100)[0].contains("[ SCROLL 2/20 ]"));
+    // The default layout does not hide the position, even at the top.
+    active.active_swap_layout_name = Some("BASE".into());
+    bar.tabs(&[active]);
+    bar.event(Event::ActivePaneScroll(Some((0, 20))));
+    assert!(bar.render(1, 100)[0].contains("[ SCROLL 0/20 ]"));
+    bar.event(Event::ActivePaneScroll(None));
+    let frame = bar.render(1, 100).remove(0);
+    assert!(
+        !frame.contains("SCROLL") && frame.contains("BASE"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn tab_bar_single_group_keeps_session_and_alt_hints_on_the_tab_row() {
+    let mut bar = Bar::new();
+    bar.mode(&nested(mode(false)));
+    bar.event(Event::InitialKeybinds(swap_keybinds()));
+    let mut active = tab(0, "main", true);
+    active.active_swap_layout_name = Some("stacked".into());
+    let other = grouped(tab(1, "hidden", false), 1, "Other");
+    for multiple in [false, true, false] {
+        let mut tabs = vec![active.clone()];
+        if multiple {
+            tabs.push(other.clone());
+        }
+        bar.tabs(&tabs);
+        let frame = bar.render(2, 120);
+        assert_eq!(frame.len(), 1 + usize::from(multiple), "{frame:?}");
+        for text in ["host", "(parent ▸ child) ", "Alt <[]>", "STACKED"] {
+            assert!(frame[0].contains(text), "{text}: {frame:?}");
+        }
+        assert_eq!(frame[0].contains("Default"), multiple);
+        assert_eq!(bar.drawn(Target::NewGroup), multiple);
+        if multiple {
+            assert!(frame[1].contains("main") && !frame[1].contains("host"));
+            assert!(bar.hover(bar.start(Target::NewGroup)));
+        } else {
+            assert!(frame[0].contains("main"));
+            assert_eq!(bar.0.plugin().hovered, None);
+            bar.click(
+                bar.start(Target::HostSession),
+                PluginCommand::FocusHostSession,
+            );
+        }
+    }
+}
+
+#[test]
+fn tab_bar_group_row_filters_tabs_and_mouse_targets_keep_global_addresses() {
+    let mut bar = Bar::new();
+    bar.mode(&mode(false));
+    bar.tabs(&[
+        grouped(tab(0, "hidden", false), 0, "Default"),
+        grouped(tab(1, "first", true), 4, "工程"),
+        grouped(tab(2, "second", false), 4, "工程"),
+    ]);
+    let frame = bar.render(2, 120);
+    assert!(
+        frame[0].contains("Default") && frame[0].contains("工 程 "),
+        "{frame:?}"
+    );
+    assert!(
+        frame[1].contains("first") && frame[1].contains("second"),
+        "{frame:?}"
+    );
+    assert!(!frame.concat().contains("hidden"));
+    let second = bar.start(Target::Tab(1));
+    bar.click(second, switch(3));
+    bar.hover(second);
+    assert_eq!(bar.0.plugin().hovered, Some(Target::Tab(1)));
+    let group = bar.start(Target::Group(0));
+    bar.hover(group);
+    assert_eq!(bar.0.plugin().hovered, Some(Target::Group(0)));
+    bar.click(group, run(Action::SwitchTabGroup { id: 0 }));
+    bar.sends(Mouse::ScrollUp(1), switch(3));
+    let single = bar.render(1, 120);
+    assert_eq!(single.len(), 1);
+    assert!(single[0].contains("first") && !single[0].contains("Default"));
+    for columns in [1, 2, 8, 20] {
+        bar.render(2, columns);
+    }
+}
+
+#[test]
+fn tab_bar_group_plus_matches_tab_plus_styling_with_hover_arrows_and_dimming() {
+    let mut bar = Bar::new();
+    bar.tabs(&[
+        tab(0, "main", true),
+        tab(1, "second", false),
+        grouped(tab(2, "other", false), 1, "Other"),
+    ]);
+    let button = |bar: &mut Bar, target| {
+        let frame = bar.cells(2, 80);
+        let (row, columns) = bar.at(target);
+        frame[row][columns].to_vec()
+    };
+    for (arrow_fonts, dimmed) in [(false, false), (false, true), (true, false), (true, true)] {
+        bar.mode(&ModeInfo {
+            session_dimmed: Some(dimmed),
+            ..mode(arrow_fonts)
+        });
+        let plain = button(&mut bar, Target::NewGroup);
+        assert_eq!(plain, button(&mut bar, Target::NewTab));
+        bar.hover(bar.start(Target::NewGroup));
+        let hovered = button(&mut bar, Target::NewGroup);
+        assert_eq!(plain == hovered, arrow_fonts || dimmed);
+        bar.hover(bar.start(Target::NewTab));
+        assert_eq!(plain, button(&mut bar, Target::NewGroup));
+        assert_eq!(hovered, button(&mut bar, Target::NewTab));
+        bar.hover((1, 79));
+    }
+}
+
+#[test]
+fn tab_bar_group_items_match_tab_hover_with_arrows_and_dimming() {
+    let mut bar = Bar::new();
+    // Skip the flat first edge while preserving alternating tile colors.
+    let tabs: Vec<_> = ["first", "second", "inactive", "selected", "hidden"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let tab = tab(index, name, index == 3);
+            if index == 4 {
+                grouped(tab, 0, "inactive")
+            } else {
+                grouped(tab, 1, "selected")
+            }
+        })
+        .collect();
+    bar.tabs(&tabs);
+    let item = |bar: &mut Bar, target| {
+        let frame = bar.cells(2, 120);
+        let (row, columns) = bar.at(target);
+        frame[row][columns].to_vec()
+    };
+    for (arrow_fonts, dimmed) in [(false, false), (false, true), (true, false), (true, true)] {
+        bar.mode(&ModeInfo {
+            session_dimmed: Some(dimmed),
+            ..mode(arrow_fonts)
+        });
+        for index in [0, 1] {
+            let (group, tab) = (Target::Group(index), Target::Tab(index + 2));
+            let plain = item(&mut bar, group);
+            assert_eq!(plain, item(&mut bar, tab));
+            bar.hover(bar.start(group));
+            let hovered = item(&mut bar, group);
+            assert_eq!(plain == hovered, index == 1 || arrow_fonts || dimmed);
+            bar.hover(bar.start(tab));
+            assert_eq!(plain, item(&mut bar, group));
+            assert_eq!(hovered, item(&mut bar, tab));
+            bar.hover((0, 119));
+            assert_eq!(plain, item(&mut bar, tab));
+        }
+    }
+}
+
+#[test]
+fn tab_bar_disabled_groups_show_all_tabs_and_move_chrome_on_live_mode_updates() {
+    let mut bar = Bar::new();
+    let mut current = grouped(tab(1, "current", true), 1, "group-1");
+    current.active_swap_layout_name = Some("vertical".into());
+    bar.tabs(&[grouped(tab(0, "other", false), 0, "group-0"), current]);
+    let mut mode = ModeInfo {
+        session_name: Some(SessionName::from("session")),
+        tab_groups: Some(true),
+        ..Default::default()
+    };
+    bar.mode(&mode);
+    assert!(!bar.render(2, 180).concat().contains("other"));
+    mode.tab_groups = Some(false);
+    assert!(bar.mode(&mode));
+    let frame = bar.render(2, 180);
+    assert_eq!(frame.len(), 1);
+    for label in ["host", "(session)", "other", "current", "VERTICAL"] {
+        assert!(frame[0].contains(label), "missing {label}: {frame:?}");
+    }
+    assert!(!frame[0].contains("group-"));
+    assert!(!bar.drawn(Target::NewGroup));
+    bar.click(bar.start(Target::Tab(0)), switch(1));
+    for columns in [1, 2, 8, 20] {
+        bar.render(1, columns);
+    }
+    mode.tab_groups = Some(true);
+    bar.mode(&mode);
+    let frame = bar.render(2, 180);
+    assert!(frame[0].contains("group-0") && frame[0].contains("group-1"));
+    assert!(!frame.concat().contains("other"));
+}
+
+#[test]
+fn tab_bar_project_row_owns_session_details_indicators_and_breadcrumb_clicks() {
+    let mut bar = Bar::new();
+    bar.mode(&nested(mode(false)));
+    let other = grouped(tab(1, "main", false), 1, "Other");
+    let project = grouped(tab(0, "main", true), 0, "Project");
+    bar.tabs(&[project.clone(), other]);
+    bar.hint(4, "HINT");
+    let frame = bar.render(2, 100);
+    for text in ["host", "parent ▸ child", "Project"] {
+        assert!(frame[0].contains(text), "{text}: {frame:?}");
+    }
+    // The status ends one column before the edge.
+    assert!(frame[0].ends_with("HINT") && width(&frame[0]) == 99);
+    assert!(frame[1].contains("main") && frame[1].contains('+'));
+    assert!(!frame[1].contains("host") && !frame[1].contains("HINT"));
+    bar.click((0, 7), PluginCommand::FocusHostSession);
+    bar.click_does_nothing((1, 7));
+    bar.click(
+        bar.start(Target::Group(1)),
+        run(Action::SwitchTabGroup { id: 1 }),
+    );
+    bar.event(Event::InputReceived);
+    bar.event(Event::ActivePaneScroll(Some((3, 10))));
+    let frame = bar.render(2, 100);
+    assert!(frame[0].contains("[ SCROLL 3/10 ]") && !frame[1].contains("SCROLL"));
+    let mut alone = project;
+    alone.active_swap_layout_name = Some("stack".into());
+    bar.tabs(&[alone]);
+    for columns in [1, 10, 25, 40] {
+        bar.render(2, columns);
+    }
+    let frame = bar.render(2, 100);
+    assert_eq!(frame.len(), 1);
+    for text in ["host", "main", "STACK"] {
+        assert!(frame[0].contains(text), "{text}: {frame:?}");
+    }
+}
+
+#[test]
+fn tab_bar_project_overflow_clicks_account_for_the_host_prefix() {
+    let mut bar = Bar::new();
+    let tabs: Vec<_> = (0..6)
+        .map(|id| grouped(tab(id, "main", id == 5), id as u32, &format!("Project{id}")))
+        .collect();
+    bar.tabs(&tabs);
+    let frame = bar.render(2, 30).remove(0);
+    for text in ["host", "Project5", "+5"] {
+        assert!(frame.contains(text), "{text}: {frame}");
+    }
+    let marker = frame
+        .chars()
+        .position(|character| character == '+')
+        .unwrap();
+    bar.click((0, marker), run(Action::SwitchTabGroup { id: 4 }));
+    bar.click_does_nothing((0, 1));
+}
+
+#[test]
+fn tab_bar_group_and_tab_plus_buttons_have_separate_actions_and_hover_state() {
+    let mut bar = Bar::new();
+    bar.mode(&mode(false));
+    bar.tabs(&[
+        grouped(tab(0, "main", true), 0, "Default"),
+        grouped(tab(1, "main", false), 1, "Other"),
+    ]);
+    let rows = bar.cells(2, 80);
+    let group_button = bar.start(Target::NewGroup);
+    let tab_button = bar.start(Target::NewTab);
+    for (at, changed) in [
+        (group_button, true),
+        (group_button, false),
+        (tab_button, true),
+        (tab_button, false),
+        (group_button, true),
+        ((1, 79), true),
+        ((1, 79), false),
+    ] {
+        assert_eq!(bar.hover(at), changed, "{at:?}");
+    }
+    // The focused group has nothing to highlight.
+    bar.hover(bar.start(Target::Group(0)));
+    assert_eq!(bar.cells(2, 80), rows);
+    let other = bar.start(Target::Group(1));
+    for at in [other, group_button, other] {
+        assert!(bar.hover(at));
+    }
+    bar.click(group_button, run(Action::NewTabGroup));
+    bar.click(tab_button, NEW_TAB);
+    assert!(bar.hover(group_button));
+    // Without the group row, its button is neither hovered nor clickable.
+    bar.render(1, 80);
+    assert!(!bar.hover((0, 79)));
+    assert!(!bar.drawn(Target::NewGroup));
+    bar.render(2, 80);
+    assert!(bar.hover(group_button));
+}
+
+#[test]
+fn tab_bar_group_plus_hit_range_follows_width_status_and_arrow_font_changes() {
+    let mut bar = Bar::new();
+    for arrow_fonts in [false, true] {
+        bar.mode(&mode(arrow_fonts));
+        bar.tabs(&[
+            grouped(tab(0, "main", true), 0, "Default"),
+            grouped(tab(1, "main", false), 1, "Other"),
+        ]);
+        let wide = bar.render(2, 80).remove(0);
+        let button = (
+            0,
+            wide.chars().position(|character| character == '+').unwrap(),
+        );
+        bar.hover(button);
+        assert!(!bar.hover(button));
+        for columns in [1, 10, 16] {
+            let row = bar.render(2, columns).remove(0);
+            assert!(!row.contains('+'), "{row}");
+            bar.click_does_nothing(button);
+        }
+        bar.hint(62, &"h".repeat(62));
+        let row = bar.render(2, 80).remove(0);
+        assert!(row.contains("hhh") && !row.contains('+'), "{row}");
+        bar.click_does_nothing(button);
+        bar.event(Event::InputReceived);
+        assert_eq!(bar.render(2, 80)[0], wide);
+        bar.click(button, run(Action::NewTabGroup));
+    }
+}
+
+#[test]
+fn tab_bar_strips_control_characters_and_survives_refused_commands() {
+    let mut bar = Bar::new();
+    let mut active = grouped(tab(0, "ma\x1b[31m\rin", true), 0, "De\nfault");
+    active.active_swap_layout_name = Some("sta\x07ck".into());
+    bar.mode(&ModeInfo {
+        session_name: Some(SessionName::from("sess\x1b]0;x\x07ion")),
+        ..mode(true)
+    });
+    bar.tabs(&[active, grouped(tab(1, "other", false), 1, "Other")]);
+    let Ok(Value::Frame(frame)) = bar.0.render(CLIENT, 2, 120).unwrap().value else {
+        panic!("missing frame")
+    };
+    assert!(!frame.contains("\x1b[31m") && !frame.contains("\x1b]") && !frame.contains('\x07'));
+    assert_eq!(frame.matches(['\r', '\n']).count(), 2, "{frame:?}");
+    let button = bar.start(Target::NewTab);
+    let command = serde_json::json!({"NewTab": {"name": null, "cwd": null}});
+    bar.0.expect_raw(command, Err("refused".into()));
+    bar.event(Event::Mouse(Mouse::LeftClick(button.0 as isize, button.1)));
+}

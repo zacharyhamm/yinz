@@ -463,8 +463,8 @@ fn clicking_a_hidden_entry_swaps_it_in() {
 fn alt_clicking_a_hidden_entry_marks_it_without_selecting() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("mouse_mode true\nadvanced_mouse_actions true")
-        // The group overlay is an SDK builtin, which runs only under the real plugin server. Each
-        // shell names its own pane, which would otherwise be renamed after the running program.
+        // Each shell names its own pane, which would otherwise be renamed after the running
+        // program.
         .start_with_plugin_server(
             "printf '\\033]0;Pane #%s\\007$ ' $((YINZ_PANE_ID + 1)); exec cat",
         );

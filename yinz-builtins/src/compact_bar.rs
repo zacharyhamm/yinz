@@ -125,11 +125,11 @@ fn clip(text: &str, cols: usize) -> Cow<'_, str> {
     format!("{}…", &text[..end]).into()
 }
 
-fn dimmed(mode: &ModeInfo) -> bool {
+pub(super) fn dimmed(mode: &ModeInfo) -> bool {
     mode.session_dimmed == Some(true) || mode.session_ascended == Some(true)
 }
 
-fn edge(mode: &ModeInfo) -> &'static str {
+pub(super) fn edge(mode: &ModeInfo) -> &'static str {
     if mode.capabilities.arrow_fonts {
         ""
     } else {
@@ -260,6 +260,23 @@ fn tab_title<'a>(mode: &ModeInfo, tab: &'a TabInfo) -> Cow<'a, str> {
     }
 }
 
+/// The color slots of the other clients focused on a tab. An older host sends no slots, and
+/// its client IDs are the slots.
+pub(super) fn client_slots(tab: &TabInfo) -> Vec<ColorSlot> {
+    if tab.other_focused_client_slots.is_empty() {
+        tab.other_focused_clients
+            .iter()
+            .filter_map(|id| u8::try_from(id.get()).ok().and_then(ColorSlot::new))
+            .collect()
+    } else {
+        tab.other_focused_client_slots
+            .iter()
+            .flatten()
+            .copied()
+            .collect()
+    }
+}
+
 fn tab(mode: &ModeInfo, tab: &TabInfo, alternate: bool, title_budget: usize, cols: usize) -> Run {
     let colors = mode.style.colors;
     let dim = dimmed(mode);
@@ -297,19 +314,7 @@ fn tab(mode: &ModeInfo, tab: &TabInfo, alternate: bool, title_budget: usize, col
     let mut players = Run::default();
     if !tab.other_focused_clients.is_empty() {
         players.append(paint("[", Some(fg), bg, &attrs));
-        let slots = if tab.other_focused_client_slots.is_empty() {
-            tab.other_focused_clients
-                .iter()
-                .filter_map(|id| u8::try_from(id.get()).ok().and_then(ColorSlot::new))
-                .collect()
-        } else {
-            tab.other_focused_client_slots
-                .iter()
-                .flatten()
-                .copied()
-                .collect::<Vec<_>>()
-        };
-        for slot in slots {
+        for slot in client_slots(tab) {
             let (primary, secondary) = slot.colors(colors.multiplayer_user_colors);
             players.append(paint(" ", Some(secondary), primary, &[]));
         }
@@ -335,7 +340,7 @@ fn tab(mode: &ModeInfo, tab: &TabInfo, alternate: bool, title_budget: usize, col
     tile(mode, body, bg, &[])
 }
 
-fn marker_label(count: usize, left: bool) -> String {
+pub(super) fn marker_label(count: usize, left: bool) -> String {
     let count = if count < 10_000 {
         count.to_string()
     } else {

@@ -131,7 +131,7 @@ fn steel_source_resolution_shares_the_builtin_session_generation() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
     std::fs::create_dir_all(&root).unwrap();
-    let entry = root.join("tab-bar.scm");
+    let entry = root.join("status-bar.scm");
     std::fs::write(&entry, "; old entry").unwrap();
     std::fs::write(root.join("dependency.scm"), "; old dependency").unwrap();
     // Pin through the builtin crate, then resolve through Steel after publication.
@@ -151,7 +151,7 @@ fn steel_source_resolution_shares_the_builtin_session_generation() {
         "; old dependency"
     );
     assert_eq!(
-        std::fs::read_to_string(builtin_path(data.path(), "tab-bar").unwrap()).unwrap(),
+        std::fs::read_to_string(builtin_path(data.path(), "status-bar").unwrap()).unwrap(),
         "; old entry"
     );
 }

@@ -67,7 +67,7 @@ const SHELL_ONLY: &str = r#"layout {
 /// A shell that says when it is up and repeats each line typed into it.
 const SHELL: &str = "printf 'SHELL READY\\r\\n'\nwhile IFS= read -r line; do printf 'SHELL GOT <%s>\\r\\n' \"$line\"; done\n";
 
-/// Stub agents. SDK builtins run only in a real server, so launches start real processes: each
+/// Stub agents. These sessions use the real plugin server, so launches start real processes: each
 /// stub records how it was started, says which launch it is, and repeats what is typed into it.
 struct Agents {
     records: tempfile::TempDir,
@@ -342,8 +342,8 @@ fn one_duplicate_press_with_two_clients_starts_one_agent() {
     yinz.quit();
 }
 
-/// An in-process server has no verified image to run SDK builtins from. A press then reports the
-/// failure in a toast and in the plugin's status, and leaves the source as it was.
+/// This server refuses SDK builtins, as one without a verified image to run them from does. A press
+/// then reports the failure in a toast and in the plugin's status, and leaves the source as it was.
 #[test]
 fn a_duplicate_that_cannot_start_adds_no_pane_and_leaves_the_source_usable() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
@@ -351,6 +351,7 @@ fn a_duplicate_that_cannot_start_adds_no_pane_and_leaves_the_source_usable() {
         .with_layout(LayoutInfo::Stringified(
             "layout { pane command=\"claude\"; }".into(),
         ))
+        .refuse_sdk_builtins()
         .start();
     let source = yinz.expect_pty_spawn();
     source.output(b"SOURCE READY\r\n");

@@ -6,8 +6,8 @@
 //! part welded to the host: which events actually arrive, and whether the pane handoff and teardown
 //! really happen.
 //!
-//! The finder is an SDK builtin, which runs only under the real plugin server, so these sessions
-//! have real PTYs. No real `fzf` is involved: a stand-in on `PATH` reads the test's choice from its
+//! These sessions use the real plugin server, so the finder runs as installed and its panes have
+//! real PTYs. No real `fzf` is involved: a stand-in on `PATH` reads the test's choice from its
 //! terminal. Scripted viewers take the place of editors.
 
 use std::{

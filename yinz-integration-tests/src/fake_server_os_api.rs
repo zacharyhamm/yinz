@@ -72,6 +72,9 @@ pub struct FakeServerOsApi {
     orphan_sweeps: Arc<Mutex<Vec<String>>>,
     orphan_sweep_error: Arc<Mutex<Option<String>>>,
     metadata_barrier: Arc<Mutex<Option<MetadataBarrier>>>,
+    /// Treat this server like a production one, which refuses to run SDK builtins from an
+    /// executable that is not its own.
+    pub refuse_sdk_builtins: bool,
     #[cfg(test)]
     pub(crate) agent_report: Arc<Mutex<Option<yinz_server::pty_host::client::AgentReportCb>>>,
 }
@@ -503,6 +506,9 @@ impl ClientTransport for FakeServerOsApi {
 impl ServerEnvironment for FakeServerOsApi {
     fn load_palette(&self) -> Palette {
         default_palette()
+    }
+    fn uses_test_companion(&self) -> bool {
+        !self.refuse_sdk_builtins
     }
     fn get_cwd(&self, pid: ProcessId) -> Option<PathBuf> {
         self.cwds.lock().unwrap().get(&pid).cloned()

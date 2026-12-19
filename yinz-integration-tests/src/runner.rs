@@ -34,6 +34,7 @@ pub struct TestRunner {
     stdout_tap: Option<crossbeam::channel::Sender<Vec<u8>>>,
     skip_concurrency_slot: bool,
     timezone: Option<Option<String>>,
+    refuse_sdk_builtins: bool,
 }
 
 impl TestRunner {
@@ -49,7 +50,15 @@ impl TestRunner {
             stdout_tap: None,
             skip_concurrency_slot: false,
             timezone: None,
+            refuse_sdk_builtins: false,
         }
+    }
+
+    /// Make the in-process server refuse SDK builtins, including the tab bar, as a production
+    /// server without a verified executable does.
+    pub fn refuse_sdk_builtins(mut self) -> Self {
+        self.refuse_sdk_builtins = true;
+        self
     }
 
     /// Override the report, including an explicit missing report, without changing process TZ.
@@ -100,7 +109,8 @@ impl TestRunner {
         self.start_session(None)
     }
 
-    /// SDK builtins must run from a verified server image. Use real PTYs with a scripted shell.
+    /// Run the server in its own process, from its verified image. Use real PTYs with a
+    /// scripted shell.
     /// The session ends only after every other child of this process, so end in-process sessions
     /// before it.
     pub fn start_with_plugin_server(self, script: &str) -> TestSession {
@@ -146,7 +156,8 @@ impl TestRunner {
             test_env::acquire_concurrency_slot()
         };
 
-        let fake_server_os_api = FakeServerOsApi::default();
+        let mut fake_server_os_api = FakeServerOsApi::default();
+        fake_server_os_api.refuse_sdk_builtins = self.refuse_sdk_builtins;
         let server_thread: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
         let mut server_owner = None;
         let server_spawner: Box<dyn FnOnce(PathBuf) + Send> = if let Some(mut server) = server {
@@ -1033,7 +1044,8 @@ impl TestSession {
                 .as_ref()
                 .and_then(|config| config.parent().map(|parent| parent.to_path_buf()));
         }
-        let fake_server_os_api = FakeServerOsApi::default();
+        let mut fake_server_os_api = FakeServerOsApi::default();
+        fake_server_os_api.refuse_sdk_builtins = self.fake_server_os_api.refuse_sdk_builtins;
         let server_thread: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
         let server_spawner = in_process_server_spawner(
             fake_server_os_api.clone(),

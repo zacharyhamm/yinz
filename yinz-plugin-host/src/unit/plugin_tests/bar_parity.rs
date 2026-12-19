@@ -28,7 +28,6 @@ pub(super) struct Pair {
     pub(super) mode: ModeInfo,
     pub(super) cache: tempfile::TempDir,
     status_bar: bool,
-    tab_bar: bool,
     compact_bar: bool,
 }
 
@@ -148,10 +147,6 @@ impl Pair {
                 &mut root,
             )
             .unwrap();
-        if name == "tab-bar" {
-            // Replay the recorded 40-column cap; builtin tests cover the current 45-column cap.
-            steel.eval("(set! tab-title-ceiling 40)").unwrap();
-        }
         steel.load(json!(configuration)).unwrap();
         let mut pair = Self {
             deno_commands: vec![],
@@ -165,7 +160,6 @@ impl Pair {
             mode: ModeInfo::default(),
             cache,
             status_bar: name == "status-bar",
-            tab_bar: name == "tab-bar",
             compact_bar: name == "compact-bar",
         };
         pair.reference(json!(["load"]));
@@ -334,13 +328,7 @@ impl Pair {
         let (expected, actual) = self.reference(json!(["render", rows, cols]));
         let expected = expected.as_str().unwrap();
         let actual = actual.as_str().unwrap().replace('\n', "\n\r");
-        // Recorded tab bars have one row; group rows have separate builtin and whole-app tests.
-        let steel_rows = if self.tab_bar { rows.min(1) } else { rows };
-        let steel = self
-            .steel
-            .render(steel_rows, cols)
-            .unwrap()
-            .replace('\n', "\n\r");
+        let steel = self.steel.render(rows, cols).unwrap().replace('\n', "\n\r");
         self.compare_commands();
         let cells = |text: &str| -> Vec<Vec<TerminalCharacter>> {
             let mut grid = Grid::new(
@@ -421,32 +409,6 @@ impl Pair {
                             style.bold = Some(AnsiCode::On);
                             style.dim = Some(AnsiCode::Reset);
                         });
-                    }
-                }
-            }
-        }
-        if self.tab_bar && !self.mode.capabilities.arrow_fonts {
-            let parts = self.steel.value("parts").unwrap();
-            if parts
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|part| part["tab"] == 0 && !part["part"].as_str().unwrap().contains("← +"))
-            {
-                // The frozen reference predates the first tab's flat edge; narrow bars can wrap.
-                for (before, after) in steel_expected
-                    .iter_mut()
-                    .flatten()
-                    .zip(steel_cells.iter().flatten())
-                {
-                    if before.character == ''
-                        && after.character == ''
-                        && before.styles.foreground != after.styles.foreground
-                    {
-                        before
-                            .styles
-                            .update(|style| style.foreground = style.background);
-                        break;
                     }
                 }
             }

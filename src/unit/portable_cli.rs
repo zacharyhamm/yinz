@@ -1789,7 +1789,7 @@ fn plugin_cli_targets_resolve_managed_names_and_explicit_paths() {
         std::fs::write(root.join(name), "(define invalid").unwrap();
     }
     std::fs::write(managed.join("fallback.scm"), "(define valid 1)").unwrap();
-    std::fs::write(root.join("config.kdl"), format!("user_plugin_dir \"{}\"\nplugins {{ fallback location=\"file:fallback.scm\"; selected location=\"file:{}\"; builtin location=\"yinz:tab-bar\"; wasm location=\"file:missing.wasm\"; }}\n", managed.display(), root.join("selected.scm").display())).unwrap();
+    std::fs::write(root.join("config.kdl"), format!("user_plugin_dir \"{}\"\nplugins {{ fallback location=\"file:fallback.scm\"; selected location=\"file:{}\"; builtin location=\"yinz:status-bar\"; wasm location=\"file:missing.wasm\"; }}\n", managed.display(), root.join("selected.scm").display())).unwrap();
     for name in ["foo", "foo.scm", "folder/foo", "fallback"] {
         let report = success(
             command(root)

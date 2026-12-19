@@ -98,7 +98,8 @@ fn assert_startup_has_no_floating_pane(config: &str) {
     yinz.quit();
 }
 
-/// The layout bars are the only plugin panes, and both are tiled and visible.
+/// The layout bars are the only plugin panes, and both are tiled and visible. A bar that cannot
+/// start keeps its pane.
 fn assert_only_bars_have_plugin_panes(yinz: &TestSession) {
     let (code, json) = yinz.run_cli_action_reporting(CliAction::ListPanes {
         tab: false,
@@ -145,7 +146,7 @@ fn default_background_plugins_add_no_pane_beside_the_layout_bars() {
         "configuration-palette",
         "link",
     ];
-    // SDK builtins run from the server's own binary, which in-process servers do not have.
+    // Run the server as installed, with SDK builtins from its own verified binary.
     let mut yinz = TestRunner::new(TERMINAL_SIZE).start_with_plugin_server("printf '$ '; exec cat");
     yinz.wait_until("terminal ready", |grid| grid.contains("$ "));
     yinz.wait_for_app_load();
@@ -166,14 +167,17 @@ fn default_background_plugins_add_no_pane_beside_the_layout_bars() {
     yinz.quit();
 }
 
-/// An in-process server has no verified image to run SDK builtins from. The user sees the
-/// failure in the plugin's status, not as a pane or a toast in every default session.
+/// This server refuses SDK builtins, as one without a verified image to run them from does. The
+/// user sees the failure in the plugin's status, not as a pane or a toast in every default
+/// session. The tab bar is an SDK builtin too, but the layout gives it a pane.
 #[test]
 fn default_sdk_builtin_that_cannot_start_adds_no_pane_or_toast() {
-    let mut yinz = TestRunner::new(TERMINAL_SIZE).start();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE).refuse_sdk_builtins().start();
     let terminal = yinz.expect_pty_spawn();
     terminal.output(PROMPT);
-    yinz.wait_for_app_load();
+    yinz.wait_until("status bar and prompt", |grid| {
+        grid.status_bar_appears() && grid.contains("$ ")
+    });
     let plugins = wait_for_plugins(&yinz, "plugin-palette to fail", |plugins| {
         plugins.iter().any(|status| {
             status.location == "yinz:plugin-palette" && status.state == PluginState::Failed

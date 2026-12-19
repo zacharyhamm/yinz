@@ -107,6 +107,11 @@ fn installed_builtin_configuration_palette_stale() {
     run_builtin_with_stale_source("configuration-palette");
 }
 
+#[test]
+fn installed_builtin_tab_bar_stale() {
+    run_builtin_with_stale_source("tab-bar");
+}
+
 macro_rules! builtin_cases {
     ($($case:ident => $tag:literal),+ $(,)?) => {
         const CASE_TAGS: &[&str] = &[$($tag),+];
@@ -422,7 +427,7 @@ fn installed_async_plugin_api_returns_results_and_cancels_while_input_continues(
 (define (load configuration)
   (yinz-then (yinz-wait-for-permissions '("AuthorPlugins")) (lambda (_)
     (yinz-command (hash "Subscribe" '("Key")))
-    (yinz-then (yinz-test-plugin "tab-bar" (hash "kind" "unit" "filter" "session")) (lambda (report)
+    (yinz-then (yinz-test-plugin "status-bar" (hash "kind" "unit" "filter" "session")) (lambda (report)
       (yinz-log (string-append "API_REPORT " (yinz-json-string report)))
       (set! pending (yinz-test-plugin "hanging.test.scm" (hash "kind" "unit")))
       (set! status "test running; press c to cancel") (yinz-request-render)
@@ -557,7 +562,7 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
         let config = root.path().join("config.kdl");
         std::fs::write(
             &config,
-            format!("plugins {{ tab-bar location=\"{url}\"; }}\n"),
+            format!("plugins {{ status-bar location=\"{url}\"; }}\n"),
         )
         .unwrap();
         command.arg("--config").arg(config);
@@ -565,7 +570,7 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
     let result = command
         .arg("--data-dir")
         .arg(root.path().join("data/yinz"))
-        .args(["plugins", "test", "tab-bar", "--kind", "unit", "--json"])
+        .args(["plugins", "test", "status-bar", "--kind", "unit", "--json"])
         .current_dir(root.path())
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -588,13 +593,22 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
     assert_eq!(
         names,
         [
-            "tab bar starts empty and handles hint replacement, clearing, and full frames",
-            "project row owns session details, indicators, and breadcrumb clicks",
-            "project overflow clicks account for the host prefix",
-            "group and tab plus buttons have separate actions and hover state",
-            "group plus hit range follows width status and arrow font changes",
-            "tab bar flows its parts around a top row cutout",
-            "a top row cutout applies to the group row, not the tabs under it",
+            "status bar keeps drawing when tip cache fails: FsMetadata",
+            "status bar keeps drawing when tip cache fails: FsRead",
+            "status bar keeps drawing when tip cache fails: FsWrite",
+            "status bar keeps drawing when tip cache fails: malformed",
+            "status bar keeps drawing when tip cache fails: invalid counts",
+            "status bar tip cache threshold and version: test/20",
+            "status bar tip cache threshold and version: old/300",
+            "status bar deduplicates timers through repeated Alt and pointer reveals",
+            "status bar rearms when a backward clock step makes its timer early",
+            "status bar keeps scheduling after a forward clock step",
+            "status bar schedules before an outstanding timer after a forward clock step",
+            "status bar refreshes the UTC offset at the next whole hour",
+            "status bar names the Agents picker binding",
+            "status bar names the Tab-mode arrows for bindings that also leave the mode",
+            "status bar clipboard messages clear on input and live Alt release restores the clock",
+            "status bar draws while session discovery is unavailable",
         ]
     );
 }

@@ -48,8 +48,9 @@ URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
 
 Run any one case from the repository root. The inventory checks compare the
 case table with the required tags and installed drivers. Only source-backed
-builtins have Scheme entrypoints. The shared-test driver exercises the bundled
-Rust SDK pane through its URL. The session-palette, layout-palette, plugin-palette and
+builtins have Scheme entrypoints. The shared-test and tab-bar drivers exercise
+bundled Rust SDK panes through their URLs. Tab-bar unit tests are in
+`yinz-builtins/src/unit/tab_bar.rs`. The session-palette, layout-palette, plugin-palette and
 configuration-palette drivers do the same for background palette providers.
 Their unit tests are in `yinz-builtins/src/unit/layout_palette.rs`, and in
 `session_palette.rs`, `session_palette_actions.rs`,
@@ -72,6 +73,7 @@ cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_bui
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_strider$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_strider_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_tab_bar$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_tab_bar_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_status_bar$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_context_menu$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_link$/)' --no-tests fail

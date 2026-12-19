@@ -70,15 +70,19 @@ impl Recipe {
                     || format!("builtin yinz:{tag} requires a verified server executable");
                 let pin = env.worker_image.as_ref().with_context(verified)?;
                 anyhow::ensure!(
-                    pin.verified_image().with_context(verified)?,
+                    pin.verified_image().with_context(verified)? || pin.is_test_companion(),
                     "{}",
                     verified()
                 );
-                let image = pin.image().with_context(verified)?;
+                let image = pin.image();
+                let program = match &image {
+                    Some(image) => image.checked_path().with_context(verified)?,
+                    None => pin.path(),
+                };
                 Self::Command {
                     server_environment,
                     env: Default::default(),
-                    program: image.checked_path().with_context(verified)?.to_owned(),
+                    program: program.to_owned(),
                     args: [BUILTIN_SDK_RUNNER_ARG.into(), tag.into()].into(),
                     payload: Payload {
                         root: env.plugin_own_data_dir.clone(),
@@ -86,7 +90,7 @@ impl Recipe {
                         runner: Value::String(v::BUILTIN_PERMISSION_CANCELLATION.into()),
                     },
                 }
-                .prepare_command(Some(image))?
+                .prepare_command(image)?
             },
             command @ Self::Command { .. } => command.prepare_command(None)?,
         };

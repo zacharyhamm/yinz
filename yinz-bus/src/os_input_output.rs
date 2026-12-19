@@ -491,6 +491,13 @@ pub trait ClientTransport: Send + Sync {
 /// Process metadata, palette, and file access used by the server.
 pub trait ServerEnvironment: Send + Sync {
     fn load_palette(&self) -> Palette;
+    /// Whether this server runs inside a test process, so SDK builtins have to start from the
+    /// test run's server binary. Production backends must keep the default: their servers run
+    /// SDK builtins only from their own verified executable.
+    #[doc(hidden)]
+    fn uses_test_companion(&self) -> bool {
+        false
+    }
     /// Returns the current working directory for a given pid
     fn get_cwd(&self, pid: ProcessId) -> Option<PathBuf>;
     /// Returns the current working directory for multiple pids

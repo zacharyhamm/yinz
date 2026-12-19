@@ -107,6 +107,14 @@ pub struct PinnedGeneration(
     Arc<plugin_authoring::worker::PinnedExecutable>,
 );
 
+impl PinnedGeneration {
+    /// See [`plugin_authoring::worker::PinnedExecutable::into_test_companion`].
+    #[doc(hidden)]
+    pub fn with_test_companion(self) -> Self {
+        Self(self.0, self.1.into_test_companion())
+    }
+}
+
 pub fn pin_generation(data_dir: &std::path::Path) -> Result<PinnedGeneration> {
     std::fs::create_dir_all(data_dir.join("plugins"))
         .context("create builtin generation parent")?;

@@ -143,9 +143,30 @@ pub struct PinnedExecutable {
     image: Option<std::sync::Arc<VerifiedImage>>,
     path: PathBuf,
     _directory: Option<tempfile::TempDir>,
+    /// Set on a test server's companion. Keeps the pin that owns `path` alive.
+    companion_of: Option<std::sync::Arc<PinnedExecutable>>,
 }
 
 impl PinnedExecutable {
+    /// Lets an in-process test server run SDK builtins from this executable, which stands in
+    /// for the server binary the test process is not. The server OS backend selects it in
+    /// code; a verified image needs no companion and stays as it is.
+    #[doc(hidden)]
+    pub fn into_test_companion(self: std::sync::Arc<Self>) -> std::sync::Arc<Self> {
+        if self.image.is_some() || self.is_test_companion() {
+            return self;
+        }
+        std::sync::Arc::new(Self {
+            image: None,
+            path: self.path.clone(),
+            _directory: None,
+            companion_of: Some(self),
+        })
+    }
+    #[doc(hidden)]
+    pub fn is_test_companion(&self) -> bool {
+        self.companion_of.is_some()
+    }
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -182,6 +203,7 @@ pub fn pin_server_executable() -> Result<std::sync::Arc<PinnedExecutable>> {
             path: image.checked_path()?.to_owned(),
             image: Some(image),
             _directory: None,
+            companion_of: None,
         }
     } else {
         let test_generation = std::env::var_os("YINZ_TEST_WORKER_GENERATION");
@@ -212,6 +234,7 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
                 image: None,
                 path: generation,
                 _directory: None,
+                companion_of: None,
             });
         }
     }
@@ -228,6 +251,7 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
                 image: None,
                 path: format!("/proc/{}/exe", std::process::id()).into(),
                 _directory: None,
+                companion_of: None,
             });
         }
     }
@@ -241,6 +265,7 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
         image: None,
         path,
         _directory: Some(directory),
+        companion_of: None,
     })
 }
 

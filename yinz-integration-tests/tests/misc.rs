@@ -11,8 +11,7 @@ use yinz_integration_tests::{
 /// notices it, which can happen at any point in a test.
 const TITLED_SHELL: &str = "printf '\\033]0;Pane #%s\\007$ ' $((YINZ_PANE_ID + 1)); exec cat";
 
-/// Two real shells side by side with the right one focused. The pane-group overlay is an SDK
-/// builtin, which runs only under the real plugin server.
+/// Two real shells side by side with the right one focused.
 fn start_with_two_shells(size: Size) -> TestSession {
     let yinz = TestRunner::new(size).start_with_plugin_server(TITLED_SHELL);
     // A narrow status bar keeps only this much of its keys.

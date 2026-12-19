@@ -2,7 +2,7 @@
 
 These compressed JSON files contain observations from the original Wasm and Deno plugins.
 The migration compared each original plugin with its Scheme port before removing the old runtimes.
-The fixtures preserve that evidence and continue to test the real Steel implementation.
+The fixtures preserve that evidence and continue to test the current Scheme and Rust implementations.
 
 The validation ran on 2026-10-14 with this worktree's own Wasm artifacts and native compilation worker.
 It used `rustc 1.99.0 (b940084d7 2026-09-28)` on `x86_64-unknown-linux-gnu`.
@@ -72,7 +72,7 @@ The Session Manager, Layout Manager, and Plugin Manager traces were removed with
 those windows. Their replacements have palette unit and real-session integration tests.
 
 Replay runs the Scheme plugin and the test's host services normally.
-The shared-test and link traces now test their Rust SDK implementations instead.
+The shared-test, link, multiple-select and tab-bar traces now test their Rust SDK implementations instead.
 The original link plugin read files through WASI, so its traces have no filesystem calls.
 Its replay adds the expected `FsList` and `FsMetadata` calls; the fixture files are not edited.
 The file-finder traces also test its Rust SDK implementation.
@@ -169,6 +169,11 @@ The configuration-palette recording replays against the Rust plugin that replace
 It compares every command and reply. The replay maps the recorded callback numbers, because the Rust
 SDK numbers a form's actions before its submission, and escapes recorded labels and titles, because
 the Rust plugin sends them as Markdown. The fixture file is not edited.
+
+The tab-bar recordings compare every cell with the Rust plugin, along with commands and update
+decisions. They predate tab groups, so they cover a single row, and they used a 40-column name cap
+where the shipped one is 45. Replay sets that cap. The group row and the shipped cap have unit tests
+in `yinz-builtins/src/unit/tab_bar.rs`. The fixture files are not edited.
 
 ## Run the comparisons
 

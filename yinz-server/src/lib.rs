@@ -3867,6 +3867,11 @@ fn init_session(
     let generation = startup_stage("server.pin_builtin_generation", || {
         yinz_plugin_host::pin_generation(&data_dir)
     })?;
+    let generation = if os_input.uses_test_companion() {
+        generation.with_test_companion()
+    } else {
+        generation
+    };
     // Panes run in their own working directories, so a relative `--data-dir` is resolved
     // here, against the server's. No pane exists yet, as for `set_pty_host_enabled` below.
     os_input.set_session_data_dir(

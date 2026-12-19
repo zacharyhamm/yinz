@@ -201,10 +201,35 @@ fn v1_launch_origin_requires_verified_image() {
     let borrowed = pin_executable(&binary, Some(&binary)).unwrap();
     assert!(!borrowed.verified_image().unwrap());
     assert!(borrowed.image().is_none());
+    assert!(!pin.is_test_companion() && !borrowed.is_test_companion());
     #[cfg(target_os = "linux")]
     {
         generation_identity::verify(pin.path()).unwrap();
         let wrong = tempfile::NamedTempFile::new().unwrap();
         assert!(generation_identity::verify(wrong.path()).is_err());
     }
+}
+
+#[test]
+fn worker_test_companion_keeps_its_unverified_pin_alive() {
+    let root = tempfile::tempdir().unwrap();
+    let binary = root.path().join("yinz");
+    yinz_test_support::write_warm_script(&binary, "#!/bin/sh\nprintf companion\n");
+    let pin = std::sync::Arc::new(pin_executable(&binary, None).unwrap());
+    let retained = pin.path.clone();
+    let companion = pin.clone().into_test_companion();
+    assert!(companion.is_test_companion());
+    assert!(!pin.is_test_companion());
+    // A companion never passes for the server's own verified image.
+    assert!(!companion.verified_image().unwrap());
+    assert!(companion.image().is_none());
+    let same = companion.clone().into_test_companion();
+    assert!(std::sync::Arc::ptr_eq(&same, &companion));
+    drop((pin, same));
+    assert_eq!(
+        Command::new(companion.path()).output().unwrap().stdout,
+        b"companion"
+    );
+    drop(companion);
+    assert!(!retained.exists());
 }
