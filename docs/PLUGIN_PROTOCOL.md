@@ -1145,7 +1145,7 @@ interface RunCommandAction {
   originating_plugin?: OriginatingPlugin | null; use_terminal_title?: boolean; target?: PaneTarget; remote_default_shell?: boolean;
 }
 
-interface RunCommand extends Omit<RunCommandAction, 'cmd' | 'direction'> {command: string;}
+interface RunCommand extends Omit<RunCommandAction, 'cmd' | 'direction'> {command: string; require_cwd?: boolean;}
 
 type GitRevision = {Branch: string} | {Tag: string} | {Commit: string};
 
@@ -1352,6 +1352,17 @@ that a session override or a plugin default controls.
 
 A host error means the outcome is unknown. The change may have been applied.
 `RebindKeys` keeps its null reply and checks nothing.
+
+`capabilities.kitty_keyboard` says whether this client can send exact Kitty
+keyboard chords, such as Ctrl+Shift letters or Ctrl+M apart from Enter. It is
+absent until the client's terminal answers, so treat an absent value as `false`.
+A later `ModeUpdate` carries the answer. A client that draws natively reports
+`true`. A terminal client reports `false` while `support_kitty_keyboard_protocol`
+is `false`, whatever its terminal supports.
+
+In a `RunCommand`, `require_cwd: true` makes the launch fail when `cwd` is not an
+available directory. Without it, the command starts in the directory inherited from
+the session. It applies to one launch, and saved layouts drop it.
 
 The configuration snapshot requires `templates`, a map from path patterns such
 as `keybinds/*` and `ui/pane_frames` to node lists. Each reply node holds arbitrary
@@ -1592,8 +1603,10 @@ Bare null means the reply carries no affected pane ID. Direct near-plugin
 commands can queue the launch before a bounded completion wait, so an
 unconfirmed wait can return null while the launch is still pending. The
 explicit terminal, edit, and command `…InPlaceOfPaneId` handlers report
-completion errors as guest errors. The builtin source-based
-`OpenCommandPaneNearPlugin` path also reports launch errors that way.
+completion errors as guest errors. `OpenTerminalNearPlugin` does too: its
+directory must exist, and a missing directory or a shell that cannot start is a
+guest error. Null still means unconfirmed, so do not repeat the launch on null.
+The builtin source-based `OpenCommandPaneNearPlugin` path also reports launch errors that way.
 `OpenCommandPaneInGitCheckoutNearPlugin` requires a Terminal ID for success
 and reports failure, including a missing ID, as a guest error.
 

@@ -388,7 +388,7 @@ fn secondary_modifier_changes_move_notification_shortcut_and_preserve_exclusions
             );
             pane.load(actor.clone(), Default::default(), false).unwrap();
             pane.update(actor.clone(), Event::ModeUpdate(info)).unwrap();
-            let mut press = |pane: &mut Harness<Configuration>, keys: &[&str]| {
+            let press = |pane: &mut Harness<Configuration>, keys: &[&str]| {
                 for chord in keys {
                     let event = Event::Key(key(chord));
                     pane.update(actor.clone(), event).unwrap();

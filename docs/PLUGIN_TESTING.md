@@ -54,9 +54,11 @@ the same for background palette providers. Their unit tests are in
 `yinz-builtins/src/unit/layout_palette.rs` and `plugin_palette.rs` beside it. The
 new-agent driver launches stub agents, and its unit tests are in `new_agent.rs`
 there. The strider driver exercises the file browser pane, whose unit tests are
-in `strider.rs` in the same directory. A stale case repeats the driver with a
-Scheme file left by an older installation. The last command builds the
-feature-only Rust fixture and stages its driver in a temporary installation.
+in `strider.rs` in the same directory. The configuration driver covers first-run setup, with unit tests in
+`configuration.rs` there. Its leader-key cases need exact key bytes, saved files
+and second clients, so they are in `yinz-integration-tests/tests/configuration_wizard.rs`. A stale case repeats the driver with a Scheme file left by an older
+installation. The last command builds the feature-only Rust fixture and stages
+its driver in a temporary installation.
 
 ```sh
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_compact_bar$/)' --no-tests fail
@@ -86,6 +88,8 @@ cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_bui
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_palette$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_stale$/)' --no-tests fail
+cargo x integration-test -- --test configuration_wizard -j 16 --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^builtin_inventory_matches_installed_drivers$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^builtin_inventory_rejects_missing_case_and_driver$/)' --no-tests fail
 cargo x test -- -p yinz --features builtin-sdk-fixture --test portable_cli -E 'test(/^builtin_sdk_integration_driver$/)' --no-tests fail

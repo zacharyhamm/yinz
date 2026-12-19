@@ -80,6 +80,8 @@ To change key bindings from a draft the user has been editing, send
 `mode_info` is the one the draft was planned from. The reply is a `RebindOutcome`.
 A `Conflict` changed nothing, so refresh the draft and let the user try again. An
 error leaves the outcome unknown. The command needs the `Reconfigure` permission.
+Before offering a chord such as Ctrl+Shift+A, check
+`mode_info.capabilities.kitty_keyboard`. Only `Some(true)` means the client can send it.
 
 ### Rust command palette
 
@@ -873,7 +875,10 @@ terminal input.
 repository on `main`, without a commit, and registers it. Relative destinations
 resolve from the plugin's host folder; absolute destinations are host paths.
 The parent must exist, and existing destinations or conflicting registrations
-are rejected before creation. Success returns `"outcome": "ok"` and a `"project"`
+are rejected before creation. To bind the request to a parent you have already
+checked, add `"parent" (hash "device" device "inode" inode)` with that directory's
+numbers. If the path names another directory by then, the request fails and nothing
+is created. Success returns `"outcome": "ok"` and a `"project"`
 object containing the registered `"name"` and canonical `"root"`. Failure messages
 identify directories retained after partial creation. To launch afterwards, send
 `Spawn` with that project name, its explicit root as `cwd`, and
