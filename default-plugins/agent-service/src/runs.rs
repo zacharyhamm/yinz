@@ -8,7 +8,7 @@ use agent_proto::{
     agents::{self, rows, AgentPane, AgentRun, AgentStatus, RunEntry, RunEntryKind, RunOutcome},
     store::{self, Backend, Owner},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use yinz_tile::prelude::*;
 
 /// Why a held run has an unsaved change. A later reason replaces an earlier one, never the
@@ -254,7 +254,7 @@ impl Runs {
             .collect();
         let mut errors = Vec::new();
         let mut settling = Settling {
-            view: self.view(state, visible, &ended, backend, &mut errors),
+            view: self.view(state, visible, backend, &mut errors),
             now_ms,
             commands: Vec::new(),
             bound: BTreeSet::new(),
@@ -297,7 +297,6 @@ impl Runs {
         &self,
         state: &'a State,
         visible: &[AgentPane],
-        ended: &BTreeMap<u32, RunOutcome>,
         backend: &impl Backend,
         errors: &mut Vec<String>,
     ) -> View<'a> {
@@ -312,12 +311,10 @@ impl Runs {
         let visible: BTreeSet<u32> = visible.iter().map(|pane| pane.pane_id).collect();
         for (&id, pane) in &view.panes {
             let binding = self.bindings.get(&id);
-            // Only these panes can take, keep or wait for a run in this settle. An ended binding
-            // is closed before arrivals are adopted, so its pane can take another run.
+            // Only these panes can take, keep or wait for a run in this settle. A visible pane
+            // that has a run can lose it in this settle, and then takes the one its agent is on.
             let needed = if is_active(pane) {
-                any_restored
-                    || yielded.contains(&id)
-                    || ((binding.is_none() || ended.contains_key(&id)) && visible.contains(&id))
+                any_restored || yielded.contains(&id) || visible.contains(&id)
             } else {
                 binding.is_some_and(restored)
             };
@@ -469,7 +466,8 @@ impl Runs {
         }
     }
 
-    /// Give each visible agent without a run the stored or held run it is on.
+    /// Give each visible agent without a run the stored or held run it is on. A pane that loses
+    /// its run to another one here is an agent without a run too.
     fn adopt_arrived(
         &mut self,
         visible: &[AgentPane],
@@ -477,7 +475,8 @@ impl Runs {
         settling: &mut Settling,
         errors: &mut Vec<String>,
     ) {
-        for id in visible.iter().map(|pane| pane.pane_id) {
+        let mut arriving: VecDeque<u32> = visible.iter().map(|pane| pane.pane_id).collect();
+        while let Some(id) = arriving.pop_front() {
             let Some(run) = settling.view.runs.get(&id).cloned() else {
                 continue;
             };
@@ -500,10 +499,8 @@ impl Runs {
             match holder {
                 // The holder's own record could not be read, so its claim is undecided.
                 Some((_, UNCONFIRMED)) => continue,
-                Some((holder, _)) if settling.bound.contains(&holder) => {
-                    self.yielded.insert(key);
-                    continue;
-                },
+                // A run moves at most once in a settle, so each pane is bound at most once.
+                Some((holder, _)) if settling.bound.contains(&holder) => continue,
                 Some((holder, _)) => {
                     self.bindings.remove(&holder);
                     // If its agent is still on the run, it takes over when the new holder closes.
@@ -511,6 +508,11 @@ impl Runs {
                     self.lookups.remove(&former);
                     self.yielded.insert(former);
                     settling.publish(holder, None);
+                    if visible.iter().any(|pane| pane.pane_id == holder)
+                        && !arriving.contains(&holder)
+                    {
+                        arriving.push_back(holder);
+                    }
                 },
                 None if self.held.contains_key(&run) => {},
                 None => match load(&run, backend) {
@@ -526,6 +528,23 @@ impl Runs {
             }
             self.finish(id, RunOutcome::Replaced, Pending::Edit, settling);
             self.adopt(id, &run, settling);
+        }
+
+        // Panes already on a run that was bound in this settle wait for it, including those that
+        // still have another run. Otherwise they would count as later arrivals and take it.
+        for (&holder, binding) in &self.bindings {
+            if !settling.bound.contains(&holder) {
+                continue;
+            }
+            for id in visible.iter().map(|pane| pane.pane_id) {
+                let key = (id, binding.run.clone());
+                if id != holder
+                    && settling.view.is_on(id, &binding.run)
+                    && !self.lookups.contains(&key)
+                {
+                    self.yielded.insert(key);
+                }
+            }
         }
     }
 

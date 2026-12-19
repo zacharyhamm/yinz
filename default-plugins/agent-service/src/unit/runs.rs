@@ -1187,6 +1187,175 @@ fn former_holder_that_left_the_run_does_not_take_it_back() {
     assert_eq!(server.outcome(X).0, RunOutcome::Closed);
 }
 
+/// A store in which X, Y and Z belong to another server.
+fn foreign_runs() -> Db {
+    let db = Db::new();
+    for session in ["x", "y", "z"] {
+        db.save(&owned_by(stored_run(session, 3), "h2", "other"));
+    }
+    db
+}
+
+#[test]
+fn displaced_pane_adopts_the_run_its_agent_is_on_in_the_same_settle() {
+    for new in [5, 8] {
+        for together in [false, true] {
+            let db = foreign_runs();
+            let mut server = Server::new(&db, "h1", "main");
+            assert_eq!(server.update(vec![agent(7, "x")]), [set(7, X)]);
+            if !together {
+                // Only an event or another pane ends the binding.
+                assert_eq!(server.update(vec![agent(7, "y")]), []);
+                assert_eq!(server.bound(), [(7, X)]);
+            }
+            let panes = || vec![agent(7, "y"), agent(new, "x")];
+            assert_eq!(
+                server.update(panes()),
+                [(7, None), set(new, X), set(7, Y)],
+                "new pane: {new}; together: {together}"
+            );
+            let mut bound = vec![(7, Y), (new, X)];
+            bound.sort_unstable();
+            assert_eq!(server.bound(), bound);
+            assert_eq!([server.outcome(X), server.outcome(Y)], [ADOPTED; 2]);
+            assert_eq!(server.update(panes()), []);
+        }
+    }
+}
+
+#[test]
+fn each_pane_in_a_chain_of_displaced_panes_adopts_its_run_in_the_same_settle() {
+    let db = foreign_runs();
+    let mut server = Server::new(&db, "h1", "main");
+    server.update(vec![agent(1, "x"), agent(2, "y")]);
+    assert_eq!(server.bound(), [(1, X), (2, Y)]);
+    let panes = || vec![agent(1, "y"), agent(2, "z"), agent(3, "x")];
+    assert_eq!(
+        server.update(panes()),
+        [
+            (1, None),
+            set(3, X),
+            (2, None),
+            set(1, Y),
+            set(2, "claude:z")
+        ]
+    );
+    assert_eq!(server.bound(), [(1, Y), (2, "claude:z"), (3, X)]);
+    assert_eq!(server.update(panes()), []);
+
+    // Panes 1 and 2 have each other's runs, and only one of them can get its own.
+    let db = foreign_runs();
+    let mut server = Server::new(&db, "h1", "main");
+    server.update(vec![agent(1, "x"), agent(2, "y")]);
+    let panes = || vec![agent(1, "y"), agent(2, "x"), agent(3, "x")];
+    assert_eq!(
+        server.update(panes()),
+        [(1, None), set(3, X), (2, None), set(1, Y)]
+    );
+    assert_eq!(server.update(panes()), []);
+    assert_eq!(server.bound(), [(1, Y), (3, X)]);
+    assert_eq!(
+        server.update(vec![agent(1, "y"), agent(2, "x")]),
+        [set(2, X)]
+    );
+}
+
+#[test]
+fn displaced_pane_waits_for_a_run_that_was_bound_while_its_agent_was_on_it() {
+    // Pane 8 takes X while 7 is on it too, then 7 loses Y to pane 9, in the same settle or later.
+    for together in [true, false] {
+        let db = foreign_runs();
+        let mut server = Server::new(&db, "h1", "main");
+        assert_eq!(server.update(vec![agent(7, "y")]), [set(7, Y)]);
+        let panes = || vec![agent(7, "x"), agent(8, "x"), agent(9, "y")];
+        let mut commands = Vec::new();
+        if !together {
+            commands.extend(server.update(panes()[..2].to_vec()));
+        }
+        commands.extend(server.update(panes()));
+        assert_eq!(commands, [set(8, X), (7, None), set(9, Y)]);
+        for _ in 0..2 {
+            assert_eq!(server.update(panes()), [], "together: {together}");
+            assert_eq!(server.bound(), [(8, X), (9, Y)]);
+        }
+        // It takes the run when its holder closes.
+        assert_eq!(
+            server.update(vec![agent(7, "x"), agent(9, "y")]),
+            [set(7, X)]
+        );
+        assert_eq!(server.outcome(X), ADOPTED);
+    }
+}
+
+#[test]
+fn displaced_pane_that_is_suppressed_adopts_when_it_is_shown() {
+    let db = foreign_runs();
+    let mut server = Server::new(&db, "h1", "main");
+    server.update(vec![agent(7, "x")]);
+    let panes = vec![hidden(agent(7, "y")), agent(8, "x")];
+    assert_eq!(server.update(panes), [(7, None), set(8, X)]);
+    assert_eq!(
+        server.update(vec![agent(7, "y"), agent(8, "x")]),
+        [set(7, Y)]
+    );
+}
+
+#[test]
+fn displaced_pane_retries_a_failed_read_of_its_own_run() {
+    let db = foreign_runs();
+    let mut server = Server::new(&db, "h1", "main");
+    server.update(vec![agent(7, "x")]);
+    let panes = || vec![agent(7, "y"), agent(8, "x")];
+    db.on_read(|_, _, _| Err("injected".to_owned()));
+    let effects = server.observe(panes());
+    let error = server.settle(&effects).unwrap_err();
+    assert_eq!(error.matches("injected").count(), 1, "{error}");
+    assert_eq!(server.bound(), [(8, X)]);
+    db.heal();
+    assert_eq!(server.update(panes()), [set(7, Y)]);
+    assert_eq!(server.bound(), [(7, Y), (8, X)]);
+}
+
+/// Whatever the panes held before, one settle does all the work a view calls for: the same view
+/// again changes nothing.
+fn every_change_of_view_is_complete_after_one_settle(db: &Db) {
+    let places: [fn(u32) -> PaneInfo; 4] = [
+        shell,
+        |id| agent(id, "x"),
+        |id| agent(id, "y"),
+        |id| hidden(agent(id, "x")),
+    ];
+    let layouts = places.len().pow(3);
+    let view = |case: usize| -> Vec<PaneInfo> {
+        (1..=3)
+            .map(|id| places[case / places.len().pow(id - 1) % places.len()](id))
+            .collect()
+    };
+    for case in 0..layouts * layouts {
+        let (before, after) = (case / layouts, case % layouts);
+        let (mut server, _) = Server::started(db, view(before));
+        server.update(view(after));
+        let bindings = server.runs.bindings.clone();
+        let held = server.runs.held.clone();
+        assert_eq!(server.update(view(after)), [], "{before} to {after}");
+        assert_eq!(server.runs.bindings, bindings, "{before} to {after}");
+        assert_eq!(server.runs.held, held, "{before} to {after}");
+    }
+}
+
+#[test]
+fn every_change_of_view_with_adopted_runs_is_complete_after_one_settle() {
+    every_change_of_view_is_complete_after_one_settle(&foreign_runs());
+}
+
+#[test]
+fn every_change_of_view_with_restored_runs_is_complete_after_one_settle() {
+    let db = Db::new();
+    db.save(&stored_run("x", 1));
+    db.save(&stored_run("y", 2));
+    every_change_of_view_is_complete_after_one_settle(&db);
+}
+
 #[test]
 fn rerun_pane_adopts_its_new_agents_run_in_the_same_settle() {
     for unrelated in [false, true] {
