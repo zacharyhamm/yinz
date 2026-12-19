@@ -6,7 +6,8 @@ running on embedded Steel. Configuration uses KDL.
 ## Build and test
 
 Use `cargo x` (`cargo xtask`). See `cargo x --help` for all commands.
-The toolchain is `stable`, with no MSRV policy. Install `protoc` and `cargo-nextest`.
+The toolchain is `stable`, with no MSRV policy. Install `protoc` and `cargo-nextest` 0.9.148 (Steel tests refuse other
+versions). Git plugin tests run `git daemon` (Fedora: the `git-daemon` package).
 The Linux source-update fixture also uses `strip` from binutils to package the
 executable with release-like symbol removal.
 
