@@ -690,6 +690,113 @@ fn tab_bar_marks_hidden_tabs_and_groups_whenever_a_marker_fits() {
     }
 }
 
+/// The flags of a fullscreen or synced tab take no room from the last columns of its name. The markers
+/// and the session name give way first.
+#[test]
+fn tab_bar_keeps_part_of_the_active_name_beside_its_flags() {
+    let mut bar = Bar::on("zeus");
+    let mut tabs: Vec<_> = ["editor", "server", "logs", "tests"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| tab(index, name, index == 1))
+        .collect();
+    let mut info = mode(false);
+    for (session, fullscreen, count, expected) in [
+        (
+            "mouse1",
+            true,
+            4,
+            [
+                (55, " zeus (mouse1) | ← +1 || server (FULLSCREEN) || +2 → |"),
+                (52, " zeus (mouse1) | ← +1 || se… (FULLSCREEN) || +2 → |"),
+                // Both markers do not fit beside the shortest name.
+                (51, " zeus (mouse1) | ← +1 || server (FULLSCREEN) |"),
+                (50, " zeus (mouse1) | ← +1 || server (FULLSCREEN) |"),
+                (49, " zeus (mouse1) | ← +1 || server (FULLSCREEN) |"),
+                (44, " zeus (mouse1) | ← +1 || se… (FULLSCREEN) |"),
+                (43, " zeus | ← +1 || se… (FULLSCREEN) || +2 → |"),
+                (42, " zeus | ← +1 || server (FULLSCREEN) |"),
+                (41, " zeus | ← +1 || server (FULLSCREEN) |"),
+                (35, " zeus | ← +1 || se… (FULLSCREEN) |"),
+                (29, "| ← +1 || se… (FULLSCREEN) |"),
+                // The active tab wins.
+                (28, " zeus | se… (FULLSCREEN) |"),
+                (21, "| se… (FULLSCREEN) |"),
+                // The tile is cut from its end.
+                (12, "| se… (FULL"),
+            ]
+            .as_slice(),
+        ),
+        (
+            "mouse1",
+            false,
+            4,
+            &[
+                (49, " zeus (mouse1) | ← +1 || server (SYNC) || +2 → |"),
+                (46, " zeus (mouse1) | ← +1 || se… (SYNC) || +2 → |"),
+                (45, " zeus (mouse1) | ← +1 || server (SYNC) |"),
+                (44, " zeus (mouse1) | ← +1 || server (SYNC) |"),
+                (38, " zeus (mouse1) | ← +1 || se… (SYNC) |"),
+                (36, " zeus | ← +1 || server (SYNC) |"),
+                (23, "| ← +1 || se… (SYNC) |"),
+                (22, " zeus | se… (SYNC) |"),
+            ],
+        ),
+        (
+            "payments-api-refacto2",
+            true,
+            4,
+            &[
+                (
+                    66,
+                    " zeus (payments-api-refacto2) | ← +1 || server (FULLSCREEN) |",
+                ),
+                (
+                    59,
+                    " zeus (payments-api-refacto2) | ← +1 || se… (FULLSCREEN) |",
+                ),
+                (
+                    58,
+                    " zeus | editor || server (FULLSCREEN) || logs || tests |",
+                ),
+            ],
+        ),
+        // Without other tabs, only the session name gives way.
+        (
+            "mouse1",
+            true,
+            1,
+            &[
+                (36, " zeus (mouse1) | se… (FULLSCREEN) |"),
+                (35, " zeus | server (FULLSCREEN) || + |"),
+            ],
+        ),
+    ] {
+        info.session_name = Some(SessionName::from(session));
+        tabs[1].is_fullscreen_active = fullscreen;
+        tabs[1].is_sync_panes_active = !fullscreen;
+        let shown = if count == 1 { &tabs[1..2] } else { &tabs[..] };
+        info.capabilities.arrow_fonts = false;
+        bar.mode(&info);
+        bar.tabs(shown);
+        for (columns, row) in expected {
+            let drawn = bar.render(1, *columns).remove(0);
+            assert_eq!(drawn.replace(ARROW, "|"), *row, "{columns}");
+        }
+        for arrow_fonts in [false, true] {
+            info.capabilities.arrow_fonts = arrow_fonts;
+            bar.mode(&info);
+            let arrow = usize::from(!arrow_fonts);
+            // An arrow, a space, the shortest name and the free last column.
+            for columns in arrow + 5..=100 {
+                let row = bar.render(1, columns).remove(0);
+                let named = row.contains(" se…") || row.contains(" ser");
+                assert!(named, "{columns}: {row}");
+            }
+        }
+    }
+}
+
 /// A short row gives up the session name, then most of the active name, then the host name, then the
 /// overflow marker, and is cut last. The group row does the same for its active group.
 #[test]

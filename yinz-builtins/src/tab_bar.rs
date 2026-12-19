@@ -27,9 +27,11 @@ use crate::{
 };
 
 const NAME_CAP: usize = 45;
-/// The fewest columns a name and its flags keep while the session name is shown.
+/// The fewest columns a name and its flags keep while the session name is shown. Long flags add to
+/// this, because the active name keeps `SHORTEST_NAME` columns beside them.
 const MIN_NAME_BUDGET: usize = 8;
-/// The fewest columns the active name keeps once space runs out: a wide character and an ellipsis.
+/// The fewest columns the active name keeps, not counting its flags, until its tile is cut: a wide
+/// character and an ellipsis.
 const SHORTEST_NAME: usize = 3;
 const GROUP_NAME_CAP: usize = 40;
 const HINT_SECONDS: f64 = 5.0;
@@ -758,9 +760,9 @@ impl TabBar {
         } else {
             strip_control_characters(&tab.name)
         };
-        // Flags can use up the usual minimum by themselves. Below it, they take no more from the name.
+        // Flags can use up the budget by themselves, but must not hide which tab is active.
         let flags = width(state) + width(bell);
-        let shortest = SHORTEST_NAME.min(MIN_NAME_BUDGET.saturating_sub(flags));
+        let shortest = if tab.active { SHORTEST_NAME } else { 0 };
         let name = ellipsize(&name, budget.saturating_sub(flags).max(shortest));
         let label = |text: &str| self.label(text, foreground, background);
         let mut body = label(&format!(" {name}{state}{bell} "));

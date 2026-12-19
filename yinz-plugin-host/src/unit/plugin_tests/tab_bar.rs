@@ -317,6 +317,21 @@ fn start(hostname: &str) -> Harness<TabBar> {
 /// and groups have a marker wherever one fits.
 #[test]
 fn tab_bar_rows_never_wrap_and_keep_the_active_tab_and_markers_at_any_width() {
+    draws_at_any_width("");
+}
+
+#[test]
+fn tab_bar_rows_keep_a_fullscreen_tab_and_markers_at_any_width() {
+    draws_at_any_width(" (FULLSCREEN)");
+}
+
+#[test]
+fn tab_bar_rows_keep_a_synced_tab_and_markers_at_any_width() {
+    draws_at_any_width(" (SYNC)");
+}
+
+/// `state` is what the active tab shows after its name.
+fn draws_at_any_width(state: &str) {
     let plain = ["zeus", "main", "work", "edit"];
     let long = [
         "build-server-17.example.com",
@@ -353,6 +368,8 @@ fn tab_bar_rows_never_wrap_and_keep_the_active_tab_and_markers_at_any_width() {
             for rows in [1, 2] {
                 let mut tabs = tabs(&["first", tab, "last", "other"], 1);
                 tabs[1].active_swap_layout_name = Some(tab.into());
+                tabs[1].is_fullscreen_active = state == " (FULLSCREEN)";
+                tabs[1].is_sync_panes_active = state == " (SYNC)";
                 if flags {
                     tabs[1].has_bell_notification = true;
                     tabs[1].other_focused_clients = (2..12).map(ClientId::new).collect();
@@ -376,21 +393,23 @@ fn tab_bar_rows_never_wrap_and_keep_the_active_tab_and_markers_at_any_width() {
                         .iter()
                         .map(|row| row.iter().map(|cell| cell.character).collect())
                         .collect();
-                    let what = format!("{rows}x{cols} {simple} {flags}: {text:?}");
+                    let what = format!("{rows}x{cols} {simple} {flags}{state}: {text:?}");
                     assert!(fits(&frame, rows, cols, &mode), "{what}");
                     // An arrow, a space, the character and the free last column.
                     let first = |name: &str| name.chars().next().unwrap();
                     if cols >= 4 + usize::from(!simple) {
-                        assert!(text[rows - 1].contains(first(tab)), "{what}");
+                        // Only the active tile starts with a space and this character.
+                        let name = format!(" {}", first(tab));
+                        assert!(text[rows - 1].contains(&name), "{what}");
                         assert!(rows == 1 || text[0].contains(first(group)), "{what}");
                     }
                     // Each tile has two spaces and its arrows. A marker also has an arrow, a plus, a
                     // space and a count, and the shortest active name has three columns. Its flags
-                    // are " [!]" and a block in brackets for each other client.
+                    // are its state, " [!]" and a block in brackets for each other client.
                     let edges = if simple { 0 } else { 2 };
                     let marker = 6 + edges;
                     let active = 5 + edges;
-                    let flags = if flags { 4 + 12 } else { 0 };
+                    let flags = state.len() + if flags { 4 + 12 } else { 0 };
                     let marked = |row: &str| row.contains(['←', '→']);
                     let hides =
                         |row: &str, names: &[&str]| names.iter().any(|name| !row.contains(name));
