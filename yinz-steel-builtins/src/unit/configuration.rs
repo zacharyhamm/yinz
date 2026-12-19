@@ -889,6 +889,56 @@ plugins {
 }
 
 #[test]
+fn configuration_reload_removes_nested_values_from_entries_that_the_session_lost() {
+    let config = r#"
+plugins {
+    aaa location="yinz:strider" cwd="/one"
+    bbb location="yinz:strider" cwd="/one"
+}
+"#;
+    let path = |name: &str| ["plugins", name].map(str::to_owned);
+    for destination in BOTH {
+        let mut host = Host::new(config, "");
+        let mut draft = host.draft("plugins");
+        let nested =
+            |draft: &Draft, name: &str| draft.entry(child(draft, name)).unwrap().children()[0].id();
+        draft.remove(nested(&draft, "aaa")).unwrap();
+        let id = nested(&draft, "bbb");
+        draft.set_argument(id, 0, Scalar::Text, "/new").unwrap();
+        let mut other = host.draft("plugins");
+        other.remove(child(&other, "aaa")).unwrap();
+        let commit = host.commit(&other, Destination::Session);
+        host.write(&commit.into_edit());
+        let draft = draft.rebase(Rc::new(host.inspect())).unwrap();
+        let commit = host.commit(&draft, destination.clone());
+        let permanent = destination == Destination::Permanent;
+        // No client has the entry, so only the saved configuration needs the removal.
+        let expected = ["1", "2"].map(|id| ("plugins/aaa".into(), Layer::Client(id.into())));
+        let expected = if permanent { &expected[..] } else { &[] };
+        assert_eq!(replaced(&commit), expected);
+        host.write(&commit.into_edit());
+        let state = host.inspect();
+        let values = |nodes: &[Node], name: &str| {
+            editor::find_node(nodes, &path(name)).map(|node| node.children.clone())
+        };
+        let cwd = |value: &str| {
+            let node = json!([{"name": "cwd", "arguments": [value]}]);
+            Some(serde_json::from_value::<Vec<Node>>(node).unwrap())
+        };
+        for nodes in state.clients.values() {
+            assert_eq!(values(nodes, "aaa"), permanent.then(Vec::new));
+            assert_eq!(values(nodes, "bbb"), cwd("/new"));
+        }
+        let (aaa, bbb) = match permanent {
+            true => (Some(vec![]), "/new"),
+            false => (cwd("/one"), "/one"),
+        };
+        assert_eq!(values(&state.saved, "aaa"), aaa);
+        assert_eq!(values(&state.saved, "bbb"), cwd(bbb));
+    }
+}
+
+#[test]
 fn configuration_replacements_name_the_differing_layers_for_renames_and_additions() {
     let aliases = |value: &str| {
         format!("plugins {{\n first location=\"yinz:strider\"\n second location=\"{value}\"\n}}\n")

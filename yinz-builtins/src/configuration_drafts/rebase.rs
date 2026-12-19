@@ -180,15 +180,64 @@ impl Draft {
             None => Ok(()),
             Some(_) => {
                 // Put back the whole entry that another client removed.
-                let added = source
-                    .live
-                    .find(&path[..=depth])
-                    .context("Missing draft entry")?
-                    .node();
-                let change = self.stage_insert(id, end, added)?;
-                self.apply(change, true).map(drop)
+                self.put_back(id, end, source, &path[..=depth])
             },
         }
+    }
+
+    /// This draft with the entries around nested values that the user removed and that a layer
+    /// `destination` writes still holds. An edit reaches every written layer, so where such an
+    /// entry is gone the host would create it without its values.
+    pub(super) fn with_entries_around_removals(&self, destination: &Destination) -> Result<Self> {
+        let mut draft = self.clone();
+        let Some(first) = &self.first else {
+            return Ok(draft);
+        };
+        let saved = (*destination == Destination::Permanent).then_some(&self.snapshot.saved);
+        let written = saved.into_iter().chain(self.snapshot.clients.values());
+        let written = written
+            .map(|nodes| projected(nodes, &self.name))
+            .collect::<Result<Vec<_>>>()?;
+        for Patch { path, node, .. } in first.changes()? {
+            let held = |root: &Option<Node>| !entries_at(root.as_ref(), &path).is_empty();
+            if node.is_some() || !written.iter().any(held) {
+                continue;
+            }
+            // A binding is one entry, and replaying it already needed its key mode.
+            let missing = (2..path.len()).find(|&end| draft.live.find(&path[..end]).is_none());
+            let Some(end) = missing else {
+                continue;
+            };
+            let find = |root: &DraftNode| root.find(&path[..end - 1]).cloned();
+            let (Some(parent), Some(source)) = (find(&draft.live), find(&first.live)) else {
+                bail!("Missing draft entry");
+            };
+            // Keep its place among the entries that are still there.
+            let earlier = source.children.iter().map(|child| key(&child.fields));
+            let index = earlier
+                .take_while(|part| *part != path[end - 1])
+                .filter_map(|part| {
+                    let mut siblings = parent.children.iter();
+                    siblings.position(|child| key(&child.fields) == part)
+                })
+                .max()
+                .map_or(0, |index| index + 1);
+            draft.put_back(parent.id, index, first, &path[..end])?;
+        }
+        Ok(draft)
+    }
+
+    /// Insert the entry that `source` drafts at `path`.
+    fn put_back(
+        &mut self,
+        parent: NodeId,
+        index: usize,
+        source: &Self,
+        path: &[String],
+    ) -> Result<()> {
+        let entry = source.live.find(path).context("Missing draft entry")?;
+        let change = self.stage_insert(parent, index, entry.node())?;
+        self.apply(change, true).map(drop)
     }
 
     fn replay_binding(&mut self, parent: &[String], part: &str, node: Option<&Node>) -> Result<()> {

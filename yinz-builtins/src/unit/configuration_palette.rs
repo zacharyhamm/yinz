@@ -1,6 +1,6 @@
 use super::*;
 use crate::configuration_drafts::tests::{
-    binding, keymap, layers, leaf, location, node, section, snapshot, written,
+    binding, keymap, layers, leaf, location, node, refreshed, section, snapshot, written,
 };
 use yinz_plugin_sdk::{
     palette::{Command, Context, Message, Reply, Scope},
@@ -1272,6 +1272,51 @@ fn a_reload_still_writes_edits_that_another_client_already_applied() {
             [opened]
         };
         assert_eq!(editor.state.saved, saved);
+    }
+}
+
+#[test]
+fn a_reload_names_the_entry_that_a_nested_removal_puts_back() {
+    let entry = |nested: Vec<Node>| Node {
+        children: nested,
+        ..location("a", "one")
+    };
+    let cwd = || node("cwd", vec![json!("/one")], vec![]);
+    let opened = section("plugins", vec![entry(vec![cwd()]), location("b", "one")]);
+    for destination in [SESSION, PERMANENT] {
+        let mut editor = Editor::open(refreshed(opened.clone()), "plugins");
+        let list = editor.view.clone();
+        editor.choose_all(&["entry:0", "children", "entry:0", "remove"]);
+        editor.approve();
+        editor.back(&list);
+        editor.choose_all(&["entry:1", "edit"]);
+        editor.submit(json!({"prop:location": "mine"}));
+        editor.back(&list);
+        editor.choose("save");
+        // Another client removes the entry around the nested value from client 1.
+        let shorter = section("plugins", vec![location("b", "one")]);
+        editor.state = layers(shorter, opened.clone(), opened.clone());
+        editor.state.revision = "newer".into();
+        let values = json!({"destination": destination});
+        editor.try_submit(values.clone()).unwrap_err();
+        editor.act("reload", values.clone());
+        editor.approve();
+        editor.submit(values);
+        assert_eq!(
+            editor.view["description"],
+            escape_literal("plugins / a, client 1: not set")
+        );
+        editor.approve();
+        editor.written();
+        let mut layers: Vec<_> = editor.state.clients.values().collect();
+        if destination == PERMANENT {
+            layers.push(&editor.state.saved);
+        }
+        for nodes in layers {
+            let found = |name: &str| nodes[0].children.iter().find(|child| child.name == name);
+            assert_eq!(found("a"), Some(&entry(vec![])));
+            assert_eq!(found("b"), Some(&location("b", "mine")));
+        }
     }
 }
 

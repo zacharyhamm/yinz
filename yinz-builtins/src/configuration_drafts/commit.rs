@@ -72,7 +72,8 @@ impl Draft {
     /// Prepare the write. A permanent commit of an unchanged section saves what the editor
     /// showed, so values that only the session holds are kept.
     pub fn commit(&self, destination: Destination) -> Result<Pending> {
-        let mut edit = self.smallest_edit(&destination)?;
+        let draft = self.with_entries_around_removals(&destination)?;
+        let mut edit = draft.smallest_edit(&destination)?;
         if edit.is_none()
             && destination == Destination::Permanent
             && self.setting().is_none()
@@ -93,12 +94,9 @@ impl Draft {
             || !edit.reset.is_empty()
             || edit.patches.iter().any(|patch| patch.node.is_none())
         {
-            return Ok(Pending::Preview(Preview {
-                draft: self.clone(),
-                edit,
-            }));
+            return Ok(Pending::Preview(Preview { draft, edit }));
         }
-        self.compare_layers(edit, None).map(Pending::Ready)
+        draft.compare_layers(edit, None).map(Pending::Ready)
     }
 
     /// Try the narrow edit first. If the layers differ too much for it, replace whole entries.

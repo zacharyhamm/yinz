@@ -1317,14 +1317,16 @@ impl Diff<'_> {
                 self.emit_binding(parent, &chord, previous, next)?;
                 continue;
             }
-            // The host would create the missing parent without its values.
-            if next.is_none()
+            // The host would create the missing parent without its values. The wider edit
+            // writes the whole entry.
+            if !self.wide
+                && next.is_none()
                 && parent.len() > 1
                 && self.documents[written..]
                     .iter()
                     .any(|root| entries_at(root.as_ref(), parent).is_empty())
             {
-                bail!("Cannot remove {path:?} everywhere, because a client or the saved configuration no longer has {parent:?}");
+                bail!("{path:?} cannot be removed on its own, because a client or the saved configuration no longer has {parent:?}");
             }
             let whole = self.whole.contains(path) || previous.is_none() || next.is_none();
             self.emit(path, previous, next, whole)?;

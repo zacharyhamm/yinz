@@ -860,8 +860,10 @@ pub(crate) fn written(state: &ConfigurationSnapshot, edit: &Edit) -> Configurati
             (Some(index), Some(node)) => nodes[index] = node.clone(),
             (Some(_), None) => nodes.retain(|node| part_of(parent, &key(node)) != wanted),
             (None, Some(node)) if tail.is_empty() => nodes.push(node.clone()),
-            (None, Some(_)) => panic!("missing parent for {path:?}"),
-            (None, None) => {},
+            (None, node) if node.is_some() || !(parent.is_empty() || tail.is_empty()) => {
+                panic!("the host would create an empty parent for {path:?}")
+            },
+            (None, _) => {},
         }
     }
     fn part_of(parent: &[String], part: &str) -> String {
@@ -1489,7 +1491,7 @@ fn tabs(entries: &[(&str, &str)]) -> Node {
     )
 }
 
-fn refreshed(node: Node) -> ConfigurationSnapshot {
+pub(crate) fn refreshed(node: Node) -> ConfigurationSnapshot {
     let mut state = layers(node.clone(), node.clone(), node);
     state.revision = "fresh".into();
     state
@@ -1838,7 +1840,7 @@ fn reloaded_additions_and_removals_reach_the_layers_that_lack_them() {
         assert_eq!(edit.patches[0].node, None);
     }
 
-    // A nested value has nowhere to go if a client lost the entry around it.
+    // A nested value is removed where the entry around it is still there.
     let nested = |value: Option<&str>| {
         let mut entry = location("a", "1");
         entry
@@ -1851,14 +1853,155 @@ fn reloaded_additions_and_removals_reach_the_layers_that_lack_them() {
     draft.remove(at(&draft, &[0, 0])).unwrap();
     let mut fresh = state.clone();
     fresh.clients.insert("1".into(), vec![nested(None)]);
-    let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    let rebased = draft.rebase(Rc::new(fresh)).unwrap();
     let edit = committed(&rebased, Destination::Permanent).into_edit();
     assert_eq!(edit.patches[0].path, ["plugins", "a", "size"]);
-    fresh.clients.insert("1".into(), vec![plugins(&["b"])]);
-    let rebased = draft.rebase(Rc::new(fresh)).unwrap();
+}
+
+/// The host creates missing parents without their values, so removing a nested value needs the
+/// entry around it in every written layer.
+#[test]
+fn nested_removals_put_back_the_entry_that_another_client_removed() {
+    let entry = |value: Option<&str>| {
+        let mut entry = location("a", "1");
+        entry
+            .children
+            .extend(value.map(|value| node("size", vec![json!(value)], vec![])));
+        entry
+    };
+    let full = entry(Some("big"));
+    let trimmed = entry(None);
+    let with = |a: Option<&Node>, b: &str| {
+        let entries = a.cloned().into_iter().chain([location("b", b)]);
+        section("plugins", entries.collect())
+    };
+    // `None` stands for a layer without the entry. The expected layers have it put back.
+    let (full, gone, trim) = (Some(&full), None, Some(&trimmed));
+    for (first, second, saved, session, permanent) in [
+        (gone, full, full, &["1"][..], &["1"][..]),
+        (full, gone, full, &["2"], &["2"]),
+        (trim, gone, full, &[], &["2"]),
+        (gone, gone, full, &[], &["1", "2"]),
+        (gone, full, gone, &["1"], &["saved", "1"]),
+        (gone, trim, gone, &[], &[]),
+        (gone, gone, gone, &[], &[]),
+    ] {
+        for unrelated in [false, true] {
+            // A different saved value keeps the edit of `b` from being narrow.
+            let opened = with(full, "1");
+            let state = layers(opened.clone(), opened.clone(), with(full, "0"));
+            let mut draft = open_draft(&state, "plugins");
+            draft.remove(at(&draft, &[0, 0])).unwrap();
+            let b = if unrelated { "mine" } else { "1" };
+            if unrelated {
+                let id = at(&draft, &[1]);
+                draft.set_property(id, "location", Scalar::Text, b).unwrap();
+            }
+            let mut fresh = layers(with(first, "1"), with(second, "1"), with(saved, "0"));
+            fresh.revision = "fresh".into();
+            let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
+            let again = rebased.rebase(Rc::new(fresh.clone())).unwrap();
+            for (destination, restored) in BOTH.into_iter().zip([session, permanent]) {
+                let is_permanent = destination == Destination::Permanent;
+                let case = (first, second, saved, unrelated, is_permanent);
+                let expected: Vec<_> = restored
+                    .iter()
+                    .map(|layer| format!("plugins/a @ {layer} = []"))
+                    .collect();
+                for draft in [&rebased, &again] {
+                    let found = listed(draft, destination.clone());
+                    assert_eq!(found, expected, "{case:?}");
+                    let commit = committed(draft, destination.clone());
+                    let after = written(&fresh, &commit.into_edit());
+                    let check = |name: &str, nodes: &[Node], old: Option<&Node>, b: &str| {
+                        let kept = old.is_some() || restored.contains(&name);
+                        let mut want = with(kept.then_some(&trimmed), b);
+                        let mut got = nodes[0].clone();
+                        for root in [&mut want, &mut got] {
+                            root.children.sort_by(|a, b| a.name.cmp(&b.name));
+                        }
+                        assert_eq!(got, want, "{name} {case:?}");
+                    };
+                    check("1", &after.clients["1"], first, b);
+                    check("2", &after.clients["2"], second, b);
+                    if is_permanent {
+                        check(
+                            "saved",
+                            &after.saved,
+                            saved,
+                            if unrelated { b } else { "0" },
+                        );
+                    } else {
+                        assert_eq!(after.saved, fresh.saved, "{case:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn entries_put_back_around_a_nested_removal_keep_their_place_and_newer_siblings() {
+    let item = |name: &str, actions: &[&str]| {
+        node(
+            name,
+            vec![],
+            actions.iter().map(|name| leaf(name)).collect(),
+        )
+    };
+    let menu = |entries: Vec<Node>| section("context_menu", entries);
+    let opened = menu(vec![
+        item("a", &["Copy"]),
+        item("b", &["Copy", "Quit"]),
+        item("c", &["Copy"]),
+    ]);
+    let state = refreshed(opened.clone());
+    let mut draft = open_draft(&state, "context_menu");
+    draft.remove(at(&draft, &[1, 1])).unwrap();
+    let mut fresh = state;
+    let shorter = menu(vec![
+        item("a", &["Copy"]),
+        item("c", &["Copy"]),
+        item("d", &["Copy"]),
+    ]);
+    fresh.clients.insert("1".into(), vec![shorter]);
+    let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
     for destination in BOTH {
-        let error = rebased.commit(destination).unwrap_err().to_string();
-        assert!(error.contains("no longer has"), "{error}");
+        let edit = committed(&rebased, destination).into_edit();
+        let after = written(&fresh, &edit);
+        let expected = menu(vec![
+            item("a", &["Copy"]),
+            item("b", &["Copy"]),
+            item("c", &["Copy"]),
+            item("d", &["Copy"]),
+        ]);
+        assert_eq!(after.clients["1"], [expected]);
+    }
+
+    // Only the missing level is put back, so the newer value next to it stays.
+    let plugin = |location: &str, group: Option<Vec<Node>>| {
+        let mut entry = self::location("a", location);
+        entry
+            .children
+            .extend(group.map(|children| node("group", vec![], children)));
+        section("plugins", vec![entry])
+    };
+    let opened = plugin("1", Some(vec![leaf("x"), leaf("y")]));
+    let state = refreshed(opened);
+    let mut draft = open_draft(&state, "plugins");
+    draft.remove(at(&draft, &[0, 0, 0])).unwrap();
+    let mut fresh = state;
+    fresh
+        .clients
+        .insert("1".into(), vec![plugin("newer", None)]);
+    let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    for destination in BOTH {
+        let commit = committed(&rebased, destination);
+        assert!(commit.replaces().iter().any(
+            |value| value.layer == Layer::Client("1".into()) && value.path == ["plugins", "a"]
+        ));
+        let after = written(&fresh, &commit.into_edit());
+        assert_eq!(after.clients["1"], [plugin("newer", Some(vec![leaf("y")]))]);
     }
 }
 
