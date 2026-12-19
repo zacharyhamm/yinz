@@ -3,8 +3,8 @@ mod completion;
 mod panes;
 mod queries;
 
-pub use completion::wait_for_action_completion;
 use completion::{send_error_to_client, send_output_to_client};
+pub use completion::{wait_for_action_completion, wait_for_session_save};
 use panes::new_pane_routing;
 use std::collections::{BTreeMap, HashSet};
 use tokio::sync::oneshot;
@@ -64,6 +64,10 @@ pub fn actions_leave_clipboard_message(actions: &[Action]) -> bool {
         .iter()
         .any(|action| action.leaves_clipboard_message())
 }
+
+/// Reported when a save request is dropped before its checkpoint is written.
+pub const SAVE_ENDED_EARLY: &str =
+    "Session was not saved: the save ended before the checkpoint was written";
 
 pub fn route_action(
     action: Action,
@@ -148,6 +152,9 @@ pub fn route_action(
     // can report its identity while resolving, through an overlay slot, or when headless.
     // Blocking panes retain their separate command-exit/unblock-condition wait.
     let mut wait_forever = creates_pane || creates_group;
+    // A CLI save reports whether it was saved. A key binding has nobody to tell, and must not
+    // hold its client's input for the disk.
+    let reports_save = matches!(action, Action::SaveSession) && cli_client_id.is_some();
 
     match action {
         Action::ToggleTab => {
@@ -491,11 +498,10 @@ pub fn route_action(
                 .with_context(err_context)?;
         },
         Action::SaveSession => {
+            let mut completion = NotificationEnd::new(completion_tx);
+            completion.require_confirmation(SAVE_ENDED_EARLY.into());
             senders
-                .send_to_screen(ScreenInstruction::SaveSession(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::SaveSession(client_id, Some(completion)))
                 .with_context(err_context)?;
         },
         Action::EditScrollback { ansi } => {
@@ -2320,7 +2326,11 @@ pub fn route_action(
                 .with_context(err_context)?;
         },
     }
-    let mut result = wait_for_action_completion(completion_rx, &action_name, wait_forever);
+    let mut result = if reports_save {
+        wait_for_session_save(completion_rx, &action_name)
+    } else {
+        wait_for_action_completion(completion_rx, &action_name, wait_forever)
+    };
     // A retained source keeps reading keys while its destination stages a repaint.
     // A CLI socket targeting that source still completes its own request.
     if result.switch_source_retained && cli_client_id.is_none_or(|caller| caller == client_id) {

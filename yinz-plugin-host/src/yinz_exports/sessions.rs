@@ -505,9 +505,7 @@ pub(super) fn dump_session_layout(
 pub(super) fn save_session(env: &mut PluginEnv) -> Result<TypedReply> {
     let (completion_tx, completion_rx) = oneshot::channel();
     let mut completion = NotificationEnd::new(completion_tx);
-    completion.require_confirmation(
-        "Session was not saved: the save ended before the checkpoint was written".into(),
-    );
+    completion.require_confirmation(yinz_routing::SAVE_ENDED_EARLY.into());
 
     let send_result = env.senders.send_to_screen(ScreenInstruction::SaveSession(
         env.client_id,
@@ -515,14 +513,9 @@ pub(super) fn save_session(env: &mut PluginEnv) -> Result<TypedReply> {
     ));
 
     send_result.map_err(|e| anyhow!("Failed to send save request: {e}"))?;
-    let result = wait_for_action_completion(completion_rx, "save_session", false);
+    let result = yinz_routing::wait_for_session_save(completion_rx, "save_session");
     if let Some(error) = result.error_message {
         return Err(anyhow!(error));
-    }
-    if !result.confirmed {
-        return Err(anyhow!(
-            "Session save was not confirmed in time; it may not have been saved"
-        ));
     }
     Ok(TypedReply::Boolean(true))
 }

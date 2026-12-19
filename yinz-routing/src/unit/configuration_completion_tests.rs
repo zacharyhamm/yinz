@@ -1,5 +1,5 @@
 use super::*;
-use crate::completion::ACTION_COMPLETION_TIMEOUT;
+use crate::completion::{ACTION_COMPLETION_TIMEOUT, SESSION_SAVE_TIMEOUT};
 use crossbeam::channel::{unbounded, RecvTimeoutError};
 use std::time::Duration;
 use yinz_runtime::channels::SenderWithContext;
@@ -58,6 +58,74 @@ fn reconfiguration_waits_for_server_completion_past_the_action_timeout() {
             result.error_message.as_deref(),
             write_to_disk.then_some("write failed")
         );
+        route.join().unwrap();
+    }
+}
+
+#[test]
+fn cli_saves_wait_for_the_disk_and_never_report_an_unconfirmed_save() {
+    enum Answer {
+        Slow,
+        Dropped,
+        Never,
+    }
+    for answer in [Answer::Slow, Answer::Dropped, Answer::Never] {
+        let (screen_tx, screen_rx) = unbounded();
+        let (result_tx, result_rx) = unbounded();
+        let route = std::thread::spawn(move || {
+            let result = route_action(
+                Action::SaveSession,
+                ClientId::new(1),
+                Some(ClientId::new(2)),
+                None,
+                ThreadSenders {
+                    to_screen: Some(SenderWithContext::new(screen_tx)),
+                    ..Default::default()
+                }
+                .or_sink(),
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap()
+            .1
+            .unwrap();
+            result_tx.send(result).unwrap();
+        });
+        let ScreenInstruction::SaveSession(_, Some(mut completion)) =
+            screen_rx.recv_timeout(Duration::from_secs(10)).unwrap().0
+        else {
+            panic!("expected a save with a completion");
+        };
+        let finish = SESSION_SAVE_TIMEOUT + Duration::from_secs(10);
+        let error = match answer {
+            Answer::Slow => {
+                // A disk sync outlasting the ordinary action timeout used to read as saved.
+                assert!(matches!(
+                    result_rx.recv_timeout(ACTION_COMPLETION_TIMEOUT + Duration::from_millis(500)),
+                    Err(RecvTimeoutError::Timeout)
+                ));
+                completion.confirm();
+                drop(completion);
+                result_rx.recv_timeout(finish).unwrap().error_message
+            },
+            Answer::Dropped => {
+                drop(completion);
+                result_rx.recv_timeout(finish).unwrap().error_message
+            },
+            Answer::Never => {
+                let error = result_rx.recv_timeout(finish).unwrap().error_message;
+                drop(completion);
+                error
+            },
+        };
+        match answer {
+            Answer::Slow => assert_eq!(error, None),
+            Answer::Dropped => assert_eq!(error.as_deref(), Some(SAVE_ENDED_EARLY)),
+            Answer::Never => assert!(error.unwrap().contains("not confirmed in time")),
+        }
         route.join().unwrap();
     }
 }

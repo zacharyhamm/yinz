@@ -10,6 +10,9 @@ use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
 
 pub(super) const ACTION_COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// An explicit save syncs its checkpoint to disk, which can take seconds on a busy machine.
+pub(super) const SESSION_SAVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// What a wait reports when the action owner never acknowledged completion.
 fn unconfirmed() -> ActionCompletionResult {
     ActionCompletionResult {
@@ -25,14 +28,37 @@ fn unconfirmed() -> ActionCompletionResult {
     }
 }
 
+/// Wait for a requested save. A save that was not acknowledged has an unknown outcome and
+/// carries an error saying so, so that no requester can read it as saved.
+pub fn wait_for_session_save(
+    receiver: oneshot::Receiver<ActionCompletionResult>,
+    action_name: &str,
+) -> ActionCompletionResult {
+    let mut result = wait_for_completion(receiver, action_name, Some(SESSION_SAVE_TIMEOUT));
+    if !result.confirmed && result.error_message.is_none() {
+        result.error_message =
+            Some("Session save was not confirmed in time; it may not have been saved".into());
+    }
+    result
+}
+
 pub fn wait_for_action_completion(
     receiver: oneshot::Receiver<ActionCompletionResult>,
     action_name: &str,
     wait_forever: bool,
 ) -> ActionCompletionResult {
+    let timeout = (!wait_forever).then_some(ACTION_COMPLETION_TIMEOUT);
+    wait_for_completion(receiver, action_name, timeout)
+}
+
+fn wait_for_completion(
+    receiver: oneshot::Receiver<ActionCompletionResult>,
+    action_name: &str,
+    timeout: Option<Duration>,
+) -> ActionCompletionResult {
     let runtime = get_tokio_runtime();
-    if wait_forever {
-        runtime.block_on(async {
+    let Some(timeout) = timeout else {
+        return runtime.block_on(async {
             match receiver.await {
                 Ok(result) => result,
                 Err(e) => {
@@ -40,30 +66,27 @@ pub fn wait_for_action_completion(
                     unconfirmed()
                 },
             }
-        })
-    } else {
-        match runtime
-            .block_on(async { tokio::time::timeout(ACTION_COMPLETION_TIMEOUT, receiver).await })
-        {
-            Ok(Ok(result)) => result,
-            // The sender was dropped rather than signalled. That is not a
-            // failure and emphatically not a timeout: an action that does its
-            // own waiting — every warp does, on a budget of its own — drops the
-            // completion channel on purpose, because the thing worth waiting
-            // for is not the one this channel reports. Logging it as a timeout
-            // put an `Action WarpTab did not complete within 1s timeout` on top
-            // of every warp, successful ones included, directly over the signal
-            // anyone debugging a warp is looking for.
-            Ok(Err(_)) => unconfirmed(),
-            Err(_) => {
-                log::error!(
-                    "Action {} did not complete within {:?} timeout",
-                    action_name,
-                    ACTION_COMPLETION_TIMEOUT
-                );
-                unconfirmed()
-            },
-        }
+        });
+    };
+    match runtime.block_on(async { tokio::time::timeout(timeout, receiver).await }) {
+        Ok(Ok(result)) => result,
+        // The sender was dropped rather than signalled. That is not a
+        // failure and emphatically not a timeout: an action that does its
+        // own waiting — every warp does, on a budget of its own — drops the
+        // completion channel on purpose, because the thing worth waiting
+        // for is not the one this channel reports. Logging it as a timeout
+        // put an `Action WarpTab did not complete within 1s timeout` on top
+        // of every warp, successful ones included, directly over the signal
+        // anyone debugging a warp is looking for.
+        Ok(Err(_)) => unconfirmed(),
+        Err(_) => {
+            log::error!(
+                "Action {} did not complete within {:?} timeout",
+                action_name,
+                timeout
+            );
+            unconfirmed()
+        },
     }
 }
 
