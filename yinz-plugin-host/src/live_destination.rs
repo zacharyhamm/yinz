@@ -160,4 +160,4 @@ fn peer_panes(sockets: &Path, session: &SessionName, deadline: Instant) -> Resul
 
 #[cfg(test)]
 #[path = "unit/live_destination.rs"]
-mod tests;
+pub(crate) mod tests;

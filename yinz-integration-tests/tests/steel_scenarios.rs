@@ -1153,6 +1153,68 @@ fn steel_palette_static_aliases_nested_reregistration_and_shared_reload() {
     yinz.quit();
 }
 
+/// Results that replace a loading row marked `status` are highlighted without another selection.
+#[test]
+fn steel_palette_loading_row_gives_way_to_the_first_result() {
+    use yinz_integration_tests::keys;
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = directory.path().join("loading-palette.scm");
+    fs::write(
+        &plugin,
+        r#"
+(yinz-declare-pane)
+(define state "starting") (define loaded #f)
+(define (ticket id)
+  (hash "id" id "label" (string-append "Ticket " id) "run" (lambda (_ context)
+    (hash "type" "text" "title" "Opened" "text" (string-append "Opened ticket " id)))))
+(define (load configuration)
+  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState")) (lambda (_)
+    (yinz-command (hash "Subscribe" '("Key")))
+    (yinz-palette-register "tickets" "Tickets" (list
+      (hash "id" "list" "label" "List tickets" "run" (lambda (_ context)
+        (hash "type" "actions" "title" "Open tickets" "source" (lambda (query nested)
+          ;; The loading row has been drawn once the palette reports it as visible.
+          (when (member "loading" (hash-ref (hash-ref nested "viewport") "visibleIds")) (set! loaded #t))
+          (if loaded (list (ticket "one") (ticket "two"))
+            (list (hash "id" "loading" "label" "Fetching tickets" "status" #t
+              "run" (lambda (_ context) (error "a status row ran")))))))))))
+    (set! state "tickets ready") (yinz-request-render))))
+(define (render rows columns) state)
+"#,
+    )
+    .unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}\npane_frames false")
+        .with_layout(LayoutInfo::Stringified(format!(
+            "layout {{ pane; pane focus=true {{ plugin location=\"file:{}\"; }}; }}",
+            plugin.display()
+        )))
+        .start();
+    yinz.expect_pty_spawn().output(b"terminal ready\r\n");
+    yinz.wait_until("ticket provider permission", |grid| {
+        grid.contains("Plugin permissions")
+    });
+    yinz.send_stdin(b"\t\r");
+    yinz.wait_until("ticket provider ready", |grid| {
+        grid.contains("tickets ready")
+    });
+    yinz.send_stdin(b"\x1b[112;7u");
+    yinz.send_stdin(b"list tickets");
+    yinz.wait_until("ticket action", |grid| grid.contains("› List tickets"));
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the loading row", |grid| grid.contains("Fetching tickets"));
+    yinz.wait_until("the first ticket is highlighted", |grid| {
+        grid.contains("› Ticket one")
+            && grid.contains("Ticket two")
+            && !grid.contains("Select again")
+    });
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the first ticket opens", |grid| {
+        grid.contains("Opened ticket one")
+    });
+    yinz.quit();
+}
+
 #[test]
 fn background_startup_rejections_leave_lifecycle_commands_usable() {
     use yinz_types::cli::{PluginOperation as Op, PluginState};

@@ -66,7 +66,7 @@ fn loading(machine: &Destination) -> Outcome {
         entries: vec![Entry {
             destination: Destination::Local,
             name: None,
-            status: "loading…".into(),
+            status: LOADING.into(),
             current: false,
             saved: false,
         }],

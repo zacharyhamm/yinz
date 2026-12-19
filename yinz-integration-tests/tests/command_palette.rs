@@ -2355,6 +2355,83 @@ fn session_palette_distinguishes_colliding_ssh_aliases() {
     yinz.quit();
 }
 
+/// The session did not close, so its row stays highlighted below the reason while its machine is
+/// asked again, and Enter then tries again.
+#[test]
+fn session_palette_keeps_the_highlight_after_a_failed_remote_switch() {
+    use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
+    yinz_integration_tests::test_env::init();
+    let paths = yinz_integration_tests::test_env::paths();
+    yinz_runtime::remote_hosts::remember(paths.cache_dir(), "box").unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let (hold, attempts) = (bin.path().join("hold"), bin.path().join("attempts"));
+    let sessions = serde_json::json!({
+        "yinz_version": VERSION,
+        "contract_version": CLIENT_SERVER_CONTRACT_VERSION,
+        "bootstrap_version": REMOTE_BOOTSTRAP_VERSION,
+        "sessions": [["work", {"secs": 60, "nanos": 0}, "Running"]],
+    });
+    // The machine lists its session, after `hold` is gone, and refuses every attachment.
+    yinz_test_support::write_warm_script(
+        &bin.path().join("ssh"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*remote-sessions*) while [ -e '{}' ]; do sleep 0.05; done; echo '{sessions}' ;;\n*) echo attempt >> '{}'; echo 'Connection refused' >&2; exit 255 ;;\nesac\n",
+            hold.display(),
+            attempts.display()
+        ),
+    );
+    let attempted = || {
+        std::fs::read_to_string(&attempts)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let search_path = std::env::join_paths(
+        std::iter::once(bin.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(
+            "load_plugins clear-defaults=true {{ \"yinz:session-palette\" {{ shared true; }}; }}\nenv {{ PATH {search_path:?}; }}"
+        ))
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server(SHELL);
+    yinz.wait_until("shell ready", |s| s.contains("$"));
+    palette_query(&yinz, "Switch session…");
+    yinz.wait_until("session picker ready", |s| {
+        s.contains("Esc Back") && !s.contains("Working")
+    });
+    yinz.send_stdin(b"box / work");
+    yinz.wait_until("the remote session is highlighted", |s| {
+        highlighted(s, "box / work") && s.contains("Running") && !s.contains("loading…")
+    });
+    std::fs::write(&hold, "").unwrap();
+    let before = attempted();
+    yinz.send_stdin(&keys::ENTER);
+    let failed = |s: &yinz_integration_tests::GridSnapshot| {
+        highlighted(s, "box / work")
+            && s.lines()
+                .iter()
+                .any(|line| line.contains("│ ") && line.contains("SSH bootstrap on box failed"))
+            && !s.contains("Select again")
+    };
+    yinz.wait_until("the reason stays while the machine is asked again", |s| {
+        failed(s) && s.contains("Not confirmed")
+    });
+    let first = attempted();
+    assert!(first > before);
+    std::fs::remove_file(&hold).unwrap();
+    yinz.wait_until("the reason stays when the machine has answered", |s| {
+        failed(s) && !s.contains("Not confirmed")
+    });
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("Enter tries again without another selection", |_| {
+        attempted() > first
+    });
+    yinz.quit();
+}
+
 #[test]
 fn session_palette_confirms_killing_others_and_deleting_their_saved_state() {
     use yinz_types::input::actions::Action;

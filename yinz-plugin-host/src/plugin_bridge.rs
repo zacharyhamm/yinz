@@ -1873,7 +1873,9 @@ impl PluginBridge {
                     }
                     let previous =
                         std::mem::replace(&mut plugin.env_mut().client_id, delivery.client);
+                    plugin.env_mut().palette_request = delivery.active;
                     let result = plugin.plugin_palette(&delivery.message);
+                    plugin.env_mut().palette_request = None;
                     plugin.env_mut().client_id = previous;
                     #[cfg(test)]
                     crate::reply_verifier::restored(previous, plugin.env());

@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 pub const UNSUPPORTED_CLIENT: &str = "This Yinz client cannot switch sessions across machines. \
      Reattach with a current Yinz build to use the session switcher";
 
+/// The status of a nameless [`Entry`] whose machine has not answered yet.
+pub const LOADING: &str = "loading…";
+
+/// The status of a nameless [`Entry`] whose machine answered that it has no sessions. Any other
+/// status, except [`LOADING`], is the reason why its sessions are not known.
+pub const NO_SESSIONS: &str = "no live sessions";
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "SessionDestination"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -802,8 +802,8 @@ impl Screen {
                                 p.execution && p.provider.0 == owner && p.scope == scope
                             })
                         {
+                            // The provider is still working, so the request is not cancelled.
                             let pending = state.plugins.pending.remove(index);
-                            pending.active.store(false, Ordering::Release);
                             self.palette
                                 .palette_providers
                                 .closed

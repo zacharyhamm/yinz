@@ -17,7 +17,9 @@ use yinz_plugin_sdk::{
     types::{
         data::{ConnectToSession, PaneId, PaneInfo, SessionInfo, SessionListSnapshot, TabInfo},
         internal_ids::{SessionName, TabId, TabPosition},
-        session_destination::{Destination, Inventory, SwitchRequest, SwitchTarget},
+        session_destination::{
+            Destination, Entry, Inventory, SwitchRequest, SwitchTarget, LOADING, NO_SESSIONS,
+        },
     },
     Actor, PluginCommand,
 };
@@ -32,6 +34,7 @@ const HOST_COST: usize = 72;
 const HOST_SEPARATOR: &str = " / ";
 const STALE_PICKER: &str = "This session picker request is no longer active";
 const STALE_SESSION: &str = "Session is no longer available as shown. Refresh and select again.";
+const STILL_LOADING: &str = "Still checking this machine. Try again in a moment.";
 const STALE_TAB: &str = "Tab no longer exists";
 const UNCONFIRMED: &str =
     "This session runs an older Yinz that cannot confirm a tab or pane. Use Switch session instead.";
@@ -167,6 +170,8 @@ pub enum Intent {
     /// Dispatch Prepare before handing off. For the saved-only picker, activation
     /// may fall back to a server switch after an explicit unsupported-client reply.
     PrepareCandidate(SwitchTarget),
+    /// The machine could not be asked, for this reason. Call [Pickers::restart_discovery].
+    DiscoverAgain(String),
 }
 
 #[derive(Clone, Debug)]
@@ -206,6 +211,58 @@ struct ActivePicker {
     dispatched: bool,
     ids: HashMap<RowKey, u64>,
     next_id: u64,
+    /// The sessions that each machine reported when it last answered.
+    discovered: Vec<Entry>,
+    servers: HashMap<SessionName, Server>,
+}
+
+/// One run of a session's server. A later run numbers its panes from zero again.
+struct Server {
+    run: u64,
+    tabs: HashSet<Option<String>>,
+}
+
+impl ActivePicker {
+    /// A new discovery reports every machine as loading first, and one that cannot be reached
+    /// later. Neither says that a session is gone, so keep listing what the machine had.
+    fn keep_unanswered(&mut self, inventory: &Inventory) -> Inventory {
+        let mut shown = inventory.clone();
+        self.discovered.retain(|entry| {
+            entry.name.is_some() && unanswered(inventory, &entry.destination).is_some()
+        });
+        shown
+            .entries
+            .extend(self.discovered.iter().map(|entry| Entry {
+                status: format!("{} · Not confirmed", entry.status),
+                ..entry.clone()
+            }));
+        self.discovered.extend(inventory.entries.iter().cloned());
+        shown
+    }
+
+    /// Number the server run behind each session. A run is the same one while any of its tabs is
+    /// still open. If every tab was replaced between two snapshots, its panes become new rows.
+    fn server_runs(&mut self, snapshot: &SessionListSnapshot) -> HashMap<SessionName, u64> {
+        let mut previous = std::mem::take(&mut self.servers);
+        for session in &snapshot.live_sessions {
+            let tabs: HashSet<_> = session
+                .tabs
+                .iter()
+                .map(|tab| tab.incarnation.clone())
+                .collect();
+            let run = previous.remove(&session.name).map_or(0, |old| {
+                // This plugin lives in the current session's server.
+                let same = session.is_current_session || !old.tabs.is_disjoint(&tabs);
+                old.run + u64::from(!same)
+            });
+            self.servers
+                .insert(session.name.clone(), Server { run, tabs });
+        }
+        self.servers
+            .iter()
+            .map(|(name, server)| (name.clone(), server.run))
+            .collect()
+    }
 }
 
 /// One live picker per client ID, with every operation bound to its full attachment identity.
@@ -247,6 +304,8 @@ impl Pickers {
                 dispatched: false,
                 ids: HashMap::new(),
                 next_id: 0,
+                discovered: Vec::new(),
+                servers: HashMap::new(),
             },
         );
         let source = Source {
@@ -265,7 +324,8 @@ impl Pickers {
         self.active.remove(&actor.id).as_ref().and_then(cleanup)
     }
 
-    /// Forget the discovered sessions after a switch failed, so that the next poll asks again.
+    /// Start a new discovery after a switch failed, so that the next poll asks every machine
+    /// again. Until a machine answers, its sessions stay listed but cannot be chosen.
     pub fn restart_discovery(
         &mut self,
         actor: &Actor,
@@ -333,9 +393,15 @@ impl Pickers {
         let active = self.finish(invocation)?;
         let source = &invocation.source;
         let rows = match source.picker.kind {
-            Kind::Sessions => inventory_rows(observation.inventory()?, observation.sessions),
+            Kind::Sessions => inventory_rows(
+                &active.keep_unanswered(observation.inventory()?),
+                observation.sessions,
+            ),
             Kind::Saved => saved_rows(observation.sessions),
-            Kind::Tabs | Kind::Panes => local_rows(observation.sessions, source.picker.kind),
+            Kind::Tabs | Kind::Panes => {
+                let runs = active.server_runs(observation.sessions);
+                local_rows(observation.sessions, source.picker.kind, &runs)
+            },
         };
 
         let mut labels = remote_labels(&rows);
@@ -616,7 +682,9 @@ enum RowKey {
     Host(Destination),
     /// The incarnation, or the position of a tab that its ID does not identify.
     Tab(SessionName, TabId, Option<String>, Option<TabPosition>),
-    Pane(SessionName, PaneId),
+    /// The server run identifies the pane, because a later run can reuse its ID. The tab does
+    /// not, because a pane can move to another one.
+    Pane(SessionName, PaneId, u64),
 }
 
 #[derive(Clone, Debug)]
@@ -643,6 +711,16 @@ struct Row {
     description: String,
     pane_status: Option<(usize, String)>,
     target: Target,
+}
+
+/// Why the sessions of a machine are not known, if it has not answered this discovery.
+fn unanswered<'a>(inventory: &'a Inventory, destination: &Destination) -> Option<&'a str> {
+    inventory
+        .entries
+        .iter()
+        .find(|entry| entry.name.is_none() && entry.destination == *destination)
+        .map(|entry| entry.status.as_str())
+        .filter(|status| *status != NO_SESSIONS)
 }
 
 fn effective_machine<'a>(
@@ -814,7 +892,11 @@ fn session_summary(session: &SessionInfo, current: bool) -> String {
     summary
 }
 
-fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
+fn local_rows(
+    snapshot: &SessionListSnapshot,
+    kind: Kind,
+    runs: &HashMap<SessionName, u64>,
+) -> Vec<Row> {
     let mut sessions: Vec<_> = snapshot.live_sessions.iter().collect();
     sessions.sort_by_key(|session| &session.name);
     let mut rows = Vec::new();
@@ -832,7 +914,11 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
             let context = format!("{} · {}", session.name, tab.name);
             let row = |pane: Option<PaneId>, label, description, pane_status| Row {
                 key: match pane {
-                    Some(id) => RowKey::Pane(session.name.clone(), id),
+                    Some(id) => RowKey::Pane(
+                        session.name.clone(),
+                        id,
+                        runs.get(&session.name).copied().unwrap_or_default(),
+                    ),
                     None => RowKey::Tab(
                         session.name.clone(),
                         tab.tab_id,
@@ -916,8 +1002,14 @@ fn resolve_named(
                 && entry.name.as_deref() == Some(target.name.as_str())
         })
         .min_by_key(|entry| entry.saved)
-        .filter(|entry| entry.saved == target.saved)
-        .ok_or_else(|| STALE_SESSION.to_owned())?;
+        .filter(|entry| entry.saved == target.saved);
+    let Some(entry) = entry else {
+        return match unanswered(inventory, &target.destination) {
+            Some(LOADING) => Err(STILL_LOADING.into()),
+            Some(reason) => Ok(Intent::DiscoverAgain(display(reason, "No answer"))),
+            None => Err(STALE_SESSION.into()),
+        };
+    };
     if legacy {
         return resolve_server_session(snapshot, target, legacy);
     }

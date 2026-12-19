@@ -7,6 +7,7 @@ use crate::plugin_map::PluginEnv;
 use crate::{PaneId, PluginInstruction};
 use anyhow::ensure;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
@@ -81,6 +82,13 @@ pub(super) fn switch_session(env: &PluginEnv, request: ConnectToSession) -> Resu
                 live_destination::confirm_in_peer(env.paths.socket_dir(), &choice)
             };
             tab_position = Some(position?);
+            // The user can stop waiting and go back to work before the session answers.
+            ensure!(
+                env.palette_request
+                    .as_ref()
+                    .is_none_or(|active| active.load(Ordering::Acquire)),
+                "The session switch was cancelled"
+            );
         }
         let tab_position = tab_position
             .map(TabNumber::try_from)

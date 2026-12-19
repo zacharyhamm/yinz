@@ -336,6 +336,10 @@ fn activate(
             let saved = picker.picker.kind == Kind::Saved;
             switch::start(host, request, pickers, selection, target, saved)
         },
+        Intent::DiscoverAgain(reason) => {
+            discover_again(host, pickers, selection);
+            Err(Error::Message(format!("Checking again: {reason}")))
+        },
     }
 }
 
@@ -348,8 +352,16 @@ pub(super) fn switch_requested() -> Response {
     complete(SWITCH_REQUESTED)
 }
 
+/// What was discovered led to a failure, so the next poll asks every machine again.
+pub(super) fn discover_again(host: &mut Host<'_>, pickers: &Model, selection: &Selection) {
+    let discovery = pickers
+        .borrow_mut()
+        .restart_discovery(host.actor(), selection);
+    cancel_discovery(host, discovery);
+}
+
 /// A client that has gone took its own discovery with it.
-pub(super) fn cancel_discovery(host: &mut Host<'_>, cleanup: Option<ScopedCommand>) {
+fn cancel_discovery(host: &mut Host<'_>, cleanup: Option<ScopedCommand>) {
     let Some(cleanup) = cleanup.filter(|cleanup| &cleanup.actor == host.actor()) else {
         return;
     };

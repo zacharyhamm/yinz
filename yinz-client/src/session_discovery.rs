@@ -5,7 +5,7 @@ use std::sync::{
 };
 use yinz_cli::{session_picker::PickerRow, sessions::SessionListing};
 use yinz_runtime::RuntimePaths;
-use yinz_types::session_destination::{Destination, Entry, Inventory};
+use yinz_types::session_destination::{Destination, Entry, Inventory, LOADING, NO_SESSIONS};
 
 pub fn source_alias(host: &str) -> Option<Destination> {
     yinz_process::ssh::validate_ssh_host(host)
@@ -95,7 +95,7 @@ impl Discovery {
             replies: mpsc::channel().1,
             hosts: hosts
                 .iter()
-                .map(|host| host_status(host, "loading…"))
+                .map(|host| host_status(host, LOADING))
                 .collect(),
         }
     }
@@ -191,7 +191,7 @@ impl Discovery {
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("discovery query panicked")));
                     let rows = match result {
-                        Ok(rows) if rows.is_empty() => host_status(&host, "no live sessions"),
+                        Ok(rows) if rows.is_empty() => host_status(&host, NO_SESSIONS),
                         Ok(rows) => rows,
                         Err(error) if host.is_empty() => {
                             log::warn!("local session discovery: {error:#}");

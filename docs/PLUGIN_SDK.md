@@ -1150,7 +1150,7 @@ Large PNG, base64, transport, and decoded buffers can coexist within the worker'
 `(yinz-palette-register id title actions)` registers a provider and returns an
 unregister procedure. `actions` is a list or a procedure taking `(query context)`.
 Each action is a hash with `"id"`, `"label"`, and `"run"`; optional fields are
-`"description"` and `"aliases"`. Action callbacks take `(values context)`.
+`"description"`, `"aliases"` and `"status"`. Action callbacks take `(values context)`.
 Providers, actions, and form submissions can return deferred results. Context
 procedures include `"onCancel"` (register a callback and return its removal
 procedure), `"close"`, `"suspend"` (boolean argument), and `"cancelled"` (query).
@@ -1172,13 +1172,15 @@ query. `selectedId` is null when the highlight may move, such as before the firs
 render or after a query edit. If the user moves to another row while a request is
 in flight and the reply lacks that row, the palette drops the reply and asks again.
 
-In the Rust SDK, set `Choice::status` for a row that reports a state and is not a
-destination, such as a machine that is still loading. The palette highlights the
-first other row instead. Choosing a status row shows its description, or its label
-without one, and does not run its callback. When destinations replace a highlighted
-status row, Enter waits until the palette has drawn the new highlight. On the wire
-this is the action's `"status"` flag, omitted when false. Hosts older than the flag
-reject a reply that sets it.
+Mark a row that reports a state and is not a destination, such as a machine that is
+still loading. In Scheme, give the action `"status" #t`. In the Rust SDK, set
+`Choice::status`. The palette highlights the first other row instead. A loading row
+without the mark is an ordinary choice, so when results replace it, the palette asks
+the user to select again. Choosing a status row shows its description, or its label
+without one, and does not run its callback, which is still required. When
+destinations replace a highlighted status row, Enter waits until the palette has
+drawn the new highlight. On the wire this is the action's `"status"` flag, omitted
+when false. Hosts older than the flag reject a reply that sets it.
 
 Replies still have the 100-action and 256 KiB limits; fetching is cancellable in
 the usual way when the query or view changes.

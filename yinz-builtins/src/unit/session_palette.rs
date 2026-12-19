@@ -1390,6 +1390,49 @@ fn a_replaced_tab_is_a_new_row_and_the_old_one_is_refused() {
     }
 }
 
+/// A later server numbers its panes from zero again, so an equal ID is an unrelated pane.
+#[test]
+fn a_restarted_session_has_new_pane_rows_and_a_moved_pane_keeps_its_row() {
+    let id = PaneId::from_legacy(3, false);
+    let state = |tabs: Vec<TabInfo>, holder: usize, title: &str| {
+        let mut owner = session("work", false);
+        owner.tabs = tabs;
+        let panes = vec![pane(id, title)];
+        owner.panes.panes.insert(TabPosition::new(holder), panes);
+        SessionListSnapshot {
+            live_sessions: vec![owner],
+            ..Default::default()
+        }
+    };
+    let mut test = PickerTest::new(Kind::Panes);
+    let listed = state(vec![tab(0, 0, "one"), tab(1, 1, "two")], 0, "vim");
+    let held = test.page("", observation(&listed, None)).remove(0);
+
+    // Its tab closes after it moves to the other one, which is then joined by a new tab.
+    for snapshot in [
+        state(vec![tab(0, 0, "one"), tab(1, 1, "two")], 1, "vim"),
+        state(vec![tab(1, 0, "two")], 0, "vim"),
+        state(vec![tab(1, 0, "two"), tab(2, 1, "three")], 1, "vim"),
+    ] {
+        let page = test.page_keeping("", Some(&held.id), observation(&snapshot, None));
+        assert_eq!(page[0].id, held.id);
+    }
+
+    let restarted = state(
+        vec![TabInfo {
+            incarnation: Some("new-server".into()),
+            ..tab(1, 0, "two")
+        }],
+        0,
+        "production shell",
+    );
+    let page = test.page_keeping("", Some(&held.id), observation(&restarted, None));
+    assert_eq!(page.len(), 1);
+    assert_ne!(page[0].id, held.id);
+    let again = test.page("", observation(&restarted, None));
+    assert_eq!(again[0].id, page[0].id);
+}
+
 #[test]
 fn tabs_without_an_incarnation_can_be_focused_only_in_this_session() {
     for kind in [Kind::Tabs, Kind::Panes] {
@@ -1547,6 +1590,77 @@ fn a_failed_switch_restarts_discovery() {
         &test.actor,
         &new,
     );
+}
+
+/// What a client reports for `box` after a failed switch: first that it is asking, and then
+/// either the sessions or why there are none.
+#[test]
+fn a_machine_that_has_not_answered_keeps_its_sessions_until_it_does() {
+    let snapshot = SessionListSnapshot::default();
+    let host = || Destination::Remote("box".into());
+    let reply = |name, status| inventory(vec![entry(host(), name, status)]);
+    let running = || reply(Some("work"), "Running");
+    let failed = "discovery failed; check SSH and Yinz versions";
+    let mut test = PickerTest::new(Kind::Sessions);
+    let held = test
+        .page("", observation(&snapshot, Some(&running())))
+        .remove(0);
+
+    for (status, answer) in [
+        (LOADING, Err(STILL_LOADING.to_owned())),
+        (failed, Ok(Intent::DiscoverAgain(failed.into()))),
+        (LOADING, Err(STILL_LOADING.to_owned())),
+    ] {
+        let restarted = test
+            .model
+            .restart_discovery(&test.actor, selection(&held))
+            .is_some();
+        assert!(restarted);
+        let reply = reply(None, status);
+        let rows = test.page_keeping("", Some(&held.id), observation(&snapshot, Some(&reply)));
+        let [machine, kept] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        assert!(machine.status && !kept.status);
+        assert_eq!((&kept.id, &kept.label), (&held.id, &held.label));
+        assert_eq!(kept.description, "Running · Not confirmed");
+        let found = test.page("running", observation(&snapshot, Some(&reply)));
+        assert_eq!(found[0].id, held.id);
+        let answered = test.resolve(kept, observation(&snapshot, Some(&reply)));
+        assert_eq!(answered, answer);
+    }
+
+    let back = test.page("", observation(&snapshot, Some(&running())));
+    assert_eq!(back.len(), 1);
+    assert_eq!(
+        (&back[0].id, &back[0].description),
+        (&held.id, &held.description)
+    );
+    assert_eq!(
+        test.resolve(&back[0], observation(&snapshot, Some(&running()))),
+        Ok(candidate(host(), "work", false))
+    );
+
+    // An answer without the session, or a machine that is no longer known, ends it.
+    for gone in [
+        reply(None, NO_SESSIONS),
+        reply(Some("other"), "Running"),
+        inventory(vec![]),
+    ] {
+        let held = test
+            .page("", observation(&snapshot, Some(&running())))
+            .remove(0);
+        let rows = test.page_keeping("", Some(&held.id), observation(&snapshot, Some(&gone)));
+        assert!(rows.iter().all(|row| row.id != held.id), "{rows:?}");
+        assert_eq!(
+            test.resolve(&held, observation(&snapshot, Some(&gone))),
+            Err(STALE_SESSION.into())
+        );
+        // It does not come back when the machine is asked again.
+        let loading = reply(None, LOADING);
+        let rows = test.page("work", observation(&snapshot, Some(&loading)));
+        assert!(rows.is_empty(), "{rows:?}");
+    }
 }
 
 #[test]

@@ -847,6 +847,7 @@ impl PluginLoader {
             unavailable: Default::default(),
             cancel: self.cancel.clone(),
             cancel_tripped: Arc::new(AtomicBool::new(false)),
+            palette_request: None,
             generation: None,
             session_preparations: Default::default(),
             workers: None,

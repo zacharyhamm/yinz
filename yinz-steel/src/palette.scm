@@ -26,7 +26,9 @@
          (define wired (hash "id" (hash-ref item "id") "label" (hash-ref item "label")
                "description" (%palette-get item "description" "") "aliases" (%palette-get item "aliases" '())
                "handle" (%palette-remember (hash-ref item "run") scope client)))
-         (if (hash-contains? item "cells") (hash-insert wired "cells" (hash-ref item "cells")) wired))
+         (when (hash-contains? item "cells")
+           (set! wired (hash-insert wired "cells" (hash-ref item "cells"))))
+         (if (%palette-present? (%palette-get item "status" #f)) (hash-insert wired "status" #t) wired))
        actions))
 
 (define (%palette-wire-field field)

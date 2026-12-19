@@ -108,6 +108,7 @@ pub(crate) fn test_env() -> PluginEnv {
         keybinds: Default::default(),
         intercepting_key_presses: false,
         cancel_tripped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        palette_request: None,
         generation: None,
         session_preparations: Default::default(),
         workers: None,

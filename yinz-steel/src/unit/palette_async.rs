@@ -253,6 +253,32 @@ fn source_cleanup_retains_the_acting_client_and_runs_once() {
 }
 
 #[test]
+fn source_results_mark_status_rows() {
+    let mut h = Harness::new(
+        r#"
+      (define (row id status) (hash "id" id "label" id "status" status "run" (lambda (_ context) json-null)))
+      (define (load config)
+        (yinz-palette-register "rows" "Rows" (lambda (query context)
+          (list (row "loading" #t) (row "plain" #f) (row "null" json-null)))))
+    "#,
+    );
+    h.runtime.load(json!({})).unwrap();
+    let registration = registered(&h);
+    send(
+        &mut h,
+        2,
+        json!({"type":"discover","source":null,"query":"","scope":scope(registration,1)}),
+    );
+    let reply = replies(&h)[0]["result"]["Ok"].clone();
+    assert_eq!(reply["actions"][0]["status"], json!(true));
+    for unmarked in [1, 2] {
+        assert!(reply["actions"][unmarked].get("status").is_none());
+    }
+    let reply: yinz_types::command_palette::Reply = serde_json::from_value(reply).unwrap();
+    assert!(reply.validate().is_ok());
+}
+
+#[test]
 fn table_sdk_round_trip_preserves_cells_columns_and_callbacks() {
     let mut h = Harness::new("");
     h.eval(

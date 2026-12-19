@@ -1074,6 +1074,9 @@ pub struct PluginEnv {
     /// Records interruption during an active call, which makes the worker unusable.
     /// Unlike `cancel`, this flag belongs to one instance and excludes idle cancellation.
     pub cancel_tripped: Arc<AtomicBool>,
+    /// Set while a palette message is handled. The screen clears the flag as soon as the user
+    /// leaves the request, which the plugin itself learns only after its current host call.
+    pub(crate) palette_request: Option<Arc<AtomicBool>>,
     /// Identifies the runtime instance that emitted a failure, including host ReportPanic.
     pub generation: Option<u64>,
     /// Preparations owned by this generation, retaining the original acting client.

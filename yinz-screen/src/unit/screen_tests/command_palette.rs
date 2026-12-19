@@ -2941,7 +2941,8 @@ fn plugin_palette_rejects_obsolete_work_and_scopes_close_to_its_opening_with_sou
         title: "Other".into(),
         registration: "2".into(),
     }));
-    assert!(execution.active.unwrap().load(Ordering::Acquire));
+    let executing = execution.active.unwrap();
+    assert!(executing.load(Ordering::Acquire));
     screen.command_palette_handles_input(
         &Some(KeyWithModifier::new(BareKey::Enter)),
         &[],
@@ -2959,6 +2960,8 @@ fn plugin_palette_rejects_obsolete_work_and_scopes_close_to_its_opening_with_sou
         scope: scope.clone(),
     }));
     assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
+    // Only the user cancels a request. This one still has its final reply to send.
+    assert!(executing.load(Ordering::Acquire));
     screen.toggle_command_palette(CLIENT);
     screen.plugin_palette_instruction(command(Command::Close {
         scope: scope.clone(),
@@ -10508,6 +10511,36 @@ fn plugin_palette_refresh_sends_nothing_after_the_held_row_is_gone() {
     assert_eq!(view.enter(), None);
     view.key(BareKey::Down);
     assert_eq!(view.enter(), Some(format!("c#{latest}")));
+}
+
+/// A host call that the action is waiting in reads this flag.
+#[test]
+fn plugin_palette_escape_cancels_the_running_action() {
+    use std::sync::atomic::Ordering;
+    let mut view = SourceView::open(screen());
+    view.discovered();
+    view.reply(&["a"]);
+    view.paint();
+    view.key(BareKey::Enter);
+    let running = view
+        .requests
+        .try_iter()
+        .find_map(|(instruction, _)| match instruction {
+            PluginInstruction::PluginPalette(delivery)
+                if matches!(
+                    delivery.message,
+                    yinz_types::command_palette::Message::Execute { .. }
+                ) =>
+            {
+                delivery.active
+            },
+            _ => None,
+        })
+        .expect("the row's action");
+    assert!(running.load(Ordering::Acquire));
+    view.key(BareKey::Esc);
+    assert!(!running.load(Ordering::Acquire));
+    assert!(view.screen.palette.command_palettes.contains_key(&CLIENT));
 }
 
 #[test]

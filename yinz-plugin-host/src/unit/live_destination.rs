@@ -2,6 +2,8 @@ use super::*;
 use crate::plugin_map::PluginEnv;
 use crate::yinz_exports::run_plugin_command;
 use interprocess::local_socket::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use yinz_bus::ServerInstruction;
 use yinz_runtime::channels::{self, SenderWithContext};
 use yinz_types::data::{
@@ -39,6 +41,86 @@ fn json(panes: &[PaneListEntry]) -> ServerToClientMsg {
     }
 }
 
+/// Another session, whose server takes one request for its live panes.
+pub(crate) struct Peer {
+    pub(crate) name: String,
+    socket: std::path::PathBuf,
+    server: std::thread::JoinHandle<()>,
+}
+
+impl Peer {
+    /// Run `ready` once the request has arrived, and then send `answer`, or never answer.
+    pub(crate) fn start(
+        sockets: &Path,
+        answer: Option<ServerToClientMsg>,
+        ready: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        std::fs::create_dir_all(sockets).unwrap();
+        let directory = tempfile::tempdir_in(sockets).unwrap();
+        // A session's socket is directly in the socket directory.
+        let name = format!(
+            "{}-peer",
+            directory.path().file_name().unwrap().to_str().unwrap()
+        );
+        let socket = sockets.join(&name);
+        let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            stream.set_recv_timeout(Some(ANSWER)).unwrap();
+            let mut sender = IpcSenderWithContext::<ServerToClientMsg>::new(stream);
+            let mut receiver = sender.get_receiver::<ClientToServerMsg>().unwrap();
+            let IpcRecv::Msg(
+                ClientToServerMsg::Action {
+                    action,
+                    is_cli_client,
+                    ..
+                },
+                _,
+            ) = receiver.recv_client_msg()
+            else {
+                panic!("expected a request for the live panes");
+            };
+            assert!(is_cli_client);
+            assert!(
+                matches!(
+                    action,
+                    Action::ListPanes {
+                        show_all: true,
+                        output_json: true,
+                        omit_commands: true,
+                        ..
+                    }
+                ),
+                "{action:?}"
+            );
+            ready();
+            match answer {
+                Some(answer) => sender.send_server_msg(answer).unwrap(),
+                // Hold the connection open until the caller gives up.
+                None => assert!(matches!(receiver.recv_client_msg(), IpcRecv::Eof)),
+            }
+        });
+        Self {
+            name,
+            socket,
+            server,
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        self.server.join().unwrap();
+        // Dropping the listener normally removes its socket.
+        if self.socket.exists() {
+            std::fs::remove_file(self.socket).unwrap();
+        }
+    }
+}
+
+/// A session that still has the tab `chosen`.
+pub(crate) fn chosen_tab() -> ServerToClientMsg {
+    json(&[listed(PANE, 4, Some("chosen"))])
+}
+
 /// Switch to tab 3 of a session whose server answers one request with `answer`, or never
 /// answers it. Returns the command's error and what reached this session's server.
 fn switch(
@@ -46,57 +128,9 @@ fn switch(
     answer: Option<ServerToClientMsg>,
 ) -> Result<SessionConnection, String> {
     let mut env = crate::test_env::test_env();
-    let sockets = env.paths.socket_dir();
-    std::fs::create_dir_all(sockets).unwrap();
-    let directory = tempfile::tempdir_in(sockets).unwrap();
-    // A session's socket is directly in the socket directory.
-    let name = format!(
-        "{}-peer",
-        directory.path().file_name().unwrap().to_str().unwrap()
-    );
-    let socket = sockets.join(&name);
-    let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
-    let peer = std::thread::spawn(move || {
-        let stream = listener.accept().unwrap();
-        stream.set_recv_timeout(Some(ANSWER)).unwrap();
-        let mut sender = IpcSenderWithContext::<ServerToClientMsg>::new(stream);
-        let mut receiver = sender.get_receiver::<ClientToServerMsg>().unwrap();
-        let IpcRecv::Msg(
-            ClientToServerMsg::Action {
-                action,
-                is_cli_client,
-                ..
-            },
-            _,
-        ) = receiver.recv_client_msg()
-        else {
-            panic!("expected a request for the live panes");
-        };
-        assert!(is_cli_client);
-        assert!(
-            matches!(
-                action,
-                Action::ListPanes {
-                    show_all: true,
-                    output_json: true,
-                    omit_commands: true,
-                    ..
-                }
-            ),
-            "{action:?}"
-        );
-        match answer {
-            Some(answer) => sender.send_server_msg(answer).unwrap(),
-            // Hold the connection open until the caller gives up.
-            None => assert!(matches!(receiver.recv_client_msg(), IpcRecv::Eof)),
-        }
-    });
-    let result = dispatch(&mut env, name, pane_id);
-    peer.join().unwrap();
-    // Dropping the listener normally removes its socket.
-    if socket.exists() {
-        std::fs::remove_file(socket).unwrap();
-    }
+    let peer = Peer::start(env.paths.socket_dir(), answer, || {});
+    let result = dispatch(&mut env, peer.name.clone(), pane_id);
+    peer.finish();
     result
 }
 
@@ -185,6 +219,28 @@ fn live_destination_follows_a_pane_to_another_tab() {
         Some(TabNumber::try_from(TabPosition::new(5)).unwrap())
     );
     assert_eq!(connection.pane_id, Some(PANE));
+}
+
+/// The palette says that Esc stops waiting, so the client must stay although the tab exists.
+#[test]
+fn live_destination_is_dropped_when_the_palette_request_is_cancelled() {
+    for cancelled in [false, true] {
+        let mut env = crate::test_env::test_env();
+        let request = Arc::new(AtomicBool::new(true));
+        env.palette_request = Some(request.clone());
+        let peer = Peer::start(env.paths.socket_dir(), Some(chosen_tab()), move || {
+            request.store(!cancelled, Ordering::Release);
+        });
+        let result = dispatch(&mut env, peer.name.clone(), None);
+        peer.finish();
+        match result {
+            Ok(_) => assert!(!cancelled),
+            Err(error) => {
+                assert!(cancelled, "{error}");
+                assert_eq!(error, "The session switch was cancelled");
+            },
+        }
+    }
 }
 
 /// The replacement has the tab ID and position that were chosen.

@@ -872,6 +872,82 @@ fn every_failed_switch_is_cancelled_and_starts_a_new_discovery() {
     }
 }
 
+/// The highlighted session stays listed while its machine is asked again, so the palette keeps
+/// the highlight and the reason, and the switch can be tried again.
+#[test]
+fn a_failed_switch_to_another_machine_can_be_tried_again() {
+    let mut t = Test::start();
+    let host = || Destination::Remote("box".into());
+    let on_box = |name: Option<&str>, status: &str| Inventory {
+        current_machine: Destination::Local,
+        entries: vec![Place {
+            destination: host(),
+            name: name.map(str::to_owned),
+            status: status.into(),
+            current: false,
+            saved: false,
+        }],
+        current_server_only: false,
+    };
+    let machine = |status: &str| Row {
+        status: true,
+        ..item("row:2", "box", status)
+    };
+    let work = |status: &str| item("row:1", "box / work", status);
+    let target = || SwitchTarget {
+        destination: host(),
+        ..target("work", false)
+    };
+    let failure = "discovery failed; check SSH and Yinz versions";
+
+    let view = t.open("switch-session", "Switch session");
+    t.inventory = Some(on_box(Some("work"), "Running"));
+    t.poll(1);
+    let found = t.find(&view, "", vec![work("Running")]);
+    t.poll(1);
+    let prepare = SwitchRequest::Prepare {
+        id: inventory_id(2),
+        target: target(),
+    };
+    t.refuse(change(prepare), "SSH unavailable");
+    t.cancels(2);
+    t.cancels(1);
+    t.fails(&found, "row:1", &[], "SSH unavailable");
+
+    t.selected = Some("row:1".into());
+    t.inventory = Some(on_box(None, "loading…"));
+    t.poll(3);
+    let kept = vec![machine("loading…"), work("Running · Not confirmed")];
+    let found = t.find(&view, "", kept);
+    t.poll(3);
+    let reason = "Still checking this machine. Try again in a moment.";
+    t.fails(&found, "row:1", &[], reason);
+
+    t.inventory = Some(on_box(None, failure));
+    t.poll(3);
+    let kept = vec![machine(failure), work("Running · Not confirmed")];
+    let found = t.find(&view, "", kept);
+    t.poll(3);
+    t.cancels(3);
+    let reason = format!("Checking again: {failure}");
+    t.fails(&found, "row:1", &[], &reason);
+
+    t.inventory = Some(on_box(Some("work"), "Running"));
+    t.poll(4);
+    let found = t.find(&view, "", vec![work("Running")]);
+    t.poll(4);
+    let prepare = SwitchRequest::Prepare {
+        id: inventory_id(5),
+        target: target(),
+    };
+    t.change(prepare, ClientReply::Ready);
+    t.change(
+        SwitchRequest::Commit(inventory_id(5)),
+        ClientReply::Complete,
+    );
+    t.run(&found, "row:1", &[], done("Session switch requested"));
+}
+
 #[test]
 fn leaving_the_palette_cancels_a_pending_switch_and_its_discovery() {
     for leave in [Message::Dismiss { opening: 1 }, Message::Disconnect] {

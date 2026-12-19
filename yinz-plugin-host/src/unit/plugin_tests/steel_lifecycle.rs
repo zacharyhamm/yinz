@@ -1119,6 +1119,109 @@ fn client_reattaches(immediate: bool) {
         .any(|(_, frame)| frame.contains("completed=2")));
 }
 
+/// The plugin is inside the host call when the user leaves, so only the host can stop the switch.
+#[test]
+fn steel_palette_switch_session_stops_when_the_request_is_cancelled() {
+    use crate::live_destination::tests::{chosen_tab, Peer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use yinz_bus::command_palette::{Delivery, Instruction};
+    use yinz_types::command_palette::{Command, Context, Message, Scope};
+    let h = Harness::new(
+        "scm",
+        r#"
+(define (load cfg)
+ (yinz-then (yinz-wait-for-permissions '("ReadApplicationState" "ChangeApplicationState")) (lambda (_)
+ (yinz-palette-register "switch" "Switch" (lambda (query context)
+  (yinz-command (hash "SwitchSession" (hash "name" query "tab_incarnation" "chosen")))
+  '())))))
+"#,
+        PermissionStatus::Granted,
+    );
+    h.load_shared();
+    let (owner, registration) = h
+        .log
+        .wait_until("provider registered", default_timeout(), |log| {
+            log.iter().find_map(|i| match i {
+                ScreenInstruction::CommandPalette(Instruction::Command {
+                    owner,
+                    command: Command::Register { registration, .. },
+                    ..
+                }) => Some((owner.clone(), registration.clone())),
+                _ => None,
+            })
+        });
+    let choose = |revision: u64, cancelled: bool| {
+        let active = Arc::new(AtomicBool::new(true));
+        let request = active.clone();
+        let paths = crate::test_env::test_paths();
+        let peer = Peer::start(paths.socket_dir(), Some(chosen_tab()), move || {
+            request.store(!cancelled, Ordering::Release);
+        });
+        let scope = Scope {
+            registration: registration.clone(),
+            opening: 1,
+            view: 1,
+            revision,
+        };
+        let context = Context {
+            client_id: CLIENT.get(),
+            pane_id: yinz_types::pane_id::PaneId::Plugin(PLUGIN),
+            tab_id: 1,
+            current_project: None,
+            timezone: None,
+            viewport: None,
+        };
+        h.sender
+            .send(PluginInstruction::PluginPalette(Delivery {
+                owner: owner.clone(),
+                client: CLIENT,
+                active: Some(active),
+                message: Message::Discover {
+                    scope: scope.clone(),
+                    context,
+                    query: peer.name.clone(),
+                    source: None,
+                },
+            }))
+            .unwrap();
+        let result = h
+            .log
+            .wait_until("provider response", default_timeout(), |log| {
+                log.iter().find_map(|i| match i {
+                    ScreenInstruction::CommandPalette(Instruction::Command {
+                        command:
+                            Command::Reply {
+                                scope: reply,
+                                result,
+                            },
+                        ..
+                    }) if *reply == scope => Some(result.clone()),
+                    _ => None,
+                })
+            });
+        peer.finish();
+        result
+    };
+    let error = choose(1, true).unwrap_err();
+    assert!(
+        error.contains("The session switch was cancelled"),
+        "{error}"
+    );
+    // The next request is not affected, and only its switch reaches the server.
+    choose(2, false).unwrap();
+    let switches = h
+        .server_log
+        .wait_until("the confirmed switch", default_timeout(), |log| {
+            let switches = log
+                .iter()
+                .filter(|i| matches!(i, ServerInstruction::SwitchSession(..)))
+                .count();
+            (switches > 0).then_some(switches)
+        });
+    assert_eq!(switches, 1);
+    h.finish();
+}
+
 #[test]
 fn steel_shared_palette_reply_preserves_callback_actor() {
     use yinz_bus::command_palette::{Delivery, Instruction};

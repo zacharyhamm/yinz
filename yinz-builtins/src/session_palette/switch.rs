@@ -2,7 +2,7 @@
 //! another machine, so the palette asks how far it is and commits when it is ready.
 
 use super::{
-    actions::{cancel_discovery, message, server_switch, switch_requested, Model},
+    actions::{discover_again, message, server_switch, switch_requested, Model},
     Selection,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
@@ -118,12 +118,7 @@ impl Switch {
         if let Err(error) = send(host, SwitchRequest::Cancel(self.id.clone())) {
             host.log(&format!("Session switch cleanup failed: {error}"));
         }
-        // What was discovered led to this failure, so the next poll asks every host again.
-        let discovery = self
-            .pickers
-            .borrow_mut()
-            .restart_discovery(host.actor(), &self.selection);
-        cancel_discovery(host, discovery);
+        discover_again(host, &self.pickers, &self.selection);
     }
 }
 
