@@ -53,6 +53,7 @@ The view stays on after `Enter` and after the panel is hidden. `w`, `c`, or `Esc
 Press `Enter` to focus the selected live agent, which also puts the panel away.
 On an archived run, `Enter` moves into the run's history, and a second `Enter` reads the event.
 Use `/` to search history and `r` to resume a selected archived run. A resume that starts puts the panel away.
+A run that was active when its session on this host was killed is listed as `Session stopped` and can be resumed too.
 `D` and `F` open **New agent** to duplicate or fork the selected agent.
 The panel stays up under the launcher, so `Esc` in the launcher returns the keyboard to the Agents list; an agent it starts is focused, which puts the panel away.
 The footer changes with the current selection to expose these actions.

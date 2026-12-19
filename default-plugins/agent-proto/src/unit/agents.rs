@@ -1644,11 +1644,47 @@ fn stored_legacy_run_outcomes_are_normalized_before_resume() {
             assert_eq!(runs[0].header(), *header);
             assert_eq!(runs[0].entries, run.entries);
             assert_eq!(
-                crate::launch::resume_directory(header, &run.host_id).is_ok(),
+                crate::launch::resume_directory(header, &run.host_id, |_| false).is_ok(),
                 expected != Some(Active),
                 "case {index}"
             );
         }
+    }
+}
+
+#[test]
+fn active_run_can_be_resumed_only_when_its_session_on_this_host_has_stopped() {
+    use crate::launch::{may_be_live, resume_directory};
+    use yinz_types::internal_ids::HostId;
+
+    let here = HostId::new("here");
+    for (host, has_stopped, is_live) in [
+        ("here", true, false),
+        ("here", false, true),
+        ("there", true, true),
+        ("", true, true),
+    ] {
+        let mut run = a_run_with_entries("claude:session-1", "yinz", 7, &["asked"]).header();
+        run.host_id = HostId::new(host);
+        run.yinz_session_name = "owner".into();
+        run.cwd = Some("/work".into());
+        run.outcome = RunOutcome::Active;
+        run.ended_at_ms = None;
+        let mut asked = Vec::new();
+        let live = may_be_live(&run, &here, |session| {
+            asked.push(session.to_string());
+            has_stopped
+        });
+        let case = format!("{host:?}, stopped: {has_stopped}");
+        assert_eq!(live, is_live, "{case}");
+        // What is known about this host's sessions says nothing about another host's.
+        assert_eq!(asked.len(), usize::from(host == "here"), "{case}");
+        let directory = resume_directory(&run, &here, |_| has_stopped);
+        assert_eq!(directory.is_err(), is_live, "{case}");
+
+        run.outcome = RunOutcome::Closed;
+        run.ended_at_ms = Some(2);
+        assert!(!may_be_live(&run, &here, |_| unreachable!()), "{case}");
     }
 }
 

@@ -1,6 +1,7 @@
 //! Pure agent launch planning and pane aliases shared by the host and Scheme model bridge.
 pub use crate::agent::launch::*;
 use yinz_tile::prelude::AGENT_PANE_CONTEXT;
+use yinz_types::internal_ids::{HostId, SessionName};
 
 /// The plugin alias for each of the two agent panes.
 ///
@@ -19,12 +20,29 @@ pub fn agent_pane_context() -> std::collections::BTreeMap<String, String> {
     std::collections::BTreeMap::from([(AGENT_PANE_CONTEXT.to_owned(), "true".to_owned())])
 }
 
+/// Whether a run can still have a live agent. Such a run cannot be resumed.
+///
+/// Only the session that owns a run ends it, so a run stays active when that session is killed.
+/// `has_stopped` says whether a session of this host is known not to be running, and must return
+/// false when that is unknown. It is not asked about a run of another host, or one that names none.
+pub fn may_be_live(
+    run: &crate::agents::AgentRunHeader,
+    host_id: &HostId,
+    has_stopped: impl FnOnce(&SessionName) -> bool,
+) -> bool {
+    let is_active = run.outcome == crate::agents::RunOutcome::Active || run.ended_at_ms.is_none();
+    let is_here = !run.host_id.is_empty() && run.host_id == *host_id;
+    is_active && !(is_here && has_stopped(&run.yinz_session_name))
+}
+
 /// Validate archive ownership and lifecycle before either UI prepares a resume command.
+/// See [`may_be_live`] for `has_stopped`.
 pub fn resume_directory<'a>(
     run: &'a crate::agents::AgentRunHeader,
-    host_id: &yinz_types::internal_ids::HostId,
+    host_id: &HostId,
+    has_stopped: impl FnOnce(&SessionName) -> bool,
 ) -> Result<&'a str, String> {
-    if run.outcome == crate::agents::RunOutcome::Active || run.ended_at_ms.is_none() {
+    if may_be_live(run, host_id, has_stopped) {
         return Err("This run is active; focus its live agent".into());
     }
     if !run.host_id.is_empty() && &run.host_id != host_id {

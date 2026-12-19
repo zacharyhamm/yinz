@@ -1341,7 +1341,7 @@ fn palette_history_search_exact_event_predecessor_and_resume() {
         (
             agent_proto::agents::RunOutcome::Active,
             None,
-            recorded.host_id.clone(),
+            HostId::new("foreign"),
             "codex",
             "archived",
             Some(temp.path().to_string_lossy().into_owned()),
@@ -1397,6 +1397,161 @@ fn palette_history_search_exact_event_predecessor_and_resume() {
         });
         assert!(reply.unwrap_err().contains(error));
         assert!(commands.is_empty());
+    }
+}
+
+/// A session server that answers liveness probes until it is dropped.
+struct LiveSession {
+    socket: std::path::PathBuf,
+    stopped: Arc<AtomicBool>,
+    server: Option<thread::JoinHandle<()>>,
+}
+
+impl LiveSession {
+    fn start(socket: std::path::PathBuf) -> Self {
+        use interprocess::local_socket::prelude::*;
+        use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
+
+        let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let server = thread::spawn(move || loop {
+            let connection = listener.accept().unwrap();
+            if stop.load(atomic::Ordering::Acquire) {
+                return;
+            }
+            let mut sender = IpcSenderWithContext::<ServerToClientMsg>::new(connection);
+            let mut receiver = sender.get_receiver::<ClientToServerMsg>().unwrap();
+            let request = receiver.recv_client_msg();
+            assert!(matches!(
+                request,
+                IpcRecv::Msg(ClientToServerMsg::ConnStatus, _)
+            ));
+            sender
+                .send_server_msg(ServerToClientMsg::Connected {
+                    native_render_revision: None,
+                    warp_companions: false,
+                    warp_held_terminals: false,
+                    warp_agent_tracking: false,
+                    warp_pane_metadata: false,
+                    warp_terminal_state: 0,
+                    signal_quit: false,
+                    update_protocol: 0,
+                    server_version: String::new(),
+                    server_host: String::new(),
+                })
+                .unwrap();
+        });
+        Self {
+            socket,
+            stopped,
+            server: Some(server),
+        }
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.stopped.store(true, atomic::Ordering::Release);
+        yinz_ipc::consts::ipc_connect(&self.socket).unwrap();
+        self.server.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn palette_history_resumes_an_active_run_only_when_its_session_on_this_host_stopped() {
+    use agent_proto::agents::{rows, RunOutcome};
+    use yinz_bus::command_palette::{
+        query::{AgentQuery, ARCHIVE_FIELDS},
+        HistoryAction, HistoryReply,
+    };
+
+    let sockets = crate::test_env::test_paths().socket_dir().to_path_buf();
+    fs::create_dir_all(&sockets).unwrap();
+    let _live = LiveSession::start(sockets.join("resume-live"));
+    // A server that is running but does not answer.
+    let silent = sockets.join("resume-silent");
+    let _silent = yinz_ipc::consts::ipc_bind(&silent).unwrap();
+    // A crashed server leaves a socket that nothing listens on.
+    drop(std::os::unix::net::UnixListener::bind(sockets.join("resume-crashed")).unwrap());
+
+    for (session, host, can_resume) in [
+        ("resume-killed", "test-host", true),
+        ("resume-crashed", "test-host", true),
+        ("resume-live", "test-host", false),
+        ("resume-silent", "test-host", false),
+        ("resume-killed", "other-host", false),
+        ("resume-killed", "", false),
+        ("", "test-host", false),
+        ("not/a/session", "test-host", false),
+    ] {
+        let case = format!("{session:?} on {host:?}");
+        let (temp, data) = repository();
+        let mut recorded = recorded_run(temp.path());
+        recorded.outcome = RunOutcome::Active;
+        recorded.ended_at_ms = None;
+        recorded.yinz_session_name = session.into();
+        recorded.host_id = HostId::new(host);
+        data.plugin_data()
+            .apply(
+                project_data::store::SHARED,
+                &rows::run_mutations(&recorded, REV_ABSENT),
+            )
+            .unwrap();
+        let execute = |action| run(&request(temp.path(), AgentAction::History(action)), &data);
+
+        for text in ["", "needle"] {
+            let query = AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap();
+            let (reply, _) = execute(HistoryAction::Search(query));
+            let AgentReply::History(HistoryReply::Rows { rows, .. }) = reply.unwrap() else {
+                panic!("expected search rows")
+            };
+            assert_eq!(rows.len(), usize::from(can_resume), "{case}, {text:?}");
+            for row in rows {
+                assert!(row.description.contains("Session stopped"), "{case}");
+            }
+        }
+        for query in ["", "needle"] {
+            let (reply, _) = execute(HistoryAction::Run {
+                id: recorded.id.clone(),
+                from: None,
+                query: query.into(),
+            });
+            let AgentReply::History(HistoryReply::Run { header, rows, .. }) = reply.unwrap() else {
+                panic!("expected timeline")
+            };
+            let offered = rows
+                .iter()
+                .any(|row| matches!(row.action, HistoryAction::Resume { .. }));
+            assert_eq!(offered, can_resume, "{case}, {query:?}");
+            let outcome = if can_resume {
+                "Session stopped"
+            } else {
+                "Active"
+            };
+            assert_eq!(header.status, format!("codex · {outcome}"), "{case}");
+        }
+        let before = rows::run_by_id_request(&recorded.id);
+        let stored = || {
+            let fetched = data
+                .plugin_data()
+                .fetch(project_data::store::SHARED, &before);
+            fetched.unwrap()
+        };
+        let unchanged = stored();
+        let (reply, commands) = execute(HistoryAction::Resume {
+            id: recorded.id.clone(),
+        });
+        if can_resume {
+            assert!(matches!(reply.unwrap(), AgentReply::Launched(_)), "{case}");
+            assert!(commands[0].args.iter().any(|arg| arg == "archived"));
+        } else {
+            let error = reply.unwrap_err();
+            assert!(error.contains("This run is active"), "{case}: {error}");
+            assert!(commands.is_empty(), "{case}");
+        }
+        // The launched agent takes the run over. History itself never changes it.
+        assert_eq!(stored(), unchanged, "{case}");
     }
 }
 

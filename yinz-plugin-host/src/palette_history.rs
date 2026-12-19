@@ -5,13 +5,14 @@ use agent_proto::{
     agents::{AgentRunHeader, RunOutcome},
     run_history as history, store,
 };
-use std::path::Path;
-use std::sync::atomic;
+use std::{cell::RefCell, collections::BTreeMap, path::Path, sync::atomic};
 use yinz_bus::command_palette::{AgentReply, AgentRequest};
 use yinz_bus::command_palette::{
     HistoryAction, HistoryEvent, HistoryHeader, HistoryReply, HistoryRow, PromptRecord,
 };
 use yinz_bus::thread_bus::ThreadSenders;
+use yinz_ipc::probe::SessionProbe;
+use yinz_session::sessions::{session_status, validate_session_name};
 use yinz_storage::data_access::DataAccess;
 use yinz_tile::prelude::*;
 use yinz_types::agent::AgentSpawnSpec;
@@ -46,6 +47,56 @@ impl store::Backend for Reader<'_> {
     }
     fn watch(&self, _: &FetchRequest, _: WatchMode) -> Result<DataWatchHandle, String> {
         Err("Read-only archive".into())
+    }
+}
+
+/// What one request has found out about the sessions that own active runs.
+struct Sessions<'a> {
+    /// `None` leaves every session's state unknown.
+    context: Option<&'a yinz_runtime::RuntimeContext>,
+    stopped: RefCell<BTreeMap<SessionName, bool>>,
+}
+
+impl<'a> Sessions<'a> {
+    fn new(senders: &'a ThreadSenders) -> Self {
+        Self {
+            context: senders.context().ok().map(|context| &**context),
+            stopped: RefCell::default(),
+        }
+    }
+
+    /// Whether this session is known not to be running, by the test that offers interrupted
+    /// sessions for recovery. One that does not answer, or cannot be asked, can still be running.
+    fn has_stopped(&self, name: &SessionName) -> bool {
+        let Some(context) = self.context else {
+            return false;
+        };
+        if let Some(stopped) = self.stopped.borrow().get(name) {
+            return *stopped;
+        }
+        let is_current = yinz_bus::background_jobs::session_scan_state().is_some_and(|state| {
+            let current = state.current_session_name.lock();
+            current.map_or(true, |current| *current == *name)
+        });
+        let stopped = !is_current
+            && validate_session_name(name.as_str()).is_ok()
+            && session_status(&context.paths, name) == Ok(SessionProbe::Absent);
+        self.stopped.borrow_mut().insert(name.clone(), stopped);
+        stopped
+    }
+
+    fn may_be_live(&self, run: &AgentRunHeader) -> bool {
+        let unknown = HostId::default();
+        let host = self.context.map_or(&unknown, |context| &context.host_id);
+        agent_proto::launch::may_be_live(run, host, |name| self.has_stopped(name))
+    }
+
+    /// The outcome to show. An active run whose session has stopped has no agent.
+    fn outcome(&self, run: &AgentRunHeader) -> String {
+        if run.outcome == RunOutcome::Active && !self.may_be_live(run) {
+            return "Session stopped".into();
+        }
+        format!("{:?}", run.outcome)
     }
 }
 
@@ -244,11 +295,13 @@ pub(super) fn execute(
     if !request.active.load(atomic::Ordering::Acquire) {
         return Err("Archive request cancelled".into());
     }
+    let sessions = Sessions::new(senders);
     match action {
         HistoryAction::Run { id, from, query } if query.is_empty() => {
             return conversation_refresh(
                 request,
                 &Reader(data),
+                &sessions,
                 id,
                 ConversationRead {
                     after: *from,
@@ -265,6 +318,7 @@ pub(super) fn execute(
             return conversation_refresh(
                 request,
                 &Reader(data),
+                &sessions,
                 id,
                 ConversationRead {
                     worker: worker.as_deref(),
@@ -278,6 +332,7 @@ pub(super) fn execute(
             return conversation_refresh(
                 request,
                 &Reader(data),
+                &sessions,
                 id,
                 ConversationRead {
                     worker: range.worker.as_deref(),
@@ -338,6 +393,7 @@ pub(super) fn execute(
             let mut reply = conversation_refresh(
                 request,
                 &Reader(data),
+                &sessions,
                 id,
                 ConversationRead {
                     worker: entry.worker().as_deref(),
@@ -380,16 +436,12 @@ pub(super) fn execute(
         | HistoryAction::Tools { .. } => unreachable!("handled above"),
         HistoryAction::Search(query) => {
             let keeps = |h: &AgentRunHeader| {
-                if h.outcome == RunOutcome::Active {
-                    return false;
-                }
-                let mut metadata: std::collections::BTreeMap<String, String> =
-                    std::collections::BTreeMap::from([
-                        ("provider".into(), h.kind.clone()),
-                        ("session".into(), h.yinz_session_name.to_string()),
-                        ("host".into(), h.host_id.to_string()),
-                        ("run".into(), h.id.clone()),
-                    ]);
+                let mut metadata: BTreeMap<String, String> = BTreeMap::from([
+                    ("provider".into(), h.kind.clone()),
+                    ("session".into(), h.yinz_session_name.to_string()),
+                    ("host".into(), h.host_id.to_string()),
+                    ("run".into(), h.id.clone()),
+                ]);
                 if let Some(location) =
                     agent_proto::agents::checkout_location(h.host.as_deref(), h.cwd.as_deref())
                     && let Some(p) = project_data::projects::for_cwd(&projects, &location)
@@ -409,7 +461,7 @@ pub(super) fn execute(
                             .get(k)
                             .is_some_and(|actual| actual.eq_ignore_ascii_case(v))
                     }
-                })
+                }) && !sessions.may_be_live(h)
             };
             let mut rows = Vec::new();
             let partial;
@@ -417,10 +469,10 @@ pub(super) fn execute(
                 let mut offset = 0;
                 loop {
                     // Text filters use `keeps` in both paths: database equality is case-sensitive.
+                    // It also drops live runs: the store does not know which sessions stopped.
                     let page = history::list_runs(
                         &backend,
                         &history::Filter {
-                            active: Some(false),
                             since_ms: query.filters.get("since").and_then(|v| v.parse().ok()),
                             ..Default::default()
                         },
@@ -433,10 +485,10 @@ pub(super) fn execute(
                             h.id.clone(),
                             &h.title,
                             format!(
-                                "{} · {} · {:?} · {}",
+                                "{} · {} · {} · {}",
                                 h.kind,
                                 h.yinz_session_name,
-                                h.outcome,
+                                sessions.outcome(h),
                                 h.cwd.as_deref().unwrap_or("Directory unavailable")
                             ),
                             run_action(&h.id, None),
@@ -457,8 +509,11 @@ pub(super) fn execute(
                             h.id.clone(),
                             &h.title,
                             format!(
-                                "{} · {} · {:?} · {}",
-                                h.kind, h.yinz_session_name, h.outcome, hit.snippet
+                                "{} · {} · {} · {}",
+                                h.kind,
+                                h.yinz_session_name,
+                                sessions.outcome(h),
+                                hit.snippet
                             ),
                             HistoryAction::Hit {
                                 id: h.id.clone(),
@@ -484,7 +539,7 @@ pub(super) fn execute(
             };
             let metadata = run_details(&h, &timestamp);
             let mut rows = Vec::new();
-            if h.outcome != RunOutcome::Active {
+            if !sessions.may_be_live(&h) {
                 rows.push(row(
                     "resume".into(),
                     "Resume",
@@ -563,7 +618,7 @@ pub(super) fn execute(
                     } else {
                         h.title.clone()
                     },
-                    status: format!("{} · {:?}", h.kind, h.outcome),
+                    status: format!("{} · {}", h.kind, sessions.outcome(&h)),
                     location: format!(
                         "{} · {}",
                         h.yinz_session_name,
@@ -602,7 +657,9 @@ pub(super) fn execute(
         HistoryAction::Resume { id } => {
             let h = history::run_header(&backend, id)?.ok_or("Run no longer retained")?;
             let context = senders.context().map_err(|error| format!("{error:#}"))?;
-            let cwd = agent_proto::launch::resume_directory(&h, &context.host_id)?;
+            let cwd = agent_proto::launch::resume_directory(&h, &context.host_id, |name| {
+                sessions.has_stopped(name)
+            })?;
             let mut command = yinz_agent_runtime::launch::resume_command(
                 &h.kind,
                 &h.session_id,
@@ -649,23 +706,35 @@ struct ConversationRead<'a> {
     after: Option<u64>,
     tools: Option<&'a agent_proto::conversation::Range>,
 }
+/// What every page of one request shows about its run.
+struct OpenedRun {
+    header: AgentRunHeader,
+    latest: u64,
+    may_be_live: bool,
+    outcome: String,
+}
 fn conversation_refresh(
     request: &AgentRequest,
     backend: &impl store::Backend,
+    sessions: &Sessions,
     id: &str,
     read: ConversationRead<'_>,
 ) -> Result<AgentReply, String> {
     let Some(header) = history::run_header(backend, id)? else {
         return Ok(unavailable_history());
     };
-    let latest = if read.tools.is_none() {
-        agent_proto::conversation::latest_revision(backend, id)?
-    } else {
-        0
+    let run = OpenedRun {
+        latest: if read.tools.is_none() {
+            agent_proto::conversation::latest_revision(backend, id)?
+        } else {
+            0
+        },
+        may_be_live: sessions.may_be_live(&header),
+        outcome: sessions.outcome(&header),
+        header,
     };
     let mut activity = agent_proto::conversation::ActivityReader::new(backend, id);
-    let mut view =
-        |read| conversation_view(request, backend, id, &header, latest, read, &mut activity);
+    let mut view = |read| conversation_view(request, backend, id, &run, read, &mut activity);
     let mut reply = view(read)?;
     if read.after.is_some() {
         // Refresh scoped activity counts at the chronological tail without
@@ -711,11 +780,11 @@ fn conversation_view<B: store::Backend>(
     request: &AgentRequest,
     backend: &B,
     id: &str,
-    h: &AgentRunHeader,
-    latest: u64,
+    run: &OpenedRun,
     read: ConversationRead<'_>,
     activity: &mut agent_proto::conversation::ActivityReader<'_, B>,
 ) -> Result<AgentReply, String> {
+    let h = &run.header;
     let ConversationRead {
         worker,
         before,
@@ -725,11 +794,11 @@ fn conversation_view<B: store::Backend>(
     use agent_proto::conversation::{self, Cursor, Range};
     let page = match tools {
         Some(range) => conversation::tools(backend, id, range, before)?,
-        None => conversation::page_with_watermark(backend, id, worker, before, after, latest)?,
+        None => conversation::page_with_watermark(backend, id, worker, before, after, run.latest)?,
     };
     let mut rows = Vec::new();
     if tools.is_none() {
-        if h.outcome != RunOutcome::Active {
+        if !run.may_be_live {
             rows.push(row(
                 "resume".into(),
                 "Resume",
@@ -933,7 +1002,7 @@ fn conversation_view<B: store::Backend>(
             name: worker
                 .map(|w| format!("Worker {w}"))
                 .unwrap_or_else(|| h.title.clone()),
-            status: format!("{} · {:?}", h.kind, h.outcome),
+            status: format!("{} · {}", h.kind, run.outcome),
             location: format!(
                 "{} · {}",
                 h.yinz_session_name,
