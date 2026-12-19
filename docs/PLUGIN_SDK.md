@@ -1098,7 +1098,7 @@ It returns `#f` for unrelated events, otherwise a form-style action with
 `"kind"`, `"id"`, and `"shouldRender"`. `"fieldChanged"` means a selected path
 was applied; `"error"` includes `"message"` for your status line.
 
-While that field is focused, **Ctrl-f** opens the configured `file-finder` picker
+While that field is focused, **Ctrl-f** opens the builtin Strider picker
 with the matching file/directory filter. The current directory value (or a file
 value's parent) supplies its search root; an empty value uses the picker's
 default root. An optional fourth argument supplies a base directory for relative

@@ -2,204 +2,384 @@
 
 //! Lifecycle coverage for the `file-finder` plugin.
 //!
-//! The plugin's pure logic is unit-tested inside the crate. What cannot be tested there
-//! is the part welded to the host: which events actually arrive, and whether the pane
-//! handoff and teardown really happen. Those are the bugs that only show up when the
-//! thing runs, so they are tested here.
+//! The plugin's own decisions are unit-tested in `yinz-builtins`. What cannot be tested there is the
+//! part welded to the host: which events actually arrive, and whether the pane handoff and teardown
+//! really happen.
 //!
-//! No real `fzf` is involved. The finder pane is a fake pty, so the test plays fzf's
-//! part: it writes a selection to the file the generated script names, then reports the
-//! command as exited.
+//! The finder is an SDK builtin, which runs only under the real plugin server, so these sessions
+//! have real PTYs. No real `fzf` is involved: a stand-in on `PATH` reads the test's choice from its
+//! terminal. Scripted viewers take the place of editors.
 
-use std::path::{Path, PathBuf};
-use yinz_integration_tests::{keys, FakePtyHandle, TestRunner, TestSession, PROMPT, TERMINAL_SIZE};
-use yinz_types::input::command::TerminalAction;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use yinz_cli::args::CliAction;
+use yinz_integration_tests::{keys, TestRunner, TestSession, PROMPT, TERMINAL_SIZE};
+use yinz_types::{
+    data::{LayoutInfo, PaneId, PaneListEntry},
+    internal_ids::TerminalId,
+};
 
 const FINDER_TITLE: &str = "Find file";
+const FINDER_READY: &str = "FZF READY";
+const VIEWER_READY: &str = "VIEWER READY";
+const SHELL: &str = "printf '$ '; exec cat";
 
-/// Keep the session to just the shell pane: the default background plugins would
-/// otherwise be spawning work of their own while the test watches for pty spawns.
+/// Keep the session to just the shell pane: the default background plugins would otherwise do work
+/// of their own while the test watches the panes.
 const NO_BACKGROUND_PLUGINS: &str = "load_plugins clear-defaults=true {\n}\n";
 
-fn start() -> (TestSession, FakePtyHandle) {
-    let yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(NO_BACKGROUND_PLUGINS)
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(PROMPT);
+/// Wait for state of the server process, which can change without any output to a client. Nothing
+/// can signal this process, so this asks again until the deadline.
+fn wait_for<T>(what: &str, mut observe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+    loop {
+        if let Some(observed) = observe() {
+            return observed;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+}
+
+/// Put the stand-in for `fzf` on `PATH`. An empty line cancels it, `say:` makes it answer, and it
+/// selects any other line. Its answer tells its input apart from what a terminal echoes.
+fn install_fzf() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        yinz_test_support::write_warm_script(
+            &yinz_integration_tests::test_env::init().join("provider-bin/fzf"),
+            &format!(
+                r#"exec 3<>/dev/tty
+printf '{FINDER_READY}\r\n' >&3
+while IFS= read -r line <&3; do
+    case "$line" in
+        say:*) printf 'FZF HEARD <%s>\r\n' "${{line#say:}}" >&3 ;;
+        '') exit 130 ;;
+        *) printf '%s\n' "$line"; exit 0 ;;
+    esac
+done
+exit 2"#
+            ),
+        );
+    });
+}
+
+/// A program that records how it was started and stays open until it reads an empty line.
+struct Viewer {
+    path: PathBuf,
+    _root: Option<tempfile::TempDir>,
+}
+
+impl Viewer {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let mut viewer = Self::at(root.path().join("viewer"));
+        viewer._root = Some(root);
+        viewer
+    }
+
+    fn at(path: PathBuf) -> Self {
+        yinz_test_support::write_warm_script(
+            &path,
+            &format!(
+                r#"printf '%s\0' "$(pwd -P)" "$@" > "$0.new"
+mv "$0.new" "$0.started"
+printf '{VIEWER_READY}\r\n'
+while IFS= read -r line; do
+    case "$line" in
+        say:*) printf 'VIEWER HEARD <%s>\r\n' "${{line#say:}}" ;;
+        '') exit 0 ;;
+    esac
+done"#
+            ),
+        );
+        Self { path, _root: None }
+    }
+
+    /// Wait until the viewer runs in a pane that replaced the finder, then return that pane, the
+    /// viewer's directory and its arguments.
+    fn started(&self, yinz: &TestSession, finder: &Finder) -> (TerminalId, PathBuf, Vec<String>) {
+        let record = wait_for("the viewer to start", || {
+            std::fs::read_to_string(format!("{}.started", self.path.display())).ok()
+        });
+        let mut arguments = record.strip_suffix('\0').unwrap().split('\0');
+        let cwd = PathBuf::from(arguments.next().unwrap());
+        let pane = wait_for("the viewer to replace the finder", || {
+            let floating: Vec<_> = terminals(yinz)
+                .into_iter()
+                .filter(|pane| pane.pane_info.focus.is_floating)
+                .map(|pane| terminal_id(&pane))
+                .collect();
+            match floating[..] {
+                [pane] if pane != finder.id => Some(pane),
+                _ => None,
+            }
+        });
+        (pane, cwd, arguments.map(str::to_owned).collect())
+    }
+}
+
+/// A session whose shell is at its prompt, that shell's pane, and the session's editor.
+fn start() -> (TestSession, TerminalId, Viewer) {
+    let editor = Viewer::new();
+    let (yinz, shell) = start_with(
+        &format!(
+            "{NO_BACKGROUND_PLUGINS}scrollback_editor \"{}\"\n",
+            editor.path.display()
+        ),
+        None,
+    );
     yinz.wait_for_app_load();
+    (yinz, shell, editor)
+}
+
+fn start_with(config: &str, layout: Option<String>) -> (TestSession, TerminalId) {
+    install_fzf();
+    let mut runner = TestRunner::new(TERMINAL_SIZE).with_config(config);
+    if let Some(layout) = layout {
+        runner = runner.with_layout(LayoutInfo::Stringified(layout));
+    }
+    let yinz = runner.start_with_plugin_server(SHELL);
+    yinz.wait_until("the shell's prompt", |grid| grid.contains("$ "));
+    let shell = match &terminals(&yinz)[..] {
+        [shell] => terminal_id(shell),
+        other => panic!("expected only the shell: {other:#?}"),
+    };
     (yinz, shell)
 }
 
-/// The argv a fake pty was spawned with.
-fn spawned_command(pane: &FakePtyHandle) -> (String, Vec<String>) {
-    match pane.terminal_action() {
-        Some(TerminalAction::RunCommand(run_command)) => (
-            run_command.command.to_string_lossy().to_string(),
-            run_command.args.clone(),
-        ),
-        other => panic!("expected a command pane, got {:?}", other),
-    }
+fn panes(yinz: &TestSession) -> Vec<PaneListEntry> {
+    list_panes(yinz, false)
 }
 
-/// Recover the selection-file path out of the script the plugin generated, which is
-/// where it will look for whatever the user picked.
-fn selection_file(script: &str) -> PathBuf {
-    let tail = script
-        .rsplit_once("esac > '")
-        .expect("the script should redirect into a quoted selection file")
-        .1;
-    let path = tail
-        .split_once('\'')
-        .expect("the redirect target should be closed")
-        .0;
-    PathBuf::from(path)
-}
-
-/// Open the finder and return its pane plus the file it expects a selection in.
-fn open_finder(yinz: &TestSession) -> (FakePtyHandle, PathBuf) {
-    yinz.send_stdin(&keys::alt('e'));
-    let finder = yinz.expect_pty_spawn();
-
-    let (command, args) = spawned_command(&finder);
-    assert_eq!(command, "/bin/sh", "the finder should run through a shell");
-    assert_eq!(args[0], "-c");
-    let script = &args[1];
-    assert!(
-        script.contains("fzf --prompt"),
-        "the script should invoke fzf: {script}"
-    );
-    assert!(
-        script.contains("git rev-parse --show-toplevel"),
-        "the script should scope itself to the project: {script}"
-    );
-
-    yinz.wait_until("the finder pane is shown", |grid_snapshot| {
-        grid_snapshot.contains(FINDER_TITLE)
+/// Every pane. With `command`, each one also has the directory its process runs in.
+fn list_panes(yinz: &TestSession, command: bool) -> Vec<PaneListEntry> {
+    let (status, json) = yinz.run_cli_action_reporting(CliAction::ListPanes {
+        tab: false,
+        command,
+        state: true,
+        geometry: false,
+        all: true,
+        json: true,
     });
-
-    (finder, selection_file(script))
+    assert_eq!(status, 0, "{json}");
+    serde_json::from_str(&json).unwrap()
 }
 
-/// Wait for the plugin to have unlinked its selection file.
-///
-/// Not a bare `assert!`: every wait before this one watches the *screen*, and the plugin
-/// unlinks after an async `close_pane_with_id`, so the repaint that satisfies those waits
-/// can beat the unlink. Poll on the same bounded-loop pattern the re-trigger test below
-/// uses for the same reason.
-fn assert_cleaned_up(selection_file: &Path, what: &str) {
-    for _ in 0..50 {
-        if !selection_file.exists() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+fn terminals(yinz: &TestSession) -> Vec<PaneListEntry> {
+    let mut panes = panes(yinz);
+    panes.retain(|pane| !pane.pane_info.is_plugin());
+    panes
+}
+
+fn terminal_id(pane: &PaneListEntry) -> TerminalId {
+    match pane.pane_info.id {
+        PaneId::Terminal(id) => id,
+        PaneId::Plugin(_) => panic!("expected a terminal: {pane:?}"),
     }
-    panic!("{what}: {} is still there", selection_file.display());
 }
 
-/// Play fzf: leave a chosen path behind and exit successfully.
-fn choose(finder: &FakePtyHandle, selection_file: &PathBuf, chosen: &str) {
-    std::fs::write(selection_file, format!("{}\n", chosen)).expect("selection file written");
-    finder.exit(Some(0));
+/// The finder plugins that run in the session. They declare no pane, so no pane lists them.
+fn drivers(yinz: &TestSession) -> Vec<yinz_types::cli::PluginStatus> {
+    let mut plugins = yinz_client::store_client::plugin_request(
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &yinz.session_name().into(),
+        ),
+        yinz_types::cli::PluginRequest {
+            operation: yinz_types::cli::PluginOperation::List,
+            target: None,
+            configuration: None,
+            fallback: None,
+            candidates: vec![],
+            caller: None,
+        },
+    )
+    .unwrap()
+    .plugins;
+    plugins.retain(|status| status.location.ends_with("file-finder"));
+    plugins
+}
+
+/// Whether `list-panes` reports `pane` as focused. A tiled pane keeps its focus under a focused
+/// floating one, so it is one answer per pane rather than one pane per answer.
+fn is_focused(yinz: &TestSession, pane: TerminalId) -> bool {
+    terminals(yinz)
+        .iter()
+        .any(|entry| terminal_id(entry) == pane && entry.pane_info.focus.is_focused)
+}
+
+/// Type a line into a pane, focused or not, in place of anything typed there before.
+fn enter(yinz: &TestSession, pane: TerminalId, line: &str) {
+    assert_eq!(
+        yinz.run_cli_action(CliAction::WriteChars {
+            chars: format!("\u{15}{line}\r"),
+            pane_id: Some(PaneId::Terminal(pane).to_string()),
+        }),
+        0
+    );
+}
+
+struct Finder {
+    id: TerminalId,
+    /// The file that the script writes the selection to.
+    selection: PathBuf,
+}
+
+/// Open the finder and wait until it takes input.
+fn open_finder(yinz: &TestSession) -> Finder {
+    yinz.send_stdin(&keys::alt('e'));
+    let pane = wait_for("a finder pane", || {
+        terminals(yinz)
+            .into_iter()
+            .find(|pane| pane.pane_info.title.contains(FINDER_TITLE))
+    });
+    let command = pane.pane_info.process.terminal_command.as_deref().unwrap();
+    for part in [
+        "/bin/sh -c",
+        "fzf --prompt",
+        "git rev-parse --show-toplevel",
+    ] {
+        assert!(command.contains(part), "{part} is missing: {command}");
+    }
+    let selection = command
+        .rsplit_once("esac > '")
+        .and_then(|(_, tail)| tail.split_once('\''))
+        .expect("the script should redirect into a quoted selection file")
+        .0;
+    yinz.wait_until("the finder is shown", |grid| {
+        grid.contains(FINDER_TITLE) && grid.contains(FINDER_READY)
+    });
+    Finder {
+        id: terminal_id(&pane),
+        selection: selection.into(),
+    }
+}
+
+/// Play the user: select a path in the finder.
+fn choose(yinz: &TestSession, finder: &Finder, chosen: &str) {
+    enter(yinz, finder.id, chosen);
+}
+
+fn cancel(yinz: &TestSession, finder: &Finder) {
+    enter(yinz, finder.id, "");
+}
+
+/// Wait until the finder's plugin, its pane and its selection file are gone.
+fn assert_retired(yinz: &TestSession, finder: &Finder) {
+    wait_for("the finder to retire", || {
+        (!finder.selection.exists()
+            && drivers(yinz).is_empty()
+            && terminals(yinz)
+                .iter()
+                .all(|pane| terminal_id(pane) != finder.id))
+        .then_some(())
+    });
 }
 
 #[test]
 fn a_chosen_file_opens_in_the_finder_pane_and_closes_with_the_viewer() {
-    // A configured opener keeps the test off whatever $EDITOR the machine happens to
-    // have, and exercises the per-file-type branch at the same time.
-    let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(&format!(
-            "{NO_BACKGROUND_PLUGINS}plugins {{\n  file-finder location=\"yinz:file-finder\" {{\n    open_rs \"my-viewer\"\n  }}\n}}\n"
-        ))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(PROMPT);
+    let viewer = Viewer::new();
+    let (mut yinz, shell) = start_with(
+        &format!(
+            "{NO_BACKGROUND_PLUGINS}plugins {{\n  file-finder location=\"yinz:file-finder\" {{\n    open_rs \"{}\"\n  }}\n}}\n",
+            viewer.path.display()
+        ),
+        None,
+    );
     yinz.wait_for_app_load();
 
-    let (finder, selection_file) = open_finder(&yinz);
-    let finder_pane_id = finder.terminal_id();
-    choose(&finder, &selection_file, "/tmp/project/src/main.rs");
+    let finder = open_finder(&yinz);
+    choose(&yinz, &finder, "/tmp/main.rs");
 
     // The viewer replaces the finder rather than opening alongside it.
-    let viewer = yinz.expect_pty_spawn();
-    let (command, args) = spawned_command(&viewer);
-    assert_eq!(command, "my-viewer");
-    assert_eq!(args, vec!["/tmp/project/src/main.rs".to_owned()]);
-    assert_ne!(
-        viewer.terminal_id(),
-        finder_pane_id,
-        "the viewer should be a new pane in the finder's slot"
-    );
-    yinz.wait_until("the finder pane is gone", |grid_snapshot| {
-        !grid_snapshot.contains(FINDER_TITLE)
+    let (pane, _, arguments) = viewer.started(&yinz, &finder);
+    assert_eq!(arguments, ["/tmp/main.rs"]);
+    yinz.wait_until("the viewer is shown in place of the finder", |grid| {
+        grid.contains(VIEWER_READY) && !grid.contains(FINDER_TITLE)
     });
 
     // Quitting the viewer takes the floating pane with it and leaves nothing behind.
-    viewer.exit(Some(0));
-    yinz.wait_until(
-        "the overlay is gone once the viewer quits",
-        |grid_snapshot| !grid_snapshot.contains("my-viewer") && grid_snapshot.status_bar_appears(),
-    );
-
-    assert_cleaned_up(
-        &selection_file,
-        "the plugin should clean up its selection file",
+    enter(&yinz, pane, "");
+    yinz.wait_until("the overlay is gone once the viewer quits", |grid| {
+        !grid.contains(VIEWER_READY) && grid.status_bar_appears()
+    });
+    assert_retired(&yinz, &finder);
+    assert_eq!(
+        terminals(&yinz).iter().map(terminal_id).collect::<Vec<_>>(),
+        [shell]
     );
     yinz.quit();
 }
 
 #[test]
 fn cancelling_the_finder_dismisses_the_overlay() {
-    let (mut yinz, _shell) = start();
-    let (finder, selection_file) = open_finder(&yinz);
+    let (mut yinz, _shell, _editor) = start();
+    let finder = open_finder(&yinz);
 
     // fzf exits non-zero on Esc and writes nothing.
-    finder.exit(Some(130));
+    cancel(&yinz, &finder);
 
-    yinz.wait_until("the overlay is dismissed", |grid_snapshot| {
-        !grid_snapshot.contains(FINDER_TITLE) && grid_snapshot.status_bar_appears()
+    yinz.wait_until("the overlay is dismissed", |grid| {
+        !grid.contains(FINDER_TITLE) && grid.status_bar_appears()
     });
-    assert_cleaned_up(&selection_file, "a cancel should leave no selection file");
+    assert_retired(&yinz, &finder);
     yinz.quit();
 }
 
-/// Regression test for the re-trigger guard.
-///
-/// Two earlier versions of that guard were silently dead. The first watched
-/// `Event::Visible`, which reports *tab* visibility and only reaches plugins in
-/// `tiled_panes` — never a hidden one. The second looked for its own pane in the
-/// `PaneManifest`, where `Tab::pane_infos` hardcodes `is_focused = false` for suppressed
-/// panes, so it always looked unfocused. Both left a second keypress focusing the
-/// plugin's own empty pane, where the user's typing vanished.
-///
-/// Focus does land on the plugin for a moment — `LaunchOrFocusPlugin` puts it there and
-/// the plugin bounces it back on the next `PaneUpdate`. Keystrokes issued inside that
-/// window are genuinely lost, which no person types fast enough to notice but a test
-/// does, so this re-offers the keystroke until it lands rather than asserting on a
-/// single instant.
+/// A cancelled finder retires its plugin, so the next press starts a fresh one. Nothing left over
+/// from the first may close or remove what belongs to the second.
+#[test]
+fn a_finder_opened_after_a_cancelled_one_stays_usable() {
+    let (mut yinz, shell, editor) = start();
+    let first = open_finder(&yinz);
+    cancel(&yinz, &first);
+    yinz.wait_until("the first finder is dismissed", |grid| {
+        !grid.contains(FINDER_TITLE) && !grid.contains(FINDER_READY)
+    });
+
+    let second = open_finder(&yinz);
+    assert_ne!(second.id, first.id);
+    assert_ne!(second.selection, first.selection);
+    assert_retired_pane_only(&yinz, &first);
+    yinz.send_stdin(b"/tmp/second.txt\r");
+    let (pane, _, arguments) = editor.started(&yinz, &second);
+    assert_eq!(arguments, ["/tmp/second.txt"]);
+    enter(&yinz, pane, "");
+    assert_retired(&yinz, &second);
+    assert_eq!(
+        terminals(&yinz).iter().map(terminal_id).collect::<Vec<_>>(),
+        [shell]
+    );
+    yinz.quit();
+}
+
+/// The first finder is gone while another one is open.
+fn assert_retired_pane_only(yinz: &TestSession, finder: &Finder) {
+    assert!(!finder.selection.exists());
+    assert!(terminals(yinz)
+        .iter()
+        .all(|pane| terminal_id(pane) != finder.id));
+    assert_eq!(drivers(yinz).len(), 1);
+}
+
+/// The plugin has no pane that a second press could focus. The host hands the press to the running
+/// plugin, which focuses its finder, so what the user types next still reaches the finder.
 #[test]
 fn pressing_the_keybinding_again_returns_focus_to_the_open_finder() {
-    let (mut yinz, _shell) = start();
-    let (finder, _selection_file) = open_finder(&yinz);
+    let (mut yinz, _shell, _editor) = start();
+    let finder = open_finder(&yinz);
 
     yinz.send_stdin(&keys::alt('e'));
+    yinz.send_stdin(b"say:again\r");
+    yinz.wait_until("typing after a second press reaches the finder", |grid| {
+        grid.contains("FZF HEARD <again>")
+    });
 
-    let mut reached_the_finder = false;
-    for _ in 0..50 {
-        yinz.send_stdin(b"q");
-        if !finder.stdin_bytes().is_empty() {
-            reached_the_finder = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-
-    assert!(
-        reached_the_finder,
-        "after a re-trigger, typing should reach the finder rather than the hidden plugin"
-    );
-
-    finder.exit(Some(130));
+    cancel(&yinz, &finder);
+    assert_retired(&yinz, &finder);
     yinz.quit();
 }
 

@@ -14,7 +14,6 @@ yinz-runtime = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
-serde = { workspace = true }
 yinz-builtins = { path = "../yinz-builtins", features = ["web-render"] }
 yinz-tile-markdown = { path = "../yinz-tile-markdown" }
 yinz-config = { workspace = true }
@@ -24,4 +23,3 @@ regex = { workspace = true }
 sha2 = { workspace = true }
 yinz-steel = { workspace = true }
 yinz-types = { workspace = true }
-yinz-test-support = { path = "../yinz-test-support" }

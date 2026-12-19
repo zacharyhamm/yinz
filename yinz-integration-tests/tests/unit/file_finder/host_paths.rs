@@ -1,5 +1,4 @@
 use super::*;
-use yinz_types::data::LayoutInfo;
 
 fn check_host_paths(custom_opener: bool) {
     let root = tempfile::Builder::new()
@@ -9,38 +8,38 @@ fn check_host_paths(custom_opener: bool) {
     let cwd = root.path().join("project");
     let chosen = cwd.join("sub/book, one.pdf");
     std::fs::create_dir_all(chosen.parent().unwrap()).unwrap();
-    let opener = if custom_opener {
-        "open_pdf \"/tmp/my-viewer --literal {}\""
+    let viewer = Viewer::at(root.path().join("my-viewer"));
+    let path = viewer.path.display();
+    let (editor, opener) = if custom_opener {
+        (String::new(), format!("open_pdf \"{path} --literal {{}}\""))
     } else {
-        ""
+        (format!("scrollback_editor \"{path}\"\n"), String::new())
     };
-    let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(&format!("{NO_BACKGROUND_PLUGINS}plugins {{\n file-finder location=\"yinz:file-finder\" cwd=\"{}\" {{\n {opener}\n }}\n}}", root.path().display()))
-        .with_layout(LayoutInfo::Stringified(format!("layout {{ pane cwd=\"{}\"; }}", cwd.display())))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(PROMPT);
-    yinz.wait_until("shell prompt is visible", |screen| screen.contains("$ "));
-    let (finder, selection_file) = open_finder(&yinz);
-    match finder.terminal_action() {
-        Some(TerminalAction::RunCommand(command)) => assert_eq!(command.cwd.as_ref(), Some(&cwd)),
-        other => panic!("expected finder command: {other:?}"),
+    let (mut yinz, _shell) = start_with(
+        &format!("{NO_BACKGROUND_PLUGINS}{editor}plugins {{\n file-finder location=\"yinz:file-finder\" cwd=\"{}\" {{\n {opener}\n }}\n}}", root.path().display()),
+        Some(format!("layout {{ pane cwd=\"{}\"; }}", cwd.display())),
+    );
+    let finder = open_finder(&yinz);
+    // The folder is outside any repository, so the finder stays in the focused pane's directory.
+    let expected = cwd.canonicalize().unwrap();
+    wait_for("the finder's directory", || {
+        let panes = list_panes(&yinz, true);
+        let id = PaneId::Terminal(finder.id);
+        let pane = panes.iter().find(|pane| pane.pane_info.id == id)?;
+        let actual = pane.pane_cwd.as_ref()?;
+        (Path::new(actual).canonicalize().ok()? == expected).then_some(())
+    });
+    let chosen_path = chosen.to_str().unwrap();
+    choose(&yinz, &finder, chosen_path);
+    let (pane, viewer_cwd, arguments) = viewer.started(&yinz, &finder);
+    assert_eq!(viewer_cwd, expected.join("sub"));
+    if custom_opener {
+        assert_eq!(arguments, ["--literal", chosen_path]);
+    } else {
+        assert_eq!(arguments, [chosen_path]);
     }
-    choose(&finder, &selection_file, chosen.to_str().unwrap());
-    let viewer = yinz.expect_pty_spawn();
-    match viewer.terminal_action() {
-        Some(TerminalAction::RunCommand(command)) if custom_opener => {
-            assert_eq!(command.cwd.as_deref(), chosen.parent());
-            assert_eq!(command.command, Path::new("/tmp/my-viewer"));
-            assert_eq!(command.args, ["--literal", chosen.to_str().unwrap()]);
-        },
-        Some(TerminalAction::OpenFile(file)) if !custom_opener => {
-            assert_eq!(file.path, chosen);
-            assert_eq!(file.cwd.as_deref(), chosen.parent());
-        },
-        other => panic!("unexpected viewer: {other:?}"),
-    }
-    viewer.exit(Some(0));
+    enter(&yinz, pane, "");
+    assert_retired(&yinz, &finder);
     yinz.quit();
 }
 

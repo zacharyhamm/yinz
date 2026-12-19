@@ -147,7 +147,7 @@ esac
 }
 
 #[test]
-fn selection_validates_all_bytes_before_returning_a_record() {
+fn selection_returns_one_literal_record() {
     let literal = "/tmp/ 雪'\"\n";
     for (value, structured, expected) in [
         ("", true, None),
@@ -158,20 +158,15 @@ fn selection_validates_all_bytes_before_returning_a_record() {
         ("/", false, Some("/")),
         ("/\0", true, Some("/")),
     ] {
-        assert_eq!(
-            decode_selection(value.as_bytes(), structured).unwrap(),
-            expected
-        );
+        assert_eq!(decode_selection(value, structured).unwrap(), expected);
     }
     assert_eq!(
-        decode_selection(format!("{literal}\0").as_bytes(), true).unwrap(),
+        decode_selection(&format!("{literal}\0"), true).unwrap(),
         Some(literal)
     );
     for malformed in ["/a", "relative\0", "/a\0/b\0", "\0", "/a\0\0"] {
-        assert!(decode_selection(malformed.as_bytes(), true).is_err());
+        assert!(decode_selection(malformed, true).is_err());
     }
-    assert!(decode_selection(b"/a\n\xff", false).is_err());
-    assert!(decode_selection(b"/a\xff\0", true).is_err());
 }
 
 #[test]
@@ -353,6 +348,10 @@ fn reader_uses_raw_payload_parent_and_local_url_encoding() {
     }
 }
 
+fn text(output: &[u8]) -> &str {
+    std::str::from_utf8(output).unwrap()
+}
+
 struct ShellFixture {
     _temp: tempfile::TempDir,
     root: PathBuf,
@@ -427,7 +426,7 @@ esac"#);
     let output = fs.run(shell, 0);
     assert_eq!(output, format!("{}/{name}\n", repo.display()).into_bytes());
     assert_eq!(
-        decode_selection(&output, false).unwrap(),
+        decode_selection(text(&output), false).unwrap(),
         repo.join(name).to_str()
     );
     std::fs::remove_file(&fs.out).unwrap();
@@ -536,7 +535,7 @@ esac"#,
             .unwrap_or_default();
         assert_eq!(output, expected.as_bytes(), "{roots:?}");
         assert_eq!(
-            decode_selection(&output, true).unwrap(),
+            decode_selection(text(&output), true).unwrap(),
             expected.strip_suffix('\0')
         );
     }
@@ -564,4 +563,43 @@ fn structured_shell_clears_fzf_output_on_cancel_or_error_and_cleans_up() {
     let mut shell = fs.shell(&BTreeMap::new(), raw, &fs.root);
     shell.env("PATH", &fs.bin);
     assert!(fs.run(shell, 11).is_empty());
+}
+
+#[test]
+fn legacy_shell_lists_literal_names_from_a_real_repository() {
+    let fs = ShellFixture::new();
+    // The legacy path uses a line protocol, so the repository's own path cannot contain a LF.
+    let repo = fs.root.parent().unwrap().join("repo");
+    let isolate_git = |command: &mut Command| {
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.excludesFile")
+            .env("GIT_CONFIG_VALUE_0", "/dev/null")
+            .env_remove("GIT_CONFIG_PARAMETERS");
+    };
+    let mut git = Command::new("git");
+    isolate_git(&mut git);
+    let created = git
+        .args(["init", "--template="])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    for name in [" leading and trailing ", "a'\"雪,#?%2C.pdf", "a\r"] {
+        std::fs::write(repo.join(name), "").unwrap();
+        let mut shell = fs.shell(&BTreeMap::new(), "", &repo);
+        isolate_git(&mut shell);
+        shell.env(
+            "PATH",
+            format!("{}:{}", fs.bin.display(), std::env::var("PATH").unwrap()),
+        );
+        let output = fs.run(shell, 0);
+        assert_eq!(
+            decode_selection(text(&output), false).unwrap(),
+            repo.join(name).to_str()
+        );
+        std::fs::remove_file(repo.join(name)).unwrap();
+    }
 }

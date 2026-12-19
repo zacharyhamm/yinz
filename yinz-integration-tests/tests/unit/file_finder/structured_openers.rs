@@ -1,19 +1,4 @@
 use super::*;
-use yinz_cli::args::CliAction;
-use yinz_types::data::{PaneId, PaneListEntry};
-
-fn panes(yinz: &TestSession) -> Vec<PaneListEntry> {
-    let (status, json) = yinz.run_cli_action_reporting(CliAction::ListPanes {
-        tab: false,
-        command: false,
-        state: true,
-        geometry: false,
-        all: true,
-        json: true,
-    });
-    assert_eq!(status, 0, "{json}");
-    serde_json::from_str(&json).unwrap()
-}
 
 fn is_reader(pane: &PaneListEntry, url: &str) -> bool {
     let display = format!(
@@ -70,22 +55,12 @@ fn receiver(root: &Path) -> String {
 }
 
 fn session(json: &str, aliases: &str) -> TestSession {
-    let yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(&format!("{NO_BACKGROUND_PLUGINS}plugins {{\n{aliases}\nfile-finder location=\"yinz:file-finder\" {{\nopeners_json r#\"{json}\"#\n}}\n}}"))
-        .start();
-    yinz.expect_pty_spawn().output(PROMPT);
+    let (yinz, _shell) = start_with(
+        &format!("{NO_BACKGROUND_PLUGINS}plugins {{\n{aliases}\nfile-finder location=\"yinz:file-finder\" {{\nopeners_json r#\"{json}\"#\n}}\n}}"),
+        None,
+    );
     yinz.wait_for_app_load();
     yinz
-}
-
-fn assert_retired(yinz: &TestSession, finder: &FakePtyHandle, selection: &Path) {
-    yinz.wait_until("finder driver and overlay retired", |_| {
-        !selection.exists()
-            && panes(yinz).iter().all(|p| {
-                p.pane_info.id != PaneId::Terminal(finder.terminal_id())
-                    && p.pane_info.process.plugin_url.as_deref() != Some("file-finder")
-            })
-    });
 }
 
 #[test]
@@ -98,22 +73,20 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
     );
     assert!(!panes(&yinz).iter().any(|pane| is_reader(pane, &url)));
     let chosen = "/tmp/a '雪,\"#?%2C.pdf";
-    let (finder, selection) = open_finder(&yinz);
+    let finder = open_finder(&yinz);
     // The driver declares no pane and runs headless; its plugin id names its selection file.
-    assert!(!panes(&yinz)
-        .iter()
-        .any(|p| p.pane_info.process.plugin_url.as_deref() == Some("file-finder")));
-    let driver = selection
+    let driver = finder
+        .selection
         .file_stem()
         .and_then(|stem| stem.to_str())
         .and_then(|stem| stem.rsplit('-').next())
         .unwrap()
         .to_owned();
-    choose(&finder, &selection, chosen);
+    choose(&yinz, &finder, chosen);
     yinz.wait_until("reader asks for its own permissions", |g| {
         g.contains("Plugin permissions")
     });
-    assert_retired(&yinz, &finder, &selection);
+    assert_retired(&yinz, &finder);
     let pending: Vec<_> = panes(&yinz)
         .into_iter()
         .filter(|pane| is_reader(pane, &url))
@@ -139,25 +112,19 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
     assert!(yinz
         .snapshot()
         .contains(&format!("SOURCE {{\"Plugin\":{driver}}}")));
-    assert_eq!(
-        panes(&yinz)
-            .iter()
-            .filter(|p| !p.pane_info.is_plugin())
-            .count(),
-        1
-    );
+    assert_eq!(terminals(&yinz).len(), 1);
     assert_eq!(
         yinz.run_cli_action(CliAction::HideFloatingPanes {
             tab_id: Some(reader.tab_id)
         }),
         0
     );
-    let (finder, selection) = open_finder(&yinz);
-    choose(&finder, &selection, "/tmp/second.pdf");
+    let finder = open_finder(&yinz);
+    choose(&yinz, &finder, "/tmp/second.pdf");
     yinz.wait_until("hidden reader is revealed with second payload", |g| {
         g.contains("RECEIVED 2 width") && g.contains("/tmp/second.pdf")
     });
-    assert_retired(&yinz, &finder, &selection);
+    assert_retired(&yinz, &finder);
     let readers: Vec<_> = panes(&yinz)
         .into_iter()
         .filter(|p| is_reader(p, &url))
@@ -166,17 +133,18 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
     assert_eq!(readers[0].pane_info.id, reader.pane_info.id);
     assert!(readers[0].pane_info.focus.is_focused);
     yinz.send_stdin(b"h");
-    yinz.wait_until("reader suppresses itself", |_| {
+    wait_for("the reader to suppress itself", || {
         panes(&yinz)
             .iter()
             .any(|p| p.pane_info.id == reader.pane_info.id && p.pane_info.focus.is_suppressed)
+            .then_some(())
     });
-    let (finder, selection) = open_finder(&yinz);
-    choose(&finder, &selection, "/tmp/suppressed.pdf");
+    let finder = open_finder(&yinz);
+    choose(&yinz, &finder, "/tmp/suppressed.pdf");
     yinz.wait_until("suppressed reader is revealed", |g| {
         g.contains("RECEIVED 3 width") && g.contains("/tmp/suppressed.pdf")
     });
-    assert_retired(&yinz, &finder, &selection);
+    assert_retired(&yinz, &finder);
     assert_eq!(
         yinz.run_cli_action(CliAction::NewTab {
             layout: None,
@@ -195,14 +163,15 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
         }),
         0
     );
-    yinz.expect_pty_spawn().output(b"OTHER TAB READY\r\n");
-    yinz.wait_until("another tab is active", |g| g.contains("OTHER TAB READY"));
-    let (finder, selection) = open_finder(&yinz);
-    choose(&finder, &selection, "/tmp/other-tab.pdf");
+    yinz.wait_until("another tab is active", |g| {
+        g.contains("$ ") && !g.contains("RECEIVED")
+    });
+    let finder = open_finder(&yinz);
+    choose(&yinz, &finder, "/tmp/other-tab.pdf");
     yinz.wait_until("reader's original tab is focused", |g| {
         g.contains("RECEIVED 4 width") && g.contains("/tmp/other-tab.pdf")
     });
-    assert_retired(&yinz, &finder, &selection);
+    assert_retired(&yinz, &finder);
     assert!(panes(&yinz)
         .iter()
         .any(|p| p.pane_info.id == reader.pane_info.id
@@ -215,14 +184,15 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
         }),
         0
     );
-    yinz.wait_until("reader closes normally", |_| {
-        !panes(&yinz)
+    wait_for("the reader to close", || {
+        panes(&yinz)
             .iter()
-            .any(|p| p.pane_info.id == reader.pane_info.id)
+            .all(|p| p.pane_info.id != reader.pane_info.id)
+            .then_some(())
     });
-    let (finder, selection) = open_finder(&yinz);
-    finder.exit(Some(130));
-    assert_retired(&yinz, &finder, &selection);
+    let finder = open_finder(&yinz);
+    cancel(&yinz, &finder);
+    assert_retired(&yinz, &finder);
     yinz.quit();
 }
 
@@ -233,40 +203,33 @@ fn malformed_configuration_and_unknown_alias_retire_the_finder() {
         r#"{"pdf":{"plugin":"missing-reader-alias"}}"#,
     ] {
         let mut yinz = session(json, "");
-        let (finder, selection) = open_finder(&yinz);
-        choose(&finder, &selection, "/tmp/test.pdf");
+        let finder = open_finder(&yinz);
+        choose(&yinz, &finder, "/tmp/test.pdf");
         yinz.wait_until("opening failure is visible", |g| g.contains("file-finder:"));
-        assert_retired(&yinz, &finder, &selection);
-        assert_eq!(
-            panes(&yinz)
-                .iter()
-                .filter(|p| !p.pane_info.is_plugin())
-                .count(),
-            1
-        );
+        assert_retired(&yinz, &finder);
+        assert_eq!(terminals(&yinz).len(), 1);
         yinz.quit();
     }
 }
 
 #[test]
 fn structured_argv_reaches_the_terminal_without_shell_parsing() {
-    let mut yinz = session(
-        r#"{"pdf":{"argv":["/opt/Image Tools/viewer", "", "a 'quote'", "{}:{}"]}}"#,
-        "",
-    );
-    let (finder, selection) = open_finder(&yinz);
+    let root = tempfile::tempdir().unwrap();
+    let tools = root.path().join("Image Tools");
+    std::fs::create_dir(&tools).unwrap();
+    let viewer = Viewer::at(tools.join("viewer"));
+    let json = serde_json::json!({"pdf": {
+        "argv": [viewer.path, "", "a 'quote'", "{}:{}"],
+    }})
+    .to_string();
+    let mut yinz = session(&json, "");
+    let finder = open_finder(&yinz);
     let chosen = "/tmp/ '雪,\"#?%2C.pdf";
-    choose(&finder, &selection, chosen);
-    let viewer = yinz.expect_pty_spawn();
-    assert_eq!(
-        spawned_command(&viewer),
-        (
-            "/opt/Image Tools/viewer".into(),
-            vec!["".into(), "a 'quote'".into(), format!("{chosen}:{chosen}")]
-        )
-    );
-    viewer.exit(Some(0));
-    assert_retired(&yinz, &finder, &selection);
+    choose(&yinz, &finder, chosen);
+    let (pane, _, arguments) = viewer.started(&yinz, &finder);
+    assert_eq!(arguments, ["", "a 'quote'", &format!("{chosen}:{chosen}")]);
+    enter(&yinz, pane, "");
+    assert_retired(&yinz, &finder);
     yinz.quit();
 }
 
@@ -276,12 +239,12 @@ fn reader_permission_denial_and_missing_source_leave_no_finder() {
     let url = receiver(root.path());
     let json = serde_json::json!({"pdf": {"plugin": url}}).to_string();
     let mut yinz = session(&json, "");
-    let (finder, selection) = open_finder(&yinz);
-    choose(&finder, &selection, "/tmp/denied.pdf");
+    let finder = open_finder(&yinz);
+    choose(&yinz, &finder, "/tmp/denied.pdf");
     yinz.wait_until("reader permission prompt", |g| {
         g.contains("Plugin permissions")
     });
-    assert_retired(&yinz, &finder, &selection);
+    assert_retired(&yinz, &finder);
     yinz.send_stdin(b"\x1b");
     yinz.wait_until("receiver handles denial", |g| g.contains("DENIED"));
     yinz.quit();
@@ -289,9 +252,9 @@ fn reader_permission_denial_and_missing_source_leave_no_finder() {
     let missing = root.path().join("missing.scm");
     let json = serde_json::json!({"pdf": {"plugin": missing}}).to_string();
     let mut yinz = session(&json, "");
-    let (finder, selection) = open_finder(&yinz);
-    choose(&finder, &selection, "/tmp/missing.pdf");
-    assert_retired(&yinz, &finder, &selection);
+    let finder = open_finder(&yinz);
+    choose(&yinz, &finder, "/tmp/missing.pdf");
+    assert_retired(&yinz, &finder);
     // A reader whose source cannot be read gets no pane to paint its error into. The host
     // reports the load failure and the finder its failed handoff, both as notifications.
     // The host toast prefixes its error with the temporary source path, which can wrap
@@ -363,12 +326,12 @@ fn alias_settings_narrow_reuse_and_lowest_matching_id_wins() {
         ("/tmp/alias.pdf", ids[1], "width"),
         ("/tmp/any.txt", ids[0], "height"),
     ] {
-        let (finder, selection) = open_finder(&yinz);
-        choose(&finder, &selection, path);
+        let finder = open_finder(&yinz);
+        choose(&yinz, &finder, path);
         yinz.wait_until("exactly one matching reader receives the path", |g| {
             g.contains(path) && g.contains(&format!("RECEIVED 1 {fit}"))
         });
-        assert_retired(&yinz, &finder, &selection);
+        assert_retired(&yinz, &finder);
         let matching: Vec<_> = panes(&yinz)
             .into_iter()
             .filter(|p| is_reader(p, &url))
@@ -411,8 +374,8 @@ fn background_handoff_never_renders_the_destination_and_keeps_palette_registrati
     )
     .unwrap();
     let url = url::Url::from_file_path(source).unwrap();
-    let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(&format!(
+    let (mut yinz, _shell) = start_with(
+        &format!(
             r##"
 plugins {{
  reader location="{url}"
@@ -420,9 +383,9 @@ plugins {{
 }}
 load_plugins clear-defaults=true {{ "reader"; }}
 "##
-        ))
-        .start();
-    yinz.expect_pty_spawn().output(PROMPT);
+        ),
+        None,
+    );
     yinz.wait_until("background reader permissions", |grid| {
         grid.contains("Plugin permissions")
     });
@@ -435,12 +398,12 @@ load_plugins clear-defaults=true {{ "reader"; }}
         assert!(!panes(yinz).iter().any(|pane| is_reader(pane, url.as_str())));
     };
     no_reader_pane(&yinz);
-    let (finder, selection) = open_finder(&yinz);
-    choose(&finder, &selection, "/tmp/paper.pdf");
+    let finder = open_finder(&yinz);
+    choose(&yinz, &finder, "/tmp/paper.pdf");
     yinz.wait_until("background reader receives path", |grid| {
         grid.contains("BACKGROUND DELIVERED")
     });
-    assert_retired(&yinz, &finder, &selection);
+    assert_retired(&yinz, &finder);
     no_reader_pane(&yinz);
     assert!(!String::from_utf8_lossy(&yinz.raw_bytes())
         .contains("BACKGROUND DESTINATION MUST NEVER APPEAR"));
@@ -460,12 +423,12 @@ fn message_only_missing_reader_fails_without_a_cold_launch() {
         r#"{"pdf":{"plugin":"reader","delivery":"message"}}"#,
         &format!("reader location={url:?}"),
     );
-    let (finder, selection) = open_finder(&yinz);
-    choose(&finder, &selection, "/tmp/paper.pdf");
+    let finder = open_finder(&yinz);
+    choose(&yinz, &finder, "/tmp/paper.pdf");
     yinz.wait_until("message-only failure is reported", |grid| {
         grid.contains("message destination is not") && grid.contains("running")
     });
-    assert_retired(&yinz, &finder, &selection);
+    assert_retired(&yinz, &finder);
     assert!(panes(&yinz).iter().all(|pane| !is_reader(pane, &url)));
     yinz.quit();
 }

@@ -67,6 +67,11 @@ fn installed_builtin_plugin_palette_stale() {
     run_builtin_with_stale_source("plugin-palette");
 }
 
+#[test]
+fn installed_builtin_file_finder_stale() {
+    run_builtin_with_stale_source("file-finder");
+}
+
 macro_rules! builtin_cases {
     ($($case:ident => $tag:literal),+ $(,)?) => {
         const CASE_TAGS: &[&str] = &[$($tag),+];
@@ -87,6 +92,7 @@ builtin_cases! {
     installed_builtin_context_menu => "context-menu",
     installed_builtin_link => "link",
     installed_builtin_multiple_select => "multiple-select",
+    installed_builtin_file_finder => "file-finder",
     installed_builtin_agent_policy => "agent-policy",
     installed_builtin_agent_opencode => "agent-opencode",
     installed_builtin_agent_exit => "agent-exit",
@@ -107,6 +113,7 @@ fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
         "context-menu",
         "link",
         "multiple-select",
+        "file-finder",
         "agent-policy",
         "agent-opencode",
         "agent-exit",

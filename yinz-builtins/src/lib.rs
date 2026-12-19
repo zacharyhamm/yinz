@@ -68,7 +68,11 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin::steel("status-bar", PanePolicy::Always),
     Builtin::steel("strider", PanePolicy::Always),
     Builtin::steel("configuration", PanePolicy::Always),
-    Builtin::steel("file-finder", PanePolicy::None),
+    Builtin {
+        tag: "file-finder",
+        destination: Destination::Sdk,
+        pane: PanePolicy::None,
+    },
     Builtin::steel(
         "new-agent",
         PanePolicy::Unless {

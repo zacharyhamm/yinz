@@ -107,20 +107,12 @@ mod strider_tests;
 mod fixture_tests;
 
 #[cfg(test)]
-#[path = "unit/file_finder.rs"]
-mod file_finder_tests;
-
-#[cfg(test)]
 #[path = "unit/configuration_ui.rs"]
 mod configuration_ui_tests;
 
 #[cfg(test)]
 #[path = "unit/configuration_presets.rs"]
 mod configuration_preset_tests;
-
-#[cfg(test)]
-#[path = "unit/file_finder_listing.rs"]
-mod file_finder_listing_tests;
 
 #[cfg(test)]
 #[path = "unit/agent_service.rs"]

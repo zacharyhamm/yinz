@@ -1,4 +1,9 @@
-//! Pure argument conversion for the standalone file finder.
+//! The file finder: an fzf overlay whose selection opens in an editor, a command or a plugin.
+//!
+//! This module converts arguments and builds the shell scripts. [`FileFinder`] drives the panes.
+
+mod driver;
+pub use driver::FileFinder;
 
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeMap;
@@ -6,6 +11,7 @@ use yinz_errors::prelude::*;
 use yinz_plugin_sdk::types::{
     command::CommandToRun,
     data::FileToOpen,
+    geometry::FloatingPaneCoordinates,
     internal_ids::PluginId,
     pick::{PickKind, PickOptions},
 };
@@ -61,6 +67,19 @@ pub struct Listing {
 }
 
 impl Listing {
+    pub fn new(options: PickOptions, recursive: bool) -> Result<Self> {
+        options
+            .validate_for_request_reply_read()
+            .map_err(|message| anyhow!("{message}"))?;
+        Ok(Self {
+            kind: options.kind,
+            roots: options.roots,
+            extensions: options.extensions,
+            hidden: options.hidden.unwrap_or(false),
+            recursive,
+        })
+    }
+
     pub fn kind(&self) -> PickKind {
         self.kind
     }
@@ -97,16 +116,7 @@ fn parse_structured_listing(raw: &str) -> Result<Listing> {
     }
     let options: PickOptions =
         serde_json::from_value(Value::Object(options)).context("invalid listing options")?;
-    options
-        .validate_for_request_reply_read()
-        .map_err(|message| anyhow!("{message}"))?;
-    Ok(Listing {
-        kind: options.kind,
-        roots: options.roots,
-        extensions: options.extensions,
-        hidden: options.hidden.unwrap_or(false),
-        recursive,
-    })
+    Listing::new(options, recursive)
 }
 
 fn nonnegative_integer(number: &Number) -> bool {
@@ -118,6 +128,22 @@ fn nonnegative_integer(number: &Number) -> bool {
 
 fn setting<'a>(config: &'a BTreeMap<String, String>, key: &str) -> &'a str {
     config.get(key).map_or("", String::as_str)
+}
+
+/// The overlay's placement. Blank settings use their default, and invalid ones the host's.
+fn geometry(config: &BTreeMap<String, String>) -> Option<FloatingPaneCoordinates> {
+    let dimension = |key, default: &str| {
+        let value = setting(config, key).trim();
+        Some(if value.is_empty() { default } else { value }.to_owned())
+    };
+    FloatingPaneCoordinates::new(
+        dimension("x", ""),
+        dimension("y", "15%"),
+        dimension("width", "120"),
+        dimension("height", "70%"),
+        None,
+        None,
+    )
 }
 
 fn quote(value: &str) -> String {
@@ -242,8 +268,7 @@ esac
 }
 
 /// Decode an already-read selection. The caller owns read errors and file cleanup.
-pub fn decode_selection(bytes: &[u8], structured: bool) -> Result<Option<&str>> {
-    let contents = std::str::from_utf8(bytes).context("stream did not contain valid UTF-8")?;
+pub fn decode_selection(contents: &str, structured: bool) -> Result<Option<&str>> {
     if contents.is_empty() {
         return Ok(None);
     }

@@ -75,6 +75,10 @@ Replay runs the Scheme plugin and the test's host services normally.
 The shared-test and link traces now test their Rust SDK implementations instead.
 The original link plugin read files through WASI, so its traces have no filesystem calls.
 Its replay adds the expected `FsList` and `FsMetadata` calls; the fixture files are not edited.
+The file-finder traces also test its Rust SDK implementation.
+Their replay adds the `FsRemove`, `FsMetadata` and `FsRead` calls that replaced WASI file access.
+Their structured listing script has one adaptation: it keeps partial results when `find` fails.
+The fixture files are not edited.
 It also executes recorded Wasm commands against the independent reference backend and checks each reply.
 The tests compare commands, update decisions, rendered terminal cells and styles, and database and filesystem effects.
 Replay fails if the input sequence changes or a fixture has unused steps.

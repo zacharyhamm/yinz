@@ -8097,7 +8097,6 @@ version = "0.1.2-alpha.42"
 dependencies = [
  "anyhow",
  "regex",
- "serde",
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
@@ -8106,7 +8105,6 @@ dependencies = [
  "yinz-plugin-sdk",
  "yinz-runtime",
  "yinz-steel",
- "yinz-test-support",
  "yinz-tile-markdown",
  "yinz-types",
 ]

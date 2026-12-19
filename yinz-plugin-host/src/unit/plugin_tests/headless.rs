@@ -1073,8 +1073,8 @@ enum Asked {
 /// Every way the plugin thread starts a plugin, as the instruction that starts it.
 ///
 /// Two more are covered elsewhere, because their plugin is not one a test can write: a slot
-/// child (`LoadIntoSlot`) above, and the picker, whose driver is always the builtin file-finder,
-/// in `plugin_bridge_tests::the_picker_driver_starts_headless_with_no_pane_record`.
+/// child (`LoadIntoSlot`) above, and the picker, whose driver is always the builtin strider, in
+/// `plugin_bridge_tests::the_picker_driver_shows_strider_as_a_plugin_overlay`.
 #[derive(Clone, Copy, Debug)]
 enum Path {
     Load,

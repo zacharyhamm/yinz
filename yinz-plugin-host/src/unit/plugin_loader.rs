@@ -185,6 +185,7 @@ fn builtin_resolution_loader() {
         "plugin-palette",
         "link",
         "multiple-select",
+        "file-finder",
     ] {
         let retired = root.join(format!("{tag}.scm"));
         assert!(!retired.exists());

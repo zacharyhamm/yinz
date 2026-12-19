@@ -115,8 +115,8 @@ Scheme sources use `.scm`, `.ss`, or `.sld`.
 Yinz ships both Steel plugins and Rust SDK builtins. The shared
 `yinz:quit-confirmation` pane, the `yinz:multiple-select` pane-group overlay, the
 background `yinz:layout-palette` and `yinz:plugin-palette` providers and the
-headless `yinz:agent-policy` and `yinz:link` plugins run in the bundled Rust
-runner. Their Scheme files only drive integration tests. See
+headless `yinz:agent-policy`, `yinz:link` and `yinz:file-finder` plugins run in
+the bundled Rust runner. Their Scheme files only drive integration tests. See
 [plugin testing](PLUGIN_TESTING.md) for Rust Harness unit tests and the
 installed drivers.
 
@@ -670,25 +670,23 @@ The deferred result resolves to a path, or `json-null` after dismissal, and reje
 on failure. The host closes the overlay and restores focus before delivering it.
 
 Options use `"kind"` (`"file"` or `"directory"`), `"roots"`, `"extensions"`,
-`"hidden"`, `"recursive"`, and `"timeoutMs"`. Roots default to the initiating
-pane's working directory. Relative roots resolve there. Hidden entries are
-excluded by default. Traversal is recursive and does not follow directory
-symlinks. Directory results include the roots themselves. Extensions match
-case-insensitively without leading dots or glob syntax. Empty roots and directory
-requests with extensions are errors.
+`"hidden"`, and `"timeoutMs"`. `roots`, when supplied, must contain exactly one
+starting directory. It defaults to the initiating pane's working directory, where
+a relative root also resolves. Browsing can leave that directory. Hidden entries
+are excluded by default. Extensions match case-insensitively without leading dots
+or glob syntax. Directory requests with extensions are errors.
 
 There is no default interaction deadline. `(yinz-cancel! result)` asks the host
 to close the picker. The deferred result settles when the host acknowledges the
 request; a selection that wins the race still resolves normally.
-Missing fzf, listing failures, and invalid output produce errors. One client can
+An unreadable starting directory and an invalid path produce errors. One client can
 have one active picker; a concurrent request fails as busy. Disconnect, caller
 teardown, and driver failure release the resources.
 
-Each request uses a fresh builtin finder driver. The `file-finder` alias must
-resolve to `yinz:file-finder`. Alias geometry and fzf settings apply. Request
-listing fields override alias `listing_json` fields, followed by builtin defaults.
-Arrays replace arrays. Structured requests ignore `file_command`. Results bypass
-opener settings. Persistent configuration remains unchanged.
+Each request opens a fresh builtin Strider browser in a centered overlay. A
+configured `strider` alias must resolve to `yinz:strider`. The request's options
+replace the alias's own hidden-file and starting-directory settings. Persistent
+configuration remains unchanged. The `file-finder` settings do not apply.
 
 ## Palette completion feedback
 
