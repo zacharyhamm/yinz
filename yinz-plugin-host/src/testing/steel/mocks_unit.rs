@@ -239,7 +239,10 @@ fn scheme_installed_instance_cancellation_stops_a_running_worker_and_reaps_its_s
     }
     assert!(!env.cancel.load(Ordering::Acquire));
     cancel_instance(&env);
-    let (result, cleanup) = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+    // This wait includes the server's shutdown, so it must outlast that limit.
+    let (result, cleanup) = receiver
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
     worker.join().unwrap();
     cleanup.unwrap();
     let report: PluginTestResult = serde_json::from_value(result.unwrap()).unwrap();

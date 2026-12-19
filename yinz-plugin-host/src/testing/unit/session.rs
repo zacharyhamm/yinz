@@ -82,10 +82,24 @@ fn shutdown_reaps_the_child_even_when_ipc_connection_fails() {
         child,
         stopped: false,
     };
-    let error = session.shutdown().unwrap_err();
-    assert!(format!("{error:#}").contains("shutdown IPC: connect to owned test session"));
+    // This child never exits by itself, so the limit only sets how long the test waits.
+    let error = format!(
+        "{:#}",
+        session
+            .shutdown_within(Duration::from_millis(100))
+            .unwrap_err()
+    );
+    assert!(
+        error.contains("did not shut down within 100ms")
+            && error.contains("shutdown IPC: connect to owned test session"),
+        "{error}"
+    );
     assert!(session.stopped);
-    assert!(session.child.try_wait().unwrap().is_some());
+    let status = session.child.try_wait().unwrap().unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(nix::libc::SIGKILL)
+    );
     assert!(session.root().exists());
     assert!(session.diagnostics().contains("owned server pid:"));
 }

@@ -71,7 +71,7 @@ fn acknowledged_kill_replies_after_the_orphan_sweep() {
         .unwrap();
     runtime.block_on(async {
         tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            yinz_integration_tests::default_timeout(),
             yinz_ipc::ipc::async_kill_session_with_completion(
                 &yinz_integration_tests::test_env::paths()
                     .socket_dir()
@@ -98,7 +98,7 @@ fn acknowledged_kill_reports_orphan_cleanup_failure() {
         .unwrap();
     let error = runtime.block_on(async {
         tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            yinz_integration_tests::default_timeout(),
             yinz_ipc::ipc::async_kill_session_with_completion(
                 &yinz_integration_tests::test_env::paths()
                     .socket_dir()

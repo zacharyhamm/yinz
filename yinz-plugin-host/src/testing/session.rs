@@ -80,6 +80,13 @@ fn session_socket(root: &Path) -> PathBuf {
         .join("plugin-test")
 }
 
+/// How long a disposable server may take to exit before it is killed as stuck.
+///
+/// The server syncs its recovery acknowledgement to disk before it stops its workers, and a
+/// stalled disk can hold each sync for seconds. This only bounds a server that never exits; a
+/// healthy one returns as soon as it is reaped.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(super) struct OwnedSession {
     root: tempfile::TempDir,
     child: Child,
@@ -179,6 +186,10 @@ impl OwnedSession {
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
+        self.shutdown_within(SHUTDOWN_TIMEOUT)
+    }
+
+    fn shutdown_within(&mut self, timeout: Duration) -> Result<()> {
         if self.stopped {
             return Ok(());
         }
@@ -193,7 +204,7 @@ impl OwnedSession {
                     .send_client_msg(ClientMsg::KillSession)
                     .context("stop owned test session")
             });
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + timeout;
         while Instant::now() < end {
             if let Some(status) = self.child.try_wait().context("reap test server")? {
                 self.stopped = true;
@@ -217,7 +228,7 @@ impl OwnedSession {
             .err()
             .map(|error| format!("; shutdown IPC: {error:#}"))
             .unwrap_or_default();
-        bail!("test server did not shut down within five seconds{delivery}")
+        bail!("test server did not shut down within {timeout:?}{delivery}")
     }
 }
 impl Drop for OwnedSession {
