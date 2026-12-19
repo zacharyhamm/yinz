@@ -1161,3 +1161,56 @@ fn batched_activity_matches_individual_gaps_for_legacy_and_current_rows() {
         assert_eq!(summary, activity(&b, "run", range).unwrap());
     }
 }
+
+#[test]
+fn repair_accepts_only_attributed_messages_of_its_session_within_the_bounds() {
+    let message = |text: String| yinz_types::agent::CapturedMessage {
+        worker_id: Some("worker".to_owned()),
+        created_at_ms: Some(5),
+        source_id: "claude:session:worker:reply".to_owned(),
+        turn_id: "turn".to_owned(),
+        text,
+        incomplete: false,
+    };
+    let valid = || message("answer".to_owned());
+    let accepted = |messages: Vec<_>| match repair_messages("session", messages.clone()) {
+        Ok(returned) => {
+            assert_eq!(returned, messages);
+            true
+        },
+        Err(error) => {
+            assert_eq!(error, "invalid or oversized repair messages");
+            false
+        },
+    };
+    assert!(accepted(Vec::new()));
+    assert!(accepted(vec![valid(), valid()]));
+
+    assert!(accepted(vec![valid(); 16_384]));
+    assert!(!accepted(vec![valid(); 16_385]));
+    // The text bound is in bytes and covers all messages together.
+    let half = message("é".repeat(512 * 1024));
+    assert!(accepted(vec![half.clone(), half.clone()]));
+    assert!(!accepted(vec![half.clone(), half, message("x".to_owned())]));
+
+    type Break = fn(&mut yinz_types::agent::CapturedMessage);
+    let faults: [(&str, Break); 6] = [
+        ("no worker", |m| m.worker_id = None),
+        ("empty worker", |m| m.worker_id = Some(String::new())),
+        ("no time", |m| m.created_at_ms = None),
+        ("other session", |m| {
+            m.source_id = "claude:other:worker:reply".to_owned()
+        }),
+        ("longer session", |m| {
+            m.source_id = "claude:session2:worker:reply".to_owned()
+        }),
+        ("no provider", |m| {
+            m.source_id = "session:worker:reply".to_owned()
+        }),
+    ];
+    for (fault, change) in faults {
+        let mut broken = valid();
+        change(&mut broken);
+        assert!(!accepted(vec![valid(), broken]), "{fault}");
+    }
+}

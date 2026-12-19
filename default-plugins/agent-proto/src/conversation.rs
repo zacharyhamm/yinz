@@ -602,6 +602,34 @@ pub fn workers(backend: &impl Backend, id: &str) -> Result<Vec<String>, String> 
     Ok(workers.into_iter().collect())
 }
 
+const REPAIR_MESSAGES: usize = 16_384;
+const REPAIR_BYTES: usize = 2 * 1024 * 1024;
+
+/// Accept recovered messages for a repair of this Claude session, or none of them.
+pub fn repair_messages(
+    session: &str,
+    messages: Vec<yinz_types::agent::CapturedMessage>,
+) -> Result<Vec<yinz_types::agent::CapturedMessage>, String> {
+    let source = format!("claude:{session}:");
+    let valid = messages.len() <= REPAIR_MESSAGES
+        && messages.iter().all(|message| {
+            message
+                .worker_id
+                .as_ref()
+                .is_some_and(|worker| !worker.is_empty())
+                && message.created_at_ms.is_some()
+                && message.source_id.starts_with(&source)
+        })
+        && messages
+            .iter()
+            .map(|message| message.text.len())
+            .sum::<usize>()
+            <= REPAIR_BYTES;
+    valid
+        .then_some(messages)
+        .ok_or_else(|| "invalid or oversized repair messages".to_owned())
+}
+
 #[cfg(test)]
 #[path = "unit/conversation.rs"]
 mod tests;
