@@ -74,10 +74,11 @@ pub struct Runs {
     owner: Owner,
     held: BTreeMap<String, Held>,
     bindings: BTreeMap<u32, Binding>,
-    /// Runs a pane has already had. Its record can keep naming one after the run has ended or
-    /// moved, so only an event can give it back.
+    /// Runs a pane has already had, except one it waits for in `yielded`. Its record can keep
+    /// naming a run after its agent has ended, so only an event can give it back.
     lookups: BTreeSet<(u32, String)>,
-    /// Panes that are on a run another pane holds, and were when it was bound.
+    /// Panes that are on a run another pane holds. They were on it when it was bound, or held it
+    /// until it moved. One of them takes the run when its holder closes.
     yielded: BTreeSet<(u32, String)>,
 }
 
@@ -242,15 +243,6 @@ impl Runs {
             return (Vec::new(), Ok(()));
         }
 
-        let mut errors = Vec::new();
-        let mut settling = Settling {
-            view: self.view(state, visible, backend, &mut errors),
-            now_ms,
-            commands: Vec::new(),
-            bound: BTreeSet::new(),
-        };
-        let live = state.live_terminals();
-        self.lookups.retain(|(pane, _)| live.contains(pane));
         let ended: BTreeMap<u32, RunOutcome> = effects
             .panes
             .iter()
@@ -260,6 +252,15 @@ impl Runs {
                 _ => None,
             })
             .collect();
+        let mut errors = Vec::new();
+        let mut settling = Settling {
+            view: self.view(state, visible, &ended, backend, &mut errors),
+            now_ms,
+            commands: Vec::new(),
+            bound: BTreeSet::new(),
+        };
+        let live = state.live_terminals();
+        self.lookups.retain(|(pane, _)| live.contains(pane));
 
         // First, so that a close meant for the pane in the row cannot end a run that is
         // running in another pane.
@@ -267,6 +268,11 @@ impl Runs {
         self.close_ended(&live, &ended, &mut settling);
         self.confirm_restored(&mut settling);
         self.yielded.retain(|(pane, run)| {
+            // The agent that waited has ended, but its record can still name the run.
+            if ended.contains_key(pane) {
+                self.lookups.insert((*pane, run.clone()));
+                return false;
+            }
             (settling.view.is_on(*pane, run) || settling.view.unresolved.contains(pane))
                 && self.bindings.values().any(|binding| binding.run == *run)
         });
@@ -291,6 +297,7 @@ impl Runs {
         &self,
         state: &'a State,
         visible: &[AgentPane],
+        ended: &BTreeMap<u32, RunOutcome>,
         backend: &impl Backend,
         errors: &mut Vec<String>,
     ) -> View<'a> {
@@ -305,11 +312,12 @@ impl Runs {
         let visible: BTreeSet<u32> = visible.iter().map(|pane| pane.pane_id).collect();
         for (&id, pane) in &view.panes {
             let binding = self.bindings.get(&id);
-            // Only these panes can take, keep or wait for a run in this settle.
+            // Only these panes can take, keep or wait for a run in this settle. An ended binding
+            // is closed before arrivals are adopted, so its pane can take another run.
             let needed = if is_active(pane) {
                 any_restored
                     || yielded.contains(&id)
-                    || (binding.is_none() && visible.contains(&id))
+                    || ((binding.is_none() || ended.contains_key(&id)) && visible.contains(&id))
             } else {
                 binding.is_some_and(restored)
             };
@@ -498,7 +506,10 @@ impl Runs {
                 },
                 Some((holder, _)) => {
                     self.bindings.remove(&holder);
-                    self.lookups.insert((holder, run.clone()));
+                    // If its agent is still on the run, it takes over when the new holder closes.
+                    let former = (holder, run.clone());
+                    self.lookups.remove(&former);
+                    self.yielded.insert(former);
                     settling.publish(holder, None);
                 },
                 None if self.held.contains_key(&run) => {},

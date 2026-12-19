@@ -1133,6 +1133,97 @@ fn moved_run_stays_open_when_its_old_pane_closes() {
 }
 
 #[test]
+fn former_holder_takes_the_run_back_when_the_new_holder_closes() {
+    let db = Db::new();
+    db.save(&stored_run("x", 7));
+    let on = |ids: &[u32]| ids.iter().map(|id| agent(*id, "x")).collect::<Vec<_>>();
+    let (mut server, _) = Server::started(&db, on(&[7]));
+    assert_eq!(server.update(on(&[7, 8])), [(7, None), set(8, X)]);
+    assert_eq!(server.update(on(&[7])), [set(7, X)]);
+    assert_eq!(server.bound(), [(7, X)]);
+    assert_eq!(server.outcome(X), ADOPTED);
+    assert_eq!(server.update(on(&[7])), []);
+
+    // Every former holder waits, and only one takes the run.
+    assert_eq!(server.update(on(&[7, 8])), [(7, None), set(8, X)]);
+    assert_eq!(server.update(on(&[7, 8, 9])), [(8, None), set(9, X)]);
+    assert_eq!(server.update(on(&[7, 8, 9])), []);
+    assert_eq!(server.update(on(&[7, 8])), [set(7, X)]);
+    assert_eq!(server.update(on(&[7, 8])), []);
+    assert_eq!(server.bound(), [(7, X)]);
+    assert_eq!(server.outcome(X), ADOPTED);
+}
+
+#[test]
+fn former_holder_that_left_the_run_does_not_take_it_back() {
+    for change in [PaneChange::CommandReleased, PaneChange::Replaced] {
+        let db = Db::new();
+        db.save(&stored_run("x", 7));
+        let (mut server, _) = Server::started(&db, vec![agent(7, "x")]);
+        server.update(vec![agent(7, "x"), agent(8, "x")]);
+        // The record of the agent that ended still names the conversation.
+        let effects = Effects {
+            panes: vec![(TerminalId::new(7), change)],
+            ..Default::default()
+        };
+        assert_eq!(server.settle(&effects).unwrap(), []);
+        assert_eq!(server.bound(), [(8, X)]);
+        assert_eq!(server.update(vec![agent(7, "x")]), []);
+        assert_eq!(server.bound(), []);
+        assert_eq!(
+            server.outcome(X),
+            (RunOutcome::Closed, Some(Pending::Adopt))
+        );
+    }
+
+    // A former holder on another conversation adopts that one instead.
+    let db = Db::new();
+    db.save(&stored_run("x", 7));
+    db.save(&owned_by(stored_run("y", 3), "h2", "other"));
+    let (mut server, _) = Server::started(&db, vec![agent(7, "x")]);
+    server.update(vec![agent(7, "x"), agent(8, "x")]);
+    assert_eq!(server.update(vec![agent(7, "y")]), [set(7, Y)]);
+    assert_eq!(server.bound(), [(7, Y)]);
+    assert_eq!(server.outcome(X).0, RunOutcome::Closed);
+}
+
+#[test]
+fn rerun_pane_adopts_its_new_agents_run_in_the_same_settle() {
+    for unrelated in [false, true] {
+        let db = Db::new();
+        for session in ["x", "y"] {
+            db.save(&owned_by(stored_run(session, 3), "h2", "other"));
+        }
+        if unrelated {
+            db.save(&stored_run("z", 9));
+        }
+        let (mut server, commands) = Server::started(&db, vec![agent(7, "x"), shell(9)]);
+        assert_eq!(commands, [set(7, X)]);
+
+        let mut rerun = agent(7, "y");
+        rerun.process.terminal_command = Some("claude".to_owned());
+        let effects = server.observe(vec![rerun.clone(), shell(9)]);
+        assert!(effects
+            .panes
+            .contains(&(TerminalId::new(7), PaneChange::Replaced)));
+        assert_eq!(
+            server.settle(&effects).unwrap(),
+            [(7, None), set(7, Y)],
+            "unrelated restored binding: {unrelated}"
+        );
+        let mut bound = vec![(7, Y)];
+        bound.extend(unrelated.then_some((9, "claude:z")));
+        assert_eq!(server.bound(), bound);
+        assert_eq!(
+            server.outcome(X),
+            (RunOutcome::Replaced, Some(Pending::Adopt))
+        );
+        assert_eq!(server.outcome(Y), ADOPTED);
+        assert_eq!(server.update(vec![rerun, shell(9)]), []);
+    }
+}
+
+#[test]
 fn ended_agents_close_their_run_and_do_not_adopt_it_again() {
     for change in [
         PaneChange::CommandReleased,
