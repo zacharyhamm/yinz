@@ -1,21 +1,16 @@
-use crate::{
-    plugin_tests::reference_trace::{Scenario, Trace},
-    PaneId,
-};
+use crate::plugin_tests::reference_trace::{Scenario, Trace};
 use serde_json::{json, Value};
 use std::sync::{atomic::AtomicU64, Mutex};
 use std::{
     collections::BTreeMap,
     sync::{atomic::Ordering, Arc},
 };
-use yinz_types::data::Event;
 use yinz_types::data::PluginCommand;
 
 struct Pair {
     reference: Reference,
     steel: yinz_steel::Runtime,
     commands: Arc<Mutex<Vec<(Value, u32)>>>,
-    replies: Arc<Mutex<BTreeMap<String, Value>>>,
     tokens: [BTreeMap<String, String>; 2],
     last: [Vec<Value>; 2],
     now: Arc<AtomicU64>,
@@ -25,7 +20,6 @@ struct Reference {
     trace: Trace,
     replies: Arc<Mutex<BTreeMap<String, Value>>>,
     commands: Vec<(Value, u32)>,
-    logs: Vec<String>,
 }
 
 impl Reference {
@@ -35,7 +29,6 @@ impl Reference {
             trace,
             replies,
             commands: vec![],
-            logs: vec![],
         }
     }
 
@@ -50,8 +43,6 @@ impl Reference {
         self.commands.extend(
             serde_json::from_value::<Vec<(Value, u32)>>(result["commands"].clone()).unwrap(),
         );
-        self.logs
-            .extend(serde_json::from_value::<Vec<String>>(result["logs"].clone()).unwrap());
         result["value"].clone()
     }
 }
@@ -113,17 +104,12 @@ impl Pair {
             reference,
             steel,
             commands,
-            replies,
             tokens: Default::default(),
             last: Default::default(),
             now,
         };
         pair.compare_commands();
         pair
-    }
-
-    fn stub(&mut self, name: &str, reply: Value) {
-        self.replies.lock().unwrap().insert(name.into(), reply);
     }
 
     fn compare_commands(&mut self) {
@@ -341,87 +327,9 @@ fn normalize_palette_tokens(value: &mut Value, tokens: &mut BTreeMap<String, Str
 }
 
 #[test]
-fn agent_policy_deno_steel_runtime_parity() {
-    let _scenario = Scenario::new("agent_policy_deno_steel_runtime_parity");
-    let mut pair = Pair::new("agent-policy", json!({}));
-    for (point, payload) in [
-        (
-            "session_start",
-            json!({"session_name":"test","client_id":1}),
-        ),
-        (
-            "agent_waiting",
-            json!({"pane_id":7,"agent":{"kind":"codex","detail":"needs an answer"}}),
-        ),
-        (
-            "agent_waiting",
-            json!({"pane_id":9,"agent":{"kind":"","detail":""}}),
-        ),
-    ] {
-        pair.event(json!({"Hook":{"point":point,"payload":payload}}));
-        let logs = std::mem::take(&mut pair.reference.logs);
-        let actual = pair.steel.take_logs().unwrap();
-        let prefix = format!("hook {point} ");
-        let expected: Value =
-            serde_json::from_str(logs.last().unwrap().strip_prefix(&prefix).unwrap()).unwrap();
-        let actual: Value =
-            serde_json::from_str(actual.trim().strip_prefix(&prefix).unwrap()).unwrap();
-        assert_eq!(actual, expected);
-    }
-    pair.render(1, 80);
-}
-
-#[test]
 fn opencode_provider_deno_steel_runtime_parity() {
     let _scenario = Scenario::new("opencode_provider_deno_steel_runtime_parity");
     let mut pair = Pair::new("agent-opencode", json!({}));
-    pair.render(1, 80);
-}
-
-#[test]
-fn context_menu_deno_steel_runtime_parity() {
-    let _scenario = Scenario::new("context_menu_deno_steel_runtime_parity");
-    use yinz_types::{
-        data::{ContextMenuContext, ContextMenuItem, ContextMenuLink},
-        internal_ids::{ContextMenuItemId, ContextMenuRequestId},
-    };
-    let mut pair = Pair::new("context-menu", json!({}));
-    for pane in [
-        Value::Null,
-        json!({"agent":null}),
-        json!({"agent":{"kind":"codex","source":"Reported"}}),
-    ] {
-        pair.stub("GetPaneInfo", pane);
-        for selection in [
-            None,
-            Some("hello".into()),
-            Some(format!("  {}\n", "🙂".repeat(25))),
-        ] {
-            pair.event(json!(Event::ContextMenuRequested(Box::new(
-                ContextMenuContext {
-                    request_id: ContextMenuRequestId::new(73),
-                    pane_ref: Some(super::reference_trace::FIXTURE_PANE_REF.into()),
-                    pane_id: PaneId::Terminal(crate::TerminalId::new(7)),
-                    items: vec![
-                        ContextMenuItem::separator(),
-                        ContextMenuItem::new("Copy", vec![]).with_id(ContextMenuItemId::new(1)),
-                        ContextMenuItem::separator(),
-                        ContextMenuItem::new("Close pane", vec![])
-                            .with_id(ContextMenuItemId::new(2)),
-                        ContextMenuItem::separator(),
-                    ],
-                    selected_text: selection,
-                    link: Some(ContextMenuLink {
-                        matched: "https://example.test".into(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }
-            ))));
-        }
-    }
-    pair.event(json!({"RunCommandResult":[0,[],[],{"probe":"xdg-open"}]}));
-    pair.event(json!({"ContextMenuItemSelected":{"item_context":{"action":"open_link","url":"https://example.test"}}}));
     pair.render(1, 80);
 }
 

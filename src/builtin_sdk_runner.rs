@@ -25,6 +25,9 @@ static RUNNERS: &[(&str, Runner)] = &[
             format_source,
         ))
     }),
+    ("agent-policy", || {
+        yinz_plugin_sdk::run(yinz_builtins::agent_policy::AgentPolicy)
+    }),
     ("shared-test", || {
         yinz_plugin_sdk::run(yinz_builtins::shared_test::SharedTest::default())
     }),

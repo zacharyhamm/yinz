@@ -545,6 +545,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
                 "data_helpers.scm"
                 | "agent-provider.scm"
                 | "notification-policy.scm"
+                | "notification-history.scm"
                 | "palette-table.scm"
                 | "marker-project.scm"
                 | "web-custom.scm"
@@ -560,7 +561,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
         }
     }
     assert_eq!(
-        checked, 18,
+        checked, 19,
         "every fixture and example entry file was classified"
     );
 }

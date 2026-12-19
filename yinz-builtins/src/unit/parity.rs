@@ -1,68 +1,20 @@
-use crate::shared_test::SharedTest;
+use crate::{agent_policy::AgentPolicy, shared_test::SharedTest};
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
-    types::{
-        data::{EventType, HookPayload, PaneId},
-        input::hooks::HookPoint,
-    },
-    v1::{Configuration, Finished, Operation, Port, Value},
+    v1::{Finished, Operation, Port, Value},
     *,
 };
 
-struct AgentPolicy;
-struct InertWorker;
-
-impl Worker for InertWorker {
-    fn message(&mut self, _: &str, _: &str, _: &mut Host<'_>) -> Result<Job, Error> {
-        panic!("the discovery-only worker should never receive a job")
-    }
-}
-
-impl Plugin for AgentPolicy {
-    fn register_workers(workers: &mut Workers) -> Result<(), Error> {
-        // Describe is advertised only for a nonempty worker roster.
-        workers.register("fixture", || InertWorker)
-    }
-
-    fn load(&mut self, _: BTreeMap<String, String>, host: &mut Host<'_>) {
-        host.command(PluginCommand::Subscribe([EventType::Hook].into()))
-            .unwrap();
-    }
-
-    fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
-        let Event::Hook { point, payload } = event else {
-            return false;
-        };
-        let diagnostic = match payload {
-            HookPayload::SessionStart {
-                session_name,
-                client_id,
-            } => json!({ "session_name": session_name, "client_id": client_id }),
-            HookPayload::Agent { pane_id, agent, .. } if point == HookPoint::AgentWaiting => {
-                let detail = agent.detail.as_deref().unwrap_or_default();
-                let kind = if agent.kind.is_empty() {
-                    "agent"
-                } else {
-                    &agent.kind
-                };
-                let message = if detail.is_empty() {
-                    "is waiting for you"
-                } else {
-                    detail
-                };
-                host.command(PluginCommand::Notify(
-                    format!("{kind} in pane {pane_id}: {message}"),
-                    Some(PaneId::Terminal(pane_id)),
-                    None,
-                ))
-                .unwrap();
-                json!({ "pane_id": pane_id, "agent": { "kind": agent.kind, "detail": detail } })
-            },
-            other => panic!("unexpected hook payload: {other:?}"),
-        };
-        host.log(&format!("hook {point} {diagnostic}"));
-        false
+/// Every field of the captured value appears in the actual one; the capture omits typed fields.
+fn contains(actual: &Json, captured: &Json) -> bool {
+    match captured.as_object() {
+        Some(fields) => fields.iter().all(|(key, value)| {
+            actual
+                .get(key)
+                .is_some_and(|actual| contains(actual, value))
+        }),
+        None => actual == captured,
     }
 }
 
@@ -190,20 +142,9 @@ fn agent_policy_headless() {
     let (render, deliveries) = fixture["steps"].as_array().unwrap().split_last().unwrap();
     assert_eq!(render["input"]["render"], json!([1, 80]));
     assert_eq!(render["result"], "");
+    assert_eq!(render["commands"], json!([]));
     assert_eq!(render["diagnostics"], json!([]));
-    // Discovery must precede Load for its terminal to have clear lifecycle flags.
-    let description = compare_turn(&mut test, &fixture, render, |test| {
-        test.call(
-            None,
-            Operation::Describe(Configuration {
-                configuration: json!({}),
-            }),
-        )
-        .unwrap()
-    });
-    assert_eq!(description.value, Ok(Value::Pane(json!(false))));
-    assert!(!description.loaded && !description.render_requested);
-    assert_eq!(description.diagnostics, Port::Text(String::new()));
+    assert!(!AgentPolicy::pane(&BTreeMap::new()));
 
     for step in deliveries {
         let input = &step["input"];
@@ -235,6 +176,14 @@ fn agent_policy_headless() {
                 json!([point, payload.parse::<Json>().unwrap()])
             })
             .collect();
-        assert_eq!(&diagnostics, step["diagnostics"].as_array().unwrap());
+        let captured = step["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), captured.len());
+        for (actual, captured) in diagnostics.iter().zip(captured) {
+            assert_eq!(actual[0], captured[0]);
+            assert!(
+                contains(&actual[1], &captured[1]),
+                "{actual} lost a field of {captured}"
+            );
+        }
     }
 }

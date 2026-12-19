@@ -3,9 +3,9 @@ use serde_json::json;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
     types::{
-        data::PaneInfo,
+        data::{ContextMenuLink, PaneInfo},
         input::{actions::Action, layout::RunPluginOrAlias},
-        internal_ids::{ClientId, PluginId, TerminalId},
+        internal_ids::{ClientId, ContextMenuItemId, PluginId, TerminalId},
         pane_id::PaneId,
     },
     Actor,
@@ -327,5 +327,131 @@ fn context_menu_selection_rejects_foreign_actor() {
         )
         .unwrap();
     }
+    menu.verify().unwrap();
+}
+
+#[test]
+fn context_menu_load_subscribes_then_probes_link_openers() {
+    let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
+    menu.expect(
+        PluginCommand::Subscribe(
+            [
+                EventType::ContextMenuRequested,
+                EventType::ContextMenuItemSelected,
+                EventType::RunCommandResult,
+            ]
+            .into(),
+        ),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    for executable in ["xdg-open", "open"] {
+        menu.expect_raw(
+            json!({"RunCommand": [
+                [executable, "--help"], {}, "", {"probe": executable}, 64, null
+            ]}),
+            Ok(json!(null)),
+        );
+    }
+    menu.load(
+        Actor {
+            id: 1,
+            generation: None,
+        },
+        BTreeMap::new(),
+        false,
+    )
+    .unwrap();
+    menu.verify().unwrap();
+}
+
+#[test]
+fn context_menu_link_entry_follows_agent_entries_and_opens_its_url() {
+    let url = "https://example.test";
+    let actor = Actor {
+        id: 2,
+        generation: None,
+    };
+    let entry = |label: &str, context: &[(&str, &str)]| {
+        let mut item = ContextMenuItem::new(label, vec![]);
+        item.context = context
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect();
+        item
+    };
+    let copy = |label| ContextMenuItem::new(label, vec![]).with_id(ContextMenuItemId::new(1));
+    let close = ContextMenuItem::new("Close pane", vec![]).with_id(ContextMenuItemId::new(2));
+    let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
+    let context = ContextMenuContext {
+        items: vec![
+            ContextMenuItem::separator(),
+            copy("Copy"),
+            ContextMenuItem::separator(),
+            close.clone(),
+            ContextMenuItem::separator(),
+        ],
+        selected_text: Some("hello".into()),
+        link: Some(ContextMenuLink {
+            matched: url.into(),
+            ..Default::default()
+        }),
+        ..agent_context()
+    };
+    let open = entry(
+        "Open https://example.test",
+        &[("action", "open_link"), ("url", url)],
+    );
+    menu.expect(
+        PluginCommand::GetPaneInfo(context.pane_id),
+        TypedReply::PaneInfo(Some(agent_pane())),
+    )
+    .unwrap();
+    menu.expect(
+        PluginCommand::SetContextMenu {
+            request_id: context.request_id,
+            items: vec![
+                entry("Duplicate agent", &[("action", "duplicate_agent")]),
+                entry("Fork agent", &[("action", "fork_agent")]),
+                ContextMenuItem::separator(),
+                open.clone(),
+                ContextMenuItem::separator(),
+                copy("Copy \"hello\""),
+                ContextMenuItem::separator(),
+                close,
+            ],
+        },
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    menu.update(
+        actor.clone(),
+        Event::ContextMenuRequested(Box::new(context.clone())),
+    )
+    .unwrap();
+
+    menu.update(
+        actor.clone(),
+        Event::RunCommandResult(
+            Some(0),
+            vec![],
+            vec![],
+            BTreeMap::from([("probe".into(), "xdg-open".into())]),
+        ),
+    )
+    .unwrap();
+    menu.expect_raw(
+        json!({"RunCommand": [["xdg-open", url], {}, "", {}, 64, null]}),
+        Ok(json!(null)),
+    );
+    menu.update(
+        actor,
+        Event::ContextMenuItemSelected {
+            label: open.label,
+            item_context: open.context,
+            context: Box::new(context),
+        },
+    )
+    .unwrap();
     menu.verify().unwrap();
 }

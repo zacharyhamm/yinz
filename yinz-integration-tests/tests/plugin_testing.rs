@@ -47,6 +47,11 @@ fn installed_builtin_layout_palette_stale() {
     run_builtin_with_stale_source("layout-palette");
 }
 
+#[test]
+fn installed_builtin_agent_policy_stale() {
+    run_builtin_with_stale_source("agent-policy");
+}
+
 macro_rules! builtin_cases {
     ($($case:ident => $tag:literal),+ $(,)?) => {
         const CASE_TAGS: &[&str] = &[$($tag),+];
@@ -342,13 +347,15 @@ fn installed_async_plugin_api_returns_results_and_cancels_while_input_continues(
         r#"(test "loop" (lambda () (let loop () (loop))))"#,
     )
     .unwrap();
-    std::fs::write(root.path().join("caller.scm"), r#"
+    std::fs::write(
+        root.path().join("caller.scm"),
+        r#"
 (yinz-declare-pane)
 (define status "starting") (define pending #f)
 (define (load configuration)
   (yinz-then (yinz-wait-for-permissions '("AuthorPlugins")) (lambda (_)
     (yinz-command (hash "Subscribe" '("Key")))
-    (yinz-then (yinz-test-plugin "agent-policy" (hash "kind" "unit" "filter" "session")) (lambda (report)
+    (yinz-then (yinz-test-plugin "tab-bar" (hash "kind" "unit" "filter" "session")) (lambda (report)
       (yinz-log (string-append "API_REPORT " (yinz-json-string report)))
       (set! pending (yinz-test-plugin "hanging.test.scm" (hash "kind" "unit")))
       (set! status "test running; press c to cancel") (yinz-request-render)
@@ -359,7 +366,9 @@ fn installed_async_plugin_api_returns_results_and_cancels_while_input_continues(
   (if (and (hash? event) (hash-contains? event "Key"))
       (begin (when pending (yinz-cancel! pending)) #t) #f))
 (define (render rows columns) status)
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let path = root.path().join("api.integration.test.scm");
     std::fs::write(
         &path,
@@ -481,7 +490,7 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
         let config = root.path().join("config.kdl");
         std::fs::write(
             &config,
-            format!("plugins {{ agent-policy location=\"{url}\"; }}\n"),
+            format!("plugins {{ tab-bar location=\"{url}\"; }}\n"),
         )
         .unwrap();
         command.arg("--config").arg(config);
@@ -489,14 +498,7 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
     let result = command
         .arg("--data-dir")
         .arg(root.path().join("data/yinz"))
-        .args([
-            "plugins",
-            "test",
-            "agent-policy",
-            "--kind",
-            "unit",
-            "--json",
-        ])
+        .args(["plugins", "test", "tab-bar", "--kind", "unit", "--json"])
         .current_dir(root.path())
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -519,8 +521,11 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
     assert_eq!(
         names,
         [
-            "agent-policy logs session hooks without notifying",
-            "agent-policy waiting notification targets the agent pane",
+            "tab bar starts empty and handles hint replacement, clearing, and full frames",
+            "project row owns session details, indicators, and breadcrumb clicks",
+            "project overflow clicks account for the host prefix",
+            "group and tab plus buttons have separate actions and hover state",
+            "group plus hit range follows width status and arrow font changes",
         ]
     );
 }

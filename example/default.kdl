@@ -356,9 +356,10 @@ hooks {
     // agent_waiting, agent_start, pane_exit, session_start  moments in the
     //               session that a headless plugin can watch: loaded once, and
     //               handed each later firing as a `hook` event. Nothing is bound
-    //               here by default; `yinz:agent-policy` is a shipped example
+    //               here by default; `yinz:agent-policy` is a shipped builtin
     //               that logs every firing and raises a notification when an
-    //               agent stops for a question - the file to copy for your own.
+    //               agent stops for a question. To write your own in Scheme, see
+    //               "Headless hooks" in docs/PLUGIN_SDK.md.
     // agent_waiting "yinz:agent-policy"
 }
 

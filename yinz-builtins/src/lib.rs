@@ -1,5 +1,6 @@
 //! Supported builtin tags, their migration destinations and shared UI helpers.
 
+pub mod agent_policy;
 pub mod bar_hints;
 pub mod bar_tips;
 pub mod common_ui;
@@ -81,7 +82,11 @@ pub const BUILTINS: &[Builtin] = &[
         destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
-    Builtin::steel("agent-policy", PanePolicy::None),
+    Builtin {
+        tag: "agent-policy",
+        destination: Destination::Sdk,
+        pane: PanePolicy::None,
+    },
     Builtin::steel("agent-opencode", PanePolicy::None),
     Builtin::steel("agent-exit", PanePolicy::Always),
     Builtin {

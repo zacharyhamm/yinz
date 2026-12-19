@@ -328,7 +328,7 @@ plugins {
         cwd "/"
     }
     configuration location="yinz:configuration"
-    // The shipped Scheme hooks, so `hooks { agent_exit "agent-exit" }` below and
+    // The shipped hook plugins, so `hooks { agent_exit "agent-exit" }` below and
     // `yinz action set-hook agent_waiting agent-policy --write` can name them by alias.
     context-menu location="yinz:context-menu"
     agent-policy location="yinz:agent-policy"

@@ -6,7 +6,8 @@
     "Zero-based steps 0\u20134. Commands and acting client IDs come from result.commands; Subscribe and Notify get unit acknowledgements.",
     "Update booleans map to redraw flags. Hook diagnostics keep their point and parsed legacy JSON payload in order, with display bytes checked separately.",
     "Add agent.state=Waiting to waiting event inputs for the current typed HookPayload; compare the diagnostic projection using the captured fields.",
-    "The empty legacy render in step 4 maps to pre-load Describe returning false and no render capability."
+    "The empty legacy render in step 4 maps to no render capability and AgentPolicy::pane returning false.",
+    "The capture file was removed with the Scheme implementation. It is in Git history at b8946bb89."
   ],
   "steps": [
     {"step": 0, "input": {"load": {}}, "result": null, "commands": [[{"Subscribe": ["Hook"]}, 1]], "diagnostics": []},

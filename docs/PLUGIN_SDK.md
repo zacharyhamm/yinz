@@ -910,12 +910,14 @@ If the hook plugin remains loaded, subscribe to `Hook` to receive each later exi
 
 `yinz-on-event` subscribes automatically. A raw `update` handler must subscribe
 with `(yinz-command (hash "Subscribe" (list "Hook")))`.
-The callback receives a hash with `"point"` and `"payload"`. The payload has the same
-keys and string values that a new instance receives from this firing.
-Optional keys, such as `"agent_exit_code"`, can be absent. Identical firings also arrive.
-The existing instance keeps its initial configuration. Read the event payload for new values.
+The callback receives a hash with `"point"` and `"payload"`. Identical firings also arrive.
 Delivery needs no extra permission and goes only to the bound hook instance.
-Closing the instance lets the next firing open a new hook pane.
+
+For `agent_exit`, the payload has the same keys and string values that a new
+instance receives from this firing. Optional keys, such as `"agent_exit_code"`,
+can be absent. The existing instance keeps its initial configuration. Read the
+event payload for new values. Closing the instance lets the next firing open a
+new hook pane. Other points carry [typed payloads](#headless-hooks).
 
 The hook configuration includes `"agent_session_id"` when known, and later
 `PaneUpdate` observations expose `"last_agent_session_id"` even when `"agent"`
@@ -925,6 +927,41 @@ conversation reports itself.
 Use `yinz-agent-restart` with `"session" "resume"` to retain the selected session.
 A different provider cannot inherit the previous provider's id. Reusing the pane
 for a non-agent command removes the remembered id and disarms `agent_exit`.
+
+### Headless hooks
+
+A plugin bound to `agent_start`, `agent_waiting`, `agent_idle`, `pane_exit` or
+`session_start` shows no pane and needs no pane declaration. It receives every
+firing, including the first, as a `Hook` event. Payload values are typed JSON:
+
+| Point | Payload |
+|---|---|
+| `agent_start`, `agent_waiting`, `agent_idle` | `"pane_id"` (number), `"agent"` (nested record), `"previous_state"` and `"command"` (each a string or null) |
+| `pane_exit` | `"pane_id"` (number), `"exit_code"` (number or null), `"cwd"` and `"command"` (each a string or null), `"held"` (boolean) |
+| `session_start` | `"session_name"` (string), `"client_id"` (number) |
+
+See `HookPayload` and `AgentInfo` in [the protocol reference](PLUGIN_PROTOCOL.md)
+for the full types. The `context_menu` and `notification` points deliver
+`ContextMenuRequested` and `NotificationRequested` instead of `Hook`.
+
+```scheme
+;; Bind with: hooks { agent_waiting "file:/path/to/agent-waiting.scm"; }
+(define (load config)
+  (yinz-on-event "Hook"
+    (lambda (event)
+      (when (equal? (hash-ref event "point") "agent_waiting")
+        (define payload (hash-ref event "payload"))
+        ;; pane_id is a number. agent is a nested record whose detail can be null.
+        (define pane (hash-ref payload "pane_id"))
+        (define agent (hash-ref payload "agent"))
+        (define detail (hash-ref agent "detail"))
+        (yinz-command (hash "Notify" (list
+          (string-append (hash-ref agent "kind") " in pane " (number->string pane) ": "
+            (if (string? detail) detail "is waiting for you"))
+          (hash "Terminal" pane)
+          json-null))))
+      #f)))
+```
 
 ## Workers
 

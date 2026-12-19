@@ -229,12 +229,6 @@ impl Trace {
         legacy_project_fields(&mut input);
         legacy_duplicate_binding(&mut input);
         let mut expected_input = step.input.clone();
-        if self.transcript.plugin == "context-menu"
-            && let Some(context) =
-                expected_input.pointer_mut("/operation/update/ContextMenuRequested")
-        {
-            context["pane_ref"] = json!(FIXTURE_PANE_REF);
-        }
         default_recorded_pane_metadata(&mut expected_input);
         remove_retired_tab_binding(&mut expected_input);
         assert!(

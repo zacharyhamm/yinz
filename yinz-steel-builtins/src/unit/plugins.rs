@@ -189,37 +189,6 @@ fn the_test_host_refuses_own_pane_commands_only_from_plugins_without_a_pane() {
 }
 
 #[test]
-fn agent_policy_notifies_only_waiting_agents_and_uses_display_fallbacks() {
-    let (mut runtime, host) = plugin("agent-policy", json!({}));
-    runtime
-        .update(json!({"Hook": {"point": "session_start", "payload": {"session_name": "test"}}}))
-        .unwrap();
-    assert_eq!(
-        host.lock().unwrap().commands,
-        [json!({"Subscribe": ["Hook"]})]
-    );
-    assert!(runtime.take_logs().unwrap().contains("session_start"));
-    for (agent, expected) in [
-        (
-            json!({"kind": "codex", "detail": "needs an answer"}),
-            "codex in pane 7: needs an answer",
-        ),
-        (
-            json!({"kind": "", "detail": ""}),
-            "agent in pane 7: is waiting for you",
-        ),
-    ] {
-        runtime
-            .update(json!({"Hook": {"point": "agent_waiting", "payload": {"pane_id": 7, "agent": agent}}}))
-            .unwrap();
-        assert_eq!(
-            host.lock().unwrap().commands.last(),
-            Some(&json!({"Notify": [expected, {"Terminal": 7}, null]}))
-        );
-    }
-}
-
-#[test]
 fn opencode_registers_launch_restart_and_external_hook_contract() {
     let (_, host) = plugin("agent-opencode", json!({}));
     let host = host.lock().unwrap();
