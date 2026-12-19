@@ -223,13 +223,14 @@ filter = 'binary(agent_report) & test(claude_observer)'
 threads-required = "num-test-threads"
 priority = 100
 
-# These parity tests replay hundreds to thousands of renders and events through an
-# unoptimized plugin runner: 8,976 renders in one, 17,376 mouse events in another. The longest
-# take 23 to 34 seconds beside five other tests and reached 45 to 60 in full runs. No step
+# These parity tests replay hundreds to thousands of renders and events, each a round trip to an
+# unoptimized plugin runner. Load slows them far more than most tests: the tab bar's mouse test
+# takes 14 seconds alone, took 62 to 122 in four full runs and exceeded 180 in a fifth. No step
 # waits on a deadline, so the time only follows the machine's speed.
 [[profile.unit.overrides]]
 filter = 'package(=yinz-plugin-host) & test(/^plugin_tests::(compact_bar|status_bar|tab_bar)::[a-z_]+_wasm_deno_/)'
-slow-timeout = { period = "60s", terminate-after = 3 }
+priority = 50
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 # The builtin agent-exit driver loads the plugin afresh for each of its 17 integration cases, which
 # drive real git and shell processes. It takes about 33 seconds at moderate load, longer than any
