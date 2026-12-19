@@ -58,6 +58,11 @@ pub struct Action {
     /// The row reports a state and is not a destination. Choosing it shows its text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub status: bool,
+    /// An error from this provider that the row's reply makes out of date. The palette removes
+    /// it if it still shows exactly this text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub resolves: Option<String>,
 }
 
 /// Ordered table column. Width is a preferred terminal-cell width; omission fills
@@ -377,6 +382,9 @@ pub fn validate_actions(actions: &[Action]) -> Result<(), String> {
         label(&action.label)?;
         label(&action.handle)?;
         plain_text(&action.description)?;
+        if let Some(message) = &action.resolves {
+            plain_text(message)?;
+        }
         if let Some(cells) = &action.cells {
             if cells.is_empty() || cells.len() > 16 {
                 return Err("Palette actions allow 1..16 cells".into());

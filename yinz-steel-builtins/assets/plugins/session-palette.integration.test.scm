@@ -26,6 +26,8 @@
         (t-any (lambda (line) (string-contains? line "› [terminal_0]")) (split-many (s-screen) "\n"))))
     (s-key "Enter")
     (test-wait-for "the chosen pane is focused" (lambda () (let ([pane (focused)]) (and pane (= 0 (hash-ref pane "id"))))))
+    ;; The pane is focused before the palette closes, and the shortcut would close an open palette.
+    (test-wait-for "palette closed" (lambda () (not (string-contains? (s-screen) "[terminal_0]"))))
     (open-command "Session details…")
     (test-wait-for "the session is listed" (lambda ()
         (and (string-contains? (s-screen) "Esc Back") (not (string-contains? (s-screen) "Working")) (not (string-contains? (s-screen) "Loading")))))

@@ -282,6 +282,7 @@ fn destination(pickers: &Model, picker: &PickerSource, row: Row) -> Choice {
         label,
         description,
         status,
+        resolves,
         action,
     } = row;
     // The model has bounded and escaped the text.
@@ -300,6 +301,7 @@ fn destination(pickers: &Model, picker: &PickerSource, row: Row) -> Choice {
     });
     choice.description = description;
     choice.status = status;
+    choice.resolves = resolves;
     choice
 }
 
@@ -336,9 +338,9 @@ fn activate(
             let saved = picker.picker.kind == Kind::Saved;
             switch::start(host, request, pickers, selection, target, saved)
         },
-        Intent::DiscoverAgain(reason) => {
+        Intent::DiscoverAgain(message) => {
             discover_again(host, pickers, selection);
-            Err(Error::Message(format!("Checking again: {reason}")))
+            Err(Error::Message(message))
         },
     }
 }

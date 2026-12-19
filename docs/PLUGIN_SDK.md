@@ -1182,6 +1182,13 @@ destinations replace a highlighted status row, Enter waits until the palette has
 drawn the new highlight. On the wire this is the action's `"status"` flag, omitted
 when false. Hosts older than the flag reject a reply that sets it.
 
+An error from a choice stays in the palette until the next choice or query edit. If
+the source later finds that the error is out of date, such as "Still loading" for a
+row that is now ready, set `Choice::resolves` in the Rust SDK to the exact text on
+any row of its reply. The palette removes the error only if it still shows that
+text. Repeat it in later replies, because the palette can discard one. On the wire
+this is the action's optional `"resolves"` string. Older hosts reject it.
+
 Replies still have the 100-action and 256 KiB limits; fetching is cancellable in
 the usual way when the query or view changes.
 

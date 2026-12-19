@@ -35,6 +35,7 @@ impl Plugin for Greeting {
                         aliases: vec![],
                         cells: None,
                         status: false,
+                        resolves: None,
                     }],
                 }),
             ),

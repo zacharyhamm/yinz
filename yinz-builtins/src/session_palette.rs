@@ -37,7 +37,7 @@ const STALE_SESSION: &str = "Session is no longer available as shown. Refresh an
 const STILL_LOADING: &str = "Still checking this machine. Try again in a moment.";
 const STALE_TAB: &str = "Tab no longer exists";
 const UNCONFIRMED: &str =
-    "This session runs an older Yinz that cannot confirm a tab or pane. Use Switch session instead.";
+    "Use Switch session instead. This session runs an older Yinz that cannot confirm a tab or pane.";
 const AMBIGUOUS_TAB: &str = "This tab cannot be identified uniquely";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,7 +170,7 @@ pub enum Intent {
     /// Dispatch Prepare before handing off. For the saved-only picker, activation
     /// may fall back to a server switch after an explicit unsupported-client reply.
     PrepareCandidate(SwitchTarget),
-    /// The machine could not be asked, for this reason. Call [Pickers::restart_discovery].
+    /// The machine could not be asked. Call [Pickers::restart_discovery] and show this message.
     DiscoverAgain(String),
 }
 
@@ -200,6 +200,8 @@ pub struct Choice {
     pub description: String,
     /// The row reports a machine's state and is not a destination.
     pub status: bool,
+    /// The message that this reply makes out of date.
+    pub resolves: Option<String>,
     pub action: Action,
 }
 
@@ -214,6 +216,8 @@ struct ActivePicker {
     /// The sessions that each machine reported when it last answered.
     discovered: Vec<Entry>,
     servers: HashMap<SessionName, Server>,
+    /// The machine that the last choice has to wait for, and the message that says so.
+    waiting: Option<(Destination, String)>,
 }
 
 /// One run of a session's server. A later run numbers its panes from zero again.
@@ -306,6 +310,7 @@ impl Pickers {
                 next_id: 0,
                 discovered: Vec::new(),
                 servers: HashMap::new(),
+                waiting: None,
             },
         );
         let source = Source {
@@ -392,11 +397,18 @@ impl Pickers {
     ) -> Result<Vec<Choice>, String> {
         let active = self.finish(invocation)?;
         let source = &invocation.source;
+        let mut resolved = None;
         let rows = match source.picker.kind {
-            Kind::Sessions => inventory_rows(
-                &active.keep_unanswered(observation.inventory()?),
-                observation.sessions,
-            ),
+            Kind::Sessions => {
+                let inventory = observation.inventory()?;
+                // Every later page repeats this, because the palette can discard a reply.
+                resolved = active
+                    .waiting
+                    .as_ref()
+                    .filter(|(machine, _)| unanswered(inventory, machine).is_none())
+                    .map(|(_, message)| message.clone());
+                inventory_rows(&active.keep_unanswered(inventory), observation.sessions)
+            },
             Kind::Saved => saved_rows(observation.sessions),
             Kind::Tabs | Kind::Panes => {
                 let runs = active.server_runs(observation.sessions);
@@ -459,6 +471,7 @@ impl Pickers {
                 label: escape_literal(&label),
                 description: escape_literal(&clip_line(&description, "", TEXT_BYTES)),
                 status,
+                resolves: resolved.take(),
                 action: Action::Select(Selection {
                     picker: source.picker.clone(),
                     target,
@@ -470,6 +483,7 @@ impl Pickers {
             label: label.into(),
             description: String::new(),
             status: false,
+            resolves: None,
             action: Action::Navigate(PageLink {
                 picker: source.picker.clone(),
                 query: query.into(),
@@ -523,19 +537,29 @@ impl Pickers {
         if !Rc::ptr_eq(&invocation.source.picker, &selection.picker) {
             return Err(STALE_PICKER.into());
         }
-        self.finish(invocation)?;
+        let active = self.finish(invocation)?;
+        active.waiting = None;
         match &selection.target {
             Target::Named {
                 target,
                 machine,
                 legacy,
-            } => resolve_named(
-                observation.inventory()?,
-                observation.sessions,
-                target,
-                machine,
-                *legacy,
-            ),
+            } => {
+                let intent = resolve_named(
+                    observation.inventory()?,
+                    observation.sessions,
+                    target,
+                    machine,
+                    *legacy,
+                );
+                active.waiting = match &intent {
+                    Ok(Intent::DiscoverAgain(message)) => Some(message),
+                    Err(message) if message == STILL_LOADING => Some(message),
+                    _ => None,
+                }
+                .map(|message| (target.destination.clone(), message.clone()));
+                intent
+            },
             Target::Saved(target) => resolve_server_session(observation.sessions, target, false),
             Target::Local {
                 name,
@@ -1006,7 +1030,10 @@ fn resolve_named(
     let Some(entry) = entry else {
         return match unanswered(inventory, &target.destination) {
             Some(LOADING) => Err(STILL_LOADING.into()),
-            Some(reason) => Ok(Intent::DiscoverAgain(display(reason, "No answer"))),
+            Some(reason) => Ok(Intent::DiscoverAgain(format!(
+                "Checking again: {}",
+                display(reason, "No answer")
+            ))),
             None => Err(STALE_SESSION.into()),
         };
     };

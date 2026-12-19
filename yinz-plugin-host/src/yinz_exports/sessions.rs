@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::oneshot;
+use yinz_bus::command_palette::Instruction;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
-use yinz_bus::route::NotificationEnd;
+use yinz_bus::route::{ActionCompletionResult, NotificationEnd};
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::ServerInstruction;
 use yinz_ipc::consts::ipc_connect;
@@ -529,7 +530,11 @@ pub(super) fn dump_session_layout(
 /// `true` only once the checkpoint is published. A storage failure is the error; a save that was
 /// not acknowledged in time has an unknown outcome and is reported as such, never as saved.
 pub(super) fn save_session(env: &mut PluginEnv) -> Result<TypedReply> {
-    let (completion_tx, completion_rx) = oneshot::channel();
+    save_session_within(env, PLUGIN_SAVE_TIMEOUT)
+}
+
+fn save_session_within(env: &PluginEnv, timeout: Duration) -> Result<TypedReply> {
+    let (completion_tx, mut completion_rx) = oneshot::channel();
     let mut completion = NotificationEnd::new(completion_tx);
     completion.require_confirmation(yinz_routing::SAVE_ENDED_EARLY.into());
 
@@ -540,15 +545,65 @@ pub(super) fn save_session(env: &mut PluginEnv) -> Result<TypedReply> {
 
     send_result.map_err(|e| anyhow!("Failed to send save request: {e}"))?;
     let result = wait_for_session_save(
-        completion_rx,
+        &mut completion_rx,
         "save_session",
-        PLUGIN_SAVE_TIMEOUT,
+        timeout,
         &env.senders.session_checkpoint,
     );
     if let Some(error) = result.error_message {
+        if !result.confirmed {
+            report_late_save(env, completion_rx, error.clone());
+        }
         return Err(anyhow!(error));
     }
     Ok(TypedReply::Boolean(true))
+}
+
+/// A slow disk can finish the save after the wait for it. Tell the user so, and take back the
+/// `error` that the palette shows by then.
+fn report_late_save(
+    env: &PluginEnv,
+    outcome: oneshot::Receiver<ActionCompletionResult>,
+    error: String,
+) {
+    let Some(request) = env.palette_request.clone() else {
+        return;
+    };
+    let senders = env.senders.clone();
+    let (client, plugin) = (env.client_id, env.plugin_id);
+    get_tokio_runtime().spawn(async move {
+        match outcome.await {
+            Ok(result) if result.error_message.is_none() => {},
+            _ => return,
+        }
+        // The screen ends the request when it handles the plugin's reply. An instruction sent
+        // before that would find no error to take back.
+        let replied = async {
+            while request.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(30), replied)
+            .await
+            .is_err()
+        {
+            log::warn!("The palette did not handle the reply to a late session save");
+        }
+        for instruction in [
+            ScreenInstruction::CommandPalette(Instruction::ErrorResolved { client, error }),
+            ScreenInstruction::Notify(
+                "Session saved".into(),
+                Some(PaneId::Plugin(plugin)),
+                None,
+                None,
+            ),
+        ] {
+            senders
+                .send_to_screen(instruction)
+                .context("reporting a late session save")
+                .non_fatal();
+        }
+    });
 }
 
 pub(super) fn current_session_last_saved_time(env: &mut PluginEnv) -> Result<TypedReply> {
@@ -700,3 +755,7 @@ fn session_list_reply(mut snapshot: yinz_types::data::SessionListSnapshot) -> Re
 #[cfg(test)]
 #[path = "unit/session_list.rs"]
 mod session_list_tests;
+
+#[cfg(test)]
+#[path = "unit/session_save.rs"]
+mod session_save_tests;

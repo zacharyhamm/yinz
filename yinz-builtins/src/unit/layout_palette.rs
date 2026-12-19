@@ -92,6 +92,7 @@ fn action(id: &str, label: &str, description: &str) -> Action {
         aliases: vec![],
         cells: None,
         status: false,
+        resolves: None,
         handle: String::new(),
     }
 }

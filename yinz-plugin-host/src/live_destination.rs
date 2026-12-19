@@ -55,13 +55,15 @@ impl From<PaneListEntry> for LivePane {
     }
 }
 
+// The palette shows one line of a refusal, so each one starts with what to do next.
+
 /// Ask another session on this server's machine. Returns the position of the chosen tab, or of
 /// the tab that holds the chosen pane, as the session reports it now.
 pub(crate) fn confirm_in_peer(sockets: &Path, choice: &Choice<'_>) -> Result<TabPosition> {
     let panes = peer_panes(sockets, choice.session, Instant::now() + CONFIRM_TIMEOUT)
         .with_context(|| {
             format!(
-                "Session {} did not confirm the selected tab or pane. Try again or use Switch session",
+                "Try again or use Switch session. Session {} did not confirm the selected tab or pane",
                 choice.session
             )
         })?;
@@ -79,7 +81,7 @@ pub(crate) fn confirm_here(senders: &ThreadSenders, choice: &Choice<'_>) -> Resu
         .context("Failed to list this session's tabs")?;
     let panes: Vec<_> = response
         .recv_timeout(CONFIRM_TIMEOUT)
-        .context("This session did not confirm the selected tab or pane. Try again")?
+        .context("Try again. This session did not confirm the selected tab or pane")?
         .into_iter()
         .map(LivePane::from)
         .collect();
@@ -90,7 +92,7 @@ fn find(panes: &[LivePane], choice: &Choice<'_>) -> Result<TabPosition> {
     let session = choice.session;
     if panes.iter().all(|pane| pane.tab_incarnation.is_none()) {
         bail!(
-            "Session {session} runs an older Yinz that cannot confirm a tab or pane. Use Switch session instead"
+            "Use Switch session instead. Session {session} runs an older Yinz that cannot confirm a tab or pane"
         );
     }
     // The incarnation also proves that the server that listed the pane is still running, so a

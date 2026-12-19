@@ -1,6 +1,6 @@
 //! Action completion waits and ordered reporting to CLI clients.
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::oneshot::{self, error::RecvError};
 use yinz_bus::background_jobs::SessionCheckpointWriter;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::os_input_output::ClientTransport;
@@ -33,9 +33,10 @@ fn unconfirmed() -> ActionCompletionResult {
 }
 
 /// Wait for a requested save. A save that was not acknowledged has an unknown outcome and
-/// carries an error saying so, so that no requester can read it as saved.
+/// carries an error saying so, so that no requester can read it as saved. Pass the receiver by
+/// reference to learn the outcome of such a save later.
 pub fn wait_for_session_save(
-    receiver: oneshot::Receiver<ActionCompletionResult>,
+    receiver: impl Future<Output = Result<ActionCompletionResult, RecvError>>,
     action_name: &str,
     timeout: Duration,
     checkpoint: &SessionCheckpointWriter,
@@ -59,7 +60,7 @@ pub fn wait_for_action_completion(
 }
 
 fn wait_for_completion(
-    receiver: oneshot::Receiver<ActionCompletionResult>,
+    receiver: impl Future<Output = Result<ActionCompletionResult, RecvError>>,
     action_name: &str,
     timeout: Option<Duration>,
 ) -> ActionCompletionResult {

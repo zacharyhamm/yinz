@@ -82,6 +82,11 @@ pub enum Instruction {
         client: ClientId,
         scope: Scope,
     },
+    /// What `error` told the user is no longer true.
+    ErrorResolved {
+        client: ClientId,
+        error: String,
+    },
     Timeout {
         owner: Owner,
         client: ClientId,

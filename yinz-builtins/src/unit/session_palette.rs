@@ -1292,6 +1292,7 @@ fn full_long_text_page_fits_sdk_wire_and_selection_uses_unclipped_identity() {
                 aliases: vec![],
                 cells: None,
                 status: row.status,
+                resolves: row.resolves.clone(),
             })
             .collect(),
     };
@@ -1608,7 +1609,10 @@ fn a_machine_that_has_not_answered_keeps_its_sessions_until_it_does() {
 
     for (status, answer) in [
         (LOADING, Err(STILL_LOADING.to_owned())),
-        (failed, Ok(Intent::DiscoverAgain(failed.into()))),
+        (
+            failed,
+            Ok(Intent::DiscoverAgain(format!("Checking again: {failed}"))),
+        ),
         (LOADING, Err(STILL_LOADING.to_owned())),
     ] {
         let restarted = test

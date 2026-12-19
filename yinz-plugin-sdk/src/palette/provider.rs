@@ -46,6 +46,9 @@ pub struct Choice {
     /// The row reports a state and is not a destination: the palette does not highlight it by
     /// itself, and choosing it shows its description, or its label without one.
     pub status: bool,
+    /// An error from an earlier choice that a source's reply makes out of date. The palette
+    /// removes it if it still shows exactly this text.
+    pub resolves: Option<String>,
     callback: Callback,
 }
 impl Choice {
@@ -61,6 +64,7 @@ impl Choice {
             aliases: vec![],
             cells: None,
             status: false,
+            resolves: None,
             callback: Rc::new(f),
         }
     }
@@ -493,6 +497,7 @@ impl Stage<'_> {
                      aliases,
                      cells,
                      status,
+                     resolves,
                      callback,
                  }| Action {
                     id,
@@ -501,6 +506,7 @@ impl Stage<'_> {
                     aliases,
                     cells,
                     status,
+                    resolves,
                     handle: self.execute(callback),
                 },
             )

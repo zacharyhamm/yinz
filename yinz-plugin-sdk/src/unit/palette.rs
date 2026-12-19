@@ -394,6 +394,7 @@ mod managed {
             aliases: vec![],
             cells: None,
             status: false,
+            resolves: None,
             handle: token(n),
         }
     }
@@ -429,6 +430,7 @@ mod managed {
             item.aliases.push("alias".into());
             item.cells = Some(vec!["cell".into()]);
             item.status = true;
+            item.resolves = Some("Still checking".into());
             Ok(Outcome::Complete {
                 notification: "done".into(),
                 view: Some(Page::Actions(ActionList {
@@ -490,6 +492,7 @@ mod managed {
         row.aliases.push("alias".into());
         row.cells = Some(vec!["cell".into()]);
         row.status = true;
+        row.resolves = Some("Still checking".into());
         reply(
             &mut t,
             s.clone(),

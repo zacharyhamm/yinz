@@ -2861,6 +2861,7 @@ fn plugin_palette_rejects_obsolete_work_and_scopes_close_to_its_opening_with_sou
                     handle: "handle".into(),
                     cells: None,
                     status: false,
+                    resolves: None,
                 }],
             }),
         })
@@ -3072,6 +3073,7 @@ fn plugin_palette_sections_sort_by_title_then_owner_and_timeout_independently_wi
                             handle: "1".into(),
                             cells: None,
                             status: false,
+                            resolves: None,
                         }],
                     }),
                 },
@@ -3253,6 +3255,7 @@ fn plugin_palette_filter_submission_refreshes_results_and_releases_old_handles()
                     handle: handle.into(),
                     cells: None,
                     status: false,
+                    resolves: None,
                 }],
             }),
         })
@@ -3352,6 +3355,7 @@ fn plugin_palette_replacements_release_handles_and_nested_removal_restores_root_
         handle: handle.into(),
         cells: None,
         status: false,
+        resolves: None,
     };
     let next = || {
         requests
@@ -3563,6 +3567,7 @@ fn plugin_palette_completion_clears_saved_searches_and_keeps_the_new_initial_que
                 handle: "run".into(),
                 cells: None,
                 status: false,
+                resolves: None,
             }]
         };
         let view = |query: &str| View::Actions {
@@ -3773,6 +3778,7 @@ fn root_palette_escape_cancels_discovery_and_debounce_with_source(static_actions
                     handle: "late".into(),
                     cells: None,
                     status: false,
+                    resolves: None,
                 }],
             }),
         }));
@@ -7769,6 +7775,7 @@ fn palette_completion_notifications_are_scoped_and_readable() {
                         handle: "save".into(),
                         cells: None,
                         status: false,
+                        resolves: None,
                     }],
                 }),
             }));
@@ -7811,6 +7818,7 @@ fn palette_completion_notifications_are_scoped_and_readable() {
                                 handle: "export".into(),
                                 cells: None,
                                 status: false,
+                                resolves: None,
                             }],
                             source: None,
                             initial_query: String::new(),
@@ -8139,6 +8147,7 @@ fn suspended_palette_keeps_notifications_hidden_and_releases_mode_only_on_close(
                     aliases: vec![],
                     cells: None,
                     status: false,
+                    resolves: None,
                 }],
             }),
         }));
@@ -8246,6 +8255,7 @@ fn dynamic_palette_refresh_recovers_after_execution_error_and_stops_after_close(
         aliases: vec![],
         cells: None,
         status: false,
+        resolves: None,
     };
     screen.plugin_palette_instruction(command(Command::Register {
         id: "test".into(),
@@ -8514,6 +8524,7 @@ fn plugin_markdown_survives_results_forms_and_text_view_transitions() {
                 handle: "edit".into(),
                 cells: None,
                 status: false,
+                resolves: None,
             }],
         }),
     }));
@@ -9978,6 +9989,7 @@ fn plugin_table_refresh_validates_shape_and_preserves_original_handle() {
         aliases: vec![],
         cells,
         status: false,
+        resolves: None,
     };
     screen.plugin_palette_instruction(command(Command::Register {
         id: "table".into(),
@@ -10233,6 +10245,7 @@ fn client_timezone_palette_discovery_execution_and_refresh_use_current_report() 
                 aliases: vec![],
                 cells: None,
                 status: false,
+                resolves: None,
             }],
         }),
     }));
@@ -10259,6 +10272,7 @@ fn client_timezone_palette_discovery_execution_and_refresh_use_current_report() 
                 aliases: vec![],
                 cells: None,
                 status: false,
+                resolves: None,
             }],
         }),
     }));
@@ -10455,6 +10469,26 @@ impl SourceView {
             })
     }
 
+    /// Choose the highlighted row, whose action fails with `error`.
+    fn fail(&mut self, error: &str) {
+        use yinz_types::command_palette::{Command, Message};
+        let _ = self.messages();
+        self.key(BareKey::Enter);
+        let scope = self
+            .messages()
+            .into_iter()
+            .find_map(|message| match message {
+                Message::Execute { scope, .. } => Some(scope),
+                _ => None,
+            })
+            .expect("the row's action");
+        self.scope = scope.clone();
+        self.command(Command::Reply {
+            scope,
+            result: Err(error.into()),
+        });
+    }
+
     fn highlighted(&self) -> Option<String> {
         self.screen.palette.command_palettes[&CLIENT]
             .widget()
@@ -10477,6 +10511,7 @@ fn source_action(id: &str, number: usize) -> yinz_types::command_palette::Action
         handle: format!("{id}#{number}"),
         cells: None,
         status,
+        resolves: None,
     }
 }
 
@@ -10511,6 +10546,53 @@ fn plugin_palette_refresh_sends_nothing_after_the_held_row_is_gone() {
     assert_eq!(view.enter(), None);
     view.key(BareKey::Down);
     assert_eq!(view.enter(), Some(format!("c#{latest}")));
+}
+
+/// Only the message that a reply or the host takes back goes away.
+#[test]
+fn plugin_palette_refresh_removes_only_the_error_it_resolves() {
+    use yinz_bus::command_palette::Instruction;
+    use yinz_types::command_palette::{Command, Reply};
+    let mut view = SourceView::open(screen());
+    view.discovered();
+    view.reply(&["a"]);
+    view.paint();
+    let refresh = |view: &mut SourceView, resolves: Option<&str>| {
+        view.refresh();
+        let action = yinz_types::command_palette::Action {
+            resolves: resolves.map(str::to_owned),
+            ..source_action("a", 0)
+        };
+        view.command(Command::Reply {
+            scope: view.scope.clone(),
+            result: Ok(Reply::Actions {
+                actions: vec![action],
+            }),
+        });
+        view.paint()
+    };
+    view.fail("Still checking");
+    assert!(view.paint().contains("Still checking"));
+    for unrelated in [None, Some("Checking again")] {
+        let frame = refresh(&mut view, unrelated);
+        assert!(frame.contains("Still checking"), "{frame}");
+    }
+    let frame = refresh(&mut view, Some("Still checking"));
+    assert!(!frame.contains("Still checking"), "{frame}");
+    assert!(frame.contains("Enter Choose"), "{frame}");
+
+    view.fail("SSH unavailable");
+    let frame = refresh(&mut view, Some("Still checking"));
+    assert!(frame.contains("SSH unavailable"), "{frame}");
+    for (error, shown) in [("Other", true), ("SSH unavailable", false)] {
+        view.screen
+            .plugin_palette_instruction(Instruction::ErrorResolved {
+                client: CLIENT,
+                error: error.into(),
+            });
+        let frame = view.paint();
+        assert_eq!(frame.contains("SSH unavailable"), shown, "{frame}");
+    }
 }
 
 /// A host call that the action is waiting in reads this flag.

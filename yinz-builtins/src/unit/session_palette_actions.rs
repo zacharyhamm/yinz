@@ -144,6 +144,7 @@ fn item(id: &str, label: &str, description: &str) -> Row {
         aliases: vec![],
         cells: None,
         status: false,
+        resolves: None,
         handle: String::new(),
     }
 }
@@ -934,7 +935,11 @@ fn a_failed_switch_to_another_machine_can_be_tried_again() {
 
     t.inventory = Some(on_box(Some("work"), "Running"));
     t.poll(4);
-    let found = t.find(&view, "", vec![work("Running")]);
+    let back = Row {
+        resolves: Some(reason),
+        ..work("Running")
+    };
+    let found = t.find(&view, "", vec![back]);
     t.poll(4);
     let prepare = SwitchRequest::Prepare {
         id: inventory_id(5),
@@ -946,6 +951,94 @@ fn a_failed_switch_to_another_machine_can_be_tried_again() {
         ClientReply::Complete,
     );
     t.run(&found, "row:1", &[], done("Session switch requested"));
+}
+
+/// The palette removes the message that `resolves` repeats. The reason for a failed switch stays.
+#[test]
+fn a_message_about_waiting_for_a_machine_ends_when_the_machine_answers() {
+    let failure = "discovery failed; check SSH and Yinz versions";
+    let on_box = |name: Option<&str>, status: &str| Inventory {
+        current_machine: Destination::Local,
+        entries: vec![Place {
+            destination: Destination::Remote("box".into()),
+            name: name.map(str::to_owned),
+            status: status.into(),
+            current: false,
+            saved: false,
+        }],
+        current_server_only: false,
+    };
+    let machine = |status: &str| Row {
+        status: true,
+        ..item("row:2", "box", status)
+    };
+    let work = |status: &str, resolves: Option<&str>| Row {
+        resolves: resolves.map(str::to_owned),
+        ..item("row:1", "box / work", status)
+    };
+    let kept = || work("Running · Not confirmed", None);
+    let again = format!("Checking again: {failure}");
+    for (status, message) in [
+        (
+            "loading…",
+            "Still checking this machine. Try again in a moment.",
+        ),
+        (failure, again.as_str()),
+    ] {
+        let mut t = Test::start();
+        let view = t.open("switch-session", "Switch session");
+        t.selected = Some("row:1".into());
+        t.inventory = Some(on_box(Some("work"), "Running"));
+        t.poll(1);
+        let found = t.find(&view, "", vec![work("Running", None)]);
+        let prepare = |serial| {
+            change(SwitchRequest::Prepare {
+                id: inventory_id(serial),
+                target: SwitchTarget {
+                    destination: Destination::Remote("box".into()),
+                    ..target("work", false)
+                },
+            })
+        };
+        t.poll(1);
+        t.refuse(prepare(2), "SSH unavailable");
+        t.cancels(2);
+        t.cancels(1);
+        t.fails(&found, "row:1", &[], "SSH unavailable");
+
+        // The machine answers before anything else is chosen, so the reason stays.
+        t.poll(3);
+        t.find(&view, "", vec![work("Running", None)]);
+
+        t.inventory = Some(on_box(None, status));
+        t.poll(3);
+        let found = t.find(&view, "", vec![machine(status), kept()]);
+        t.poll(3);
+        let mut discovery = 3;
+        if status == failure {
+            t.cancels(3);
+            discovery = 4;
+        }
+        t.fails(&found, "row:1", &[], message);
+        t.poll(discovery);
+        t.find(&view, "", vec![machine(status), kept()]);
+
+        // The palette can discard a reply, so each one repeats the message.
+        t.inventory = Some(on_box(Some("work"), "Running"));
+        let mut found = None;
+        for _ in 0..2 {
+            t.poll(discovery);
+            found = Some(t.find(&view, "", vec![work("Running", Some(message))]));
+        }
+        let switch = discovery + 1;
+        t.poll(discovery);
+        t.refuse(prepare(switch), "SSH unavailable");
+        t.cancels(switch);
+        t.cancels(discovery);
+        t.fails(&found.unwrap(), "row:1", &[], "SSH unavailable");
+        t.poll(switch + 1);
+        t.find(&view, "", vec![work("Running", None)]);
+    }
 }
 
 #[test]

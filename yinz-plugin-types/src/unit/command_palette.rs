@@ -30,6 +30,7 @@ fn palette_display_validation_rejects_ambiguous_controls_and_oversize_payloads()
         handle: "1".into(),
         cells: None,
         status: false,
+        resolves: None,
     };
     assert!(Reply::Actions {
         actions: vec![action.clone()]
@@ -436,19 +437,22 @@ fn host_messages_round_trip_through_bare_json() {
 }
 
 #[test]
-fn palette_action_status_defaults_to_false_and_is_omitted() {
+fn palette_action_status_and_resolved_error_are_omitted_unless_set() {
     let wire = serde_json::json!({
         "id": "host", "label": "Host", "description": "", "aliases": [], "handle": "1"
     });
     let action: Action = serde_json::from_value(wire.clone()).unwrap();
     assert!(!action.status);
+    assert_eq!(action.resolves, None);
     assert_eq!(serde_json::to_value(&action).unwrap(), wire);
 
     let reporting = Action {
         status: true,
+        resolves: Some("Still checking".into()),
         ..action
     };
     let value = serde_json::to_value(&reporting).unwrap();
     assert_eq!(value["status"], true);
+    assert_eq!(value["resolves"], "Still checking");
     assert_eq!(serde_json::from_value::<Action>(value).unwrap(), reporting);
 }

@@ -1388,6 +1388,13 @@ impl CommandPalette {
         self.frame.error = None;
     }
 
+    /// Remove `message` if it is the error on screen. A different error stays.
+    pub fn resolve_error(&mut self, message: &str) {
+        if matches!(&self.frame.error, Some(PaletteError::Message(shown)) if shown == message) {
+            self.frame.error = None;
+        }
+    }
+
     pub fn set_error(&mut self, error: String) {
         self.frame.error = Some(PaletteError::Message(error));
     }

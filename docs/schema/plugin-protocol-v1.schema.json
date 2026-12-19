@@ -12915,6 +12915,9 @@
         "label": {
           "type": "string"
         },
+        "resolves": {
+          "type": "string"
+        },
         "status": {
           "type": "boolean"
         }

@@ -12,6 +12,8 @@ use yinz_types::data::{
 use yinz_types::internal_ids::{ClientId, PluginId, TabId, TabNumber, TerminalId};
 
 const ANSWER: Duration = Duration::from_secs(30);
+/// Comes first, because the palette's footer can cut off the end of a refusal.
+const RETRY: &str = "Try again or use Switch session.";
 const PANE: PaneId = PaneId::Terminal(TerminalId::new(7));
 
 fn listed(id: PaneId, position: usize, incarnation: Option<&str>) -> PaneListEntry {
@@ -281,7 +283,8 @@ fn live_destination_refuses_a_vanished_pane() {
 fn live_destination_refuses_a_session_that_reports_no_incarnations() {
     let error = switch(None, Some(json(&[listed(PANE, 0, None)]))).unwrap_err();
     assert!(error.contains("older Yinz"), "{error}");
-    assert!(error.contains("se Switch session"), "{error}");
+    // The palette's footer shows the first 72 columns in an 80-column terminal.
+    assert!(error.starts_with("Use Switch session instead."), "{error}");
 }
 
 #[test]
@@ -301,7 +304,7 @@ fn live_destination_refuses_a_session_that_cannot_answer() {
         ),
     ] {
         let error = switch(None, Some(answer)).unwrap_err();
-        assert!(error.contains("se Switch session"), "{error}");
+        assert!(error.starts_with(RETRY), "{error}");
         assert!(error.contains(reason), "{error}");
     }
 }
@@ -310,7 +313,7 @@ fn live_destination_refuses_a_session_that_cannot_answer() {
 fn live_destination_stops_waiting_for_a_silent_session() {
     let started = Instant::now();
     let error = switch(None, None).unwrap_err();
-    assert!(error.contains("se Switch session"), "{error}");
+    assert!(error.starts_with(RETRY), "{error}");
     // The peer waits 30 seconds, so this ended at the confirmation deadline.
     assert!(started.elapsed() < ANSWER / 2, "{:?}", started.elapsed());
 }
@@ -319,7 +322,7 @@ fn live_destination_stops_waiting_for_a_silent_session() {
 fn live_destination_refuses_a_session_that_is_gone() {
     let mut env = crate::test_env::test_env();
     let error = dispatch(&mut env, "no-such-session".into(), None).unwrap_err();
-    assert!(error.contains("se Switch session"), "{error}");
+    assert!(error.starts_with(RETRY), "{error}");
 }
 
 #[test]

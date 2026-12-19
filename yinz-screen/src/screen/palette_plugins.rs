@@ -630,6 +630,13 @@ impl Screen {
                 }
                 false
             },
+            Instruction::ErrorResolved { client, error } => {
+                let state = self.palette.command_palettes.get_mut(&client);
+                state.is_some_and(|state| {
+                    state.widget.resolve_error(&error);
+                    true
+                })
+            },
             Instruction::AgentReply {
                 client,
                 opening,
@@ -1249,6 +1256,9 @@ impl Screen {
         } else {
             match result {
                 Ok(Reply::Actions { actions }) => {
+                    for message in actions.iter().filter_map(|a| a.resolves.as_deref()) {
+                        state.widget.resolve_error(message);
+                    }
                     let old = if scope.view == 0 {
                         state
                             .plugins
