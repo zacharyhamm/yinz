@@ -104,6 +104,110 @@ fn last_user_removes_child_then_host_even_during_unwinding() {
     assert!(!root_path.exists());
 }
 
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Model a killed owner: release its lease without running directory cleanup.
+fn abandon(root: Arc<OwnedDir>) -> PathBuf {
+    let mut root = std::mem::ManuallyDrop::new(Arc::try_unwrap(root).unwrap());
+    drop(root.lease.take());
+    root.path.clone()
+}
+
+/// Directories the owner closed to itself, at the root and at every level below it.
+fn close_directories(root: &Path) {
+    let unreadable = root.join("config.d/unreadable");
+    let nested = unreadable.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("file"), "data").unwrap();
+    set_mode(&nested, 0o500);
+    set_mode(&unreadable, 0);
+    set_mode(&root.join("config.d"), 0o555);
+    set_mode(root, 0o500);
+}
+
+#[test]
+fn read_only_directories_are_reclaimed_and_dropped() {
+    let parent = private_parent();
+    let root = OwnedDir::new(parent.path()).unwrap();
+    close_directories(root.path());
+    let abandoned = abandon(root);
+
+    let root = OwnedDir::new(parent.path()).unwrap();
+    assert!(!abandoned.exists());
+    let child = root.child().unwrap();
+    let child_path = child.path().to_path_buf();
+    close_directories(child.path());
+    drop(child);
+    assert!(!child_path.exists());
+    close_directories(root.path());
+    drop(root);
+    assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1); // permanent registry lock
+}
+
+#[test]
+fn a_leftover_that_cannot_be_removed_stops_neither_creation_nor_reclamation() {
+    let parent = private_parent();
+    let roots: Vec<_> = (0..9)
+        .map(|_| OwnedDir::new(parent.path()).unwrap())
+        .collect();
+    let mut abandoned: Vec<_> = roots.into_iter().map(abandon).collect();
+    // Removing a directory fails on a file for every user, root included.
+    let stuck = abandoned.remove(4);
+    fs::remove_dir(&stuck).unwrap();
+    fs::write(&stuck, "not a directory").unwrap();
+
+    let root = OwnedDir::new(parent.path()).unwrap();
+    assert!(root.path().is_dir());
+    for path in &abandoned {
+        assert!(!path.exists(), "abandoned root: {path:?}");
+        assert!(!path.with_extension("lease").exists());
+    }
+    assert!(stuck.exists());
+    assert!(stuck.with_extension("lease").exists());
+
+    // The kept lease lets a later start finish the cleanup.
+    fs::remove_file(&stuck).unwrap();
+    fs::create_dir(&stuck).unwrap();
+    drop(root);
+    drop(OwnedDir::new(parent.path()).unwrap());
+    assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn restoring_access_does_not_follow_symlinks_out_of_the_root() {
+    use std::os::unix::fs::symlink;
+    let parent = private_parent();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("read-only");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), "persistent").unwrap();
+    set_mode(&target, 0o500);
+
+    let link_to_target = |root: &Path| {
+        let locked = root.join("locked");
+        fs::create_dir(&locked).unwrap();
+        symlink(&target, locked.join("outside")).unwrap();
+        symlink(&target, root.join("outside")).unwrap();
+        set_mode(&locked, 0o500);
+    };
+    let root = OwnedDir::new(parent.path()).unwrap();
+    link_to_target(root.path());
+    let abandoned = abandon(root);
+    let root = OwnedDir::new(parent.path()).unwrap();
+    assert!(!abandoned.exists());
+    link_to_target(root.path());
+    drop(root);
+    assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
+
+    let mode = fs::metadata(&target).unwrap().mode() & 0o7777;
+    let kept = fs::read_to_string(target.join("keep")).unwrap();
+    set_mode(&target, 0o700); // Let the fixture remove itself.
+    assert_eq!(mode, 0o500);
+    assert_eq!(kept, "persistent");
+}
+
 #[test]
 fn inherited_lease_protects_children_after_runner_disappears() {
     let parent = private_parent();
@@ -117,9 +221,7 @@ fn inherited_lease_protects_children_after_runner_disappears() {
             .spawn()
             .unwrap(),
     );
-    // Model a dead runner: close its descriptor without running directory cleanup.
-    let mut root = std::mem::ManuallyDrop::new(Arc::try_unwrap(root).unwrap());
-    drop(root.lease.take());
+    abandon(root);
     drop(OwnedDir::new(parent.path()).unwrap());
     assert!(
         path.exists(),
