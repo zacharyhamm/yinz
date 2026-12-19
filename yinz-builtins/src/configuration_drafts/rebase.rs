@@ -2,6 +2,9 @@
 
 use super::{commit::holds_bindings, *};
 
+/// Names no client. A draft opened for it shows the saved configuration.
+const SAVED: &str = "";
+
 type Changes = (Vec<Patch>, Vec<Vec<String>>);
 
 /// The edits of a setting, kept from before a reload. A session save that matched the opening
@@ -57,9 +60,45 @@ impl Draft {
                 ..self.clone()
             });
         }
+        let mut draft = self.replayed(fresh, &self.client)?;
+        for &id in &self.resets {
+            let target = draft
+                .opening
+                .find(&self.reset_path(id)?)
+                .context("The entry to reset no longer exists")?
+                .id;
+            draft.reset(target, true)?;
+        }
+        let first = self.first.clone();
+        draft.first = Some(first.unwrap_or_else(|| Rc::new(self.clone())));
+        Ok(draft)
+    }
+
+    /// This draft as a change to the saved configuration, for a draft that changes nothing for
+    /// its client. If the user edited nothing, the change is everything the editor showed.
+    pub(super) fn against_saved(&self) -> Result<Self> {
+        let first = self.first.as_deref().unwrap_or(self);
+        let source = if first.changes()?.is_empty() {
+            let saved = Self::open(first.snapshot.clone(), SAVED, &self.name)?;
+            Self {
+                live: first.live.clone(),
+                unset: first.original.is_none() && saved.original.is_some(),
+                ..saved
+            }
+        } else {
+            first.clone()
+        };
+        if self.first.is_none() {
+            return Ok(source);
+        }
+        source.replayed(self.snapshot.clone(), SAVED)
+    }
+
+    /// Open the section for `client` and apply this draft's own changes to it.
+    fn replayed(&self, fresh: Rc<ConfigurationSnapshot>, client: &str) -> Result<Self> {
         let mut draft = Self {
             shown: self.shown.clone(),
-            ..Self::open(fresh, &self.client, &self.name)?
+            ..Self::open(fresh, client, &self.name)?
         };
         for patch in self.changes()? {
             draft.replay(self, &patch)?;
@@ -75,14 +114,6 @@ impl Draft {
         let replaced = carry(&self.replaced, &draft);
         draft.explicit.extend(explicit);
         draft.replaced.extend(replaced);
-        for &id in &self.resets {
-            let target = draft
-                .opening
-                .find(&self.reset_path(id)?)
-                .context("The entry to reset no longer exists")?
-                .id;
-            draft.reset(target, true)?;
-        }
         Ok(draft)
     }
 

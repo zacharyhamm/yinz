@@ -627,7 +627,7 @@ fn templates(draft: &Shared, parent: NodeId) -> Outcome {
             .map(|(index, node)| {
                 let (shared, label) = (shared.clone(), node.name.clone());
                 entry(&format!("template:{index}"), &label, move |_, _| {
-                    node_form(&shared, Place::Below(parent), &node)
+                    node_form(&shared, Local::new(Place::Below(parent), node.clone()))
                 })
             })
             .collect())
@@ -699,7 +699,7 @@ fn entry_state(draft: &Shared, id: NodeId) -> Response {
 
 fn edit_entry(draft: &Shared, id: NodeId) -> Response {
     let node = draft.borrow().entry(id).map_err(message)?.node();
-    node_form(draft, Place::At(id), &node)
+    node_form(draft, Local::new(Place::At(id), node))
 }
 
 fn remove_entry(draft: &Shared, id: NodeId) -> Response {
@@ -755,58 +755,130 @@ enum Slot {
     Property(String),
 }
 
-/// Edit one entry's own values. `local` belongs to this page, so leaving the page drops it.
-fn node_form(draft: &Shared, place: Place, local: &Node) -> Response {
+/// The values on one node page. Leaving the page drops them.
+#[derive(Clone)]
+struct Local {
+    place: Place,
+    node: Node,
+    /// The values when the page opened or was last kept. Where `node` differs, this page
+    /// changed them. Where the draft differs, another page did.
+    opened: Node,
+}
+
+impl Local {
+    fn new(place: Place, node: Node) -> Self {
+        Self {
+            place,
+            opened: node.clone(),
+            node,
+        }
+    }
+
+    /// Take over what other pages have kept in the draft, and leave this page's own edits.
+    fn refresh(&mut self, draft: &Draft) -> Result<(), Error> {
+        let Place::At(id) = self.place else {
+            return Ok(());
+        };
+        let now = draft.entry(id).map_err(message)?.node();
+        self.node = self.merged(&now)?;
+        self.opened = now;
+        Ok(())
+    }
+
+    fn merged(&self, now: &Node) -> Result<Node, Error> {
+        let (opened, node) = (&self.opened, &self.node);
+        let mut merged = now.clone();
+        merged.name = merge(&opened.name, &node.name, &now.name)?;
+        merged.arguments = merge_arguments(&opened.arguments, &node.arguments, &now.arguments)?;
+        for name in opened.properties.keys().chain(node.properties.keys()) {
+            let [opened, node, now] = [opened, node, now].map(|node| node.properties.get(name));
+            match merge(&opened, &node, &now)? {
+                Some(value) => merged.properties.insert(name.clone(), value.clone()),
+                None => merged.properties.remove(name),
+            };
+        }
+        Ok(merged)
+    }
+}
+
+/// The page's value if only the page changed it, otherwise the draft's.
+fn merge<T: Clone + PartialEq>(opened: &T, page: &T, now: &T) -> Result<T, Error> {
+    if page == opened || page == now {
+        return Ok(now.clone());
+    }
+    if now == opened {
+        return Ok(page.clone());
+    }
+    Err(message(
+        "Another page changed the same values. Go back and open the fields of this entry again.",
+    ))
+}
+
+/// Arguments have no names, so two pages can only combine edits that keep their positions.
+fn merge_arguments(
+    opened: &Vec<Value>,
+    page: &Vec<Value>,
+    now: &Vec<Value>,
+) -> Result<Vec<Value>, Error> {
+    let whole = merge(opened, page, now);
+    let length = opened.len();
+    if whole.is_ok() || page.len() < length || now.len() < length {
+        return whole;
+    }
+    let shared = (0..length).map(|i| merge(&opened[i], &page[i], &now[i]));
+    let added = now[length..].iter().chain(&page[length..]).cloned();
+    shared.chain(added.map(Ok)).collect()
+}
+
+type NodePage = Rc<RefCell<Local>>;
+
+/// Edit one entry's own values.
+fn node_form(draft: &Shared, mut local: Local) -> Response {
     let path = {
         let draft = draft.borrow();
-        match place {
+        local.refresh(&draft)?;
+        match local.place {
             Place::At(id) => draft.path(id).map_err(message)?,
             Place::Below(parent) => {
                 let mut path = draft.path(parent).map_err(message)?;
-                path.push(key(local));
+                path.push(key(&local.node));
                 path
             },
         }
     };
     let help = section_help(&path[0]);
-    let fields = node_fields(local)?;
+    let fields = node_fields(&local.node)?;
+    let page = Rc::new(RefCell::new(local));
     if fields.len() > FORM_FIELDS {
-        let (draft, local) = (draft.clone(), local.clone());
-        return Ok(list(&title(&path), help, move |_, _| {
-            let mut found = vec![];
-            for (slot, label, field) in node_fields(&local)? {
-                let id = field.id().to_owned();
-                let (draft, local, name) = (draft.clone(), local.clone(), label.clone());
-                found.push(entry(&id, &label, move |_, _| {
-                    let (draft, local, slot) = (draft.clone(), local.clone(), slot.clone());
-                    let mut form = form(&name, vec![field.clone()], move |_, request| {
-                        let values = request.values.unwrap_or_default();
-                        keep(&draft, place, assign(&local, [&slot], &values)?)
-                    });
-                    form.description = help.into();
-                    show(form)
-                }));
-            }
-            Ok(found)
-        }));
+        return Ok(field_list(draft, page, &title(&path), help));
     }
     let slots: Rc<Vec<_>> = Rc::new(fields.iter().map(|(slot, ..)| slot.clone()).collect());
     let fields = fields.into_iter().map(|(.., field)| field).collect();
     // Each action starts from what the user typed so far.
     let typed = {
-        let local = local.clone();
-        move |request: Request| assign(&local, &*slots, &request.values.unwrap_or_default())
+        let page = page.clone();
+        move |request: Request| {
+            let values = request.values.unwrap_or_default();
+            assign(&page.borrow().node, &*slots, &values)
+        }
     };
-    let (shared, submitted) = (draft.clone(), typed.clone());
+    let (shared, kept, submitted) = (draft.clone(), page.clone(), typed.clone());
     let mut form = form(&title(&path), fields, move |_, request| {
-        keep(&shared, place, submitted(request)?)
+        let node = submitted(request)?;
+        keep(&shared, node, &kept, false)
     });
     form.description = help.into();
     form.submit_label = "Keep in draft".into();
-    let with_typed = |id, label, run: fn(&Shared, Place, Node) -> Response| {
-        let (draft, typed) = (draft.clone(), typed.clone());
+    let with_typed = |id, label, run: fn(&Shared, Local) -> Response| {
+        let (draft, page, typed) = (draft.clone(), page.clone(), typed.clone());
         action(id, label, move |_, request| {
-            run(&draft, place, typed(request)?)
+            let node = typed(request)?;
+            let mut local = Local {
+                node,
+                ..page.borrow().clone()
+            };
+            local.refresh(&draft.borrow())?;
+            run(&draft, local)
         })
     };
     form.actions = vec![
@@ -815,10 +887,35 @@ fn node_form(draft: &Shared, place: Place, local: &Node) -> Response {
         with_typed(
             "remove-value",
             "Remove argument or property…",
-            |draft, place, local| Ok(remove_value(draft, place, local)),
+            |draft, local| Ok(remove_value(draft, local)),
         ),
     ];
     show(form)
+}
+
+/// Edit an entry with many values one at a time. The field pages share the list's values, so
+/// each one adds to what the others kept.
+fn field_list(draft: &Shared, page: NodePage, title: &str, help: &'static str) -> Outcome {
+    let draft = draft.clone();
+    list(title, help, move |_, _| {
+        page.borrow_mut().refresh(&draft.borrow())?;
+        let fields = node_fields(&page.borrow().node)?;
+        let entries = fields.into_iter().map(|(slot, label, field)| {
+            let id = field.id().to_owned();
+            let (draft, page, name) = (draft.clone(), page.clone(), label.clone());
+            entry(&id, &label, move |_, _| {
+                let (draft, page, slot) = (draft.clone(), page.clone(), slot.clone());
+                let mut form = form(&name, vec![field.clone()], move |_, request| {
+                    let values = request.values.unwrap_or_default();
+                    let node = assign(&page.borrow().node, [&slot], &values)?;
+                    keep(&draft, node, &page, true)
+                });
+                form.description = help.into();
+                show(form)
+            })
+        });
+        Ok(entries.collect())
+    })
 }
 
 fn node_fields(node: &Node) -> Result<Vec<(Slot, String, Field)>, Error> {
@@ -903,13 +1000,24 @@ fn assign<'a>(
 }
 
 enum Change {
-    Fields(NodeId, Node),
+    Fields {
+        id: NodeId,
+        current: Node,
+        node: Node,
+    },
     Entry(PendingChange),
 }
 
-/// Put a finished node into the draft, after asking about what it replaces there.
-/// [`submit`] names the values it replaces in other layers.
-fn keep(draft: &Shared, place: Place, mut node: Node) -> Response {
+/// Put a page's values into the draft, after asking about what they replace there.
+/// [`submit`] names the values they replace in other layers. With `listed`, the page stays open
+/// for more fields of the same entry.
+fn keep(draft: &Shared, typed: Node, page: &NodePage, listed: bool) -> Response {
+    let mut local = Local {
+        node: typed.clone(),
+        ..page.borrow().clone()
+    };
+    local.refresh(&draft.borrow())?;
+    let (place, node) = (local.place, local.node);
     let binding = node.name == "bind";
     let chord = is_chord_node(&node.name);
     let label = if chord { chords(&node) } else { key(&node) };
@@ -927,10 +1035,8 @@ fn keep(draft: &Shared, place: Place, mut node: Node) -> Response {
                     existing.push(current.clone());
                 }
                 if key(&current) == key(&node) {
-                    Change::Fields(id, node)
+                    Change::Fields { id, current, node }
                 } else {
-                    // Another page can have edited the nested entries.
-                    node.children = current.children;
                     Change::Entry(draft.stage_replace(id, node).map_err(message)?)
                 }
             },
@@ -940,8 +1046,29 @@ fn keep(draft: &Shared, place: Place, mut node: Node) -> Response {
         }
         (change, existing)
     };
+    let (draft, page) = (draft.clone(), page.clone());
+    let finish = move || {
+        let id = apply(&mut draft.borrow_mut(), &change)?;
+        let mut page = page.borrow_mut();
+        if listed {
+            page.place = Place::At(id);
+        }
+        if let Place::At(id) = page.place {
+            page.node = typed.clone();
+            page.opened = typed.clone();
+            // The draft can spell a chord in another way than the user typed it.
+            let kept = draft.borrow().entry(id).map_err(message)?.node();
+            if chord && kept.arguments.len() == typed.arguments.len() {
+                page.opened.arguments = kept.arguments;
+            }
+        }
+        match place {
+            Place::At(id) => entry_menu(&draft, id),
+            Place::Below(parent) => entries(&draft, parent),
+        }
+    };
     if !binding && existing.is_empty() {
-        return finish(draft, place, &change);
+        return finish();
     }
     let values: Vec<_> = existing
         .iter()
@@ -958,42 +1085,42 @@ fn keep(draft: &Shared, place: Place, mut node: Node) -> Response {
     } else {
         format!("Replace {label}? Existing entry: {values}")
     };
-    let draft = draft.clone();
-    show(confirm(&question, move |_| finish(&draft, place, &change)))
+    show(confirm(&question, move |_| finish()))
 }
 
-fn finish(draft: &Shared, place: Place, change: &Change) -> Response {
-    {
-        let mut draft = draft.borrow_mut();
-        match change {
-            Change::Fields(id, node) => {
-                draft.replace_fields(*id, node.arguments.clone(), node.properties.clone())
-            },
-            Change::Entry(change) => draft.apply(change.clone(), true).map(drop),
-        }
-        .map_err(message)?;
+/// Returns the ID of the changed or added entry.
+fn apply(draft: &mut Draft, change: &Change) -> Result<NodeId, Error> {
+    match change {
+        Change::Fields { id, current, node } => {
+            if draft.entry(*id).map_err(message)?.node() != *current {
+                return Err(message(
+                    "The entry changed. Go back and review the replacement again.",
+                ));
+            }
+            let (arguments, properties) = (node.arguments.clone(), node.properties.clone());
+            let changed = draft.replace_fields(*id, arguments, properties);
+            changed.map(|()| *id)
+        },
+        Change::Entry(change) => draft.apply(change.clone(), true),
     }
-    match place {
-        Place::At(id) => entry_menu(draft, id),
-        Place::Below(parent) => entries(draft, parent),
-    }
+    .map_err(message)
 }
 
-fn add_argument(draft: &Shared, place: Place, local: Node) -> Response {
+fn add_argument(draft: &Shared, local: Local) -> Response {
     let draft = draft.clone();
     show(new_value("Argument", move |_, value| {
         let mut local = local.clone();
-        local.arguments.push(value);
-        node_form(&draft, place, &local)
+        local.node.arguments.push(value);
+        node_form(&draft, local)
     })?)
 }
 
-fn add_property(draft: &Shared, place: Place, local: Node) -> Response {
+fn add_property(draft: &Shared, local: Local) -> Response {
     let known = draft
         .borrow()
         .snapshot()
         .action_properties
-        .get(&local.name)
+        .get(&local.node.name)
         .cloned();
     let draft = draft.clone();
     let Some(known) = known else {
@@ -1002,8 +1129,8 @@ fn add_property(draft: &Shared, place: Place, local: Node) -> Response {
                 return Err(message("A property needs a name"));
             }
             let mut local = local.clone();
-            local.properties.insert(name, value);
-            node_form(&draft, place, &local)
+            local.node.properties.insert(name, value);
+            node_form(&draft, local)
         })?);
     };
     Ok(list("Action properties", "", move |_, _| {
@@ -1017,9 +1144,9 @@ fn add_property(draft: &Shared, place: Place, local: Node) -> Response {
                 };
                 let (draft, local, property) = (draft.clone(), local.clone(), name.clone());
                 entry(name, name, move |_, _| {
-                    let current = local.properties.get(&property).unwrap_or(&initial);
+                    let current = local.node.properties.get(&property).unwrap_or(&initial);
                     let field = value_field("value", &property, current, "", &[], (None, None))?;
-                    let title = format!("{}: {property}", local.name);
+                    let title = format!("{}: {property}", local.node.name);
                     let (draft, local) = (draft.clone(), local.clone());
                     let (property, initial) = (property.clone(), initial.clone());
                     show(form(&title, vec![field], move |_, request| {
@@ -1027,8 +1154,8 @@ fn add_property(draft: &Shared, place: Place, local: Node) -> Response {
                         let text = values.get("value").map_or("", String::as_str);
                         let mut local = local.clone();
                         let value = parse_value(text, &initial)?;
-                        local.properties.insert(property.clone(), value);
-                        node_form(&draft, place, &local)
+                        local.node.properties.insert(property.clone(), value);
+                        node_form(&draft, local)
                     }))
                 })
             })
@@ -1036,7 +1163,7 @@ fn add_property(draft: &Shared, place: Place, local: Node) -> Response {
     }))
 }
 
-fn remove_value(draft: &Shared, place: Place, local: Node) -> Outcome {
+fn remove_value(draft: &Shared, local: Local) -> Outcome {
     let draft = draft.clone();
     list("Remove value", "", move |_, _| {
         let remove = |slot: Slot, label: &str| {
@@ -1044,16 +1171,16 @@ fn remove_value(draft: &Shared, place: Place, local: Node) -> Outcome {
             entry(&id, label, move |_, _| {
                 let mut local = local.clone();
                 match &slot {
-                    Slot::Argument(index) => drop(local.arguments.remove(*index)),
-                    Slot::Property(name) => drop(local.properties.remove(name)),
+                    Slot::Argument(index) => drop(local.node.arguments.remove(*index)),
+                    Slot::Property(name) => drop(local.node.properties.remove(name)),
                     Slot::Name => {},
                 }
-                node_form(&draft, place, &local)
+                node_form(&draft, local)
             })
         };
-        let arguments = (0..local.arguments.len())
+        let arguments = (0..local.node.arguments.len())
             .map(|index| remove(Slot::Argument(index), &format!("Argument {}", index + 1)));
-        let properties = local.properties.keys();
+        let properties = local.node.properties.keys();
         let properties = properties.map(|name| remove(Slot::Property(name.clone()), name));
         Ok(arguments.chain(properties).collect())
     })

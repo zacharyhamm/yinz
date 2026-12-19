@@ -723,7 +723,10 @@ The theme picker handles theme settings.
 **Apply to session** changes every client until the session ends. **Save permanently** writes
 the managed configuration file. Settings that take effect at startup offer only the latter.
 Changes to a section stay in a draft until you choose **Review and apply draft…**.
-Closing the palette discards the draft.
+Closing the palette discards the draft. Going back to an earlier page keeps what you already
+put in the draft.
+Saving a section permanently without changing it saves the values that the editor showed, so
+a change that you tried in the session can be kept.
 Clients and the saved configuration can hold different values. If applying a change would
 replace a value that the editor did not show, a confirmation names the entry, the client or
 saved configuration, and its current value.

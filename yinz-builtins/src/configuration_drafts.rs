@@ -197,6 +197,8 @@ pub struct Draft {
     resets: BTreeSet<NodeId>,
     unset: bool,
     frozen: Option<Frozen>,
+    /// This draft before its first rebase. It tells the user's edits from newer values.
+    first: Option<Rc<Self>>,
 }
 
 impl Draft {
@@ -221,6 +223,7 @@ impl Draft {
             resets: BTreeSet::new(),
             unset: false,
             frozen: None,
+            first: None,
         })
     }
 
@@ -668,6 +671,7 @@ impl Draft {
             resets: BTreeSet::new(),
             unset: false,
             frozen: None,
+            first: None,
             ..self.clone()
         };
         draft.reset(id, true)?;

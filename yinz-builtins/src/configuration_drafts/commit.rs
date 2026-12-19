@@ -69,13 +69,13 @@ pub struct Replacement {
 }
 
 impl Draft {
-    /// Prepare the write. Try the narrow edit first. If the layers differ too much for it,
-    /// replace whole entries and report what that overwrites.
+    /// Prepare the write. A permanent commit of an unchanged section saves what the editor
+    /// showed, so values that only the session holds are kept.
     pub fn commit(&self, destination: Destination) -> Result<Pending> {
-        let edit = self.edit(destination.clone()).or_else(|error| {
-            self.scoped_edit(destination.clone(), true)
-                .map_err(|_| error)
-        })?;
+        let mut edit = self.smallest_edit(&destination)?;
+        if edit.is_none() && destination == Destination::Permanent && self.setting().is_none() {
+            edit = self.against_saved()?.smallest_edit(&destination)?;
+        }
         let edit = edit.unwrap_or_else(|| Edit {
             revision: self.snapshot.revision.clone(),
             destination,
@@ -97,17 +97,26 @@ impl Draft {
         self.compare_layers(edit, None).map(Pending::Ready)
     }
 
+    /// Try the narrow edit first. If the layers differ too much for it, replace whole entries.
+    /// [`Self::compare_layers`] then reports what that overwrites.
+    fn smallest_edit(&self, destination: &Destination) -> Result<Option<Edit>> {
+        self.edit(destination.clone()).or_else(|error| {
+            self.scoped_edit(destination.clone(), true)
+                .map_err(|_| error)
+        })
+    }
+
     /// List exactly the values that the edit changes and the user was not shown. Without a
     /// preview, every layer gets the patched values.
     fn compare_layers(&self, edit: Edit, result: Option<&ConfigurationSnapshot>) -> Result<Commit> {
         let project = |nodes: &[Node]| projected(nodes, &self.name);
         let shown = project(effective(&self.shown, &self.client))?;
-        let opening = diff_node(&self.opening.node());
-        let drafted = diff_node(&self.live.node());
+        let first = self.first.as_deref().unwrap_or(self);
         let mut comparison = Comparison {
             draft: self,
-            opening: &opening,
-            drafted: &drafted,
+            opened: diff_node(&first.opening.node()),
+            edited: diff_node(&first.live.node()),
+            drafted: diff_node(&self.live.node()),
             layer: Layer::Saved,
             replaces: vec![],
         };
@@ -195,8 +204,11 @@ impl<'a> Values<'a> {
 
 struct Comparison<'a> {
     draft: &'a Draft,
-    opening: &'a Node,
-    drafted: &'a Node,
+    /// The section before and after the user's own edits.
+    opened: Node,
+    edited: Node,
+    /// The section to write. After a reload it also holds newer values.
+    drafted: Node,
     layer: Layer,
     replaces: Vec<Replacement>,
 }
@@ -262,20 +274,40 @@ impl Comparison<'_> {
             .find(path)
             .zip(draft.live.find(path))
             .is_some_and(|(before, after)| before.id == after.id);
-        let (before, after) = (
-            entries_at(Some(self.opening), path),
-            entries_at(Some(self.drafted), path),
-        );
-        let ([before], [after], [observed]) = (&before[..], &after[..], &values.observed[..])
+        let [opened, edited, after] = [&self.opened, &self.edited, &self.drafted]
+            .map(|section| entries_at(Some(section), path));
+        let ([opened], [edited], [after], [observed]) =
+            (&opened[..], &edited[..], &after[..], &values.observed[..])
         else {
             return false;
         };
         same_entry
             && !draft.replaced_at(path)
-            && carried_matches(before, after, observed)
+            && carried_matches(&without_edits(opened, edited, after), after, observed)
             && same(path, &values.after, &[after])
             && same(path, &values.observed, &values.earlier)
     }
+}
+
+/// The entry to write, but with the opened value wherever it holds the user's version. Only
+/// values that the user edited then differ from the entry to write.
+fn without_edits(opened: &Node, edited: &Node, after: &Node) -> Node {
+    let mut node = after.clone();
+    if after.arguments == edited.arguments {
+        node.arguments.clone_from(&opened.arguments);
+    }
+    if after.children == edited.children {
+        node.children.clone_from(&opened.children);
+    }
+    for name in opened.properties.keys().chain(edited.properties.keys()) {
+        if after.properties.get(name) == edited.properties.get(name) {
+            match opened.properties.get(name) {
+                Some(value) => node.properties.insert(name.clone(), value.clone()),
+                None => node.properties.remove(name),
+            };
+        }
+    }
+    node
 }
 
 /// Whether the edit moves entries that the layer keeps, unless the editor showed their order.

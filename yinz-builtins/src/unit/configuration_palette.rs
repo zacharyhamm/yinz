@@ -164,6 +164,13 @@ impl Editor {
         }
     }
 
+    /// Press Esc until `view` is on screen again. A form keeps what was typed, so pass that
+    /// again to submit it.
+    fn back(&mut self, view: &Value) {
+        self.view = view.clone();
+        self.found.clear();
+    }
+
     fn search(&mut self, query: &str) -> Vec<String> {
         let source = self.view["source"].as_str().map(str::to_owned);
         assert!(source.is_some(), "{}", self.view);
@@ -983,11 +990,8 @@ fn unknown_entries_take_named_properties() {
 
 #[test]
 fn entries_with_many_fields_edit_one_at_a_time() {
-    let mut plugin = leaf("a");
-    plugin.properties = (0..FORM_FIELDS)
-        .map(|index| (format!("key{index:02}"), json!(index.to_string())))
-        .collect();
-    let mut editor = Editor::open(snapshot(section("plugins", vec![plugin])), "plugins");
+    let state = snapshot(section("plugins", vec![many_fields()]));
+    let mut editor = Editor::open(state, "plugins");
     editor.choose_all(&["entry:0", "edit"]);
     assert_eq!(editor.view["type"], "actions");
     assert_eq!(editor.search("").len(), FORM_FIELDS + 1);
@@ -999,6 +1003,233 @@ fn entries_with_many_fields_edit_one_at_a_time() {
     let node = editor.written().patches[0].node.clone().unwrap();
     assert_eq!(node.properties["key07"], "changed");
     assert_eq!(node.properties["key08"], "8");
+}
+
+fn many_fields() -> Node {
+    let mut plugin = leaf("a");
+    plugin.properties = (0..FORM_FIELDS)
+        .map(|index| (format!("key{index:02}"), json!(index.to_string())))
+        .collect();
+    plugin
+}
+
+#[test]
+fn going_back_to_the_field_list_keeps_earlier_fields() {
+    let state = snapshot(section("plugins", vec![many_fields()]));
+    let mut editor = Editor::open(state, "plugins");
+    editor.choose_all(&["entry:0", "edit"]);
+    let fields = editor.view.clone();
+    editor.choose("prop:key07");
+    let field = editor.view.clone();
+    editor.submit(json!({"prop:key07": "first"}));
+    // Correct the same field, then go back further and change another one.
+    editor.back(&field);
+    editor.submit(json!({"prop:key07": "better"}));
+    editor.back(&fields);
+    editor.choose("prop:key08");
+    editor.submit(json!({"prop:key08": "second"}));
+    editor.back(&fields);
+    editor.choose("prop:key07");
+    assert_eq!(editor.field("prop:key07")["initialValue"], "better");
+    editor.back(&fields);
+    editor.choose("name");
+    editor.submit(json!({"name": "b"}));
+    editor.choose("save");
+    editor.apply(SESSION);
+    let patches = &editor.written().patches;
+    let node = patches.iter().find_map(|patch| patch.node.clone()).unwrap();
+    let mut expected = many_fields();
+    expected.name = "b".into();
+    expected.properties.insert("key07".into(), json!("better"));
+    expected.properties.insert("key08".into(), json!("second"));
+    assert_eq!(node, expected);
+}
+
+#[test]
+fn a_new_entry_with_many_fields_is_added_once() {
+    for root in ["plugins", "context_menu"] {
+        let mut state = snapshot(section(root, vec![]));
+        state.templates.insert(root.into(), vec![many_fields()]);
+        let mut editor = Editor::open(state, root);
+        editor.choose_all(&["add", "template:0"]);
+        let fields = editor.view.clone();
+        editor.choose("prop:key07");
+        editor.submit(json!({"prop:key07": "first"}));
+        assert_eq!(editor.entries(), ["1\\. a"]);
+        editor.back(&fields);
+        editor.choose("prop:key08");
+        editor.submit(json!({"prop:key08": "second"}));
+        editor.choose("save");
+        editor.apply(SESSION);
+        let nodes = &editor.state.clients["1"][0].children;
+        assert_eq!(nodes.len(), 1, "{root}");
+        assert_eq!(nodes[0].properties["key07"], "first");
+        assert_eq!(nodes[0].properties["key08"], "second");
+    }
+}
+
+#[test]
+fn going_back_to_a_form_keeps_what_other_pages_kept() {
+    let mut entry = location("a", "one");
+    entry.arguments = vec![json!("x")];
+    let open = || {
+        let state = snapshot(section("plugins", vec![entry.clone()]));
+        let mut editor = Editor::open(state, "plugins");
+        editor.choose_all(&["entry:0", "edit"]);
+        editor
+    };
+    let add = |editor: &mut Editor, typed: Value, value: &str| {
+        editor.act("add-argument", typed);
+        editor.submit(json!({"name": "", "type": "Text", "value": value}));
+    };
+    let typed = json!({"name": "a", "arg:0": "y", "prop:location": "one"});
+    let mut editor = open();
+    let form = editor.view.clone();
+    add(&mut editor, typed.clone(), "extra");
+    editor.submit(json!({}));
+    // The first form does not show the added argument.
+    editor.back(&form);
+    editor.submit(typed.clone());
+    editor.back(&form);
+    let mut later = typed;
+    later["arg:0"] = json!("z");
+    add(&mut editor, later, "more");
+    assert_eq!(editor.field("arg:1")["initialValue"], "extra");
+    assert_eq!(editor.field("arg:2")["initialValue"], "more");
+    editor.submit(json!({"prop:location": "two"}));
+    editor.choose("save");
+    editor.apply(SESSION);
+    let node = editor.written().patches[0].node.clone().unwrap();
+    assert_eq!(node.arguments, ["z", "extra", "more"]);
+    assert_eq!(node.properties["location"], "two");
+
+    // Two pages changed the same value, or one removed an argument that the other changed.
+    let mut editor = open();
+    let form = editor.view.clone();
+    add(&mut editor, json!({}), "extra");
+    editor.submit(json!({"prop:location": "two"}));
+    editor.back(&form);
+    let error = editor
+        .try_submit(json!({"prop:location": "three"}))
+        .unwrap_err();
+    assert!(error.contains("Another page changed"), "{error}");
+    assert_eq!(editor.view, form);
+    let mut editor = open();
+    let form = editor.view.clone();
+    editor.choose_all(&["remove-value", "arg:0"]);
+    editor.submit(json!({}));
+    editor.back(&form);
+    editor.try_submit(json!({"arg:0": "y"})).unwrap_err();
+    editor.submit(json!({"arg:0": "x", "prop:location": "two"}));
+    editor.choose("save");
+    editor.apply(SESSION);
+    let node = editor.written().patches[0].node.clone().unwrap();
+    assert!(node.arguments.is_empty());
+    assert_eq!(node.properties["location"], "two");
+}
+
+#[test]
+fn an_approved_binding_change_cannot_undo_a_later_edit() {
+    let mut bind = binding(&["Ctrl a"], &["Quit"]);
+    bind.properties.insert("note".into(), json!("one"));
+    let state = snapshot(keymap(vec![bind]));
+    let mut editor = Editor::open(state, "keybinds:0:normal:0:bind:[\"Ctrl a\"]");
+    editor.choose("edit");
+    editor.submit(json!({"prop:note": "two"}));
+    let question = editor.view.clone();
+    editor.approve();
+    editor.choose("edit");
+    editor.submit(json!({"prop:note": "three"}));
+    editor.approve();
+    editor.back(&question);
+    let error = editor.try_submit(json!({})).unwrap_err();
+    assert!(error.contains("review the replacement again"), "{error}");
+}
+
+#[test]
+fn a_kept_chord_can_be_corrected_on_the_same_form() {
+    let state = snapshot(keymap(vec![binding(&["Ctrl a"], &["Quit"])]));
+    let mut editor = Editor::open(state, "keybinds:0:normal:0:bind:[\"Ctrl a\"]");
+    editor.choose("edit");
+    let form = editor.view.clone();
+    for chord in ["ctrl b", "ctrl b", "ctrl c"] {
+        editor.back(&form);
+        editor.submit(json!({"name": "bind", "arg:0": chord}));
+        editor.approve();
+    }
+    editor.choose("save");
+    editor.apply(SESSION);
+    let mode = &editor.state.clients["1"][0].children[0];
+    assert_eq!(mode.children, [binding(&["Ctrl c"], &["Quit"])]);
+}
+
+#[test]
+fn unchanged_sections_keep_the_session_values_when_saved() {
+    let plugins = |value: &str| section("plugins", vec![location("a", value)]);
+    let state = layers(plugins("tried"), plugins("tried"), plugins("one"));
+    let mut editor = Editor::open(state, "plugins:0:a");
+    editor.choose("save");
+    let form = editor.view.clone();
+    editor.apply(PERMANENT);
+    assert_eq!(
+        editor.view["description"],
+        escape_literal("plugins / a, saved configuration: location=one")
+    );
+    assert!(editor.writes.is_empty());
+    editor.approve();
+    assert_eq!(
+        editor.written().patches,
+        [set(&["plugins", "a"], Some(location("a", "tried")))]
+    );
+    // The file now holds the shown values, so there is nothing left to write.
+    editor.writes.clear();
+    let mut editor = Editor::open(editor.state, "plugins:0:a");
+    editor.choose("save");
+    editor.apply(PERMANENT);
+    assert!(editor.written().patches.is_empty());
+
+    // The session already has the shown values.
+    let state = layers(plugins("tried"), plugins("tried"), plugins("one"));
+    let mut editor = Editor::open(state, "plugins:0:a");
+    editor.choose("save");
+    assert_eq!(editor.view["fields"], form["fields"]);
+    editor.apply(SESSION);
+    assert!(editor.written().patches.is_empty());
+}
+
+#[test]
+fn a_reload_names_the_values_that_unedited_fields_replace() {
+    let plugins = |cwd: &str| {
+        let mut entry = location("a", "one");
+        entry.properties.insert("cwd".into(), json!(cwd));
+        section("plugins", vec![entry])
+    };
+    for destination in [SESSION, PERMANENT] {
+        let state = layers(plugins("/session"), plugins("/saved"), plugins("/saved"));
+        let mut editor = Editor::open(state, "plugins:0:a");
+        editor.choose("edit");
+        editor.submit(json!({"prop:location": "mine"}));
+        editor.choose("save");
+        editor.state = layers(plugins("/saved"), plugins("/saved"), plugins("/saved"));
+        editor.state.revision = "fresh".into();
+        let values = json!({"destination": destination});
+        editor.act("reload", values.clone());
+        editor.approve();
+        editor.submit(values);
+        let mut owners = vec!["client 1", "client 2"];
+        if destination == PERMANENT {
+            owners.insert(0, "saved configuration");
+        }
+        let lines = owners.iter();
+        let lines: Vec<_> = lines
+            .map(|owner| format!("plugins / a, {owner}: cwd=/saved location=one"))
+            .collect();
+        assert_eq!(
+            editor.view["description"],
+            escape_literal(&lines.join("\n"))
+        );
+        assert!(editor.writes.is_empty());
+    }
 }
 
 #[test]

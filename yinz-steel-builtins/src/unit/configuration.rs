@@ -953,6 +953,53 @@ fn configuration_default_edits_and_resets_list_nothing() {
 }
 
 #[test]
+fn configuration_unchanged_sections_save_only_what_the_session_changed() {
+    let mut host = Host::new(TABS, "");
+    // A section that the session never changed has nothing to save.
+    for section in editor::SECTIONS.iter().filter(|name| **name != "themes") {
+        let commit = host.commit(&host.draft(section), Destination::Permanent);
+        assert_eq!(replaced(&commit), [], "{section}");
+        assert!(commit.into_edit().patches.is_empty(), "{section}");
+    }
+    append_tab(&mut host, Destination::Session, "yinz:strider", "Files");
+    let mut draft = host.draft("plugins");
+    let alias = draft.entry(child(&draft, "filepicker")).unwrap();
+    let cwd = alias.children()[0].id();
+    draft.set_argument(cwd, 0, Scalar::Text, "/tried").unwrap();
+    let edit = host.commit(&draft, Destination::Session).into_edit();
+    host.write(&edit);
+    let cwd = |nodes: &[Node]| {
+        let path = ["plugins", "filepicker", "cwd"].map(str::to_owned);
+        editor::find_node(nodes, &path).unwrap().arguments.clone()
+    };
+    assert_ne!(cwd(&host.inspect().saved), ["/tried"]);
+    for (section, entry) in [
+        ("plugins", "plugins/filepicker/cwd"),
+        ("overlay_tab_plugins", "overlay_tab_plugins/yinz:strider"),
+    ] {
+        let commit = host.commit(&host.draft(section), Destination::Permanent);
+        let found = replaced(&commit);
+        assert!(
+            found.contains(&(entry.to_owned(), Layer::Saved)),
+            "{found:?}"
+        );
+        assert!(found.iter().all(|(_, layer)| *layer == Layer::Saved));
+        host.write(&commit.into_edit());
+        let commit = host.commit(&host.draft(section), Destination::Permanent);
+        assert!(commit.into_edit().patches.is_empty(), "{section}");
+    }
+    assert!(host.overrides.is_empty(), "{:?}", host.overrides);
+    let state = host.inspect();
+    assert_eq!(cwd(&state.saved), ["/tried"]);
+    let expected = labels(&[
+        ("yinz:configuration", "Settings"),
+        ("yinz:strider", "Files"),
+    ]);
+    assert_eq!(tabs(&host.saved()), expected);
+    assert_eq!(tabs(&host.client("2")), expected);
+}
+
+#[test]
 fn configuration_resets_tell_managed_values_from_the_users_file() {
     let frames = |value| Edit {
         revision: String::new(),

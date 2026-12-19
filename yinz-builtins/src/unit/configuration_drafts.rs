@@ -1247,7 +1247,7 @@ fn commits_list_nothing_for_values_that_stay_or_were_shown() {
         add(&mut draft, &[], location("a", "new"));
         assert_eq!(listed(&draft, destination.clone()), [""; 0]);
         // An unchanged draft still gives an edit to send.
-        let draft = open_draft(&layers(plugins("1"), plugins("2"), plugins("3")), "plugins");
+        let draft = open_draft(&layers(plugins("1"), plugins("2"), plugins("1")), "plugins");
         let commit = committed(&draft, destination);
         assert_eq!(commit.replaces(), []);
         assert!(commit.into_edit().patches.is_empty());
@@ -1614,4 +1614,228 @@ fn rebased_bindings_leave_the_other_chords_of_a_fresh_group_alone() {
     let rebased = draft.rebase(fresh).unwrap();
     let mode = rebased.root().unwrap().children()[0].node();
     assert_eq!(mode.children, [binding(&["Ctrl b"], &["Quit"])]);
+}
+
+fn alias(location: &str, cwd: &str) -> Node {
+    let properties = [("location", location), ("cwd", cwd)];
+    let entry = Node {
+        properties: properties
+            .map(|(name, value)| (name.to_owned(), json!(value)))
+            .into(),
+        ..leaf("a")
+    };
+    section("plugins", vec![entry])
+}
+
+#[test]
+fn a_reload_lists_every_layer_that_an_unedited_field_replaces() {
+    let state = layers(
+        alias("one", "/session"),
+        alias("one", "/saved"),
+        alias("one", "/saved"),
+    );
+    let mut draft = open_draft(&state, "plugins");
+    let id = at(&draft, &[0]);
+    draft
+        .set_property(id, "location", Scalar::Text, "mine")
+        .unwrap();
+    let other = "plugins/a @ 2 = [\"\\\"/saved\\\"+\\\"one\\\"\"]";
+    let saved = other.replace("@ 2", "@ saved");
+    let own = other.replace("@ 2", "@ 1");
+    assert_eq!(listed(&draft, Destination::Session), [other]);
+    assert_eq!(listed(&draft, Destination::Permanent), [&saved, other]);
+    // Client 1 loses its override before the draft is submitted.
+    let fresh = Rc::new(refreshed(alias("one", "/saved")));
+    let once = draft.rebase(fresh.clone()).unwrap();
+    let twice = once.rebase(fresh).unwrap();
+    for draft in [once, twice] {
+        assert_eq!(listed(&draft, Destination::Session), [&own, other]);
+        assert_eq!(
+            listed(&draft, Destination::Permanent),
+            [&saved, &own, other]
+        );
+    }
+}
+
+/// Try each combination of two values for both fields in every layer, before and after a
+/// reload. The user edits only `location`.
+#[test]
+fn reloaded_field_edits_list_exactly_the_layers_they_replace() {
+    let values = ["x", "y"];
+    let all: Vec<_> = values
+        .iter()
+        .flat_map(|location| values.map(|cwd| (*location, cwd)))
+        .collect();
+    let opened = ("x", "x");
+    let after = ("y", "x");
+    let state_of = |layers_of: [(&str, &str); 3]| {
+        let [first, second, saved] = layers_of.map(|(location, cwd)| alias(location, cwd));
+        layers(first, second, saved)
+    };
+    let mut lists = 0;
+    for (&second, &saved) in all.iter().flat_map(|a| all.iter().map(move |b| (a, b))) {
+        let mut draft = open_draft(&state_of([opened, second, saved]), "plugins");
+        let id = at(&draft, &[0]);
+        draft
+            .set_property(id, "location", Scalar::Text, after.0)
+            .unwrap();
+        for (&new_first, &new_second) in all.iter().flat_map(|a| all.iter().map(move |b| (a, b))) {
+            for &new_saved in &all {
+                let mut fresh = state_of([new_first, new_second, new_saved]);
+                fresh.revision = "fresh".into();
+                let rebased = draft.rebase(Rc::new(fresh)).unwrap();
+                for destination in BOTH {
+                    let permanent = destination == Destination::Permanent;
+                    let commit = committed(&rebased, destination);
+                    let written = !commit.clone().into_edit().patches.is_empty();
+                    let case = (second, saved, new_first, new_second, new_saved, permanent);
+                    if !written {
+                        assert_eq!(new_first, after, "{case:?}");
+                        assert!(!permanent || new_saved == after, "{case:?}");
+                    }
+                    let layers = [
+                        (Layer::Saved, saved, new_saved),
+                        (Layer::Client("1".into()), opened, new_first),
+                        (Layer::Client("2".into()), second, new_second),
+                    ];
+                    let expected: Vec<_> = layers
+                        .into_iter()
+                        .filter(|(layer, ..)| written && (permanent || *layer != Layer::Saved))
+                        .filter(|(_, earlier, observed)| {
+                            let edited_only = observed == earlier && observed.1 == after.1;
+                            *observed != after && *observed != opened && !edited_only
+                        })
+                        .map(|(layer, ..)| layer)
+                        .collect();
+                    let replaces = commit.replaces().iter();
+                    let found: Vec<_> = replaces.map(|value| value.layer.clone()).collect();
+                    assert_eq!(found, expected, "{case:?}");
+                    lists += usize::from(!found.is_empty());
+                }
+            }
+        }
+    }
+    assert!(lists > 0);
+}
+
+#[test]
+fn newer_fields_of_other_entries_do_not_count_as_edits() {
+    let state = layers(
+        tabs(&[("a", "1"), ("b", "1")]),
+        tabs(&[("a", "1"), ("b", "5")]),
+        tabs(&[("a", "1"), ("b", "1")]),
+    );
+    let mut draft = open_draft(&state, "overlay_tab_plugins");
+    let id = at(&draft, &[0]);
+    draft
+        .set_property(id, "location", Scalar::Text, "mine")
+        .unwrap();
+    // Client 1 changes `b`, and the draft writes the whole section.
+    let mut fresh = state;
+    fresh.revision = "fresh".into();
+    fresh
+        .clients
+        .insert("1".into(), vec![tabs(&[("a", "1"), ("b", "2")])]);
+    let rebased = draft.rebase(Rc::new(fresh)).unwrap();
+    assert!(listed(&rebased, Destination::Permanent)
+        .contains(&"overlay_tab_plugins/b @ 2 = [\"\\\"5\\\"\"]".to_owned()));
+}
+
+#[test]
+fn unchanged_sections_save_what_the_editor_showed() {
+    let plugins = |entries: &[(&str, &str)]| {
+        let entries = entries.iter().map(|(name, value)| location(name, value));
+        section("plugins", entries.collect())
+    };
+    let shown = plugins(&[("a", "tried"), ("b", "1"), ("c", "new")]);
+    let mut state = layers(
+        shown.clone(),
+        shown.clone(),
+        plugins(&[("a", "1"), ("b", "1"), ("d", "gone")]),
+    );
+    state
+        .overrides
+        .push(patch(&["plugins", "a"], location("a", "tried")));
+    let draft = open_draft(&state, "plugins");
+    assert_eq!(draft.edit(Destination::Permanent).unwrap(), None);
+    let commit = committed(&draft, Destination::Session);
+    assert!(commit.into_edit().patches.is_empty());
+    let commit = committed(&draft, Destination::Permanent);
+    let removed = Patch {
+        node: None,
+        ..patch(&["plugins", "d"], leaf("d"))
+    };
+    assert_eq!(
+        commit.clone().into_edit().patches,
+        [
+            removed,
+            patch(&["plugins", "a"], location("a", "tried")),
+            patch(&["plugins", "c"], location("c", "new")),
+        ]
+    );
+    assert_eq!(
+        listed(&draft, Destination::Permanent),
+        [
+            "plugins/d @ saved = [\"\\\"gone\\\"\"]",
+            "plugins/a @ saved = [\"\\\"1\\\"\"]",
+            "plugins/c @ saved = []",
+        ]
+    );
+    let after = written(&state, &commit.into_edit());
+    assert_eq!(after.saved, [shown]);
+
+    // A value that another client applied meanwhile is not saved unseen.
+    let mut fresh = state.clone();
+    fresh.revision = "fresh".into();
+    for nodes in fresh.clients.values_mut() {
+        nodes[0].children[1] = location("b", "theirs");
+        nodes[0].children[0] = location("a", "theirs");
+    }
+    let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    let commit = committed(&rebased, Destination::Session);
+    assert!(commit.into_edit().patches.is_empty());
+    let edit = committed(&rebased, Destination::Permanent).into_edit();
+    let after = written(&fresh, &edit);
+    assert_eq!(
+        after.saved[0].children[..2],
+        state.clients["1"][0].children[..2]
+    );
+    let found = listed(&rebased, Destination::Permanent);
+    for layer in ["1", "2"] {
+        let line = format!("plugins/a @ {layer} = [\"\\\"theirs\\\"\"]");
+        assert!(found.contains(&line), "{found:?}");
+    }
+}
+
+#[test]
+fn unchanged_sections_save_their_order_and_their_absence() {
+    let shown = tabs(&[("b", "1"), ("a", "1")]);
+    let mut state = layers(
+        shown.clone(),
+        shown.clone(),
+        tabs(&[("a", "1"), ("b", "1")]),
+    );
+    let draft = open_draft(&state, "overlay_tab_plugins");
+    let commit = committed(&draft, Destination::Permanent);
+    assert_eq!(commit.replaces().len(), 1);
+    assert!(commit.replaces()[0].section);
+    assert_eq!(
+        commit.into_edit().patches,
+        [patch(&["overlay_tab_plugins"], shown)]
+    );
+    // The session removed the section.
+    for nodes in state.clients.values_mut() {
+        nodes.clear();
+    }
+    let draft = open_draft(&state, "overlay_tab_plugins");
+    let commit = committed(&draft, Destination::Permanent);
+    assert!(!commit.replaces().is_empty());
+    let edit = commit.into_edit();
+    assert_eq!(edit.patches.len(), 1);
+    assert_eq!(edit.patches[0].node, None);
+    // No layer has it.
+    state.saved.clear();
+    let draft = open_draft(&state, "overlay_tab_plugins");
+    let commit = committed(&draft, Destination::Permanent);
+    assert!(commit.into_edit().patches.is_empty());
 }
