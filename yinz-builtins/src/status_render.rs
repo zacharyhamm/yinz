@@ -21,7 +21,7 @@ use crate::{
         action_keys, mode_bindings, new_pane, own_key, render_hints_with_columns, switch_mode,
     },
     bar_tips::{classic_keys, paint_ansi, render_tip},
-    common_ui::{color_sgr_params, group_keys, ColorTarget},
+    common_ui::{fill_line, group_keys},
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -343,12 +343,7 @@ impl Bar<'_> {
     }
 
     fn fill(&self, line: Line) -> String {
-        let sgr = color_sgr_params(self.colors().background, ColorTarget::Background);
-        format!(
-            "{}\x1b[{}m\x1b[0K",
-            line.ansi,
-            sgr.iter().map(u8::to_string).collect::<Vec<_>>().join(";")
-        )
+        format!("{}{}", line.ansi, fill_line(self.colors().background))
     }
 
     fn padding(&self, count: usize, dimmed: bool) -> Line {

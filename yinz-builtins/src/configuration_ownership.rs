@@ -663,9 +663,9 @@ pub(crate) fn choices(family: Family, bindings: &Bindings) -> Vec<Choice> {
     choices
 }
 
-const ENTITY: &str = "configuration_ownership";
+pub(crate) const ENTITY: &str = "configuration_ownership";
 
-fn entity() -> EntityDef {
+pub(crate) fn entity() -> EntityDef {
     EntityDef::new(ENTITY, 1)
         .attr(AttrDef::text("kind").required())
         .attr(AttrDef::text("host_id").indexed().required())

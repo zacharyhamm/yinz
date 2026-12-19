@@ -16,10 +16,12 @@ pub mod status_render;
 pub mod strider;
 pub mod web_actions;
 
+pub mod configuration;
 pub mod configuration_drafts;
 pub mod configuration_ownership;
 pub mod configuration_presets;
 pub mod configuration_rebind;
+mod configuration_render;
 pub mod opencode;
 pub mod project_wizard;
 pub mod quit_confirmation;
@@ -74,7 +76,11 @@ pub const BUILTINS: &[Builtin] = &[
         destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
-    Builtin::steel("configuration", PanePolicy::Always),
+    Builtin {
+        tag: "configuration",
+        destination: Destination::Sdk,
+        pane: PanePolicy::Always,
+    },
     Builtin {
         tag: "file-finder",
         destination: Destination::Sdk,

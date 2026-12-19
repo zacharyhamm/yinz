@@ -68,6 +68,15 @@ pub fn color_sgr_params(color: PaletteColor, target: ColorTarget) -> Vec<u8> {
     }
 }
 
+/// Fill the rest of the line with a background color.
+pub(crate) fn fill_line(background: PaletteColor) -> String {
+    let sgr: Vec<_> = color_sgr_params(background, ColorTarget::Background)
+        .iter()
+        .map(u8::to_string)
+        .collect();
+    format!("\x1b[{}m\x1b[0K", sgr.join(";"))
+}
+
 /// Fit a display-ready single line using the SDK's ellipsis truncation.
 /// Returns an unstyled widget and its measured columns. Zero columns yield
 /// empty widget content.

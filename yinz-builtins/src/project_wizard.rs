@@ -78,7 +78,7 @@ pub enum Action {
 
 /// Run on the same local host as the project registry. Route events through
 /// `update` and call `unload` when the embedding plugin unloads.
-pub struct Wizard(Rc<RefCell<State>>);
+pub struct Wizard(pub(crate) Rc<RefCell<State>>);
 
 impl Wizard {
     pub fn start(host: &mut Host<'_>) -> Result<Self> {
@@ -210,6 +210,12 @@ impl Wizard {
         state.present(result, host);
     }
 
+    #[cfg(test)]
+    pub(crate) fn next_request(&self) -> String {
+        let state = self.0.borrow();
+        format!("project-wizard:{}:{}", state.wizard_id, state.request + 1)
+    }
+
     pub fn unload(&self, host: &mut Host<'_>) {
         self.0.borrow_mut().dismiss(host).non_fatal();
     }
@@ -237,7 +243,7 @@ enum AgentOperation {
 }
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     initial_cwd: Option<String>,
     wizard_id: u64,
     request: u64,
@@ -731,7 +737,7 @@ const PROBE: &str = r#"CDPATH= cd -P -- "$1" && pwd -P && {
 stat -c '%d %i' . 2>/dev/null || stat -f '%d %i' .
 }"#;
 
-fn probe(path: String) -> Command {
+pub(crate) fn probe(path: String) -> Command {
     Command::RunCommand(
         vec![
             "/bin/sh".into(),
@@ -977,7 +983,7 @@ fn registry_revisions(rows: &DataRows) -> Result<Vec<(DataRowId, DataRevision)>>
         .collect()
 }
 
-fn pre_dispatch(error: &Error, command: &str) -> bool {
+pub(crate) fn pre_dispatch(error: &Error, command: &str) -> bool {
     // Permission errors from the SDK command dispatcher identify the rejected command.
     matches!(error, Error::Local(_) | Error::GrantExhausted)
         || matches!(error, Error::Host(message) if message.starts_with(&format!("'{command}' requires '")))

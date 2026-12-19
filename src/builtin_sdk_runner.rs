@@ -31,6 +31,9 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("agent-policy", || {
         yinz_plugin_sdk::run(yinz_builtins::agent_policy::AgentPolicy)
     }),
+    ("configuration", || {
+        yinz_plugin_sdk::run(yinz_builtins::configuration::Configuration::default())
+    }),
     ("file-finder", || {
         yinz_plugin_sdk::run(yinz_builtins::file_finder::FileFinder::default())
     }),
