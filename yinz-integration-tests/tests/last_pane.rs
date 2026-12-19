@@ -345,8 +345,9 @@ fn a_guarded_session_replaces_its_last_tab_and_asks_before_quitting() {
         |s| {
             !s.contains("Quit Yinz?")
                 && s.contains("fresh shell$ ")
-                // The replacement is a later tab than the one that closed.
-                && s.contains("Tab #2")
+                // The replacement holds a later pane than the one that closed. Its name
+                // changes from "Tab #2" to the shell's command once that is discovered.
+                && s.project_bar_line().is_some_and(|line| line.contains(" [1] "))
                 && s.status_bar_appears()
         },
     );
