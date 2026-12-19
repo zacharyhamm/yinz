@@ -127,6 +127,48 @@ fn pane_tabs_metadata_roundtrip_omits_terminal_backed_wrappers() {
 }
 
 #[test]
+fn require_cwd_is_absent_from_saved_session_layouts() {
+    let command = RunCommand {
+        command: "/bin/zsh".into(),
+        cwd: Some("/project".into()),
+        require_cwd: true,
+        ..Default::default()
+    };
+    let pane = || {
+        PaneLayoutMetadata::new(
+            PaneId::Terminal(TerminalId::new(1)),
+            PaneGeom {
+                rows: Dimension::fixed(24),
+                cols: Dimension::fixed(80),
+                ..Default::default()
+            },
+            false,
+            Some(Run::Command(command.clone())),
+            None,
+            true,
+            None,
+            vec![],
+            None,
+            None,
+        )
+    };
+    let mut metadata = SessionLayoutMetadata::default();
+    metadata.add_tab("tab".into(), true, false, false, vec![pane()], vec![pane()]);
+    let manifest = GlobalLayoutManifest::from(metadata);
+    let expected = Some(Run::Command(RunCommand {
+        require_cwd: false,
+        ..command.clone()
+    }));
+    let tab = &manifest.tabs[0].1;
+    assert_eq!(tab.tiled_panes[0].run, expected);
+    assert_eq!(tab.floating_panes[0].run, expected);
+    let (source, _) =
+        yinz_session::session_serialization::serialize_session_layout(manifest).unwrap();
+    assert!(source.contains("/bin/zsh"), "{source}");
+    assert!(!source.contains("require_cwd"), "{source}");
+}
+
+#[test]
 fn client_timezone_metadata_is_transient_and_survives_pty_enrichment() {
     let mut metadata = SessionLayoutMetadata::default();
     let first = yinz_types::internal_ids::ClientId::new(1);

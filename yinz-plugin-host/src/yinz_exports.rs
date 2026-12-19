@@ -57,6 +57,9 @@ mod layout_cwd_tests;
 mod layouts;
 #[path = "multipanes.rs"]
 mod multipanes;
+#[cfg(test)]
+#[path = "unit/open_terminal_near_plugin.rs"]
+mod open_terminal_near_plugin_tests;
 #[path = "palette_agents.rs"]
 pub(crate) mod palette_agents;
 mod pane_control;

@@ -1,5 +1,10 @@
 use super::*;
-use std::{collections::BTreeMap, fs, os::unix::fs::symlink, process};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::{symlink, MetadataExt},
+    process,
+};
 use yinz_plugin_sdk::{
     json, protocol,
     testing::{parent, Harness},
@@ -139,8 +144,18 @@ fn submit(test: &mut Test, path: &str) -> BTreeMap<String, String> {
 }
 
 fn checked(context: BTreeMap<String, String>, root: &str) -> Event {
-    Event::RunCommandResult(Some(0), format!("{root}\n").into_bytes(), vec![], context)
+    Event::RunCommandResult(
+        Some(0),
+        format!("{root}\n{} {}\n", PARENT.device, PARENT.inode).into_bytes(),
+        vec![],
+        context,
+    )
 }
+
+const PARENT: DirectoryIdentity = DirectoryIdentity {
+    device: 66306,
+    inode: 12345,
+};
 
 fn release_probe(test: &mut Test) {
     unit(
@@ -556,7 +571,9 @@ fn real_probe_resolves_spaces_unicode_symlinks_and_literal_dash() {
     fs::create_dir(root.join("-")).unwrap();
     fs::write(root.join("file"), "file").unwrap();
     symlink(&real, root.join("link")).unwrap();
+    fs::create_dir(root.join("two\nlines")).unwrap();
     for (path, expected) in [
+        (root.join("two\nlines"), Some(root.join("two\nlines"))),
         (root.join("link"), Some(real.clone())),
         (root.join("-"), Some(root.join("-"))),
         (real.clone(), Some(real)),
@@ -587,17 +604,33 @@ fn real_probe_resolves_spaces_unicode_symlinks_and_literal_dash() {
             stderr: output.stderr,
             context: Default::default(),
         };
-        assert_eq!(probe_root(&result).ok().map(Path::new), expected.as_deref());
+        let expected = expected.map(|path| {
+            let metadata = fs::metadata(&path).unwrap();
+            let identity = DirectoryIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            };
+            (path.to_str().unwrap().to_owned(), identity)
+        });
+        let found = probe_root(&result).ok();
+        assert_eq!(found.map(|(root, id)| (root.to_owned(), id)), expected);
         release_probe(&mut test);
         deliver(&mut test, Event::BeforeClose);
     }
     for malformed in [
-        b"relative\n".as_slice(),
-        b"/truncated\n[truncated]",
-        b"/a/../b\n",
-        b"/bad\xff\n",
-        b"/a\0\n",
-        b"\n",
+        b"relative\n1 2\n".as_slice(),
+        b"/truncated\n1 2\n[truncated]",
+        b"/a/../b\n1 2\n",
+        b"/bad\xff\n1 2\n",
+        b"/a\0\n1 2\n",
+        b"\n1 2\n",
+        b"/a\n",
+        b"/a\n1\n",
+        b"/a\n1 2 3\n",
+        b"/a\n-1 2\n",
+        b"/a\n+1 2\n",
+        b"/a\n1 \n",
+        b"/a\n1 18446744073709551616\n",
     ] {
         let result = CommandResult {
             exit_code: Some(0),
@@ -1027,6 +1060,7 @@ fn create_requires_a_matching_success_and_preserves_retained_directory_diagnosti
             AgentRequest::CreateProject {
                 name: "New".into(),
                 destination: "/parent/folder ".into(),
+                parent: Some(PARENT),
             },
         );
         release_probe(&mut test);
@@ -1206,4 +1240,197 @@ fn ambiguous_results_block_repeated_launches_and_keep_finish_available() {
         act(&mut test, Action::Finish);
         assert_eq!(view(&test).phase, Phase::Closed);
     }
+}
+
+#[test]
+fn confirmed_terminal_failure_keeps_every_launch_action_available() {
+    let open = || Command::OpenTerminalNearPlugin(FileToOpen::new("/host/real"));
+    let mut test = enter_launch();
+    let reason =
+        "command failed to start: the working directory is missing or is not a directory: /real";
+    // A retry can fail again, and it can fail for another reason.
+    for reason in [reason, reason, "command failed to start: exec format error"] {
+        deny(&mut test, open(), reason);
+        act(&mut test, Action::OpenTerminal);
+        let current = view(&test);
+        assert_eq!(current.phase, Phase::LaunchChoice);
+        assert_eq!(
+            current.status,
+            format!("Could not open a terminal: {reason}")
+        );
+        assert_eq!(current.project.unwrap().name, "project");
+    }
+    let id = launch_agent(&mut test);
+    deliver(
+        &mut test,
+        response(&id, failed_launch("agent process failed to start", false)),
+    );
+    assert_eq!(view(&test).phase, Phase::LaunchChoice);
+    assert!(view(&test).status.contains("agent process failed to start"));
+    shell(&mut test, Some(8));
+    close_and_focus(&mut test, 8);
+    act(&mut test, Action::OpenTerminal);
+    assert_eq!(view(&test).phase, Phase::Closed);
+}
+
+#[test]
+fn unreadable_terminal_reply_is_unconfirmed() {
+    let mut test = enter_launch();
+    test.expect_raw(
+        protocol::encode_command(Command::OpenTerminalNearPlugin(FileToOpen::new(
+            "/host/real",
+        )))
+        .unwrap(),
+        Ok(json!({"Terminal": "eight"})),
+    );
+    act(&mut test, Action::OpenTerminal);
+    assert_eq!(view(&test).phase, Phase::LaunchUnconfirmed);
+    act(&mut test, Action::OpenTerminal);
+    test.verify().unwrap();
+}
+
+#[test]
+fn switching_mode_clears_only_the_validation_message_of_that_mode() {
+    let other = |mode| match mode {
+        Mode::Existing => Mode::Create,
+        Mode::Create => Mode::Existing,
+    };
+    for mode in [Mode::Existing, Mode::Create] {
+        for failure in ["missing folder", "folder check", "picker"] {
+            let mut test = setup("/start");
+            act(&mut test, Action::Select(mode));
+            let directory = if failure == "missing folder" {
+                " "
+            } else {
+                "src"
+            };
+            edit(&mut test, directory, "folder", "Name");
+            match failure {
+                "missing folder" => act(&mut test, Action::Submit),
+                "picker" => {
+                    let id = picker(&mut test, "/start/src", 1);
+                    release_picker(&mut test);
+                    deliver(
+                        &mut test,
+                        Event::PickResult(PickResult {
+                            request_id: id,
+                            result: Err("no picker".into()),
+                        }),
+                    );
+                },
+                _ => {
+                    let context = submit(&mut test, "/start/src");
+                    release_probe(&mut test);
+                    deliver(
+                        &mut test,
+                        Event::RunCommandResult(Some(1), vec![], vec![], context),
+                    );
+                },
+            }
+            let status = view(&test).status;
+            assert!(!status.is_empty());
+            act(&mut test, Action::Select(mode));
+            assert_eq!(view(&test).status, status, "reselecting keeps the message");
+            act(&mut test, Action::Select(other(mode)));
+            assert_eq!(view(&test).status, "", "{failure}");
+            act(&mut test, Action::Select(mode));
+            assert_eq!(view(&test).status, "");
+            assert_eq!(view(&test).draft, draft(directory, "folder", "Name"));
+        }
+    }
+
+    let mut test = setup("/start");
+    act(&mut test, Action::Select(Mode::Create));
+    edit(&mut test, "parent", "a/b", "");
+    act(&mut test, Action::Submit);
+    assert!(view(&test).status.contains("single path component"));
+    act(&mut test, Action::Select(Mode::Existing));
+    assert_eq!(view(&test).status, "");
+
+    edit(&mut test, "src", "", "old");
+    let context = submit(&mut test, "/start/src");
+    define(&mut test);
+    fetch(
+        &mut test,
+        "old",
+        "/real",
+        rows(&[("old", "/elsewhere", 9, 2)]),
+    );
+    release_probe(&mut test);
+    deliver(&mut test, checked(context, "/real"));
+    assert!(view(&test).status.contains("already registered"));
+    act(&mut test, Action::Select(Mode::Create));
+    assert_eq!(view(&test).status, "");
+    assert_eq!(view(&test).draft, draft("parent", "a/b", ""));
+}
+
+fn create(test: &mut Test) -> String {
+    act(test, Action::Select(Mode::Create));
+    edit(test, "parent", "folder", "New");
+    let context = submit(test, "/start/parent");
+    assert!(!view(test).creating);
+    assert!(!view(test).status.contains("Skip"));
+    subscribe_agent(test);
+    define(test);
+    let id = agent(
+        test,
+        AgentRequest::CreateProject {
+            name: "New".into(),
+            destination: "/parent/folder".into(),
+            parent: Some(PARENT),
+        },
+    );
+    release_probe(test);
+    deliver(test, checked(context, "/parent"));
+    id
+}
+
+#[test]
+fn reported_or_unconfirmed_creation_survives_a_mode_switch() {
+    for reply in [
+        json!({"outcome":"failed", "message":"Git failed; kept /parent/folder"}),
+        json!({"outcome":"timed_out"}),
+        json!({"outcome":"ok", "project": null}),
+        json!({"outcome":"ok", "project":{"name":"Other","root":"/parent/folder"}}),
+    ] {
+        let mut test = setup("/start");
+        let id = create(&mut test);
+        deliver(&mut test, response(&id, reply));
+        let status = view(&test).status;
+        assert!(!status.is_empty());
+        act(&mut test, Action::Select(Mode::Existing));
+        assert_eq!(view(&test).status, status);
+        // A later message about this mode's draft is an ordinary validation message again.
+        edit(&mut test, " ", "", "");
+        act(&mut test, Action::Submit);
+        act(&mut test, Action::Select(Mode::Create));
+        assert_eq!(view(&test).status, "");
+    }
+}
+
+#[test]
+fn pending_creation_says_where_a_late_result_appears() {
+    let mut test = setup("/start");
+    let id = create(&mut test);
+    let current = view(&test);
+    assert!(current.creating);
+    assert_eq!(current.phase, Phase::Pending);
+    for expected in [
+        "may still finish after Skip",
+        "/parent/folder",
+        "yinz action project-list",
+    ] {
+        assert!(current.status.contains(expected), "{}", current.status);
+    }
+    unit(&mut test, Command::CloseSelf);
+    act(&mut test, Action::Skip);
+    assert_eq!(view(&test).phase, Phase::Closed);
+    assert!(!view(&test).creating);
+    let ok = json!({"outcome":"ok", "project":{"name":"New","root":"/parent/folder"}});
+    deliver(&mut test, response(&id, ok));
+    assert!(view(&test).project.is_none());
+
+    let mut test = enter_launch();
+    launch_agent(&mut test);
+    assert!(!view(&test).creating);
 }

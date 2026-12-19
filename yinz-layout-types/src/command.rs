@@ -98,6 +98,10 @@ pub struct RunCommand {
     /// instead would name a path that need not even exist there.
     #[serde(default)]
     pub remote_default_shell: bool,
+    /// Fail the launch when `cwd` is not an available directory, instead of starting in the
+    /// directory inherited from the session. Applies to one launch; saved layouts drop it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_cwd: bool,
 }
 
 impl std::fmt::Debug for RunCommand {
@@ -200,6 +204,7 @@ impl From<RunCommandAction> for RunCommand {
             use_terminal_title: action.use_terminal_title,
             target: action.target,
             remote_default_shell: action.remote_default_shell,
+            require_cwd: false,
         }
     }
 }

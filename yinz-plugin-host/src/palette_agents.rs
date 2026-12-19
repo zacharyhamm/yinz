@@ -307,7 +307,8 @@ pub(crate) fn execute(
                     .to_owned(),
             };
             still_wanted(request)?;
-            let (name, root) = agent_control::create_project(&name, &destination, senders, data)?;
+            let (name, root) =
+                agent_control::create_project(&name, &destination, None, senders, data)?;
             let mut entries: Vec<_> = yinz_agent_runtime::launch::offered()
                 .into_iter()
                 .map(|kind| {

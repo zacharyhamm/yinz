@@ -25789,6 +25789,9 @@
         "remote_default_shell": {
           "type": "boolean"
         },
+        "require_cwd": {
+          "type": "boolean"
+        },
         "resume_agent": {
           "additionalProperties": false,
           "properties": {

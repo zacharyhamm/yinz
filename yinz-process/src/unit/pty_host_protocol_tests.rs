@@ -21,6 +21,7 @@ fn sample_run_command() -> RunCommand {
         use_terminal_title: true,
         target: Default::default(),
         remote_default_shell: false,
+        require_cwd: false,
     }
 }
 
@@ -263,6 +264,7 @@ fn run_commands(tc: &hegel::TestCase) -> RunCommand {
         use_terminal_title: tc.draw(generators::booleans()),
         target: Default::default(),
         remote_default_shell: false,
+        require_cwd: false,
     }
 }
 
@@ -748,6 +750,7 @@ fn a_full_ring_fits_in_one_frame() {
             use_terminal_title: false,
             target: Default::default(),
             remote_default_shell: false,
+            require_cwd: false,
         },
         status: HostStatus {
             supports_relabel: true,

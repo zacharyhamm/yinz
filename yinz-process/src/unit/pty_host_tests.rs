@@ -188,6 +188,7 @@ fn sh(script: &str) -> RunCommand {
         use_terminal_title: false,
         target: Default::default(),
         remote_default_shell: false,
+        require_cwd: false,
     }
 }
 
@@ -1049,6 +1050,7 @@ fn a_missing_command_is_reported_rather_than_panicking() {
             use_terminal_title: false,
             target: Default::default(),
             remote_default_shell: false,
+            require_cwd: false,
         },
         termios: None,
         initial_size: None,

@@ -3128,6 +3128,7 @@ fn test_client_messages() {
                     use_terminal_title: true,
                     target: Default::default(),
                     remote_default_shell: false,
+                    require_cwd: false,
                 })),
                 ..Default::default()
             }),
@@ -3165,6 +3166,7 @@ fn test_client_messages() {
                     use_terminal_title: true,
                     target: Default::default(),
                     remote_default_shell: false,
+                    require_cwd: false,
                 })),
                 ..Default::default()
             }),
@@ -6092,11 +6094,17 @@ fn global_background_opacity_wire_range_and_roundtrip() {
 
 #[test]
 fn agent_create_project_roundtrip() {
-    use yinz_types::agent::control::{AgentRequest, AgentResponse, CreatedProject};
+    use yinz_types::agent::control::{
+        AgentRequest, AgentResponse, CreatedProject, DirectoryIdentity,
+    };
     test_client_roundtrip!(ClientToServerMsg::AgentControl(
         AgentRequest::CreateProject {
             name: "项目 with spaces".into(),
             destination: "/parent/项目 with spaces".into(),
+            parent: Some(DirectoryIdentity {
+                device: 66306,
+                inode: u64::MAX,
+            }),
         }
     ));
     test_server_roundtrip!(ServerToClientMsg::AgentControl(AgentResponse {

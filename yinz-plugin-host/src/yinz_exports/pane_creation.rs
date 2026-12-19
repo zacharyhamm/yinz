@@ -641,6 +641,10 @@ pub(super) fn open_terminal_near_plugin(env: &mut PluginEnv, cwd: PathBuf) -> Re
     });
     let name: Option<String> = None;
     default_shell.change_cwd(cwd);
+    if let TerminalAction::RunCommand(command) = &mut default_shell {
+        // The caller named this directory, so another one is not an acceptable substitute.
+        command.require_cwd = true;
+    }
 
     // Create completion channel
     let (completion_tx, completion_rx) = oneshot::channel();
@@ -658,7 +662,14 @@ pub(super) fn open_terminal_near_plugin(env: &mut PluginEnv, cwd: PathBuf) -> Re
     ));
 
     // Wait for completion
+    // A pane ID is allocated before its shell starts, so it does not prove a launch. An
+    // unconfirmed result carries no error and stays a null reply.
     let result = wait_for_action_completion(completion_rx, "open_terminal_near_plugin", false);
+    if result.confirmed
+        && let Some(error) = result.error_message
+    {
+        return Err(anyhow!(error));
+    }
     let pane_id: OpenTerminalNearPluginResponse = result.affected_pane_id;
 
     terminal_reply(pane_id)

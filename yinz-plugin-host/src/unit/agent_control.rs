@@ -1672,6 +1672,7 @@ fn new_projects_are_registered_and_spawn_launches_in_a_wide_registry() {
         AgentRequest::CreateProject {
             name: "create-only".into(),
             destination: create_only.clone(),
+            parent: None,
         },
         crate::ClientId::new(1),
         &host.senders,
@@ -1904,6 +1905,7 @@ fn new_project_spawn_git_failure_retains_directory_without_registration() {
         AgentRequest::CreateProject {
             name: "create-only".into(),
             destination: retained.clone(),
+            parent: None,
         },
         crate::ClientId::new(1),
         &ThreadSenders {
@@ -2002,6 +2004,7 @@ fn new_project_spawn_never_overwrites_a_concurrent_name_or_root_registration() {
                 AgentRequest::CreateProject {
                     name: "new-app".into(),
                     destination: root.clone(),
+                    parent: None,
                 }
             } else {
                 new_project_request(root.clone())
@@ -2062,6 +2065,7 @@ fn create_project_control_uses_permissions_relative_paths_and_correlated_deliver
         request: serde_json::to_string(&AgentRequest::CreateProject {
             name: "项目 with spaces".into(),
             destination: "项目 with spaces".into(),
+            parent: None,
         })
         .unwrap(),
     };
@@ -2114,6 +2118,7 @@ fn create_project_control_rejects_conflicts_and_inaccessible_parents_before_crea
             AgentRequest::CreateProject {
                 name: name.into(),
                 destination,
+                parent: None,
             },
             crate::ClientId::new(1),
             &ThreadSenders {
@@ -2167,4 +2172,134 @@ fn create_project_control_rejects_conflicts_and_inaccessible_parents_before_crea
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(response.outcome, AgentOutcome::Rejected, "{response:?}");
     assert!(!parent.join("child").exists());
+}
+
+#[test]
+fn create_project_rejects_a_parent_replaced_after_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let data = new_project_data(&base);
+    let parent = base.join("parent");
+    let moved = base.join("moved");
+    let root = parent.join("project");
+    let senders = || ThreadSenders {
+        context: Some(crate::test_env::test_context()),
+        ..Default::default()
+    };
+    let empty = |path: &std::path::Path| std::fs::read_dir(path).unwrap().next().is_none();
+    let create = |identity| {
+        control_agent(
+            AgentRequest::CreateProject {
+                name: "project".into(),
+                destination: root.clone(),
+                parent: Some(identity),
+            },
+            crate::ClientId::new(1),
+            &senders(),
+            &data,
+        )
+    };
+
+    std::fs::create_dir(&parent).unwrap();
+    let identity = directory_identity(&std::fs::metadata(&parent).unwrap());
+    for symlinked in [false, true] {
+        std::fs::rename(&parent, &moved).unwrap();
+        let replacement = base.join(format!("replacement-{symlinked}"));
+        if symlinked {
+            std::fs::create_dir(&replacement).unwrap();
+            std::os::unix::fs::symlink(&replacement, &parent).unwrap();
+        } else {
+            std::fs::create_dir(&parent).unwrap();
+        }
+        let response = create(identity);
+        assert_eq!(response.outcome, AgentOutcome::Rejected, "{response:?}");
+        let message = response.message.unwrap();
+        assert!(message.contains("parent folder was replaced"), "{message}");
+        assert!(!message.contains("retained"), "{message}");
+        assert!(empty(&parent) && empty(&moved));
+        assert!(projects(&data).unwrap().rows.is_empty());
+        if symlinked {
+            std::fs::remove_file(&parent).unwrap();
+        } else {
+            std::fs::remove_dir(&parent).unwrap();
+        }
+        std::fs::rename(&moved, &parent).unwrap();
+    }
+
+    // The same replacement between the checks and creation, for a caller without an identity.
+    let plan = plan_new_project("project", &root, None, &data).unwrap();
+    std::fs::rename(&parent, &moved).unwrap();
+    std::fs::create_dir(&parent).unwrap();
+    let mut progress = NewProjectProgress::default();
+    let error = materialize_new_project(plan, &senders(), &data, &mut progress).unwrap_err();
+    assert!(error.contains("parent folder was replaced"), "{error}");
+    assert!(progress.retained.is_none());
+    assert!(empty(&parent) && empty(&moved));
+    std::fs::remove_dir(&parent).unwrap();
+    std::fs::rename(&moved, &parent).unwrap();
+
+    let response = create(identity);
+    assert_eq!(response.outcome, AgentOutcome::Ok, "{response:?}");
+    assert!(root.join(".git").is_dir());
+}
+
+#[test]
+fn create_project_leaves_a_parent_replaced_during_git_init_untouched() {
+    const BASE: &str = "YINZ_TEST_REPLACED_DURING_INIT";
+    // Use a child process so the substitute Git on PATH cannot affect other tests.
+    let Some(base) = std::env::var_os(BASE).map(PathBuf::from) else {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let bin = base.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        yinz_test_support::write_warm_script(
+            &bin.join("git"),
+            "[ -n \"$YINZ_TEST_REPLACED_DURING_INIT\" ] || exit 0\n\
+             mv \"$YINZ_TEST_REPLACED_DURING_INIT/parent\" \"$YINZ_TEST_REPLACED_DURING_INIT/moved\" || exit 1\n\
+             mkdir -p \"$YINZ_TEST_REPLACED_DURING_INIT/parent/project\" || exit 1\n\
+             PATH=\"$YINZ_TEST_REAL_PATH\" exec git \"$@\"",
+        );
+        let output = process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+            .env(BASE, &base)
+            .env("YINZ_TEST_REAL_PATH", &path)
+            .env(
+                "PATH",
+                std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    };
+    let data = new_project_data(&base);
+    let parent = base.join("parent");
+    std::fs::create_dir(&parent).unwrap();
+    let response = control_agent(
+        AgentRequest::CreateProject {
+            name: "project".into(),
+            destination: parent.join("project"),
+            parent: Some(directory_identity(&std::fs::metadata(&parent).unwrap())),
+        },
+        crate::ClientId::new(1),
+        &ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
+        &data,
+    );
+    assert_eq!(response.outcome, AgentOutcome::Rejected, "{response:?}");
+    let message = response.message.unwrap();
+    assert!(
+        message.contains("moved or replaced") && message.contains("retained project directory"),
+        "{message}"
+    );
+    assert!(std::fs::read_dir(parent.join("project"))
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(base.join("moved/project/.git").is_dir());
+    assert!(projects(&data).unwrap().rows.is_empty());
 }

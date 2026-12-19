@@ -696,7 +696,7 @@ impl PaneLayoutMetadata {
         id: PaneId,
         geom: PaneGeom,
         is_borderless: bool,
-        run: Option<Run>,
+        mut run: Option<Run>,
         title: Option<String>,
         is_focused: bool,
         pane_contents: Option<String>,
@@ -704,6 +704,10 @@ impl PaneLayoutMetadata {
         default_fg: Option<String>,
         default_bg: Option<String>,
     ) -> Self {
+        // Strictness belongs to the original launch. A restored pane may start elsewhere.
+        if let Some(Run::Command(command)) = run.as_mut() {
+            command.require_cwd = false;
+        }
         PaneLayoutMetadata {
             metadata: Default::default(),
             pane_tabs: None,

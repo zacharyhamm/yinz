@@ -419,6 +419,8 @@ fn run_commands(tc: &hegel::TestCase) -> RunCommand {
         use_terminal_title: booleans(tc),
         target: pane_targets(tc),
         remote_default_shell: booleans(tc),
+        // Set by the host for one launch; client/server messages do not carry it.
+        require_cwd: false,
     }
 }
 

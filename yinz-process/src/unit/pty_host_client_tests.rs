@@ -39,6 +39,7 @@ fn sh(script: &str) -> RunCommand {
         use_terminal_title: false,
         target: Default::default(),
         remote_default_shell: false,
+        require_cwd: false,
     }
 }
 

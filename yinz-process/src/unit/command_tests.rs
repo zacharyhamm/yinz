@@ -36,6 +36,37 @@ fn pane_command_preparation_preserves_arguments_and_only_uses_existing_directori
 }
 
 #[test]
+fn require_cwd_refuses_an_unavailable_directory_and_names_it() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    std::fs::write(&file, "not a directory").unwrap();
+    let command = |cwd: &Path| RunCommand {
+        command: "/usr/bin/true".into(),
+        cwd: Some(cwd.to_owned()),
+        require_cwd: true,
+        ..Default::default()
+    };
+    for cwd in [root.path().join("missing"), file] {
+        let error = format!("{:#}", prepare_command(&command(&cwd)).unwrap_err());
+        assert!(error.contains(cwd.to_str().unwrap()), "{error}");
+    }
+
+    // A directory that disappears after preparation fails the spawn too.
+    let doomed = root.path().join("doomed");
+    std::fs::create_dir(&doomed).unwrap();
+    let mut prepared = prepare_command(&command(&doomed)).unwrap();
+    assert_eq!(prepared.get_current_dir(), Some(doomed.as_path()));
+    std::fs::remove_dir(&doomed).unwrap();
+    prepared.spawn().unwrap_err();
+
+    prepare_command(&RunCommand {
+        cwd: None,
+        ..command(root.path())
+    })
+    .unwrap();
+}
+
+#[test]
 fn agent_launchers_use_the_execution_hosts_binary_outside_path() {
     let root = tempfile::tempdir().unwrap();
     let host_bin = root.path().join("host yinz");

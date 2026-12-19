@@ -14,7 +14,7 @@ use yinz_plugin_sdk::{
     protocol::LaunchReply,
     types::{
         agent::{
-            control::{AgentOutcome, AgentRequest, CreatedProject},
+            control::{AgentOutcome, AgentRequest, CreatedProject, DirectoryIdentity},
             launch::{options::offered, LaunchOutcome, LaunchReceipt, ProcessState},
             provider::with_snapshot,
             AgentSpawnSpec,
@@ -57,6 +57,9 @@ pub struct View {
     pub draft: Draft,
     pub phase: Phase,
     pub status: String,
+    /// A creation was sent and can still finish after the wizard closes. `status` says where
+    /// to look for the result.
+    pub creating: bool,
     pub project: Option<CreatedProject>,
     pub providers: Vec<String>,
 }
@@ -116,6 +119,13 @@ impl Wizard {
             draft: state.draft().clone(),
             phase: state.phase(),
             status: state.status.clone(),
+            creating: matches!(
+                state.pending,
+                Some(Pending::Agent {
+                    operation: AgentOperation::Create { .. },
+                    ..
+                })
+            ),
             project: state.project.clone(),
             providers: state.providers.clone(),
         }
@@ -131,6 +141,9 @@ impl Wizard {
             },
             Action::Select(mode) if matches!(phase, Phase::Editing | Phase::Browsing) => {
                 let result = state.cancel_directory_work(host);
+                if state.mode != mode && state.status_is_validation {
+                    state.status.clear();
+                }
                 state.mode = mode;
                 result
             },
@@ -232,6 +245,8 @@ struct State {
     existing: Draft,
     create: Draft,
     status: String,
+    /// `status` is about the current mode's draft, so it ends with a switch to the other mode.
+    status_is_validation: bool,
     mount_actor: Option<Actor>,
     host_ready: bool,
     agent_subscribed: bool,
@@ -276,8 +291,14 @@ impl State {
     fn present(&mut self, result: Result<()>, host: &mut Host<'_>) {
         if let Err(error) = result {
             self.status = format!("{error:#}");
+            self.status_is_validation = error.downcast_ref::<CheckFirst>().is_none();
         }
         host.request_render();
+    }
+
+    fn refuse(&mut self, message: String) {
+        self.status = message;
+        self.status_is_validation = true;
     }
 
     fn directory(&self, host: &mut Host<'_>) -> Result<String> {
@@ -340,12 +361,11 @@ impl State {
                         state.status.clear();
                         match result {
                             Ok(Some(path)) if absolute(&path) => state.draft_mut().directory = path,
-                            Ok(Some(_)) => {
-                                state.status =
-                                    "The picker did not return an absolute folder path.".into()
-                            },
+                            Ok(Some(_)) => state.refuse(
+                                "The picker did not return an absolute folder path.".into(),
+                            ),
                             Ok(None) => {},
-                            Err(error) => state.status = error,
+                            Err(error) => state.refuse(error),
                         }
                         host.request_render();
                     }
@@ -432,7 +452,8 @@ impl State {
                 if let Some(state) = state.upgrade() {
                     let mut state = state.borrow_mut();
                     state.pending = None;
-                    let result = probe_root(&result).and_then(|root| state.register(root, host));
+                    let result = probe_root(&result)
+                        .and_then(|(root, parent)| state.register(root, parent, host));
                     state.present(result, host);
                 }
                 Ok(())
@@ -443,7 +464,12 @@ impl State {
         Ok(())
     }
 
-    fn register(&mut self, root: &str, host: &mut Host<'_>) -> Result<()> {
+    fn register(
+        &mut self,
+        root: &str,
+        identity: DirectoryIdentity,
+        host: &mut Host<'_>,
+    ) -> Result<()> {
         let draft = self.draft();
         if self.mode == Mode::Create {
             let destination = join(root, &draft.folder);
@@ -459,11 +485,26 @@ impl State {
                 AgentRequest::CreateProject {
                     name: name.clone(),
                     destination: destination.clone().into(),
+                    parent: Some(identity),
                 },
-                AgentOperation::Create { name, destination },
+                AgentOperation::Create {
+                    name,
+                    destination: destination.clone(),
+                },
                 host,
-            )?;
-            self.status = "Creating project…".into();
+            )
+            .map_err(|error| {
+                if pre_dispatch(&error, "AgentControl") {
+                    anyhow!(error)
+                } else {
+                    anyhow!(CheckFirst(format!(
+                        "{error}. Check {destination} and `yinz action project-list` before submitting again."
+                    )))
+                }
+            })?;
+            self.status = format!(
+                "Creating project… It may still finish after Skip. Look in {destination} and in `yinz action project-list`."
+            );
         } else {
             let saved = remember(root, draft.name.trim(), host)?;
             self.saved(saved, host)?;
@@ -565,17 +606,23 @@ impl State {
         Some(match operation {
             AgentOperation::Create { name, destination } => {
                 if outcome != Some(AgentOutcome::Ok) {
-                    return Some(Err(anyhow!(
-                        "{}",
-                        message.unwrap_or("Could not confirm project creation.")
-                    )));
+                    return Some(Err(anyhow!(CheckFirst(
+                        message
+                            .unwrap_or("Could not confirm project creation.")
+                            .to_owned()
+                    ))));
                 }
                 serde_json::from_value::<CreatedProject>(response["project"].clone())
-                    .context("Could not confirm the created project")
+                    .map_err(|error| {
+                        anyhow!(CheckFirst(format!(
+                            "Could not confirm the created project: {error}"
+                        )))
+                    })
                     .and_then(|saved| {
                         if saved.name != name
                             || saved.root.as_os_str() != Path::new(&destination).as_os_str()
                         {
+                            self.status_is_validation = false;
                             self.status = format!(
                                 "The host created and registered project {:?} at {:?}. \
                                  This differs from your request. Check the project registry before submitting again.",
@@ -618,8 +665,9 @@ impl State {
             Ok(TypedReply::Launch(LaunchReply::NullableTerminal(Some(pane)))) => {
                 self.finish(Some(pane), host)
             },
-            Err(error) if pre_dispatch(&error, "OpenTerminalNearPlugin") => {
-                Err(error).context("Could not open a terminal")
+            // The host reports an error only when no terminal was launched.
+            Err(error @ (Error::Host(_) | Error::Local(_) | Error::GrantExhausted)) => {
+                Err(error.into_user()).context("Could not open a terminal")
             },
             result => {
                 let error = result.err().map(|error| error.to_string());
@@ -664,12 +712,31 @@ fn absolute(path: &str) -> bool {
     path.starts_with('/') && !path.contains('\0')
 }
 
+/// Text telling the user to look for a possible result before trying again, unlike a message
+/// about the draft.
+#[derive(Debug)]
+struct CheckFirst(String);
+
+impl std::fmt::Display for CheckFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CheckFirst {}
+
+/// Print the physical folder, then its device and inode on a line of their own. GNU and
+/// BusyBox `stat` take `-c`; BSD and macOS take `-f`.
+const PROBE: &str = r#"CDPATH= cd -P -- "$1" && pwd -P && {
+stat -c '%d %i' . 2>/dev/null || stat -f '%d %i' .
+}"#;
+
 fn probe(path: String) -> Command {
     Command::RunCommand(
         vec![
             "/bin/sh".into(),
             "-c".into(),
-            "CDPATH= cd -P -- \"$1\" && pwd -P".into(),
+            PROBE.into(),
             "yinz-project".into(),
             path,
         ],
@@ -681,20 +748,37 @@ fn probe(path: String) -> Command {
     )
 }
 
-fn probe_root(result: &CommandResult) -> Result<&str> {
+fn probe_root(result: &CommandResult) -> Result<(&str, DirectoryIdentity)> {
     if result.exit_code != Some(0) {
         return Err(anyhow!(
             "Could not open that folder. Check that it exists and is readable."
         ));
     }
     let output = std::str::from_utf8(&result.stdout).context("The folder path is not UTF-8")?;
-    let root = output
+    // The folder's own name can contain line breaks, so the last line is the identity.
+    let (root, identity) = output
         .strip_suffix('\n')
+        .and_then(|output| output.rsplit_once('\n'))
         .context("Incomplete folder path from the host")?;
+    let identity = directory_identity(identity).context("Could not identify that folder")?;
     if !absolute(root) || project_data::paths::normalize(root).as_deref() != Ok(root) {
         return Err(anyhow!("Could not resolve an absolute project folder."));
     }
-    Ok(root)
+    Ok((root, identity))
+}
+
+fn directory_identity(line: &str) -> Option<DirectoryIdentity> {
+    let number = |text: &str| {
+        text.bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+    let (device, inode) = line.split_once(' ')?;
+    Some(DirectoryIdentity {
+        device: number(device)?,
+        inode: number(inode)?,
+    })
 }
 
 fn project(name: &str, root: &str) -> Result<projects::Project> {
@@ -800,11 +884,16 @@ fn remember(root: &str, entered: &str, host: &mut Host<'_>) -> Result<CreatedPro
         ));
     }
     mutations.push(put);
-    let report = apply_projects(host, mutations).context("Could not save the project")?;
+    let report = apply_projects(host, mutations).map_err(|error| match error {
+        Error::Reply(_) | Error::Wire(_) => anyhow!(CheckFirst(format!(
+            "Could not confirm that the project was saved: {error}. Check the project registry."
+        ))),
+        error => anyhow!(error).context("Could not save the project"),
+    })?;
     if report.rows_written != 1 || report.rows_deleted != 0 || report.ids.len() != 1 {
-        return Err(anyhow!(
-            "The host did not confirm the project registration. Check the project registry."
-        ));
+        return Err(anyhow!(CheckFirst(
+            "The host did not confirm the project registration. Check the project registry.".into()
+        )));
     }
     Ok(CreatedProject {
         name: project.name,

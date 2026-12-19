@@ -485,6 +485,10 @@ pub enum AgentRequest {
     CreateProject {
         name: String,
         destination: PathBuf,
+        /// The destination's parent as the caller validated it. The host creates nothing when
+        /// the path now names another directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<DirectoryIdentity>,
     },
     /// Distinct wire variant so older servers cannot silently launch in another checkout.
     SpawnNewProject {
@@ -608,6 +612,13 @@ pub struct ProviderUsageWindow {
     pub label: String,
     pub used_percent: f64,
     pub resets_at_ms: Option<u64>,
+}
+
+/// A directory's device and inode, which stay the same when its path is renamed or replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryIdentity {
+    pub device: u64,
+    pub inode: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

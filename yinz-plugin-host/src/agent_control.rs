@@ -11,7 +11,7 @@ use yinz_bus::thread_bus::ThreadSenders;
 use yinz_runtime::errors::prelude::*;
 use yinz_storage::data_access::DataAccess;
 use yinz_types::agent::control::{
-    AgentOutcome, AgentRequest, AgentResponse, WebAgentAction, MAX_TIMEOUT_MS,
+    AgentOutcome, AgentRequest, AgentResponse, DirectoryIdentity, WebAgentAction, MAX_TIMEOUT_MS,
 };
 use yinz_types::agent::{AgentSpawnSpec, SpawnedAgent};
 use yinz_types::data::{DataError, SpawnAgentResponse};
@@ -180,8 +180,12 @@ pub fn control_agent(
             request => request,
         };
         let request = match request {
-            AgentRequest::CreateProject { name, destination } => {
-                let (name, root) = create_project(&name, &destination, senders, data)?;
+            AgentRequest::CreateProject {
+                name,
+                destination,
+                parent,
+            } => {
+                let (name, root) = create_project(&name, &destination, parent, senders, data)?;
                 let mut response = AgentResponse::new(AgentOutcome::Ok);
                 response.project = Some(yinz_types::agent::control::CreatedProject { name, root });
                 return Ok(response);
@@ -355,7 +359,7 @@ pub(super) fn prepare_new_project_agent(
         );
     }
     validate_automation_spec(spec)?;
-    let plan = plan_new_project(name, destination, data)?;
+    let plan = plan_new_project(name, destination, None, data)?;
     if spec.bubblewrap {
         let paths = session_paths(senders)?;
         let environment =
@@ -393,7 +397,90 @@ pub(super) fn prepare_new_project_agent(
 struct NewProjectPlan {
     name: String,
     root: PathBuf,
+    /// The directory every check was made against. Creation goes through this handle, so it
+    /// cannot land in a directory that replaced the path.
+    parent: Directory,
     mutations: Vec<yinz_types::plugin_data::Mutation>,
+}
+
+/// An open directory and the canonical path it was opened at.
+struct Directory {
+    path: PathBuf,
+    handle: std::fs::File,
+    identity: DirectoryIdentity,
+}
+
+impl Directory {
+    /// Only the last path component is checked for a symlink: pass a canonical path.
+    fn open(path: PathBuf) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let handle = std::fs::File::options()
+            .read(true)
+            .custom_flags(DIRECTORY_FLAGS.bits())
+            .open(&path)?;
+        Self::new(path, handle)
+    }
+
+    fn new(path: PathBuf, handle: std::fs::File) -> std::io::Result<Self> {
+        let identity = directory_identity(&handle.metadata()?);
+        Ok(Self {
+            path,
+            handle,
+            identity,
+        })
+    }
+
+    /// Create a child through the handle and open it without following a symlink.
+    fn create_child(&self, root: PathBuf) -> std::io::Result<Self> {
+        use nix::{fcntl, sys::stat};
+
+        let name = root
+            .file_name()
+            .ok_or(std::io::ErrorKind::InvalidInput)?
+            .to_owned();
+        stat::mkdirat(
+            &self.handle,
+            name.as_os_str(),
+            stat::Mode::from_bits_truncate(0o777),
+        )?;
+        let child = fcntl::openat(
+            &self.handle,
+            name.as_os_str(),
+            DIRECTORY_FLAGS | fcntl::OFlag::O_CLOEXEC,
+            stat::Mode::empty(),
+        )?;
+        Self::new(root, child.into())
+    }
+
+    /// Whether the recorded path still names this directory.
+    fn is_current(&self) -> bool {
+        std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|metadata| directory_identity(&metadata) == self.identity)
+    }
+}
+
+/// Linux can use a directory the server may enter but not list, as `create_dir` can.
+#[cfg(target_os = "linux")]
+const DIRECTORY_FLAGS: nix::fcntl::OFlag = nix::fcntl::OFlag::O_DIRECTORY
+    .union(nix::fcntl::OFlag::O_NOFOLLOW)
+    .union(nix::fcntl::OFlag::O_PATH);
+#[cfg(not(target_os = "linux"))]
+const DIRECTORY_FLAGS: nix::fcntl::OFlag =
+    nix::fcntl::OFlag::O_DIRECTORY.union(nix::fcntl::OFlag::O_NOFOLLOW);
+
+fn directory_identity(metadata: &std::fs::Metadata) -> DirectoryIdentity {
+    use std::os::unix::fs::MetadataExt;
+
+    // macOS has a signed 32-bit device number. Rust sign-extends it and `stat` prints it unsigned.
+    #[cfg(target_os = "macos")]
+    let device = u64::from(metadata.dev() as u32);
+    #[cfg(not(target_os = "macos"))]
+    let device = metadata.dev();
+    DirectoryIdentity {
+        device,
+        inode: metadata.ino(),
+    }
 }
 
 /// How far creation got, so a later failure can report what it left behind.
@@ -403,9 +490,13 @@ pub(super) struct NewProjectProgress {
     registered: bool,
 }
 
+const PARENT_REPLACED: &str =
+    "the parent folder was replaced after it was checked; nothing was created";
+
 fn plan_new_project(
     name: &str,
     destination: &std::path::Path,
+    expected_parent: Option<DirectoryIdentity>,
     data: &DataAccess,
 ) -> Result<NewProjectPlan, String> {
     if !destination.is_absolute() {
@@ -416,7 +507,12 @@ fn plan_new_project(
         .ok_or("destination must have a parent")?
         .canonicalize()
         .map_err(|error| format!("resolve destination parent: {error}"))?;
-    let root = parent.join(
+    let parent =
+        Directory::open(parent).map_err(|error| format!("open destination parent: {error}"))?;
+    if expected_parent.is_some_and(|expected| expected != parent.identity) {
+        return Err(PARENT_REPLACED.into());
+    }
+    let root = parent.path.join(
         destination
             .file_name()
             .ok_or("destination must name a new directory")?,
@@ -455,6 +551,7 @@ fn plan_new_project(
     Ok(NewProjectPlan {
         name: project.name,
         root,
+        parent,
         mutations,
     })
 }
@@ -465,15 +562,34 @@ fn materialize_new_project(
     data: &DataAccess,
     progress: &mut NewProjectProgress,
 ) -> Result<(), String> {
-    std::fs::create_dir(&plan.root)
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+
+    if !plan.parent.is_current() {
+        return Err(PARENT_REPLACED.into());
+    }
+    let child = plan
+        .parent
+        .create_child(plan.root.clone())
         .map_err(|error| format!("create project directory: {error}"))?;
     progress.retained = Some(plan.root.clone());
-    let output = process::Command::new("git")
-        .args(["init", "--initial-branch=main", "--template=", "--"])
-        .arg(&plan.root)
+    let mut git = process::Command::new("git");
+    git.args(["init", "--initial-branch=main", "--template="])
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
+        .env_remove("PWD");
+    let directory = child.handle.as_raw_fd();
+    // SAFETY: the hook only calls fchdir and reads errno, which are async-signal-safe, and
+    // `child` keeps the descriptor open until the command has finished.
+    unsafe {
+        git.pre_exec(move || {
+            if libc::fchdir(directory) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = git
         .output()
         .map_err(|error| format!("initialize project repository: {error}"))?;
     if !output.status.success() {
@@ -481,6 +597,12 @@ fn materialize_new_project(
             "initialize project repository: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
+    }
+    if !plan.parent.is_current() || !child.is_current() {
+        return Err(
+            "the project's folder was moved or replaced while it was being created, so it was not registered"
+                .into(),
+        );
     }
     let outcome = data
         .plugin_data()
@@ -498,14 +620,16 @@ fn materialize_new_project(
 
 /// Creates a registered project without launching anything in it.
 ///
-/// Returns the registered name and the resolved root.
+/// Returns the registered name and the resolved root. `parent` is the directory the caller
+/// validated; without it, the directory found here is used throughout.
 pub(crate) fn create_project(
     name: &str,
     destination: &std::path::Path,
+    parent: Option<DirectoryIdentity>,
     senders: &ThreadSenders,
     data: &DataAccess,
 ) -> Result<(String, PathBuf), String> {
-    let plan = plan_new_project(name, destination, data)?;
+    let plan = plan_new_project(name, destination, parent, data)?;
     let created = (plan.name.clone(), plan.root.clone());
     let mut progress = NewProjectProgress::default();
     materialize_new_project(plan, senders, data, &mut progress).map_err(|error| match progress

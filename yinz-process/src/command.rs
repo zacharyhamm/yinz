@@ -69,13 +69,23 @@ pub fn exec_program_and_args(cmd: &RunCommand) -> Result<(PathBuf, Vec<String>)>
 }
 
 /// Prepare the command common to both pane spawn paths, retaining the inherited cwd
-/// when a requested directory has disappeared.
+/// when a requested directory has disappeared. With `require_cwd`, a directory that is
+/// missing here is an error, and one that disappears later fails the spawn.
 pub fn prepare_command(cmd: &RunCommand) -> Result<std::process::Command> {
+    if cmd.require_cwd
+        && let Some(cwd) = &cmd.cwd
+        && !cwd.is_dir()
+    {
+        return Err(anyhow!(
+            "the working directory is missing or is not a directory: {}",
+            cwd.display()
+        ));
+    }
     let (program, args) = exec_program_and_args(cmd).context("failed to resolve pane command")?;
     let mut command = std::process::Command::new(program);
     command.args(args);
     if let Some(current_dir) = &cmd.cwd {
-        if current_dir.exists() && current_dir.is_dir() {
+        if cmd.require_cwd || current_dir.is_dir() {
             command.current_dir(current_dir);
         } else {
             log::error!(

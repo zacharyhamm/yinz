@@ -1065,6 +1065,7 @@ fn configuration_new_project_and_launch_keep_pending_state_retry_and_focus() {
     assert_eq!(
         project_control_request(&plugin),
         AgentRequest::CreateProject {
+            parent: None,
             name: "new 项目".into(),
             destination: "/work/目录 parent/new 项目".into()
         }
@@ -1306,6 +1307,7 @@ fn configuration_new_project_browsing_and_mode_switches_preserve_both_drafts() {
     assert_eq!(
         project_control_request(&plugin),
         yinz_types::agent::control::AgentRequest::CreateProject {
+            parent: None,
             name: "custom project".into(),
             destination: "/parent 目录/new folder".into()
         }
