@@ -152,7 +152,20 @@ impl FontStack {
         let Some(font) = self.adopt(path, index, self.weight) else {
             return;
         };
-        if !self.has_color(font) || self.map(font, EMOJI_PROBE).is_none() {
+        if !self.has_color(font) {
+            return;
+        }
+        let Some(probe) = self.map(font, EMOJI_PROBE) else {
+            return;
+        };
+        // A palette alone does not make a face drawable: a COLRv1-only face, such as
+        // Fedora's Noto-COLRv1, has one, but swash renders it as nothing.
+        let face = self.faces[font.0];
+        let coords = self.coords[font.0].clone();
+        if !self
+            .render(face, &coords, probe.glyph, self.size, FALLBACK_SOURCES)
+            .is_some_and(|bitmap| bitmap.content == GlyphContent::Color)
+        {
             return;
         }
         if self.fallbacks.contains(&font) {
