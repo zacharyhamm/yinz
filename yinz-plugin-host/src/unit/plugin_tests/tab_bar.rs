@@ -1,8 +1,8 @@
 //! Replay the original tab bar recordings against the Rust plugin. They predate tab groups, so
 //! they cover a single row, and they used a 40-column name cap.
 //!
-//! The recorded plugin let a row overrun a narrow pane. The Rust plugin fits every row, so those
-//! frames differ. See [`Replay::exempts`].
+//! The recorded plugin let a row overrun a narrow pane, and hid tabs without a marker when its markers
+//! did not all fit. The Rust plugin fits every row and keeps a marker, so those frames differ. See [`Replay::exempts`].
 use super::{
     bar_parity::{rgb_theme, shipped, NOW},
     reference_trace::Trace,
@@ -15,6 +15,7 @@ use yinz_plugin_sdk::{
     testing::{parent, Harness},
     v1, Actor, TypedReply,
 };
+use yinz_terminal::panes::terminal_character::TerminalCharacter;
 use yinz_types::{
     data::{
         ClientId, Event, EventType, InputMode, ModeInfo, Mouse, PluginCommand, StyledText, TabInfo,
@@ -40,6 +41,8 @@ struct Exempt {
     overran: usize,
     /// Other frames where the order in which the Rust plugin gives up space changed what fits.
     reordered: usize,
+    /// Other frames where the recorded row hid tabs without a marker and the Rust plugin does not.
+    unmarked: usize,
     /// Hovers and clicks on those frames, whose targets are elsewhere now.
     pointer_events: usize,
 }
@@ -49,8 +52,7 @@ struct Replay {
     plugin: Harness<TabBar>,
     hostname: String,
     mode: ModeInfo,
-    /// The active tab, while the tabs include a joined emoji.
-    emoji_active: Option<usize>,
+    tabs: Vec<TabInfo>,
     last_frame_exempt: bool,
     exempt: Exempt,
     _root: tempfile::TempDir,
@@ -75,7 +77,7 @@ impl Replay {
             plugin: Harness::start(plugin, parent()).unwrap(),
             hostname: hostname.into(),
             mode: ModeInfo::default(),
-            emoji_active: None,
+            tabs: vec![],
             last_frame_exempt: false,
             exempt: Exempt::default(),
             _root: root,
@@ -120,6 +122,11 @@ impl Replay {
         if let Event::ModeUpdate(mode) = &event {
             self.mode = mode.clone();
         }
+        if let Event::TabUpdate(tabs) = &event
+            && tabs.iter().any(|tab| tab.active)
+        {
+            self.tabs = tabs.clone();
+        }
         if self.last_frame_exempt
             && matches!(event, Event::Mouse(Mouse::Hover(..) | Mouse::LeftClick(..)))
         {
@@ -151,7 +158,7 @@ impl Replay {
         let recorded = recorded.as_str().unwrap();
         let (rows, cols) = (rows.max(1), cols.max(1));
         let what = format!("{:?} {rows}x{cols}", self.mode.mode);
-        self.last_frame_exempt = self.exempts(recorded, rows, cols);
+        self.last_frame_exempt = self.exempts(recorded, &frame, rows, cols);
         if self.last_frame_exempt {
             assert!(fits(&frame, rows, cols, &self.mode), "{what}: {frame}");
             return;
@@ -161,8 +168,9 @@ impl Replay {
     }
 
     /// Whether the Rust plugin has to draw this frame differently: the recorded row overran the
-    /// pane, or the order in which the Rust plugin gives up space changed what fits.
-    fn exempts(&mut self, recorded: &str, rows: usize, cols: usize) -> bool {
+    /// pane, the order in which the Rust plugin gives up space changed what fits, or only the Rust
+    /// plugin had an overflow marker, or every tab, where the recorded row hid tabs without one.
+    fn exempts(&mut self, recorded: &str, drawn: &str, rows: usize, cols: usize) -> bool {
         let overran = !fits(recorded, rows, cols, &self.mode);
         // The recorded row fills the last column, which the Rust plugin always keeps free.
         let filled = || cols == 1 || !fits(recorded, rows, cols - 1, &self.mode);
@@ -170,11 +178,33 @@ impl Replay {
         // columns. At this width it leaves no room for the next tab beside the overflow marker.
         let emoji = cols == 168
             && self.mode.capabilities.arrow_fonts
-            && self.emoji_active.is_some_and(|active| active > 0);
+            && self.tabs.iter().any(|tab| tab.name.contains('\u{200d}'))
+            && self.tabs.first().is_some_and(|tab| !tab.active);
         let reordered = !overran && (filled() || emoji);
+        let unmarked = !overran
+            && !reordered
+            && self.hides_tabs_without_a_marker(recorded, cols)
+            && !self.hides_tabs_without_a_marker(drawn, cols);
         self.exempt.overran += usize::from(overran);
         self.exempt.reordered += usize::from(reordered);
-        overran || reordered
+        self.exempt.unmarked += usize::from(unmarked);
+        overran || reordered || unmarked
+    }
+
+    /// Whether a row leaves out a tab and has no overflow marker. The recorded plugin drew either
+    /// every marker it needed or none.
+    fn hides_tabs_without_a_marker(&self, frame: &str, cols: usize) -> bool {
+        let drawn = cells(frame, 1, cols, &self.mode);
+        let text = |cells: &[TerminalCharacter]| -> String {
+            cells.iter().map(|cell| cell.character).collect()
+        };
+        let row = text(&drawn[0]);
+        // Every name that the recorded plugin shortened kept at least its first three characters.
+        let hidden = |tab: &TabInfo| {
+            let start: String = tab.name.chars().take(3).collect();
+            !row.contains(text(&cells(&start, 1, 6, &self.mode)[0]).trim_end())
+        };
+        !row.contains(['←', '→']) && self.tabs.iter().any(hidden)
     }
 }
 
@@ -236,7 +266,6 @@ fn tab_bar_rust_plugin_matches_recorded_titles_overflow_and_modes() {
             replay.event(Event::ModeUpdate(info));
             for active in [0, 3, 6] {
                 replay.event(Event::TabUpdate(tabs(&names, active)));
-                replay.emoji_active = Some(active);
                 if matches!(mode, InputMode::Normal | InputMode::RenameTab) {
                     widths(&mut replay);
                 } else {
@@ -252,6 +281,7 @@ fn tab_bar_rust_plugin_matches_recorded_titles_overflow_and_modes() {
         Exempt {
             overran: 658,
             reordered: 49,
+            unmarked: 321,
             pointer_events: 0
         }
     );
@@ -282,10 +312,11 @@ fn start(hostname: &str) -> Harness<TabBar> {
     bar
 }
 
-/// Draws one- and two-row bars through the terminal at every narrow width. No row may wrap, and the
-/// active tab and group stay readable down to the width of their first character.
+/// Draws one- and two-row bars through the terminal at every narrow width. No row may wrap, the
+/// active tab and group stay readable down to the width of their first character, and hidden tabs
+/// and groups have a marker wherever one fits.
 #[test]
-fn tab_bar_rows_never_wrap_and_keep_the_active_tab_at_any_width() {
+fn tab_bar_rows_never_wrap_and_keep_the_active_tab_and_markers_at_any_width() {
     let plain = ["zeus", "main", "work", "edit"];
     let long = [
         "build-server-17.example.com",
@@ -320,16 +351,17 @@ fn tab_bar_rows_never_wrap_and_keep_the_active_tab_at_any_width() {
             }
             bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
             for rows in [1, 2] {
-                let mut tabs = tabs(&["first", tab, "last"], 1);
+                let mut tabs = tabs(&["first", tab, "last", "other"], 1);
                 tabs[1].active_swap_layout_name = Some(tab.into());
                 if flags {
                     tabs[1].has_bell_notification = true;
                     tabs[1].other_focused_clients = (2..12).map(ClientId::new).collect();
                 }
                 // Only several groups take a second row.
-                for (id, tab) in tabs.iter_mut().enumerate() {
-                    let id = if rows == 1 || id == 1 { 1 } else { 2 };
-                    let name = group.into();
+                for tab in &mut tabs {
+                    let away = rows == 2 && tab.name == "other";
+                    let (id, name) = if away { (2, "away") } else { (1, group) };
+                    let name = name.into();
                     tab.group = Some(TabGroupInfo { id, name });
                 }
                 bar.update(CLIENT, Event::TabUpdate(tabs)).unwrap();
@@ -351,6 +383,28 @@ fn tab_bar_rows_never_wrap_and_keep_the_active_tab_at_any_width() {
                     if cols >= 4 + usize::from(!simple) {
                         assert!(text[rows - 1].contains(first(tab)), "{what}");
                         assert!(rows == 1 || text[0].contains(first(group)), "{what}");
+                    }
+                    // Each tile has two spaces and its arrows. A marker also has an arrow, a plus, a
+                    // space and a count, and the shortest active name has three columns. Its flags
+                    // are " [!]" and a block in brackets for each other client.
+                    let edges = if simple { 0 } else { 2 };
+                    let marker = 6 + edges;
+                    let active = 5 + edges;
+                    let flags = if flags { 4 + 12 } else { 0 };
+                    let marked = |row: &str| row.contains(['←', '→']);
+                    let hides =
+                        |row: &str, names: &[&str]| names.iter().any(|name| !row.contains(name));
+                    let tabs = &text[rows - 1];
+                    let names: &[&str] = if rows == 1 {
+                        &["first", "last", "other"]
+                    } else {
+                        &["first", "last"]
+                    };
+                    if hides(tabs, names) && cols > marker + active + flags {
+                        assert!(marked(tabs), "{what}");
+                    }
+                    if rows == 2 && hides(&text[0], &["away"]) && cols > marker + active {
+                        assert!(marked(&text[0]), "{what}");
                     }
                 }
             }
@@ -418,6 +472,7 @@ fn tab_bar_rust_plugin_matches_recorded_markers_multiplayer_and_themes() {
         Exempt {
             overran: 1055,
             reordered: 25,
+            unmarked: 366,
             pointer_events: 0
         }
     );
@@ -473,7 +528,8 @@ fn tab_bar_rust_plugin_matches_recorded_mouse_ranges_and_breadcrumbs() {
         Exempt {
             overran: 114,
             reordered: 0,
-            pointer_events: 312
+            unmarked: 669,
+            pointer_events: 2214
         }
     );
 }
@@ -559,6 +615,8 @@ fn tab_bar_rust_plugin_matches_recorded_swap_scroll_and_styled_hint_lifetimes() 
             Exempt {
                 overran: 336,
                 reordered: 0,
+                // Without the swap layout, its place goes to the scroll position, which fits more often.
+                unmarked: if hidden { 936 } else { 708 },
                 pointer_events: 0
             }
         );
@@ -620,6 +678,7 @@ fn tab_bar_rust_plugin_matches_recorded_startup_duplicates_and_cached_keybinds()
         Exempt {
             overran: 36,
             reordered: 3,
+            unmarked: 0,
             pointer_events: 0
         }
     );

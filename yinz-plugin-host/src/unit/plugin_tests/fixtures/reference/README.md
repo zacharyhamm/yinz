@@ -171,15 +171,20 @@ SDK numbers a form's actions before its submission, and escapes recorded labels 
 the Rust plugin sends them as Markdown. The fixture file is not edited.
 
 The tab-bar recordings compare every cell with the Rust plugin, along with commands and update
-decisions, except in narrow panes. The original let a row overrun the pane and wrap. The Rust plugin
-fits every row: it drops the session name, shortens the active tab's name, shortens the host name
-and then cuts the row, in that order. A frame is exempt only if its recorded row overran the pane or
-the new order changed what fits at that width. The second group has rows that filled the last
-column, which the Rust plugin keeps free, and four rows at 168 columns where a joined family emoji,
-which fills more columns than its text width, leaves no room for the next tab. Each test asserts
-its exact counts and requires every exempt Rust row to fit. Hovers and clicks on an exempt frame
-are not replayed, because its targets have moved. Unit tests and
-`tab_bar_rows_never_wrap_and_keep_the_active_tab_at_any_width` cover those widths.
+decisions, except in frames that the Rust plugin has to draw differently:
+
+- The recorded row overran the pane and wrapped. The Rust plugin fits every row.
+- What fits changed at that width. These are rows that filled the last column, which the Rust plugin
+  keeps free, and four rows at 168 columns where a joined family emoji, which fills more columns than
+  its text width, leaves no room for the next tab.
+- The recorded row hid tabs without an overflow marker, and the Rust row has a marker or every tab.
+  The original dropped all its markers when they did not all fit.
+
+As a pane narrows, the Rust plugin gives up the plus button, the status, one of two markers, the
+session name, most of the active tab's name, the host name and the last marker, and then cuts the
+row. Each test asserts exact counts for the three cases and requires every exempt Rust row to fit.
+Hovers and clicks on an exempt frame are not replayed, because its targets have moved. Unit tests and
+`tab_bar_rows_never_wrap_and_keep_the_active_tab_and_markers_at_any_width` cover those widths.
 
 The tab-bar recordings predate tab groups, so they cover a single row, and they used a 40-column
 name cap where the shipped one is 45. Replay sets that cap. The group row and the shipped cap have

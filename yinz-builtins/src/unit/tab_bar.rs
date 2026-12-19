@@ -531,7 +531,12 @@ fn tab_bar_fits_joined_emoji_by_the_columns_the_terminal_fills() {
         (22, " host  👩 💻   main  + "),
         (21, " host  👩 💻   main "),
         (19, " host  👩 💻   main "),
-        (18, " host  main  + "),
+        // The overflow marker for the emoji tab needs as much room as the tab.
+        (18, " host  👩 💻   ma… "),
+        (16, " h…  👩 💻   ma… "),
+        (12, " 👩 💻   ma… "),
+        // It no longer fits beside the shortest active name.
+        (11, " ho…  ma… "),
     ] {
         let drawn = bar.render(1, columns).remove(0);
         assert_eq!(drawn.replace('\u{200d}', ""), row, "{columns}");
@@ -562,8 +567,131 @@ fn tab_bar_fits_joined_emoji_by_the_columns_the_terminal_fills() {
     assert_eq!(ellipsize("❤\u{fe0f}", 1), "…");
 }
 
-/// A short row gives up the session name, then most of the active name, then the host name, and is
-/// cut last. The group row does the same for its active group.
+/// Hidden tiles keep their markers as long as one fits: the plus button and the status go first, then
+/// one of two markers, then the session name, most of the active name and the host name.
+#[test]
+fn tab_bar_marks_hidden_tabs_and_groups_whenever_a_marker_fits() {
+    let mut bar = Bar::on("zeus");
+    let mut info = mode(true);
+    info.session_name = Some(SessionName::from("mouse1"));
+    bar.mode(&info);
+    bar.event(Event::InitialKeybinds(swap_keybinds()));
+    let mut tabs: Vec<_> = ["[0] zero", "[1] one", "[2] two", "[3] three"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| tab(index, name, index == 2))
+        .collect();
+    tabs[2].active_swap_layout_name = Some("base".into());
+    let project = |index: usize, id, name| {
+        let mut tab = grouped(tabs[index].clone(), id, name);
+        tab.position = TabPosition::new(id as usize);
+        tab
+    };
+    let groups = [project(0, 0, "Default"), project(2, 1, "Group 1")];
+    let switch_group = |id| run(Action::SwitchTabGroup { id });
+    info.capabilities.arrow_fonts = false;
+    bar.mode(&info);
+    for (tabs, rows, expected) in [
+        (
+            &tabs[..],
+            1,
+            [
+                // The status makes way for a marker. The plus button already has.
+                (
+                    61,
+                    " zeus (mouse1) | ← +2 || [2] two || +1 → | Alt <[]> BASE",
+                ),
+                (
+                    60,
+                    " zeus (mouse1) | ← +1 || [1] one || [2] two || [3] three |",
+                ),
+                (43, " zeus (mouse1) | ← +2 || [2] two || +1 → |"),
+                // Both markers do not fit.
+                (42, " zeus (mouse1) | ← +2 || [2] two |"),
+                (34, " zeus | ← +2 || [2] two || +1 → |"),
+                (24, " zeus | ← +2 || [2] … |"),
+                (21, " ze… | ← +2 || [2… |"),
+                (16, "| ← +2 || [2… |"),
+                // The active tab wins.
+                (15, " zeus | [2]… |"),
+            ]
+            .as_slice(),
+        ),
+        (
+            &groups[..],
+            2,
+            &[
+                (54, " zeus (mouse1) | ← +1 || Group 1 |  Alt <[]> BASE"),
+                (51, " zeus (mouse1) | Default || Group 1 || + |"),
+                (35, " zeus (mouse1) | ← +1 || Group 1 |"),
+                (33, " zeus | Default || Group 1 |"),
+                (28, " zeus | ← +1 || Group 1 |"),
+                (16, "| ← +1 || Gr… |"),
+                (15, " zeus | Gro… |"),
+            ],
+        ),
+    ] {
+        bar.tabs(tabs);
+        for (columns, row) in expected {
+            let drawn = bar.render(rows, *columns).remove(0);
+            assert_eq!(drawn.replace(ARROW, "|"), *row, "{columns}");
+        }
+    }
+    for arrow_fonts in [false, true] {
+        info.capabilities.arrow_fonts = arrow_fonts;
+        bar.mode(&info);
+        let arrows = if arrow_fonts { 0 } else { 2 };
+        for (tabs, rows) in [(&tabs[..], 1), (&groups[..], 2)] {
+            let (names, active): (&[&str], _) = if rows == 1 {
+                (&["[0]", "[1]", "[2", "[3]"], 2)
+            } else {
+                (&["Default", "Gr"], 1)
+            };
+            bar.tabs(tabs);
+            for columns in 1..=100 {
+                let row = bar.render(rows, columns).remove(0);
+                let what = format!("{columns}: {row}");
+                let hidden = |range: Range<usize>| {
+                    names[range]
+                        .iter()
+                        .filter(|name| !row.contains(**name))
+                        .count()
+                };
+                let (left, right) = (hidden(0..active), hidden(active + 1..names.len()));
+                let left_marker = row.contains(&format!("← +{left} "));
+                let right_marker = row.contains(&format!("+{right} →"));
+                assert_eq!(left_marker, row.contains('←'), "{what}");
+                assert_eq!(right_marker, row.contains('→'), "{what}");
+                let missing = (left > 0 && !left_marker) || (right > 0 && !right_marker);
+                // A marker and the active tile with three columns of its name.
+                if left + right > 0 && columns > 6 + arrows + 5 + arrows {
+                    assert!(left_marker || right_marker, "{what}");
+                }
+                if missing {
+                    assert!(!row.contains(" + ") && !row.contains("BASE"), "{what}");
+                }
+                for (shown, sign, index) in [
+                    (left_marker, "←", left.wrapping_sub(1)),
+                    (right_marker, "→", names.len() - right),
+                ] {
+                    if !shown {
+                        continue;
+                    }
+                    let at = row.chars().position(|c| sign.contains(c)).unwrap();
+                    let command = if rows == 1 {
+                        switch(index as u32 + 1)
+                    } else {
+                        switch_group(index as u32)
+                    };
+                    bar.click((0, at), command);
+                }
+            }
+        }
+    }
+}
+
+/// A short row gives up the session name, then most of the active name, then the host name, then the
+/// overflow marker, and is cut last. The group row does the same for its active group.
 #[test]
 fn tab_bar_gives_up_space_in_order_and_keeps_targets_inside_the_row() {
     let mut bar = Bar::on("zeus");
@@ -571,24 +699,27 @@ fn tab_bar_gives_up_space_in_order_and_keeps_targets_inside_the_row() {
     let mut info = mode(true);
     info.session_name = Some(SessionName::from("payments-api-refactor"));
     info.session_ancestry = vec![SessionName::from("parent")];
-    let session = " zeus (payments-api-refactor)  deploy-… ";
+    let session = " zeus (payments-api-refactor)  deploy-…  +1 → ";
     for (groups, nested, expected) in [
         (
             1,
             false,
-            [(41, session), (40, " zeus  deploy-staging  other  + ")],
+            [(47, session), (46, " zeus  deploy-staging  other  + ")],
         ),
         (
             2,
             false,
-            [(41, session), (40, " zeus  deploy-staging  other  + ")],
+            [(47, session), (46, " zeus  deploy-staging  other  + ")],
         ),
         (
             1,
             true,
             [
-                (50, " zeus (parent ▸ payments-api-refactor)  deploy-… "),
-                (49, " zeus  deploy-staging  other  + "),
+                (
+                    56,
+                    " zeus (parent ▸ payments-api-refactor)  deploy-…  +1 → ",
+                ),
+                (55, " zeus  deploy-staging  other  + "),
             ],
         ),
     ] {
@@ -599,12 +730,15 @@ fn tab_bar_gives_up_space_in_order_and_keeps_targets_inside_the_row() {
             grouped(tab(1, "other", false), groups - 1, "other"),
         ]);
         let narrow = [
-            (17, " zeus  deploy-… "),
-            (16, " zeus  deploy… "),
-            (12, " zeus  de… "),
+            (22, " zeus  deploy…  +1 → "),
+            (18, " zeus  de…  +1 → "),
+            (17, " ze…  de…  +1 → "),
+            // Nothing of the host name is left to read.
+            (14, " depl…  +1 → "),
+            (12, " de…  +1 → "),
+            // The marker no longer fits beside the shortest active name.
             (11, " ze…  de… "),
             (10, " z…  de… "),
-            // Nothing of the host name is left to read.
             (9, " deplo… "),
             (6, " de… "),
             (5, " de…"),
@@ -1067,13 +1201,18 @@ fn tab_bar_group_plus_hit_range_follows_width_status_and_arrow_font_changes() {
         assert!(!bar.hover(button));
         for columns in [1, 10, 16] {
             let row = bar.render(2, columns).remove(0);
-            assert!(!row.contains('+'), "{row}");
+            assert!(!bar.drawn(Target::NewGroup), "{row}");
             bar.click_does_nothing(button);
         }
-        bar.hint(62, &"h".repeat(62));
+        // The other group keeps its tile or a marker, so this is the widest hint that fits.
+        let widest = if arrow_fonts { 58 } else { 54 };
+        bar.hint(widest, &"h".repeat(widest));
         let row = bar.render(2, 80).remove(0);
-        assert!(row.contains("hhh") && !row.contains('+'), "{row}");
+        assert!(row.contains("hhh") && row.contains("+1 →"), "{row}");
+        assert!(!bar.drawn(Target::NewGroup), "{row}");
         bar.click_does_nothing(button);
+        bar.hint(widest + 1, &"h".repeat(widest + 1));
+        assert_eq!(bar.render(2, 80)[0], wide);
         bar.event(Event::InputReceived);
         assert_eq!(bar.render(2, 80)[0], wide);
         bar.click(button, run(Action::NewTabGroup));
