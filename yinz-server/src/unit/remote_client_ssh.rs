@@ -62,13 +62,7 @@ impl Client {
             std::fs::write(&layout, r#"layout { pane command="/bin/sh" { args "-c" "printf 'LOCAL_READY\\n'; exec /bin/sh"; }; }"#).unwrap();
             std::fs::write(&config, format!("show_startup_tips false\nload_plugins clear-defaults=true {{ \"session-palette\"; }}\ndefault_layout {:?}\n", layout)).unwrap();
         }
-        let builtins = root.path().join("data/yinz/plugins/builtins");
-        std::fs::create_dir_all(&builtins).unwrap();
-        std::fs::copy(
-            repo_root().join("yinz-steel-builtins/assets/plugins/session-palette.scm"),
-            builtins.join("session-palette.scm"),
-        )
-        .unwrap();
+        std::fs::create_dir_all(root.path().join("data/yinz/plugins/builtins")).unwrap();
         let pty = nix::pty::openpty(
             Some(&nix::pty::Winsize {
                 ws_row: 30,

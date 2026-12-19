@@ -15,7 +15,6 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 yinz-builtins = { path = "../yinz-builtins", features = ["web-render"] }
-yinz-tile-markdown = { path = "../yinz-tile-markdown" }
 yinz-config = { workspace = true }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["test-support"] }
 serde_json = { workspace = true }

@@ -4391,3 +4391,304 @@ fn worktree_creation_shows_the_creation_row_below_matches() {
     assert!(main < create, "{search}");
     assert!(!search.contains("Change project…"), "{search}");
 }
+
+/// A nested view whose provider replaces its rows, painted as on an 80 by `rows` terminal.
+struct SourceView {
+    palette: CommandPalette,
+    rows: usize,
+}
+
+impl SourceView {
+    fn new() -> Self {
+        let mut palette = CommandPalette::default();
+        palette.push_view(1, "Sessions".into());
+        Self { palette, rows: 24 }
+    }
+
+    /// Rows whose ID starts with `status-` report a state.
+    fn reply(&mut self, ids: &[&str]) {
+        let answered = Some(self.palette.query().to_owned());
+        self.rebuild(ids, None, answered);
+    }
+
+    fn rebuild(&mut self, ids: &[&str], status: Option<&str>, answered: Option<String>) {
+        let entries = ids
+            .iter()
+            .map(|id| {
+                let mut row = entry(id, &format!("Row {id}"), EntryKind::Plugin);
+                if id.starts_with("status-") {
+                    row.description = format!("{id} is not ready");
+                }
+                row
+            })
+            .collect();
+        let status_ids = ids
+            .iter()
+            .filter(|id| id.starts_with("status-"))
+            .map(|id| id.to_string())
+            .collect();
+        let section = PluginSection {
+            semantic: true,
+            status: status.map(Into::into),
+            ..section("Sessions", entries)
+        };
+        self.palette
+            .set_source_section(section, status_ids, answered);
+    }
+
+    fn paint(&mut self) -> String {
+        let layout = self.palette.layout(Viewport {
+            cols: 80,
+            rows: self.rows,
+            ..Default::default()
+        });
+        self.palette.mark_drawn(&layout);
+        self.palette
+            .chunks(&layout, &Style::default())
+            .iter()
+            .map(|chunk| {
+                chunk
+                    .terminal_characters
+                    .iter()
+                    .map(|c| c.character)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn highlighted(&self) -> Option<&str> {
+        self.palette.selected_entry().map(|entry| entry.id.as_str())
+    }
+
+    fn enter(&mut self) -> Option<String> {
+        match self
+            .palette
+            .handle_key(KeyWithModifier::new(BareKey::Enter))
+        {
+            Outcome::Activate(id) => Some(id),
+            Outcome::None => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn assert_selection_required(&mut self) {
+        assert_eq!(self.highlighted(), None);
+        assert_eq!(self.palette.held_id(), None);
+        assert_eq!(self.enter(), None);
+        let frame = self.paint();
+        assert!(frame.contains("Select again"), "{frame}");
+        assert!(!frame.contains("› Row"), "{frame}");
+        assert_eq!(self.enter(), None, "painting does not select a row");
+    }
+}
+
+#[test]
+fn provider_refresh_keeps_the_row_the_user_saw_or_chose() {
+    for chosen in [false, true] {
+        let mut view = SourceView::new();
+        view.reply(&["a", "b", "c"]);
+        view.paint();
+        let held = if chosen {
+            key(&mut view.palette, BareKey::Down);
+            "b"
+        } else {
+            "a"
+        };
+        assert_eq!(view.palette.held_id(), Some(held));
+        // Rows arrive above it, then the order changes.
+        for ids in [&["new", "a", "b", "c"][..], &["c", "b", "new", "a"]] {
+            view.reply(ids);
+            assert_eq!(view.highlighted(), Some(held));
+        }
+        assert_eq!(view.enter().as_deref(), Some(held));
+    }
+}
+
+#[test]
+fn provider_refresh_moves_a_highlight_nobody_has_seen() {
+    let mut view = SourceView::new();
+    view.reply(&["a", "b"]);
+    assert_eq!(view.palette.held_id(), None);
+    view.reply(&["b"]);
+    assert_eq!(view.highlighted(), Some("b"));
+    // The surface was too small to paint any row.
+    view.rows = 1;
+    view.paint();
+    view.reply(&["a", "b"]);
+    assert_eq!(view.highlighted(), Some("a"));
+}
+
+#[test]
+fn provider_refresh_selects_the_first_row_after_an_empty_page() {
+    let mut view = SourceView::new();
+    view.rebuild(&[], Some("No actions"), Some(String::new()));
+    view.paint();
+    view.reply(&["a", "b"]);
+    assert_eq!(view.highlighted(), Some("a"));
+    assert_eq!(view.enter().as_deref(), Some("a"));
+}
+
+#[test]
+fn provider_refresh_requires_a_selection_when_the_held_row_is_gone() {
+    for chosen in [false, true] {
+        let mut view = SourceView::new();
+        view.reply(&["a", "b", "c"]);
+        view.paint();
+        if chosen {
+            key(&mut view.palette, BareKey::Down);
+        }
+        let rest: &[&str] = if chosen { &["a", "c"] } else { &["b", "c"] };
+        view.reply(rest);
+        view.assert_selection_required();
+        // Neither a status, another page, nor setting the same query selects a row.
+        view.rebuild(rest, Some("Loading…"), Some(String::new()));
+        view.assert_selection_required();
+        view.reply(&["x", "y", "c"]);
+        view.assert_selection_required();
+        view.palette.set_query(String::new());
+        view.assert_selection_required();
+
+        // The first press highlights the row now at the old place.
+        view.reply(rest);
+        key(&mut view.palette, BareKey::Down);
+        let next = if chosen { "c" } else { "b" };
+        assert_eq!(view.highlighted(), Some(next));
+        assert_eq!(view.enter().as_deref(), Some(next));
+    }
+}
+
+#[test]
+fn provider_refresh_keeps_the_viewport_when_a_selection_is_required() {
+    let ids: Vec<_> = (0..40).map(|n| format!("{n:02}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut view = SourceView::new();
+    view.reply(&ids);
+    view.paint();
+    for _ in 0..30 {
+        key(&mut view.palette, BareKey::Down);
+    }
+    view.paint();
+    let mut rest = ids.clone();
+    rest.remove(30);
+    view.reply(&rest);
+    view.assert_selection_required();
+    assert!(view.palette.visible_entry_ids().contains(&"31"));
+    assert!(!view.palette.visible_entry_ids().contains(&"00"));
+    key(&mut view.palette, BareKey::Up);
+    assert_eq!(view.highlighted(), Some("31"));
+}
+
+#[test]
+fn provider_refresh_leaves_the_required_selection_by_click_or_query_edit() {
+    let gone = || {
+        let mut view = SourceView::new();
+        view.reply(&["a", "b", "c"]);
+        view.paint();
+        view.reply(&["b", "c"]);
+        view.assert_selection_required();
+        view
+    };
+    let mut view = gone();
+    let layout = view.palette.layout(Viewport {
+        cols: 80,
+        rows: 24,
+        ..Default::default()
+    });
+    // The heading is the first line, then "b", then "c".
+    let row = Position::new((layout.options_y + 2) as i32, (layout.rect.x + 2) as u16);
+    assert_eq!(view.palette.click(&layout, row), Outcome::None);
+    assert_eq!(view.enter().as_deref(), Some("c"));
+
+    let mut view = gone();
+    view.palette.insert_text("q");
+    assert_eq!(view.highlighted(), Some("b"));
+    view.reply(&["c", "b"]);
+    assert_eq!(view.enter().as_deref(), Some("c"));
+}
+
+#[test]
+fn provider_refresh_highlights_the_best_match_of_a_new_query() {
+    let mut view = SourceView::new();
+    view.reply(&["a", "b", "c"]);
+    view.paint();
+    key(&mut view.palette, BareKey::Down);
+    view.palette.insert_text("q");
+    // The rows still answer the old query, so painting them does not hold one.
+    view.paint();
+    assert_eq!(view.palette.held_id(), None);
+    view.reply(&["c", "b"]);
+    assert_eq!(view.highlighted(), Some("c"));
+
+    // A row chosen after the edit stays.
+    view.palette.insert_text("r");
+    key(&mut view.palette, BareKey::Down);
+    assert_eq!(view.palette.held_id(), Some("b"));
+    view.reply(&["a", "c", "b"]);
+    assert_eq!(view.highlighted(), Some("b"));
+    view.palette.insert_text("s");
+    key(&mut view.palette, BareKey::Down);
+    view.reply(&["a"]);
+    view.assert_selection_required();
+}
+
+#[test]
+fn provider_status_row_gives_way_to_the_first_destination_once_painted() {
+    for down_first in [false, true] {
+        let mut view = SourceView::new();
+        view.reply(&["status-loading"]);
+        view.paint();
+        assert_eq!(view.palette.held_id(), None);
+        view.reply(&["a", "b"]);
+        assert_eq!(view.highlighted(), Some("a"));
+        let expected = if down_first {
+            key(&mut view.palette, BareKey::Down);
+            "b"
+        } else {
+            "a"
+        };
+        assert_eq!(view.enter(), None, "the user has not seen this row");
+        // Another reply before the paint does not arm Enter.
+        view.reply(&["a", "b", "c"]);
+        assert_eq!(view.enter(), None);
+        view.paint();
+        assert_eq!(view.enter().as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn provider_status_row_is_not_the_automatic_highlight() {
+    let mut view = SourceView::new();
+    view.reply(&["status-a", "b", "status-c"]);
+    assert_eq!(view.highlighted(), Some("b"));
+    view.palette.insert_text("q");
+    assert_eq!(view.highlighted(), Some("b"));
+    view.reply(&["status-a", "status-c"]);
+    assert_eq!(view.highlighted(), Some("status-a"));
+}
+
+#[test]
+fn provider_status_row_shows_its_text_instead_of_activating() {
+    let mut view = SourceView::new();
+    view.reply(&["status-a", "b"]);
+    view.paint();
+    key(&mut view.palette, BareKey::Up);
+    assert_eq!(view.enter(), None);
+    let frame = view.paint();
+    assert!(frame.contains("status-a is not ready"), "{frame}");
+}
+
+#[test]
+fn provider_status_row_the_user_chose_is_held() {
+    let mut view = SourceView::new();
+    view.reply(&["status-a", "b"]);
+    view.paint();
+    key(&mut view.palette, BareKey::Up);
+    assert_eq!(view.palette.held_id(), Some("status-a"));
+    view.reply(&["new", "status-a", "b"]);
+    assert_eq!(view.highlighted(), Some("status-a"));
+    // Its message must not hide the request to select again.
+    assert_eq!(view.enter(), None);
+    view.reply(&["new", "b"]);
+    view.assert_selection_required();
+}

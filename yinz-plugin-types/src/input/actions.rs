@@ -721,6 +721,10 @@ pub enum Action {
         show_geometry: bool,
         show_all: bool,
         output_json: bool,
+        /// Answer without looking up pane commands and directories, whatever the other flags ask
+        /// for. The lookup can run a configured hook for every pane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_commands: bool,
     },
     ListTabs {
         show_state: bool,

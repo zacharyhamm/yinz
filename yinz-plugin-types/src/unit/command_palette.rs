@@ -29,6 +29,7 @@ fn palette_display_validation_rejects_ambiguous_controls_and_oversize_payloads()
         description: String::new(),
         handle: "1".into(),
         cells: None,
+        status: false,
     };
     assert!(Reply::Actions {
         actions: vec![action.clone()]
@@ -432,4 +433,22 @@ fn host_messages_round_trip_through_bare_json() {
         json!({"type":"dismiss","opening":2}),
     );
     check(Message::Disconnect, json!({"type":"disconnect"}));
+}
+
+#[test]
+fn palette_action_status_defaults_to_false_and_is_omitted() {
+    let wire = serde_json::json!({
+        "id": "host", "label": "Host", "description": "", "aliases": [], "handle": "1"
+    });
+    let action: Action = serde_json::from_value(wire.clone()).unwrap();
+    assert!(!action.status);
+    assert_eq!(serde_json::to_value(&action).unwrap(), wire);
+
+    let reporting = Action {
+        status: true,
+        ..action
+    };
+    let value = serde_json::to_value(&reporting).unwrap();
+    assert_eq!(value["status"], true);
+    assert_eq!(serde_json::from_value::<Action>(value).unwrap(), reporting);
 }

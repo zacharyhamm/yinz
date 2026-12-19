@@ -4893,6 +4893,7 @@ impl Screen {
                 selectable_tiled_panes_count,
                 selectable_floating_panes_count,
                 tab_id: tab.id(),
+                incarnation: Some(tab.agent_tab_incarnation().to_owned()),
                 has_bell_notification: tab.has_pending_bell()
                     && !self.core.active_tab_ids.values().any(|i| i == &tab.id()),
                 is_flashing_bell: tab.bell_flashing()

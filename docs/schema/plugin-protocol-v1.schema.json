@@ -2954,6 +2954,9 @@
             "ListPanes": {
               "additionalProperties": false,
               "properties": {
+                "omit_commands": {
+                  "type": "boolean"
+                },
                 "output_json": {
                   "type": "boolean"
                 },
@@ -6651,6 +6654,9 @@
             "array",
             "null"
           ]
+        },
+        "tab_incarnation": {
+          "type": "string"
         },
         "tab_position": {
           "anyOf": [
@@ -12908,6 +12914,9 @@
         },
         "label": {
           "type": "string"
+        },
+        "status": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -25123,6 +25132,9 @@
             "ListPanes": {
               "additionalProperties": false,
               "properties": {
+                "omit_commands": {
+                  "type": "boolean"
+                },
                 "output_json": {
                   "type": "boolean"
                 },
@@ -27317,6 +27329,9 @@
         },
         "has_bell_notification": {
           "type": "boolean"
+        },
+        "incarnation": {
+          "type": "string"
         },
         "is_flashing_bell": {
           "type": "boolean"

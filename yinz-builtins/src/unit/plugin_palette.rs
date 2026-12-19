@@ -91,6 +91,7 @@ fn item(id: &str, label: &str, description: &str) -> Action {
         description: escape_literal(description),
         aliases: vec![],
         cells: None,
+        status: false,
         handle: String::new(),
     }
 }

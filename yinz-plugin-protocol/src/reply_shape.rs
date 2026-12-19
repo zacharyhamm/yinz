@@ -314,7 +314,7 @@ impl Scope {
                 | "last_hook_at_ms",
                 WireShape::Null,
             )
-            | (Tab, "group", WireShape::Null)
+            | (Tab, "group" | "incarnation", WireShape::Null)
             | (Agent, "wait_reason", WireShape::Null)
             | (PaneTab, "terminal_id", WireShape::Null)
             | (PaneTabDescriptor, "initial_cwd", WireShape::Null)

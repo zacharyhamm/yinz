@@ -2,6 +2,7 @@
 
 use super::layouts::ensure_layout_info_permissions;
 use super::pane_creation::translate_plugin_path;
+use crate::live_destination;
 use crate::plugin_map::PluginEnv;
 use crate::{PaneId, PluginInstruction};
 use anyhow::ensure;
@@ -17,9 +18,9 @@ use yinz_ipc::ipc::{ClientToServerMsg, IpcSenderWithContext};
 use yinz_plugin_protocol::TypedReply;
 use yinz_routing::{wait_for_action_completion, wait_for_session_save, PLUGIN_SAVE_TIMEOUT};
 use yinz_runtime::errors::prelude::*;
-use yinz_types::data::{LayoutInfo, OrphanedPane, SessionConnection, WarpPlacement};
+use yinz_types::data::{ConnectToSession, OrphanedPane, SessionConnection, WarpPlacement};
 use yinz_types::input::actions::Action;
-use yinz_types::internal_ids::{SessionName, SupervisorId, TabId, TabNumber, TabPosition};
+use yinz_types::internal_ids::{SessionName, SupervisorId, TabId, TabNumber};
 
 pub(super) fn detach(env: &PluginEnv) {
     let action = Action::Detach;
@@ -41,14 +42,15 @@ pub(crate) fn resolve_host_directory(env: &PluginEnv, path: &str) -> Result<Path
     Ok(path)
 }
 
-pub(super) fn switch_session(
-    env: &PluginEnv,
-    session_name: Option<SessionName>,
-    tab_position: Option<TabPosition>,
-    pane_id: Option<yinz_types::pane_id::PaneId>,
-    layout: Option<LayoutInfo>,
-    cwd: Option<PathBuf>,
-) -> Result<()> {
+pub(super) fn switch_session(env: &PluginEnv, request: ConnectToSession) -> Result<()> {
+    let ConnectToSession {
+        name: session_name,
+        mut tab_position,
+        pane_id,
+        layout,
+        cwd,
+        tab_incarnation,
+    } = request;
     let err_context = || "Failed to switch session".to_string();
     if let Some(layout) = layout.as_ref() {
         ensure_layout_info_permissions(env, layout)?;
@@ -64,6 +66,22 @@ pub(super) fn switch_session(
         log::error!("Session names cannot contain \'/\'");
     } else {
         let client_id = env.client_id;
+        if let Some(tab_incarnation) = &tab_incarnation {
+            let session = session_name
+                .as_ref()
+                .context("A tab or pane destination requires a session name")?;
+            let choice = live_destination::Choice {
+                session,
+                tab_incarnation,
+                pane: pane_id,
+            };
+            let position = if *session == env.server_session.current() {
+                live_destination::confirm_here(&env.senders, &choice)
+            } else {
+                live_destination::confirm_in_peer(env.paths.socket_dir(), &choice)
+            };
+            tab_position = Some(position?);
+        }
         let tab_position = tab_position
             .map(TabNumber::try_from)
             .transpose()

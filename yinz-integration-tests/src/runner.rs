@@ -101,6 +101,8 @@ impl TestRunner {
     }
 
     /// SDK builtins must run from a verified server image. Use real PTYs with a scripted shell.
+    /// The session ends only after every other child of this process, so end in-process sessions
+    /// before it.
     pub fn start_with_plugin_server(self, script: &str) -> TestSession {
         let shell = test_env::init().join(test_env::unique_session_name());
         yinz_test_support::write_warm_script(&shell, script);

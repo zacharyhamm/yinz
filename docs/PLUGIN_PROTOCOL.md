@@ -889,7 +889,11 @@ interface NewPluginArgs {should_float: boolean | null; pane_id_to_replace: PaneI
 
 interface MessageToPlugin {plugin_url: string | null; destination_plugin_id: number | null; plugin_config: StringMap; message_name: string; message_payload: string | null; message_args: StringMap; new_plugin_args: NewPluginArgs | null; floating_pane_coordinates: FloatingPaneCoordinates | null;}
 
-interface ConnectToSession {name: string | null; tab_position: number | null; pane_id?: [number, boolean] | null; layout: LayoutInfo | null; cwd: string | null;}
+interface ConnectToSession {
+  name: string | null; tab_position: number | null; pane_id?: [number, boolean] | null; layout: LayoutInfo | null; cwd: string | null;
+  // TabInfo.incarnation of the tab the choice was listed under. See "Confirmed session switches".
+  tab_incarnation?: string | null;
+}
 
 type GitCheckout = 'Current' | {NewBranch: {branch: string; base: string}} | {NewWorktree: {branch: string; base: string; path: string}};
 
@@ -986,7 +990,11 @@ interface TabInfo {
   other_focused_client_slots?: (number | null)[];
   active_swap_layout_name: string | null; is_swap_layout_dirty: boolean;
   viewport_rows: Integer; viewport_columns: Integer; display_area_rows: Integer; display_area_columns: Integer;
-  selectable_tiled_panes_count: Integer; selectable_floating_panes_count: Integer; tab_id: number; has_bell_notification: boolean; is_flashing_bell: boolean;
+  selectable_tiled_panes_count: Integer; selectable_floating_panes_count: Integer; tab_id: number;
+  // Equal only while the same tab is open. A later tab can reuse tab_id but not this value.
+  // It is not a durable ID. Absent from an older host and from metadata it saved.
+  incarnation?: string | null;
+  has_bell_notification: boolean; is_flashing_bell: boolean;
 }
 
 interface PaneManifest {panes: Record<string, PaneInfo[]>;}
@@ -1244,7 +1252,8 @@ interface ActionPayloads {
   RenameTerminalPane: {pane_id: number; name: Bytes}; RenamePluginPane: {pane_id: number; name: Bytes}; RenameTab: {tab_index: number; name: Bytes};
   GoToTabById: ActionTab; CloseTabById: ActionTab; RenameTabById: ActionTab & {name: string}; RenameSession: {name: string};
   Reconfigure: {config: string; write_to_disk: boolean}; Notify: string; CliPipe: ActionPipe & {pipe_id: string; focus_plugin?: boolean}; KeybindPipe: ActionPipe & {plugin_id: number | null};
-  ListPanes: {show_tab: boolean; show_command: boolean; show_state: boolean; show_geometry: boolean; show_all: boolean; output_json: boolean};
+  ListPanes: {show_tab: boolean; show_command: boolean; show_state: boolean; show_geometry: boolean; show_all: boolean; output_json: boolean;
+    omit_commands?: boolean}; // Skips the pane command and directory lookup. Omitted when false.
   ListTabs: {show_state: boolean; show_dimensions: boolean; show_panes: boolean; show_layout: boolean; show_all: boolean; output_json: boolean};
   CurrentTabInfo: {output_json: boolean}; StackPanes: {pane_ids: PaneId[]}; ChangeFloatingPaneCoordinates: ActionPane & {coordinates: FloatingPaneCoordinates};
   TogglePaneBorderless: ActionPane; SetPaneBorderless: ActionPane & {borderless: boolean};
@@ -1387,6 +1396,21 @@ its tag. Stock clients use `"Pending"`, `"Ready"` and `"Complete"` for switches.
 A successful client reply carrying an inventory keeps the `{"Inventory": ...}`
 tag.
 
+#### Confirmed session switches
+
+`SwitchSession` with `tab_incarnation` confirms the choice in the destination
+session before it switches. Copy the value from the `TabInfo.incarnation` the
+tab or pane was listed under. The host asks the destination for its live panes
+and requires a tab with that incarnation. It replaces `tab_position` with the
+tab's live position. With `pane_id`, the pane must also exist, be selectable and
+not be suppressed. It can have moved to another tab.
+
+The command fails and the client stays attached if the tab or pane is gone, if
+the destination does not answer within 3 seconds, or if its server is too old
+to report incarnations. The destination can still close the tab between the
+confirmation and the client's attachment. Omit `tab_incarnation` to switch
+without this check.
+
 `PaneRenderReport` is built only while a plugin subscribes to it. A plugin's first event after it subscribes
 covers every pane, as of the latest report. Later events carry only the panes whose viewport, selection or
 cursor changed.
@@ -1520,7 +1544,7 @@ and `children`. The writer includes all three collections, and the reader
 applies the same rule to typed children.
 
 The direct tab query and `GetSessionList` tab entries accept absent or null
-`group`, and absent or empty `other_focused_client_slots`. Each populated
+`group` and `incarnation`, and absent or empty `other_focused_client_slots`. Each populated
 slot is null or an integer from 1 through 10. The direct and session pane
 paths accept absent or null `pane_tabs`, `multipane`, `display_title`,
 `last_agent_session_id`, and signed `last_hook_at_ms`. A populated pane-tabs

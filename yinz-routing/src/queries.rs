@@ -15,6 +15,7 @@ pub(super) fn list_panes(
     show_geometry: bool,
     show_all: bool,
     output_json: bool,
+    omit_commands: bool,
     senders: &ThreadSenders,
     cli_client_id: Option<ClientId>,
     os_input: Option<&dyn ClientTransport>,
@@ -24,7 +25,7 @@ pub(super) fn list_panes(
     let maybe_panes = request_panes_from_screen(senders, show_all).with_context(err_context)?;
 
     if let Some(mut pane_entries) = maybe_panes {
-        if show_command || show_all || output_json {
+        if !omit_commands && (show_command || show_all || output_json) {
             enrich_panes_with_pty_data(&mut pane_entries, senders).with_context(err_context)?;
         }
 

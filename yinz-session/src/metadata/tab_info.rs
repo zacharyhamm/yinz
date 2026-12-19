@@ -93,6 +93,7 @@ pub fn decode_from_kdl(kdl_document: &KdlDocument) -> Result<TabInfo, String> {
         optional_int_node!("selectable_floating_panes_count", usize).unwrap_or(0);
     let tab_id = TabId::try_from(optional_int_node!("tab_id", i64).unwrap_or(0))
         .map_err(|_| "tab_id is outside usize range")?;
+    let incarnation = optional_string_node!("incarnation");
     let group = optional_int_node!("group_id", i64)
         .map(|id| {
             Ok::<_, String>(yinz_types::tab_bar::TabGroupInfo {
@@ -121,6 +122,7 @@ pub fn decode_from_kdl(kdl_document: &KdlDocument) -> Result<TabInfo, String> {
         selectable_tiled_panes_count,
         selectable_floating_panes_count,
         tab_id,
+        incarnation,
         has_bell_notification: false,
         is_flashing_bell: false,
     })
@@ -210,6 +212,12 @@ pub fn encode_to_kdl(value: &TabInfo) -> anyhow::Result<KdlDocument> {
     let mut tab_id = KdlNode::new("tab_id");
     tab_id.push(i64::try_from(value.tab_id.get())?);
     kdl_doucment.nodes_mut().push(tab_id);
+
+    if let Some(incarnation) = &value.incarnation {
+        let mut node = KdlNode::new("incarnation");
+        node.push(incarnation.clone());
+        kdl_doucment.nodes_mut().push(node);
+    }
 
     Ok(kdl_doucment)
 }

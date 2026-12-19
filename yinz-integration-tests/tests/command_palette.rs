@@ -11,6 +11,9 @@ const DO: &[u8] = b"\x1b[112;7u"; // Ctrl+Alt+p, encoded with CSI u.
 #[path = "unit/command_palette/last_project.rs"]
 mod last_project;
 
+/// The prompt, then an echo of every line. Plugin servers own real PTYs.
+const SHELL: &str = "printf '$ '; exec cat";
+
 #[test]
 fn command_palette_refreshes_shortcuts_after_reconfigure_without_input() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
@@ -613,7 +616,7 @@ fn tab_group_palette_and_resurrection_preserve_names_membership_and_focus() {
 #[test]
 fn command_palette_creates_renames_navigates_and_confirms_closing() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config("load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }\npane_frame_style \"full\"")
+        .with_config("load_plugins clear-defaults=true {}\npane_frame_style \"full\"")
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
         .start();
     let root = yinz.expect_pty_spawn();
@@ -663,34 +666,21 @@ fn command_palette_creates_renames_navigates_and_confirms_closing() {
         !snapshot.contains("Name:") && snapshot.contains("TAB CONTENT")
     });
 
-    // Direct pane destinations switch tabs as well as focus the pane.
-    palette_query(&yinz, "Find pane…");
-    yinz.wait_until("pane picker ready", |s| {
-        s.contains("Esc Back") && !s.contains("Working")
-    });
-    yinz.send_stdin(b"terminal_0");
-    yinz.wait_until("pane found", |s| {
-        s.contains("› [terminal_0] palette-root") && !s.contains("Loading")
-    });
-    yinz.send_stdin(&keys::ENTER);
+    let focus = |pane: &yinz_integration_tests::FakePtyHandle| {
+        assert_eq!(
+            yinz.run_cli_action(CliAction::FocusPaneId {
+                pane_id: format!("terminal_{}", pane.terminal_id().get()),
+            }),
+            0
+        );
+    };
+    focus(&root);
     yinz.wait_until("original pane focused", |snapshot| {
         snapshot.contains("CHILD") && !snapshot.contains("TAB CONTENT")
     });
     yinz.send_stdin(b"root input");
     root.wait_for_stdin("destination receives input", |bytes| bytes == b"root input");
-    palette_query(&yinz, "Find tab…");
-    yinz.wait_until("tab picker ready", |s| {
-        s.contains("Esc Back") && !s.contains("Working")
-    });
-    yinz.send_stdin(b"palette-renamed-tab");
-    yinz.wait_until("tab picker finds renamed tab", |snapshot| {
-        snapshot
-            .lines()
-            .iter()
-            .any(|line| line.contains('›') && line.contains("palette-renamed-tab"))
-            && !snapshot.contains("Loading")
-    });
-    yinz.send_stdin(&keys::ENTER);
+    focus(&tab_shell);
     yinz.wait_until("tab destination focused", |snapshot| {
         snapshot.contains("TAB CONTENT") && !snapshot.contains("CHILD")
     });
@@ -718,18 +708,7 @@ fn command_palette_creates_renames_navigates_and_confirms_closing() {
     });
     assert!(tab_shell.is_exited());
 
-    palette_query(&yinz, "Find pane…");
-    yinz.wait_until("pane picker ready", |s| {
-        s.contains("Esc Back") && !s.contains("Working")
-    });
-    yinz.send_stdin(b"palette-child");
-    yinz.wait_until("child found", |s| {
-        s.contains("› [terminal_1] palette-child") && !s.contains("Loading")
-    });
-    yinz.send_stdin(&keys::ENTER);
-    yinz.wait_until("child focused", |snapshot| {
-        !snapshot.contains("> palette-child")
-    });
+    focus(&child);
     palette_query(&yinz, "Close pane…");
     yinz.wait_until("pane confirmation identifies target", |snapshot| {
         snapshot.contains(&format!("Close [{}] palette-child", child.terminal_id()))
@@ -745,6 +724,106 @@ fn command_palette_creates_renames_navigates_and_confirms_closing() {
     yinz.quit();
 }
 
+/// The Find pickers reach panes and tabs the native palette just created. SDK builtins need a
+/// real plugin server, so this half has real PTYs.
+#[test]
+fn command_palette_finds_created_tabs_and_panes() {
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }\npane_frame_style \"full\"")
+        .with_layout(LayoutInfo::Stringified("layout { pane name=\"palette-root\"; }".into()))
+        .start_with_plugin_server("printf 'PANE-%s$ ' \"$YINZ_PANE_ID\"; exec cat");
+    yinz.wait_until("shell ready", |s| s.contains("PANE-0$"));
+    palette_query(&yinz, "New pane…");
+    yinz.wait_until("creation form opened", |s| s.contains("Placement:"));
+    yinz.send_stdin(b"palette-child\r/tmp\r\x1b[C\r\r");
+    yinz.wait_until("named child created", |s| {
+        s.contains("palette-child") && s.contains("PANE-1$")
+    });
+    palette_query(&yinz, "New tab…");
+    yinz.wait_until("new tab form opened", |s| s.contains("Directory:"));
+    yinz.send_stdin(b"palette-tab\r/tmp\r\r");
+    yinz.wait_until("new tab focused", |s| {
+        s.contains("PANE-2$") && !s.contains("PANE-1$")
+    });
+    palette_query(&yinz, "Rename tab…");
+    replace_name(&yinz, "palette-renamed-tab");
+    yinz.wait_until("tab rename submitted", |s| {
+        !s.contains("Name:") && s.contains("PANE-2$")
+    });
+
+    // Direct pane destinations switch tabs as well as focus the pane.
+    find_destination(
+        &yinz,
+        "Find pane…",
+        "terminal_0",
+        "[terminal_0] palette-root",
+    );
+    yinz.wait_until("original pane focused", |s| {
+        s.contains("PANE-1$") && !s.contains("PANE-2$")
+    });
+    yinz.send_stdin(b"root input");
+    yinz.wait_until("destination receives input", |s| {
+        s.contains("PANE-0$ root input")
+    });
+    find_destination(
+        &yinz,
+        "Find tab…",
+        "palette-renamed-tab",
+        "palette-renamed-tab",
+    );
+    yinz.wait_until("tab destination focused", |s| {
+        s.contains("PANE-2$") && !s.contains("PANE-1$")
+    });
+    find_destination(
+        &yinz,
+        "Find pane…",
+        "palette-child",
+        "[terminal_1] palette-child",
+    );
+    yinz.wait_until("child tab focused", |s| {
+        s.contains("PANE-1$") && !s.contains("PANE-2$") && !s.contains("Esc Back")
+    });
+    yinz.send_stdin(b"child input");
+    yinz.wait_until("child receives input", |s| {
+        s.contains("PANE-1$ child input")
+    });
+    yinz.quit();
+}
+
+/// Choose the highlighted result for `query` in one of the session palette's Find pickers.
+fn find_destination(
+    yinz: &yinz_integration_tests::TestSession,
+    command: &str,
+    query: &str,
+    row: &str,
+) {
+    highlight_destination(yinz, command, query, row);
+    yinz.send_stdin(&keys::ENTER);
+}
+
+fn highlighted(snapshot: &yinz_integration_tests::GridSnapshot, row: &str) -> bool {
+    snapshot
+        .lines()
+        .iter()
+        .any(|line| line.contains('›') && line.contains(row))
+}
+
+fn highlight_destination(
+    yinz: &yinz_integration_tests::TestSession,
+    command: &str,
+    query: &str,
+    row: &str,
+) {
+    palette_query(yinz, command);
+    yinz.wait_until("destination picker ready", |s| {
+        s.contains("Esc Back") && !s.contains("Working")
+    });
+    yinz.send_stdin(query.as_bytes());
+    yinz.wait_until("destination highlighted", |s| {
+        highlighted(s, row) && !s.contains("Loading")
+    });
+}
+
 #[test]
 fn command_palette_new_session_validates_then_hands_off_name_and_directory() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
@@ -752,8 +831,7 @@ fn command_palette_new_session_validates_then_hands_off_name_and_directory() {
             "load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }",
         )
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    yinz.expect_pty_spawn().output(PROMPT);
+        .start_with_plugin_server(SHELL);
     yinz.wait_until("shell ready", |snapshot| snapshot.contains("$"));
     palette_query(&yinz, "New session…");
     yinz.wait_until("session form opened", |snapshot| {
@@ -787,13 +865,10 @@ fn command_palette_new_session_validates_then_hands_off_name_and_directory() {
 
 #[test]
 fn command_palette_switches_to_a_live_session() {
-    // The in-process host's session scanner belongs to the first server.
     let mut source = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }\ndisable_session_metadata false")
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    let source_pane = source.expect_pty_spawn();
-    source_pane.output(b"SOURCE_SESSION\r\n$ ");
+        .start_with_plugin_server(SHELL);
     let mut destination = TestRunner::new(TERMINAL_SIZE)
         .skip_concurrency_slot()
         .with_config("load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }\ndisable_session_metadata false")
@@ -804,8 +879,9 @@ fn command_palette_switches_to_a_live_session() {
 
     source.wait_until("source ready", |snapshot| snapshot.contains("$"));
     palette_query(&source, "Switch session…");
-    source.wait_until("session picker ready", |s| {
-        s.contains("Esc Back") && !s.contains("Working")
+    let current = format!("Local / {} — Current session", source.session_name());
+    source.wait_until("the picker marks the current session", |s| {
+        s.contains(&current)
     });
     source.send_stdin(destination.session_name().as_bytes());
     source.wait_until("live session is offered", |snapshot| {
@@ -821,14 +897,15 @@ fn command_palette_switches_to_a_live_session() {
     destination_pane.wait_for_stdin("input reached destination", |bytes| {
         bytes == b"destination input"
     });
-    // These in-process servers share one scanner, so the destination cannot offer a return trip.
+    // The source reaps every child of this process, so the destination ends first. Its clients
+    // include the one that left the source, whose server is ended by name.
+    destination.quit();
     yinz_session::sessions::kill_session(
         &yinz_integration_tests::test_env::paths(),
         &yinz_types::internal_ids::SessionName::new(source.session_name()),
     )
     .unwrap();
-    source.quit();
-    destination.wait_for_exit();
+    source.wait_for_exit();
 }
 
 #[test]
@@ -836,8 +913,7 @@ fn command_palette_saves_and_renames_the_session() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }\nsession_serialization false")
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    yinz.expect_pty_spawn().output(PROMPT);
+        .start_with_plugin_server(SHELL);
     yinz.wait_until("shell ready", |snapshot| snapshot.contains("$"));
     palette_query(&yinz, "Save current session");
     yinz.wait_for_serialized_session();
@@ -858,7 +934,6 @@ fn command_palette_saves_and_renames_the_session() {
     yinz.send_stdin(&keys::ESC);
     yinz.send_stdin(&keys::ESC);
     yinz.quit();
-    assert_eq!(yinz.orphan_sweeps(), vec![name]);
 }
 
 #[test]
@@ -915,9 +990,7 @@ fn command_palette_offers_saved_sessions_and_keeps_source_when_resurrection_fail
             "load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }",
         )
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    let pane = source.expect_pty_spawn();
-    pane.output(PROMPT);
+        .start_with_plugin_server(SHELL);
     source.wait_until("source ready", |snapshot| snapshot.contains("$"));
     palette_query(&source, "Switch session…");
     source.wait_until("session picker ready", |s| {
@@ -937,8 +1010,8 @@ fn command_palette_offers_saved_sessions_and_keeps_source_when_resurrection_fail
     });
     source.send_stdin(DO);
     source.send_stdin(b"still here");
-    pane.wait_for_stdin("failed resurrection preserves source input", |bytes| {
-        bytes == b"still here"
+    source.wait_until("failed resurrection preserves source input", |s| {
+        s.contains("$ still here")
     });
 
     source.quit();
@@ -1850,8 +1923,7 @@ fn command_palette_suspends_notifications_mode_and_restores_history() {
 fn session_palette_loads_by_default_and_keeps_clients_independent() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    yinz.expect_pty_spawn().output(PROMPT);
+        .start_with_plugin_server(SHELL);
     yinz.wait_until("shell ready", |s| s.contains("$"));
     palette_query(&yinz, "New session…");
     yinz.wait_until("session form loaded by default", |s| {
@@ -1915,9 +1987,7 @@ fn session_palette_notifications_and_cancel_first_disconnect_confirmation() {
             "load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }",
         )
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(PROMPT);
+        .start_with_plugin_server(SHELL);
     yinz.wait_until("shell ready", |s| s.contains("$"));
     assert_eq!(
         yinz.run_cli_action(CliAction::Notify {
@@ -1945,8 +2015,8 @@ fn session_palette_notifications_and_cancel_first_disconnect_confirmation() {
     yinz.send_stdin(&keys::ENTER);
     yinz.wait_until("cancel returned to root", |s| s.contains("Esc Close"));
     other.send_stdin(b"still connected");
-    shell.wait_for_stdin("Cancel kept other client connected", |bytes| {
-        bytes.ends_with(b"still connected")
+    other.wait_until("Cancel kept other client connected", |s| {
+        s.contains("$ still connected")
     });
     other.quit();
     yinz.quit();
@@ -1966,7 +2036,7 @@ fn session_palette_directory_picker_keeps_notifications_suspended_until_close() 
         .with_layout(LayoutInfo::Stringified(format!(
             "layout {{ pane cwd={root_path:?}; }}",
         )))
-        .start_with_plugin_server("printf '$ '; exec cat");
+        .start_with_plugin_server(SHELL);
     yinz.wait_until("shell ready", |s| s.contains("$"));
     assert_eq!(
         yinz.run_cli_action(CliAction::Notify {
@@ -2044,12 +2114,10 @@ fn session_palette_finds_panes_in_other_sessions() {
 }
 
 fn session_palette_cross_session_destination(command: &str) {
-    // The in-process host's session scanner belongs to the first server.
     let mut source = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }\ndisable_session_metadata false")
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    source.expect_pty_spawn().output(PROMPT);
+        .start_with_plugin_server(SHELL);
     source.wait_until("source ready", |s| s.contains("$"));
     let mut destination = TestRunner::new(TERMINAL_SIZE)
         .skip_concurrency_slot()
@@ -2091,21 +2159,210 @@ fn session_palette_cross_session_destination(command: &str) {
             Some(yinz_types::data::PaneId::Terminal(target.terminal_id()))
         );
     }
-    source.quit();
+    // The source reaps every child of this process, so the destination ends first.
     destination.quit();
+    source.quit();
+}
+
+#[test]
+fn session_palette_refuses_a_replaced_tab_and_keeps_the_source_attached() {
+    session_palette_refuses_a_replaced_destination("Find tab…");
+}
+
+#[test]
+fn session_palette_refuses_a_pane_of_a_replaced_tab_and_keeps_the_source_attached() {
+    session_palette_refuses_a_replaced_destination("Find pane…");
+}
+
+/// The highlighted tab closes and another takes its ID before Enter. The source may have refreshed
+/// by then, so the choice is either refused inline or no longer highlighted. It never switches.
+fn session_palette_refuses_a_replaced_destination(command: &str) {
+    use yinz_types::internal_ids::{TabId, TabNumber};
+    let mut source = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }\ndisable_session_metadata false")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server(SHELL);
+    source.wait_until("source ready", |s| s.contains("$"));
+    let mut destination = TestRunner::new(TERMINAL_SIZE)
+        .skip_concurrency_slot()
+        .with_config("load_plugins clear-defaults=true {}\ndisable_session_metadata false")
+        .with_layout(LayoutInfo::Stringified("layout { tab focus=true { pane name=\"bystander-pane\"; }; tab { pane name=\"closing-pane\"; }; }".into()))
+        .start();
+    destination
+        .expect_pty_spawn_for(TerminalId::new(0))
+        .output(b"BYSTANDER CONTENT");
+    destination
+        .expect_pty_spawn_for(TerminalId::new(1))
+        .output(b"CLOSING CONTENT");
+    destination.wait_until("destination ready", |s| s.contains("BYSTANDER CONTENT"));
+
+    highlight_destination(&source, command, "closing-pane", "closing-pane");
+    assert_eq!(
+        destination.run_cli_action(CliAction::CloseTab {
+            tab_id: Some(TabId::new(1)),
+        }),
+        0
+    );
+    let (status, created) = destination.run_cli_action_reporting(CliAction::NewTab {
+        name: None,
+        layout: None,
+        layout_string: Some("layout { pane name=\"replacement-pane\"; }".into()),
+        layout_dir: None,
+        cwd: None,
+        initial_command: vec![],
+        initial_plugin: None,
+        close_on_exit: false,
+        start_suspended: false,
+        block_until_exit_success: false,
+        block_until_exit_failure: false,
+        block_until_exit: false,
+        no_focus: false,
+    });
+    assert_eq!(status, 0, "{created}");
+    assert_eq!(
+        created.trim(),
+        "1",
+        "the new tab reuses the closed tab's ID"
+    );
+    let replacement = destination.expect_pty_spawn();
+    replacement.output(b"REPLACEMENT CONTENT");
+    assert_eq!(
+        destination.run_cli_action(CliAction::GoToTab {
+            index: TabNumber::new(1),
+        }),
+        0
+    );
+    destination.wait_until("the other destination tab is active", |s| {
+        s.contains("BYSTANDER CONTENT") && !s.contains("REPLACEMENT CONTENT")
+    });
+
+    source.send_stdin(&keys::ENTER);
+    source.wait_until("the closed destination is refused or gone", |s| {
+        !s.contains("Working") && (s.contains("Select again") || !highlighted(s, "closing-pane"))
+    });
+    source.send_stdin(DO);
+    source.wait_until("the palette closes", |s| {
+        !s.contains("Esc Back") && !s.contains("closing-pane")
+    });
+    // This input follows Enter through the same client, so Enter has been handled.
+    source.send_stdin(b"still attached\r");
+    source.wait_until("the source shell takes input and answers", |s| {
+        s.text.matches("still attached").count() == 2
+    });
+    let untouched = destination.snapshot();
+    assert!(
+        untouched.contains("BYSTANDER CONTENT") && !untouched.contains("REPLACEMENT CONTENT"),
+        "{untouched}"
+    );
+
+    find_destination(&source, command, "replacement-pane", "replacement-pane");
+    let connection = source.take_session_switch();
+    assert_eq!(
+        connection.name.as_ref().map(|name| name.as_str()),
+        Some(destination.session_name())
+    );
+    assert_eq!(connection.tab_position, Some(TabNumber::new(2)));
+    if command == "Find pane…" {
+        assert_eq!(
+            connection.pane_id,
+            Some(yinz_types::data::PaneId::Terminal(
+                replacement.terminal_id()
+            ))
+        );
+    }
+    // The source reaps every child of this process, so the destination ends first.
+    destination.quit();
+    source.quit();
+}
+
+/// Hosts whose aliases differ only where a row would clip them still show which is which.
+#[test]
+fn session_palette_distinguishes_colliding_ssh_aliases() {
+    use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
+    yinz_integration_tests::test_env::init();
+    let paths = yinz_integration_tests::test_env::paths();
+    let alias = |region: &str, part: &str| {
+        format!(
+            "build-{}-{region}-{}-{part}-{}.net",
+            "x".repeat(40),
+            "z".repeat(30),
+            "y".repeat(32)
+        )
+    };
+    for region in ["east", "west"] {
+        for part in ["a", "b", "failed"] {
+            yinz_runtime::remote_hosts::remember(paths.cache_dir(), &alias(region, part)).unwrap();
+        }
+    }
+    // Discovery runs `ssh … -- <host> <command>`. The aliases are longer than a row.
+    let bin = tempfile::tempdir().unwrap();
+    let sessions = serde_json::json!({
+        "yinz_version": VERSION,
+        "contract_version": CLIENT_SERVER_CONTRACT_VERSION,
+        "bootstrap_version": REMOTE_BOOTSTRAP_VERSION,
+        "sessions": [["shared-work", {"secs": 60, "nanos": 0}, "Running"]],
+    });
+    yinz_test_support::write_warm_script(
+        &bin.path().join("ssh"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*-failed-*) echo 'Connection refused' >&2; exit 255 ;;\nesac\necho '{sessions}'\n"
+        ),
+    );
+    let search_path = std::env::join_paths(
+        std::iter::once(bin.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(
+            "load_plugins clear-defaults=true {{ \"yinz:session-palette\" {{ shared true; }}; }}\nenv {{ PATH {search_path:?}; }}"
+        ))
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server(SHELL);
+    yinz.wait_until("shell ready", |s| s.contains("$"));
+    palette_query(&yinz, "Switch session…");
+    yinz.wait_until("session picker ready", |s| {
+        s.contains("Esc Back") && !s.contains("Working")
+    });
+    let rows = |query: &str, status: &str, count: usize| {
+        yinz.send_stdin(&keys::ctrl('u'));
+        yinz.send_stdin(query.as_bytes());
+        let found = |s: &yinz_integration_tests::GridSnapshot| {
+            s.lines()
+                .iter()
+                .filter(|line| line.contains("-east-") || line.contains("-west-"))
+                .map(|line| line.trim_matches(|c: char| "│› ".contains(c)).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let snapshot = yinz.wait_until("every matching host is listed", |s| {
+            s.contains(&format!("> {query}"))
+                && s.text.matches(status).count() == count
+                && found(s).len() == count
+        });
+        let rows = found(&snapshot);
+        let distinct: std::collections::BTreeSet<_> = rows.iter().collect();
+        assert_eq!(distinct.len(), count, "{snapshot}");
+        for region in ["east", "west"] {
+            assert_eq!(
+                rows.iter().filter(|row| row.contains(region)).count(),
+                count / 2,
+                "{snapshot}"
+            );
+        }
+    };
+    rows("shared-work", "Running", 4);
+    rows("failed", "— discovery", 2);
+    yinz.quit();
 }
 
 #[test]
 fn session_palette_confirms_killing_others_and_deleting_their_saved_state() {
     use yinz_types::input::actions::Action;
 
-    // The in-process host's session scanner belongs to the first server.
     let mut source = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }\ndisable_session_metadata false")
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    let shell = source.expect_pty_spawn();
-    shell.output(PROMPT);
+        .start_with_plugin_server(SHELL);
     source.wait_until("source ready", |s| s.contains("$"));
     let mut destination = TestRunner::new(TERMINAL_SIZE)
         .skip_concurrency_slot()
@@ -2144,7 +2401,10 @@ fn session_palette_confirms_killing_others_and_deleting_their_saved_state() {
     source.wait_until("kill completed", |s| {
         !s.contains("Esc Close") && !s.contains("Esc Back") && !s.contains("Working…")
     });
-    assert!(!shell.is_exited(), "bulk kill excludes the current session");
+    source.send_stdin(b"still running");
+    source.wait_until("bulk kill excludes the current session", |s| {
+        s.contains("$ still running")
+    });
 
     let saved = yinz_integration_tests::test_env::paths()
         .session_info_dir()
@@ -2184,9 +2444,7 @@ fn session_palette_disconnect_targets_preserve_watchers() {
             "load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }",
         )
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    let shell = host.expect_pty_spawn();
-    shell.output(PROMPT);
+        .start_with_plugin_server(SHELL);
     host.wait_until("host ready", |s| s.contains("$"));
     let watcher = host.attach_watcher(TERMINAL_SIZE);
     watcher.wait_until("watcher connected", |s| s.contains("$"));
@@ -2220,8 +2478,7 @@ fn session_palette_disconnect_targets_preserve_watchers() {
         String::from_utf8_lossy(bytes).contains("Disconnected by host")
     });
     client.quit();
-    assert!(!shell.is_exited());
-    shell.output(b"\r\nwatcher-survived\r\n");
+    host.send_stdin(b"watcher-survived\r");
     watcher.wait_until("watcher remains connected", |s| {
         s.contains("watcher-survived")
     });

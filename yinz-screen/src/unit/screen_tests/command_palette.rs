@@ -2860,6 +2860,7 @@ fn plugin_palette_rejects_obsolete_work_and_scopes_close_to_its_opening_with_sou
                     description: String::new(),
                     handle: "handle".into(),
                     cells: None,
+                    status: false,
                 }],
             }),
         })
@@ -3067,6 +3068,7 @@ fn plugin_palette_sections_sort_by_title_then_owner_and_timeout_independently_wi
                             description: String::new(),
                             handle: "1".into(),
                             cells: None,
+                            status: false,
                         }],
                     }),
                 },
@@ -3247,6 +3249,7 @@ fn plugin_palette_filter_submission_refreshes_results_and_releases_old_handles()
                     description: String::new(),
                     handle: handle.into(),
                     cells: None,
+                    status: false,
                 }],
             }),
         })
@@ -3345,6 +3348,7 @@ fn plugin_palette_replacements_release_handles_and_nested_removal_restores_root_
         description: String::new(),
         handle: handle.into(),
         cells: None,
+        status: false,
     };
     let next = || {
         requests
@@ -3555,6 +3559,7 @@ fn plugin_palette_completion_clears_saved_searches_and_keeps_the_new_initial_que
                 aliases: vec![],
                 handle: "run".into(),
                 cells: None,
+                status: false,
             }]
         };
         let view = |query: &str| View::Actions {
@@ -3764,6 +3769,7 @@ fn root_palette_escape_cancels_discovery_and_debounce_with_source(static_actions
                     description: String::new(),
                     handle: "late".into(),
                     cells: None,
+                    status: false,
                 }],
             }),
         }));
@@ -7759,6 +7765,7 @@ fn palette_completion_notifications_are_scoped_and_readable() {
                         aliases: vec![],
                         handle: "save".into(),
                         cells: None,
+                        status: false,
                     }],
                 }),
             }));
@@ -7800,6 +7807,7 @@ fn palette_completion_notifications_are_scoped_and_readable() {
                                 aliases: vec![],
                                 handle: "export".into(),
                                 cells: None,
+                                status: false,
                             }],
                             source: None,
                             initial_query: String::new(),
@@ -8127,6 +8135,7 @@ fn suspended_palette_keeps_notifications_hidden_and_releases_mode_only_on_close(
                     description: String::new(),
                     aliases: vec![],
                     cells: None,
+                    status: false,
                 }],
             }),
         }));
@@ -8233,6 +8242,7 @@ fn dynamic_palette_refresh_recovers_after_execution_error_and_stops_after_close(
         description: String::new(),
         aliases: vec![],
         cells: None,
+        status: false,
     };
     screen.plugin_palette_instruction(command(Command::Register {
         id: "test".into(),
@@ -8500,6 +8510,7 @@ fn plugin_markdown_survives_results_forms_and_text_view_transitions() {
                 aliases: vec![],
                 handle: "edit".into(),
                 cells: None,
+                status: false,
             }],
         }),
     }));
@@ -9963,6 +9974,7 @@ fn plugin_table_refresh_validates_shape_and_preserves_original_handle() {
         description: String::new(),
         aliases: vec![],
         cells,
+        status: false,
     };
     screen.plugin_palette_instruction(command(Command::Register {
         id: "table".into(),
@@ -10217,6 +10229,7 @@ fn client_timezone_palette_discovery_execution_and_refresh_use_current_report() 
                 description: String::new(),
                 aliases: vec![],
                 cells: None,
+                status: false,
             }],
         }),
     }));
@@ -10242,6 +10255,7 @@ fn client_timezone_palette_discovery_execution_and_refresh_use_current_report() 
                 description: String::new(),
                 aliases: vec![],
                 cells: None,
+                status: false,
             }],
         }),
     }));
@@ -10275,4 +10289,371 @@ fn manifest_reset_refreshes_palette_shortcuts_without_changing_mode() {
     let rendered = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(rendered.contains("> Fullscreen"), "{rendered}");
     assert!(!rendered.contains("Alt z"), "{rendered}");
+}
+
+/// A provider's nested source view, played against the real screen.
+struct SourceView {
+    screen: Screen,
+    to_server: channels::Receiver<(ServerInstruction, ErrorContext)>,
+    requests: Receiver<(PluginInstruction, ErrorContext)>,
+    grid: Grid,
+    scope: yinz_types::command_palette::Scope,
+    next_handle: usize,
+}
+
+impl SourceView {
+    fn open(screen: Screen) -> Self {
+        Self::open_with(screen, vec![], String::new())
+    }
+
+    fn open_with(
+        mut screen: Screen,
+        actions: Vec<yinz_types::command_palette::Action>,
+        initial_query: String,
+    ) -> Self {
+        use yinz_types::command_palette::{Command, Message, Reply, View};
+        let to_server = screen_wired_to_server(&mut screen);
+        let (sender, requests) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+        let mut view = Self {
+            screen,
+            to_server,
+            requests,
+            grid: grid_for_render_snapshot(SIZE),
+            scope: yinz_types::command_palette::Scope {
+                registration: String::new(),
+                opening: 0,
+                view: 0,
+                revision: 0,
+            },
+            next_handle: 0,
+        };
+        view.command(Command::Register {
+            id: "sessions".into(),
+            title: "Sessions".into(),
+            registration: "1".into(),
+            static_actions: true,
+        });
+        view.screen.toggle_command_palette(CLIENT);
+        view.discovered();
+        view.reply(&["unique-source"]);
+        view.screen
+            .command_palette_handles_input(&None, b"unique-source", false, CLIENT);
+        view.key(BareKey::Enter);
+        let scope = view
+            .messages()
+            .into_iter()
+            .find_map(|message| match message {
+                Message::Execute { scope, .. } => Some(scope),
+                _ => None,
+            })
+            .expect("the provider's root action");
+        view.command(Command::Reply {
+            scope,
+            result: Ok(Reply::View {
+                view: View::Actions {
+                    title: "Switch session".into(),
+                    description: String::new(),
+                    initial_query,
+                    source: Some("source".into()),
+                    columns: vec![],
+                    actions,
+                },
+            }),
+        });
+        view
+    }
+
+    fn command(&mut self, command: yinz_types::command_palette::Command) {
+        use std::sync::{atomic::AtomicBool, Arc};
+        self.screen
+            .plugin_palette_instruction(yinz_bus::command_palette::Instruction::Command {
+                owner: yinz_bus::command_palette::Owner {
+                    plugin_id: PluginId::new(50),
+                    generation: 9,
+                    client_id: Some(CLIENT),
+                },
+                client: CLIENT,
+                unavailable: Arc::new(AtomicBool::new(false)),
+                command,
+            });
+    }
+
+    fn messages(&self) -> Vec<yinz_types::command_palette::Message> {
+        self.requests
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                PluginInstruction::PluginPalette(delivery) => Some(delivery.message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The row that the latest discovery asks the provider to keep.
+    fn discovered(&mut self) -> Option<String> {
+        use yinz_types::command_palette::Message;
+        let (scope, viewport) = self
+            .messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::Discover { scope, context, .. } => Some((scope, context.viewport)),
+                _ => None,
+            })
+            .next_back()
+            .expect("a discovery");
+        self.scope = scope;
+        viewport.and_then(|viewport| viewport.selected_id)
+    }
+
+    /// The provider's periodic refresh.
+    fn refresh(&mut self) -> Option<String> {
+        let scope = self.scope.clone();
+        assert!(self.screen.plugin_palette_instruction(
+            yinz_bus::command_palette::Instruction::Refresh {
+                client: CLIENT,
+                scope,
+            }
+        ));
+        self.discovered()
+    }
+
+    /// Answer the latest discovery. Rows whose ID starts with `status-` report a state. Returns
+    /// the number this reply's handles end with.
+    fn reply(&mut self, ids: &[&str]) -> usize {
+        use yinz_types::command_palette::{Command, Reply};
+        self.next_handle += 1;
+        let number = self.next_handle;
+        let actions = ids.iter().map(|id| source_action(id, number)).collect();
+        self.command(Command::Reply {
+            scope: self.scope.clone(),
+            result: Ok(Reply::Actions { actions }),
+        });
+        number
+    }
+
+    fn paint(&mut self) -> String {
+        render_frame_into(&mut self.screen, &self.to_server, CLIENT, &mut self.grid)
+    }
+
+    fn key(&mut self, key: BareKey) {
+        palette_key(&mut self.screen, key);
+    }
+
+    /// The handle that Enter executes, if it executes any.
+    fn enter(&mut self) -> Option<String> {
+        use yinz_types::command_palette::Message;
+        let _ = self.messages();
+        self.key(BareKey::Enter);
+        self.messages()
+            .into_iter()
+            .find_map(|message| match message {
+                Message::Execute { handle, .. } => Some(handle),
+                _ => None,
+            })
+    }
+
+    fn highlighted(&self) -> Option<String> {
+        self.screen.palette.command_palettes[&CLIENT]
+            .widget()
+            .selected_entry()
+            .map(|entry| entry.label.clone())
+    }
+}
+
+fn source_action(id: &str, number: usize) -> yinz_types::command_palette::Action {
+    let status = id.starts_with("status-");
+    yinz_types::command_palette::Action {
+        id: id.into(),
+        label: id.into(),
+        description: if status {
+            format!("{id} is not ready")
+        } else {
+            String::new()
+        },
+        aliases: vec![],
+        handle: format!("{id}#{number}"),
+        cells: None,
+        status,
+    }
+}
+
+#[test]
+fn plugin_palette_refresh_executes_the_row_the_user_saw() {
+    let mut view = SourceView::open(screen());
+    assert_eq!(view.discovered(), None);
+    view.reply(&["a", "b", "c"]);
+    let frame = view.paint();
+    assert!(frame.contains("› a"), "{frame}");
+    assert_eq!(view.refresh().as_deref(), Some("a"));
+    let latest = view.reply(&["new", "c", "b", "a"]);
+    assert_eq!(view.enter(), Some(format!("a#{latest}")));
+}
+
+#[test]
+fn plugin_palette_refresh_sends_nothing_after_the_held_row_is_gone() {
+    let mut view = SourceView::open(screen());
+    view.discovered();
+    view.reply(&["a", "b", "c"]);
+    view.paint();
+    view.key(BareKey::Down);
+    assert_eq!(view.refresh().as_deref(), Some("b"));
+    view.reply(&["a", "c"]);
+    assert_eq!(view.enter(), None);
+    let frame = view.paint();
+    assert!(frame.contains("Select again"), "{frame}");
+    assert_eq!(view.enter(), None);
+    // The next request says that no row must be kept, and its reply selects none.
+    assert_eq!(view.refresh(), None);
+    let latest = view.reply(&["a", "c"]);
+    assert_eq!(view.enter(), None);
+    view.key(BareKey::Down);
+    assert_eq!(view.enter(), Some(format!("c#{latest}")));
+}
+
+#[test]
+fn plugin_palette_refresh_names_no_row_until_one_is_held() {
+    let mut view = SourceView::open(screen());
+    assert_eq!(view.discovered(), None);
+    view.reply(&["a", "b"]);
+    assert_eq!(view.refresh(), None, "not painted");
+    view.reply(&["status-a"]);
+    view.paint();
+    assert_eq!(view.refresh(), None, "a status row");
+    view.reply(&["status-a", "b"]);
+    view.paint();
+    assert_eq!(view.refresh().as_deref(), Some("b"));
+    view.reply(&["status-a", "b"]);
+    view.key(BareKey::Up);
+    assert_eq!(
+        view.refresh().as_deref(),
+        Some("status-a"),
+        "a status row the user moved to"
+    );
+}
+
+#[test]
+fn plugin_palette_refresh_holds_a_row_of_the_opening_page() {
+    let mut view = SourceView::open_with(
+        screen(),
+        vec![source_action("a", 0), source_action("b", 0)],
+        "first\nquery".into(),
+    );
+    view.paint();
+    // Sent before the first paint, so it names no row.
+    assert_eq!(view.discovered(), None);
+    view.reply(&["b", "a"]);
+    assert_eq!(view.highlighted().as_deref(), Some("a"));
+}
+
+#[test]
+fn plugin_palette_refresh_keeps_a_highlight_moved_across_the_page_boundary() {
+    for found in [true, false] {
+        let rows: Vec<_> = (0..98).map(|n| format!("r{n}")).collect();
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let mut view = SourceView::open(screen());
+        view.discovered();
+        view.reply(&rows);
+        view.paint();
+        for _ in 0..50 {
+            view.key(BareKey::Down);
+        }
+        view.paint();
+        assert_eq!(view.refresh().as_deref(), Some("r50"));
+        for _ in 50..97 {
+            view.key(BareKey::Down);
+        }
+        let mut shifted = vec!["new"];
+        shifted.extend(&rows[..97]);
+        let released = view.reply(&shifted);
+        let messages = view.messages();
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                yinz_types::command_palette::Message::Release { handles }
+                    if handles.len() == 98 && handles[0] == format!("new#{released}")
+            )),
+            "{messages:?}"
+        );
+        assert_eq!(view.highlighted().as_deref(), Some("r97"));
+        let (scope, selected) = messages
+            .into_iter()
+            .find_map(|message| match message {
+                yinz_types::command_palette::Message::Discover { scope, context, .. } => {
+                    Some((scope, context.viewport.unwrap().selected_id))
+                },
+                _ => None,
+            })
+            .expect("a new request");
+        view.scope = scope;
+        assert_eq!(selected.as_deref(), Some("r97"));
+
+        let latest = view.reply(if found { &rows } else { &shifted });
+        assert_eq!(
+            view.enter(),
+            found.then(|| format!("r97#{latest}")),
+            "{found}"
+        );
+        if !found {
+            let frame = view.paint();
+            assert!(frame.contains("Select again"), "{frame}");
+            assert_eq!(view.enter(), None);
+        }
+    }
+}
+
+#[test]
+fn plugin_palette_status_row_replacement_waits_for_the_paint() {
+    let mut view = SourceView::open(screen());
+    view.discovered();
+    view.reply(&["status-host"]);
+    view.paint();
+    assert_eq!(view.enter(), None);
+    let frame = view.paint();
+    assert!(frame.contains("status-host is not ready"), "{frame}");
+    view.refresh();
+    let latest = view.reply(&["first", "second"]);
+    assert_eq!(view.enter(), None, "nothing was painted yet");
+    view.paint();
+    assert_eq!(view.enter(), Some(format!("first#{latest}")));
+}
+
+#[test]
+fn plugin_palette_status_row_replacement_waits_for_a_client_that_is_behind() {
+    let mut screen = screen();
+    let fake_os_input = FakeInputOutput::default();
+    let backlog = fake_os_input.render_backlog.clone();
+    screen.core.bus.os_input = Some(Box::new(fake_os_input));
+    let mut view = SourceView::open(screen);
+    view.discovered();
+    view.reply(&["status-host"]);
+    view.paint();
+    view.refresh();
+    *backlog.lock().unwrap() = vec![(CLIENT, RenderBacklog { queued_renders: 1 })];
+    let latest = view.reply(&["first", "second"]);
+    for _ in 0..2 {
+        assert_eq!(view.paint(), "", "the client's writer is behind");
+        assert_eq!(view.enter(), None);
+    }
+    backlog.lock().unwrap().clear();
+    let frame = view.paint();
+    assert!(frame.contains("› first"), "{frame}");
+    assert_eq!(view.enter(), Some(format!("first#{latest}")));
+}
+
+/// A watcher's copy of the palette does not prove that its owner saw the row.
+#[test]
+fn plugin_palette_status_row_replacement_ignores_a_watchers_paint() {
+    let mut view = SourceView::open(screen());
+    view.discovered();
+    view.reply(&["status-host"]);
+    view.paint();
+    view.refresh();
+    let latest = view.reply(&["first"]);
+    let mut output = Output::default();
+    view.screen
+        .render_command_palettes(&mut output, std::iter::once(CLIENT), true)
+        .unwrap();
+    assert_eq!(view.enter(), None);
+    view.paint();
+    assert_eq!(view.enter(), Some(format!("first#{latest}")));
 }

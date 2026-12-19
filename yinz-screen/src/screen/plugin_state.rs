@@ -67,6 +67,7 @@ impl Screen {
                 selectable_tiled_panes_count,
                 selectable_floating_panes_count,
                 tab_id: tab.id(),
+                incarnation: Some(tab.agent_tab_incarnation().to_owned()),
                 has_bell_notification: tab.has_pending_bell()
                     && !self.core.active_tab_ids.values().any(|i| i == &tab.id()),
                 is_flashing_bell: tab.bell_flashing()
@@ -120,6 +121,7 @@ impl Screen {
                     selectable_tiled_panes_count,
                     selectable_floating_panes_count,
                     tab_id: tab.id(),
+                    incarnation: Some(tab.agent_tab_incarnation().to_owned()),
                     has_bell_notification: tab.has_pending_bell() && *active_tab_index != tab.id(),
                     is_flashing_bell: tab.bell_flashing() && *active_tab_index != tab.id(),
                 };
@@ -251,6 +253,7 @@ impl Screen {
                 tab_id: tab.id(),
                 tab_position: tab.position(),
                 tab_name: tab_name.to_owned(),
+                tab_incarnation: Some(tab.agent_tab_incarnation().to_owned()),
                 pane_command: None,
                 pane_cwd: None,
             }

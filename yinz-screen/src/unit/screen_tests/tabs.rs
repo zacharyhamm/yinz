@@ -1661,3 +1661,48 @@ fn an_editor_with_no_active_pane_to_replace_is_not_placed() {
         .expect_err("there is no pane to replace, so the caller must forget the editor");
     assert!(!tab.get_all_pane_ids().contains(&editor));
 }
+
+/// Selectors of another session keep a tab's incarnation, because its ID can go to a later tab.
+#[test]
+fn tab_info_incarnation_changes_when_a_tab_id_is_reused() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let client = crate::ClientId::new(1);
+    let mut screen = create_new_screen(size, true, true);
+    let seen = |screen: &Screen, id| {
+        let tabs = screen.collect_tab_list(client).unwrap();
+        let tab = tabs.into_iter().find(|tab| tab.tab_id == id).unwrap();
+        let listed = serde_json::to_value(screen.collect_pane_list(true).unwrap()).unwrap();
+        let pane = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pane| pane["tab_id"] == serde_json::to_value(id).unwrap())
+            .unwrap();
+        let incarnation = tab.incarnation.expect("a live tab has an incarnation");
+        assert_eq!(pane["tab_incarnation"], incarnation.as_str());
+        incarnation
+    };
+    new_tab(&mut screen, 1, TabId::new(0));
+    new_tab(&mut screen, 2, TabId::new(1));
+    let kept = seen(&screen, TabId::new(0));
+    let closed = seen(&screen, TabId::new(1));
+    assert_ne!(kept, closed);
+    let reported = screen.generate_and_report_tab_state().unwrap();
+    assert_eq!(
+        reported[1].incarnation.as_ref(),
+        Some(&closed),
+        "session metadata carries the same value"
+    );
+    // A constant value, so it never counts as a tab update by itself.
+    assert_eq!(screen.generate_and_report_tab_state().unwrap(), reported);
+
+    screen.close_tab(client).unwrap();
+    let reused = screen.get_new_tab_id();
+    assert_eq!(reused, TabId::new(1));
+    new_tab(&mut screen, 3, reused);
+    assert_ne!(seen(&screen, reused), closed);
+    assert_eq!(seen(&screen, TabId::new(0)), kept);
+}

@@ -17,7 +17,7 @@ fn registry_lookup_is_exact() {
                 Destination::Sdk
             },
             "context-menu" | "agent-policy" | "layout-palette" | "plugin-palette" | "link"
-            | "file-finder" | "project-store" => {
+            | "file-finder" | "project-store" | "session-palette" => {
                 assert_eq!(builtin.pane, PanePolicy::None);
                 Destination::Sdk
             },

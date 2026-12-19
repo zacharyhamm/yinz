@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["sync"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
+interprocess = { workspace = true }
 yinz-bus = { path = "../yinz-bus", features = ["test-support"] }
 # Tests build thread channels; production code needs only the error prelude.
 yinz-runtime = { workspace = true }

@@ -49,9 +49,10 @@ URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
 Run any one case from the repository root. The inventory checks compare the
 case table with the required tags and installed drivers. Only source-backed
 builtins have Scheme entrypoints. The shared-test driver exercises the bundled
-Rust SDK pane through its URL. The layout-palette and plugin-palette drivers do
-the same for background palette providers. Their unit tests are in
-`yinz-builtins/src/unit/layout_palette.rs` and `plugin_palette.rs` beside it. The
+Rust SDK pane through its URL. The session-palette, layout-palette and
+plugin-palette drivers do the same for background palette providers. Their unit
+tests are in `yinz-builtins/src/unit/layout_palette.rs` and, beside it,
+`plugin_palette.rs`, `session_palette.rs` and `session_palette_actions.rs`. The
 new-agent driver launches stub agents, and its unit tests are in `new_agent.rs`
 there. The strider driver exercises the file browser pane, whose unit tests are
 in `strider.rs` in the same directory. The configuration driver covers first-run setup, with unit tests in
@@ -83,6 +84,7 @@ cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_bui
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_exit$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_exit_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_session_palette$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_session_palette_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_layout_palette$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette_stale$/)' --no-tests fail

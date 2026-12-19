@@ -1981,7 +1981,7 @@ pub(super) fn tab() -> (Value, TabInfo) {
             "other_focused_clients":[7],"other_focused_client_slots":[1,null,10],
             "active_swap_layout_name":null,"is_swap_layout_dirty":false,
             "viewport_rows":4294967295_u64,"viewport_columns":0,"display_area_rows":5,"display_area_columns":7,
-            "selectable_tiled_panes_count":2,"selectable_floating_panes_count":1,"tab_id":12,
+            "selectable_tiled_panes_count":2,"selectable_floating_panes_count":1,"tab_id":12,"incarnation":"tab-lifetime",
             "has_bell_notification":false,"is_flashing_bell":false}),
         TabInfo {
             group: Some(TabGroupInfo {
@@ -2004,6 +2004,7 @@ pub(super) fn tab() -> (Value, TabInfo) {
             selectable_tiled_panes_count: 2,
             selectable_floating_panes_count: 1,
             tab_id: TabId::new(12),
+            incarnation: Some("tab-lifetime".into()),
             ..Default::default()
         },
     )
@@ -2017,21 +2018,23 @@ fn check_tab_shapes(mut check: impl FnMut(Value, Option<TabInfo>, Value)) {
     for (key, value) in [
         ("group", Value::Null),
         ("other_focused_client_slots", json!([])),
+        ("incarnation", Value::Null),
     ] {
         let omitted = without(wire.clone(), key);
         let mut explicit = omitted.clone();
         explicit[key] = value;
         let mut expected = native.clone();
-        if key == "group" {
-            expected.group = None;
-        } else {
-            expected.other_focused_client_slots.clear();
+        match key {
+            "group" => expected.group = None,
+            "incarnation" => expected.incarnation = None,
+            _ => expected.other_focused_client_slots.clear(),
         }
         check(omitted.clone(), Some(expected.clone()), omitted.clone());
         check(explicit, Some(expected), omitted);
     }
     for (key, value) in [
         ("group", json!({"id":4})),
+        ("incarnation", json!(4)),
         ("other_focused_client_slots", json!({})),
         ("other_focused_client_slots", Value::Null),
         ("other_focused_client_slots", json!([0])),

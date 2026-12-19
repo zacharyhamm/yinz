@@ -131,7 +131,11 @@ pub const BUILTINS: &[Builtin] = &[
         destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
-    Builtin::steel("session-palette", PanePolicy::None),
+    Builtin {
+        tag: "session-palette",
+        destination: Destination::Sdk,
+        pane: PanePolicy::None,
+    },
     Builtin {
         tag: "layout-palette",
         destination: Destination::Sdk,

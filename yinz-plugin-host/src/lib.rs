@@ -13,6 +13,7 @@ pub use compilation_worker::run_compilation_worker;
 mod builtin_sdk;
 mod event;
 mod host_bridge;
+mod live_destination;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod manifest;
 mod manifest_build;

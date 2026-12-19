@@ -1062,10 +1062,14 @@ fn steel_palette_static_aliases_nested_reregistration_and_shared_reload() {
       "run" (lambda (_ context)
         (yinz-then json-null (lambda (_)
           (unless (= (hash-ref (yinz-command "GetPluginIds") "client_id") (hash-ref context "clientId")) (error "wrong client"))
-          (hash "type" "actions" "title" "PDF options" "actions" (list
-            (hash "id" "reset" "label" "Register again" "aliases" '("reset") "run" (lambda (_ execution)
-              ((hash-ref execution "close")) (unregister) (unregister) (register)
-              (set! state (string-append version " registered again")) (yinz-request-render)))))))))))))
+          (hash "type" "actions" "title" "PDF options"
+            "source" (lambda (query nested) (append
+              (if (equal? (hash-ref (hash-ref nested "viewport") "selectedId") "reset")
+                (list (hash "id" "late" "label" "Arrived above" "run" (lambda (_ execution) (error "the highlight moved")))) '())
+              (list
+              (hash "id" "reset" "label" "Register again" "aliases" '("reset") "run" (lambda (_ execution)
+                ((hash-ref execution "close")) (unregister) (unregister) (register)
+                (set! state (string-append version " registered again")) (yinz-request-render)))))))))))))))
 (define (load configuration)
   (yinz-then (yinz-wait-for-permissions '("ReadApplicationState"))
     (lambda (_) (register) (set! state (string-append version " ready")) (yinz-request-render))))
@@ -1099,8 +1103,11 @@ fn steel_palette_static_aliases_nested_reregistration_and_shared_reload() {
     yinz.send_stdin(&keys::ENTER);
     yinz.wait_until("static nested view", |grid| grid.contains("PDF options"));
     yinz.send_stdin(b"reset");
-    yinz.wait_until("nested alias matches", |grid| {
-        grid.contains("› Register again")
+    // The source adds a row above once the palette names the row it holds.
+    yinz.wait_until("a later nested reply keeps the highlighted row", |grid| {
+        grid.contains("> reset")
+            && grid.contains("Arrived above")
+            && grid.contains("› Register again")
     });
     yinz.send_stdin(&keys::ENTER);
     yinz.wait_until("provider registered again", |grid| {

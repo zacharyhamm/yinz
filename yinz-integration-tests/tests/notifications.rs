@@ -747,8 +747,9 @@ keybinds {
 fn notification_browser_keeps_dismissed_session_history() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("notification_timeout 1")
-        .start();
-    claim_first_terminal_and_wait_for_prompt(&yinz);
+        .start_with_plugin_server("printf '$ '; exec cat");
+    yinz.wait_for_app_load();
+    yinz.wait_until("shell ready", |grid_snapshot| grid_snapshot.contains("$ "));
 
     notify(&yinz, "history first");
     let newest = format!("{} detail tail", "newest ".repeat(20));
@@ -800,8 +801,9 @@ fn notification_browser_keeps_dismissed_session_history() {
 fn session_palette_notifications_refresh_on_each_visit() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("notification_timeout 1")
-        .start();
-    claim_first_terminal_and_wait_for_prompt(&yinz);
+        .start_with_plugin_server("printf '$ '; exec cat");
+    yinz.wait_for_app_load();
+    yinz.wait_until("shell ready", |grid_snapshot| grid_snapshot.contains("$ "));
 
     for message in ["first visit", "second visit"] {
         notify(&yinz, message);

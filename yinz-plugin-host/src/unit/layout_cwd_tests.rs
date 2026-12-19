@@ -15,7 +15,8 @@ use yinz_bus::ServerInstruction;
 use yinz_runtime::channels::{self, SenderWithContext};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{
-    GetFocusedPaneInfoResponse, GetPaneCwdResponse, LayoutInfo, NewPanePlacement, SessionConnection,
+    ConnectToSession, GetFocusedPaneInfoResponse, GetPaneCwdResponse, LayoutInfo, NewPanePlacement,
+    SessionConnection,
 };
 use yinz_types::input::command::{OpenFilePayload, TerminalAction};
 use yinz_types::input::layout::{Run, RunPluginLocation};
@@ -212,7 +213,15 @@ fn session_connection(
         };
         connection
     });
-    switch_session(env, None, None, None, layout, cwd).unwrap();
+    switch_session(
+        env,
+        ConnectToSession {
+            layout,
+            cwd,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     server.join().unwrap()
 }
 
@@ -362,8 +371,14 @@ fn session_palette_invalid_directories_fail_before_switching_or_browsing() {
         "file".into(),
         format!("${undefined}/project"),
     ] {
-        let error =
-            switch_session(&env, None, None, None, None, Some(PathBuf::from(&input))).unwrap_err();
+        let error = switch_session(
+            &env,
+            ConnectToSession {
+                cwd: Some(PathBuf::from(&input)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         let browse_error = pick_reply(&mut env, pick_command(Some(vec![input]))).unwrap_err();
         assert_eq!(browse_error, format!("{error:#}"));
         assert!(server.try_recv().is_err());

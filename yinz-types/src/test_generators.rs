@@ -1150,6 +1150,7 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
             show_geometry: booleans(tc),
             show_all: booleans(tc),
             output_json: booleans(tc),
+            omit_commands: booleans(tc),
         },
         ActionKind::ListTabs => Action::ListTabs {
             show_state: booleans(tc),

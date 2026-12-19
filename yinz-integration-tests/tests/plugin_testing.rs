@@ -43,6 +43,11 @@ fn installed_builtin_quit_confirmation_stale() {
 }
 
 #[test]
+fn installed_builtin_session_palette_stale() {
+    run_builtin_with_stale_source("session-palette");
+}
+
+#[test]
 fn installed_builtin_layout_palette_stale() {
     run_builtin_with_stale_source("layout-palette");
 }

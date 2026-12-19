@@ -1100,6 +1100,7 @@ fn plugin_schema_event_omissions() {
         group: Some(tab_group()),
         other_focused_client_slots: vec![ColorSlot::new(1), None, ColorSlot::new(10)],
         other_focused_clients: vec![fixtures::CLIENT],
+        incarnation: Some("tab-lifetime".into()),
         ..Default::default()
     }]));
     omitted(
@@ -1109,6 +1110,7 @@ fn plugin_schema_event_omissions() {
         &[
             ("group", Value::Null),
             ("other_focused_client_slots", json!([])),
+            ("incarnation", Value::Null),
         ],
     );
     assert_eq!(empty["TabUpdate"][0]["other_focused_clients"], json!([]));

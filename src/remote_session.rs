@@ -232,6 +232,7 @@ fn wait_until_ready(socket: &Path) -> Result<()> {
                     show_geometry: false,
                     show_all: false,
                     output_json: false,
+                    omit_commands: false,
                 },
                 terminal_id: None,
                 client_id: None,

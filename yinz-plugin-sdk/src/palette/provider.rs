@@ -43,6 +43,9 @@ pub struct Choice {
     pub description: String,
     pub aliases: Vec<String>,
     pub cells: Option<Vec<String>>,
+    /// The row reports a state and is not a destination: the palette does not highlight it by
+    /// itself, and choosing it shows its description, or its label without one.
+    pub status: bool,
     callback: Callback,
 }
 impl Choice {
@@ -57,6 +60,7 @@ impl Choice {
             description: String::new(),
             aliases: vec![],
             cells: None,
+            status: false,
             callback: Rc::new(f),
         }
     }
@@ -488,6 +492,7 @@ impl Stage<'_> {
                      description,
                      aliases,
                      cells,
+                     status,
                      callback,
                  }| Action {
                     id,
@@ -495,6 +500,7 @@ impl Stage<'_> {
                     description,
                     aliases,
                     cells,
+                    status,
                     handle: self.execute(callback),
                 },
             )

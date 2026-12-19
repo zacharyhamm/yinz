@@ -177,6 +177,8 @@ Local sessions share one socket directory per client/server contract version (`�
 
 Switching sessions across machines from the session palette needs a client that advertises session requests. A client from an older build can still open the palette. It lists the current server's running and saved sessions and switches between them in place. Reattach with a current Yinz build to see local and remote destinations.
 
+**Find tab…** and **Find pane…** list the current server's sessions only. A tab or pane in another session is confirmed with that session before the client leaves. A running session whose server was started by a build without tab confirmation refuses the selection and names the older build, and the client stays attached. **Switch session…** still reaches it.
+
 ## Disconnects and errors
 
 Detach normally to leave the remote session running. To reattach, run the same attach command again.

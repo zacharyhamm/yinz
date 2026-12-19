@@ -742,6 +742,7 @@ fn list_panes_json_is_byte_identical_to_main() {
         tab_id: TabId::new(2),
         tab_position: TabPosition::new(1),
         tab_name: "agents".to_owned(),
+        tab_incarnation: None,
         pane_command: Some("claude --resume".to_owned()),
         pane_cwd: Some("/srv/x".to_owned()),
     };
@@ -760,7 +761,57 @@ fn list_panes_json_is_byte_identical_to_main() {
     entry.pane_info.index_in_pane_group.clear();
     assert_eq!(
         serde_json::from_str::<Vec<PaneListEntry>>(&ungrouped).unwrap(),
-        vec![entry]
+        vec![entry.clone()]
+    );
+
+    entry.tab_incarnation = Some("lifetime".to_owned());
+    let mut current = serde_json::to_value(&entry).unwrap();
+    assert_eq!(
+        serde_json::from_value::<PaneListEntry>(current.clone()).unwrap(),
+        entry
+    );
+    // An older server's entry has everything but the incarnation.
+    let incarnation = current.as_object_mut().unwrap().remove("tab_incarnation");
+    assert_eq!(incarnation, Some("lifetime".into()));
+    entry.tab_incarnation = None;
+    assert_eq!(serde_json::to_value(&entry).unwrap(), current);
+}
+
+#[test]
+fn tab_incarnations_are_additive() {
+    use crate::data::{ConnectToSession, TabInfo};
+    let tab = TabInfo {
+        incarnation: Some("lifetime".to_owned()),
+        ..Default::default()
+    };
+    let mut wire = serde_json::to_value(&tab).unwrap();
+    assert_eq!(
+        serde_json::from_value::<TabInfo>(wire.clone()).unwrap(),
+        tab
+    );
+    wire.as_object_mut().unwrap().remove("incarnation").unwrap();
+    assert_eq!(serde_json::to_value(TabInfo::default()).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<TabInfo>(wire).unwrap(),
+        TabInfo::default()
+    );
+
+    let switch = ConnectToSession {
+        tab_incarnation: Some("lifetime".to_owned()),
+        ..Default::default()
+    };
+    let mut wire = serde_json::to_value(&switch).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ConnectToSession>(wire.clone()).unwrap(),
+        switch
+    );
+    wire.as_object_mut()
+        .unwrap()
+        .remove("tab_incarnation")
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(ConnectToSession::default()).unwrap(),
+        wire
     );
 }
 

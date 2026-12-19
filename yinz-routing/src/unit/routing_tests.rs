@@ -458,6 +458,7 @@ fn list_panes_asks_the_pty_thread_once_for_every_terminal_pane() {
             tab_id: TabId::new(0),
             tab_position: TabPosition::new(0),
             tab_name: "tab".to_owned(),
+            tab_incarnation: None,
             pane_command: None,
             pane_cwd: None,
         })
@@ -470,7 +471,8 @@ fn list_panes_asks_the_pty_thread_once_for_every_terminal_pane() {
             false,
             false,
             false,
-            true, // output_json
+            true,  // output_json
+            false, // omit_commands
             &senders,
             None,
             None,
@@ -508,4 +510,98 @@ fn list_panes_asks_the_pty_thread_once_for_every_terminal_pane() {
         pty_rx.try_recv().is_err(),
         "no per-pane requests should follow the batch"
     );
+}
+
+/// Records what reaches clients.
+#[derive(Default)]
+struct RecordingClient(std::sync::Mutex<Vec<yinz_ipc::ipc::ServerToClientMsg>>);
+
+impl ClientTransport for RecordingClient {
+    fn send_to_client(&self, _: ClientId, msg: yinz_ipc::ipc::ServerToClientMsg) -> Result<()> {
+        self.0.lock().unwrap().push(msg);
+        Ok(())
+    }
+    fn new_client(
+        &mut self,
+        _: ClientId,
+        _: interprocess::local_socket::Stream,
+    ) -> Result<yinz_ipc::ipc::IpcReceiverWithContext<yinz_ipc::ipc::ClientToServerMsg>> {
+        unimplemented!("routing tests connect no clients")
+    }
+    fn remove_client(&mut self, _: ClientId) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A caller with a short deadline gets every pane without the pty thread's command lookup, even
+/// with the flags that normally ask for it.
+#[test]
+fn list_panes_without_command_lookup_answers_without_the_pty() {
+    use yinz_types::data::{PaneInfo, PaneListEntry};
+    use yinz_types::internal_ids::{TabId, TabPosition, TerminalId};
+
+    let (screen_tx, screen_rx) = yinz_runtime::channels::unbounded();
+    let (pty_tx, pty_rx) = yinz_runtime::channels::unbounded();
+    let senders = ThreadSenders {
+        to_screen: Some(SenderWithContext::new(screen_tx)),
+        to_pty: Some(SenderWithContext::new(pty_tx)),
+        ..Default::default()
+    };
+    let entries: Vec<PaneListEntry> = [1, 2, 3]
+        .map(|id| PaneListEntry {
+            pane_info: PaneInfo {
+                id: PaneId::Terminal(TerminalId::new(id)),
+                ..Default::default()
+            },
+            tab_id: TabId::new(0),
+            tab_position: TabPosition::new(0),
+            tab_name: "tab".to_owned(),
+            tab_incarnation: Some("lifetime".to_owned()),
+            pane_command: None,
+            pane_cwd: None,
+        })
+        .to_vec();
+    let client = std::sync::Arc::new(RecordingClient::default());
+    let listing = {
+        let client = client.clone();
+        std::thread::spawn(move || {
+            queries::list_panes(
+                false,
+                true, // show_command
+                false,
+                false,
+                true, // show_all
+                true, // output_json
+                true, // omit_commands
+                &senders,
+                Some(ClientId::new(2)),
+                Some(client.as_ref()),
+                ClientId::new(1),
+            )
+        })
+    };
+    let (
+        ScreenInstruction::ListPanes {
+            show_all: true,
+            response_channel,
+        },
+        _,
+    ) = screen_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+    else {
+        panic!("expected a ListPanes request for every pane");
+    };
+    response_channel.send(entries.clone()).unwrap();
+    listing.join().unwrap().unwrap();
+    assert!(
+        pty_rx.try_recv().is_err(),
+        "the pty thread must not be asked"
+    );
+    let sent = client.0.lock().unwrap();
+    let [yinz_ipc::ipc::ServerToClientMsg::Log { lines }] = sent.as_slice() else {
+        panic!("expected one listing, got {sent:?}");
+    };
+    let listed: Vec<PaneListEntry> = serde_json::from_str(&lines.join("\n")).unwrap();
+    assert_eq!(listed, entries);
 }

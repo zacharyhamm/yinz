@@ -1935,6 +1935,7 @@ pub fn route_action(
             show_geometry,
             show_all,
             output_json,
+            omit_commands,
         } => {
             queries::list_panes(
                 show_tab,
@@ -1943,6 +1944,7 @@ pub fn route_action(
                 show_geometry,
                 show_all,
                 output_json,
+                omit_commands,
                 &senders,
                 cli_client_id,
                 os_input.as_deref(),

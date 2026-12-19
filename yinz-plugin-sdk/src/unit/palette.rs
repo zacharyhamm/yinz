@@ -393,6 +393,7 @@ mod managed {
             description: String::new(),
             aliases: vec![],
             cells: None,
+            status: false,
             handle: token(n),
         }
     }
@@ -427,6 +428,7 @@ mod managed {
             item.description = "desc".into();
             item.aliases.push("alias".into());
             item.cells = Some(vec!["cell".into()]);
+            item.status = true;
             Ok(Outcome::Complete {
                 notification: "done".into(),
                 view: Some(Page::Actions(ActionList {
@@ -487,6 +489,7 @@ mod managed {
         row.description = "desc".into();
         row.aliases.push("alias".into());
         row.cells = Some(vec!["cell".into()]);
+        row.status = true;
         reply(
             &mut t,
             s.clone(),

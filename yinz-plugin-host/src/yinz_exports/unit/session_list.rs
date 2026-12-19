@@ -1,5 +1,6 @@
 use super::*;
 use yinz_types::data::CommandType;
+use yinz_types::internal_ids::TabPosition;
 fn project(kind: CommandType, reply: Result<TypedReply>) -> crate::response::DecodedResponse {
     crate::response::granted(&kind, reply.unwrap()).unwrap()
 }

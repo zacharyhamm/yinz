@@ -1,10 +1,16 @@
-//! Preparatory session picker model. The caller supplies snapshots and dispatches intents.
+//! Session picker model. The caller supplies snapshots and dispatches intents.
+
+mod actions;
+mod excerpt;
+mod switch;
+
+pub use actions::SessionPalette;
 
 use std::{
     cell::RefCell,
-    collections::{hash_map::Entry as MapEntry, BTreeMap, HashMap, HashSet},
+    collections::{hash_map::Entry as MapEntry, HashMap, HashSet},
+    ops::Range,
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
 };
 use yinz_plugin_sdk::{
     palette::{escape_literal, sanitize, Reply, Scope, View},
@@ -16,18 +22,20 @@ use yinz_plugin_sdk::{
     Actor, PluginCommand,
 };
 
+/// Two page rows must fit beside these in a reply of at most 100 actions.
 const PAGE_SIZE: usize = 98;
 const TEXT_BYTES: usize = 256;
-const HOST_CONTEXT_BEFORE: usize = 8;
-const HOST_CONTEXT_AFTER: usize = 24;
-const HOST_SPAN_BYTES: usize = HOST_CONTEXT_BEFORE + HOST_CONTEXT_AFTER + 2 * '…'.len_utf8();
+/// What the palette's two label lines hold, in the units of [excerpt::cost].
+const LABEL_COST: usize = TEXT_BYTES / 2;
+/// The most an SSH alias takes of a label that cannot show it whole.
+const HOST_COST: usize = 72;
 const HOST_SEPARATOR: &str = " / ";
 const STALE_PICKER: &str = "This session picker request is no longer active";
 const STALE_SESSION: &str = "Session is no longer available as shown. Refresh and select again.";
-const CHANGED_KIND: &str =
-    "Session changed between running and saved. Reopen Switch session and select it again.";
+const STALE_TAB: &str = "Tab no longer exists";
+const UNCONFIRMED: &str =
+    "This session runs an older Yinz that cannot confirm a tab or pane. Use Switch session instead.";
 const AMBIGUOUS_TAB: &str = "This tab cannot be identified uniquely";
-static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -57,17 +65,56 @@ struct Picker {
     actor: Actor,
     registration: String,
     opening: u64,
-    request_id: String,
     kind: Kind,
 }
 
+/// The rows that one list shows: a window into everything that matches its query.
 #[derive(Debug, Default)]
-struct Position {
+pub(crate) struct Position {
     query: String,
-    page: usize,
+    start: usize,
 }
 
-/// The first source owns discovery. Child sources keep their own query and page position.
+impl Position {
+    fn at(query: &str, start: usize) -> Self {
+        Self {
+            query: query.into(),
+            start,
+        }
+    }
+
+    /// The window for `query` among `len` matches. It moves by the smallest amount that shows
+    /// the `selected` match.
+    fn window(&mut self, query: &str, len: usize, selected: Option<usize>) -> Range<usize> {
+        if self.query != query {
+            *self = Self::at(query, 0);
+        }
+        if self.start >= len {
+            self.start = len.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE;
+        }
+        if let Some(selected) = selected {
+            self.start = self
+                .start
+                .clamp((selected + 1).saturating_sub(PAGE_SIZE), selected);
+        }
+        self.start..(self.start + PAGE_SIZE).min(len)
+    }
+}
+
+/// The starts of the pages before and after `window`, with their rows' IDs and labels.
+fn page_turns(
+    window: &Range<usize>,
+    len: usize,
+) -> impl Iterator<Item = (&'static str, &'static str, usize)> {
+    let previous = (window.start > 0).then(|| {
+        let start = window.start.saturating_sub(PAGE_SIZE);
+        ("page:previous", "Previous results…", start)
+    });
+    let next = (window.end < len).then_some(("page:next", "More results…", window.end));
+    previous.into_iter().chain(next)
+}
+
+/// The first source owns discovery. Child sources keep their own query and window.
 #[derive(Clone, Debug)]
 pub struct Source {
     picker: Rc<Picker>,
@@ -132,7 +179,7 @@ pub struct Selection {
 pub struct PageLink {
     picker: Rc<Picker>,
     query: String,
-    page: usize,
+    start: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -146,16 +193,18 @@ pub struct Choice {
     pub id: String,
     pub label: String,
     pub description: String,
+    /// The row reports a machine's state and is not a destination.
+    pub status: bool,
     pub action: Action,
 }
 
 struct ActivePicker {
     picker: Rc<Picker>,
+    request_id: String,
     last_scope: Rc<Scope>,
     pending: Option<(Invocation, bool)>,
     dispatched: bool,
     ids: HashMap<RowKey, u64>,
-    shown_server_summaries: HashMap<String, (bool, String)>,
     next_id: u64,
 }
 
@@ -163,9 +212,16 @@ struct ActivePicker {
 #[derive(Default)]
 pub struct Pickers {
     active: HashMap<u32, ActivePicker>,
+    requests: u64,
 }
 
 impl Pickers {
+    /// An ID for an inventory or a switch. The host adds the plugin's own identity to it.
+    fn next_request(&mut self) -> String {
+        self.requests += 1;
+        format!("session-picker:{}", self.requests)
+    }
+
     /// Open from an active SDK callback. Retire any previous instance before returning the
     /// new owner and the old instance's cleanup.
     pub fn open(
@@ -178,21 +234,18 @@ impl Pickers {
             actor: actor.clone(),
             registration: scope.registration.clone(),
             opening: scope.opening,
-            request_id: format!(
-                "session-picker:{}",
-                NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
-            ),
             kind,
         });
+        let request_id = self.next_request();
         let replaced = self.active.insert(
             actor.id,
             ActivePicker {
                 picker: picker.clone(),
+                request_id,
                 last_scope: Rc::new(scope.clone()),
                 pending: None,
                 dispatched: false,
                 ids: HashMap::new(),
-                shown_server_summaries: HashMap::new(),
                 next_id: 0,
             },
         );
@@ -201,7 +254,7 @@ impl Pickers {
             position: Rc::default(),
             owner: true,
         };
-        (source, replaced.and_then(cleanup))
+        (source, replaced.as_ref().and_then(cleanup))
     }
 
     /// Owner release, dismissal and disconnect use the same exact-instance token.
@@ -209,7 +262,24 @@ impl Pickers {
         if !source.owner || !self.is_live(actor, &source.picker) {
             return None;
         }
-        self.active.remove(&actor.id).and_then(cleanup)
+        self.active.remove(&actor.id).as_ref().and_then(cleanup)
+    }
+
+    /// Forget the discovered sessions after a switch failed, so that the next poll asks again.
+    pub fn restart_discovery(
+        &mut self,
+        actor: &Actor,
+        selection: &Selection,
+    ) -> Option<ScopedCommand> {
+        if !self.is_live(actor, &selection.picker) {
+            return None;
+        }
+        let request_id = self.next_request();
+        let active = self.active.get_mut(&actor.id)?;
+        let cleanup = cleanup(active);
+        active.request_id = request_id;
+        active.dispatched = false;
+        cleanup
     }
 
     pub fn begin(&mut self, actor: &Actor, scope: &Scope, source: &Source) -> Option<Invocation> {
@@ -241,7 +311,7 @@ impl Pickers {
         active.dispatched = true;
         Some(ScopedCommand {
             actor: picker.actor.clone(),
-            command: PluginCommand::GetSessionInventory(picker.request_id.clone()),
+            command: PluginCommand::GetSessionInventory(active.request_id.clone()),
         })
     }
 
@@ -252,10 +322,12 @@ impl Pickers {
     }
 
     /// Replace the previous inventory. An obsolete invocation cannot change the page or its IDs.
+    /// The page includes the row `selected_id` while that row still matches.
     pub fn page(
         &mut self,
         invocation: &Invocation,
         query: &str,
+        selected_id: Option<&str>,
         observation: Observation<'_>,
     ) -> Result<Vec<Choice>, String> {
         let active = self.finish(invocation)?;
@@ -266,11 +338,12 @@ impl Pickers {
             Kind::Tabs | Kind::Panes => local_rows(observation.sessions, source.picker.kind),
         };
 
-        let mut labels = disambiguate_remote_labels(&rows);
+        let mut labels = remote_labels(&rows);
         let mut previous = std::mem::take(&mut active.ids);
         let query_lower = query.to_lowercase();
         let mut matches = Vec::new();
         for (index, row) in rows.into_iter().enumerate() {
+            let status = matches!(row.key, RowKey::Host(_));
             let MapEntry::Vacant(slot) = active.ids.entry(row.key) else {
                 continue;
             };
@@ -289,26 +362,13 @@ impl Pickers {
             let display_label = label.as_deref().unwrap_or(&full_label);
             let label = clip_line(display_label, "Unnamed destination", TEXT_BYTES);
             let description = single_line(&row.description);
-            let (mut description, pane_search) = if let Some((tab, status)) = row.pane_status {
+            let (description, pane_search) = if let Some((tab, status)) = row.pane_status {
                 (
                     format!("Tab {tab} · {status} · {description}"),
                     Some(format!("{description} (tab {tab}) · {status}")),
                 )
             } else {
                 (description, None)
-            };
-            let mut target = row.target;
-            // A changed row can still match the last ordinary summary the user saw.
-            let changed_from = match &target {
-                Target::Named { target: named, .. }
-                    if named.destination == Destination::CurrentServer =>
-                {
-                    active
-                        .shown_server_summaries
-                        .get(&named.name)
-                        .filter(|(saved, _)| *saved != named.saved)
-                },
-                _ => None,
             };
             let matches_query = |label: &str, summary: &str| {
                 query_lower.is_empty()
@@ -318,68 +378,38 @@ impl Pickers {
                 || pane_search.is_some_and(|summary| matches_query(&full_label, &summary))
                 || (display_label != full_label && matches_query(display_label, &description))
                 || matches_query(&label, &clip_line(&description, "", TEXT_BYTES))
-                || changed_from.is_some_and(|(_, summary)| {
-                    matches_query(&full_label, summary)
-                        || matches_query(&label, &clip_line(summary, "", TEXT_BYTES))
-                })
             {
-                if changed_from.is_some() {
-                    description = format!("{CHANGED_KIND} · {description}");
-                    target = Target::Status(CHANGED_KIND.into());
-                }
-                matches.push((id, label, description, target));
+                matches.push((format!("row:{id}"), label, description, status, row.target));
             }
         }
 
-        let mut position = source.position.borrow_mut();
-        if position.query != query {
-            position.query = query.into();
-            position.page = 0;
-        }
-        let last = matches.len().saturating_sub(1) / PAGE_SIZE;
-        position.page = position.page.min(last);
-        let page = position.page;
+        let len = matches.len();
+        let selected = selected_id.and_then(|id| matches.iter().position(|row| row.0 == id));
+        let window = source.position.borrow_mut().window(query, len, selected);
         let mut choices: Vec<_> = matches
-            .into_iter()
-            .skip(page * PAGE_SIZE)
-            .take(PAGE_SIZE)
-            .map(|(id, label, description, target)| {
-                if let Target::Named { target: named, .. } = &target
-                    && named.destination == Destination::CurrentServer
-                {
-                    active
-                        .shown_server_summaries
-                        .insert(named.name.clone(), (named.saved, description.clone()));
-                }
-                Choice {
-                    id: format!("row:{id}"),
-                    label: escape_literal(&label),
-                    description: escape_literal(&clip_line(&description, "", TEXT_BYTES)),
-                    action: Action::Select(Selection {
-                        picker: source.picker.clone(),
-                        target,
-                    }),
-                }
+            .drain(window.clone())
+            .map(|(id, label, description, status, target)| Choice {
+                id,
+                label: escape_literal(&label),
+                description: escape_literal(&clip_line(&description, "", TEXT_BYTES)),
+                status,
+                action: Action::Select(Selection {
+                    picker: source.picker.clone(),
+                    target,
+                }),
             })
             .collect();
-        if page > 0 {
-            choices.push(page_choice(
-                source,
-                query,
-                page - 1,
-                "previous",
-                "Previous results…",
-            ));
-        }
-        if page < last {
-            choices.push(page_choice(
-                source,
-                query,
-                page + 1,
-                "next",
-                "More results…",
-            ));
-        }
+        choices.extend(page_turns(&window, len).map(|(id, label, start)| Choice {
+            id: id.into(),
+            label: label.into(),
+            description: String::new(),
+            status: false,
+            action: Action::Navigate(PageLink {
+                picker: source.picker.clone(),
+                query: query.into(),
+                start,
+            }),
+        }));
         Ok(choices)
     }
 
@@ -409,10 +439,7 @@ impl Pickers {
         Ok((
             Source {
                 picker: link.picker.clone(),
-                position: Rc::new(RefCell::new(Position {
-                    query: query.clone(),
-                    page: link.page,
-                })),
+                position: Rc::new(RefCell::new(Position::at(&query, link.start))),
                 owner: false,
             },
             query,
@@ -444,9 +471,18 @@ impl Pickers {
                 *legacy,
             ),
             Target::Saved(target) => resolve_server_session(observation.sessions, target, false),
-            Target::Local { name, tab, pane } => {
-                resolve_local(observation.sessions, name, *tab, *pane)
-            },
+            Target::Local {
+                name,
+                tab,
+                incarnation,
+                pane,
+            } => resolve_local(
+                observation.sessions,
+                name,
+                *tab,
+                incarnation.as_deref(),
+                *pane,
+            ),
             Target::Status(status) => Err(display(status, "Session destination is unavailable")),
         }
     }
@@ -496,26 +532,13 @@ impl Pickers {
     }
 }
 
-fn cleanup(active: ActivePicker) -> Option<ScopedCommand> {
+fn cleanup(active: &ActivePicker) -> Option<ScopedCommand> {
     active.dispatched.then(|| ScopedCommand {
         actor: active.picker.actor.clone(),
         command: PluginCommand::SwitchSessionDestination(SwitchRequest::Cancel(
-            active.picker.request_id.clone(),
+            active.request_id.clone(),
         )),
     })
-}
-
-fn page_choice(source: &Source, query: &str, page: usize, id: &str, label: &str) -> Choice {
-    Choice {
-        id: format!("page:{id}"),
-        label: label.into(),
-        description: String::new(),
-        action: Action::Navigate(PageLink {
-            picker: source.picker.clone(),
-            query: query.into(),
-            page,
-        }),
-    }
 }
 
 fn display(value: &str, fallback: &str) -> String {
@@ -538,123 +561,47 @@ fn clip_line(clean: &str, fallback: &str, max_bytes: usize) -> String {
     format!("{}…", &clean[..end])
 }
 
-fn disambiguate_remote_labels(rows: &[Row]) -> HashMap<usize, String> {
-    // Keep completed aliases available when a status row has no other status peer.
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for (index, row) in rows.iter().enumerate() {
-        let (name, alias) = match &row.key {
-            RowKey::Session(Destination::Remote(alias), name) => (Some(name.as_str()), alias),
-            RowKey::Host(Destination::Remote(alias)) => (None, alias),
-            _ => continue,
-        };
-        if alias.trim().len() > TEXT_BYTES {
-            groups
-                .entry(None)
-                .or_default()
-                .push((alias.as_str(), index));
-        }
-        if name.is_some() && row.label.trim().len() > TEXT_BYTES {
-            groups
-                .entry(name)
-                .or_default()
-                .push((alias.as_str(), index));
-        }
-    }
-    let mut labels = HashMap::new();
-    let mut used = HashSet::new();
-    for (name, mut group) in groups {
-        // Inventory order puts a host's status row before its named rows.
-        group.dedup_by_key(|row| row.0);
-        let (suffix, host_bytes) = match name {
-            Some(name) => {
-                let name = clip_line(
-                    &single_line(name),
-                    "Unnamed session",
-                    TEXT_BYTES - HOST_SEPARATOR.len() - HOST_SPAN_BYTES,
-                );
-                (format!("{HOST_SEPARATOR}{name}"), HOST_SPAN_BYTES)
-            },
-            None => (String::new(), TEXT_BYTES),
-        };
-        let mut clipped_hosts = BTreeMap::<_, Vec<_>>::new();
-        for (alias, index) in group {
-            let host = clip_line(&single_line(ssh_display_alias(alias)), "", host_bytes);
-            clipped_hosts.entry(host).or_default().push((alias, index));
-        }
-        for (clipped, mut hosts) in clipped_hosts {
-            let is_status =
-                |&(_, index): &(&str, usize)| matches!(rows[index].key, RowKey::Host(_));
-            if name.is_none() {
-                if hosts.len() == 1 {
-                    continue;
-                }
-                if hosts.iter().copied().filter(is_status).nth(1).is_some() {
-                    hosts.retain(is_status);
-                }
-            }
-            // Nameless inventory rows report loading, no sessions, or a discovery problem.
-            let failed: Vec<_> = hosts
-                .iter()
-                .copied()
-                .filter(|host| {
-                    let status = &rows[host.1].description;
-                    name.is_none()
-                        && is_status(host)
-                        && !status.trim_end_matches('…').eq_ignore_ascii_case("loading")
-                        && !status.eq_ignore_ascii_case("no live sessions")
-                })
-                .collect();
-            for (i, host_row @ &(_, index)) in hosts.iter().enumerate() {
-                if name.is_none() && !is_status(host_row) {
-                    continue;
-                }
-                let host = if failed.len() > 1
-                    && let Ok(peer) = failed.binary_search_by_key(&index, |&(_, index)| index)
-                {
-                    host_excerpt(&failed, peer)
-                } else if hosts.len() == 1 {
-                    clipped.clone()
-                } else {
-                    host_excerpt(&hosts, i)
-                };
-                let mut label = format!("{host}{suffix}");
-                if !used.insert((name.is_none(), label.clone())) {
-                    // Different collisions can repeat the same excerpt.
-                    let prefix = format!("{}: ", index + 1);
-                    let host_bytes = TEXT_BYTES - suffix.len() - prefix.len();
-                    let host = clip_line(&host, "", host_bytes);
-                    label = format!("{prefix}{host}{suffix}");
-                }
-                labels.insert(index, label);
-            }
-        }
-    }
-    labels
-}
-
-fn host_excerpt(hosts: &[(&str, usize)], i: usize) -> String {
-    let alias = hosts[i].0;
-    // Inventory order puts the longest shared prefixes next to each distinct alias.
-    let shared = hosts
-        .get(i + 1)
-        .into_iter()
-        .chain(i.checked_sub(1).and_then(|prev| hosts.get(prev)))
-        .map(|(other, _)| {
-            alias
-                .bytes()
-                .zip(other.bytes())
-                .take_while(|(a, b)| a == b)
-                .count()
+/// Labels for remote rows that are too long to show whole. Every row of a host shows the same
+/// excerpt of its alias.
+fn remote_labels(rows: &[Row]) -> HashMap<usize, String> {
+    let remote: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let (alias, name) = match &row.key {
+                RowKey::Session(Destination::Remote(alias), name, _) => (alias, Some(name)),
+                RowKey::Host(Destination::Remote(alias)) => (alias, None),
+                _ => return None,
+            };
+            Some((index, single_line(ssh_display_alias(alias)), name))
         })
-        .max()
-        .unwrap_or_default();
-    let difference = alias.floor_char_boundary(shared);
-    let start = alias.ceil_char_boundary(difference.saturating_sub(HOST_CONTEXT_BEFORE));
-    let end = alias.floor_char_boundary((difference + HOST_CONTEXT_AFTER).min(alias.len()));
-    let before = if start > 0 { "…" } else { "" };
-    let after = if end < alias.len() { "…" } else { "" };
-    let excerpt = single_line(&alias[start..end]);
-    format!("{before}{excerpt}{after}")
+        .collect();
+    let hosts = excerpt::excerpts(
+        remote
+            .iter()
+            .filter(|(_, host, _)| excerpt::cost(host) > HOST_COST)
+            .map(|(_, host, _)| host.clone())
+            .collect(),
+        HOST_COST,
+    );
+    remote
+        .into_iter()
+        .filter(|(index, ..)| excerpt::cost(&single_line(&rows[*index].label)) > LABEL_COST)
+        .map(|(index, host, name)| {
+            let host = hosts.get(&host).cloned().unwrap_or(host);
+            let Some(name) = name else {
+                return (index, host);
+            };
+            let name = single_line(name);
+            let name = match name.trim() {
+                "" => "Unnamed session",
+                name => name,
+            };
+            let left = LABEL_COST - excerpt::cost(&host) - HOST_SEPARATOR.len();
+            let name = excerpt::head(name, left);
+            (index, format!("{host}{HOST_SEPARATOR}{name}"))
+        })
+        .collect()
 }
 
 pub(crate) fn subsequence(query: &str, text: &str) -> bool {
@@ -664,9 +611,11 @@ pub(crate) fn subsequence(query: &str, text: &str) -> bool {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum RowKey {
-    Session(Destination, String),
+    /// A running session and a saved one are different rows.
+    Session(Destination, String, bool),
     Host(Destination),
-    Tab(SessionName, TabId, Option<TabPosition>),
+    /// The incarnation, or the position of a tab that its ID does not identify.
+    Tab(SessionName, TabId, Option<String>, Option<TabPosition>),
     Pane(SessionName, PaneId),
 }
 
@@ -681,6 +630,7 @@ enum Target {
     Local {
         name: SessionName,
         tab: TabId,
+        incarnation: Option<String>,
         pane: Option<PaneId>,
     },
     Status(String),
@@ -739,7 +689,7 @@ fn saved_rows(snapshot: &SessionListSnapshot) -> Vec<Row> {
         .into_iter()
         .filter(|(name, _)| live_session(snapshot, name.as_str()).is_none())
         .map(|(name, age)| Row {
-            key: RowKey::Session(Destination::CurrentServer, name.as_str().into()),
+            key: RowKey::Session(Destination::CurrentServer, name.as_str().into(), true),
             label: name.as_str().into(),
             tab_number: None,
             description: saved_summary(age.as_secs()),
@@ -819,7 +769,7 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                 }
             }
             Some(Row {
-                key: RowKey::Session(machine.clone(), name.clone()),
+                key: RowKey::Session(machine.clone(), name.clone(), entry.saved),
                 label: format!("{host}{HOST_SEPARATOR}{name}"),
                 tab_number: None,
                 description,
@@ -839,8 +789,9 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
 }
 
 fn session_summary(session: &SessionInfo, current: bool) -> String {
+    // A long host and session name can leave room for only the first words.
     let state = if current {
-        "Running · Current session"
+        "Current session · Running"
     } else {
         "Running"
     };
@@ -885,6 +836,7 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
                     None => RowKey::Tab(
                         session.name.clone(),
                         tab.tab_id,
+                        tab.incarnation.clone(),
                         ambiguous.then_some(tab.position),
                     ),
                 },
@@ -898,6 +850,7 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
                     Target::Local {
                         name: session.name.clone(),
                         tab: tab.tab_id,
+                        incarnation: tab.incarnation.clone(),
                         pane,
                     }
                 },
@@ -929,11 +882,7 @@ fn local_rows(snapshot: &SessionListSnapshot, kind: Kind) -> Vec<Row> {
                 } else {
                     title.trim()
                 };
-                let status = match (pane.process.exited, pane.process.exit_status) {
-                    (true, Some(code)) => format!("Exited ({code})"),
-                    (true, None) => "Exited (unknown status)".into(),
-                    (false, _) => "Running".into(),
-                };
+                let status = actions::pane_status(pane);
                 rows.push(row(
                     Some(pane.id),
                     format!("[{kind}_{number}] {title}"),
@@ -1011,6 +960,7 @@ fn resolve_local(
     snapshot: &SessionListSnapshot,
     name: &SessionName,
     tab: TabId,
+    incarnation: Option<&str>,
     pane: Option<PaneId>,
 ) -> Result<Intent, String> {
     let session = live_session(snapshot, name.as_str()).ok_or_else(|| STALE_SESSION.to_owned())?;
@@ -1018,12 +968,14 @@ fn resolve_local(
         .tabs
         .iter()
         .filter(|candidate| candidate.tab_id == tab);
-    let tab = tabs
-        .next()
-        .ok_or_else(|| "Tab no longer exists".to_owned())?;
+    let tab = tabs.next().ok_or_else(|| STALE_TAB.to_owned())?;
     let ambiguous = tabs.next().is_some();
     if ambiguous && pane.is_none() {
         return Err(AMBIGUOUS_TAB.into());
+    }
+    // A later tab can have the ID of the tab that was listed.
+    if !ambiguous && tab.incarnation.as_deref() != incarnation {
+        return Err(STALE_TAB.into());
     }
     if let Some(id) = pane {
         let mut eligible = session
@@ -1041,11 +993,14 @@ fn resolve_local(
     if session.is_current_session {
         Ok(pane.map_or(Intent::FocusTab(tab.tab_id), Intent::FocusPane))
     } else {
-        // shortcut: sibling snapshots use checkpoints, validate in the destination at activation
+        // The snapshot of another session is a checkpoint. Its host confirms the choice with the
+        // live session, which needs the incarnation.
+        let incarnation = incarnation.ok_or_else(|| UNCONFIRMED.to_owned())?;
         Ok(Intent::ServerSwitch(ConnectToSession {
             name: Some(name.clone()),
             tab_position: (!ambiguous).then_some(tab.position),
             pane_id: pane,
+            tab_incarnation: Some(incarnation.into()),
             ..Default::default()
         }))
     }

@@ -675,6 +675,7 @@ impl Screen {
                 .context("failed to render command palette")?;
             // Watchers get no native frames; their output is ANSI.
             if !watcher {
+                state.widget.mark_drawn(&layout);
                 output.add_native_popup(client, layout.rect, owns_input);
             }
             if let Some((quota, cell)) = quota.zip(cell) {

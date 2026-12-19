@@ -26,18 +26,20 @@ fn fresh_install_omits_retired_project_store_sources() {
 }
 
 #[test]
-fn fresh_install_omits_retired_layout_palette_sources() {
+fn fresh_install_omits_retired_palette_sources() {
     let data = tempfile::tempdir().unwrap();
     install(&asset_dir(), data.path()).unwrap();
     let root = data.path().join("plugins/builtins");
-    assert!(!root.join("layout-palette.scm").exists());
-    assert!(!root.join("layout-palette.test.scm").exists());
-    assert!(root.join("layout-palette.integration.test.scm").is_file());
-    let error = builtin_path(data.path(), "layout-palette").unwrap_err();
-    assert!(
-        error.to_string().contains("has no Scheme source"),
-        "{error:#}"
-    );
+    for tag in ["layout-palette", "session-palette"] {
+        assert!(!root.join(format!("{tag}.scm")).exists());
+        assert!(!root.join(format!("{tag}.test.scm")).exists());
+        assert!(root.join(format!("{tag}.integration.test.scm")).is_file());
+        let error = builtin_path(data.path(), tag).unwrap_err();
+        assert!(
+            error.to_string().contains("has no Scheme source"),
+            "{error:#}"
+        );
+    }
 }
 
 #[test]

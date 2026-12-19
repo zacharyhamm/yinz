@@ -115,8 +115,9 @@ Scheme sources use `.scm`, `.ss`, or `.sld`.
 Yinz ships both Steel plugins and Rust SDK builtins. The shared
 `yinz:quit-confirmation` pane, the `yinz:agent-exit` view over an exited agent,
 the `yinz:multiple-select` pane-group overlay, the `yinz:new-agent` launcher, the
-`yinz:strider` file browser, the `yinz:configuration` pane, the background `yinz:layout-palette` and
-`yinz:plugin-palette` providers and the headless `yinz:agent-policy`,
+`yinz:strider` file browser, the `yinz:configuration` pane, the background
+`yinz:session-palette`,
+`yinz:layout-palette` and `yinz:plugin-palette` providers and the headless `yinz:agent-policy`,
 `yinz:link`, `yinz:file-finder` and `yinz:project-store` plugins run in the
 bundled Rust runner.
 Their Scheme files only drive integration tests. See
@@ -697,7 +698,10 @@ Remove their entries from custom plugin aliases and layouts.
 The `welcome` layout now opens a normal terminal layout with access to the palette.
 
 Use **Switch session…** for running or saved local sessions. Selecting a saved session resurrects it.
-**Find tab…** and **Find pane…** search all running local sessions.
+**Find tab…** and **Find pane…** search all running sessions on the current server.
+Before leaving for a tab or pane in another session, Yinz asks that session whether it is still open.
+If it has closed, or another tab has taken its ID, the palette stays open and asks you to select again.
+A running session from a Yinz build without this check cannot confirm a tab or pane. Use **Switch session…** for it.
 **New session…** accepts an optional name. **Configure…** adds layout selection and a directory field.
 Kill, deletion, and disconnection commands require confirmation. Cancel has initial focus.
 Use Page Up and Page Down to read all confirmation details.

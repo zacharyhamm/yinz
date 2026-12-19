@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -42,6 +42,8 @@ struct Results {
 struct Nested {
     provider: ProviderKey,
     display: View,
+    /// The query the displayed actions answer.
+    answered: Option<String>,
 }
 
 struct Execution {
@@ -56,6 +58,8 @@ struct Pending {
     active: Arc<AtomicBool>,
     execution: bool,
     label: String,
+    /// The held row a discovery named in its viewport, as a palette entry ID.
+    held: Option<String>,
 }
 
 #[derive(Default)]
@@ -187,7 +191,7 @@ impl CommandPaletteState {
                         })
                         .collect(),
                 );
-                self.widget.set_sections(vec![PluginSection {
+                let section = PluginSection {
                     title: title.clone(),
                     entries: entries(&nested.provider, actions),
                     semantic: source.is_some(),
@@ -196,7 +200,18 @@ impl CommandPaletteState {
                     } else {
                         actions.is_empty().then(|| "No actions".into())
                     },
-                }]);
+                };
+                if source.is_some() {
+                    let status_ids: BTreeSet<_> = actions
+                        .iter()
+                        .filter(|action| action.status)
+                        .map(|action| entry_id(&nested.provider, &action.id))
+                        .collect();
+                    self.widget
+                        .set_source_section(section, status_ids, nested.answered.clone());
+                } else {
+                    self.widget.set_sections(vec![section]);
+                }
             }
             return;
         }
@@ -263,7 +278,7 @@ impl CommandPaletteState {
                     .into_iter()
                     .filter_map(local_id)
                     .collect(),
-                selected_id: self.widget.selected_entry().and_then(|e| local_id(&e.id)),
+                selected_id: self.widget.held_id().and_then(local_id),
             })
         });
         let context = wire::Context {
@@ -280,6 +295,7 @@ impl CommandPaletteState {
             .map(|execution| execution.label.clone())
             .unwrap_or_default();
         let is_execution = execution.is_some();
+        let held = self.widget.held_id().map(str::to_owned);
         if is_execution {
             self.widget.clear_error();
         }
@@ -324,6 +340,7 @@ impl CommandPaletteState {
             active,
             execution: is_execution,
             label,
+            held,
         });
         self.widget.set_busy(is_execution);
         self.widget.set_pending(!is_execution);
@@ -451,6 +468,7 @@ impl Screen {
                     source: Some(source),
                     ..
                 },
+            ..
         }) = state.plugins.views.get(&state.widget.view())
         {
             vec![(provider.clone(), Some(source.clone()))]
@@ -1042,6 +1060,22 @@ impl Screen {
         state
             .widget
             .set_pending(state.plugins.pending.iter().any(|p| !p.execution));
+        if !pending.execution
+            && state.widget.view() == scope.view
+            && state.plugins.views.contains_key(&scope.view)
+            && let Ok(reply @ Reply::Actions { actions }) = &result
+            && let Some(held) = state.widget.held_id()
+            && pending.held.as_deref() != Some(held)
+            && !actions
+                .iter()
+                .any(|action| entry_id(&pending.provider, &action.id) == held)
+        {
+            // The provider chose these rows before the user moved to the row now highlighted.
+            // Only a reply to a request that names that row can report that it is gone.
+            state.release(&self.core.bus.senders, client, &pending.provider, reply);
+            self.refresh_plugin_palette(client, false);
+            return true;
+        }
         if pending.execution {
             if let Ok(reply @ Reply::Actions { .. }) = &result {
                 state.release(&self.core.bus.senders, client, &pending.provider, reply);
@@ -1187,11 +1221,18 @@ impl Screen {
                             state.widget.insert_text(initial_query)
                         },
                     }
+                    let answered = match &view {
+                        View::Actions { actions, .. } if !actions.is_empty() => {
+                            Some(state.widget.query().to_owned())
+                        },
+                        _ => None,
+                    };
                     state.plugins.views.insert(
                         id,
                         Nested {
                             provider: pending.provider,
                             display: view,
+                            answered,
                         },
                     );
                     self.refresh_plugin_palette(client, false);
@@ -1246,10 +1287,12 @@ impl Screen {
                             View::Actions {
                                 actions: current, ..
                             },
+                        answered,
                         ..
                     }) = state.plugins.views.get_mut(&scope.view)
                     {
                         *current = actions;
+                        *answered = Some(state.widget.query().to_owned());
                     }
                 },
                 result => {

@@ -463,6 +463,7 @@ message ListPanesAction {
   bool show_geometry = 4;
   bool show_all = 5;
   bool output_json = 6;
+  bool omit_commands = 7;
 }
 message ListTabsAction {
   bool show_state = 1;

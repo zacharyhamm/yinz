@@ -34,6 +34,7 @@ impl Plugin for Greeting {
                         description: String::new(),
                         aliases: vec![],
                         cells: None,
+                        status: false,
                     }],
                 }),
             ),

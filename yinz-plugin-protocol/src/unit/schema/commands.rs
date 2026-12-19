@@ -304,3 +304,29 @@ fn command_boundaries() {
     ));
     assert!(encode_command(native).is_err());
 }
+
+/// Hosts older than the flag reject it, so an ordinary action must not carry it.
+#[test]
+fn palette_action_status_is_omitted_unless_set() {
+    let reply = |action: Value| {
+        json!({"CommandPalette":{
+            "type":"reply",
+            "scope":{"registration":"r","opening":1,"view":2,"revision":3},
+            "result":{"Ok":{"type":"actions","actions":[action]}},
+        }})
+    };
+    let action = |extra: Value| {
+        let mut action = json!({"id":"a","label":"A","description":"","aliases":[],"handle":"h"});
+        let fields = action.as_object_mut().unwrap();
+        fields.extend(extra.as_object().unwrap().clone());
+        action
+    };
+    let plain = reply(action(json!({})));
+    assert_eq!(encode(decode_command(plain.clone()).unwrap()), plain);
+    let status = reply(action(json!({"status":true})));
+    assert_eq!(encode(decode_command(status.clone()).unwrap()), status);
+    let explicit = reply(action(json!({"status":false})));
+    command(&explicit, true);
+    assert_eq!(encode(decode_command(explicit).unwrap()), plain);
+    command(&reply(action(json!({"status":"yes"}))), false);
+}

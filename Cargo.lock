@@ -7267,6 +7267,7 @@ dependencies = [
 name = "yinz-builtins"
 version = "0.1.2-alpha.43"
 dependencies = [
+ "hegeltest",
  "project-data",
  "serde",
  "serde_json",
@@ -7895,6 +7896,7 @@ name = "yinz-routing"
 version = "0.1.2-alpha.43"
 dependencies = [
  "crossbeam",
+ "interprocess",
  "log",
  "serde_json",
  "tokio",
@@ -8110,7 +8112,6 @@ dependencies = [
  "yinz-plugin-sdk",
  "yinz-runtime",
  "yinz-steel",
- "yinz-tile-markdown",
  "yinz-types",
 ]
 

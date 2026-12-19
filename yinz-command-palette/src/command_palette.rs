@@ -221,10 +221,28 @@ struct PaletteFrame {
     entries: Vec<Entry>,
     entry_sections: Vec<Option<usize>>,
     matches: Vec<usize>,
+    /// Set for a view whose provider replaces its rows while they are on screen.
+    source: Option<SourceRows>,
     picker: Option<EntryKind>,
     saved_search: Vec<(Option<EntryKind>, TextInput, Option<String>)>,
     choice_input: TextInput,
     error: Option<PaletteError>,
+}
+
+/// What keeps Enter on the row the user saw while a provider replaces a view's rows.
+#[derive(Default)]
+struct SourceRows {
+    /// Entries that report a state and are not destinations.
+    status_ids: std::collections::BTreeSet<String>,
+    /// The query the rows on screen answer.
+    answered: Option<String>,
+    /// The highlighted entry last painted for the user.
+    drawn: Option<String>,
+    /// The query when the held row disappeared. No row is highlighted until the user selects
+    /// one or edits the query.
+    selection_required: Option<String>,
+    /// The highlight moved by itself from a status row to a destination that is not painted yet.
+    await_draw: bool,
 }
 
 enum PaletteError {
@@ -752,13 +770,105 @@ impl CommandPalette {
         }
     }
 
-    fn rebuild_entries(&mut self) {
-        let selected = self
-            .frame
+    /// Show the rows of a provider that replaces them while they are on screen. `status_ids`
+    /// names the entries that are not destinations, and `answered` the query these rows answer.
+    pub fn set_source_section(
+        &mut self,
+        section: PluginSection,
+        status_ids: std::collections::BTreeSet<String>,
+        answered: Option<String>,
+    ) {
+        let held = self.held_id().map(str::to_owned);
+        let was_status = !self.frame.selection_explicit
+            && self
+                .selected_entry()
+                .is_some_and(|entry| self.is_status(&entry.id));
+        let source = self.frame.source.get_or_insert_default();
+        source.status_ids = status_ids;
+        source.answered = answered;
+        let sections = vec![section];
+        if self.frame.sections == sections {
+            return;
+        }
+        self.frame.sections = sections;
+        self.rebuild_entries_keeping(held);
+        if was_status
+            && !self.frame.selection_explicit
+            && self
+                .selected_entry()
+                .is_some_and(|entry| !self.is_status(&entry.id))
+            && let Some(source) = &mut self.frame.source
+        {
+            source.await_draw = true;
+        }
+    }
+
+    /// The highlighted entry, if replacing the rows must not move the highlight to another one:
+    /// the user chose it, or has seen it among the results of the current query.
+    pub fn held_id(&self) -> Option<&str> {
+        let frame = &self.frame;
+        let id = frame
             .matches
-            .get(self.frame.selected)
-            .filter(|_| self.frame.selection_explicit)
-            .map(|i| self.frame.entries[*i].id.clone());
+            .get(frame.selected)
+            .map(|i| frame.entries[*i].id.as_str())?;
+        let seen = match &frame.source {
+            Some(source) if source.selection_required.is_some() => return None,
+            Some(source) => {
+                source.answered.as_deref() == Some(self.query())
+                    && source.drawn.as_deref() == Some(id)
+                    && !source.status_ids.contains(id)
+            },
+            None => false,
+        };
+        (frame.selection_explicit || seen).then_some(id)
+    }
+
+    /// Record that the user can see the highlighted entry of `layout`.
+    pub fn mark_drawn(&mut self, layout: &CommandPaletteLayout) {
+        let Some(id) = self.selected_entry().map(|entry| entry.id.clone()) else {
+            return;
+        };
+        let selected = self.frame.selected;
+        if let Some(source) = &mut self.frame.source
+            && layout
+                .result_rows
+                .iter()
+                .any(|row| matches!(row, ResultRow::Entry(index, 0) if *index == selected))
+        {
+            source.drawn = Some(id);
+            source.await_draw = false;
+        }
+    }
+
+    fn is_status(&self, id: &str) -> bool {
+        self.frame
+            .source
+            .as_ref()
+            .is_some_and(|source| source.status_ids.contains(id))
+    }
+
+    fn selection_required(&self) -> bool {
+        self.frame
+            .source
+            .as_ref()
+            .is_some_and(|source| source.selection_required.is_some())
+    }
+
+    /// The best match, passing over rows that are not destinations.
+    fn automatic_row(&self) -> usize {
+        self.frame
+            .matches
+            .iter()
+            .position(|i| !self.is_status(&self.frame.entries[*i].id))
+            .unwrap_or(0)
+    }
+
+    fn rebuild_entries(&mut self) {
+        self.rebuild_entries_keeping(self.held_id().map(str::to_owned));
+    }
+
+    /// Match the current entries again and keep `held` highlighted.
+    fn rebuild_entries_keeping(&mut self, held: Option<String>) {
         self.frame.entries = self
             .frame
             .native_entries
@@ -776,14 +886,28 @@ impl CommandPalette {
             )
             .collect();
         self.rematch();
-        let selected = selected.and_then(|id| {
+        let kept = held.as_ref().and_then(|id| {
             self.frame
                 .matches
                 .iter()
-                .position(|i| self.frame.entries[*i].id == id)
+                .position(|i| self.frame.entries[*i].id == *id)
         });
-        self.frame.selection_explicit = selected.is_some();
-        self.frame.selected = selected.unwrap_or(0);
+        if let Some(index) = kept {
+            self.frame.selected = index;
+        } else {
+            self.frame.selection_explicit = false;
+            if held.is_some()
+                && let Some(source) = &mut self.frame.source
+            {
+                source.selection_required = Some(self.frame.input.get_text().to_owned());
+                // An earlier message must not hide the request to select again.
+                self.frame.error = None;
+            }
+            // `rematch` left the index of a row that is gone within the remaining rows.
+            if !self.selection_required() {
+                self.frame.selected = self.automatic_row();
+            }
+        }
         self.normalize_region_selection();
     }
 
@@ -826,9 +950,7 @@ impl CommandPalette {
             .iter()
             .position(|i| self.frame.entries[*i].id == id)
         {
-            self.frame.selected = index;
-            self.frame.selected_status = None;
-            self.frame.selection_explicit = true;
+            self.select_row(&ResultRow::Entry(index, 0));
         }
     }
 
@@ -944,7 +1066,7 @@ impl CommandPalette {
     }
 
     pub fn selected_entry(&self) -> Option<&Entry> {
-        if self.frame.selected_status.is_some() {
+        if self.frame.selected_status.is_some() || self.selection_required() {
             return None;
         }
         self.frame
@@ -1675,9 +1797,12 @@ impl CommandPalette {
                     .collect();
                 let selected = rows
                     .iter()
-                    .position(|row| self.row_selected(row))
+                    .position(|row| self.row_anchors(row))
                     .unwrap_or(0);
-                let next = if key.bare_key == BareKey::Up {
+                // With no row highlighted, the first press highlights one.
+                let next = if self.selection_required() && self.frame.selected_status.is_none() {
+                    selected
+                } else if key.bare_key == BareKey::Up {
                     selected.saturating_sub(1)
                 } else {
                     (selected + 1).min(rows.len().saturating_sub(1))
@@ -1688,6 +1813,23 @@ impl CommandPalette {
             },
             BareKey::Enter if key.has_no_modifiers() => {
                 if let Some(entry) = self.selected_entry() {
+                    if self
+                        .frame
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.await_draw)
+                    {
+                        return Outcome::None;
+                    }
+                    if self.is_status(&entry.id) {
+                        let state = if entry.description.trim().is_empty() {
+                            &entry.label
+                        } else {
+                            &entry.description
+                        };
+                        self.set_error(plain_text(state));
+                        return Outcome::None;
+                    }
                     return Outcome::Activate(entry.id.clone());
                 }
             },
@@ -1752,9 +1894,20 @@ impl CommandPalette {
             self.frame.browsing = false;
         }
         self.frame.selection_explicit = false;
-        self.frame.selected = 0;
         self.frame.error = None;
+        let query = self.frame.input.get_text();
+        if let Some(source) = &mut self.frame.source
+            && source.selection_required.as_deref() != Some(query)
+        {
+            source.selection_required = None;
+        }
+        if !self.selection_required() {
+            self.frame.selected = 0;
+        }
         self.rematch();
+        if !self.selection_required() {
+            self.frame.selected = self.automatic_row();
+        }
         self.normalize_region_selection();
     }
 
@@ -1774,9 +1927,21 @@ impl CommandPalette {
         }
     }
 
+    /// The row that scrolling and arrow keys start from. A view that requires a selection keeps
+    /// the place of the row that is gone.
+    fn row_anchors(&self, row: &ResultRow) -> bool {
+        self.row_selected(row)
+            || (self.selection_required()
+                && self.frame.selected_status.is_none()
+                && matches!(row, ResultRow::Entry(index, _) if *index == self.frame.selected))
+    }
+
     fn select_row(&mut self, row: &ResultRow) {
         match row {
             ResultRow::Entry(index, _) => {
+                if let Some(source) = &mut self.frame.source {
+                    source.selection_required = None;
+                }
                 self.frame.selection_explicit = true;
                 self.frame.selected = *index;
                 self.frame.selected_status = None;
@@ -2127,7 +2292,7 @@ impl CommandPalette {
         }
         let selected = rows
             .iter()
-            .position(|row| self.row_selected(row))
+            .position(|row| self.row_anchors(row))
             .unwrap_or(0);
         let heading = match &rows[selected] {
             ResultRow::Entry(index, _) => self.entry_heading(*index).is_some(),
@@ -2183,7 +2348,7 @@ impl CommandPalette {
         }
         let selected = rows
             .iter()
-            .rposition(|row| self.row_selected(row))
+            .rposition(|row| self.row_anchors(row))
             .unwrap_or(0);
         let first_fitting = (selected + 1).saturating_sub(capacity);
         let mut start = first_fitting;
@@ -2638,6 +2803,8 @@ impl CommandPalette {
             .is_some_and(|entry| entry.kind == EntryKind::Agent)
         {
             "↑↓ Select · Enter Info · Ctrl+Enter Focus · Esc Back"
+        } else if self.selection_required() && !self.frame.matches.is_empty() {
+            "Selection is gone · Select again  ↑↓/Ctrl+n/p Select  Esc Back"
         } else if self.theme_picker() {
             "↑↓ Preview · Enter Save · Esc Back"
         } else if self.frame.picker.is_some() || self.frame.view != 0 {

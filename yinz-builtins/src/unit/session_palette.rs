@@ -48,6 +48,7 @@ fn tab(id: usize, position: usize, name: &str) -> TabInfo {
         tab_id: TabId::new(id),
         position: TabPosition::new(position),
         name: name.into(),
+        incarnation: Some(format!("lifetime-{id}")),
         ..Default::default()
     }
 }
@@ -142,12 +143,24 @@ impl PickerTest {
     }
 
     fn page(&mut self, query: &str, observation: Observation<'_>) -> Vec<Choice> {
+        self.page_keeping(query, None, observation)
+    }
+
+    /// The page for a request that names the highlighted row.
+    fn page_keeping(
+        &mut self,
+        query: &str,
+        selected: Option<&str>,
+        observation: Observation<'_>,
+    ) -> Vec<Choice> {
         let invocation = self.begin();
         assert_eq!(
             self.model.poll(&invocation).is_some(),
             self.source.picker.kind.uses_inventory()
         );
-        self.model.page(&invocation, query, observation).unwrap()
+        self.model
+            .page(&invocation, query, selected, observation)
+            .unwrap()
     }
 
     fn resolve(&mut self, choice: &Choice, observation: Observation<'_>) -> Result<Intent, String> {
@@ -179,11 +192,20 @@ fn candidate(destination: Destination, name: &str, saved: bool) -> Intent {
     })
 }
 
-fn switch(name: &str, position: Option<usize>, pane: Option<PaneId>) -> Intent {
+fn switch(name: &str) -> Intent {
     Intent::ServerSwitch(ConnectToSession {
         name: Some(SessionName::new(name)),
-        tab_position: position.map(TabPosition::new),
+        ..Default::default()
+    })
+}
+
+/// Switch to the tab with ID `tab`, or to a pane in it.
+fn switch_to_tab(name: &str, tab: usize, position: usize, pane: Option<PaneId>) -> Intent {
+    Intent::ServerSwitch(ConnectToSession {
+        name: Some(SessionName::new(name)),
+        tab_position: Some(TabPosition::new(position)),
         pane_id: pane,
+        tab_incarnation: Some(format!("lifetime-{tab}")),
         ..Default::default()
     })
 }
@@ -457,7 +479,7 @@ fn saved_only_uses_server_snapshot_without_discovery() {
     assert!(test.model.poll(&invocation).is_none());
     let rows = test
         .model
-        .page(&invocation, "", observation(&snapshot, None))
+        .page(&invocation, "", None, observation(&snapshot, None))
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].label.ends_with("old"));
@@ -711,165 +733,6 @@ fn revalidates_named_rows_against_fresh_polls_and_exact_destinations() {
 }
 
 #[test]
-fn refreshed_kind_transition_requires_reopening() {
-    let live = SessionListSnapshot {
-        live_sessions: vec![session("same", false)],
-        ..Default::default()
-    };
-    let saved = SessionListSnapshot {
-        resurrectable_sessions: vec![(SessionName::new("same"), Duration::ZERO)],
-        ..Default::default()
-    };
-    for old_client in [false, true] {
-        let running = Inventory {
-            current_server_only: old_client,
-            ..inventory(vec![entry(
-                Destination::CurrentServer,
-                Some("same"),
-                "Running",
-            )])
-        };
-        let checkpoint = Inventory {
-            entries: vec![Entry {
-                saved: true,
-                status: "Saved".into(),
-                ..running.entries[0].clone()
-            }],
-            ..running.clone()
-        };
-        for new_saved in [false, true] {
-            let (old_snapshot, old_inventory, new_snapshot, new_inventory) = if new_saved {
-                (&live, &running, &saved, &checkpoint)
-            } else {
-                (&saved, &checkpoint, &live, &running)
-            };
-            let before = || observation(old_snapshot, Some(old_inventory));
-            let after = || observation(new_snapshot, Some(new_inventory));
-            let mut test = PickerTest::new(Kind::Sessions);
-            let first = test.page("same", before());
-            assert_eq!(test.resolve(&first[0], after()), Err(STALE_SESSION.into()));
-            let missing = Inventory {
-                entries: vec![],
-                ..new_inventory.clone()
-            };
-            assert_eq!(
-                test.resolve(&first[0], observation(new_snapshot, Some(&missing))),
-                Err(STALE_SESSION.into())
-            );
-            let refreshed = test.page("same", after());
-            // Enter can invoke the sole visible row immediately after a refresh.
-            assert_eq!(refreshed.len(), 1);
-            assert_eq!(
-                test.resolve(&refreshed[0], after()),
-                Err(CHANGED_KIND.into())
-            );
-            assert_eq!(refreshed[0].id, first[0].id);
-            assert_eq!(test.resolve(&first[0], after()), Err(STALE_SESSION.into()));
-            assert!(test
-                .page("same", observation(new_snapshot, Some(&missing)))
-                .is_empty());
-            let next_refresh = test.page("same", after());
-            assert!(test.resolve(&next_refresh[0], after()).is_err());
-
-            let (reopened, cleanup) = test.model.open(&test.actor, &test.scope, Kind::Sessions);
-            assert_cancel(cleanup, &test.actor, &test.source.picker.request_id);
-            test.source = reopened;
-            let expected = || {
-                if old_client {
-                    switch("same", None, None)
-                } else {
-                    candidate(Destination::CurrentServer, "same", new_saved)
-                }
-            };
-            let fresh = test.page("same", after());
-            assert_eq!(test.resolve(&fresh[0], after()), Ok(expected()));
-
-            let mut filtered = PickerTest::new(Kind::Sessions);
-            assert!(filtered.page("zzz", before()).is_empty());
-            let first_visible = filtered.page("same", after());
-            assert_eq!(first_visible.len(), 1);
-            assert_eq!(filtered.resolve(&first_visible[0], after()), Ok(expected()));
-
-            let mut crowded = old_inventory.clone();
-            crowded.entries.extend((0..PAGE_SIZE).map(|n| {
-                entry(
-                    Destination::CurrentServer,
-                    Some(&format!("other-{n:03}")),
-                    "Running",
-                )
-            }));
-            let mut paged = PickerTest::new(Kind::Sessions);
-            let first_page = paged.page("", observation(old_snapshot, Some(&crowded)));
-            assert_eq!(first_page.len(), PAGE_SIZE + 1);
-            assert_eq!(first_page[PAGE_SIZE].id, "page:next");
-            assert!(first_page.iter().all(|row| !row.label.ends_with("same")));
-            let first_visible = paged.page("same", after());
-            assert_eq!(first_visible.len(), 1);
-            assert_eq!(paged.resolve(&first_visible[0], after()), Ok(expected()));
-        }
-    }
-}
-
-#[test]
-fn running_summary_filter_keeps_shown_session_after_it_becomes_saved() {
-    let mut snapshot = SessionListSnapshot {
-        live_sessions: vec![session("archive", false), session("work", false)],
-        ..Default::default()
-    };
-    let mut inventory = inventory(vec![
-        entry(Destination::CurrentServer, Some("archive"), "Running"),
-        entry(Destination::CurrentServer, Some("work"), "Running"),
-    ]);
-    inventory.entries.extend((0..PAGE_SIZE).map(|n| {
-        entry(
-            Destination::Remote("other".into()),
-            Some(&format!("reopen-switch-{n:03}")),
-            "Running",
-        )
-    }));
-    let mut test = PickerTest::new(Kind::Sessions);
-    let before = || observation(&snapshot, Some(&inventory));
-    let running = test.page("running tabs", before());
-    assert_eq!(running.len(), 2);
-    assert!(running[0].label.ends_with("archive"));
-    let mut paged = PickerTest::new(Kind::Sessions);
-    assert_eq!(paged.page("archive", before()).len(), 1);
-    let full_page = paged.page("switch", before());
-    assert_eq!(full_page.len(), PAGE_SIZE);
-
-    snapshot.live_sessions.remove(0);
-    snapshot
-        .resurrectable_sessions
-        .push((SessionName::new("archive"), Duration::ZERO));
-    inventory.entries[0].saved = true;
-    inventory.entries[0].status = "Saved".into();
-    let after = || observation(&snapshot, Some(&inventory));
-    for query in ["switch", "reopen"] {
-        let refreshed = paged.page(query, after());
-        assert!(refreshed
-            .iter()
-            .map(|row| &row.id)
-            .eq(full_page.iter().map(|row| &row.id)));
-    }
-
-    let refreshed = test.page("running tabs", after());
-    let archive = refreshed
-        .iter()
-        .find(|row| row.id == running[0].id)
-        .expect("the highlighted row must survive the status and summary filter");
-    assert!(archive.description.contains("Reopen Switch session"));
-    assert_eq!(test.resolve(archive, after()), Err(CHANGED_KIND.into()));
-    let work = refreshed
-        .iter()
-        .find(|row| row.id == running[1].id)
-        .unwrap();
-    assert_eq!(
-        test.resolve(work, after()),
-        Ok(candidate(Destination::CurrentServer, "work", false))
-    );
-}
-
-#[test]
 fn decodes_inventory_modes_and_preserves_successful_legacy_and_saved_routes() {
     let snapshot = SessionListSnapshot {
         live_sessions: vec![session("running", false)],
@@ -914,14 +777,8 @@ fn decodes_inventory_modes_and_preserves_successful_legacy_and_saved_routes() {
         Err(STALE_SESSION.into())
     );
     let page = test.page("", legacy_obs());
-    assert_eq!(
-        test.resolve(&page[0], legacy_obs()),
-        Ok(switch("running", None, None))
-    );
-    assert_eq!(
-        test.resolve(&page[1], legacy_obs()),
-        Ok(switch("saved", None, None))
-    );
+    assert_eq!(test.resolve(&page[0], legacy_obs()), Ok(switch("running")));
+    assert_eq!(test.resolve(&page[1], legacy_obs()), Ok(switch("saved")));
     let mut shadowed = snapshot.clone();
     shadowed.live_sessions.push(session("saved", false));
     assert_eq!(
@@ -967,13 +824,13 @@ fn local_tabs_resolve_by_unique_id_across_reorder_and_removal() {
     );
     assert_eq!(
         test.resolve(&rows[1], observation(&snapshot, None)),
-        Ok(switch("sibling", Some(0), None))
+        Ok(switch_to_tab("sibling", 10, 0, None))
     );
     snapshot.live_sessions[0].tabs[0].position = TabPosition::new(1);
     snapshot.live_sessions[0].tabs[1].position = TabPosition::new(0);
     assert_eq!(
         test.resolve(&rows[1], observation(&snapshot, None)),
-        Ok(switch("sibling", Some(1), None))
+        Ok(switch_to_tab("sibling", 10, 1, None))
     );
     assert_eq!(
         test.page("", observation(&snapshot, None))[2].id,
@@ -1022,7 +879,7 @@ fn long_find_tab_labels_keep_distinct_positions() {
 }
 
 #[test]
-fn duplicate_checkpoint_tab_ids_block_tab_focus_but_allow_unique_pane_focus() {
+fn duplicate_checkpoint_tab_ids_block_tab_and_cross_session_pane_focus() {
     let mut sibling = session("sibling", false);
     sibling.tabs = vec![tab(0, 0, "First"), tab(9, 1, "Second")];
     let mut snapshot = SessionListSnapshot {
@@ -1032,7 +889,10 @@ fn duplicate_checkpoint_tab_ids_block_tab_focus_but_allow_unique_pane_focus() {
     let mut test = PickerTest::new(Kind::Tabs);
     let unique = test.page("", observation(&snapshot, None));
     // Checkpoints that omit both IDs decode to the same default ID.
-    snapshot.live_sessions[0].tabs[1].tab_id = TabId::default();
+    for tab in &mut snapshot.live_sessions[0].tabs {
+        tab.tab_id = TabId::default();
+        tab.incarnation = None;
+    }
     assert_eq!(
         test.resolve(&unique[0], observation(&snapshot, None)),
         Err(AMBIGUOUS_TAB.into())
@@ -1057,7 +917,12 @@ fn duplicate_checkpoint_tab_ids_block_tab_focus_but_allow_unique_pane_focus() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         test.resolve(&rows[0], observation(&snapshot, None)),
-        Ok(switch("sibling", None, Some(id)))
+        Err(UNCONFIRMED.into())
+    );
+    snapshot.live_sessions[0].is_current_session = true;
+    assert_eq!(
+        test.resolve(&rows[0], observation(&snapshot, None)),
+        Ok(Intent::FocusPane(id))
     );
     snapshot.live_sessions[0]
         .panes
@@ -1123,7 +988,7 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
 
     assert_eq!(
         test.resolve(&rows[1], observation(&snapshot, None)),
-        Ok(switch("local", Some(0), Some(plugin)))
+        Ok(switch_to_tab("local", 8, 0, Some(plugin)))
     );
     let refreshed = test.page("", observation(&snapshot, None));
     assert_eq!(refreshed.len(), 2);
@@ -1131,7 +996,7 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
     assert!(refreshed[1].description.contains("Secondary"));
     assert_eq!(
         test.resolve(&refreshed[1], observation(&snapshot, None)),
-        Ok(switch("local", Some(1), Some(plugin)))
+        Ok(switch_to_tab("local", 9, 1, Some(plugin)))
     );
     snapshot.live_sessions[0]
         .panes
@@ -1207,7 +1072,12 @@ fn back_from_child_preserves_discovery_and_owner_release_cancels_once() {
     let id = poll_id(test.model.poll(&start).unwrap(), &test.actor);
     let first = test
         .model
-        .page(&start, "work", observation(&snapshot, Some(&inventory)))
+        .page(
+            &start,
+            "work",
+            None,
+            observation(&snapshot, Some(&inventory)),
+        )
         .unwrap();
     test.navigate(first.last().unwrap(), "work");
     assert!(!test.source.owns_picker());
@@ -1222,6 +1092,7 @@ fn back_from_child_preserves_discovery_and_owner_release_cancels_once() {
         .page(
             &child_query,
             "work",
+            None,
             observation(&snapshot, Some(&inventory)),
         )
         .unwrap();
@@ -1240,7 +1111,7 @@ fn back_from_child_preserves_discovery_and_owner_release_cancels_once() {
     assert!(test.model.poll(&again).is_none());
     assert!(test
         .model
-        .page(&again, "", observation(&snapshot, Some(&inventory)))
+        .page(&again, "", None, observation(&snapshot, Some(&inventory)))
         .is_err());
 
     let (reopened, cleanup) = test.model.open(&test.actor, &test.scope, Kind::Sessions);
@@ -1275,7 +1146,7 @@ fn isolates_actors_openings_revisions_and_uncertain_inventory_dispatch() {
     let old = test.begin();
     let old_id = poll_id(test.model.poll(&old).unwrap(), &test.actor);
     let newer = test.begin();
-    assert!(test.model.page(&old, "", obs()).is_err());
+    assert!(test.model.page(&old, "", None, obs()).is_err());
     assert!(test.model.poll(&old).is_none());
     assert!(test
         .model
@@ -1286,7 +1157,7 @@ fn isolates_actors_openings_revisions_and_uncertain_inventory_dispatch() {
         old_id
     );
     test.model.cancel_query(&newer);
-    assert!(test.model.page(&newer, "", obs()).is_err());
+    assert!(test.model.page(&newer, "", None, obs()).is_err());
     let failed = test.begin();
     assert_eq!(
         poll_id(test.model.poll(&failed).unwrap(), &test.actor),
@@ -1297,6 +1168,7 @@ fn isolates_actors_openings_revisions_and_uncertain_inventory_dispatch() {
             .page(
                 &failed,
                 "",
+                None,
                 Observation {
                     sessions: &snapshot,
                     inventory: Some(Err("host timeout".into())),
@@ -1347,7 +1219,7 @@ fn isolates_actors_openings_revisions_and_uncertain_inventory_dispatch() {
         .model
         .resolve(&call, selection(&shown[0]), obs())
         .is_err());
-    assert_eq!(test.model.page(&call, "", obs()).unwrap().len(), 1);
+    assert_eq!(test.model.page(&call, "", None, obs()).unwrap().len(), 1);
     assert!(test
         .model
         .resolve(&old, selection(&shown[0]), obs())
@@ -1419,6 +1291,7 @@ fn full_long_text_page_fits_sdk_wire_and_selection_uses_unclipped_identity() {
                 handle: format!("palette:{}", i + 2),
                 aliases: vec![],
                 cells: None,
+                status: row.status,
             })
             .collect(),
     };
@@ -1488,11 +1361,445 @@ fn full_long_text_page_fits_sdk_wire_and_selection_uses_unclipped_identity() {
 }
 
 #[test]
-fn oversized_initial_query_cannot_open_a_page_and_production_still_uses_steel() {
+fn a_replaced_tab_is_a_new_row_and_the_old_one_is_refused() {
+    for current in [true, false] {
+        let mut owner = session("work", current);
+        owner.tabs = vec![tab(8, 0, "editor")];
+        let id = PaneId::from_legacy(3, false);
+        owner
+            .panes
+            .panes
+            .insert(TabPosition::new(0), vec![pane(id, "shell")]);
+        let mut snapshot = SessionListSnapshot {
+            live_sessions: vec![owner],
+            ..Default::default()
+        };
+        let mut tabs = PickerTest::new(Kind::Tabs);
+        let mut panes = PickerTest::new(Kind::Panes);
+        let tab_row = &tabs.page("", observation(&snapshot, None))[0];
+        let pane_row = &panes.page("", observation(&snapshot, None))[0];
+        // The same ID, position, name and pane belong to a later tab.
+        snapshot.live_sessions[0].tabs[0].incarnation = Some("later".into());
+        let obs = || observation(&snapshot, None);
+        assert_eq!(tabs.resolve(tab_row, obs()), Err(STALE_TAB.into()));
+        assert_eq!(panes.resolve(pane_row, obs()), Err(STALE_TAB.into()));
+        let replaced = &tabs.page("", obs())[0];
+        assert_ne!(replaced.id, tab_row.id);
+        assert_eq!(replaced.label, tab_row.label);
+        assert!(tabs.resolve(replaced, obs()).is_ok());
+    }
+}
+
+#[test]
+fn tabs_without_an_incarnation_can_be_focused_only_in_this_session() {
+    for kind in [Kind::Tabs, Kind::Panes] {
+        let mut owner = session("work", false);
+        owner.tabs = vec![TabInfo {
+            incarnation: None,
+            ..tab(8, 0, "editor")
+        }];
+        let id = PaneId::from_legacy(3, false);
+        owner
+            .panes
+            .panes
+            .insert(TabPosition::new(0), vec![pane(id, "shell")]);
+        let mut snapshot = SessionListSnapshot {
+            live_sessions: vec![owner],
+            ..Default::default()
+        };
+        let mut test = PickerTest::new(kind);
+        let row = &test.page("", observation(&snapshot, None))[0];
+        let error = test.resolve(row, observation(&snapshot, None)).unwrap_err();
+        assert!(error.contains("Use Switch session"), "{error}");
+        snapshot.live_sessions[0].is_current_session = true;
+        let expected = match kind {
+            Kind::Tabs => Intent::FocusTab(TabId::new(8)),
+            _ => Intent::FocusPane(id),
+        };
+        assert_eq!(
+            test.resolve(row, observation(&snapshot, None)),
+            Ok(expected)
+        );
+    }
+}
+
+/// The session `same` while it runs, and while only its saved state is left.
+fn both_kinds(old_client: bool) -> [(SessionListSnapshot, Inventory, Intent); 2] {
+    let entry = entry(Destination::CurrentServer, Some("same"), "Running");
+    let running = Inventory {
+        current_server_only: old_client,
+        ..inventory(vec![entry.clone()])
+    };
+    let saved = Inventory {
+        entries: vec![Entry {
+            saved: true,
+            status: "Saved".into(),
+            ..entry
+        }],
+        ..running.clone()
+    };
+    let intent = |saved| {
+        if old_client {
+            switch("same")
+        } else {
+            candidate(Destination::CurrentServer, "same", saved)
+        }
+    };
+    [
+        (
+            SessionListSnapshot {
+                live_sessions: vec![session("same", false)],
+                ..Default::default()
+            },
+            running,
+            intent(false),
+        ),
+        (
+            SessionListSnapshot {
+                resurrectable_sessions: vec![(SessionName::new("same"), Duration::ZERO)],
+                ..Default::default()
+            },
+            saved,
+            intent(true),
+        ),
+    ]
+}
+
+#[test]
+fn a_session_that_changes_between_running_and_saved_is_a_new_row() {
+    for old_client in [false, true] {
+        let kinds = both_kinds(old_client);
+        for (old, new) in [(0, 1), (1, 0)] {
+            let before = || observation(&kinds[old].0, Some(&kinds[old].1));
+            let after = || observation(&kinds[new].0, Some(&kinds[new].1));
+            let mut test = PickerTest::new(Kind::Sessions);
+            let shown = test.page("same", before());
+            assert_eq!(test.resolve(&shown[0], after()), Err(STALE_SESSION.into()));
+            // Naming the old row cannot keep it: the palette asks for a new selection.
+            let refreshed = test.page_keeping("same", Some(&shown[0].id), after());
+            assert_eq!(refreshed.len(), 1);
+            assert_ne!(refreshed[0].id, shown[0].id);
+            assert_eq!(test.resolve(&shown[0], after()), Err(STALE_SESSION.into()));
+            let intent = test.resolve(&refreshed[0], after()).unwrap();
+            assert_eq!(intent, kinds[new].2);
+        }
+    }
+}
+
+#[test]
+fn a_kind_change_in_a_cancelled_result_does_not_affect_later_rows() {
+    let kinds = both_kinds(false);
+    let running = || observation(&kinds[0].0, Some(&kinds[0].1));
+    let saved = || observation(&kinds[1].0, Some(&kinds[1].1));
+    let mut test = PickerTest::new(Kind::Sessions);
+    let shown = test.page("same", running());
+    // The screen discards this result: the user never sees the saved row.
+    let discarded = test.page("same", saved());
+    let cancelled = test.begin();
+    test.model.poll(&cancelled).unwrap();
+    test.model.cancel_query(&cancelled);
+    assert!(test.model.page(&cancelled, "same", None, saved()).is_err());
+
+    let again = test.page_keeping("same", Some(&shown[0].id), running());
+    assert!(again.iter().all(|row| row.id != discarded[0].id));
+    assert_eq!(
+        test.resolve(&again[0], running()).unwrap(),
+        kinds[0].2,
+        "the row is an ordinary destination"
+    );
+    let matched = test.page("running", running());
+    assert_eq!(matched.len(), 1, "a search sees only the current summary");
+    assert!(test.page("saved", running()).is_empty());
+}
+
+#[test]
+fn a_failed_switch_restarts_discovery() {
+    let snapshot = SessionListSnapshot::default();
+    let inventory = inventory(vec![entry(Destination::Local, Some("work"), "Running")]);
+    let mut test = PickerTest::new(Kind::Sessions);
+    let first = test.begin();
+    let old = poll_id(test.model.poll(&first).unwrap(), &test.actor);
+    let rows = test
+        .model
+        .page(&first, "", None, observation(&snapshot, Some(&inventory)))
+        .unwrap();
+    let chosen = selection(&rows[0]);
+    assert!(test.model.restart_discovery(&actor(2, 2), chosen).is_none());
+    assert_cancel(
+        test.model.restart_discovery(&test.actor, chosen),
+        &test.actor,
+        &old,
+    );
+    assert!(
+        test.model.restart_discovery(&test.actor, chosen).is_none(),
+        "nothing was requested since"
+    );
+    let next = test.begin();
+    let new = poll_id(test.model.poll(&next).unwrap(), &test.actor);
+    assert_ne!(new, old);
+    let again = test
+        .model
+        .page(&next, "", None, observation(&snapshot, Some(&inventory)))
+        .unwrap();
+    assert_eq!(again[0].id, rows[0].id, "rows keep their IDs");
+    assert_cancel(
+        test.model.release(&test.actor, &test.source),
+        &test.actor,
+        &new,
+    );
+}
+
+#[test]
+fn host_status_rows_are_marked_and_sessions_are_not() {
+    let snapshot = SessionListSnapshot {
+        resurrectable_sessions: vec![(SessionName::new("old"), Duration::ZERO)],
+        ..Default::default()
+    };
+    let remote = |name: &str| Destination::Remote(name.into());
+    let mut entries = vec![
+        entry(remote("a-loading"), None, "loading…"),
+        entry(remote("b-empty"), None, "No live sessions"),
+        entry(remote("c-failed"), None, "Discovery failed"),
+        entry(remote("d-host"), Some("loading"), "Running"),
+        Entry {
+            saved: true,
+            ..entry(Destination::CurrentServer, Some("old"), "Saved")
+        },
+    ];
+    entries.extend(
+        (0..PAGE_SIZE).map(|n| entry(remote("e-host"), Some(&format!("work-{n:03}")), "Running")),
+    );
+    let inventory = inventory(entries);
+    let mut test = PickerTest::new(Kind::Sessions);
+    let page = test.page("", observation(&snapshot, Some(&inventory)));
+    let marked: Vec<_> = page
+        .iter()
+        .filter(|row| row.status)
+        .map(|row| row.description.as_str())
+        .collect();
+    assert_eq!(marked, ["loading…", "No live sessions", "Discovery failed"]);
+    let more = page.last().unwrap();
+    assert_eq!((more.id.as_str(), more.status), ("page:next", false));
+
+    // A tab that cannot be identified keeps its ordinary row and its refusal.
+    let mut sibling = session("sibling", false);
+    sibling.tabs = [0, 1]
+        .map(|position| TabInfo {
+            position: TabPosition::new(position),
+            ..Default::default()
+        })
+        .into();
+    let snapshot = SessionListSnapshot {
+        live_sessions: vec![sibling],
+        ..Default::default()
+    };
+    let mut test = PickerTest::new(Kind::Tabs);
+    let rows = test.page("", observation(&snapshot, None));
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| !row.status));
+    assert_eq!(
+        test.resolve(&rows[0], observation(&snapshot, None)),
+        Err(AMBIGUOUS_TAB.into())
+    );
+}
+
+/// Sessions on one machine, listed by name.
+struct Paged {
+    test: PickerTest,
+    names: Vec<String>,
+}
+
+impl Paged {
+    fn new(count: usize) -> Self {
+        Self {
+            test: PickerTest::new(Kind::Sessions),
+            names: (0..count).map(|n| format!("r{n:03}")).collect(),
+        }
+    }
+
+    fn request(&mut self, query: &str, selected: Option<&str>) -> Vec<Choice> {
+        let inventory = inventory(
+            self.names
+                .iter()
+                .map(|name| entry(Destination::Local, Some(name), "Running"))
+                .collect(),
+        );
+        self.test.page_keeping(
+            query,
+            selected,
+            observation(&SessionListSnapshot::default(), Some(&inventory)),
+        )
+    }
+
+    /// The names that one page lists, and its navigation rows.
+    fn rows(page: &[Choice]) -> (Vec<String>, Vec<&str>) {
+        let (rows, turns): (Vec<_>, Vec<_>) =
+            page.iter().partition(|row| row.id.starts_with("row:"));
+        (
+            rows.iter()
+                .map(|row| row.label.rsplit(' ').next().unwrap().to_owned())
+                .collect(),
+            turns.iter().map(|row| row.id.as_str()).collect(),
+        )
+    }
+
+    fn assert_window(page: &[Choice], first: &str, last: &str, turns: &[&str]) {
+        let (names, actual) = Self::rows(page);
+        assert_eq!(names.first().unwrap(), first);
+        assert_eq!(names.last().unwrap(), last);
+        assert_eq!(actual, turns);
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.names.retain(|n| n != name);
+    }
+}
+
+#[test]
+fn page_window_follows_the_highlight_pushed_out_by_an_insertion() {
+    let mut list = Paged::new(98);
+    let page = list.request("", None);
+    Paged::assert_window(&page, "r000", "r097", &[]);
+    let last = page[97].id.clone();
+    list.names.push("a".into());
+    let page = list.request("", Some(&last));
+    Paged::assert_window(&page, "r000", "r097", &["page:previous"]);
+    assert_eq!(page[97].id, last);
+    // The window stays where it is while it shows the highlight.
+    let page = list.request("", Some(&page[40].id));
+    Paged::assert_window(&page, "r000", "r097", &["page:previous"]);
+}
+
+#[test]
+fn page_window_follows_the_highlight_pulled_back_by_a_removal() {
+    let mut list = Paged::new(250);
+    let page = list.request("", None);
+    list.test.navigate(page.last().unwrap(), "");
+    let page = list.request("", None);
+    Paged::assert_window(&page, "r098", "r195", &["page:previous", "page:next"]);
+    let first = page[0].id.clone();
+    list.remove("r010");
+    let page = list.request("", Some(&first));
+    Paged::assert_window(&page, "r098", "r195", &["page:previous", "page:next"]);
+    assert_eq!(page[0].id, first);
+}
+
+#[test]
+fn page_window_follows_the_highlight_only_while_it_is_listed() {
+    let mut list = Paged::new(250);
+    let page = list.request("", None);
+    list.test.navigate(page.last().unwrap(), "");
+    let page = list.request("", None);
+    let gone = page[5].id.clone();
+    list.remove("r103");
+    let page = list.request("", Some(&gone));
+    assert!(page.iter().all(|row| row.id != gone));
+    Paged::assert_window(&page, "r098", "r196", &["page:previous", "page:next"]);
+
+    // A row that no longer matches is gone for this query.
+    let hidden = page[0].id.clone();
+    let page = list.request("r2", Some(&hidden));
+    assert!(page.iter().all(|row| row.id != hidden));
+    assert_eq!(Paged::rows(&page).0[0], "r002");
+}
+
+#[test]
+fn page_window_follows_the_highlight_into_a_new_query_only_when_named() {
+    for named in [false, true] {
+        let mut list = Paged::new(250);
+        let page = list.request("", None);
+        list.test.navigate(page.last().unwrap(), "");
+        let page = list.request("", None);
+        let chosen = page[90].id.clone();
+        let page = list.request("r", named.then_some(chosen.as_str()));
+        if named {
+            Paged::assert_window(&page, "r091", "r188", &["page:previous", "page:next"]);
+            assert_eq!(page[97].id, chosen);
+        } else {
+            Paged::assert_window(&page, "r000", "r097", &["page:next"]);
+        }
+    }
+}
+
+#[test]
+fn page_window_follows_the_highlight_but_not_a_navigation_row() {
+    let mut list = Paged::new(250);
+    let page = list.request("", None);
+    list.names.push("a".into());
+    let next = page.last().unwrap().id.clone();
+    assert_eq!(next, "page:next");
+    let page = list.request("", Some(&next));
+    Paged::assert_window(&page, "a", "r096", &["page:next"]);
+}
+
+#[test]
+fn page_window_follows_the_highlight_after_a_result_nobody_saw() {
+    let mut list = Paged::new(98);
+    let page = list.request("", None);
+    let (first, last) = (page[0].id.clone(), page[97].id.clone());
+    list.names.push("a".into());
+    // The screen cancels this request after the model answered it.
+    list.request("", Some(&last));
+    let page = list.request("", Some(&first));
+    assert!(page.iter().any(|row| row.id == first));
+    list.remove("a");
+    let page = list.request("", Some(&last));
+    Paged::assert_window(&page, "r001", "r097", &["page:previous"]);
+}
+
+#[test]
+fn page_window_follows_the_highlight_and_every_row_stays_reachable() {
+    let mut list = Paged::new(250);
+    let page = list.request("", None);
+    let last = page[97].id.clone();
+    for n in 0..5 {
+        list.names.push(format!("a{n}"));
+    }
+    let page = list.request("", Some(&last));
+    Paged::assert_window(&page, "r000", "r097", &["page:previous", "page:next"]);
+    let shifted = (list.test.source.clone(), list.test.scope.view);
+    let mut seen: HashSet<String> = Paged::rows(&page).0.into_iter().collect();
+    for turn in ["page:previous", "page:next"] {
+        (list.test.source, list.test.scope.view) = shifted.clone();
+        let mut page = list.request("", None);
+        while let Some(row) = page.iter().find(|row| row.id == turn) {
+            list.test.navigate(row, "");
+            page = list.request("", None);
+            seen.extend(Paged::rows(&page).0);
+        }
+    }
+    assert_eq!(seen, list.names.iter().cloned().collect());
+}
+
+/// The model cannot know whether the screen showed, dropped or never received a reply.
+#[test]
+fn page_window_follows_the_highlight_between_requests_naming_different_rows() {
+    let mut list = Paged::new(98);
+    let page = list.request("", None);
+    let (middle, last) = (page[50].id.clone(), page[97].id.clone());
+    list.names.push("new".into());
+    let page = list.request("", Some(&middle));
+    Paged::assert_window(&page, "new", "r096", &["page:next"]);
+    let page = list.request("", Some(&last));
+    Paged::assert_window(&page, "r000", "r097", &["page:previous"]);
+
+    // A row that no recent reply contained.
+    let mut list = Paged::new(400);
+    let first = list.request("", None);
+    list.test.navigate(first.last().unwrap(), "");
+    let second = list.request("", None);
+    list.test.navigate(second.last().unwrap(), "");
+    list.request("", None);
+    let page = list.request("", Some(&first[10].id));
+    Paged::assert_window(&page, "r010", "r107", &["page:previous", "page:next"]);
+}
+
+#[test]
+fn oversized_initial_query_cannot_open_a_page() {
     let test = PickerTest::new(Kind::Sessions);
     let link = PageLink {
         picker: test.source.picker.clone(),
-        page: 1,
+        start: PAGE_SIZE,
         query: "\"".repeat(MAX_DISPLAY_BYTES / 2),
     };
     assert!(test
@@ -1502,6 +1809,6 @@ fn oversized_initial_query_cannot_open_a_page_and_production_still_uses_steel() 
         .contains("exceeds 256 KiB"));
     assert_eq!(
         crate::lookup("session-palette").unwrap().destination,
-        crate::Destination::Steel
+        crate::Destination::Sdk
     );
 }

@@ -5642,6 +5642,43 @@ fn every_action_survives_the_client_server_round_trip(tc: hegel::TestCase) {
     }
 }
 
+/// Callers that predate the flag, and their peers, keep the pane command lookup.
+#[test]
+fn list_panes_command_lookup_flag_defaults_to_off() {
+    use crate::client_server_contract::client_server_contract::Action as ProtoAction;
+    use prost::Message;
+
+    let list_panes = |omit_commands| Action::ListPanes {
+        show_tab: false,
+        show_command: false,
+        show_state: false,
+        show_geometry: false,
+        show_all: true,
+        output_json: true,
+        omit_commands,
+    };
+    let encode = |action: Action| ProtoAction::try_from(action).unwrap().encode_to_vec();
+    // Action field 98 holding `show_all` and `output_json`, without field 7.
+    let earlier = [0x92, 0x06, 4, 0x28, 1, 0x30, 1];
+    let payload = encode(list_panes(false));
+    assert!(payload.ends_with(&earlier), "{payload:02x?}");
+    let decoded: Action = ProtoAction::decode(payload.as_slice())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(decoded, list_panes(false));
+
+    let omitting = encode(list_panes(true));
+    assert!(omitting.ends_with(&[0x92, 0x06, 6, 0x28, 1, 0x30, 1, 0x38, 1]));
+
+    let json = serde_json::to_value(list_panes(false)).unwrap();
+    assert!(json["ListPanes"].get("omit_commands").is_none());
+    assert_eq!(
+        serde_json::from_value::<Action>(json).unwrap(),
+        list_panes(false)
+    );
+}
+
 #[test]
 fn extracted_size_preserves_fixed_protobuf_bytes() {
     use crate::client_server_contract::client_server_contract::Size as ProtoSize;

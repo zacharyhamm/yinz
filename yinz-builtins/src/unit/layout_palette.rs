@@ -91,6 +91,7 @@ fn action(id: &str, label: &str, description: &str) -> Action {
         description: description.into(),
         aliases: vec![],
         cells: None,
+        status: false,
         handle: String::new(),
     }
 }

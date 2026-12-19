@@ -36,6 +36,7 @@ pub struct Context {
 #[serde(rename_all = "camelCase")]
 pub struct ActionViewport {
     pub visible_ids: Vec<String>,
+    /// The row that replacement rows must keep, or none if the highlight may move.
     pub selected_id: Option<String>,
 }
 
@@ -54,6 +55,9 @@ pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
     pub cells: Option<Vec<String>>,
+    /// The row reports a state and is not a destination. Choosing it shows its text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status: bool,
 }
 
 /// Ordered table column. Width is a preferred terminal-cell width; omission fills

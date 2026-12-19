@@ -961,14 +961,9 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 plugin_url,
                 permissions,
             } => grant_plugin_permissions(env, plugin_url, permissions)?,
-            PluginCommand::SwitchSession(connect_to_session) => switch_session(
-                env,
-                connect_to_session.name,
-                connect_to_session.tab_position,
-                connect_to_session.pane_id,
-                connect_to_session.layout,
-                connect_to_session.cwd,
-            )?,
+            PluginCommand::SwitchSession(connect_to_session) => {
+                switch_session(env, connect_to_session)?
+            },
             PluginCommand::DeleteDeadSession(session_name) => {
                 delete_dead_session(&env.paths, &session_name)?
             },

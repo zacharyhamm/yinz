@@ -801,6 +801,7 @@ pub fn actions_from_cli(
             show_geometry: geometry,
             show_all: all,
             output_json: json,
+            omit_commands: false,
         }]),
         CliAction::ListTabs {
             state,

@@ -1264,6 +1264,12 @@ pub struct TabInfo {
     pub selectable_floating_panes_count: usize,
     /// The stable identifier for this tab
     pub tab_id: TabId,
+    /// Identifies one tab for as long as it is open. A closed tab's `tab_id` can be given to a
+    /// later tab, whose incarnation differs. Compare it only with the same session's live tabs:
+    /// it is not a durable ID. `None` from a host that does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub incarnation: Option<String>,
     /// Whether this tab has an active (persistent) bell notification
     pub has_bell_notification: bool,
     /// Whether this tab is currently flashing its bell (transient 400ms state)
@@ -1696,6 +1702,9 @@ pub struct PaneListEntry {
     pub tab_id: TabId,
     pub tab_position: TabPosition,
     pub tab_name: String,
+    /// The tab's [`TabInfo::incarnation`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_incarnation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pane_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2486,6 +2495,13 @@ pub struct ConnectToSession {
     pub pane_id: Option<PaneId>,
     pub layout: Option<LayoutInfo>,
     pub cwd: Option<PathBuf>,
+    /// The [`TabInfo::incarnation`] the tab or pane was listed under. When set, the host asks the
+    /// destination session whether that tab is still open before it switches, uses the tab's live
+    /// position in place of `tab_position`, and fails without switching if the tab or pane is
+    /// gone. When `None`, the switch is not confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub tab_incarnation: Option<String>,
 }
 
 /// A client reconnect target. Tab numbers are one-based on the client/server protocol.
