@@ -100,7 +100,8 @@ impl FontStack {
         }
         let fallbacks = self.fallbacks.clone();
         let suits = |stack: &Self, font: FontId| {
-            stack.covers(font, text) && !(text_style && stack.has_color(font))
+            stack.covers(font, text)
+                && !(text_style && super::files::declares_color(&stack.faces[font.0]))
         };
         if let Some(font) = fallbacks.iter().copied().find(|font| suits(self, *font)) {
             return Some(font);

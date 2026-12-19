@@ -1437,6 +1437,35 @@ fn a_text_presentation_selector_draws_a_silhouette_when_only_colour_faces_have_i
 }
 
 #[test]
+fn a_text_presentation_selector_skips_a_system_font_with_undrawable_colors() {
+    let installed =
+        std::path::Path::new("/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf");
+    if !installed.exists() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::copy(installed, directory.path().join("Noto-COLRv1.ttf")).unwrap();
+    let Some(discovery) = Discovery::synthetic(directory.path()) else {
+        return;
+    };
+    let mut fonts = FontStack::build_with(
+        &FontOptions {
+            system_fonts: true,
+            ..FontOptions::default()
+        },
+        Some(discovery),
+    )
+    .unwrap();
+    assert!(matches!(
+        fonts.rasterize_cluster(FaceStyle::Regular, "\u{2614}\u{fe0e}", 1),
+        ClusterRaster::Sprite(GlyphBitmap {
+            content: GlyphContent::Mask,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn stacked_marks_are_placed_one_above_the_other() {
     let mut fonts = fonts();
     let font = fonts.primary_of(FaceStyle::Regular);
