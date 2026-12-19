@@ -62,7 +62,7 @@ pub fn lists_agent(text: &str, kind: &str) -> bool {
         .any(|line| agent_row_column(line, kind).is_some())
 }
 
-/// The deadline of every harness wait: grid, raw output, pty spawn, CLI client, server join.
+/// The deadline of every harness wait: grid, raw output, pty spawn, CLI client, client and server join.
 ///
 /// Set `YINZ_TEST_WAIT_TIMEOUT_MS` (the same variable as `yinz_test_support::default_timeout`) to
 /// shorten it, for example while debugging a wait that fails.

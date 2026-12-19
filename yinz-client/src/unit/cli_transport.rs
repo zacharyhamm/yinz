@@ -46,7 +46,11 @@ fn requests_are_correlated_and_a_lost_mutation_is_not_retried() {
         let result = exchange_at(
             &path,
             &SessionName::new("fixture"),
-            Duration::from_millis(100),
+            // Only the missing reply should reach the deadline.
+            match mode {
+                "timeout" => Duration::from_millis(100),
+                _ => Duration::from_secs(30),
+            },
             ClientToServerMsg::DataRequest {
                 request_id: "wanted".into(),
                 request: yinz_types::cli::DataRequest::Apply {

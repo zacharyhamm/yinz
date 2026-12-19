@@ -261,7 +261,31 @@ fn running_plugin(yinz: &TestSession, location: &str) -> yinz_types::cli::Plugin
     status
 }
 
+/// Wait for the server to lay the wizard out for `size`. The client can replay the previous frame
+/// at the new grid size, so its grid does not show that the server has resized the pane.
 fn assert_centered_wizard(yinz: &TestSession, size: yinz_types::pane_size::Size) {
+    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+    loop {
+        let pane = wizard_pane(yinz);
+        let outer = &pane.geometry.outer;
+        let (x, y) = (outer.x.get(), outer.y.get());
+        let (cols, rows) = (outer.columns.get(), outer.rows.get());
+        if cols == 96.min(size.cols - 2)
+            && rows == 32.min(size.rows - 2)
+            && x.abs_diff(size.cols.saturating_sub(x + cols)) <= 1
+            && y.abs_diff(size.rows.saturating_sub(y + rows)) <= 1
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the wizard was never centered in {size:?}: {pane:#?}"
+        );
+        std::thread::park_timeout(std::time::Duration::from_millis(50));
+    }
+}
+
+fn wizard_pane(yinz: &TestSession) -> yinz_types::data::PaneInfo {
     let (code, json) = yinz.run_cli_action_reporting(yinz_cli::args::CliAction::ListPanes {
         tab: false,
         command: false,
@@ -272,20 +296,11 @@ fn assert_centered_wizard(yinz: &TestSession, size: yinz_types::pane_size::Size)
     });
     assert_eq!(code, 0, "{json}");
     let panes: Vec<yinz_types::data::PaneListEntry> = serde_json::from_str(&json).unwrap();
-    let pane = &panes
-        .iter()
+    panes
+        .into_iter()
         .find(|pane| pane.pane_info.title.starts_with("First Run Setup Wizard"))
         .unwrap()
-        .pane_info;
-    let (x, y) = (pane.geometry.outer.x.get(), pane.geometry.outer.y.get());
-    let (cols, rows) = (
-        pane.geometry.outer.columns.get(),
-        pane.geometry.outer.rows.get(),
-    );
-    assert_eq!(cols, 96.min(size.cols - 2), "{pane:#?}");
-    assert_eq!(rows, 32.min(size.rows - 2), "{pane:#?}");
-    assert!(x.abs_diff(size.cols - x - cols) <= 1, "{pane:#?}");
-    assert!(y.abs_diff(size.rows - y - rows) <= 1, "{pane:#?}");
+        .pane_info
 }
 
 fn resize_wizard(yinz: &TestSession) {

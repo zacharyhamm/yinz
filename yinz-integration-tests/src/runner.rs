@@ -428,7 +428,7 @@ fn join_client_thread_with_timeout(
             let _ = done_tx.send(result);
         })
         .unwrap();
-    match done_rx.recv_timeout(CLIENT_JOIN_TIMEOUT) {
+    match done_rx.recv_timeout(crate::default_timeout()) {
         Ok(Ok(outcome)) => {
             assert_eq!(outcome.exit_status, 0, "{}", outcome.exit_msg);
             outcome.reconnect_to_session
@@ -450,7 +450,7 @@ fn join_server_thread_with_timeout(join_handle: JoinHandle<()>) {
             let _ = done_tx.send(result);
         })
         .unwrap();
-    match done_rx.recv_timeout(CLIENT_JOIN_TIMEOUT) {
+    match done_rx.recv_timeout(crate::default_timeout()) {
         Ok(Ok(())) => {},
         Ok(Err(_)) => panic!("server thread panicked"),
         Err(mpsc::RecvTimeoutError::Timeout) => panic!(
@@ -462,8 +462,6 @@ fn join_server_thread_with_timeout(join_handle: JoinHandle<()>) {
         },
     }
 }
-
-const CLIENT_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Join a CLI client within the harness deadline.
 ///
