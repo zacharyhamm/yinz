@@ -782,7 +782,7 @@ fn run_persistence_comparison_preserves_writes_and_requires_current_guards() {
 // Native and Wasm builds use different serde_json object-map features. Claude
 // interprets --settings as JSON, so object key order is not an argv difference.
 // Every other argument remains byte-for-byte comparable.
-fn normalize_command_settings(value: &mut Value, current: bool) {
+pub(crate) fn normalize_command_settings(value: &mut Value, current: bool) {
     match value {
         Value::Object(object) => {
             if object.contains_key("path")

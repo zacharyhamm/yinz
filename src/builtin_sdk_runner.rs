@@ -40,6 +40,13 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("multiple-select", || {
         yinz_plugin_sdk::run(yinz_builtins::multiple_select::MultipleSelect::default())
     }),
+    ("new-agent", || {
+        use yinz_agent_runtime::launch::{command_in_context, plan};
+        yinz_plugin_sdk::run(yinz_builtins::new_agent::NewAgent::new(
+            plan,
+            command_in_context,
+        ))
+    }),
     ("plugin-palette", || {
         yinz_plugin_sdk::run(yinz_builtins::plugin_palette::PluginPalette)
     }),

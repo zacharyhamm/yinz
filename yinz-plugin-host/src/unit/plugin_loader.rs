@@ -187,6 +187,7 @@ fn builtin_resolution_loader() {
         "link",
         "multiple-select",
         "file-finder",
+        "new-agent",
     ] {
         let retired = root.join(format!("{tag}.scm"));
         assert!(!retired.exists());

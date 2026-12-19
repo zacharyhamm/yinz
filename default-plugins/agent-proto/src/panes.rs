@@ -1,16 +1,16 @@
 //! Turning a host pane manifest into the shape agent detection wants.
 //!
 //! agent-service builds the visible list; an explicit pane lookup uses the same
-//! conversion for hidden sources. agent and project-store read the result off the wire. It lives here rather than in the daemon because the
-//! shape it produces is the shape all three agree on, and a type that crosses
-//! the wire belongs with the other wire types rather than inside one end of it.
+//! conversion, `project_data::agent_pane::agent_pane`, for hidden sources. Plugins read the
+//! result off the wire.
 
 use crate::agents;
 use crate::launch;
+pub use project_data::agent_pane::agent_pane;
 use std::collections::{BTreeMap, BTreeSet};
 use yinz_tile::prelude::TabId;
 use yinz_tile::prelude::TabPosition;
-use yinz_tile::prelude::{PaneInfo, PaneManifest, TabInfo};
+use yinz_tile::prelude::{PaneManifest, TabInfo};
 
 /// The terminal panes of a manifest, as the agent module wants them.
 ///
@@ -75,56 +75,6 @@ pub fn displayed(mut pane: agents::AgentPane) -> agents::AgentPane {
         pane.command = Some(launch::display_command(&command));
     }
     pane
-}
-
-/// Convert a terminal's manifest record, including an explicitly requested hidden pane.
-pub fn agent_pane(pane: &PaneInfo, tab: Option<(TabId, String)>) -> agents::AgentPane {
-    agents::AgentPane {
-        pane_id: pane.id.legacy_parts().0,
-        title: pane.title.clone(),
-        command: pane.process.terminal_command.clone(),
-        // The manifest carries the folder now. It used to say nothing, so
-        // the only word on where a pane was came from `CwdChanged` — heard
-        // once, and never again by anyone who missed it.
-        cwd: pane.process.cwd.clone(),
-        host: pane.process.host.clone(),
-        bubblewrap: pane
-            .process
-            .target
-            .bubblewrap_root()
-            .map(|path| path.display().to_string()),
-        // Order matters: a held pane has also exited, and "waiting to be re-run"
-        // is the more useful of the two things to say.
-        status: if pane.process.is_held {
-            agents::AgentStatus::Held
-        } else if pane.process.exited {
-            agents::AgentStatus::Exited
-        } else {
-            agents::AgentStatus::Running
-        },
-        tab,
-        // A manifest says nothing about what a pane was running a moment ago.
-        // Only the daemon knows that, and it writes it back on afterwards.
-        detected: None,
-        provider_agent: pane.process.agent.clone(),
-        agent: pane.process.agent.clone().map(|mut agent| {
-            agent.state = pane.process.program_status.agent_state(agent.state);
-            // This model is a presentation copy, never the host identity/control record.
-            if pane.process.program_status.current.is_some() {
-                agent.source = yinz_types::agent::AgentSource::Reported;
-            }
-            if let Some(record) = &pane.process.program_status.current
-                && let Some(msg) = &record.msg
-            {
-                agent.detail = Some(msg.clone());
-                if agent.state == yinz_types::agent::AgentState::Waiting {
-                    agent.waiting_on = Some(msg.clone());
-                }
-            }
-            agent
-        }),
-        last_hook_at_ms: pane.process.last_hook_at_ms,
-    }
 }
 
 /// Every terminal pane the manifest carries, suppressed ones included.

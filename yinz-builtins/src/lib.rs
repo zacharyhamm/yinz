@@ -10,6 +10,7 @@ pub mod file_finder;
 pub mod layout_palette;
 pub mod link;
 pub mod multiple_select;
+pub mod new_agent;
 pub mod plugin_palette;
 pub mod status_render;
 pub mod web_actions;
@@ -74,13 +75,14 @@ pub const BUILTINS: &[Builtin] = &[
         destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
-    Builtin::steel(
-        "new-agent",
-        PanePolicy::Unless {
+    Builtin {
+        tag: "new-agent",
+        destination: Destination::Sdk,
+        pane: PanePolicy::Unless {
             key: "duplicate_focused",
             value: "true",
         },
-    ),
+    },
     Builtin::steel("agent-service", PanePolicy::None),
     Builtin::steel("project-store", PanePolicy::None),
     Builtin {

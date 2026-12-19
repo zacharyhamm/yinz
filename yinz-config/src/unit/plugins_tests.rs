@@ -145,6 +145,21 @@ fn file_finder_has_one_driver_per_launch_even_when_sharing_is_disabled() {
     assert!(!file_plugin("file-finder.scm").is_shared());
 }
 
+/// Each client of a per-client duplicate would launch its own agent for one press.
+#[test]
+fn agent_duplication_has_one_driver_per_launch_even_when_sharing_is_disabled() {
+    let mut plugin = builtin_plugin("new-agent");
+    plugin
+        .initial_userspace_configuration
+        .insert("duplicate_focused", "true");
+    assert!(plugin.is_shared());
+    plugin
+        .initial_userspace_configuration
+        .insert("shared", "false");
+    assert!(plugin.is_shared());
+    assert!(!file_plugin("new-agent.scm").is_shared());
+}
+
 fn file_plugin(path: &str) -> PluginConfig {
     PluginConfig::from_run_plugin(&RunPlugin {
         location: RunPluginLocation::File(std::path::PathBuf::from(path)),

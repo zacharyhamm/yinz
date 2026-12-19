@@ -10,7 +10,12 @@
 //! given exactly the rows it asked for - scrolled the whole frame up by one. Every widget
 //! then answered to a click one row *below* itself, and the title scrolled off the top.
 
-use yinz_integration_tests::{keys, LayoutInfo, TestRunner, TestSession, TERMINAL_SIZE};
+use std::path::{Path, PathBuf};
+use yinz_cli::args::CliAction;
+use yinz_integration_tests::{
+    keys, wait_for_plugins, LayoutInfo, TestRunner, TestSession, TERMINAL_SIZE,
+};
+use yinz_types::cli::PluginState;
 
 /// The modal as the shipped config opens it, minus every background plugin: a floating
 /// plugin pane that sizes itself to the dialog, with the mouse on.
@@ -59,6 +64,145 @@ const SHELL_ONLY: &str = r#"layout {
 }
 "#;
 
+/// A shell that says when it is up and repeats each line typed into it.
+const SHELL: &str = "printf 'SHELL READY\\r\\n'\nwhile IFS= read -r line; do printf 'SHELL GOT <%s>\\r\\n' \"$line\"; done\n";
+
+/// Stub agents. SDK builtins run only in a real server, so launches start real processes: each
+/// stub records how it was started, says which launch it is, and repeats what is typed into it.
+struct Agents {
+    records: tempfile::TempDir,
+    /// The folder the source agent works in.
+    topic: PathBuf,
+}
+
+/// How one stub agent was started.
+struct Launch {
+    cwd: PathBuf,
+    args: Vec<String>,
+    inline_hooks: bool,
+}
+
+impl Agents {
+    fn install() -> Self {
+        let records = tempfile::tempdir().unwrap();
+        let root = records.path().canonicalize().unwrap();
+        let topic = root.join("topic");
+        std::fs::create_dir(&topic).unwrap();
+        let agents = Self { records, topic };
+        for kind in ["claude", "codex"] {
+            agents.stub(kind);
+        }
+        agents
+    }
+
+    /// Install a stub on the PATH, where the harness puts provider-bin first.
+    fn stub(&self, kind: &str) {
+        let root = self.topic.parent().unwrap();
+        let script = format!(
+            r#"[ "$*" = 'app-server daemon start' ] && exit 0
+[ "$1" = app-server ] && exit 1
+[ "$*" = --version ] && exit 0
+n=1
+while ! mkdir "{root}/{kind}-$n" 2>/dev/null; do n=$((n + 1)); done
+record="{root}/{kind}-$n"
+printf '%s' "$PWD" > "$record/cwd"
+printf '%s' "$YINZ_CLAUDE_INLINE_HOOKS" > "$record/hooks"
+for arg; do printf '%s\0' "$arg"; done > "$record/args"
+printf '{kind} %s READY\r\n' "$n"
+while IFS= read -r line; do printf '{kind} %s GOT <%s>\r\n' "$n" "$line"; done
+"#,
+            root = root.display(),
+        );
+        let provider_bin = yinz_integration_tests::test_env::init().join("provider-bin");
+        yinz_test_support::write_warm_script(&provider_bin.join(kind), &script);
+    }
+
+    fn layout(&self, kind: &str) -> LayoutInfo {
+        LayoutInfo::Stringified(format!(
+            "layout {{ pane command=\"{kind}\" cwd=\"{}\"; }}",
+            self.topic.display()
+        ))
+    }
+
+    /// How the `number`th `kind` was started. Read it once that agent is on screen.
+    fn launch(&self, kind: &str, number: usize) -> Launch {
+        let record = self.records.path().join(format!("{kind}-{number}"));
+        let read = |name| std::fs::read_to_string(record.join(name)).unwrap();
+        Launch {
+            cwd: read("cwd").into(),
+            args: read("args")
+                .split_terminator('\0')
+                .map(str::to_owned)
+                .collect(),
+            inline_hooks: read("hooks") == "1",
+        }
+    }
+
+    /// How many times `kind` was started, the source included.
+    fn count(&self, kind: &str) -> usize {
+        std::fs::read_dir(self.records.path())
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_str()
+                    .unwrap()
+                    .strip_prefix(kind)
+                    .is_some_and(|rest| rest.starts_with('-'))
+            })
+            .count()
+    }
+
+    /// The launch went through `yinz agent <kind>`, in the source's folder.
+    fn assert_wrapped(&self, kind: &str, number: usize) {
+        let launch = self.launch(kind, number);
+        assert_eq!(launch.cwd, self.topic);
+        if kind == "codex" {
+            assert_eq!(launch.args[0], "--remote", "{:?}", launch.args);
+            assert!(launch.args[1].starts_with("unix://"), "{:?}", launch.args);
+            assert_eq!(launch.args[2..], ["--cd", self.topic.to_str().unwrap()]);
+        } else {
+            assert!(launch.inline_hooks, "{:?}", launch.args);
+            assert_eq!(launch.args[0], "--settings", "{:?}", launch.args);
+        }
+    }
+}
+
+/// Type a line into the focused pane, and wait for `pane` to repeat it.
+fn type_into(yinz: &TestSession, pane: &str, line: &str) {
+    yinz.send_stdin(format!("{line}\r").as_bytes());
+    let echo = format!("{pane} GOT <{line}>");
+    yinz.wait_until(&echo, |screen| screen.contains(&echo));
+}
+
+/// Wait for the source agent and report its kind as its hooks would: a stub's foreground program
+/// is its shell. Plugins have the record once a pane report lists it.
+fn source_ready(yinz: &TestSession, kind: &str) {
+    let ready = format!("{kind} 1 READY");
+    yinz.wait_until(&ready, |screen| screen.contains(&ready));
+    let reports = yinz.stream_events(&["pane_update"]);
+    reports.wait_for_event("PaneUpdate");
+    let report = CliAction::AgentReport {
+        pane_id: Some("terminal_0".into()),
+        kind: Some(kind.into()),
+        state: Some("idle".into()),
+        detail: None,
+        cwd: None,
+        hook_json: false,
+        clear: false,
+        run_id: None,
+    };
+    assert_eq!(yinz.run_cli_action(report), 0);
+    let record = format!("\"kind\":\"{kind}\"");
+    reports.wait_for_event_matching("PaneUpdate", |json| json.contains(&record));
+}
+
+fn terminal_count(yinz: &TestSession) -> usize {
+    list_panes(yinz)
+        .iter()
+        .filter(|pane| !pane.pane_info.is_plugin())
+        .count()
+}
+
 #[test]
 fn duplicate_agent_never_shows_the_spawn_form() {
     duplicate_agent_shortcut(true);
@@ -69,8 +213,7 @@ fn duplicate_of_a_shell_notifies_without_showing_the_spawn_form() {
     duplicate_agent_shortcut(false);
 }
 
-fn duplicate_agent_shortcut(is_agent: bool) {
-    const CONFIG: &str = r#"
+const DUPLICATE_CONFIG: &str = r#"
 agent_pane_min_columns 80
 agent_pane_min_rows 24
 keybinds {
@@ -90,20 +233,25 @@ plugins {
 }
 load_plugins clear-defaults=true { "agent-service"; }
 "#;
+
+fn duplicate_agent_shortcut(is_agent: bool) {
+    let agents = Agents::install();
     let layout = if is_agent {
-        "layout { pane command=\"claude\"; }"
+        agents.layout("claude")
     } else {
-        SHELL_ONLY
+        LayoutInfo::Stringified(SHELL_ONLY.to_owned())
     };
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(CONFIG)
-        .with_layout(LayoutInfo::Stringified(layout.to_owned()))
-        .start();
-    let source = yinz.expect_pty_spawn();
-    source.output(b"SOURCE READY\r\n");
-    yinz.wait_until("the source pane is ready", |snapshot| {
-        snapshot.contains("SOURCE READY")
-    });
+        .with_config(DUPLICATE_CONFIG)
+        .with_layout(layout)
+        .start_with_plugin_server(SHELL);
+    if is_agent {
+        source_ready(&yinz, "claude");
+    } else {
+        yinz.wait_until("the source pane is ready", |snapshot| {
+            snapshot.contains("SHELL READY")
+        });
+    }
     // The duplicate plugin unloads once it has duplicated, so a pane it had would be gone by the
     // time the session is listed: every pane report it could have appeared in is kept instead.
     let pane_reports = yinz.stream_events(&["pane_update"]);
@@ -111,43 +259,18 @@ load_plugins clear-defaults=true { "agent-service"; }
     for attempt in 1..=if is_agent { 2 } else { 1 } {
         yinz.send_stdin(&keys::ctrl('d'));
         if is_agent {
-            let agent = yinz.expect_pty_spawn();
-            assert_eq!(agent.run_command().command.to_str(), Some("env"));
-            assert_eq!(
-                &agent.run_command().args[..7],
-                [
-                    "YINZ_CLAUDE_INLINE_HOOKS=1",
-                    "yinz",
-                    "agent",
-                    "claude",
-                    "--command",
-                    "claude",
-                    "--"
-                ]
-            );
-            let marker = format!("DUPLICATE {attempt} READY");
-            agent.output(format!("{marker}\r\n").as_bytes());
+            // The source is the first launch.
+            let duplicate = format!("claude {}", attempt + 1);
             yinz.wait_until("the duplicate is visible", |snapshot| {
-                snapshot.contains(&marker)
+                snapshot.contains(&format!("{duplicate} READY"))
             });
-            let input = format!("duplicate-{attempt}");
-            yinz.send_stdin(input.as_bytes());
-            agent.wait_for_stdin("the duplicate has focus", |bytes| {
-                bytes
-                    .windows(input.len())
-                    .any(|window| window == input.as_bytes())
-            });
+            agents.assert_wrapped("claude", attempt + 1);
+            type_into(&yinz, &duplicate, &format!("duplicate-{attempt}"));
         } else {
             yinz.wait_until("duplication reports a non-agent pane", |snapshot| {
                 snapshot.contains("the focused pane is not an agent")
             });
-            let input = format!("source-{attempt}");
-            yinz.send_stdin(input.as_bytes());
-            source.wait_for_stdin("the source keeps focus", |bytes| {
-                bytes
-                    .windows(input.len())
-                    .any(|window| window == input.as_bytes())
-            });
+            type_into(&yinz, "SHELL", "source keeps focus");
         }
         assert!(!yinz.snapshot().contains("Create agent"));
         assert!(
@@ -170,7 +293,7 @@ load_plugins clear-defaults=true { "agent-service"; }
     }
     // Renaming the source is reported after everything the duplications did, so once its report
     // arrives the stream holds every report that could have listed the plugin.
-    let (code, output) = yinz.run_cli_action_reporting(yinz_cli::args::CliAction::RenamePane {
+    let (code, output) = yinz.run_cli_action_reporting(CliAction::RenamePane {
         name: "DUPLICATION SETTLED".into(),
         pane_id: Some("terminal_0".into()),
     });
@@ -189,6 +312,79 @@ load_plugins clear-defaults=true { "agent-service"; }
     yinz.quit();
 }
 
+/// The plugin is shared, so one press launches once however many clients are attached.
+#[test]
+fn one_duplicate_press_with_two_clients_starts_one_agent() {
+    let agents = Agents::install();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(DUPLICATE_CONFIG)
+        .with_layout(agents.layout("claude"))
+        .start_with_plugin_server(SHELL);
+    source_ready(&yinz, "claude");
+    let other = yinz.attach_client(TERMINAL_SIZE);
+    other.wait_until("the second client attaches", |s| {
+        s.contains("claude 1 READY")
+    });
+    yinz.send_stdin(&keys::ctrl('d'));
+    yinz.wait_until("the duplicate is visible", |s| s.contains("claude 2 READY"));
+    other.wait_until("the second client sees the duplicate", |s| {
+        s.contains("claude 2 READY")
+    });
+    // The plugin closes after its only launch, so nothing can start another once it is gone.
+    wait_for_plugins(&yinz, "the duplicate plugin to close", |plugins| {
+        !plugins
+            .iter()
+            .any(|status| status.location == "yinz:new-agent")
+    });
+    assert_eq!(terminal_count(&yinz), 2);
+    assert_eq!(agents.count("claude"), 2);
+    other.quit();
+    yinz.quit();
+}
+
+/// An in-process server has no verified image to run SDK builtins from. A press then reports the
+/// failure in a toast and in the plugin's status, and leaves the source as it was.
+#[test]
+fn a_duplicate_that_cannot_start_adds_no_pane_and_leaves_the_source_usable() {
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(DUPLICATE_CONFIG)
+        .with_layout(LayoutInfo::Stringified(
+            "layout { pane command=\"claude\"; }".into(),
+        ))
+        .start();
+    let source = yinz.expect_pty_spawn();
+    source.output(b"SOURCE READY\r\n");
+    yinz.wait_until("the source pane is ready", |s| s.contains("SOURCE READY"));
+    yinz.send_stdin(&keys::ctrl('d'));
+    let plugins = wait_for_plugins(&yinz, "the duplicate plugin to fail", |plugins| {
+        plugins.iter().any(|status| {
+            status.location == "yinz:new-agent" && status.state == PluginState::Failed
+        })
+    });
+    let duplicate = plugins
+        .iter()
+        .find(|status| status.location == "yinz:new-agent")
+        .unwrap();
+    let error = duplicate.latest_error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("requires a verified server executable"),
+        "{duplicate:#?}"
+    );
+    // The screen answers this after it handled the failure, and renders the marker later still.
+    let panes = list_panes(&yinz);
+    assert_eq!(panes.len(), 1, "{panes:#?}");
+    source.output(b"AFTER THE FAILURE\r\n");
+    let settled = yinz.wait_until("output after the failure", |s| {
+        s.contains("AFTER THE FAILURE") && s.contains("failed to load")
+    });
+    assert!(!settled.contains("Create agent"), "{}", settled.text);
+    yinz.send_stdin(b"still typing");
+    source.wait_for_stdin("the source keeps focus", |bytes| {
+        bytes.ends_with(b"still typing")
+    });
+    yinz.quit();
+}
+
 /// The plugin URL of every plugin pane one `PaneUpdate` lists, suppressed ones included.
 fn reported_plugin_urls(json: &str) -> Vec<String> {
     let event: serde_json::Value = serde_json::from_str(json).unwrap();
@@ -204,7 +400,7 @@ fn reported_plugin_urls(json: &str) -> Vec<String> {
 
 /// Every pane in the session, suppressed ones included.
 fn list_panes(yinz: &TestSession) -> Vec<yinz_types::data::PaneListEntry> {
-    let (code, json) = yinz.run_cli_action_reporting(yinz_cli::args::CliAction::ListPanes {
+    let (code, json) = yinz.run_cli_action_reporting(CliAction::ListPanes {
         tab: false,
         command: false,
         state: true,
@@ -223,11 +419,9 @@ fn agent_mode_n_opens_the_new_agent_modal_in_a_pane() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("mouse_mode true\nload_plugins clear-defaults=true {\n}\n")
         .with_layout(LayoutInfo::Stringified(SHELL_ONLY.to_owned()))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(b"AGENT MODE SOURCE READY\r\n");
+        .start_with_plugin_server(SHELL);
     yinz.wait_until("source pane is on screen", |grid| {
-        grid.contains("AGENT MODE SOURCE READY")
+        grid.contains("SHELL READY")
     });
     yinz.send_stdin(&keys::ctrl('e'));
     yinz.send_stdin(&keys::key('n'));
@@ -251,11 +445,9 @@ fn agent_mode_n_opens_the_new_agent_modal_in_a_pane() {
 }
 
 fn open_modal(yinz: &TestSession) {
-    let shell = yinz.expect_pty_spawn();
     // PTY creation precedes ApplyLayout; wait for the pane before sending its shortcut.
-    shell.output(b"MODAL SOURCE READY\r\n");
     yinz.wait_until("source pane is on screen", |grid| {
-        grid.contains("MODAL SOURCE READY")
+        grid.contains("SHELL READY")
     });
     yinz.send_stdin(&keys::ctrl('b'));
 }
@@ -295,7 +487,7 @@ fn opening_a_dropdown_leaves_the_rest_of_the_form_where_it_was() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(NEW_AGENT_CONFIG)
         .with_layout(LayoutInfo::Stringified(SHELL_ONLY.to_owned()))
-        .start();
+        .start_with_plugin_server(SHELL);
     open_modal(&yinz);
     let snapshot = yinz.wait_until("the new agent modal is up", |snapshot| {
         snapshot.contains("Create and switch branch")
@@ -340,7 +532,7 @@ fn a_click_on_a_form_widget_acts_on_the_widget_under_the_pointer() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(NEW_AGENT_CONFIG)
         .with_layout(LayoutInfo::Stringified(SHELL_ONLY.to_owned()))
-        .start();
+        .start_with_plugin_server(SHELL);
     open_modal(&yinz);
     let snapshot = yinz.wait_until("the new agent modal is up", |snapshot| {
         snapshot.contains("Create and switch branch")
@@ -373,16 +565,24 @@ fn a_click_on_a_form_widget_acts_on_the_widget_under_the_pointer() {
     yinz.quit();
 }
 
-/// The modal is an overlay, so it drags by its frame like any other - but it is the one overlay
-/// that re-asserts its own placement on every `TabUpdate`, and a drag *is* a `TabUpdate`: moving
-/// it reported session state, the plugin answered by asking for `x: None, y: 20%` again, and the
-/// modal snapped back to where it started. It read as a popup that could not be moved at all.
+/// The modal drags by its frame like any other, though it places itself on a `TabUpdate` and a
+/// drag *is* a `TabUpdate`. Answering that one by asking for its opening row again would snap it
+/// back to where it started, so it asks only when its size changes. The host also keeps an overlay
+/// where a person dragged it. It does not do that for a plain floating pane, so both are dragged.
 #[test]
 fn the_new_agent_modal_can_be_dragged_by_its_frame() {
+    for config in [NEW_AGENT_OVERLAY_CONFIG, NEW_AGENT_CONFIG] {
+        drag_modal_by_its_frame(config);
+    }
+}
+
+fn drag_modal_by_its_frame(config: &str) {
+    /// The help line while a text field has focus.
+    const TEXT_HELP: &str = "<Enter> edit";
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(NEW_AGENT_OVERLAY_CONFIG)
+        .with_config(config)
         .with_layout(LayoutInfo::Stringified(SHELL_ONLY.to_owned()))
-        .start();
+        .start_with_plugin_server(SHELL);
     open_modal(&yinz);
     let snapshot = yinz.wait_until("the new agent modal is up", |snapshot| {
         snapshot.contains("Use worktree") && snapshot.contains("[x]")
@@ -406,10 +606,16 @@ fn the_new_agent_modal_can_be_dragged_by_its_frame() {
         snapshot.text
     );
 
-    // and it stays there: the plugin gets its `TabUpdate` for the drag either way, and the
-    // position it would ask for is no longer the one that wins
-    yinz.send_stdin(&keys::ctrl('b'));
-    let snapshot = yinz.snapshot();
+    // and it stays there. The host sends the drag's `TabUpdate` to the plugin before these keys,
+    // and the plugin answers in order, so once their effect is on screen a placement sent for the
+    // drag has been applied too.
+    assert!(!snapshot.contains(TEXT_HELP), "{}", snapshot.text);
+    for _past in ["Project", "Agent"] {
+        yinz.send_stdin(&keys::TAB);
+    }
+    let snapshot = yinz.wait_until("the modal moved focus after the drag", |snapshot| {
+        snapshot.contains(TEXT_HELP)
+    });
     assert_eq!(
         position_of(&snapshot, "New agent"),
         (drag_to_column, drag_to_row),
@@ -435,37 +641,37 @@ fn normal_codex_duplicate_shortcut_starts_a_new_pane_and_focuses_it() {
     normal_agent_shortcut("duplicate_focused", "codex");
 }
 
-fn normal_agent_shortcut(action: &str, kind: &str) {
-    let source_kind = if action == "fork_focused" {
-        "claude"
-    } else {
-        kind
-    };
-    let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(&format!(
-            r#"
+fn shortcut_config(action: &str) -> String {
+    format!(
+        r#"
 agent_pane_min_columns 80
 agent_pane_min_rows 24
 keybinds {{
   normal {{
     bind "Ctrl b" {{
-      LaunchOrFocusPlugin "new-agent" {{ floating true; {action} true; }}
+      LaunchOrFocusPlugin "new-agent" {{ floating true; {action} }}
     }}
   }}
 }}
 plugins {{ new-agent location="yinz:new-agent"; }}
 load_plugins clear-defaults=true {{ "yinz:agent-service"; }}
 "#
-        ))
-        .with_layout(LayoutInfo::Stringified(format!(
-            "layout {{ pane command=\"{source_kind}\" cwd=\"/host/topic\"; }}"
-        )))
-        .start();
-    let original = yinz.expect_pty_spawn();
-    original.output(b"ORIGINAL AGENT\r\n");
-    yinz.wait_until("the original agent is running", |s| {
-        s.contains("ORIGINAL AGENT")
-    });
+    )
+}
+
+fn normal_agent_shortcut(action: &str, kind: &str) {
+    let agents = Agents::install();
+    let source_kind = if action == "fork_focused" {
+        "claude"
+    } else {
+        kind
+    };
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&shortcut_config(&format!("{action} true;")))
+        .with_layout(agents.layout(source_kind))
+        .start_with_plugin_server(SHELL);
+    let original = format!("{source_kind} 1 READY");
+    source_ready(&yinz, source_kind);
     yinz.send_stdin(&keys::ctrl('b'));
     if action == "fork_focused" {
         yinz.wait_until("the normal fork picker", |s| {
@@ -474,57 +680,73 @@ load_plugins clear-defaults=true {{ "yinz:agent-service"; }}
         yinz.send_stdin(&keys::TAB);
         yinz.send_stdin(&keys::ENTER);
     }
-    let new = yinz.expect_pty_spawn();
-    assert_ne!(new.terminal_id(), original.terminal_id());
-    let Some(yinz_types::input::command::TerminalAction::RunCommand(command)) =
-        new.terminal_action()
-    else {
-        panic!("the shortcut must start a command");
-    };
-    if kind == "codex" {
-        assert_eq!(command.command, std::path::PathBuf::from("yinz"));
-        assert_eq!(command.args, ["agent", "codex", "--command", "codex", "--"]);
-    } else if kind == "claude" {
-        assert_eq!(command.command, std::path::PathBuf::from("env"));
-        assert_eq!(
-            &command.args[..7],
-            [
-                "YINZ_CLAUDE_INLINE_HOOKS=1",
-                "yinz",
-                "agent",
-                "claude",
-                "--command",
-                "claude",
-                "--"
-            ]
-        );
-    } else {
-        assert_eq!(command.command, std::path::PathBuf::from(kind));
-    }
-    assert_eq!(
-        yinz_types::agent::kind_from_program_and_args(&command.command, &command.args).as_deref(),
-        Some(kind)
-    );
-    assert_eq!(
-        command.cwd.as_deref(),
-        Some(std::path::Path::new("/host/topic"))
-    );
-    assert!(!original.is_exited());
-    new.output(b"NEW AGENT\r\n");
+    let number = if kind == source_kind { 2 } else { 1 };
+    let new = format!("{kind} {number}");
     yinz.wait_until(
         "the picker closes and both agent panes are visible in the source tab",
-        |s| s.contains("ORIGINAL AGENT") && s.contains("NEW AGENT") && !s.contains("Fork agent"),
+        |s| {
+            s.contains(&original)
+                && s.contains(&format!("{new} READY"))
+                && !s.contains("Fork agent")
+        },
     );
-    yinz.send_stdin(b"NEW INPUT");
-    new.wait_for_stdin("the new pane receives focus", |s| s.ends_with(b"NEW INPUT"));
-    assert!(!original.stdin_bytes().ends_with(b"NEW INPUT"));
+    agents.assert_wrapped(kind, number);
+    // Only the new pane repeats the line, and the source is still there.
+    type_into(&yinz, &new, "NEW INPUT");
+    assert!(!yinz
+        .snapshot()
+        .contains(&format!("{source_kind} 1 GOT <NEW INPUT>")));
+    assert_eq!(terminal_count(&yinz), 2);
+    yinz.quit();
+}
+
+/// A refused launch keeps the picker, and the same press works once the cause is gone.
+#[test]
+fn a_rejected_fork_can_be_retried_from_the_same_picker() {
+    let agents = Agents::install();
+    let provider_bin = yinz_integration_tests::test_env::init().join("provider-bin");
+    // Only the test installs this agent, even on a machine that has the real one.
+    let path = std::env::join_paths([&provider_bin, Path::new("/usr/bin"), Path::new("/bin")]);
+    // SAFETY: nextest runs each test in its own process, and no session has started yet.
+    unsafe { std::env::set_var("PATH", path.unwrap()) };
+    let config = shortcut_config("fork_focused true;");
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        // The default agent-exit plugin would cover the pane of the agent that failed to start.
+        .with_config(&format!("{config}\nhooks {{ agent_exit \"\"; }}\n"))
+        .with_layout(agents.layout("claude"))
+        .start_with_plugin_server(SHELL);
+    source_ready(&yinz, "claude");
+    yinz.send_stdin(&keys::ctrl('b'));
+    yinz.wait_until("the fork picker", |s| s.contains("forking claude in topic"));
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the agent list", |s| s.contains("Cursor"));
+    yinz.send_stdin(b"\x1b[B\x1b[B");
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the missing agent is chosen", |s| {
+        s.contains("Agent: Pi") && !s.contains("Cursor")
+    });
+    yinz.send_stdin(&keys::TAB);
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the picker reports the refusal", |s| {
+        s.contains("Fork agent") && s.contains("command failed to start")
+    });
+    // Yinz keeps the pane that could not start, so the user can run it again.
+    yinz.wait_until("the failed pane is held", |s| {
+        s.contains("Command not found: pi")
+    });
+    assert_eq!(terminal_count(&yinz), 2);
+    agents.stub("pi");
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the retry opens the fork and closes the picker", |s| {
+        s.contains("pi 1 READY") && !s.contains("Fork agent")
+    });
+    assert_eq!(agents.launch("pi", 1).cwd, agents.topic);
+    assert_eq!(terminal_count(&yinz), 3);
     yinz.quit();
 }
 
 #[test]
 fn context_menu_agent_actions_keep_each_clients_source_and_tab() {
-    use yinz_cli::args::CliAction;
-
     // The harness prepends provider-bin to PATH; replace its failing Codex stub.
     let provider_bin = yinz_integration_tests::test_env::init().join("provider-bin");
     let directory = tempfile::tempdir().unwrap();
@@ -692,33 +914,21 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
 
 #[test]
 fn fork_refuses_a_foreign_source_reference_even_when_the_terminal_id_exists() {
-    let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(
-            r#"
-keybinds {
-  normal {
-    bind "Ctrl b" {
-      LaunchOrFocusPlugin "new-agent" {
-        floating true
+    let agents = Agents::install();
+    let foreign = r#"
         fork_focused true
         caller_terminal_pane_id "0"
         caller_terminal_pane_ref "ffffffffffff"
-      }
-    }
-  }
-}
-plugins { new-agent location="yinz:new-agent"; }
-load_plugins clear-defaults=true { "yinz:agent-service"; }
-"#,
-        )
-        .with_layout(LayoutInfo::Stringified(
-            r#"layout { pane command="claude" cwd="/host/topic"; }"#.into(),
-        ))
-        .start();
-    let source = yinz.expect_pty_spawn();
-    assert_eq!(source.terminal_id().get(), 0);
-    source.output(b"LOCAL AGENT\r\n");
-    yinz.wait_until("the local agent is visible", |s| s.contains("LOCAL AGENT"));
+"#;
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&shortcut_config(foreign))
+        .with_layout(agents.layout("claude"))
+        .start_with_plugin_server(SHELL);
+    source_ready(&yinz, "claude");
+    assert_eq!(
+        list_panes(&yinz)[0].pane_info.id,
+        yinz_types::data::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(0))
+    );
     yinz.send_stdin(&keys::ctrl('b'));
     yinz.wait_until("the fork picker opens", |s| {
         s.contains("forking claude in topic")
@@ -728,11 +938,11 @@ load_plugins clear-defaults=true { "yinz:agent-service"; }
     yinz.wait_until("the fork picker reports the stale source", |s| {
         s.contains("no longer available")
     });
-    let terminals: Vec<_> = list_panes(&yinz)
-        .into_iter()
-        .filter(|entry| !entry.pane_info.is_plugin())
-        .collect();
-    assert_eq!(terminals.len(), 1, "{terminals:#?}");
-    assert!(!source.is_exited());
+    assert_eq!(terminal_count(&yinz), 1);
+    assert_eq!(agents.count("codex"), 0);
+    // The source is still running.
+    yinz.send_stdin(&keys::ESC);
+    yinz.wait_until("the picker closes", |s| !s.contains("Fork agent"));
+    type_into(&yinz, "claude 1", "still here");
     yinz.quit();
 }

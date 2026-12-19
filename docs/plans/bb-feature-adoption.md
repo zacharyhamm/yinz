@@ -304,7 +304,7 @@ release independent of the other three features.
 
 | Feature | Main Yinz integration points |
 | --- | --- |
-| Preparation | [`agent_launch.rs`](../../yinz-plugin-host/src/yinz_exports/agent_launch.rs), [`AgentSpawnSpec`](../../yinz-agent-types/src/lib.rs), [`new-agent.scm`](../../yinz-steel-builtins/assets/plugins/new-agent.scm), process supervision and launch results |
+| Preparation | [`agent_launch.rs`](../../yinz-plugin-host/src/yinz_exports/agent_launch.rs), [`AgentSpawnSpec`](../../yinz-agent-types/src/lib.rs), [`new_agent.rs`](../../yinz-builtins/src/new_agent.rs), process supervision and launch results |
 | Queue | [`src/agent.rs`](../../src/agent.rs), [`CLI arguments`](../../yinz-cli/src/args.rs), [`agent control types`](../../yinz-agent-types/src/control.rs), [`agent controller`](../../yinz-agent-control/src/controller.rs), [`event stream`](../../yinz-screen/src/screen/agent_events.rs), [`plugin storage`](../../yinz-storage/src/plugin_data_store/mod.rs), Agents panel |
 | Review | Existing project/Git probes, optional Steel plugin, [`asynchronous commands and UI`](../PLUGIN_SDK.md), plugin data for Viewed records |
 | Usage | Provider-specific collectors, optional Steel plugin, existing command palette and New Agent UI, a normalized read interface |

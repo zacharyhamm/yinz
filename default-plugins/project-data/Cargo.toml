@@ -3,7 +3,7 @@ name = "project-data"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The agent plugins' store engine seam, entity schemas, and project registry"
+description = "The agent plugins' store engine seam, entity schemas, project registry and agent pane model"
 
 [lints]
 workspace = true
@@ -11,9 +11,9 @@ workspace = true
 [features]
 test-support = ["dep:yinz-storage", "dep:tempfile"]
 
-# Nothing from the rest of agent-proto: the plugin host links this crate for the project
-# registry, so it must not bring agent strips, envelopes or the LLM request builders
-# into the server with it.
+# The plugin host links this crate for the project registry, and builtin Rust plugins for the
+# project models and agent pane classification. Keep the rest of agent-proto out: agent
+# strips, envelopes and the LLM request builders must not enter the server through here.
 [dependencies]
 yinz-tile = { path = "../../yinz-tile" }
 serde = { workspace = true }

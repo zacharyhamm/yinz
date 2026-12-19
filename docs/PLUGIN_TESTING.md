@@ -51,10 +51,11 @@ case table with the required tags and installed drivers. Only source-backed
 builtins have Scheme entrypoints. The shared-test driver exercises the bundled
 Rust SDK pane through its URL. The layout-palette and plugin-palette drivers do
 the same for background palette providers. Their unit tests are in
-`yinz-builtins/src/unit/layout_palette.rs` and `plugin_palette.rs` beside it. A
-stale case repeats the driver with a Scheme file left by an older installation.
-The last command builds the feature-only Rust fixture and stages its driver in a
-temporary installation.
+`yinz-builtins/src/unit/layout_palette.rs` and `plugin_palette.rs` beside it. The
+new-agent driver launches stub agents, and its unit tests are in `new_agent.rs`
+there. A stale case repeats the driver with a Scheme file left by an older
+installation. The last command builds the feature-only Rust fixture and stages
+its driver in a temporary installation.
 
 ```sh
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_compact_bar$/)' --no-tests fail
@@ -67,6 +68,8 @@ cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_bui
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_multiple_select$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_file_finder$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_file_finder_stale$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_new_agent$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_new_agent_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_policy$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_policy_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_opencode$/)' --no-tests fail

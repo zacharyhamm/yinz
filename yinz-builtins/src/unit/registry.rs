@@ -20,6 +20,14 @@ fn registry_lookup_is_exact() {
                 assert_eq!(builtin.pane, PanePolicy::None);
                 Destination::Sdk
             },
+            "new-agent" => {
+                let pane = PanePolicy::Unless {
+                    key: "duplicate_focused",
+                    value: "true",
+                };
+                assert_eq!(builtin.pane, pane);
+                Destination::Sdk
+            },
             "repl" => Destination::Repl,
             _ => Destination::Steel,
         };

@@ -99,6 +99,20 @@ Two of the 91 recorded steps differ on purpose: Esc after Enter in
 could close the pane that Enter had just restarted. The Rust plugin ignores keys once it has closed.
 The test asserts both recorded steps and their count. The fixture files are not edited.
 
+The new-agent recordings also replay against the Rust plugin that replaced its Scheme port, and
+compare commands, update decisions and cells. These are the only intended differences:
+
+- The SDK supplies the plugin's identity, so `GetPluginIds` is not sent.
+- The SDK owns the `RunCommandResult` subscription and the correlation of both Git probes.
+- A finished probe is answered once. The project-probe recording delivers two second replies,
+  at steps 22 and 42, and the original applied each. The plugin ignores both, and the replay
+  fails unless it counts exactly two. Unit tests cover a first reply without an exit code.
+- A duplicate that has closed itself gets no more input, so the recorded `Esc` is not delivered.
+- The host identifies the overlay panel by its pane tabs instead of the Agents plugin's URL.
+- Claude's inline hook settings include the question responder added after the recording.
+
+The fixture files are not edited.
+
 ## Run the comparisons
 
 The tests always replay the checked reference fixtures.

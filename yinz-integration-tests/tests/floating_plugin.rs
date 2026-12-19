@@ -1,8 +1,10 @@
 #![cfg(unix)]
 
 use yinz_cli::args::CliAction;
-use yinz_integration_tests::{keys, Size, TestRunner, TestSession, PROMPT, TERMINAL_SIZE};
-use yinz_types::cli::{PluginState, PluginStatus};
+use yinz_integration_tests::{
+    keys, wait_for_plugins, Size, TestRunner, TestSession, PROMPT, TERMINAL_SIZE,
+};
+use yinz_types::cli::PluginState;
 
 const PIN_MARKER: &str = "PIN [ ]";
 
@@ -90,40 +92,6 @@ fn assert_startup_has_no_floating_pane(config: &str) {
     });
     assert!(!ready.contains(PIN_MARKER), "{}", ready.text);
     yinz.quit();
-}
-
-fn wait_for_plugins(
-    yinz: &TestSession,
-    what: &str,
-    ready: impl Fn(&[PluginStatus]) -> bool,
-) -> Vec<PluginStatus> {
-    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
-    loop {
-        let plugins = yinz_client::store_client::plugin_request(
-            &yinz_client::session_target::SessionTarget::local(
-                &yinz_integration_tests::test_env::paths(),
-                &yinz.session_name().into(),
-            ),
-            yinz_types::cli::PluginRequest {
-                operation: yinz_types::cli::PluginOperation::List,
-                target: None,
-                configuration: None,
-                fallback: None,
-                candidates: vec![],
-                caller: None,
-            },
-        )
-        .unwrap()
-        .plugins;
-        if ready(&plugins) {
-            return plugins;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for {what}: {plugins:#?}"
-        );
-        std::thread::yield_now();
-    }
 }
 
 /// The layout bars are the only plugin panes, and both are tiled and visible.

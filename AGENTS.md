@@ -195,7 +195,7 @@ first attempt.
 | `yinz-tile-markdown/` | CommonMark to styled terminal lines for plugins |
 | `yinz-test-support/` | Condition waits and warm scripts for tests |
 | `default-plugins/` | Native agent and project-data libraries shared with the host |
-| `default-plugins/project-data/` | Agent store seam, entity schemas, project registry; re-exported by `agent-proto`, linked by the plugin host |
+| `default-plugins/project-data/` | Agent store seam, entity schemas, project registry, agent pane model and its classification (`agent_pane`); re-exported by `agent-proto`, linked by the plugin host and `yinz-builtins` |
 | `yinz-integration-tests/` | Whole-app tests |
 | `src/tests/e2e/`, `yinz-server/tests/` | Docker E2E and remote-pane tests |
 | `docker/` | Test containers |

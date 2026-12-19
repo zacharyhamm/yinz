@@ -6,12 +6,13 @@ use super::presentation::{awaiting_confirmation, compact_kind, PREVIEW_CHARS, PR
 use super::summaries::{SUMMARY_MIN_CHARS, SUMMARY_TEXT_CHARS, SUMMARY_TITLE_CHARS};
 use super::*;
 use crate::hook_fixtures::{flat_hook, with_fields};
+use crate::location::Location;
 use crate::markdown::{MdLine, MdStyle};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
-use yinz_tile::prelude::HostId;
+use yinz_tile::prelude::{HostId, TabId};
 use yinz_types::agent::AgentHook;
 use yinz_types::internal_ids::DataRevision;
 use yinz_types::plugin_data::REV_ABSENT;

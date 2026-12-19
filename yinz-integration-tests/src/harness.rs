@@ -68,3 +68,38 @@ pub fn split_down_and_wait_for_prompt(yinz: &TestSession) -> FakePtyHandle {
     });
     terminal
 }
+
+/// Ask the session for its plugins until `ready` accepts them.
+pub fn wait_for_plugins(
+    yinz: &TestSession,
+    what: &str,
+    ready: impl Fn(&[yinz_types::cli::PluginStatus]) -> bool,
+) -> Vec<yinz_types::cli::PluginStatus> {
+    let deadline = std::time::Instant::now() + crate::default_timeout();
+    loop {
+        let plugins = yinz_client::store_client::plugin_request(
+            &yinz_client::session_target::SessionTarget::local(
+                &crate::test_env::paths(),
+                &yinz.session_name().into(),
+            ),
+            yinz_types::cli::PluginRequest {
+                operation: yinz_types::cli::PluginOperation::List,
+                target: None,
+                configuration: None,
+                fallback: None,
+                candidates: vec![],
+                caller: None,
+            },
+        )
+        .unwrap()
+        .plugins;
+        if ready(&plugins) {
+            return plugins;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}: {plugins:#?}"
+        );
+        std::thread::yield_now();
+    }
+}
