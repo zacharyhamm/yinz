@@ -76,7 +76,9 @@ fn worker_transport_rejects_abnormal_exit_and_invalid_output() {
 fn worker_that_exits_without_reading_reports_its_status_and_stderr() {
     // A binary that rejects the worker argument never reads its request. Whether it exits
     // before the first write, mid-write or after it, the error must be the worker's own.
-    for (size, fits_pipe) in [(16, true), (256 * 1024, false)] {
+    // A default pipe holds 16 pages, 1 MiB with 64 KiB pages, and an unprivileged pipe
+    // cannot grow past the default 1 MiB `pipe-max-size`; 4 MiB fits neither.
+    for (size, fits_pipe) in [(16, true), (4 * 1024 * 1024, false)] {
         let error = exchange(
             Command::new("/bin/sh")
                 .args([
