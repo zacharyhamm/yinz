@@ -1,5 +1,5 @@
 use super::*;
-use crate::completion::{ACTION_COMPLETION_TIMEOUT, SESSION_SAVE_TIMEOUT};
+use crate::completion::{ACTION_COMPLETION_TIMEOUT, CLI_SAVE_TIMEOUT};
 use crossbeam::channel::{unbounded, RecvTimeoutError};
 use std::time::Duration;
 use yinz_runtime::channels::SenderWithContext;
@@ -67,9 +67,8 @@ fn cli_saves_wait_for_the_disk_and_never_report_an_unconfirmed_save() {
     enum Answer {
         Slow,
         Dropped,
-        Never,
     }
-    for answer in [Answer::Slow, Answer::Dropped, Answer::Never] {
+    for answer in [Answer::Slow, Answer::Dropped] {
         let (screen_tx, screen_rx) = unbounded();
         let (result_tx, result_rx) = unbounded();
         let route = std::thread::spawn(move || {
@@ -99,7 +98,7 @@ fn cli_saves_wait_for_the_disk_and_never_report_an_unconfirmed_save() {
         else {
             panic!("expected a save with a completion");
         };
-        let finish = SESSION_SAVE_TIMEOUT + Duration::from_secs(10);
+        let finish = CLI_SAVE_TIMEOUT + Duration::from_secs(10);
         let error = match answer {
             Answer::Slow => {
                 // A disk sync outlasting the ordinary action timeout used to read as saved.
@@ -115,17 +114,26 @@ fn cli_saves_wait_for_the_disk_and_never_report_an_unconfirmed_save() {
                 drop(completion);
                 result_rx.recv_timeout(finish).unwrap().error_message
             },
-            Answer::Never => {
-                let error = result_rx.recv_timeout(finish).unwrap().error_message;
-                drop(completion);
-                error
-            },
         };
         match answer {
             Answer::Slow => assert_eq!(error, None),
             Answer::Dropped => assert_eq!(error.as_deref(), Some(SAVE_ENDED_EARLY)),
-            Answer::Never => assert!(error.unwrap().contains("not confirmed in time")),
         }
         route.join().unwrap();
     }
+
+    // Never answered.
+    let (completion, receiver) = tokio::sync::oneshot::channel();
+    let result = wait_for_session_save(
+        receiver,
+        "save",
+        Duration::from_millis(50),
+        &Default::default(),
+    );
+    assert!(!result.confirmed);
+    assert!(result
+        .error_message
+        .unwrap()
+        .contains("not confirmed in time"));
+    drop(completion);
 }

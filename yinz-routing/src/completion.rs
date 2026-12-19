@@ -1,6 +1,7 @@
 //! Action completion waits and ordered reporting to CLI clients.
 use std::time::Duration;
 use tokio::sync::oneshot;
+use yinz_bus::background_jobs::SessionCheckpointWriter;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::os_input_output::ClientTransport;
 use yinz_bus::route::ActionCompletionResult;
@@ -10,8 +11,11 @@ use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
 
 pub(super) const ACTION_COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// An explicit save syncs its checkpoint to disk, which can take seconds on a busy machine.
-pub(super) const SESSION_SAVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the CLI waits for a save. A save syncs several files and directories in turn, after
+/// any background checkpoint, and one sync can take seconds on a busy disk.
+pub(super) const CLI_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Plugins wait for less, to report the outcome before their own thirty-second call deadline.
+pub const PLUGIN_SAVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a wait reports when the action owner never acknowledged completion.
 fn unconfirmed() -> ActionCompletionResult {
@@ -33,9 +37,12 @@ fn unconfirmed() -> ActionCompletionResult {
 pub fn wait_for_session_save(
     receiver: oneshot::Receiver<ActionCompletionResult>,
     action_name: &str,
+    timeout: Duration,
+    checkpoint: &SessionCheckpointWriter,
 ) -> ActionCompletionResult {
-    let mut result = wait_for_completion(receiver, action_name, Some(SESSION_SAVE_TIMEOUT));
+    let mut result = wait_for_completion(receiver, action_name, Some(timeout));
     if !result.confirmed && result.error_message.is_none() {
+        log::error!("Unconfirmed session save: {}", checkpoint.progress());
         result.error_message =
             Some("Session save was not confirmed in time; it may not have been saved".into());
     }

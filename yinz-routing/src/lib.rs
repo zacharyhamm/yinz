@@ -4,7 +4,7 @@ mod panes;
 mod queries;
 
 use completion::{send_error_to_client, send_output_to_client};
-pub use completion::{wait_for_action_completion, wait_for_session_save};
+pub use completion::{wait_for_action_completion, wait_for_session_save, PLUGIN_SAVE_TIMEOUT};
 use panes::new_pane_routing;
 use std::collections::{BTreeMap, HashSet};
 use tokio::sync::oneshot;
@@ -2327,7 +2327,12 @@ pub fn route_action(
         },
     }
     let mut result = if reports_save {
-        wait_for_session_save(completion_rx, &action_name)
+        wait_for_session_save(
+            completion_rx,
+            &action_name,
+            completion::CLI_SAVE_TIMEOUT,
+            &senders.session_checkpoint,
+        )
     } else {
         wait_for_action_completion(completion_rx, &action_name, wait_forever)
     };

@@ -1548,7 +1548,8 @@ impl SessionCheckpointWriter {
             .ok_or_else(|| anyhow!("session checkpoint writer has no session-info dir"))
     }
 
-    fn progress(&self) -> String {
+    /// What the writer is doing, for logs about a checkpoint that has not finished.
+    pub fn progress(&self) -> String {
         let progress = self
             .progress
             .lock()

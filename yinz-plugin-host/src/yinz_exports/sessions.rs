@@ -513,7 +513,12 @@ pub(super) fn save_session(env: &mut PluginEnv) -> Result<TypedReply> {
     ));
 
     send_result.map_err(|e| anyhow!("Failed to send save request: {e}"))?;
-    let result = yinz_routing::wait_for_session_save(completion_rx, "save_session");
+    let result = yinz_routing::wait_for_session_save(
+        completion_rx,
+        "save_session",
+        yinz_routing::PLUGIN_SAVE_TIMEOUT,
+        &env.senders.session_checkpoint,
+    );
     if let Some(error) = result.error_message {
         return Err(anyhow!(error));
     }
