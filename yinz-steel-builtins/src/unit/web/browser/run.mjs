@@ -10343,6 +10343,139 @@ async function rejectedStartAfterLeaving(open) {
   check(fx.bodies('/api/agent/launch')[1].submission_id === saved.submission_id, 'Check launch changed the submission');
 }
 
+const rejectionReply = (status) => status === 409
+  ? { status, json: { error: { code: 'launch_rejected', message: LAUNCH_REJECTED } } }
+  : { status, json: { error: { code: 'invalid', message: 'Enter a valid Git branch name.' } } };
+const rejectionText = (status) => rejectionReply(status).json.error.message;
+
+/** The open form took over a rejection: it shows it alone, and nothing can be checked. */
+async function rejectionTakenOver(page, fx, container, choices, posts, text, where) {
+  await textUntil(page, `${container} [role=alert]`, text, where);
+  await nothingMoreSent(page, fx, container, choices, posts, where);
+  const form = page.locator(container);
+  check((await form.locator('[role=alert]').allTextContents()).join('|') === text, `${where}: the form showed another error`);
+  check(await form.getByRole('button', { name: 'Check launch' }).count() === 0
+    && await form.getByRole('button', { name: 'Forget launch' }).count() === 0, `${where}: the form still held the launch`);
+  check(await savedPendingLaunch(page) === null, `${where}: the launch stayed saved`);
+  const toast = await page.evaluate(() => document.getElementById('toast')?.textContent.trim() ?? '');
+  check(toast === '', `${where}: the rejection was also the toast ${toast}`);
+  check(await focusInside(page, container.slice(1)), `${where}: focus left the form`);
+}
+
+/** Open a form while a launch is in flight: it offers Check launch and has read its choices. */
+async function openHeldLaunch(page, fx, container, press) {
+  const before = fx.count('/api/agent/launch-choices', 'GET');
+  await press();
+  await page.locator(container).getByRole('button', { name: 'Check launch' }).waitFor();
+  await until('the reopened form read its choices', () => fx.count('/api/agent/launch-choices', 'GET') > before);
+}
+
+// The Start form is left and opened again before its launch is answered. The open form
+// holds the saved launch, so it takes over the rejection, whatever it is doing then.
+async function rejectedStartReopenedInFlight(open, status) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 800 } });
+  agentElsewhere(fx);
+  await useSlowPolling(page);
+  await openList(page);
+  const form = page.locator('#sheet-start');
+  const checkLaunch = form.getByRole('button', { name: 'Check launch' });
+  const text = `Start agent did not start. ${rejectionText(status)}`;
+  const hold = () => fx.fail.set('/api/agent/launch', { mode: 'hold', times: 1 });
+  const leaveAndReopen = async () => {
+    hold();
+    await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+    await until('the launch in flight', () => fx.held.length === 1);
+    await page.evaluate((hash) => { window.location.hash = hash; }, detailHash());
+    await until('the Start form is gone', async () => !await exists(page, '#sheet-start'));
+    await page.goBack();
+    await openHeldLaunch(page, fx, '#sheet-start', () => page.click('#start-agent'));
+  };
+  await page.click('#start-agent');
+  await fillNewBranch(form);
+
+  // Idle on Check launch.
+  await leaveAndReopen();
+  let choices = fx.count('/api/agent/launch-choices', 'GET');
+  await fx.held.shift().fulfill(rejectionReply(status));
+  await rejectionTakenOver(page, fx, '#sheet-start', choices, 1, text, 'reopened Start');
+  await attemptedFields(form, 'reopened Start');
+
+  // Asking whether to forget a launch that may be running.
+  await leaveAndReopen();
+  await form.getByRole('button', { name: 'Forget launch' }).click();
+  await page.locator('#sheet-forget-launch').waitFor();
+  choices = fx.count('/api/agent/launch-choices', 'GET');
+  await fx.held.shift().fulfill(rejectionReply(status));
+  await rejectionTakenOver(page, fx, '#sheet-start', choices, 2, text, 'Forget launch open');
+  check(!await exists(page, '#sheet-forget-launch'), 'the form still warned that the agent may be running');
+  await attemptedFields(form, 'Forget launch open');
+
+  // Checking the launch itself. The lost recheck cannot replace the known outcome, and
+  // the form waits for it before it can submit again.
+  await leaveAndReopen();
+  hold();
+  await checkLaunch.click();
+  await until('the recheck in flight', () => fx.held.length === 2);
+  choices = fx.count('/api/agent/launch-choices', 'GET');
+  await fx.held.shift().fulfill(rejectionReply(status));
+  await textUntil(page, '#sheet-start [role=alert]', text, 'rejection during a recheck');
+  check(await form.locator('button[type="submit"]').isDisabled(), 'the form could submit during its recheck');
+  await fx.held.shift().abort('connectionrefused');
+  await rejectionTakenOver(page, fx, '#sheet-start', choices, 4, text, 'lost recheck');
+  await attemptedFields(form, 'lost recheck');
+  await correctedLaunch(page, fx, form, fx.bodies('/api/agent/launch').map((body) => body.submission_id), 'reopened Start');
+}
+
+// The same for a Start held by an agent page's task, a phone Dupe reopened on a new
+// agent page, and a toolbar Dupe whose recovery is opened from Fork.
+async function rejectedAgentTaskReopenedInFlight(open, status) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 800 } });
+  agentElsewhere(fx);
+  await useSlowPolling(page);
+  await openList(page);
+  const form = page.locator('#sheet-start');
+  await page.click('#start-agent');
+  await fillNewBranch(form);
+  fx.fail.set('/api/agent/launch', { mode: 'hold', times: 1 });
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await until('the launch in flight', () => fx.held.length === 1);
+  await page.evaluate((hash) => { window.location.hash = hash; }, detailHash());
+  await openHeldLaunch(page, fx, '#sheet-start', () => agentAction(page, 'dupe'));
+  let choices = fx.count('/api/agent/launch-choices', 'GET');
+  await fx.held.shift().fulfill(rejectionReply(status));
+  await rejectionTakenOver(page, fx, '#sheet-start', choices, 1, `Start agent did not start. ${rejectionText(status)}`, 'Start held by Dupe');
+  await form.getByRole('button', { name: 'Edit start form' }).click();
+  await attemptedFields(form, 'Start held by Dupe');
+  await form.getByRole('button', { name: 'Cancel' }).click();
+
+  await openDetail(page);
+  fx.fail.set('/api/agent/dupe', { mode: 'hold', times: 1 });
+  await agentAction(page, 'dupe');
+  await until('the Dupe in flight', () => fx.held.length === 1);
+  await page.evaluate(() => { window.location.hash = '#/'; });
+  await page.locator('#start-agent').waitFor();
+  await page.goBack();
+  await openHeldLaunch(page, fx, '#sheet-start', () => agentAction(page, 'dupe'));
+  choices = fx.count('/api/agent/launch-choices', 'GET');
+  await fx.held.shift().fulfill(rejectionReply(status));
+  await rejectionTakenOver(page, fx, '#sheet-start', choices, 2, `Dupe did not start. ${rejectionText(status)}`, 'reopened Dupe');
+  const [rejected] = fx.bodies('/api/agent/dupe');
+  await form.getByRole('button', { name: 'Dupe agent', exact: true }).click();
+  await textUntil(page, '.banners', 'Waiting for codex', 'Dupe after a rejection taken over');
+  check(fx.count('/api/agent/dupe') === 2 && fx.bodies('/api/agent/dupe')[1].submission_id !== rejected.submission_id,
+    'the new Dupe was sent more than once or reused the rejected submission');
+
+  const toolbar = await openToolbarDetail(open, { width: 1280, height: 800 });
+  toolbar.fx.fail.set('/api/agent/dupe', { mode: 'hold', times: 1 });
+  await toolbar.page.click('#toolbar-dupe');
+  await until('toolbar Dupe in flight', () => toolbar.fx.held.length === 1);
+  await openHeldLaunch(toolbar.page, toolbar.fx, '#task-start', () => toolbar.page.click('#toolbar-fork'));
+  choices = toolbar.fx.count('/api/agent/launch-choices', 'GET');
+  await toolbar.fx.held.shift().fulfill(rejectionReply(status));
+  await rejectionTakenOver(toolbar.page, toolbar.fx, '#task-start', choices, 1, `Dupe did not start. ${rejectionText(status)}`, 'toolbar Dupe held by Fork');
+  await textUntil(toolbar.page, '.action-bar [role="alert"]', `Dupe did not start. ${rejectionText(status)}`, 'toolbar Dupe rejection');
+}
+
 async function recheckedStart(open, width) {
   const { page, fx } = await open({ viewport: { width, height: 800 } });
   const container = launchHost(width);
@@ -11298,6 +11431,8 @@ async function main() {
   }
   for (const status of [409, 400]) {
     await scenario(`launch rejection: first phone Dupe with ${status}`, (open) => rejectedPhoneDupe(open, status));
+    await scenario(`launch rejection: Start reopened before a ${status}`, (open) => rejectedStartReopenedInFlight(open, status));
+    await scenario(`launch rejection: agent page launches reopened before a ${status}`, (open) => rejectedAgentTaskReopenedInFlight(open, status));
   }
   await scenario('launch rejection: Start answered after leaving its form', rejectedStartAfterLeaving);
   await scenario('launch rejection: saved Dupe and Fork from another form', rejectedSavedElsewhere);

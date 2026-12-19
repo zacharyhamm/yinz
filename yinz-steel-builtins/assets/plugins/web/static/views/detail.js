@@ -1083,9 +1083,9 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       launchLock.current = false;
     }
     // A rejected launch leaves nothing to check, so it is reported even when the
-    // toolbar that started it is gone.
+    // toolbar that started it is gone, unless an open form took the report over.
     const reportDropped = () => {
-      if (outcome.rejected) env.toast(`${action} did not start. ${describeError(outcome.reply)}`);
+      if (outcome.rejected && !outcome.handedOver) env.toast(`${action} did not start. ${describeError(outcome.reply)}`);
     };
     if (!mounted.current) {
       reportDropped();
@@ -1119,7 +1119,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       setInlineLaunch((value) => value === record ? { ...record, phase: 'error', message, saved } : value);
     } else {
       clear();
-      env.toast(message);
+      if (!outcome.handedOver) env.toast(message);
     }
     return 'error';
   }

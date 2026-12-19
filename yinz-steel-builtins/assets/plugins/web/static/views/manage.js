@@ -177,6 +177,21 @@ export function takeLeftStart(env) {
 
 const ACTION_NAMES = { launch: 'Start agent', dupe: 'Dupe', fork: 'Fork' };
 
+// Open StartSheets. A form opened while a launch was in flight holds its saved
+// submission, but the reply goes to whatever sent it.
+const openForms = new Set();
+
+// The rejection of a dropped submission, reported by a sender whose form is gone or
+// that never had one: give it to the open form that holds the submission. Returns
+// whether one took it, so the caller need not report it elsewhere.
+function handOverRejection(submission, message) {
+  return [...openForms].some((form) => form.current({ submission, message }));
+}
+
+function notStarted(submission, reply) {
+  return `${ACTION_NAMES[submission.operation]} did not start. ${describeError(reply)}`;
+}
+
 const storageMessage = 'Allow session storage so this launch can be recovered.';
 
 // A reply names the launched pane, or it is reported as malformed.
@@ -193,8 +208,8 @@ function launchReply(submission, r) {
 /**
  * Dupe or fork an agent without a sheet. Any saved launch is returned for
  * recovery instead, and the submission is persisted before the request.
- * A definite rejection drops it again (`rejected`). The caller decides whether
- * the result still applies.
+ * A definite rejection drops it again (`rejected`), and an open form that holds it
+ * shows the error (`handedOver`). The caller decides whether the result still applies.
  */
 export async function submitAgentLaunch(env, { operation, agent, kind, serverInstance }) {
   const saved = savedLaunch(env.session);
@@ -203,7 +218,9 @@ export async function submitAgentLaunch(env, { operation, agent, kind, serverIns
     ...(operation === 'fork' ? { kind } : {}) } };
   if (!persistLaunch(env, submission)) return { reply: { message: storageMessage }, launch: null };
   const r = await env.api.post('/api/agent/' + operation, submission.body);
-  if (definiteRejection(r, true) && dropSubmission(env, submission)) return { reply: r, launch: null, rejected: true };
+  if (definiteRejection(r, true) && dropSubmission(env, submission)) {
+    return { reply: r, launch: null, rejected: true, handedOver: handOverRejection(submission, notStarted(submission, r)) };
+  }
   return launchReply(submission, r);
 }
 
@@ -228,9 +245,10 @@ function attemptedCheckout({ checkout }) {
  * shows its error on the editable form. DetailView keeps it (`rejection`,
  * `onRejection`, which returns whether its task is still open), because
  * crossing 1100 px remounts this component there; AgentPages lets it live here.
- * `attempted` is a rejected Start body whose fields a new form starts with. A
- * rejection that finds no open form is a toast, and `takeLeftStart` gives its
- * fields to the next Start form.
+ * `attempted` is a rejected Start body whose fields a new form starts with. If the
+ * form that sent the launch is gone, an open form holding the same submission takes
+ * the rejection over. One that finds no open form is a toast, and `takeLeftStart`
+ * gives its fields to the next Start form.
  *
  * Nothing is submitted without a press. `takeSubmit` returns true once, for the
  * press that opened this task.
@@ -345,6 +363,22 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     setLocalRejection(value);
     return true;
   }
+  // Take over the rejection of the submission this form holds. `reset` also drops the
+  // outcome of this form's own recheck, which can no longer say anything new.
+  const takeOver = useRef(null);
+  takeOver.current = (value) => {
+    if (held?.body.submission_id !== value.submission.body.submission_id) return false;
+    if (!pending) return true; // Its own recheck was rejected first.
+    if (!reject(value)) return false;
+    lock.reset();
+    setConfirmForget(false);
+    setForgetError('');
+    return true;
+  };
+  useLayoutEffect(() => {
+    openForms.add(takeOver);
+    return () => { openForms.delete(takeOver); };
+  }, []);
   async function launch() {
     setForgetError('');
     let submission = pending || savedLaunch(env.session);
@@ -373,11 +407,13 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     // This comes before the mounted check: a remount while the POST was held
     // must still find the rejection, not the saved launch.
     if (definiteRejection(r, first) && dropSubmission(env, submission)) {
-      const message = describeError(r);
-      if (!reject({ submission, message })) {
+      if (!reject({ submission, message: describeError(r) })) {
         // The form is gone. Name the action, and keep its fields for the next form.
-        if (submission.operation === 'launch') leftStart = body;
-        env.toast(`${ACTION_NAMES[submission.operation]} did not start. ${message}`);
+        const message = notStarted(submission, r);
+        if (!handOverRejection(submission, message)) {
+          if (submission.operation === 'launch') leftStart = body;
+          env.toast(message);
+        }
       }
       return { ok: true }; // The rejection carries the error, not the lock.
     }

@@ -540,7 +540,8 @@ plugin configuration or secrets.
   name that is already taken is not an error: Yinz adds a number, such as
   `topic-2`. If you left the form before the answer, a message says “Start agent
   did not start.” with the reason, and the next Start form in that page opens with
-  your choices. Reloading the page discards them. If the failed attempt left a
+  your choices. If you already reopened the form, it shows that message and your
+  choices itself. Reloading the page discards them. If the failed attempt left a
   worktree or branch behind, for example because a Git checkout hook failed, the
   error names it. Yinz does not delete it: choose a kept worktree under
   **Worktree** to start the agent there. Correcting the form also works after a lost
