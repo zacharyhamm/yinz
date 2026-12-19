@@ -551,8 +551,8 @@ fn adopting_a_dirty_run_preserves_unsaved_history_across_failed_retries() {
     assert_eq!(pending["attempts"], json!([0, 1, 1, 1, 2]));
     assert_eq!(pending["store-rev"], 3);
     assert_eq!(pending["stored"]["host_id"], "other-host");
-    assert_eq!(pending["adoptions"][id], true);
-    assert_eq!(adopted["adoptions"][id], true);
+    assert_eq!(pending["adoptions"][id], "destination");
+    assert_eq!(adopted["adoptions"][id], "destination");
     assert_eq!(pending["bases"][id], concurrent);
     assert_eq!(pending["revisions"][id], 2);
     assert_eq!(pending["persisted"][id], 2);
@@ -1094,6 +1094,63 @@ fn release_after_an_unsaved_rename_survives_another_write_to_the_row() {
     }
 }
 
+/// An adoption by another pane of the owner is released like any run of this server. One from
+/// another session of the same host leaves the source's live run alone.
+#[test]
+fn release_after_an_unsaved_adoption_and_rename_closes_only_our_own_run() {
+    for (stored_host, stored_session, is_ours) in [
+        ("host", "old-name", true),
+        ("", "old-name", true),
+        ("host", "source", false),
+    ] {
+        for retries in [false, true] {
+            let case = format!("{stored_host:?}/{stored_session}, retries: {retries}");
+            let mut runtime = run_service();
+            let mut invoke = |name: &str, args| runtime.invoke(name, args).unwrap();
+            invoke("own", vec![json!("host"), json!("old-name")]);
+            let mut run = handoff_run(stored_host, stored_session, &[result_entry(1, "original")]);
+            invoke("set-store", vec![run.clone(), json!(10)]);
+            invoke("adopt", vec![json!(8)]);
+            invoke("rename", vec![json!("new-name")]);
+            if retries {
+                // The merge succeeds under this name, but its write does not.
+                invoke("set-store", vec![run.clone(), json!(11)]);
+                invoke("write-failures", vec![json!(true)]);
+                invoke("persist-now", vec![]);
+                invoke("write-failures", vec![json!(false)]);
+                assert_eq!(
+                    invoke("snapshot", vec![])["adoptions"],
+                    json!({"claude:handoff": "old-name"}),
+                    "{case}"
+                );
+                invoke("rename", vec![json!("newer-name")]);
+            }
+            invoke("release", vec![json!(8)]);
+            run["summary"] = json!({"text":"archive", "awaiting":false, "title":"", "hash":0, "created_at_ms":20});
+            invoke("set-store", vec![run.clone(), json!(12)]);
+            invoke("persist-now", vec![]);
+            let after = invoke("snapshot", vec![]);
+            let stored = &after["stored"];
+            if is_ours {
+                let name = if retries { "newer-name" } else { "new-name" };
+                assert_eq!(stored["host_id"], "host", "{case}");
+                assert_eq!(stored["yinz_session_name"], name, "{case}");
+                assert_eq!(stored["pane_id"], 8, "{case}");
+                assert_eq!(stored["outcome"], "closed", "{case}");
+                assert_eq!(stored["ended_at_ms"], 30, "{case}");
+                assert_eq!(stored["summary"]["text"], "archive", "{case}");
+                assert_eq!(stored["entries"], run["entries"], "{case}");
+            } else {
+                assert_eq!(*stored, run, "{case}");
+                assert_eq!(after["rev"], 12, "{case}");
+            }
+            for pending in ["runs", "dirty", "released", "adoptions"] {
+                assert_eq!(after[pending], json!({}), "{case}: {pending}");
+            }
+        }
+    }
+}
+
 #[test]
 fn rename_before_a_takeover_does_not_mix_two_owners() {
     let mut runtime = run_service();
@@ -1485,7 +1542,7 @@ fn run_conflicts_merge_history_and_retry_without_losing_revision_guards() {
                 );
             }
             if read_race {
-                assert_eq!(pending[4]["claude:handoff"], true);
+                assert_eq!(pending[4]["claude:handoff"], "destination");
                 assert_eq!(pending[6]["claude:handoff"], concurrent);
                 assert_eq!(pending[7]["claude:handoff"], 12);
                 assert_eq!(pending[8]["claude:handoff"], 4);

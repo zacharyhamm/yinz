@@ -130,8 +130,15 @@
               (as-map-set! "runs" pane-id run)
               (publish-id pane-id (hash-ref run "id"))
               (as-set! "run-lookups" (as-unique (cons pane-id (as-get "run-lookups")))))) snapshots))) #f))
+;; The session name in the stored row while the run is ours. After an unsaved rename that is our old
+;; name. A run adopted from another server has the name we had then, so its live source never matches.
+(define (stored-name run)
+  (define id (hash-ref run "id"))
+  (if (owned-here? run)
+    (or (as-map-get "adoptions" id #f) (hash-ref (as-map-get "run-bases" id run) "yinz_session_name"))
+    (as-get "session")))
 (define (adopt-run id run)
-  (as-map-set! "adoptions" (hash-ref run "id") #t)
+  (as-map-set! "adoptions" (hash-ref run "id") (stored-name run))
   (set! run (as-model "AdoptRun" run id (as-owner)))
   (as-map-remove! "predecessors" id)
   (as-set! "observed-runs" (filter (lambda (other) (not (= id other))) (as-get "observed-runs")))
@@ -198,7 +205,7 @@
               (stored (car snapshot))
               ;; After an unsaved rename the stored row still has our old name.
               (ours (or (owned-here? stored)
-                  (and (not adoption) (owned-here? run) (as-owned-by? stored (hash-ref base "yinz_session_name")))))
+                  (and (owned-here? run) (as-owned-by? stored (or adoption (hash-ref base "yinz_session_name"))))))
               (foreign (and (not ours) (or (not adoption) (as-map-get "released-runs" id #f))))
               (merged stored))
             (unless (and foreign (not (summary-open? stored)))
@@ -219,6 +226,7 @@
                     (set! merged (hash-insert merged "summarized_revision"
                         (if duplicate duplicate (hash-ref merged "revision"))))))) (hash-ref run "entries"))
             (remember-run snapshot)
+            (when (and adoption ours) (as-map-set! "adoptions" id (hash-ref stored "yinz_session_name")))
             ;; The pending delta now belongs to the destination; a stale close must not follow it.
             (when foreign (forget-changes! id))
             (define pane-id (as-find (lambda (pane)

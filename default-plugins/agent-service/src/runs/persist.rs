@@ -126,6 +126,7 @@ impl Held {
     /// The store has accepted this run as it is held.
     pub(super) fn saved(&mut self) {
         self.base = header_of(&mut self.run);
+        self.stored_as = self.base.owner();
         self.revision = DataRevision::new(self.revision.get() + 1);
         self.settle_at_stored();
         self.pending = None;
@@ -180,16 +181,20 @@ fn merge(held: &Held, owner: &Owner, backend: &impl Backend) -> Result<Held> {
     let stored_owner = merged.base.owner();
     let is_ours = *owner == stored_owner
         || stored_owner.host_id.is_empty()
-            && stored_owner.yinz_session_name == owner.yinz_session_name;
+            && stored_owner.yinz_session_name == owner.yinz_session_name
+        // After an unsaved rename the stored row still has our old name.
+        || run.owner() == *owner && stored_owner == held.stored_as;
     let may_claim = match held.pending {
         // The pane's agent is on the run, unless the run left again before this was written.
         Some(Pending::Adopt) => {
             run.ended_at_ms.is_none() || merged.base.ended_at_ms.is_some() || is_ours
         },
-        // After an unsaved rename the stored row still has our old name.
-        _ => is_ours || stored_owner == base.owner() && run.owner() == *owner,
+        _ => is_ours,
     };
     if may_claim {
+        if !is_ours {
+            merged.stored_as.clone_from(&held.stored_as);
+        }
         let target = &mut merged.run;
         if run.owner() == *owner {
             // Both halves at once: another server's host must not get our session name.

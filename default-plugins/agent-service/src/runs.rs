@@ -37,6 +37,10 @@ struct Held {
     base: AgentRun,
     /// The storage revision `base` was read at.
     revision: DataRevision,
+    /// The owner in the stored row while the run is this server's. A rename does not change it
+    /// until a write is acknowledged. For a run adopted from another server it is the name this
+    /// server had then, so the row of a source that still has the run does not match.
+    stored_as: Owner,
     /// The last revision that has an entry row. Entries above it are unsaved.
     stored_through: u64,
     /// The run's revision when it was loaded or last written. Entries above it were added here.
@@ -53,6 +57,7 @@ impl Held {
     fn new(run: AgentRun) -> Self {
         Self {
             base: run.clone(),
+            stored_as: run.owner(),
             run,
             revision: REV_ABSENT,
             stored_through: 0,
@@ -584,6 +589,9 @@ impl Runs {
         let Some(held) = self.held.get_mut(run) else {
             return;
         };
+        if held.run.owner() != self.owner {
+            held.stored_as = self.owner.clone();
+        }
         held.run = held.run.clone().adopted_by(pane, &self.owner);
         held.mark(Pending::Adopt);
         if let Some(pane) = update.panes.get(&pane) {
@@ -819,6 +827,7 @@ fn hydrate(
     let known_through = run.revision;
     Ok(Held {
         run,
+        stored_as: header.owner(),
         base: header,
         revision,
         stored_through,

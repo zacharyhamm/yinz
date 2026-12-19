@@ -497,6 +497,91 @@ fn release_after_an_unsaved_rename_survives_a_conflict() {
     }
 }
 
+/// Another pane of this server took the run, so its adoption is unsaved too.
+#[test]
+fn release_after_an_unsaved_adoption_and_rename_survives_a_conflict() {
+    for stored_host in ["h1", ""] {
+        for retries in [false, true] {
+            let case = format!("stored host: {stored_host:?}, retries: {retries}");
+            let db = Db::new();
+            let mut run = owned_by(stored_run("x", 7), stored_host, "main");
+            db.save(&run);
+            let (mut server, _) =
+                Server::started(&db, vec![agent(7, "x"), agent(8, "x"), shell(9)]);
+            server.update(vec![agent(8, "x"), shell(9)]);
+            assert_eq!(server.held(X).pending, Some(Pending::Adopt), "{case}");
+            server.name = "renamed";
+            if retries {
+                // The merge succeeds under this name, but its write does not.
+                server.update(vec![agent(8, "x"), shell(9)]);
+                run.summary = summary("first");
+                db.save(&run);
+                db.on_write(|_, _| Err(WriteError::Conflict("injected".to_owned())));
+                assert!(server.persist().is_err(), "{case}");
+                db.heal();
+                assert_eq!(server.held(X).pending, Some(Pending::Adopt), "{case}");
+                server.name = "renamed again";
+            }
+            server.update(vec![shell(9)]);
+            run.summary = summary("archive");
+            db.save(&run);
+            server.persist().unwrap();
+            let stored = db.header(X);
+            assert_eq!(stored.owner(), *server.state.owner(), "{case}");
+            assert_eq!(stored.outcome, RunOutcome::Closed, "{case}");
+            assert_eq!(
+                (stored.pane_id, stored.ended_at_ms),
+                (8, Some(99)),
+                "{case}"
+            );
+            assert_eq!(stored.summary, summary("archive"), "{case}");
+            assert_eq!(stored_texts(&db), ["original"], "{case}");
+            assert!(server.runs.held.is_empty(), "{case}");
+        }
+    }
+}
+
+/// The source is a session of the same host, so only its name tells the two apart.
+#[test]
+fn rename_after_an_unsaved_adoption_leaves_an_active_run_with_its_source() {
+    let db = Db::new();
+    db.save(&stored_run("x", 7));
+    let mut destination = Server::new(&db, "h1", "destination");
+    destination.update(vec![agent(3, "x"), shell(4)]);
+    destination.name = "renamed";
+    destination.update(vec![agent(3, "x"), shell(4)]);
+    destination.update(vec![shell(4)]);
+    let mut source = stored_run("x", 7);
+    source.summary = summary("source");
+    db.save(&source);
+    let before = db.rows(X);
+    destination.persist().unwrap();
+    assert_eq!(db.rows(X), before);
+    assert!(destination.runs.held.is_empty());
+}
+
+/// The row already names this server, but no reply said so before the rename.
+#[test]
+fn release_after_a_rename_closes_a_run_whose_adoption_was_stored_without_a_reply() {
+    let db = Db::new();
+    db.save(&stored_run("x", 7));
+    let mut server = Server::new(&db, "h1", "destination");
+    server.update(vec![agent(3, "x"), shell(4)]);
+    db.on_write(|db, mutations| {
+        db.local.apply(mutations)?;
+        Err(WriteError::Failed("the reply was lost".to_owned()))
+    });
+    assert!(server.persist().is_err());
+    db.heal();
+    assert_eq!(db.header(X).owner(), *server.state.owner());
+    server.name = "renamed";
+    server.update(vec![shell(4)]);
+    server.persist().unwrap();
+    let stored = db.header(X);
+    assert_eq!(stored.owner(), *server.state.owner());
+    assert_eq!(stored.outcome, RunOutcome::Closed);
+}
+
 #[test]
 fn rename_does_not_give_a_taken_run_half_of_our_name() {
     let db = Db::new();
