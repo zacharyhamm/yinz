@@ -25,6 +25,7 @@ TOP = 10  # Input and size markers scroll below the fixed scene.
 resized = False
 pending = b""
 sequence = 0
+reported = None
 
 
 def out(data):
@@ -53,7 +54,13 @@ def park():
 
 
 def report_size():
-    rows, cols, width, height = size()
+    """Report a changed size. Repeated signals for one size must not erase later markers."""
+    global reported
+    current = size()
+    if current == reported:
+        return
+    reported = current
+    rows, cols, width, height = current
     park()
     mark(f"SIZE-{rows}x{cols}-{width}x{height}")
 
