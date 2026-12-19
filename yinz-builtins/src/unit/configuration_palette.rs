@@ -413,28 +413,186 @@ fn a_conflict_keeps_the_form_and_a_reload_reapplies_the_draft() {
         editor.state = settings(true, true, true);
         editor.state.revision = "fresh".into();
         let values = json!({"value": "Disabled", "destination": destination});
-        // A session save of an unchanged draft writes nothing, so it must also conflict.
         let error = editor.try_submit(values.clone()).unwrap_err();
         assert_eq!(
             error,
             "Configuration changed. Reload before applying your draft."
         );
         assert_eq!(editor.view, form);
-        editor.act("reload", values);
+        editor.act("reload", values.clone());
         assert!(editor.view["title"]
             .as_str()
             .unwrap()
             .starts_with("Configuration reloaded\\. Reapply"));
         editor.approve();
         assert!(editor.writes.is_empty());
-        editor.apply(destination);
-        let expected = permanent.then(|| set(&["mouse_mode"], Some(mouse(json!(false)))));
+        // The current value is another one, so the form shows what it will write.
+        assert_eq!(editor.view["title"], "mouse mode");
+        assert_eq!(editor.field("value")["initialValue"], "Disabled");
+        editor.submit(values);
+        // Both clients got their value after the form opened. The saved one was there before.
+        assert_eq!(
+            editor.view["description"],
+            escape_literal("mouse_mode, client 1: true\nmouse_mode, client 2: true")
+        );
+        assert!(editor.writes.is_empty());
+        editor.approve();
         assert_eq!(editor.written().revision, "fresh");
         assert_eq!(
             editor.written().patches,
-            expected.into_iter().collect::<Vec<_>>()
+            [set(&["mouse_mode"], Some(mouse(json!(false))))]
         );
+        let saved = [mouse(json!(!permanent))];
+        assert_eq!(editor.state.saved, saved);
+        for nodes in editor.state.clients.values() {
+            assert_eq!(nodes[..], [mouse(json!(false))]);
+        }
     }
+}
+
+/// The form keeps its value while someone else saves another one for the same setting.
+#[test]
+fn a_reloaded_setting_is_saved_even_if_it_was_unchanged_when_the_form_opened() {
+    let style = |value: &str, saved: &str| {
+        let mut state = valued("choice", json!(value), &["full", "titles", "none"]);
+        state.saved = vec![mouse(json!(saved))];
+        state
+    };
+    for destination in [SESSION, PERMANENT] {
+        let mut editor = Editor::open(style("full", "full"), "mouse_mode");
+        editor.state = style("titles", "titles");
+        editor.state.revision = "fresh".into();
+        let values = json!({"value": "full", "destination": destination});
+        editor.try_submit(values.clone()).unwrap_err();
+        editor.act("reload", values.clone());
+        editor.approve();
+        assert_eq!(editor.field("value")["initialValue"], "full");
+        editor.submit(values);
+        let mut expected = vec![
+            "mouse_mode, client 1: titles",
+            "mouse_mode, client 2: titles",
+        ];
+        if destination == PERMANENT {
+            expected.insert(0, "mouse_mode, saved configuration: titles");
+        }
+        assert_eq!(
+            editor.view["description"],
+            escape_literal(&expected.join("\n"))
+        );
+        editor.approve();
+        editor.written();
+        assert_eq!(editor.state.clients["1"], [mouse(json!("full"))]);
+        assert_eq!(editor.state.clients["2"], [mouse(json!("full"))]);
+        let saved = if destination == PERMANENT {
+            "full"
+        } else {
+            "titles"
+        };
+        assert_eq!(editor.state.saved, [mouse(json!(saved))]);
+    }
+    // Another file decides the saved value. The form stays open and nothing is written.
+    let mut editor = Editor::open(style("full", "full"), "mouse_mode");
+    let form = editor.view.clone();
+    editor.preview = Some(style("full", "full"));
+    let values = json!({"value": "none", "destination": PERMANENT});
+    let error = editor.try_submit(values).unwrap_err();
+    assert!(error.contains("Nothing was saved"), "{error}");
+    assert_eq!(editor.view, form);
+    assert!(editor.writes.is_empty());
+}
+
+/// After a reload the whole section can replace values that the user saw but never edited.
+#[test]
+fn a_reloaded_section_asks_before_it_changes_saved_entries_that_were_not_edited() {
+    let tabs = |entries: &[(&str, &str)]| {
+        let entries = entries.iter().map(|(name, value)| location(name, value));
+        section("overlay_tab_plugins", entries.collect())
+    };
+    let opened = tabs(&[("a", "1"), ("b", "1"), ("c", "1")]);
+    for (session, line) in [
+        (
+            tabs(&[("a", "1"), ("b", "1")]),
+            "c, saved configuration: location=1",
+        ),
+        (
+            tabs(&[("a", "1"), ("b", "1"), ("c", "theirs")]),
+            "c, saved configuration: location=1",
+        ),
+        (
+            tabs(&[("a", "1"), ("b", "1"), ("c", "1"), ("d", "1")]),
+            "d, saved configuration: not set",
+        ),
+    ] {
+        let mut editor = Editor::open(refreshed(opened.clone()), "overlay_tab_plugins");
+        editor.choose_all(&["entry:1", "edit"]);
+        editor.submit(json!({"prop:location": "mine"}));
+        editor.choose("save");
+        editor.state = layers(session.clone(), session, opened.clone());
+        editor.state.revision = "newer".into();
+        let values = json!({"destination": PERMANENT});
+        editor.try_submit(values.clone()).unwrap_err();
+        editor.act("reload", values.clone());
+        editor.approve();
+        editor.submit(values);
+        assert_eq!(
+            editor.view["title"],
+            escape_literal("This change also replaces these values. Continue?")
+        );
+        assert_eq!(
+            editor.view["description"],
+            escape_literal(&format!("overlay_tab_plugins / {line}"))
+        );
+        assert!(editor.writes.is_empty());
+        assert_eq!(editor.state.saved[0], opened);
+        editor.approve();
+        editor.written();
+    }
+}
+
+#[test]
+fn a_changed_section_names_the_session_values_that_a_permanent_save_leaves_out() {
+    let plugins = |a: &str, b: &str| section("plugins", vec![location("a", a), location("b", b)]);
+    let state = || {
+        layers(
+            plugins("tried", "1"),
+            plugins("tried", "1"),
+            plugins("1", "1"),
+        )
+    };
+    let mut editor = Editor::open(state(), "plugins");
+    let list = editor.view.clone();
+    // An unchanged section saves the session values, so the form leaves nothing out.
+    editor.choose("save");
+    assert_eq!(editor.view["description"], section_help("plugins"));
+    editor.back(&list);
+    editor.choose_all(&["entry:1", "edit"]);
+    editor.submit(json!({"prop:location": "mine"}));
+    editor.choose("save");
+    let note = "\nSave permanently writes only the edits in this draft, not these session changes:\nplugins / a: location=tried";
+    let expected = format!("{}{}", section_help("plugins"), escape_literal(note));
+    assert_eq!(editor.view["description"], expected);
+    editor.apply(PERMANENT);
+    assert_eq!(editor.written().patches.len(), 1);
+    assert_eq!(editor.state.saved, [plugins("1", "mine")]);
+
+    // Editing that entry saves it, so nothing is left out.
+    let mut editor = Editor::open(state(), "plugins");
+    editor.choose_all(&["entry:0", "edit"]);
+    editor.submit(json!({"prop:location": "mine"}));
+    editor.choose("save");
+    assert_eq!(editor.view["description"], section_help("plugins"));
+
+    // Many changes do not push the fields off the form.
+    let many = |value: &str| {
+        let entries = (0..9).map(|index| location(&format!("p{index}"), value));
+        section("plugins", entries.collect())
+    };
+    let mut editor = Editor::open(layers(many("2"), many("2"), many("1")), "plugins");
+    editor.choose_all(&["entry:0", "edit"]);
+    editor.submit(json!({"prop:location": "mine"}));
+    editor.choose("save");
+    let description = editor.view["description"].as_str().unwrap();
+    assert!(description.ends_with("…and 5 more values"), "{description}");
 }
 
 #[test]

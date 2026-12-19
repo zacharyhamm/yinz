@@ -5,61 +5,25 @@ use super::{commit::holds_bindings, *};
 /// Names no client. A draft opened for it shows the saved configuration.
 const SAVED: &str = "";
 
-type Changes = (Vec<Patch>, Vec<Vec<String>>);
-
-/// The edits of a setting, kept from before a reload. A session save that matched the opening
-/// value stays empty, even if the fresh value differs.
-#[derive(Clone, Debug)]
-pub(super) struct Frozen {
-    session: Result<Changes, String>,
-    permanent: Result<Changes, String>,
-}
-
-impl Frozen {
-    fn new(draft: &Draft) -> Self {
-        let changes = |destination| {
-            let edit = draft.edit(destination).map_err(|error| error.to_string())?;
-            Ok(edit
-                .map(|edit| (edit.patches, edit.reset))
-                .unwrap_or_default())
-        };
-        Self {
-            session: changes(Destination::Session),
-            permanent: changes(Destination::Permanent),
-        }
-    }
-
-    pub(super) fn edit(
-        &self,
-        snapshot: &ConfigurationSnapshot,
-        destination: Destination,
-    ) -> Result<Option<Edit>> {
-        let changes = match destination {
-            Destination::Session => &self.session,
-            Destination::Permanent => &self.permanent,
-        };
-        let (patches, reset) = changes.clone().map_err(|error| anyhow!(error))?;
-        Ok((!patches.is_empty() || !reset.is_empty()).then(|| Edit {
-            revision: snapshot.revision.clone(),
-            destination,
-            patches,
-            reset,
-            preview: false,
-        }))
-    }
-}
-
 impl Draft {
     /// Apply this draft's own changes to a fresh inspection. Entries that other clients added
     /// stay in place, unless the draft itself changed the order of their section. Finish the
     /// draft first: another rebase starts again from the edits made before the first one.
     pub fn rebase(&self, fresh: Rc<ConfigurationSnapshot>) -> Result<Self> {
         if self.setting().is_some() {
-            return Ok(Self {
-                snapshot: fresh,
-                frozen: Some(Frozen::new(self)),
-                ..self.clone()
-            });
+            let mut draft = Self {
+                shown: self.shown.clone(),
+                unset: self.unset,
+                ..Self::open(fresh, &self.client, &self.name)?
+            };
+            if !self.resets.is_empty() {
+                draft.reset(draft.live.id, true)?;
+            } else if self.sets_value() {
+                draft.live.fields = self.live.fields.clone();
+                draft.live.children = self.live.children.clone();
+                draft.explicit.insert(draft.live.id);
+            }
+            return Ok(draft);
         }
         // An earlier reload can hide an edit that its client already had.
         let first = self.first.clone();
@@ -131,7 +95,7 @@ impl Draft {
         let mut diff = Diff {
             permanent: true,
             scalar: false,
-            wide: true,
+            scope: Scope::Entry,
             reapplied: false,
             opening: &self.opening,
             live: &self.live,

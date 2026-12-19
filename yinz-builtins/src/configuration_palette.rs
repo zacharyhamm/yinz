@@ -26,6 +26,10 @@ const VALUE_CHARS: usize = 4_000;
 /// Escaping can grow each character to five bytes. This stays below the 256 KiB reply limit.
 const DETAIL_CHARS: usize = 40_000;
 
+/// The form shows its fields below these, so they stay short.
+const LEFT_OUT_LINES: usize = 3;
+const LEFT_OUT_CHARS: usize = 70;
+
 const SESSION: &str = "Apply to session";
 const PERMANENT: &str = "Save permanently";
 /// The theme picker owns these.
@@ -330,7 +334,13 @@ fn commit_form(draft: &Draft, mut fields: Vec<Field>, prepare: Prepare) -> Resul
             let draft = draft.rebase(inspect(host)?).map_err(message)?;
             show(confirm(
                 "Configuration reloaded. Reapply this draft to the current configuration?",
-                move |_| show(review(draft.clone())?),
+                move |_| {
+                    // Show the value again, because the current one can differ from it.
+                    if draft.sets_value() {
+                        return show(setting_form(&draft)?);
+                    }
+                    show(review(draft.clone())?)
+                },
             ))
         },
     )];
@@ -340,7 +350,18 @@ fn commit_form(draft: &Draft, mut fields: Vec<Field>, prepare: Prepare) -> Resul
 /// The commit form for a finished draft.
 fn review(draft: Draft) -> Result<Form, Error> {
     let shown = draft.clone();
-    commit_form(&shown, vec![], Rc::new(move |_| Ok(draft.clone())))
+    let mut form = commit_form(&shown, vec![], Rc::new(move |_| Ok(draft.clone())))?;
+    // Submitting reports why a draft cannot be saved, so this does not keep the form closed.
+    let left_out = shown.left_out().unwrap_or_default();
+    if !left_out.is_empty() {
+        let values = left_out.iter().map(named_value);
+        let values = joined(values, LEFT_OUT_LINES, LEFT_OUT_CHARS);
+        let note = format!(
+            "\n{PERMANENT} writes only the edits in this draft, not these session changes:\n{values}"
+        );
+        form.description = format!("{}{}", form.description, escape_literal(&note));
+    }
+    Ok(form)
 }
 
 fn submit(host: &mut Host<'_>, draft: &Draft, destination: Destination) -> Response {
@@ -357,7 +378,7 @@ fn submit(host: &mut Host<'_>, draft: &Draft, destination: Destination) -> Respo
         return write(host, edit);
     }
     let mut form = confirm(
-        "Replace values that this editor did not show?",
+        "This change also replaces these values. Continue?",
         move |host| write(host, edit.clone()),
     );
     form.description = replaces;
@@ -373,34 +394,47 @@ fn write(host: &mut Host<'_>, edit: Edit) -> Response {
 
 /// One line for each value, such as `keybinds / normal / Ctrl b, client 2: Detach`.
 fn replaced_values(replaces: &[Replacement]) -> String {
-    let mut text = String::new();
-    for (index, replacement) in replaces.iter().enumerate() {
+    let lines = replaces.iter().map(|replacement| {
         let layer = match &replacement.layer {
             Layer::Saved => "saved configuration".into(),
             Layer::Client(id) => format!("client {id}"),
         };
-        let mut values: Vec<_> = match &replacement.current[..] {
-            [] => vec!["not set".to_owned()],
-            nodes if replacement.section => nodes.iter().map(section_value).collect(),
-            nodes => nodes.iter().map(value).collect(),
-        };
-        values.retain(|value| !value.is_empty());
-        let line = format!(
-            "{}, {layer}: {}",
-            title(&replacement.path),
-            values.join("; ")
-        );
-        let line = clip_marked(&single_line(&line), VALUE_CHARS);
-        if text.len() + line.len() > DETAIL_CHARS {
-            let hidden = replaces.len() - index;
-            return escape_literal(&format!("{text}\n…and {hidden} more values"));
+        let (path, value) = named_value(replacement);
+        (format!("{path}, {layer}"), value)
+    });
+    escape_literal(&joined(lines, usize::MAX, VALUE_CHARS))
+}
+
+/// The entry and its current value, or `not set`.
+fn named_value(replacement: &Replacement) -> (String, String) {
+    let mut values: Vec<_> = match &replacement.current[..] {
+        [] => vec!["not set".to_owned()],
+        nodes if replacement.section => nodes.iter().map(section_value).collect(),
+        nodes => nodes.iter().map(value).collect(),
+    };
+    values.retain(|value| !value.is_empty());
+    (title(&replacement.path), values.join("; "))
+}
+
+/// Values as lines of at most `chars` characters. The last line counts those that do not fit.
+fn joined(
+    values: impl ExactSizeIterator<Item = (String, String)>,
+    lines: usize,
+    chars: usize,
+) -> String {
+    let count = values.len();
+    let mut text = String::new();
+    for (index, (name, value)) in values.enumerate() {
+        let line = clip_marked(&single_line(&format!("{name}: {value}")), chars);
+        if index == lines || text.len() + line.len() > DETAIL_CHARS {
+            return format!("{text}\n…and {} more values", count - index);
         }
         if index > 0 {
             text.push('\n');
         }
         text.push_str(&line);
     }
-    escape_literal(&text)
+    text
 }
 
 fn setting_form(draft: &Draft) -> Result<Form, Error> {

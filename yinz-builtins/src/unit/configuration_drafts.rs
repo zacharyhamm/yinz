@@ -1377,17 +1377,36 @@ fn permanent_patches_follow_the_preview_when_another_file_wins() {
     let state = layers(plugins("1"), plugins("2"), plugins("3"));
     let mut draft = open_draft(&state, "plugins");
     add(&mut draft, &[], location("a", "new"));
-    // A later file keeps its own value, so the write changes neither the file nor client 2.
+    // A later file keeps its own value. The write changes neither the file nor client 2, and
+    // client 1 gets that value instead of the drafted one.
     let after = layers(plugins("3"), plugins("2"), plugins("3"));
     let commit = preview(&draft, Destination::Permanent)
         .finish(&after)
         .unwrap();
-    assert_eq!(commit.replaces(), []);
+    let changed = |commit: &Commit| -> Vec<(Layer, Vec<Node>)> {
+        let replaces = commit.replaces().iter();
+        replaces
+            .map(|value| (value.layer.clone(), value.current.clone()))
+            .collect()
+    };
+    let client = |id: &str, value| (Layer::Client(id.into()), vec![location("a", value)]);
+    assert_eq!(changed(&commit), [client("1", "1")]);
     let commit = preview(&draft, Destination::Permanent)
         .finish(&layers(plugins("3"), plugins("3"), plugins("3")))
         .unwrap();
-    assert_eq!(commit.replaces().len(), 1);
-    assert_eq!(commit.replaces()[0].current, [location("a", "2")]);
+    assert_eq!(changed(&commit), [client("1", "1"), client("2", "2")]);
+}
+
+/// A commit never claims to have saved a setting that another file decides.
+#[test]
+fn a_setting_that_another_file_overrides_is_refused() {
+    let mut draft = open_draft(&setting_layers(true, true, true), "flag");
+    draft.set_scalar("Disabled").unwrap();
+    let pending = preview(&draft, Destination::Permanent);
+    let error = pending.finish(&setting_layers(true, true, true));
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("Nothing was saved"), "{error}");
+    assert!(error.contains("flag"), "{error}");
 }
 
 #[test]
@@ -1447,18 +1466,46 @@ fn current_choices_stay_valid_when_the_catalog_drops_them() {
 }
 
 #[test]
-fn rebased_settings_keep_the_edit_from_before_the_reload() {
+fn rebased_settings_write_the_drafted_value_wherever_it_differs() {
     let state = setting_layers(false, false, true);
     let mut fresh = setting_layers(true, true, true);
     fresh.revision = "fresh".into();
     let mut draft = open_draft(&state, "flag");
     draft.set_scalar("Disabled").unwrap();
     let draft = draft.rebase(Rc::new(fresh.clone())).unwrap();
-    let draft = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    let again = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    for (draft, destination) in [&draft, &again]
+        .into_iter()
+        .flat_map(|draft| BOTH.map(|destination| (draft, destination)))
+    {
+        assert_eq!(draft.root().unwrap().node(), flag(false));
+        let edit = committed(draft, destination.clone()).into_edit();
+        assert_eq!(edit.revision, "fresh");
+        assert_eq!(edit.patches, [patch(&["flag"], flag(false))]);
+        // The saved value is the one from before the reload.
+        assert_eq!(
+            listed(draft, destination),
+            ["flag @ 1 = [\"true\"]", "flag @ 2 = [\"true\"]"]
+        );
+    }
+    // Only the saved value is newer.
+    let state = setting_layers(false, false, false);
+    let mut draft = open_draft(&state, "flag");
+    draft.set_scalar("Disabled").unwrap();
+    let mut saved = setting_layers(false, false, true);
+    saved.revision = "fresh".into();
+    let draft = draft.rebase(Rc::new(saved)).unwrap();
+    assert_eq!(
+        listed(&draft, Destination::Permanent),
+        ["flag @ saved = [\"true\"]"]
+    );
+    let commit = committed(&draft, Destination::Session);
+    assert!(commit.into_edit().patches.is_empty());
+
+    // A session save reaches a client that differs, even if this one already has the value.
+    let mut draft = open_draft(&setting_layers(false, true, false), "flag");
+    draft.set_scalar("Disabled").unwrap();
     let edit = committed(&draft, Destination::Session).into_edit();
-    assert_eq!(edit.revision, "fresh");
-    assert!(edit.patches.is_empty());
-    let edit = committed(&draft, Destination::Permanent).into_edit();
     assert_eq!(edit.patches, [patch(&["flag"], flag(false))]);
 
     // A removal and a reset look at the fresh layers.
@@ -1997,9 +2044,13 @@ fn entries_put_back_around_a_nested_removal_keep_their_place_and_newer_siblings(
     let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
     for destination in BOTH {
         let commit = committed(&rebased, destination);
-        assert!(commit.replaces().iter().any(
-            |value| value.layer == Layer::Client("1".into()) && value.path == ["plugins", "a"]
-        ));
+        // The location that only client 1 has stays, so only the group is new there.
+        let [value] = commit.replaces() else {
+            panic!("{commit:?}");
+        };
+        assert_eq!(value.layer, Layer::Client("1".into()));
+        assert_eq!(value.path, ["plugins", "a", "group"]);
+        assert_eq!(value.current, []);
         let after = written(&fresh, &commit.into_edit());
         assert_eq!(after.clients["1"], [plugin("newer", Some(vec![leaf("y")]))]);
     }
@@ -2026,6 +2077,93 @@ fn newer_fields_of_other_entries_do_not_count_as_edits() {
     let rebased = draft.rebase(Rc::new(fresh)).unwrap();
     assert!(listed(&rebased, Destination::Permanent)
         .contains(&"overlay_tab_plugins/b @ 2 = [\"\\\"5\\\"\"]".to_owned()));
+}
+
+/// A session write that has to replace a whole section lists what a differing client loses, and
+/// a narrower one leaves that client's other entries alone.
+#[test]
+fn session_commits_list_or_keep_the_unedited_entries_of_a_differing_client() {
+    let opened = tabs(&[("a", "1"), ("b", "1"), ("c", "1")]);
+    let state = refreshed(opened.clone());
+    // Meanwhile client 1 loses `c`, and client 2 keeps it.
+    let mut fresh = layers(tabs(&[("a", "1"), ("b", "1")]), opened.clone(), opened);
+    fresh.revision = "newer".into();
+    let mut draft = open_draft(&state, "overlay_tab_plugins");
+    let id = at(&draft, &[0]);
+    draft
+        .set_property(id, "location", Scalar::Text, "mine")
+        .unwrap();
+    let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    let commit = committed(&rebased, Destination::Session);
+    assert_eq!(commit.replaces(), []);
+    let after = written(&fresh, &commit.into_edit());
+    let expected = tabs(&[("a", "mine"), ("b", "1"), ("c", "1")]);
+    assert_eq!(after.clients["2"], [expected]);
+
+    // A new order needs the whole section, which here comes from the draft.
+    let mut draft = open_draft(&state, "overlay_tab_plugins");
+    let parent = at(&draft, &[]);
+    draft.move_child(parent, at(&draft, &[1]), 0).unwrap();
+    let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    assert_eq!(
+        listed(&rebased, Destination::Session),
+        ["overlay_tab_plugins/c @ 1 = []"]
+    );
+    // Without a reload, the order and the entry that only client 2 has are at stake.
+    let second = tabs(&[("c", "1"), ("d", "1"), ("a", "1"), ("b", "1")]);
+    let state = layers(
+        tabs(&[("a", "1"), ("b", "1"), ("c", "1")]),
+        second,
+        tabs(&[("a", "1"), ("b", "1"), ("c", "1")]),
+    );
+    let mut draft = open_draft(&state, "overlay_tab_plugins");
+    let parent = at(&draft, &[]);
+    draft.move_child(parent, at(&draft, &[1]), 0).unwrap();
+    assert_eq!(
+        listed(&draft, Destination::Session),
+        [
+            "overlay_tab_plugins @ 2 = [\"c+d+a+b\"]",
+            "overlay_tab_plugins/d @ 2 = [\"\\\"1\\\"\"]",
+        ]
+    );
+}
+
+/// Menu separators have no names, so they are compared as one value and by their positions.
+#[test]
+fn menus_with_repeated_separators_list_only_undrafted_changes() {
+    let item = |name: &str, action: &str| section(name, vec![leaf(action)]);
+    let menu = |last: Option<Node>, separators: usize| {
+        let mut entries = vec![item("A", "Copy"), leaf("separator"), item("B", "Quit")];
+        entries.extend((1..separators).map(|_| leaf("separator")));
+        entries.extend(last);
+        section("context_menu", entries)
+    };
+    let opened = menu(Some(item("C", "NoOp")), 2);
+    let state = refreshed(opened.clone());
+    let mut draft = open_draft(&state, "context_menu");
+    rename(&mut draft, &[2, 0], "Detach");
+    assert_eq!(listed(&draft, Destination::Permanent), [""; 0]);
+    // Moving or removing a separator is the user's own change too.
+    let mut moved = open_draft(&state, "context_menu");
+    let parent = at(&moved, &[]);
+    moved.move_child(parent, at(&moved, &[3]), 4).unwrap();
+    assert_eq!(listed(&moved, Destination::Permanent), [""; 0]);
+    let mut removed = open_draft(&state, "context_menu");
+    removed.remove(at(&removed, &[1])).unwrap();
+    assert_eq!(listed(&removed, Destination::Permanent), [""; 0]);
+
+    // The session loses an item and gains a separator.
+    let session = menu(None, 3);
+    let mut fresh = layers(session.clone(), session, opened);
+    fresh.revision = "newer".into();
+    let rebased = draft.rebase(Rc::new(fresh)).unwrap();
+    assert_eq!(
+        listed(&rebased, Destination::Permanent),
+        [
+            "context_menu/separator @ saved = [\"\", \"\"]",
+            "context_menu/C @ saved = [\"\"]",
+        ]
+    );
 }
 
 #[test]
@@ -2063,8 +2201,8 @@ fn unchanged_sections_save_what_the_editor_showed() {
     assert_eq!(
         listed(&draft, Destination::Permanent),
         [
-            "plugins/d @ saved = [\"\\\"gone\\\"\"]",
             "plugins/a @ saved = [\"\\\"1\\\"\"]",
+            "plugins/d @ saved = [\"\\\"gone\\\"\"]",
             "plugins/c @ saved = []",
         ]
     );

@@ -726,14 +726,23 @@ Changes to a section stay in a draft until you choose **Review and apply draftâ€
 Closing the palette discards the draft. Going back to an earlier page keeps what you already
 put in the draft.
 Saving a section permanently without changing it saves the values that the editor showed, so
-a change that you tried in the session can be kept.
-Clients and the saved configuration can hold different values. If applying a change would
-replace a value that the editor did not show, a confirmation names the entry, the client or
-saved configuration, and its current value.
+a change that you tried in the session can be kept. Once you edit the section, **Save
+permanently** writes only the edits in the draft. The form then names the session changes that
+it leaves out.
+Clients and the saved configuration can hold different values. If applying a change would also
+add, replace, remove or reorder something that you did not edit, or overwrite a different value
+of something that you did, a confirmation names the entry, the client or saved configuration,
+and its current value. Nothing is written before you confirm. A value that only differs in the
+field you edit is replaced without asking, unless it changed after you opened the editor.
+Setting a value that another file in the configuration directory overrides is refused.
 If the configuration changed after you opened the editor, the change is refused and the draft
 stays open. **Reload configuration (keep draft)** reapplies the draft to the current
-configuration and keeps entries that others added. Every edit in a section draft still reaches
-the chosen destination, even if your client already has the value from someone else.
+configuration and keeps entries that others added. A reloaded setting shows the value that will
+be written. Every edit still reaches the chosen destination, even if your client already has
+the value from someone else.
+Some edits can only be written as a whole entry or section. After a reload, that can copy a
+change that someone made only in the session to the saved configuration. The confirmation lists
+each such value, and an entry that the saved configuration does not have yet as not set.
 If the draft removes a nested value and someone else removed the entry around it from only some
 of the configurations being changed, applying the draft puts that entry back without the value.
 The confirmation then lists the entry as not set.

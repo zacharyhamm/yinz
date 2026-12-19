@@ -2805,9 +2805,12 @@ fn configuration_palette_conflict_keeps_the_draft_until_it_is_reloaded_and_reapp
     });
     yinz.send_stdin(b"\x1b[B\r");
     yinz.wait_until("reapply form", |screen| {
-        screen.contains("Apply change") && !screen.contains("Reapply this draft")
+        // The form shows the drafted value again, not the current one.
+        screen.contains("Apply change")
+            && !screen.contains("Reapply this draft")
+            && screen.contains("Disabled")
     });
-    yinz.send_stdin(b"\r\r");
+    yinz.send_stdin(b"\r\r\r");
     // The second client's notice looks the same, so wait for this palette to close instead.
     yinz.wait_until("first edit applied", |screen| {
         screen.contains("$") && !screen.contains("┌") && !screen.contains("Apply change")

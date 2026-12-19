@@ -52,10 +52,12 @@ builtins have Scheme entrypoints. The shared-test driver exercises the bundled
 Rust SDK pane through its URL. The session-palette, layout-palette, plugin-palette and
 configuration-palette drivers do the same for background palette providers.
 Their unit tests are in `yinz-builtins/src/unit/layout_palette.rs`, and in
-`session_palette.rs`, `session_palette_actions.rs`, `plugin_palette.rs` and
-`configuration_palette.rs` beside it. The edits that
-configuration-palette drafts are tested in `configuration_drafts.rs` there, and
-against real configuration files in `yinz-steel-builtins/src/unit/configuration.rs`.
+`session_palette.rs`, `session_palette_actions.rs`,
+`plugin_palette.rs` and `configuration_palette.rs` beside it. The edits that
+configuration-palette drafts are tested in `configuration_drafts.rs` there, with a
+seeded check in `configuration_commits.rs` that each commit lists every change the
+user did not draft, and against real configuration files in
+`yinz-steel-builtins/src/unit/configuration.rs`.
 The new-agent driver launches stub agents, and its unit tests are in `new_agent.rs`
 there. The strider driver exercises the file browser pane, whose unit tests are
 in `strider.rs` in the same directory. The configuration driver covers first-run setup, with unit tests in

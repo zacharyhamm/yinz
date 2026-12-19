@@ -11,7 +11,6 @@ mod rebase;
 
 use commit::{entries_at, holds_bindings, same, within};
 pub use commit::{Commit, Layer, Pending, Preview, Replacement};
-use rebase::Frozen;
 use serde_json::Value;
 use yinz_errors::prelude::*;
 use yinz_plugin_sdk::types::{
@@ -196,7 +195,6 @@ pub struct Draft {
     replaced: BTreeSet<NodeId>,
     resets: BTreeSet<NodeId>,
     unset: bool,
-    frozen: Option<Frozen>,
     /// This draft before its first rebase. It holds all of the user's edits, and tells them from
     /// newer values.
     first: Option<Rc<Self>>,
@@ -223,7 +221,6 @@ impl Draft {
             replaced: BTreeSet::new(),
             resets: BTreeSet::new(),
             unset: false,
-            frozen: None,
             first: None,
         })
     }
@@ -240,6 +237,11 @@ impl Draft {
     pub fn setting(&self) -> Option<&ConfigurationSetting> {
         let mut catalog = self.snapshot.catalog.iter();
         catalog.find(|setting| setting.name == self.name)
+    }
+
+    /// Whether this draft gives a catalog setting a value.
+    pub fn sets_value(&self) -> bool {
+        self.setting().is_some() && !self.unset && self.explicit.contains(&self.live.id)
     }
 
     pub fn root(&self) -> Option<&DraftNode> {
@@ -671,7 +673,6 @@ impl Draft {
             replaced: BTreeSet::new(),
             resets: BTreeSet::new(),
             unset: false,
-            frozen: None,
             first: None,
             ..self.clone()
         };
@@ -848,24 +849,20 @@ impl Draft {
     /// The narrowest edit that writes this draft and nothing else, in every inspected layer.
     /// [`Self::commit`] also handles drafts that have no such edit.
     pub fn edit(&self, destination: Destination) -> Result<Option<Edit>> {
-        self.scoped_edit(destination, false)
+        self.scoped_edit(destination, Scope::Narrow)
     }
 
-    /// With `wide`, replace whole entries or sections without comparing the other layers.
-    fn scoped_edit(&self, destination: Destination, wide: bool) -> Result<Option<Edit>> {
-        if let Some(frozen) = &self.frozen {
-            return frozen.edit(&self.snapshot, destination);
-        }
-        let placeholder = self.live.node();
-        let current = if self.unset
-            || (self.original.is_none()
-                && placeholder == self.opening.node()
-                && !self.explicit.contains(&self.live.id))
-        {
-            None
-        } else {
-            Some(placeholder)
-        };
+    /// The section with this draft's changes, or `None` without one.
+    fn current(&self) -> Option<Node> {
+        let node = self.live.node();
+        let placeholder = self.original.is_none()
+            && node == self.opening.node()
+            && !self.explicit.contains(&self.live.id);
+        (!self.unset && !placeholder).then_some(node)
+    }
+
+    fn scoped_edit(&self, destination: Destination, scope: Scope) -> Result<Option<Edit>> {
+        let current = self.current();
         let path = vec![self.name.clone()];
         let scalar_set = self.setting().is_some() && self.explicit.contains(&self.live.id);
         let drafted = match &self.first {
@@ -911,7 +908,7 @@ impl Draft {
         let mut diff = Diff {
             permanent,
             scalar: self.setting().is_some(),
-            wide,
+            scope,
             reapplied: false,
             opening: &self.opening,
             live: &self.live,
@@ -925,7 +922,11 @@ impl Draft {
                 && (before != after
                     || permanent
                         && (diff.documents[0].as_ref() != after.as_ref()
-                            || !diff.overrides.is_empty())))
+                            || !diff.overrides.is_empty())
+                    || !permanent
+                        && diff.documents[1..]
+                            .iter()
+                            .any(|document| document.as_ref() != after.as_ref())))
         {
             diff.emit(&path, before.as_ref(), after.as_ref(), true)?;
         } else {
@@ -934,7 +935,7 @@ impl Draft {
         if let Some(first) = &self.first {
             diff.reapply(&drafted, &diff_node(&first.opening.node()), after.as_ref())?;
         }
-        if wide {
+        if scope != Scope::Narrow {
             diff.widen(before.as_ref(), after.as_ref())?;
         }
         let mut resets = BTreeSet::new();
@@ -1114,11 +1115,20 @@ fn lookup<'a>(
     Ok(node)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    /// Write only the drafted values. Refuse to carry others into a layer that differs.
+    Narrow,
+    /// Write only the drafted values, and what they need around them, without that check.
+    Drafted,
+    /// Write whole entries or ordered sections without that check.
+    Entry,
+}
+
 struct Diff<'a> {
     permanent: bool,
     scalar: bool,
-    /// Skip the checks that a patch carries only drafted values into the other layers.
-    wide: bool,
+    scope: Scope,
     /// Accept layers that already hold the value to write.
     reapplied: bool,
     opening: &'a DraftNode,
@@ -1130,6 +1140,11 @@ struct Diff<'a> {
 }
 
 impl Diff<'_> {
+    /// Skip the checks that a patch carries only drafted values into the other layers.
+    fn wide(&self) -> bool {
+        self.scope != Scope::Narrow
+    }
+
     fn compare(
         &mut self,
         path: &[String],
@@ -1277,7 +1292,7 @@ impl Diff<'_> {
             .transpose()?;
         let explicit = self.whole.contains(&[path, &[key(&canonical)]].concat());
         if !explicit
-            && !self.wide
+            && !self.wide()
             && let (Some(next), Some(replacement)) = (next, &replacement)
         {
             self.check_moved_binding(path, next, replacement)?;
@@ -1319,7 +1334,7 @@ impl Diff<'_> {
             }
             // The host would create the missing parent without its values. The wider edit
             // writes the whole entry.
-            if !self.wide
+            if !self.wide()
                 && next.is_none()
                 && parent.len() > 1
                 && self.documents[written..]
@@ -1475,7 +1490,7 @@ impl Diff<'_> {
             && matches!(path, [root, mode, _] if root == "keybinds" && concrete_mode(mode))
             && after.is_some_and(|node| is_chord_node(&node.name));
         let value = Vec::from_iter(after);
-        for root in self.documents.iter().filter(|_| !self.wide) {
+        for root in self.documents.iter().filter(|_| !self.wide()) {
             if self.reapplied && same(path, &entries_at(root.as_ref(), path), &value) {
                 continue;
             }
@@ -1498,7 +1513,7 @@ impl Diff<'_> {
         }
         let overridden = self.overrides.iter().flat_map(|(_, paths)| paths);
         if !whole
-            && !self.wide
+            && !self.wide()
             && overridden.clone().any(|other| {
                 intersects(path, other) && !(other == path && no_carried_values(before, after))
             })
@@ -1506,7 +1521,7 @@ impl Diff<'_> {
             bail!("Replacement would reconcile an overlapping session override at {path:?}");
         }
         if insertion
-            && !self.wide
+            && !self.wide()
             && path.len() > 1
             && overridden.clone().any(|other| path.starts_with(other))
         {
@@ -1543,6 +1558,7 @@ impl Diff<'_> {
         let mut scopes = Vec::<(Vec<String>, Patch)>::new();
         for patch in std::mem::take(&mut self.patches) {
             let depth = match patch.path[0].as_str() {
+                _ if self.scope == Scope::Drafted => patch.path.len(),
                 "context_menu" | "overlay_tab_plugins" => 1,
                 "keybinds" => 3,
                 _ => 2,
@@ -1725,15 +1741,20 @@ fn carried_arguments(before: &[Value], after: &[Value]) -> Vec<bool> {
         .collect()
 }
 
+/// Whether `observed` holds the same arguments wherever the draft keeps the old one.
+fn carried_values(before: &[Value], after: &[Value], observed: &[Value]) -> bool {
+    before.len() == observed.len()
+        && carried_arguments(before, after)
+            .into_iter()
+            .zip(before.iter().zip(observed))
+            .all(|(carried, (old, actual))| !carried || old == actual)
+}
+
 // For a reordered or repeated collection the inspected sibling sequence is the proof
 // that a containing replacement carries the same entries. For fields compare only
 // values that the draft did not change.
 fn carried_matches(before: &Node, after: &Node, observed: &Node) -> bool {
-    before.arguments.len() == observed.arguments.len()
-        && carried_arguments(&before.arguments, &after.arguments)
-            .into_iter()
-            .zip(before.arguments.iter().zip(&observed.arguments))
-            .all(|(carried, (old, actual))| !carried || old == actual)
+    carried_values(&before.arguments, &after.arguments, &observed.arguments)
         && before
             .properties
             .keys()

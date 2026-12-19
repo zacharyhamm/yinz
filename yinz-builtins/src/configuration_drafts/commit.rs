@@ -1,4 +1,4 @@
-//! Choose the edit for a draft and find the values it replaces that the user was not shown.
+//! Choose the edit for a draft and find every change it makes that the user did not draft.
 //! A [`Commit`] can only be built by that comparison.
 
 use super::*;
@@ -11,7 +11,7 @@ pub struct Commit {
 }
 
 impl Commit {
-    /// Every value the edit changes in another layer, other than the one the user saw.
+    /// Every value the edit changes in a written layer beyond what the user drafted.
     pub fn replaces(&self) -> &[Replacement] {
         &self.replaces
     }
@@ -99,65 +99,114 @@ impl Draft {
         draft.compare_layers(edit, None).map(Pending::Ready)
     }
 
-    /// Try the narrow edit first. If the layers differ too much for it, replace whole entries.
+    /// Try the narrow edit first. If the layers differ too much for it, write only the drafted
+    /// values anyway, and whole entries only where that is not possible either.
     /// [`Self::compare_layers`] then reports what that overwrites.
     fn smallest_edit(&self, destination: &Destination) -> Result<Option<Edit>> {
         self.edit(destination.clone()).or_else(|error| {
-            self.scoped_edit(destination.clone(), true)
-                .map_err(|_| error)
+            [Scope::Drafted, Scope::Entry]
+                .into_iter()
+                .find_map(|scope| self.scoped_edit(destination.clone(), scope).ok())
+                .ok_or(error)
         })
     }
 
-    /// List exactly the values that the edit changes and the user was not shown. Without a
-    /// preview, every layer gets the patched values.
+    /// List exactly the values that the edit changes in each written layer and the user did not
+    /// draft. `result` is the host's preview. Without one, every layer takes the patches.
     fn compare_layers(&self, edit: Edit, result: Option<&ConfigurationSnapshot>) -> Result<Commit> {
-        let project = |nodes: &[Node]| projected(nodes, &self.name);
-        let shown = project(effective(&self.shown, &self.client))?;
-        let first = self.first.as_deref().unwrap_or(self);
-        let mut comparison = Comparison {
-            draft: self,
-            opened: diff_node(&first.opening.node()),
-            edited: diff_node(&first.live.node()),
-            drafted: diff_node(&self.live.node()),
-            layer: Layer::Saved,
-            replaces: vec![],
+        let percent = self
+            .setting()
+            .is_some_and(|setting| setting.kind == "number");
+        let project = |nodes: &[Node]| -> Result<Option<Node>> {
+            let mut root = projected(nodes, &self.name)?;
+            for value in root.iter_mut().flat_map(|root| &mut root.arguments) {
+                // The host stores an opacity of 42 as `42%`.
+                let digits = value.as_str().and_then(|text| text.strip_suffix('%'));
+                if percent
+                    && let Some(number) = digits.and_then(|digits| digits.parse::<i64>().ok())
+                {
+                    *value = number.into();
+                }
+            }
+            Ok(root)
         };
+        let first = self.first.as_deref().unwrap_or(self);
+        let opened = project(effective(&self.shown, &self.client))?;
+        let edited = first.current().as_ref().map(diff_node);
+        let path = [self.name.clone()];
+        let mut replaces = vec![];
         let saved = (edit.destination == Destination::Permanent).then_some(Layer::Saved);
         let clients = self.snapshot.clients.keys().cloned().map(Layer::Client);
         for layer in saved.into_iter().chain(clients) {
             let observed = project(layer.nodes(&self.snapshot).unwrap_or_default())?;
             let earlier = project(layer.nodes(&self.shown).unwrap_or_default())?;
-            let after = result
-                .map(|result| {
-                    project(
-                        layer
-                            .nodes(result)
-                            .context("The preview is missing a client")?,
-                    )
-                })
-                .transpose()?;
-            comparison.layer = layer;
-            let patches = edit.patches.iter();
-            let targets = patches
-                // The submitted value is the whole setting, so there is nothing else to show.
-                .filter(|patch| self.setting().is_none() || patch.node.is_none())
-                .map(|patch| (&patch.path, patch.node.as_ref()))
-                .chain(edit.reset.iter().map(|path| (path, None)));
-            for (path, node) in targets {
-                let values = Values {
-                    observed: entries_at(observed.as_ref(), path),
-                    after: match &after {
-                        Some(after) => entries_at(after.as_ref(), path),
-                        None => node.into_iter().collect(),
-                    },
-                    shown: entries_at(shown.as_ref(), path),
-                    earlier: entries_at(earlier.as_ref(), path),
-                };
-                comparison.compare(path.clone(), &values);
+            let after = match result {
+                Some(result) => project(
+                    layer
+                        .nodes(result)
+                        .context("The preview is missing a client")?,
+                )?,
+                None => patched(observed.as_ref(), &edit.patches),
+            };
+            if self.sets_value() && layer == Layer::Saved && after != edited {
+                bail!(
+                    "Nothing was saved. Another configuration file sets {} and overrides the managed configuration file. Change the setting in that file.",
+                    self.name
+                );
             }
+            let comparison = Comparison {
+                draft: first,
+                resets: &edit.reset,
+                layer,
+            };
+            let values = Values {
+                observed: observed.iter().collect(),
+                after: after.iter().collect(),
+                opened: opened.iter().collect(),
+                edited: edited.iter().collect(),
+                earlier: earlier.iter().collect(),
+            };
+            comparison.compare(&path, &values, &mut replaces);
         }
-        let replaces = comparison.replaces;
         Ok(Commit { edit, replaces })
+    }
+
+    /// The values of this client that a permanent commit of this draft does not save. Empty for
+    /// a draft without changes, because that saves everything the editor showed.
+    pub fn left_out(&self) -> Result<Vec<Replacement>> {
+        let first = self.first.as_deref().unwrap_or(self);
+        if self.setting().is_some() || first.resets.is_empty() && first.changes()?.is_empty() {
+            return Ok(vec![]);
+        }
+        let destination = Destination::Permanent;
+        let draft = self.with_entries_around_removals(&destination)?;
+        // The commit itself reports an edit that cannot be saved.
+        let Ok(edit) = draft.smallest_edit(&destination) else {
+            return Ok(vec![]);
+        };
+        let (patches, resets) = edit
+            .map(|edit| (edit.patches, edit.reset))
+            .unwrap_or_default();
+        let after = |nodes: &[Node]| -> Result<Option<Node>> {
+            Ok(patched(projected(nodes, &self.name)?.as_ref(), &patches))
+        };
+        let session = after(effective(&self.snapshot, &self.client))?;
+        let saved = after(&self.snapshot.saved)?;
+        let comparison = Comparison {
+            draft: first,
+            resets: &[],
+            layer: Layer::Client(self.client.clone()),
+        };
+        // Nothing counts as drafted here, so this finds every difference.
+        let values = Values {
+            observed: session.iter().collect(),
+            after: saved.iter().collect(),
+            ..Values::default()
+        };
+        let mut found = vec![];
+        comparison.compare(std::slice::from_ref(&self.name), &values, &mut found);
+        found.retain(|value| !resets.iter().any(|reset| within(&value.path, reset)));
+        Ok(found)
     }
 
     /// Whether the entry at this path, or an entry around it, took another entry's place.
@@ -167,6 +216,31 @@ impl Draft {
             entry.is_none_or(|entry| self.replaced.contains(&entry.id))
         })
     }
+}
+
+/// The projected section after the host applies these patches to it.
+fn patched(root: Option<&Node>, patches: &[Patch]) -> Option<Node> {
+    fn set(nodes: &mut Vec<Node>, path: &[String], depth: usize, node: Option<&Node>) {
+        let wanted = part_identity(&path[..depth], &path[depth]);
+        let matches = |node: &Node| identity(&path[..depth], node) == wanted;
+        let found = nodes.iter().position(matches);
+        if depth + 1 < path.len() {
+            let index = found.unwrap_or_else(|| {
+                nodes.push(empty_node(&path[depth]));
+                nodes.len() - 1
+            });
+            return set(&mut nodes[index].children, path, depth + 1, node);
+        }
+        nodes.retain(|node| !matches(node));
+        if let Some(node) = node {
+            nodes.insert(found.unwrap_or(nodes.len()), node.clone());
+        }
+    }
+    let mut nodes: Vec<_> = root.cloned().into_iter().collect();
+    for patch in patches.iter().filter(|patch| !patch.path.is_empty()) {
+        set(&mut nodes, &patch.path, 0, patch.node.as_ref());
+    }
+    nodes.first().map(diff_node)
 }
 
 impl Layer {
@@ -181,163 +255,219 @@ impl Layer {
 /// The entries at one path. A repeated entry counts as one value.
 #[derive(Default)]
 struct Values<'a> {
+    /// The written layer before and after the edit.
     observed: Vec<&'a Node>,
     after: Vec<&'a Node>,
-    /// What the editor showed when it opened.
-    shown: Vec<&'a Node>,
-    /// This layer when the editor opened. Differs from `observed` after a reload.
+    /// The section before and after the user's own edits.
+    opened: Vec<&'a Node>,
+    edited: Vec<&'a Node>,
+    /// The written layer when the editor opened. Differs from `observed` after a reload.
     earlier: Vec<&'a Node>,
 }
 
 impl<'a> Values<'a> {
-    fn sides(&self) -> [&Vec<&'a Node>; 4] {
-        [&self.observed, &self.after, &self.shown, &self.earlier]
+    fn sides(&self) -> [&Vec<&'a Node>; 5] {
+        [
+            &self.observed,
+            &self.after,
+            &self.opened,
+            &self.edited,
+            &self.earlier,
+        ]
     }
 
-    fn sides_mut(&mut self) -> [&mut Vec<&'a Node>; 4] {
+    fn sides_mut(&mut self) -> [&mut Vec<&'a Node>; 5] {
         [
             &mut self.observed,
             &mut self.after,
-            &mut self.shown,
+            &mut self.opened,
+            &mut self.edited,
             &mut self.earlier,
         ]
     }
+
+    /// The entries below, in the order in which the layer and then the result name them.
+    fn children(&self, path: &[String]) -> Vec<(&'a Node, Self)> {
+        let mut indices = HashMap::<Identity, usize>::new();
+        let mut children = Vec::<(&Node, Self)>::new();
+        for (side, nodes) in self.sides().into_iter().enumerate() {
+            for &node in nodes {
+                for child in &node.children {
+                    let index = *indices.entry(identity(path, child)).or_insert_with(|| {
+                        children.push((child, Self::default()));
+                        children.len() - 1
+                    });
+                    children[index].1.sides_mut()[side].push(child);
+                }
+            }
+        }
+        children
+    }
+
+    /// The order of the entries below. A number tells repeated entries apart.
+    fn orders(&self) -> [HashMap<(String, usize), usize>; 5] {
+        self.sides().map(|nodes| {
+            let mut seen = HashMap::<String, usize>::new();
+            let children = nodes.iter().flat_map(|node| &node.children).enumerate();
+            children
+                .map(|(index, child)| {
+                    let name = key(child);
+                    let count = seen.entry(name.clone()).or_default();
+                    *count += 1;
+                    ((name, *count), index)
+                })
+                .collect()
+        })
+    }
 }
 
+/// Finds the changes to one layer that the user did not draft.
 struct Comparison<'a> {
+    /// Holds the user's own edits.
     draft: &'a Draft,
-    /// The section before and after the user's own edits.
-    opened: Node,
-    edited: Node,
-    /// The section to write. After a reload it also holds newer values.
-    drafted: Node,
+    resets: &'a [Vec<String>],
     layer: Layer,
-    replaces: Vec<Replacement>,
 }
 
 impl Comparison<'_> {
-    fn compare(&mut self, path: Vec<String>, values: &Values<'_>) {
-        if same(&path, &values.observed, &values.after) {
+    fn compare(&self, path: &[String], values: &Values<'_>, found: &mut Vec<Replacement>) {
+        if same(path, &values.observed, &values.after) {
             return;
         }
-        let section = match path.len() {
-            1 => self.draft.setting().is_none(),
-            _ => holds_bindings(&path),
-        };
-        let replacement = |path, section| Replacement {
+        let replacement = |section| Replacement {
             layer: self.layer.clone(),
-            path,
+            path: path.to_vec(),
             current: values.observed.iter().map(|&node| node.clone()).collect(),
             section,
         };
-        if !section {
-            if !same(&path, &values.observed, &values.shown) && !self.field_edit(&path, values) {
-                let replacement = replacement(path, false);
-                self.replaces.push(replacement);
+        if self.draft.setting().is_some() {
+            if !self.setting_drafted(path, values) {
+                found.push(replacement(false));
             }
             return;
         }
-        let fields = |nodes: &[&Node]| {
-            let node = nodes.first();
-            node.map(|node| (node.arguments.clone(), node.properties.clone()))
-                .unwrap_or_default()
-        };
-        let old = fields(&values.observed);
-        if old != fields(&values.after) && old != fields(&values.shown)
-            || ordered(&path) && reorders(values)
+        let start = found.len();
+        if path.len() == 1 || holds_bindings(path) {
+            self.compare_children(path, values, found);
+            let own = !self.fields_drafted(path, values) || self.reorders(path, values);
+            // Nothing below names a section that only appears or disappears.
+            let presence = found.len() == start
+                && values.observed.len() != values.after.len()
+                && !self.whole_drafted(path, values);
+            if own || presence {
+                found.insert(start, replacement(true));
+            }
+            return;
+        }
+        let binding = path.len() == 3 && holds_bindings(&path[..2]);
+        if let ([observed], [after]) = (&values.observed[..], &values.after[..])
+            && !binding
+            && self.fields_drafted(path, values)
+            && !self.reorders(path, values)
         {
-            let replacement = replacement(path.clone(), true);
-            self.replaces.push(replacement);
-        }
-        let mut names = vec![];
-        let mut children = HashMap::<Identity, Values<'_>>::new();
-        for (side, nodes) in values.sides().into_iter().enumerate() {
-            for child in nodes.iter().flat_map(|node| &node.children) {
-                let entry = children.entry(identity(&path, child)).or_insert_with(|| {
-                    names.push(child);
-                    Values::default()
-                });
-                entry.sides_mut()[side].push(child);
+            self.compare_children(path, values, found);
+            // A repeated entry has no path of its own, so name the entry around it.
+            if found.len() > start && [observed, after].into_iter().any(|node| repeats(node)) {
+                found.truncate(start);
+                found.push(replacement(false));
             }
-        }
-        for child in names {
-            if let Some(values) = children.get(&identity(&path, child)) {
-                self.compare([path.as_slice(), &[key(child)]].concat(), values);
-            }
+        } else if !self.whole_drafted(path, values) {
+            found.push(replacement(false));
         }
     }
 
-    /// Whether this layer differs from the opened entry only in fields that the user edited,
-    /// and gets exactly the edited values.
-    fn field_edit(&self, path: &[String], values: &Values<'_>) -> bool {
-        let draft = self.draft;
-        let same_entry = draft
-            .opening
-            .find(path)
-            .zip(draft.live.find(path))
-            .is_some_and(|(before, after)| before.id == after.id);
-        let [opened, edited, after] = [&self.opened, &self.edited, &self.drafted]
-            .map(|section| entries_at(Some(section), path));
-        let ([opened], [edited], [after], [observed]) =
-            (&opened[..], &edited[..], &after[..], &values.observed[..])
-        else {
-            return false;
+    fn compare_children(&self, path: &[String], values: &Values<'_>, found: &mut Vec<Replacement>) {
+        for (child, values) in values.children(path) {
+            self.compare(&[path, &[key(child)]].concat(), &values, found);
+        }
+    }
+
+    fn reset_at(&self, path: &[String]) -> bool {
+        self.resets.iter().any(|reset| within(path, reset))
+    }
+
+    /// A submitted value is the whole setting, so only a newer value is unknown to the user. A
+    /// removed or reset setting gets whatever lies below it.
+    fn setting_drafted(&self, path: &[String], values: &Values<'_>) -> bool {
+        same(path, &values.observed, &values.opened)
+            || self.draft.sets_value() && same(path, &values.observed, &values.earlier)
+    }
+
+    /// Whether the layer goes from what the editor showed to exactly what the user made of it.
+    /// A reset entry gets whatever lies below it.
+    fn whole_drafted(&self, path: &[String], values: &Values<'_>) -> bool {
+        same(path, &values.observed, &values.opened)
+            && (self.reset_at(path)
+                || !same(path, &values.opened, &values.edited)
+                    && same(path, &values.after, &values.edited))
+    }
+
+    /// Whether the user edited each argument and property that changes on this entry, and the
+    /// layer gets exactly the edited value. The layer may have held another value there since
+    /// the editor opened, unless the user put a different entry in this place.
+    fn fields_drafted(&self, path: &[String], values: &Values<'_>) -> bool {
+        let reset = self.reset_at(path);
+        let replaced = self.draft.replaced_at(path);
+        let none = empty_node("");
+        let [observed, after, opened, edited, earlier] =
+            values.sides().map(|nodes| *nodes.first().unwrap_or(&&none));
+        let drafted = |sides: [Option<&Value>; 5]| {
+            let [observed, after, opened, edited, earlier] = sides;
+            observed == after
+                || reset && observed == opened
+                || opened != edited
+                    && after == edited
+                    && (observed == opened || !replaced && observed == earlier)
         };
-        same_entry
-            && !draft.replaced_at(path)
-            && carried_matches(&without_edits(opened, edited, after), after, observed)
-            && same(path, &values.after, &[after])
-            && same(path, &values.observed, &values.earlier)
-    }
-}
-
-/// The entry to write, but with the opened value wherever it holds the user's version. Only
-/// values that the user edited then differ from the entry to write.
-fn without_edits(opened: &Node, edited: &Node, after: &Node) -> Node {
-    let mut node = after.clone();
-    if after.arguments == edited.arguments {
-        node.arguments.clone_from(&opened.arguments);
-    }
-    if after.children == edited.children {
-        node.children.clone_from(&opened.children);
-    }
-    for name in opened.properties.keys().chain(edited.properties.keys()) {
-        if after.properties.get(name) == edited.properties.get(name) {
-            match opened.properties.get(name) {
-                Some(value) => node.properties.insert(name.clone(), value.clone()),
-                None => node.properties.remove(name),
-            };
+        let nodes = [observed, after, opened, edited, earlier];
+        let mut names = observed.properties.keys().chain(after.properties.keys());
+        if !names.all(|name| drafted(nodes.map(|node| node.properties.get(name)))) {
+            return false;
         }
+        let arguments = nodes.map(|node| &node.arguments);
+        let length = observed.arguments.len();
+        if arguments.iter().all(|arguments| arguments.len() == length) {
+            return (0..length).all(|index| drafted(arguments.map(|all| all.get(index))));
+        }
+        // Adding or removing an argument moves the others.
+        let [observed, after, opened, edited, earlier] = arguments;
+        observed == after
+            || reset && observed == opened
+            || opened != edited
+                && after == edited
+                && (observed == opened
+                    || !replaced && observed == earlier && carried_values(opened, edited, observed))
     }
-    node
+
+    /// Whether the edit moves entries that the layer keeps, other than as the user moved them.
+    fn reorders(&self, path: &[String], values: &Values<'_>) -> bool {
+        if !ordered(path) {
+            return false;
+        }
+        let reset = self.reset_at(path);
+        let [observed, after, opened, edited, _] = values.orders();
+        let mut kept: Vec<_> = observed
+            .iter()
+            .filter(|(name, _)| after.contains_key(*name))
+            .collect();
+        kept.sort_unstable_by_key(|(_, index)| **index);
+        let before = |order: &HashMap<_, usize>, a, b| {
+            let (a, b) = (order.get(a)?, order.get(b)?);
+            Some(a < b)
+        };
+        kept.iter().enumerate().any(|(index, (a, _))| {
+            kept[index + 1..].iter().any(|(b, _)| {
+                before(&after, a, b) == Some(false)
+                    && !(before(&opened, a, b) == Some(true)
+                        && (reset || before(&edited, a, b) == Some(false)))
+            })
+        })
+    }
 }
 
-/// Whether the edit moves entries that the layer keeps, unless the editor showed their order.
-fn reorders(values: &Values<'_>) -> bool {
-    let keys = |nodes: &[&Node]| -> Vec<String> {
-        nodes
-            .iter()
-            .flat_map(|node| &node.children)
-            .map(key)
-            .collect()
-    };
-    let (old, new) = (keys(&values.observed), keys(&values.after));
-    if old == new || old == keys(&values.shown) {
-        return false;
-    }
-    let sorted = |keys: &[String]| {
-        let mut keys = keys.to_vec();
-        keys.sort_unstable();
-        keys
-    };
-    let once = |keys: &[String], name: &String| keys.iter().filter(|key| *key == name).count() == 1;
-    let kept = |keys: &[String]| -> Vec<String> {
-        let keys = keys.iter();
-        keys.filter(|name| once(&old, name) && once(&new, name))
-            .cloned()
-            .collect()
-    };
-    sorted(&old) == sorted(&new) || kept(&old) != kept(&new)
+fn repeats(node: &Node) -> bool {
+    let mut seen = HashSet::new();
+    !node.children.iter().all(|child| seen.insert(key(child)))
 }
 
 pub(super) fn same(path: &[String], left: &[&Node], right: &[&Node]) -> bool {
@@ -408,3 +538,7 @@ pub(super) fn entries_at<'a>(root: Option<&'a Node>, path: &[String]) -> Vec<&'a
     }
     found
 }
+
+#[cfg(test)]
+#[path = "../unit/configuration_commits.rs"]
+mod tests;

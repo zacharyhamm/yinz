@@ -1001,10 +1001,12 @@ fn configuration_permanent_commits_list_only_layers_that_the_files_let_them_chan
         draft.apply(change, true).unwrap();
         let commit = host.commit(&draft, Destination::Permanent);
         let mine = || "plugins/mine".to_owned();
+        let client = |id: &str| Layer::Client(id.into());
         let expected = if wins {
-            vec![(mine(), Layer::Saved), (mine(), Layer::Client("2".into()))]
+            vec![(mine(), Layer::Saved), (mine(), client("2"))]
         } else {
-            vec![]
+            // Client 1 gets the value of the second file, not the drafted one.
+            vec![(mine(), client("1"))]
         };
         assert_eq!(replaced(&commit), expected, "{name}");
         host.write(&commit.into_edit());
@@ -1013,6 +1015,303 @@ fn configuration_permanent_commits_list_only_layers_that_the_files_let_them_chan
         let found = editor::find_node(&saved, &path).unwrap();
         let expected = if wins { "yinz:strider" } else { "yinz:tab-bar" };
         assert_eq!(found.properties["location"], expected, "{name}");
+    }
+}
+
+/// What another client does to one entry between opening the draft and submitting it.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    Remove,
+    Change,
+    Add,
+}
+
+/// An ordered section goes to every layer as a whole, so after a reload it can carry what
+/// someone did only in the session into the saved configuration.
+fn check_unedited_saved_entries(meanwhile: Meanwhile) {
+    const MENU: &str = r#"
+context_menu {
+    First { WriteChars "1"; }
+    Second { WriteChars "2"; }
+    Third { WriteChars "3"; }
+}
+"#;
+    const THREE_TABS: &str = r#"
+overlay_tab_plugins {
+    "yinz:configuration" label="Settings"
+    "yinz:strider" label="Files"
+    "yinz:file-finder" label="Find"
+}
+"#;
+    let item = |name: &str, text: &str| -> Node {
+        serde_json::from_value(node(
+            name,
+            json!([]),
+            vec![node("WriteChars", json!([text]), vec![])],
+        ))
+        .unwrap()
+    };
+    type Entry<'a> = &'a dyn Fn(&str, &str) -> Node;
+    let sections: [(&str, &str, [&str; 4], Entry<'_>); 2] = [
+        (
+            "overlay_tab_plugins",
+            THREE_TABS,
+            [
+                "yinz:configuration",
+                "yinz:strider",
+                "yinz:file-finder",
+                "yinz:tab-bar",
+            ],
+            &tab,
+        ),
+        (
+            "context_menu",
+            MENU,
+            ["First", "Second", "Third", "Fourth"],
+            &item,
+        ),
+    ];
+    for (section, config, [_, edited, other, added], entry) in sections {
+        for reloaded in [false, true] {
+            let case = format!("{section} {meanwhile:?} reloaded={reloaded}");
+            let mut host = Host::new(config, "");
+            let change = |host: &mut Host| {
+                let mut theirs = host.draft(section);
+                let root = theirs.root().unwrap();
+                let (root, end) = (root.id(), root.children().len());
+                let staged = match meanwhile {
+                    Meanwhile::Remove => {
+                        theirs.remove(child(&theirs, other)).unwrap();
+                        None
+                    },
+                    Meanwhile::Change => {
+                        let node = entry(other, "Theirs");
+                        Some(theirs.stage_replace(child(&theirs, other), node))
+                    },
+                    Meanwhile::Add => Some(theirs.stage_insert(root, end, entry(added, "Theirs"))),
+                };
+                if let Some(staged) = staged {
+                    theirs.apply(staged.unwrap(), true).unwrap();
+                }
+                let commit = host.commit(&theirs, Destination::Session);
+                host.write(&commit.into_edit());
+            };
+            if !reloaded {
+                change(&mut host);
+            }
+            let mut draft = host.draft(section);
+            let node = entry(edited, "Mine");
+            let id = child(&draft, edited);
+            if section == "context_menu" {
+                let text = draft.entry(id).unwrap().children()[0].id();
+                draft.set_argument(text, 0, Scalar::Text, "Mine").unwrap();
+            } else {
+                draft
+                    .replace_fields(id, node.arguments.clone(), node.properties.clone())
+                    .unwrap();
+            }
+            if reloaded {
+                change(&mut host);
+                draft = draft.rebase(Rc::new(host.inspect())).unwrap();
+            }
+            // The session already has their change, so only the saved value is at stake.
+            let commit = host.commit(&draft, Destination::Session);
+            assert_eq!(replaced(&commit), [], "{case}");
+            let before = host.inspect();
+            let commit = host.commit(&draft, Destination::Permanent);
+            let name = match meanwhile {
+                Meanwhile::Add => added,
+                _ => other,
+            };
+            let mut path = vec![section.to_owned(), name.to_owned()];
+            if section == "context_menu" && matches!(meanwhile, Meanwhile::Change) {
+                path.push("WriteChars".into());
+            }
+            let old: Vec<_> = editor::find_node(&before.saved, &path)
+                .cloned()
+                .into_iter()
+                .collect();
+            assert_eq!(old.is_empty(), matches!(meanwhile, Meanwhile::Add));
+            let [value] = commit.replaces() else {
+                panic!("{case}: {commit:?}");
+            };
+            assert_eq!(value.layer, Layer::Saved, "{case}");
+            assert_eq!(value.path, path, "{case}");
+            assert_eq!(value.current, old, "{case}");
+            host.write(&commit.into_edit());
+            let state = host.inspect();
+            let path = [section, edited].map(str::to_owned);
+            for nodes in state.clients.values().chain([&state.saved]) {
+                assert_eq!(editor::find_node(nodes, &path), Some(&node), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn configuration_reload_lists_saved_entries_that_the_session_removed() {
+    check_unedited_saved_entries(Meanwhile::Remove);
+}
+
+#[test]
+fn configuration_reload_lists_saved_entries_that_the_session_changed() {
+    check_unedited_saved_entries(Meanwhile::Change);
+}
+
+#[test]
+fn configuration_reload_lists_saved_entries_that_the_session_added() {
+    check_unedited_saved_entries(Meanwhile::Add);
+}
+
+/// One nested value is drafted and the layers differ in the rest of the entry.
+#[test]
+fn configuration_nested_edits_leave_the_rest_of_a_differing_entry_alone() {
+    let config = r#"
+plugins {
+    aaa location="yinz:strider" {
+        cwd "/one"
+        size "big"
+    }
+}
+"#;
+    let path = |name: &str| ["plugins", "aaa", name].map(str::to_owned);
+    for destination in BOTH {
+        let mut host = Host::new(config, "");
+        let mut draft = host.draft("plugins");
+        let nested = |draft: &Draft, name: &str| {
+            let entry = draft.entry(child(draft, "aaa")).unwrap();
+            let mut children = entry.children().iter();
+            let found = children.find(|child| child.node().name == name);
+            found.unwrap().id()
+        };
+        let id = nested(&draft, "cwd");
+        draft.set_argument(id, 0, Scalar::Text, "/mine").unwrap();
+        // The session loses one nested value and gets another value for the edited one.
+        let mut theirs = host.draft("plugins");
+        let id = nested(&theirs, "cwd");
+        theirs.set_argument(id, 0, Scalar::Text, "/theirs").unwrap();
+        theirs.remove(nested(&theirs, "size")).unwrap();
+        let commit = host.commit(&theirs, Destination::Session);
+        host.write(&commit.into_edit());
+        let draft = draft.rebase(Rc::new(host.inspect())).unwrap();
+        let commit = host.commit(&draft, destination.clone());
+        let expected = ["1", "2"].map(|id| ("plugins/aaa/cwd".into(), Layer::Client(id.into())));
+        assert_eq!(replaced(&commit), expected, "{destination:?}");
+        host.write(&commit.into_edit());
+        let state = host.inspect();
+        for nodes in state.clients.values() {
+            let cwd = editor::find_node(nodes, &path("cwd")).unwrap();
+            assert_eq!(cwd.arguments, ["/mine"]);
+            assert_eq!(editor::find_node(nodes, &path("size")), None);
+        }
+        // The saved entry keeps the value that only the session lost.
+        let size = editor::find_node(&state.saved, &path("size")).unwrap();
+        assert_eq!(size.arguments, ["big"]);
+    }
+}
+
+/// The host stores each setting as the form sends it, so a commit can tell whether the saved
+/// configuration took the value.
+#[test]
+fn configuration_settings_are_saved_as_submitted_or_refused() {
+    let host = Host::new("", "");
+    let overridden = Host::new("", "");
+    overridden.file(
+        "zz-local.kdl",
+        "pane_frames true\npane_frame_style \"titles\"\n",
+    );
+    let state = Rc::new(host.inspect());
+    let directory = host.dir.path().to_str().unwrap();
+    // Enough rounds to try every choice, except for some of the many input modes.
+    for choice in 0..5 {
+        let round = choice % 3;
+        let mut pending = vec![];
+        // Themes have their own picker.
+        let settings = state.catalog.iter();
+        for setting in settings.filter(|setting| !setting.name.contains("theme")) {
+            let input = match setting.kind.as_str() {
+                "number" => ["42", "7", "1"][round].to_owned(),
+                "boolean" | "choice" => setting.choices[choice % setting.choices.len()].clone(),
+                // The host loads the layout.
+                _ if setting.name == "default_layout" => {
+                    ["compact", "default", "compact"][round].into()
+                },
+                // Names do not allow every character.
+                _ if ["host_id", "session_name"].contains(&setting.name.as_str()) => {
+                    ["first", "second-one", "third_one"][round].into()
+                },
+                "directory" | "file" => {
+                    [format!("{directory}/"), "~".into(), String::new()][round].clone()
+                },
+                _ => ["text", "two  words ", ""][round].into(),
+            };
+            let mut draft = Draft::open(state.clone(), "1", &setting.name).unwrap();
+            draft.set_scalar(&input).unwrap();
+            let Pending::Preview(preview) = draft.commit(Destination::Permanent).unwrap() else {
+                panic!("a permanent write needs a preview");
+            };
+            pending.push((&setting.name, preview));
+        }
+        // One preview stores every setting. Each commit then checks only its own.
+        let requests = pending.iter().map(|(_, preview)| preview.request());
+        let all = requests
+            .reduce(|mut all, request| {
+                all.patches.extend(request.patches);
+                all
+            })
+            .unwrap();
+        let (_, after, _) = host.stage(&all);
+        for (name, preview) in pending {
+            let commit = preview.finish(&after).unwrap();
+            assert_eq!(replaced(&commit), [], "{name}");
+        }
+    }
+    for (name, input, refused) in [
+        ("pane_frames", "Enabled", false),
+        ("pane_frames", "Disabled", true),
+        ("pane_frame_style", "titles", false),
+        ("pane_frame_style", "full", true),
+    ] {
+        let mut draft = overridden.draft(name);
+        draft.set_scalar(input).unwrap();
+        let Pending::Preview(preview) = draft.commit(Destination::Permanent).unwrap() else {
+            panic!("a permanent write needs a preview");
+        };
+        let (_, after, _) = overridden.stage(&preview.request());
+        let result = preview.finish(&after);
+        assert_eq!(result.is_err(), refused, "{name} {input}: {result:?}");
+    }
+}
+
+#[test]
+fn configuration_reloaded_settings_replace_a_newer_value_after_listing_it() {
+    for destination in BOTH {
+        let mut host = Host::new("pane_frame_style \"full\"\n", "");
+        let mut draft = host.draft("pane_frame_style");
+        draft.set_scalar("full").unwrap();
+        let mut theirs = host.draft("pane_frame_style");
+        theirs.set_scalar("titles").unwrap();
+        let commit = host.commit(&theirs, Destination::Permanent);
+        host.write(&commit.into_edit());
+        let draft = draft.rebase(Rc::new(host.inspect())).unwrap();
+        let commit = host.commit(&draft, destination.clone());
+        let permanent = destination == Destination::Permanent;
+        let clients = ["1", "2"].map(|id| Layer::Client(id.into()));
+        let layers = permanent.then_some(Layer::Saved).into_iter().chain(clients);
+        let expected: Vec<_> = layers
+            .map(|layer| ("pane_frame_style".to_owned(), layer))
+            .collect();
+        assert_eq!(replaced(&commit), expected);
+        host.write(&commit.into_edit());
+        let state = host.inspect();
+        let style = |nodes: &[Node]| {
+            let found = editor::find_node(nodes, &["pane_frame_style".to_owned()]);
+            found.unwrap().arguments.clone()
+        };
+        assert_eq!(style(&state.clients["1"]), ["full"]);
+        assert_eq!(style(&state.clients["2"]), ["full"]);
+        let saved = if permanent { "full" } else { "titles" };
+        assert_eq!(style(&state.saved), [saved]);
     }
 }
 
