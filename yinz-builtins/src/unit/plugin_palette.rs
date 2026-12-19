@@ -716,7 +716,7 @@ fn only_displayed_details_are_truncated() {
         vec![add_entry(), item(id, "description", &preview)],
     );
     // A form cannot hold this much text. It refuses instead of cutting the value.
-    t.fails(&found, id, &[], "SDK: Palette display data exceeds 256 KiB");
+    t.fails(&found, id, &[], "Palette display data exceeds 256 KiB");
     // The refused form had already used a handle for Remove entry and one for Save entry.
     t.next += 2;
     let command = load(

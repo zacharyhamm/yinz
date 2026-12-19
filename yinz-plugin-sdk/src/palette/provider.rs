@@ -405,7 +405,8 @@ impl Invocation {
         let reply = result
             .and_then(|out| stage.wire(out))
             .and_then(|reply| {
-                reply.validate().map_err(Error::Local)?;
+                // Users see the limit itself, as when the host checks a reply.
+                reply.validate().map_err(Error::Message)?;
                 Ok(reply)
             })
             .map_err(clean_error);

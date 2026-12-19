@@ -1301,7 +1301,7 @@ mod managed {
         reply(
             &mut t,
             scope(),
-            Err("SDK: Palette labels and IDs must be nonempty text without controls".into()),
+            Err("Palette labels and IDs must be nonempty text without controls".into()),
         );
         choose(&mut t, actor(1), scope());
         assert_eq!(count.get(), 1);
@@ -1336,6 +1336,23 @@ mod managed {
                 .is_ok());
         }
         t.verify_script().unwrap();
+    }
+
+    #[test]
+    fn oversized_views_show_the_display_limit_without_a_prefix() {
+        let mut t = opened(|_, _| {
+            Ok(Outcome::View(Page::Text {
+                title: "Large".into(),
+                text: "x".repeat(yinz_types::command_palette::MAX_DISPLAY_BYTES),
+            }))
+        });
+        reply(
+            &mut t,
+            scope(),
+            Err("Palette display data exceeds 256 KiB".into()),
+        );
+        choose(&mut t, actor(1), scope());
+        t.verify().unwrap();
     }
 
     #[test]
