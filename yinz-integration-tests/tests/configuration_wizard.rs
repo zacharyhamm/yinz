@@ -24,6 +24,8 @@ const SIZE: Size = Size {
     cols: 200,
     rows: 60,
 };
+/// A common default. The editor then has 38 columns and 9 rows.
+const SMALL: Size = Size { cols: 80, rows: 24 };
 /// Says where it runs and echoes what it is sent.
 const SHELL: &str = "printf 'SHELL IN <%s>\\r\\n' \"$(pwd -P)\"; exec cat";
 /// The default background plugins would do work of their own while the test watches.
@@ -245,13 +247,21 @@ impl Home {
     }
 
     fn runner(&self, config: &str) -> TestRunner {
-        TestRunner::new(SIZE)
+        self.runner_at(SIZE, config)
+    }
+
+    fn runner_at(&self, size: Size, config: &str) -> TestRunner {
+        TestRunner::new(size)
             .with_config(&format!("{NO_BACKGROUND_PLUGINS}{config}"))
             .with_config_dir(self.0.path().to_owned())
     }
 
     fn start(&self, config: &str) -> TestSession {
-        let yinz = self.runner(config).start_with_plugin_server(SHELL);
+        self.start_at(SIZE, config)
+    }
+
+    fn start_at(&self, size: Size, config: &str) -> TestSession {
+        let yinz = self.runner_at(size, config).start_with_plugin_server(SHELL);
         yinz.shows("SHELL IN <");
         yinz
     }
@@ -542,7 +552,7 @@ fn a_failed_save_says_so_and_keeps_the_earlier_saved_leader() {
     let unwritable = Unwritable::new(home.drop_ins());
     yinz.toggle_secondary(&[ALT, SUPER]);
     yinz.send(&keys::ctrl('a'));
-    let grid = yinz.says("The change is live for this session only.");
+    let grid = yinz.says("Applied to this session, but not saved.");
     assert!(
         grid.contains("Failed to write configuration file"),
         "{grid}"
@@ -566,6 +576,50 @@ fn a_failed_save_says_so_and_keeps_the_earlier_saved_leader() {
     next.shows_leaders("Ctrl", "Super");
     next.close_editor();
     next.quit();
+}
+
+#[test]
+fn a_failed_save_says_that_the_change_is_live_in_an_80x24_terminal() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.drop_ins()).unwrap();
+    let mut yinz = home.start_at(SMALL, &spare_keys(""));
+    yinz.open_editor(F5);
+    // The narrow layout has no labels in front of the leaders.
+    yinz.wait("the leaders", |grid| grid.contains("> Alt"));
+    yinz.toggle_secondary(&[ALT, SUPER]);
+    let unwritable = Unwritable::new(home.drop_ins());
+    yinz.send(&keys::ctrl('a'));
+    yinz.says("Applied to this session, but not saved. Failed to write configuration file");
+    drop(unwritable);
+    assert_eq!(home.managed(), "");
+    yinz.quit();
+}
+
+#[test]
+fn a_long_leader_question_keeps_its_heading_in_an_80x24_terminal() {
+    let home = Home::new();
+    let mut yinz = home.start_at(
+        SMALL,
+        &spare_keys(r#"shared { unbind "Ctrl q" "Ctrl o" "Ctrl s" "Ctrl e" "Ctrl t"; }"#),
+    );
+    yinz.open_editor(F5);
+    yinz.shows("Needs confirming");
+    yinz.send(DOWN);
+    yinz.send(&keys::SPACE);
+    yinz.wait("the beginning of the question", |grid| {
+        grid.contains("Confirm primary leader: 1 of 1 ↓ more")
+            && grid.contains("1. Ctrl g")
+            && grid.contains("scroll/choose")
+    });
+    for _ in 0..5 {
+        yinz.send(DOWN);
+    }
+    yinz.shows("Confirm primary leader: 1 of 1 ↑ more");
+    yinz.send(&keys::ENTER);
+    yinz.wait("the answer", |grid| {
+        grid.contains(EDITOR) && !grid.contains("Needs confirming")
+    });
+    yinz.quit();
 }
 
 #[test]

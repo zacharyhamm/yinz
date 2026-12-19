@@ -27,6 +27,7 @@ use yinz_plugin_sdk::{
 
 const APPLIED: &str = "Configuration applied to current session.";
 const SAVED: &str = "Applied and saved to config.d/yinz-managed.kdl.";
+const NOT_SAVED: &str = "Applied to this session, but not saved.";
 const NOT_REMEMBERED: &str =
     "Which shortcuts belong to each leader was not remembered, so this editor may ask next time.";
 
@@ -397,8 +398,9 @@ impl Configuration {
             Ok(RebindOutcome::Saved) => SAVED.to_owned(),
             Ok(RebindOutcome::AppliedNotSaved { file_path, reason }) => {
                 let file_path = file_path.map(|path| path.display().to_string());
+                // A small pane cuts off the end, so the outcome comes before the long details.
                 let text = format!(
-                    "{} The change is live for this session only.",
+                    "{NOT_SAVED} {}",
                     write_failure(file_path.as_deref(), Some(&reason))
                 );
                 self.reported = Some((file_path, reason));

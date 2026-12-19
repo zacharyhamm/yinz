@@ -1195,8 +1195,8 @@ fn a_rebinding_is_described_by_its_own_reply() {
     let mut pane = Pane::edit(stock());
     pane.presses(&["Down", "Down", "SPACE"]);
     let edits = pane.apply("Ctrl a", failed());
-    let text = "Failed to write configuration file: /config.kdl read-only filesystem \
-                The change is live for this session only.";
+    let text = "Applied to this session, but not saved. \
+                Failed to write configuration file: /config.kdl read-only filesystem";
     pane.shows(text);
     // The server broadcasts the same failure. It is shown once, and any other one as usual.
     assert!(!pane.deliver(write_failure_event()));
@@ -1232,6 +1232,42 @@ fn a_rebinding_is_described_by_its_own_reply() {
         pane.press("Esc");
         pane.shows("Primary: Ctrl Secondary");
     }
+}
+
+/// The editor's default floating pane in an 80x24 terminal.
+const SMALL: (usize, usize) = (9, 38);
+
+#[test]
+fn a_failed_save_says_first_that_the_change_is_live_in_a_small_pane() {
+    let folder = "/home/christopher/.local/share/dotfiles/yinz/config.d";
+    let mut pane = Pane::edit(stock());
+    pane.presses(&["Down", "Down", "SPACE"]);
+    pane.apply(
+        "Ctrl a",
+        RebindOutcome::AppliedNotSaved {
+            file_path: Some(format!("{folder}/yinz-managed.kdl").into()),
+            reason: format!(
+                "Cannot use managed configuration lock {folder}/.yinz-managed.kdl.lock: \
+                 Permission denied (os error 13). \
+                 Restore a usable regular lock file at that path, then retry."
+            ),
+        },
+    );
+    // The message covers the editor.
+    let frame = pane.frame(SMALL.0, SMALL.1);
+    let shown = screen(&frame, SMALL.0, SMALL.1, true)
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        shown.starts_with(
+            "Applied to this session, but not saved. Failed to write configuration file: /home/"
+        ),
+        "{shown}"
+    );
+    // The rest does not fit, and says so.
+    assert!(shown.ends_with('…'), "{shown}");
 }
 
 #[test]
@@ -1879,6 +1915,108 @@ fn the_question_fits_every_size_and_scrolls_to_all_of_it() {
         let text = pane.text_at(rows, columns);
         assert!(text.contains("1. Ctrl g"), "{columns}x{rows}: {text}");
     }
+}
+
+#[test]
+fn a_long_question_keeps_its_context_in_a_small_pane() {
+    // Two leaders. Each leaves several shortcuts out.
+    let mut info = stock();
+    let other = keymap(
+        Preset::Default,
+        &[KeyModifier::Super],
+        &[KeyModifier::Alt, KeyModifier::Shift],
+    );
+    for (mode, bindings) in other.keybinds {
+        for (key, actions) in bindings {
+            if key.key_modifiers == modifiers(&[KeyModifier::Super]) {
+                bind(&mut info, mode, key, Some(actions));
+            }
+        }
+    }
+    for modifier in ["Ctrl", "Super"] {
+        for letter in ["p", "t", "n", "s", "o"] {
+            let chord = key(&format!("{modifier} {letter}"));
+            bind(
+                &mut info,
+                InputMode::Normal,
+                chord,
+                Some(vec![KeyAction::NoOp]),
+            );
+        }
+    }
+    let mut pane = Pane::edit(info);
+    pane.presses(&["Down", "SPACE"]);
+    let choices = pane
+        .test
+        .plugin()
+        .confirmation
+        .as_ref()
+        .unwrap()
+        .choices
+        .clone();
+    let names: Vec<_> = choices
+        .iter()
+        .map(|choice| choice.leader.as_ref().unwrap().to_string())
+        .collect();
+    assert_eq!(names.len(), 2);
+    let (rows, columns) = SMALL;
+    let first = pane.rows(rows, columns);
+    assert_eq!(first[0].trim_end(), "Confirm primary leader: 1 of 2 ↓ more");
+    assert_eq!(
+        first[1].trim_end(),
+        format!("Other choice: 2. {}", names[1])
+    );
+    assert_eq!(first[2].trim_end(), format!("1. {}", names[0]));
+    assert!(first[3].contains("Manages "), "{first:?}");
+    assert_eq!(first[8], "↑↓ scroll/choose · Enter confirm · Esc");
+
+    // Every later frame says which choice it shows, and where the rest is.
+    let mut seen = vec![];
+    for _ in 0..20 {
+        pane.press("Down");
+        let frame = pane.rows(rows, columns);
+        let selected = pane.test.plugin().confirmation.as_ref().unwrap().selected;
+        let heading = frame[0].trim_end().to_owned();
+        assert!(
+            heading.starts_with(&format!("Confirm primary leader: {} of 2 ", selected + 1)),
+            "{frame:?}"
+        );
+        assert!(
+            frame[1].contains(&format!("{}. {}", 2 - selected, names[1 - selected])),
+            "{frame:?}"
+        );
+        if seen.last() != Some(&heading) {
+            seen.push(heading);
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "Confirm primary leader: 1 of 2 ↑↓ more",
+            "Confirm primary leader: 2 of 2 ↑↓ more",
+            "Confirm primary leader: 2 of 2 ↑ more",
+        ]
+    );
+
+    // With room for everything there is nothing to announce.
+    pane.shows("Confirm the primary leader 2 keys could be the primary leader: ");
+    pane.hides(" more");
+    pane.hides("Other choice");
+
+    // A single choice is also marked when it goes on below.
+    let mut info = customized();
+    for letter in ["o", "s", "e", "t"] {
+        for (mode, _) in info.keybinds.clone() {
+            bind(&mut info, mode, key(&format!("Ctrl {letter}")), None);
+        }
+    }
+    let mut pane = Pane::edit(info);
+    pane.presses(&["Down", "SPACE"]);
+    let text = pane.text_at(rows, columns);
+    assert!(
+        text.starts_with("Confirm primary leader: 1 of 1 ↓ more 1. Ctrl g Manages "),
+        "{text}"
+    );
 }
 
 #[test]

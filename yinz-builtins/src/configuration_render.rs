@@ -6,7 +6,7 @@ use crate::{
     configuration_presets::Preset,
     configuration_rebind::{ModifierField, Modifiers, SUGGESTED_UNLOCK_KEYS},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 use yinz_plugin_sdk::{
     types::data::{KeyModifier, KeyWithModifier, ModeInfo},
     ui::{
@@ -105,7 +105,12 @@ impl Canvas {
             } else {
                 // Cover the rows from the bottom. A message matters more than the help.
                 let mut lines = wrap(&message, self.columns.max(1));
-                lines.truncate(self.rows);
+                if lines.len() > self.rows {
+                    lines.truncate(self.rows);
+                    if let Some(line) = lines.last_mut() {
+                        *line = format!("{}…", take_columns(line, self.columns.saturating_sub(1)));
+                    }
+                }
                 let row = self.rows - lines.len();
                 (lines, 0, row)
             }
@@ -563,7 +568,7 @@ pub(crate) fn presets(
 #[derive(Default)]
 struct Page {
     lines: Vec<Text>,
-    block: std::ops::Range<usize>,
+    block: Range<usize>,
 }
 
 /// How far a block that is taller than the page can be scrolled.
@@ -588,10 +593,8 @@ impl Page {
         }
     }
 
-    /// Draw above the last row. `offset` scrolls within a block that does not fit.
-    fn draw(&self, canvas: &mut Canvas, offset: usize, columns: usize) -> Paging {
-        let budget = canvas.rows - usize::from(canvas.rows > 1);
-        let x = (canvas.columns - columns) / 2;
+    /// The lines to show in `budget` rows. `offset` scrolls within a block that does not fit.
+    fn window(&self, budget: usize, offset: usize) -> (Range<usize>, Paging) {
         // Scroll just enough to show the block, or its beginning.
         let top = if self.lines.len() <= budget {
             0
@@ -599,16 +602,62 @@ impl Page {
             self.block.start.min(self.block.end.saturating_sub(budget))
         };
         let max = self.block.end.saturating_sub(top + budget);
-        let shown = self.lines.iter().skip(top + offset.min(max)).take(budget);
-        let y = budget.saturating_sub(shown.len()) / 2;
-        for (row, line) in shown.enumerate() {
-            canvas.text(line.clone(), x, y + row);
-        }
-        Paging {
+        let start = top + offset.min(max);
+        let paging = Paging {
             max,
             step: budget.saturating_sub(1).max(1),
-        }
+        };
+        (start..(start + budget).min(self.lines.len()), paging)
     }
+
+    /// Draw above the last row.
+    fn draw(&self, canvas: &mut Canvas, offset: usize, columns: usize) -> Paging {
+        let budget = page_rows(canvas);
+        let x = (canvas.columns - columns) / 2;
+        let (shown, paging) = self.window(budget, offset);
+        let y = (budget - shown.len()) / 2;
+        for (row, line) in self.lines[shown].iter().enumerate() {
+            canvas.text(line.clone(), x, y + row);
+        }
+        paging
+    }
+
+    /// Draw from the top, below lines that stay in place. `heading` is told what is hidden.
+    fn draw_below(
+        &self,
+        canvas: &mut Canvas,
+        heading: impl FnOnce(Hidden) -> Text,
+        pinned: Vec<Text>,
+        offset: usize,
+        columns: usize,
+    ) -> Paging {
+        let x = (canvas.columns - columns) / 2;
+        let budget = page_rows(canvas).saturating_sub(1 + pinned.len());
+        let (shown, paging) = self.window(budget, offset);
+        let hidden = Hidden {
+            above: shown.start > 0,
+            below: shown.end < self.lines.len(),
+        };
+        let lines = std::iter::once(heading(hidden))
+            .chain(pinned)
+            .chain(self.lines[shown].iter().cloned());
+        for (row, line) in lines.enumerate() {
+            canvas.text(line, x, row);
+        }
+        paging
+    }
+}
+
+/// The rows of a page. The last row is for a help line, unless it is the only one.
+fn page_rows(canvas: &Canvas) -> usize {
+    canvas.rows - usize::from(canvas.rows > 1)
+}
+
+/// Whether a page has lines that are out of view.
+#[derive(Clone, Copy)]
+struct Hidden {
+    above: bool,
+    below: bool,
 }
 
 /// One line at the bottom: a message if there is one, else the longest help that fits.
@@ -814,14 +863,11 @@ pub(crate) fn confirmation(
         .collect();
     page.wrapped(&found(view.name, &leaders), form, |line| line);
     page.gap(gaps);
+    let introduction = page.lines.len();
     for (index, choice) in view.choices.iter().enumerate() {
-        let title = choice
-            .leader
-            .as_ref()
-            .map_or_else(|| format!("No {}", view.name), ToString::to_string);
         let start = page.lines.len();
         let selected = index == view.selected;
-        page.wrapped(&format!("{}. {title}", index + 1), form, |line| {
+        page.wrapped(&choice_title(index, choice, view.name), form, |line| {
             let line = line.color_all(1);
             if selected {
                 line.selected()
@@ -834,17 +880,97 @@ pub(crate) fn confirmation(
             page.block = start..page.lines.len();
         }
     }
-    let paging = page.draw(&mut canvas, view.offset, form);
-    bottom_line(
-        &mut canvas,
+    let budget = page_rows(&canvas);
+    // A page that does not fit scrolls below a short heading. A choice needs two rows itself.
+    let paging = if page.lines.len() > budget && budget >= 3 && !view.choices.is_empty() {
+        page.lines.drain(..introduction);
+        page.block = page.block.start - introduction..page.block.end - introduction;
+        let others = other_choices(view, form);
+        let others = if others.len() + 4 <= budget {
+            others
+        } else {
+            vec![]
+        };
+        page.draw_below(
+            &mut canvas,
+            |hidden| short_heading(view, hidden, form),
+            others,
+            view.offset,
+            form,
+        )
+    } else {
+        page.draw(&mut canvas, view.offset, form)
+    };
+    let help: &[&str] = if paging.max > 0 {
+        &[
+            "↑↓ scroll, then choose · Enter confirm, nothing is applied yet · Esc back",
+            "↑↓ scroll/choose · Enter confirm · Esc",
+            "↑↓ · Enter · Esc",
+        ]
+    } else {
         &[
             "↑↓ choose · Enter confirm, nothing is applied yet · Esc back",
             "↑↓ choose · Enter confirm · Esc back",
             "↑↓ · Enter · Esc",
-        ],
-        view.message,
-    );
+        ]
+    };
+    bottom_line(&mut canvas, help, view.message);
     (canvas.out, paging)
+}
+
+fn choice_title(index: usize, choice: &Choice, name: &str) -> String {
+    let title = choice
+        .leader
+        .as_ref()
+        .map_or_else(|| format!("No {name}"), ToString::to_string);
+    format!("{}. {title}", index + 1)
+}
+
+/// What is asked, which choice is selected and where the page goes on, in one line.
+fn short_heading(view: &Confirmation<'_>, hidden: Hidden, columns: usize) -> Text {
+    let name = view.name;
+    let position = format!("{} of {}", view.selected + 1, view.choices.len());
+    let (arrow, more) = match (hidden.above, hidden.below) {
+        (false, false) => ("", ""),
+        (false, true) => (" ↓", " more"),
+        (true, false) => (" ↑", " more"),
+        (true, true) => (" ↑↓", " more"),
+    };
+    let mut capitalized = name.to_owned();
+    if let Some(first) = capitalized.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    let lines = [
+        format!("Confirm {name}: {position}{arrow}{more}"),
+        format!("{capitalized}: {position}{arrow}{more}"),
+        format!("{capitalized}: {position}{arrow}"),
+        format!("{position}{arrow}"),
+    ];
+    let line = lines.iter().find(|line| width(line) <= columns);
+    Text::new(line.unwrap_or(&lines[3])).color_all(2)
+}
+
+/// The choices that are not selected, which can be out of view.
+fn other_choices(view: &Confirmation<'_>, columns: usize) -> Vec<Text> {
+    let others: Vec<_> = view
+        .choices
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != view.selected)
+        .map(|(index, choice)| choice_title(index, choice, view.name))
+        .collect();
+    if others.is_empty() {
+        return vec![];
+    }
+    let label = if others.len() == 1 {
+        "Other choice"
+    } else {
+        "Other choices"
+    };
+    wrap(&format!("{label}: {}", others.join(", ")), columns)
+        .into_iter()
+        .map(Text::new)
+        .collect()
 }
 
 /// A project is being created. Skipping does not stop it, so the status comes before the hint.
