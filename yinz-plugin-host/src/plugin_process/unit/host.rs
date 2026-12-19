@@ -1366,7 +1366,7 @@ fn save_session_is_true_only_after_the_checkpoint_is_confirmed() {
     plugin.env_mut().senders.to_screen = Some(SenderWithContext::new(to_screen));
     let handler = std::thread::spawn(move || {
         let mut unanswered = None;
-        for step in 0..4 {
+        for step in 0..5 {
             let (yinz_bus::screen::ScreenInstruction::SaveSession(_, Some(mut completion)), _) =
                 screen.recv().unwrap()
             else {
@@ -1381,6 +1381,11 @@ fn save_session_is_true_only_after_the_checkpoint_is_confirmed() {
                 ),
                 // Dropped before reaching the disk writer.
                 2 => {},
+                // Published by a slow disk, after the general action timeout of one second.
+                3 => {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    completion.confirm();
+                },
                 // Never answered within the deadline.
                 _ => unanswered = Some(completion),
             }
@@ -1392,6 +1397,7 @@ fn save_session_is_true_only_after_the_checkpoint_is_confirmed() {
     assert!(error_outcome(&storage).contains("No space left on device"));
     let dropped = next_command_outcome(&mut plugin);
     assert!(error_outcome(&dropped).contains("Session was not saved"));
+    assert_eq!(next_command_outcome(&mut plugin), json!(true));
     let unconfirmed = next_command_outcome(&mut plugin);
     assert!(error_outcome(&unconfirmed).contains("not confirmed in time"));
     drop(handler.join().unwrap());

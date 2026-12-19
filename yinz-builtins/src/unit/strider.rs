@@ -506,8 +506,7 @@ fn searches_by_name_and_edits_unicode() {
     browser.key("Backspace", []);
     browser.shows("FIND: 日_");
     assert_eq!(browser.names(), ["日本語.txt"]);
-    // Ctrl+C clears the search without asking for a redraw.
-    assert!(!browser.deliver(Event::Key("Ctrl c".parse().unwrap()), []));
+    browser.key("Ctrl c", []);
     browser.shows("FIND: _");
     assert!(!browser.deliver(Event::Key("Ctrl c".parse().unwrap()), [change("/")]));
 
@@ -525,6 +524,24 @@ fn searches_by_name_and_edits_unicode() {
     browser.shows("Open in editor");
     // The folder of an opened file is one step back.
     browser.key("Left", [change("/work")]);
+}
+
+#[test]
+fn the_pointer_works_after_ctrl_c_clears_a_search() {
+    for mut browser in [Browser::listed(), Browser::picked(json!({"kind": "file"}))] {
+        browser.type_text("alpha");
+        assert_eq!(browser.names(), ["alpha.rs"]);
+        // The pointer selects drawn rows, so it works again only once the full list is drawn.
+        browser.key("Ctrl c", []);
+        browser.shows("FIND: _");
+        let names = browser.names();
+        assert_eq!(names[..2], ["docs/", "alpha.rs"]);
+        browser.event(hover(5), []);
+        assert_eq!(browser.selected().as_deref(), Some("alpha.rs"));
+        browser.event(click(4), []);
+        assert_eq!(browser.selected().as_deref(), Some("docs/"));
+        browser.event(click(4), [change("/work/docs")]);
+    }
 }
 
 #[test]

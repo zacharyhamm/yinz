@@ -15,7 +15,7 @@ use yinz_bus::ServerInstruction;
 use yinz_ipc::consts::ipc_connect;
 use yinz_ipc::ipc::{ClientToServerMsg, IpcSenderWithContext};
 use yinz_plugin_protocol::TypedReply;
-use yinz_routing::wait_for_action_completion;
+use yinz_routing::{wait_for_action_completion, wait_for_session_save, PLUGIN_SAVE_TIMEOUT};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{LayoutInfo, OrphanedPane, SessionConnection, WarpPlacement};
 use yinz_types::input::actions::Action;
@@ -513,10 +513,10 @@ pub(super) fn save_session(env: &mut PluginEnv) -> Result<TypedReply> {
     ));
 
     send_result.map_err(|e| anyhow!("Failed to send save request: {e}"))?;
-    let result = yinz_routing::wait_for_session_save(
+    let result = wait_for_session_save(
         completion_rx,
         "save_session",
-        yinz_routing::PLUGIN_SAVE_TIMEOUT,
+        PLUGIN_SAVE_TIMEOUT,
         &env.senders.session_checkpoint,
     );
     if let Some(error) = result.error_message {

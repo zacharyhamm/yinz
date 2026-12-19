@@ -6,4 +6,6 @@
     (test-wait-for-text "Configure new session") (assert (string-contains? (s-screen) "preserved-name")) (assert (string-contains? (s-screen) "Layout (type to search)"))
     (s-key "Esc") (test-wait-for "original form restored" (lambda () (and (string-contains? (s-screen) "preserved-name") (not (string-contains? (s-screen) "Directory:")))))
     (s-key "Ctrl Alt p") (test-wait-for "palette closed" (lambda () (not (string-contains? (s-screen) "Name (optional):"))))
-    (s-key "Ctrl Alt p") (s-text "Save current session") (test-wait-for-text "› Save current session") (s-key "Enter") (test-wait-for-text "Session saved")))
+    (s-key "Ctrl Alt p") (s-text "Save current session") (test-wait-for-text "› Save current session") (s-key "Enter")
+    ; The host waits up to 10 seconds for the checkpoint to reach the disk.
+    (test-wait-for-text "Session saved" 15000)))

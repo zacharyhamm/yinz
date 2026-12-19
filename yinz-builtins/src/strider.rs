@@ -422,12 +422,12 @@ impl Strider {
                 self.complete(Ok(Some(self.current.clone())), host);
                 true
             },
+            BareKey::Char('c') if self.searching() => {
+                self.clear_search();
+                true
+            },
             BareKey::Char('c') => {
-                if self.searching() {
-                    self.clear_search();
-                } else {
-                    self.parent_folder(host);
-                }
+                self.parent_folder(host);
                 false
             },
             BareKey::Char('e') => {

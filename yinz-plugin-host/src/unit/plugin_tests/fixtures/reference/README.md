@@ -124,7 +124,7 @@ of an absent run; the provider agent of live panes; and the ignored requests fro
 other difference, or another count, fails. The fixture files are not edited.
 
 The strider recordings also replay against the Rust plugin that replaced its Scheme port. They
-compare commands, update decisions and cells, with four differences:
+compare commands, update decisions and cells, with five differences:
 
 - The plugin rejects clicks on the header, as the Scheme port did. The original opened the first
   entry instead.
@@ -137,6 +137,8 @@ compare commands, update decisions and cells, with four differences:
 - The original matched the pointer against a window two rows taller than the visible list. The
   plugin selects the row under the pointer, so the two renders after the recorded hover and click
   compare their three list rows with explicit expected rows.
+- The original did not redraw when Ctrl+C cleared a search. The pointer can only select rows that
+  are on screen, so the plugin redraws to show the full list again. The replay expects that redraw.
 
 The fixture files are not edited.
 

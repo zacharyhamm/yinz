@@ -87,11 +87,7 @@ fn wait_for_completion(
         // anyone debugging a warp is looking for.
         Ok(Err(_)) => unconfirmed(),
         Err(_) => {
-            log::error!(
-                "Action {} did not complete within {:?} timeout",
-                action_name,
-                timeout
-            );
+            log::error!("Action {action_name} did not complete within {timeout:?} timeout");
             unconfirmed()
         },
     }

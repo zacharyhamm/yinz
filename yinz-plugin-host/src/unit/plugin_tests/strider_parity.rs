@@ -105,6 +105,16 @@ impl Replay {
         self.event(Event::Key(key.parse().unwrap()))
     }
 
+    /// Clear a search with Ctrl+C. The original kept the old results on screen, where the pointer
+    /// would no longer match them, so only the plugin redraws.
+    fn clear_search(&mut self) {
+        let event = Event::Key("Ctrl c".parse().unwrap());
+        assert!(!self.recording.update(&event));
+        assert!(self.expect_recorded_commands().is_empty());
+        assert!(self.plugin.update(CLIENT, event).unwrap().render_requested);
+        self.plugin.verify().unwrap();
+    }
+
     fn pipe(&mut self, message: PipeMessage) {
         let redraw = self.recording.pipe(&message);
         self.expect_recorded_commands();
@@ -248,7 +258,7 @@ fn strider_rust_plugin_matches_recorded_hidden_files_live_search_and_scrolling()
     replay.render(20, 80);
     replay.key("Backspace");
     replay.render(20, 80);
-    replay.key("Ctrl c");
+    replay.clear_search();
     replay.key("Ctrl c");
     replay.key("/");
     replay.unrecorded_folder_change("/work");
