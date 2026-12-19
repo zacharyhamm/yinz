@@ -337,16 +337,16 @@ fn remote_server_env(
     configured: &yinz_types::envs::EnvironmentVariables,
     inherited_term: Option<std::ffi::OsString>,
 ) -> yinz_types::envs::EnvironmentVariables {
-    let mut env = configured.inner().clone();
-    let term = env
-        .get("TERM")
-        .map(std::ffi::OsString::from)
-        .or(inherited_term);
     // SSH without a PTY may omit TERM; set the fallback on the server child only.
-    if term.is_none_or(|term| term.is_empty()) {
-        env.insert("TERM".into(), "xterm-256color".into());
+    let missing = match configured.inner().get("TERM") {
+        Some(term) => term.is_empty(),
+        None => inherited_term.is_none_or(|term| term.is_empty() || term == "dumb"),
+    };
+    if missing {
+        yinz_runtime::pane_term::with_pane_term(configured)
+    } else {
+        configured.clone()
     }
-    yinz_types::envs::EnvironmentVariables::from_data(env)
 }
 
 fn cleanup_forward() {

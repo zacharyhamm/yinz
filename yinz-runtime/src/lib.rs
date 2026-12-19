@@ -16,6 +16,7 @@ pub mod logging;
 pub mod own_binary;
 #[cfg(unix)]
 pub mod owned_dir;
+pub mod pane_term;
 pub mod paths;
 pub mod session_checkpoint;
 pub mod session_recovery;

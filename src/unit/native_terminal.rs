@@ -580,6 +580,77 @@ fn native_headless_session_options_override_layout_shell() {
 }
 
 #[test]
+fn native_sessions_describe_their_terminal_to_panes() {
+    let fixture = NativeFixture::new();
+    let root = fixture.fixture.path();
+    // Only the entry's presence matters, and it makes the choice independent of this machine.
+    let terminfo = root.join("home/.terminfo/x");
+    fs::create_dir_all(&terminfo).unwrap();
+    fs::write(terminfo.join("xterm-kitty"), b"").unwrap();
+    fs::write(
+        &fixture.layout,
+        r#"layout { pane command="/bin/sh" { args "-c" "printf \"pane-term=%s/%s.\" \"$TERM\" \"$COLORTERM\"; exec cat"; }; }"#,
+    )
+    .unwrap();
+    // The unnamed session comes first: with another one running, the window would attach to it.
+    for (index, (name, inherited, configured, expected)) in [
+        (None, None, None, "pane-term=xterm-kitty/truecolor."),
+        (
+            Some("unset"),
+            None,
+            None,
+            "pane-term=xterm-kitty/truecolor.",
+        ),
+        (
+            Some("inherited"),
+            Some("vt100"),
+            None,
+            "pane-term=xterm-kitty/truecolor.",
+        ),
+        (
+            Some("configured"),
+            None,
+            Some("screen"),
+            "pane-term=screen/truecolor.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(term) = configured {
+            let config = native_config(NATIVE_PADDING);
+            fs::write(
+                &fixture.config,
+                format!("{config}\nenv {{ TERM {term:?}; }}\n"),
+            )
+            .unwrap();
+        }
+        let path = root.join(format!("term-{index}.frames"));
+        let mut command = fixture.command();
+        command.env_remove("TERM").env_remove("COLORTERM");
+        if let Some(term) = inherited {
+            command.env("TERM", term);
+        }
+        command.arg("--layout").arg(&fixture.layout).arg("terminal");
+        if let Some(name) = name {
+            command.args([name, "--create"]);
+        }
+        command.args(["--headless", "--record"]).arg(&path);
+        let mut child = GuardedChild::spawn(command.stderr(Stdio::inherit()));
+        let mut recording = Recording::default();
+        while_running(
+            child.child(),
+            &format!("{name:?}: {expected}"),
+            yinz_test_support::default_timeout(),
+            || {
+                recording.read(&path);
+                recording.grid_and_marker(expected)
+            },
+        );
+    }
+}
+
+#[test]
 fn native_scroll_reconstructs_from_shifts() {
     const MARKER: &str = "native-scroll-marker";
     let fixture = NativeFixture::new();
