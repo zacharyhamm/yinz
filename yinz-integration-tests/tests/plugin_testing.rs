@@ -571,6 +571,8 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
             "project overflow clicks account for the host prefix",
             "group and tab plus buttons have separate actions and hover state",
             "group plus hit range follows width status and arrow font changes",
+            "tab bar flows its parts around a top row cutout",
+            "a top row cutout applies to the group row, not the tabs under it",
         ]
     );
 }
