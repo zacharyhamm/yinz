@@ -435,9 +435,8 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
         );
         if builtin.destination == yinz_runtime::builtins::Destination::Sdk {
             let driver = installed.join(format!("{name}.integration.test.scm"));
-            if name == "web" {
-                // The disposable plugin-test session has no web listener, so this app has no
-                // publication target there and its load fails. The whole-app web suite covers it.
+            if yinz_runtime::builtins::WITHOUT_INSTALLED_TESTS.contains(&name) {
+                assert_eq!(name, "web", "check the files {name} installs here");
                 for retired in ["web.scm", "web.test.scm"] {
                     assert!(!installed.join(retired).exists(), "installed {retired}");
                 }

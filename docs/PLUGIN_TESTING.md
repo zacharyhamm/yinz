@@ -499,8 +499,9 @@ cargo x test -- -p yinz-plugin-host --no-tests fail -E 'test(/web_routes/)'
 `web` has no installed driver. A driver runs in a disposable plugin-test session,
 but the app does its work only in the session that serves `web { enabled true }`,
 in answer to authenticated HTTP requests that a driver cannot send. So
-`yinz plugins test web` has nothing to run. The integration tests below drive the
-installed app through the real listener instead.
+`yinz plugins test web` reports that `yinz:web` has no installed tests and exits
+with an error. The integration tests below drive the installed app through the
+real listener instead.
 
 Custom web plugins use the public Steel app, `yinz-web-agent-app`. Its suite,
 `web-app.test.scm`, loads `testing-fixtures/web-app.scm`, which only calls that
@@ -613,13 +614,13 @@ launch ownership across resizes and retargets, fit and header clearance at
 split and desktop widths (armed, Fork strip, banners, the inspector drawer and
 enlarged text), contrast and roving keyboard focus. At 1024px the collapsed
 header budget adds one toolbar row.
-The 14 `launch rejection:` scenarios cover a launch that Yinz says started no
+The 15 `launch rejection:` scenarios cover a launch that Yinz says started no
 agent, at 320px and 1280px: Start corrected and retried with a new submission ID,
 **Check launch** after a lost reply and a reload, uncertain failures and failed
 storage removal that keep **Check launch**, saved Dupe, Fork and Start launches
-rejected from another form, a first phone Dupe answered with `409` and `400`,
-toolbar launches, toolbar launches answered after opening another agent, and a
-reply that arrives after crossing 1100px. Each counts the launch, Dupe and Fork
+rejected from another form, Start answered after leaving its form, a first phone
+Dupe answered with `409` and `400`, toolbar launches, toolbar launches answered
+after opening another agent, and a reply that arrives after crossing 1100px. Each counts the launch, Dupe and Fork
 requests after the rejection and expects none until the next press.
 The `right inspector` scenarios cover the Right Inspector at 720px and wider:
 Info at 1280px and 1440px for previews and explicit routes (usage card with

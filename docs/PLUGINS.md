@@ -331,7 +331,7 @@ To check a Steel builtin's source, pass its installed Scheme path with `--file`.
 SDK builtins have no Scheme source for `edit`, `write`, `format`, or unit tests.
 Use `plugins test TAG --kind integration` or `--kind all` to run the
 [installed Scheme driver](PLUGIN_TESTING.md#installed-builtin-coverage) against
-the Rust plugin. `web` has no driver, so `plugins test web` has nothing to run. Use `--file ./TAG.scm` for a managed Scheme namesake.
+the Rust plugin. `web` has no driver: `plugins test web` says that it has no installed tests. Use `--file ./TAG.scm` for a managed Scheme namesake.
 
 ### Check a manifest
 

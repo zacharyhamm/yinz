@@ -534,12 +534,20 @@ plugin configuration or secrets.
   1100 CSS pixels and wider. **Cancel** keeps it available. If Yinz confirms
   the destination group closed, **Start in active group** opens a fresh
   submission for the serving session’s active group. If Yinz reports that no
-  agent was started, for example because the branch name is taken, the form
-  stays open with your choices and the error. Correct them and choose
-  **Start agent** to send a new submission. This also works after a lost
+  agent was started, for example because Git cannot create the branch
+  `main/topic` while `main` exists, the form stays open with your choices and the
+  error. Correct them and choose **Start agent** to send a new submission. A branch
+  name that is already taken is not an error: Yinz adds a number, such as
+  `topic-2`. If you left the form before the answer, a message says “Start agent
+  did not start.” with the reason, and the next Start form in that page opens with
+  your choices. Reloading the page discards them. If the failed attempt left a
+  worktree or branch behind, for example because a Git checkout hook failed, the
+  error names it. Yinz does not delete it: choose a kept worktree under
+  **Worktree** to start the agent there. Correcting the form also works after a lost
   response: **Check launch** then says “No agent was started: preparing the
   checkout failed. Check the branch and worktree, then start again.” and
-  restores the form. The original Git error is shown only in the first response.
+  restores the form. If that attempt's worktree or branch still exists, the message
+  names it. The original Git error is shown only in the first response.
   Other failures keep **Check launch**, because an agent may be running. At 1100 CSS pixels and
   wider, an open Start panel stays open while you browse agents and groups, and
   launches into the group the list shows when you submit it.
@@ -1025,7 +1033,7 @@ are recorded in the implementation evidence, not here.
 | Plugin sections | `cargo x integration-test -E 'test(web_sections_)' -j 16` | Listener, auth, plugin host and the `testing-fixtures/web-sections.scm` wrapper: sections bootstrap, nested `/static/plugins/` assets, authenticated section route, unchanged CSP | Fake PTY |
 | Production HTTP | `cargo x integration-test -E 'test(web_builtin_production_http)' -j 16` | Listener, password and bearer auth, plugin host, the default builtin from this checkout in its own process, real terminals | Scripted shell |
 | Clean and stale installations | `cargo x integration-test -E 'test(/web_builtin_(clean_install_without_scheme\|ignores_stale_scheme)/)' -j 16` | Default app without Scheme files, and beside a stale `web.scm` | Scripted shell |
-| Rejected checkout and detached client | `cargo x integration-test -E 'test(/web_builtin_(rejected_checkout\|answers_a_launch)/)' -j 16` | Launches through Git in a real server: `launch_rejected`, its replay, one corrected agent, and a reply after the only terminal detaches | Scripted provider executables |
+| Rejected checkout and detached client | `cargo x integration-test -E 'test(/web_builtin_(rejected_checkout\|answers_a_launch)/)' -j 16` | Launches through Git in a real server: `launch_rejected`, its replay, one corrected agent, a worktree kept after a failed hook, and a reply after the only terminal detaches | Scripted provider executables |
 | Startup recovery | `cargo x integration-test -E 'test(web_startup_)' -j 16` | Production listener/pulse/host/publication, GET/login/HEAD recovery, finite budget, real 60-second unpublished deadline, native auth/subscriptions | Disposable fault in a custom app or in the builtin's static tree; fake PTY for the custom app |
 | Live update and rollback | `cargo x test -p yinz -E 'test(web_startup_live_update_)' -j 4` | Real source/destination binaries, headless inventory, paused restoration, pages/assets and existing browser identity | Disposable local installation |
 | Custom app compatibility | `cargo x integration-test -- -E 'test(enabled_health_starting_rename_clear_and_terminal_usable) \| test(missing_invalid_password_then_write_binds_and_config_waits_for_next_start) \| test(web_transport_authenticated_steel_and_native_frozen_site) \| test(web_sdk_authenticated_routes_pages_assets_and_failures)' -j 16` | Existing auth, permission, publication, reload/stop and startup-only configuration callers | Disposable sessions; fake PTY |

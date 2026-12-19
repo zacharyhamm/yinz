@@ -9,7 +9,7 @@ import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, us
 import { groupAgents, visibleListCardControl, visibleListPosition, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
 import { Inspector } from './views/inspector.js';
-import { StartSheet, useSubmitLock } from './views/manage.js';
+import { StartSheet, takeLeftStart, useSubmitLock } from './views/manage.js';
 import { SectionPage, visibleSectionPosition } from './views/section.js';
 import { useNotifications } from './views/notifications.js';
 import { useSiriOperation } from './views/siri.js';
@@ -386,7 +386,7 @@ function AgentPages({ route, env }) {
       focusStartTask();
       return;
     }
-    setLauncher({ id: ++startSeq.current, entry, activeGroup: false, groupKey: livePageKey });
+    setLauncher({ id: ++startSeq.current, entry, activeGroup: false, groupKey: livePageKey, attempted: takeLeftStart(env) });
     if (desktop) {
       setInspectorOpen(true);
       setStartClaim((n) => n + 1);

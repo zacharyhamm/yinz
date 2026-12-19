@@ -6626,14 +6626,22 @@ async function workbenchSiriShortViewport(open) {
   fx.rows = [row(fx, AGENT_ID, 'busy'), ...Array.from({ length: 15 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle'))];
   await openList(page);
   await textUntil(page, '#timeline', 'Message 45', 'implicit timeline');
-  const before = await page.evaluate(() => {
-    const list = document.querySelector('.list-page');
-    const timeline = document.getElementById('timeline');
-    list.scrollTop = 160;
-    timeline.scrollTop = 40;
-    return { list: list.scrollTop, timeline: timeline.scrollTop };
+  // The timeline opens at its newest message and keeps that position through layout
+  // changes it has not measured yet, so a scroll made while the page still lays out is
+  // undone. Scroll once the page is idle, until both panes keep their positions.
+  await idle(page);
+  let before = null;
+  await until('short viewport panes keep their scroll positions', async () => {
+    await page.evaluate(() => {
+      document.querySelector('.list-page').scrollTop = 160;
+      document.getElementById('timeline').scrollTop = 40;
+    });
+    await nextFrame(page);
+    before = await page.evaluate(() => ({
+      list: document.querySelector('.list-page').scrollTop, timeline: document.getElementById('timeline').scrollTop,
+    }));
+    return before.list === 160 && before.timeline === 40;
   });
-  check(before.list === 160 && before.timeline === 40, 'short viewport fixture needs scrollable panes');
   await page.locator('#workbench-siri').focus();
   await page.keyboard.press('Enter');
   const install = page.locator('#workbench-siri-panel').getByRole('link', { name: 'Install Talk to Yinz' });
@@ -10255,6 +10263,69 @@ async function rejectedStart(open, width) {
   if (width >= 1100) await noModalSeen(page, 'rejected Start');
 }
 
+// The rejection arrives after the user left the page whose form asked for it. The
+// toast names the action, and the next Start form offers the attempted fields once.
+// A failure that may have started an agent offers only Check launch.
+async function rejectedStartAfterLeaving(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 800 } });
+  agentElsewhere(fx);
+  await useSlowPolling(page);
+  await openList(page);
+  const form = page.locator('#sheet-start');
+  const reopen = async () => {
+    await page.click('#start-agent');
+    await form.waitFor();
+    await formIdle(page, '#sheet-start', 'reopened Start');
+  };
+  const leaveDuring = async (button, reply) => {
+    fx.fail.set('/api/agent/launch', { mode: 'hold', times: 1 });
+    await form.getByRole('button', { name: button, exact: true }).click();
+    await until('the launch in flight', () => fx.held.length === 1);
+    await page.evaluate((hash) => { window.location.hash = hash; }, detailHash());
+    await until('the Start form is gone', async () => !await exists(page, '#sheet-start'));
+    await fx.held.shift().fulfill(reply);
+  };
+  const rejection = { status: 409, json: { error: { code: 'launch_rejected', message: LAUNCH_REJECTED } } };
+  const back = async () => {
+    await page.goBack();
+    await page.locator('#start-agent').waitFor();
+  };
+
+  // Unconfirmed: nothing but the saved launch, whose fields are not editable.
+  await page.click('#start-agent');
+  await fillNewBranch(form);
+  await leaveDuring('Start agent', { status: 502, json: { error: { code: 'launch_failed', message: 'The reserved tab closed.' } } });
+  await idle(page);
+  await back();
+  await reopen();
+  const checkLaunch = form.getByRole('button', { name: 'Check launch' });
+  check(await checkLaunch.isVisible() && await form.getByLabel('Provider').count() === 0 && launchPosts(fx) === 1,
+    'an unconfirmed launch offered its fields again');
+  const saved = JSON.parse(await savedPendingLaunch(page)).body;
+
+  // Its recheck is rejected, also after leaving.
+  await leaveDuring('Check launch', rejection);
+  await textUntil(page, '#toast', `Start agent did not start. ${LAUNCH_REJECTED}`, 'rejection after leaving the Start form');
+  check(await savedPendingLaunch(page) === null, 'the departed Start stayed saved');
+  await back();
+  await reopen();
+  await attemptedFields(form, 'reopened Start');
+  check(launchPosts(fx) === 2, 'reopening Start sent a launch');
+
+  // The fields are offered once; a later form starts empty, as after Cancel.
+  await form.getByRole('button', { name: 'Cancel' }).click();
+  await reopen();
+  check(await form.getByLabel('Provider').inputValue() === '' && await form.getByLabel('Project').inputValue() === '', 'a later Start form kept old fields');
+  await fillNewBranch(form);
+  await leaveDuring('Start agent', rejection);
+  await textUntil(page, '#toast', 'Start agent did not start.', 'second rejection after leaving');
+  await back();
+  await reopen();
+  await attemptedFields(form, 'reopened Start again');
+  await correctedLaunch(page, fx, form, fx.bodies('/api/agent/launch').map((body) => body.submission_id), 'reopened Start');
+  check(fx.bodies('/api/agent/launch')[1].submission_id === saved.submission_id, 'Check launch changed the submission');
+}
+
 async function recheckedStart(open, width) {
   const { page, fx } = await open({ viewport: { width, height: 800 } });
   const container = launchHost(width);
@@ -11211,6 +11282,7 @@ async function main() {
   for (const status of [409, 400]) {
     await scenario(`launch rejection: first phone Dupe with ${status}`, (open) => rejectedPhoneDupe(open, status));
   }
+  await scenario('launch rejection: Start answered after leaving its form', rejectedStartAfterLeaving);
   await scenario('launch rejection: saved Dupe and Fork from another form', rejectedSavedElsewhere);
   await scenario('launch rejection: reply after crossing 1100px', rejectionAcrossRemount);
   await scenario('launch rejection: toolbar Dupe and Fork', rejectedToolbarLaunch);

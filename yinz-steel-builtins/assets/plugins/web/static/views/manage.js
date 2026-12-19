@@ -163,6 +163,20 @@ function dropSubmission(env, submission) {
   return env.session.remove(pendingLaunchKey).ok;
 }
 
+// The fields of a Start launch whose rejection arrived after its form was gone.
+// They live in this page only: the saved launch they came from is already dropped.
+let leftStart = null;
+
+/** The attempted fields for the next Start form, once. A saved launch is checked first. */
+export function takeLeftStart(env) {
+  if (savedLaunch(env.session)) return undefined;
+  const body = leftStart;
+  leftStart = null;
+  return body ?? undefined;
+}
+
+const ACTION_NAMES = { launch: 'Start agent', dupe: 'Dupe', fork: 'Fork' };
+
 const storageMessage = 'Allow session storage so this launch can be recovered.';
 
 // A reply names the launched pane, or it is reported as malformed.
@@ -214,7 +228,9 @@ function attemptedCheckout({ checkout }) {
  * shows its error on the editable form. DetailView keeps it (`rejection`,
  * `onRejection`, which returns whether its task is still open), because
  * crossing 1100 px remounts this component there; AgentPages lets it live here.
- * `attempted` is a rejected Start body whose fields a new form starts with.
+ * `attempted` is a rejected Start body whose fields a new form starts with. A
+ * rejection that finds no open form is a toast, and `takeLeftStart` gives its
+ * fields to the next Start form.
  *
  * Nothing is submitted without a press. `takeSubmit` returns true once, for the
  * press that opened this task.
@@ -348,6 +364,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
         checkout: create ? { type: 'new', branch: branch.trim() } : { type: 'existing', path: checkout } };
       submission = { operation, body };
       if (!persistLaunch(env, submission)) return { message: storageMessage };
+      leftStart = null; // Older than what this form just sent.
       setPending(submission);
       reject(null);
     }
@@ -357,7 +374,11 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     // must still find the rejection, not the saved launch.
     if (definiteRejection(r, first) && dropSubmission(env, submission)) {
       const message = describeError(r);
-      if (!reject({ submission, message })) env.toast(message);
+      if (!reject({ submission, message })) {
+        // The form is gone. Name the action, and keep its fields for the next form.
+        if (submission.operation === 'launch') leftStart = body;
+        env.toast(`${ACTION_NAMES[submission.operation]} did not start. ${message}`);
+      }
       return { ok: true }; // The rejection carries the error, not the lock.
     }
     if (!mounted.current || !fence()) return r;

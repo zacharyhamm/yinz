@@ -853,6 +853,104 @@ fn web_agent_launch_rejects_a_failed_checkout_and_starts_one_corrected_agent() {
     assert!(root.path().join("custom-checkouts/topic/.git").is_file());
 }
 
+/// Git can create a checkout or a branch and then fail. The rejection names what is still there.
+#[test]
+fn web_agent_launch_names_the_checkout_that_a_rejected_attempt_left() {
+    use super::super::{launch_transaction::tests::Host, web_agents};
+
+    let (root, data) = repository();
+    let host = Host::new(false, true, false);
+    let handle = |input: serde_json::Value| {
+        web_agents::handle(
+            &input.to_string(),
+            true,
+            ClientId::new(1),
+            &host.senders,
+            &data,
+        )
+    };
+    let launch = |id: &str, checkout: serde_json::Value| {
+        handle(serde_json::json!({
+            "op":"launch", "kind":"codex", "project":"project", "checkout":checkout,
+            "submission_id":format!("{}.{id}", yinz_bus::agent_launch::server_instance())
+        }))
+    };
+    let rejected = |id: &str, branch: &str| {
+        let reply = launch(id, serde_json::json!({"type":"new", "branch":branch}));
+        assert_eq!(reply["error"]["code"], "launch_rejected", "{reply}");
+        reply["error"]["message"].as_str().unwrap().to_owned()
+    };
+    const PLAIN_REPLAY: &str = "No agent was started: preparing the checkout failed. \
+                                Check the branch and worktree, then start again.";
+
+    // A failing checkout hook leaves the new worktree and its branch.
+    let hooks = root.path().join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    yinz_test_support::write_warm_script(
+        &hooks.join("post-checkout"),
+        "echo 'fixture hook refused' >&2\nexit 1",
+    );
+    git(
+        root.path(),
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    let message = rejected("hook", "topic");
+    assert!(
+        message.starts_with(
+            "No agent was started, but worktree topic was kept: choose it under Worktree to use it. \
+             git could not create the worktree: "
+        ) && message.contains("fixture hook refused"),
+        "{message}"
+    );
+    let kept = root.path().join("custom-checkouts/topic");
+    assert!(kept.join(".git").is_file());
+    assert_eq!(
+        rejected("hook", "topic"),
+        "No agent was started, but worktree topic exists: choose it under Worktree to use it. \
+         Preparing the checkout failed."
+    );
+
+    // The advice works: the Worktree menu offers the kept checkout, and an agent starts in it.
+    let choices = handle(serde_json::json!({"op":"launch_choices", "project":"project"}));
+    let offered = choices["ok"]["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tree| tree["branch"] == "topic")
+        .unwrap_or_else(|| panic!("{choices}"));
+    assert!(host.commands.lock().is_empty());
+    let started = launch(
+        "kept",
+        serde_json::json!({"type":"existing", "path":offered["path"]}),
+    );
+    assert!(started["ok"]["pane_id"].is_string(), "{started}");
+    assert_eq!(host.commands.lock().len(), 1);
+
+    // Only what remains is reported: the branch alone, then nothing.
+    git(
+        root.path(),
+        &["worktree", "remove", "--force", kept.to_str().unwrap()],
+    );
+    assert_eq!(
+        rejected("hook", "topic"),
+        "No agent was started, but branch topic exists. Preparing the checkout failed."
+    );
+    git(root.path(), &["branch", "-D", "topic"]);
+    assert_eq!(rejected("hook", "topic"), PLAIN_REPLAY);
+
+    // Git creates the branch before it finds that it cannot create the directory.
+    fs::remove_dir_all(root.path().join("custom-checkouts")).unwrap();
+    fs::write(root.path().join("custom-checkouts"), "").unwrap();
+    let message = rejected("directory", "alone");
+    assert!(
+        message.starts_with(
+            "No agent was started, but branch alone was kept. git could not create the worktree: "
+        ),
+        "{message}"
+    );
+    assert_eq!(host.commands.lock().len(), 1);
+}
+
 #[test]
 fn palette_worktree_base_prefers_main_and_falls_back_to_primary_head() {
     for base in ["main", "master", "trunk", "detached"] {

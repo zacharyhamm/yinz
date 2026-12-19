@@ -645,6 +645,54 @@ builtin_scheme_suites! {
     scheme_builtin_agent_exit_integration => "agent-exit",
 }
 
+/// `web` ships no driver, which is not a fault in the installation. A missing driver of any other
+/// SDK builtin is.
+#[test]
+fn builtin_without_installed_tests_is_not_a_broken_installation() {
+    let data = tempfile::tempdir().unwrap();
+    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    let run = |name: &str, kind| {
+        let error = super::super::run_named(
+            data.path(),
+            Path::new(""),
+            name,
+            &PluginTestOptions {
+                kind,
+                timeout_ms: 30000,
+                ..Default::default()
+            },
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        format!("{error:#}")
+    };
+    for kind in [
+        PluginTestKind::All,
+        PluginTestKind::Integration,
+        PluginTestKind::Unit,
+    ] {
+        let error = run("web", kind);
+        assert!(
+            error.starts_with("yinz:web has no installed tests")
+                && error.contains("docs/PLUGIN_TESTING.md"),
+            "{error}"
+        );
+    }
+    let driver = data
+        .path()
+        .join("plugins/builtins/file-finder.integration.test.scm");
+    std::fs::remove_file(&driver).unwrap();
+    for kind in [PluginTestKind::All, PluginTestKind::Integration] {
+        let error = run("file-finder", kind);
+        assert!(
+            error.contains("file-finder.integration.test.scm"),
+            "{error}"
+        );
+        assert!(!error.contains("no installed tests"), "{error}");
+    }
+}
+
 /// `yinz-web-agent-app` is public SDK for custom web plugins. The builtin app does not load it.
 #[test]
 fn scheme_web_agent_app_unit() {

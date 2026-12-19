@@ -104,6 +104,11 @@ impl TestRunners<'_> {
     ) -> Result<PluginTestReport> {
         use yinz_runtime::builtins::{lookup, Destination};
         if let Some(builtin) = lookup(name) {
+            anyhow::ensure!(
+                !yinz_runtime::builtins::WITHOUT_INSTALLED_TESTS.contains(&name),
+                "yinz:{name} has no installed tests, so there is nothing to run. \
+                 docs/PLUGIN_TESTING.md describes the source tree tests that cover it"
+            );
             let path = match builtin.destination {
                 Destination::Steel => yinz_steel_builtins::builtin_path(data_dir, name)?,
                 Destination::Sdk => {

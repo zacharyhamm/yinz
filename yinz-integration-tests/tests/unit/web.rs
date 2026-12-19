@@ -2410,6 +2410,47 @@ fn web_builtin_rejected_checkout_starts_nothing_and_a_corrected_launch_starts_on
     let mut listed = terminals();
     listed.sort_unstable();
     assert_eq!(listed, [shell, u64::from(agent.terminal_id().get())]);
+
+    // A failing checkout hook leaves a worktree behind. The rejection names it, and choosing it
+    // starts the agent there.
+    let hook = root.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    yinz_test_support::write_warm_script(&hook, "echo 'fixture hook refused' >&2\nexit 1");
+    let kept = launch("hook", "kept");
+    assert_eq!(kept.error_code(409), "launch_rejected");
+    let rejected = kept.json();
+    let message = rejected["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(
+            "No agent was started, but worktree kept was kept: choose it under Worktree to use it. "
+        ) && message.contains("fixture hook refused"),
+        "{message}"
+    );
+    let choices = call_ok(
+        addr,
+        "GET",
+        "/api/agent/launch-choices?project=web-project",
+        &token,
+        "",
+    );
+    let path = choices["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tree| tree["branch"] == "kept")
+        .unwrap_or_else(|| panic!("{choices}"))["path"]
+        .clone();
+    let body = json!({"submission_id":format!("{instance}.chosen"), "kind":"codex",
+        "project":"web-project", "checkout":{"type":"existing","path":path}});
+    let chosen = call(
+        addr,
+        "POST",
+        "/api/agent/launch",
+        Some(&token),
+        &body.to_string(),
+    );
+    assert_eq!(chosen.status, 200, "{chosen}");
+    assert_eq!(panes.next("codex").cwd(), root.join("branches/kept"));
     panes.assert_none_unclaimed();
     session.quit();
     records.empty();
@@ -2879,7 +2920,7 @@ const UNPUBLISHABLE_APP: &str = r#"(define (load configuration)
       "body" "private startup fixture /secret/path token"))))))"#;
 
 fn startup_recovery(method: &str, path: &str, unpublished: bool) {
-    use yinz_types::web::ApplicationPhase as Phase;
+    use yinz_types::web::{ApplicationFailure, ApplicationPhase as Phase, ApplicationStatus};
     yinz_integration_tests::test_env::init();
     let dir = private_data();
     set(dir.path());
@@ -2896,18 +2937,27 @@ fn startup_recovery(method: &str, path: &str, unpublished: bool) {
         .with_config(&format!("web {{ enabled true; port 0; plugin {url:?}; }}"))
         .start();
     let addr = records.serving(session.session_name());
-    records.values.wait_until(
-        "first configured application failure",
-        Duration::from_secs(90),
-        |rows| {
-            rows.iter().find_map(|r| {
-                r.application
-                    .as_ref()
-                    .filter(|s| s.phase == Phase::Retrying)
-                    .cloned()
-            })
-        },
-    );
+    let application = |what: &str, reached: &dyn Fn(&ApplicationStatus) -> bool| {
+        records
+            .values
+            .wait_until(what, Duration::from_secs(90), |rows| {
+                rows.iter()
+                    .any(|r| r.application.as_ref().is_some_and(reached))
+                    .then_some(())
+            });
+    };
+    if unpublished {
+        // The host has read the broken source once its generation is known. Repair it now: a
+        // retry starts 1 s after the publication deadline, and one that still read the broken
+        // source would spend another 60 s deadline before the next.
+        application("configured application loading", &|s| {
+            s.phase == Phase::Loading && s.generation.is_some()
+        });
+    } else {
+        application("first configured application failure", &|s| {
+            s.phase == Phase::Retrying
+        });
+    }
     let first = fetch(addr, method, path, "");
     assert_eq!(first.status, 503, "{first}");
     assert!(first.header("retry-after").is_some());
@@ -2918,6 +2968,11 @@ fn startup_recovery(method: &str, path: &str, unpublished: bool) {
         assert!(!first.text().contains("secret"));
     }
     std::fs::write(&entry, healthy).unwrap();
+    if unpublished {
+        application("publication deadline", &|s| {
+            s.failure == Some(ApplicationFailure::PublicationDeadline) || s.attempts > 1
+        });
+    }
     // Recovery traffic is deliberately only this public navigation method/path. No login,
     // authenticated API, plugin reload, or direct activation supplies the retry signal.
     let done = Watched::new(false);

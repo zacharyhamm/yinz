@@ -1955,7 +1955,9 @@ with a new ID and an omitted group to use the active group. `launch_rejected`
 means that preparing the checkout failed before any agent was started, with no
 cleanup left to do. Correct the choices and submit them with a new ID. The first
 response carries the preparation error. Repeating the submission returns the same
-code with a fixed message, because the receipt does not keep the error. Other
+code with a fixed message, because the receipt does not keep the error. A
+worktree or branch that the attempt left behind is never deleted. While it exists,
+both messages name it; launch into a kept worktree with `{type:"existing",path}`. Other
 failures leave the outcome to the receipt. If the reserved tab
 closes during preparation, the browser keeps the failed submission for inspection.
 

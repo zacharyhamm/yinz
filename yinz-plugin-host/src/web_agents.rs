@@ -1311,7 +1311,9 @@ fn launch(
             })
         },
     );
-    launch_reply(response, cause.into_inner(), &kind, senders)
+    launch_reply(response, cause.into_inner(), &kind, senders, || {
+        resolve().ok().map(|(_, root)| root)
+    })
 }
 
 /// Keep why `prepare` failed. The transaction's message adds advice to inspect the launch
@@ -1330,12 +1332,46 @@ fn keep_cause<'a>(
     })
 }
 
-/// `cause` is why preparation failed, known only to the call that ran it.
+/// What a failed attempt to make a new checkout left in the repository, such as a worktree
+/// whose checkout hook failed. Git is asked now, because it removes most failed attempts itself.
+fn kept_checkout(
+    attempts: &[yinz_types::agent::launch::GitResource],
+    repository: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<(String, &'static str)> {
+    use super::agent_launch::{available_worktrees, branch_exists};
+    use yinz_types::agent::launch::ResourceOwnership;
+    let (path, branch) = attempts
+        .iter()
+        .filter(|attempt| attempt.ownership == ResourceOwnership::RetainedAttempt)
+        .find_map(|attempt| Some((&attempt.path, attempt.branch.as_ref()?)))?;
+    let root = repository()?;
+    // The Worktree menu's own list: advise choosing only what it offers.
+    let path = path.canonicalize().ok();
+    let worktree = available_worktrees(&root)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|worktree| path.is_some() && worktree.path.canonicalize().ok() == path);
+    if let Some(worktree) = worktree {
+        // A hook can detach the checkout or switch its branch, so name what is there now.
+        let name = worktree
+            .branch
+            .unwrap_or_else(|| worktree.path.display().to_string());
+        return Some((
+            format!("worktree {name}"),
+            ": choose it under Worktree to use it",
+        ));
+    }
+    branch_exists(&root, branch).then(|| (format!("branch {branch}"), ""))
+}
+
+/// `cause` is why preparation failed, known only to the call that ran it. `repository` is where
+/// a new checkout would have been made.
 fn launch_reply(
     response: AgentResponse,
     cause: Option<String>,
     kind: &str,
     senders: &ThreadSenders,
+    repository: impl FnOnce() -> Option<std::path::PathBuf>,
 ) -> Result<Value> {
     use yinz_types::agent::launch::{LaunchOutcome, LaunchReason, ProcessState};
     let receipt = response
@@ -1376,22 +1412,31 @@ fn launch_reply(
                 "The launch destination has closed.",
             ))
         },
-        // Preparation failed and everything it reserved is gone, so a corrected launch under a
-        // new ID cannot start a second agent. The receipt omits the cause: a replay has none.
+        // Preparation failed before anything ran and the reserved pane is gone, so a corrected
+        // launch under a new ID cannot start a second agent. A checkout or branch that Git made
+        // before it failed stays, and is named before the cause because the browser shortens long
+        // messages. The receipt omits the cause: a replay has none.
         LaunchOutcome::Failed
             if receipt.reason == Some(LaunchReason::PrepareFailed)
                 && receipt.process == ProcessState::NotStarted
                 && !receipt.resources.cleanup_pending =>
         {
-            Err(error(
-                "launch_rejected",
-                match cause {
-                    Some(cause) => format!("No agent was started: {cause}"),
-                    None => "No agent was started: preparing the checkout failed. \
-                             Check the branch and worktree, then start again."
-                        .into(),
+            let kept = kept_checkout(&receipt.resources.git, repository);
+            let message = match (kept, cause) {
+                (None, Some(cause)) => format!("No agent was started: {cause}"),
+                (None, None) => "No agent was started: preparing the checkout failed. \
+                                 Check the branch and worktree, then start again."
+                    .into(),
+                (Some((name, advice)), Some(cause)) => {
+                    format!("No agent was started, but {name} was kept{advice}. {cause}")
                 },
-            ))
+                // A later launch can have made it since, so only its presence is certain.
+                (Some((name, advice)), None) => format!(
+                    "No agent was started, but {name} exists{advice}. \
+                     Preparing the checkout failed."
+                ),
+            };
+            Err(error("launch_rejected", message))
         },
         outcome => {
             let code = match (outcome, receipt.reason) {
@@ -1534,7 +1579,8 @@ fn launch_from_agent(
             })
         },
     );
-    launch_reply(response, cause.into_inner(), kind, senders)
+    // Dupe and Fork run where their source does, so they make no checkout.
+    launch_reply(response, cause.into_inner(), kind, senders, || None)
 }
 
 fn launch_status(
