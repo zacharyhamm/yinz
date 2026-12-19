@@ -320,6 +320,52 @@ fn client_to_server_message_over_socket() {
     client.join().expect("client thread panicked");
 }
 
+/// An attachment's envelope reader admits only the message fields it knows; a new
+/// message must be listed there as well as in the proto, or the server drops it as unreadable.
+#[test]
+fn top_row_cutout_survives_the_attachment_envelope() {
+    use crate::ipc::{ProtoClientToServerMsg, ProtoServerToClientMsg};
+    use prost::Message;
+    use yinz_types::render_negotiation::{AttachmentGeneration, Offer, Request};
+
+    let owner = AttachmentGeneration([1; 16]);
+    let (_guard, name) = new_ipc();
+    let listener = bind_listener(&name);
+    let mut peer = connect_stream(&name);
+    let mut rx = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
+    rx.bind_server_attachment(owner).unwrap();
+    let mut tx = rx.get_sender::<ServerToClientMsg>().unwrap();
+    let connected = ProtoServerToClientMsg::decode(&[0x22, 2, 0x48, 1][..]).unwrap();
+    tx.send_server_msg(connected.try_into().unwrap()).unwrap();
+    let tagged = |message: ClientToServerMsg| {
+        let mut proto = ProtoClientToServerMsg::try_from(message).unwrap();
+        proto.attachment_generation = Some(owner.0.to_vec());
+        proto.encode_to_vec()
+    };
+    write_raw_client_frame(
+        &mut peer,
+        &tagged(ClientToServerMsg::NativeRenderRequest(Request::Offer(
+            Offer::reader(None),
+        ))),
+    );
+    assert!(matches!(
+        rx.recv_attachment_request(None).unwrap(),
+        IpcRecv::Msg(ClientToServerMsg::NativeRenderRequest(Request::Offer(_)), _)
+    ));
+    for message in [
+        ClientToServerMsg::TopRowCutout {
+            columns: Some(yinz_types::data::CutoutColumns { start: 69, end: 91 }),
+        },
+        ClientToServerMsg::TopRowCutout { columns: None },
+    ] {
+        write_raw_client_frame(&mut peer, &tagged(message.clone()));
+        match rx.recv_attachment_request(None).unwrap() {
+            IpcRecv::Msg(received, _) => assert_eq!(received, message),
+            _ => panic!("the cutout was not admitted"),
+        }
+    }
+}
+
 #[test]
 fn server_to_client_message_over_socket() {
     let (_guard, name) = new_ipc();
