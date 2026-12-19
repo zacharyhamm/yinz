@@ -81,6 +81,11 @@ Replay fails if the input sequence changes or a fixture has unused steps.
 Only temporary fixture-root paths are replaced with `<fixture-root>`.
 Existing normalization rules still apply, including unordered subscriptions and asynchronous request identifiers.
 
+The multiple-select recordings replay against the Rust plugin that replaced its Scheme port.
+They compare commands, update decisions and cells in the same way. The original wrapped text that
+did not fit, and the Rust plugin clips it. Nine renders at 34x12 and 20x6 (columns by rows) therefore
+compare the affected rows with explicit clipped text. The fixture files are not edited.
+
 ## Run the comparisons
 
 The tests always replay the checked reference fixtures.

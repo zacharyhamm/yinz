@@ -178,7 +178,13 @@ fn builtin_resolution_loader() {
         }
     }
 
-    for tag in ["context-menu", "agent-policy", "layout-palette", "link"] {
+    for tag in [
+        "context-menu",
+        "agent-policy",
+        "layout-palette",
+        "link",
+        "multiple-select",
+    ] {
         let retired = root.join(format!("{tag}.scm"));
         assert!(!retired.exists());
         for exists in [false, true] {

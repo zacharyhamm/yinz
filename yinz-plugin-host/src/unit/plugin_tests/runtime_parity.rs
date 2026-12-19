@@ -300,6 +300,75 @@ impl SteelReference {
     }
 }
 
+/// The terminal cells, with styles, that a pane of this size shows for a rendered frame.
+pub(crate) fn cells(
+    frame: &str,
+    rows: usize,
+    cols: usize,
+    mode: &ModeInfo,
+) -> Vec<Vec<TerminalCharacter>> {
+    let mut grid = Grid::new(
+        rows.max(1),
+        cols.max(1),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        mode.style,
+        false,
+        !mode.capabilities.arrow_fonts,
+        true,
+        true,
+        false,
+    );
+    vte::Parser::new().advance(
+        &mut grid,
+        frame.replace("\n\r", "\n").replace('\n', "\n\r").as_bytes(),
+    );
+    grid.as_character_lines()
+}
+
+pub(crate) fn assert_same_cells(
+    expected: &[Vec<TerminalCharacter>],
+    actual: &[Vec<TerminalCharacter>],
+    what: &str,
+) {
+    let first = expected
+        .iter()
+        .zip(actual)
+        .enumerate()
+        .find_map(|(row, (a, b))| {
+            a.iter()
+                .zip(b)
+                .enumerate()
+                .find(|(_, (a, b))| a != b)
+                .map(|(col, (a, b))| {
+                    (
+                        row,
+                        col,
+                        a.character,
+                        a.styles.clone(),
+                        b.character,
+                        b.styles.clone(),
+                    )
+                })
+        });
+    let plain = |lines: &[Vec<TerminalCharacter>]| {
+        lines
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.character).collect::<String>())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        expected == actual,
+        "{what} first difference {first:?}\nexpected: {:?}\nactual: {:?}",
+        plain(expected),
+        plain(actual)
+    );
+}
+
 pub(crate) struct Pair {
     pub(crate) wasm: WasmReference,
     pub(crate) steel: SteelReference,
@@ -477,62 +546,10 @@ impl Pair {
         let expected = self.wasm.render(rows, cols);
         let actual = self.steel.render(rows, cols);
         self.commands();
-        let cells = |text: &str| {
-            let mut grid = Grid::new(
-                rows.max(1),
-                cols.max(1),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                self.mode.style,
-                false,
-                !self.mode.capabilities.arrow_fonts,
-                true,
-                true,
-                false,
-            );
-            vte::Parser::new().advance(
-                &mut grid,
-                text.replace("\n\r", "\n").replace('\n', "\n\r").as_bytes(),
-            );
-            grid.as_character_lines()
-        };
-        let left = cells(&expected);
-        let right = cells(&actual);
-        let first = left
-            .iter()
-            .zip(&right)
-            .enumerate()
-            .find_map(|(row, (a, b))| {
-                a.iter()
-                    .zip(b)
-                    .enumerate()
-                    .find(|(_, (a, b))| a != b)
-                    .map(|(col, (a, b))| {
-                        (
-                            row,
-                            col,
-                            a.character,
-                            a.styles.clone(),
-                            b.character,
-                            b.styles.clone(),
-                        )
-                    })
-            });
-        let plain = |lines: &[Vec<TerminalCharacter>]| {
-            lines
-                .iter()
-                .map(|row| row.iter().map(|cell| cell.character).collect::<String>())
-                .collect::<Vec<_>>()
-        };
-        assert!(
-            left == right,
-            "{rows}x{cols} first difference {first:?}\nWasm: {:?}\nSteel: {:?}",
-            plain(&left),
-            plain(&right)
+        assert_same_cells(
+            &cells(&expected, rows, cols, &self.mode),
+            &cells(&actual, rows, cols, &self.mode),
+            &format!("{rows}x{cols}"),
         );
     }
     /// Runs `compare` with the Steel guest's `variable` holding the recorded `legacy` text in

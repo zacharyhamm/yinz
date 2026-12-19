@@ -8,6 +8,7 @@ pub mod compact_bar;
 pub mod file_finder;
 pub mod layout_palette;
 pub mod link;
+pub mod multiple_select;
 pub mod status_render;
 pub mod web_actions;
 
@@ -76,7 +77,11 @@ pub const BUILTINS: &[Builtin] = &[
     ),
     Builtin::steel("agent-service", PanePolicy::None),
     Builtin::steel("project-store", PanePolicy::None),
-    Builtin::steel("multiple-select", PanePolicy::Always),
+    Builtin {
+        tag: "multiple-select",
+        destination: Destination::Sdk,
+        pane: PanePolicy::Always,
+    },
     Builtin {
         tag: "link",
         destination: Destination::Sdk,

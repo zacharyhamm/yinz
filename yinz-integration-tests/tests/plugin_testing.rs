@@ -57,6 +57,11 @@ fn installed_builtin_link_stale() {
     run_builtin_with_stale_source("link");
 }
 
+#[test]
+fn installed_builtin_multiple_select_stale() {
+    run_builtin_with_stale_source("multiple-select");
+}
+
 macro_rules! builtin_cases {
     ($($case:ident => $tag:literal),+ $(,)?) => {
         const CASE_TAGS: &[&str] = &[$($tag),+];
@@ -76,6 +81,7 @@ builtin_cases! {
     installed_builtin_status_bar => "status-bar",
     installed_builtin_context_menu => "context-menu",
     installed_builtin_link => "link",
+    installed_builtin_multiple_select => "multiple-select",
     installed_builtin_agent_policy => "agent-policy",
     installed_builtin_agent_opencode => "agent-opencode",
     installed_builtin_agent_exit => "agent-exit",
@@ -95,6 +101,7 @@ fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
         "status-bar",
         "context-menu",
         "link",
+        "multiple-select",
         "agent-policy",
         "agent-opencode",
         "agent-exit",

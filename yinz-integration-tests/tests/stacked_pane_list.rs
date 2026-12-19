@@ -463,12 +463,33 @@ fn clicking_a_hidden_entry_swaps_it_in() {
 fn alt_clicking_a_hidden_entry_marks_it_without_selecting() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("mouse_mode true\nadvanced_mouse_actions true")
-        .start();
-    build_three_member_stack(&yinz);
-
-    let grid_snapshot = yinz.wait_until("stack list rendered", |grid_snapshot| {
-        grid_snapshot.contains("Pane #1") && has_selected_entry(grid_snapshot, "Pane #3")
+        // The group overlay is an SDK builtin, which runs only under the real plugin server. Each
+        // shell names its own pane, which would otherwise be renamed after the running program.
+        .start_with_plugin_server(
+            "printf '\\033]0;Pane #%s\\007$ ' $((YINZ_PANE_ID + 1)); exec cat",
+        );
+    yinz.wait_until("first member prompt rendered", |grid_snapshot| {
+        grid_snapshot.tab_bar_appears()
+            && grid_snapshot.status_bar_appears()
+            && grid_snapshot.cursor_is_at(col(2).row(2))
     });
+    let mut grid_snapshot = None;
+    // The prompt sits below one list row per member.
+    for (title, prompt_row) in [("Pane #2", 4), ("Pane #3", 5)] {
+        yinz.send_stdin(&keys::ctrl('p'));
+        yinz.send_stdin(&keys::key('s'));
+        grid_snapshot = Some(yinz.wait_until(
+            "stacked member added and selected",
+            |grid_snapshot| {
+                grid_snapshot.status_bar_appears()
+                    && grid_snapshot.contains("Pane #1")
+                    && has_selected_entry(grid_snapshot, title)
+                    && tab_bar_names_the_selected_member(grid_snapshot, title)
+                    && grid_snapshot.cursor_is_at(col(2).row(prompt_row))
+            },
+        ));
+    }
+    let grid_snapshot = grid_snapshot.expect("both members were added");
     let (entry_column, entry_line) = entry_click_coordinates(&grid_snapshot, "Pane #1");
     yinz.send_stdin(&sgr_alt_left_click(entry_column, entry_line));
 
