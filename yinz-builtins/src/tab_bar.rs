@@ -27,7 +27,10 @@ use crate::{
 };
 
 const NAME_CAP: usize = 45;
+/// The fewest columns a name and its flags keep while the session name is shown.
 const MIN_NAME_BUDGET: usize = 8;
+/// The fewest columns the active name keeps once space runs out: a wide character and an ellipsis.
+const SHORTEST_NAME: usize = 3;
 const GROUP_NAME_CAP: usize = 40;
 const HINT_SECONDS: f64 = 5.0;
 /// Emphasis levels a text component accepts.
@@ -388,43 +391,51 @@ impl TabBar {
 
     fn group_row(&self, cols: usize) -> Row {
         let mut row = Row::new(0);
-        self.prefix(&mut row, cols);
-        let budget = cols
-            .saturating_sub(row.line.room() + 2 * self.edge_width() + 3)
-            .clamp(1, GROUP_NAME_CAP);
-        let tiles = self
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(index, group)| self.group_tile(index, group, budget))
-            .collect();
         let active = self
             .groups
             .iter()
             .position(|group| group.id == self.focused_group)
             .unwrap_or(0);
+        let active_tile = |budget| self.group_tile(active, &self.groups[active], budget);
+        self.prefix(&mut row, cols, &active_tile);
+        let room = cols.saturating_sub(row.line.room());
+        let budget = room
+            .saturating_sub(2 * self.edge_width() + 3)
+            .clamp(MIN_NAME_BUDGET, GROUP_NAME_CAP);
+        let mut tiles: Vec<_> = self
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(index, group)| self.group_tile(index, group, budget))
+            .collect();
+        tiles[active] = fit(&active_tile, budget, room);
         self.finish(row, tiles, active, (Target::Group, Target::NewGroup), cols)
     }
 
     fn tab_row(&self, index: usize, cols: usize) -> Row {
         let below_groups = index > 0;
         let mut row = Row::new(index);
+        let active_tile =
+            |budget| self.tab_tile(self.active, &self.tabs[self.active], budget, below_groups);
         if !below_groups {
-            self.prefix(&mut row, cols);
+            self.prefix(&mut row, cols, &active_tile);
         }
-        let budget = cols
-            .saturating_sub(row.line.room() + 4 * self.edge_width() + 5)
+        let room = cols.saturating_sub(row.line.room());
+        let budget = room
+            .saturating_sub(4 * self.edge_width() + 5)
             .clamp(MIN_NAME_BUDGET, self.name_cap);
-        let tiles = self
+        let mut tiles: Vec<_> = self
             .tabs
             .iter()
             .enumerate()
             .map(|(index, tab)| self.tab_tile(index, tab, budget, below_groups))
             .collect();
+        tiles[self.active] = fit(&active_tile, budget, room);
         self.finish(row, tiles, self.active, (Target::Tab, Target::NewTab), cols)
     }
 
     /// Adds the visible tiles, the plus button and, at the first row's right edge, the status.
+    /// The active tile must already fit.
     fn finish(
         &self,
         mut row: Row,
@@ -528,7 +539,10 @@ impl TabBar {
         }
     }
 
-    fn prefix(&self, row: &mut Row, cols: usize) {
+    /// Adds the host and session names. In a short row the session name goes first, as soon as
+    /// the active tile would need a name below its usual minimum. The host name is shortened only
+    /// once the active name cannot be, and goes when nothing of it would be left to read.
+    fn prefix(&self, row: &mut Row, cols: usize, active_tile: &dyn Fn(usize) -> Line) {
         let colors = &self.mode.style.colors.text_unselected;
         let dim = dimmed(&self.mode);
         let paint = |text: &str, color, attributes| {
@@ -544,8 +558,17 @@ impl TabBar {
         } else {
             &self.hostname
         };
-        row.line
-            .add(paint(&format!(" {hostname} "), colors.base, "1"));
+        let label = |name: &str| paint(&format!(" {name} "), colors.base, "1");
+        let host = label(hostname);
+        let shortest = active_tile(SHORTEST_NAME).room();
+        if host.room() + shortest > cols {
+            let name = ellipsize(hostname, cols.saturating_sub(shortest + 2));
+            if !matches!(name.as_str(), "" | "…") {
+                row.line.add(label(&name));
+            }
+            return;
+        }
+        row.line.add(host);
         let Some(name) = self
             .mode
             .session_name
@@ -555,7 +578,7 @@ impl TabBar {
             return;
         };
         let name = strip_control_characters(name.as_str());
-        let room = cols.saturating_sub(row.line.room());
+        let room = cols.saturating_sub(row.line.room() + active_tile(MIN_NAME_BUDGET).room());
         if self.mode.host_fullscreen != Some(true) || self.mode.session_ancestry.is_empty() {
             let name = paint(&format!("({name}) "), colors.base, "1");
             if name.room() <= room {
@@ -639,7 +662,10 @@ impl TabBar {
         } else {
             strip_control_characters(&tab.name)
         };
-        let name = ellipsize(&name, budget.saturating_sub(width(state) + width(bell)));
+        // Flags can use up the usual minimum by themselves. Below it, they take no more from the name.
+        let flags = width(state) + width(bell);
+        let shortest = SHORTEST_NAME.min(MIN_NAME_BUDGET.saturating_sub(flags));
+        let name = ellipsize(&name, budget.saturating_sub(flags).max(shortest));
         let label = |text: &str| self.label(text, foreground, background);
         let mut body = label(&format!(" {name}{state}{bell} "));
         if !tab.other_focused_clients.is_empty() {
@@ -780,6 +806,16 @@ fn paint(
         width(text),
         grid_width(text),
     )
+}
+
+/// The tile with the longest name that fits, within the budget. When not even the shortest one does,
+/// the row has nothing else left to give up, so the tile is cut.
+fn fit(tile: &dyn Fn(usize) -> Line, budget: usize, cols: usize) -> Line {
+    (SHORTEST_NAME..=budget)
+        .rev()
+        .map(tile)
+        .find(|tile| tile.room() <= cols)
+        .unwrap_or_else(|| tile(SHORTEST_NAME).clip(cols))
 }
 
 /// Shortens by character, counting at least one column for each.

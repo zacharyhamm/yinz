@@ -91,3 +91,29 @@ fn snapshot_is_bounded_and_recomputes_hit_regions() {
         crate::Destination::Steel
     );
 }
+
+#[test]
+fn clipped_lines_keep_styles_and_whole_characters_within_both_widths() {
+    let color = Some(PaletteColor::EightBit(4));
+    let joined = "👩\u{200d}💻";
+    let mut line = Line::encoded("ab".into(), 2, 2);
+    line.add(paint("界e\u{301}m", color, None, "1"));
+    line.add(paint(joined, None, color, ""));
+    // The text of a joined emoji is two columns wide, but the terminal fills four.
+    let rest = "\x1b[0m\x1b[48;5;4m";
+    for (cols, text, filled) in [
+        (0, "\x1b[1;38;5;4m\x1b[0m\x1b[48;5;4m\x1b[0m".to_owned(), 0),
+        (3, format!("ab\x1b[1;38;5;4m{rest}\x1b[0m"), 2),
+        (5, format!("ab\x1b[1;38;5;4m界e\u{301}{rest}\x1b[0m"), 5),
+        (9, format!("ab\x1b[1;38;5;4m界e\u{301}m{rest}\x1b[0m"), 6),
+        (10, line.ansi.clone(), 10),
+    ] {
+        let clipped = line.clone().clip(cols);
+        assert_eq!((clipped.ansi, clipped.cols), (text, filled), "{cols}");
+    }
+    // This emoji fills one column, but its text is two wide.
+    let heart = paint("❤\u{fe0f}", None, None, "");
+    let heart = Line::encoded(heart.ansi, 2, heart.cols);
+    assert_eq!(heart.clone().clip(1).ansi, "");
+    assert_eq!(heart.clone().clip(2).ansi, heart.ansi);
+}

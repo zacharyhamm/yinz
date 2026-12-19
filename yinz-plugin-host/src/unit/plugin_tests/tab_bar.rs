@@ -1,5 +1,8 @@
 //! Replay the original tab bar recordings against the Rust plugin. They predate tab groups, so
 //! they cover a single row, and they used a 40-column name cap.
+//!
+//! The recorded plugin let a row overrun a narrow pane. The Rust plugin fits every row, so those
+//! frames differ. See [`Replay::exempts`].
 use super::{
     bar_parity::{rgb_theme, shipped, NOW},
     reference_trace::Trace,
@@ -30,16 +33,26 @@ const CLIENT: Actor = Actor {
     generation: None,
 };
 
+/// What the replay exempts from the exact comparison.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Exempt {
+    /// Frames whose recorded row overran the pane.
+    overran: usize,
+    /// Other frames where the order in which the Rust plugin gives up space changed what fits.
+    reordered: usize,
+    /// Hovers and clicks on those frames, whose targets are elsewhere now.
+    pointer_events: usize,
+}
+
 struct Replay {
     recording: Trace,
     plugin: Harness<TabBar>,
     hostname: String,
     mode: ModeInfo,
-    /// The active tab, while the tabs include a joined emoji. See [`refitted`].
+    /// The active tab, while the tabs include a joined emoji.
     emoji_active: Option<usize>,
-    refitted_frames: usize,
-    /// The refitted frames whose recorded row fills the column that the bar keeps free, or wraps.
-    overrun_frames: usize,
+    last_frame_exempt: bool,
+    exempt: Exempt,
     _root: tempfile::TempDir,
 }
 
@@ -63,8 +76,8 @@ impl Replay {
             hostname: hostname.into(),
             mode: ModeInfo::default(),
             emoji_active: None,
-            refitted_frames: 0,
-            overrun_frames: 0,
+            last_frame_exempt: false,
+            exempt: Exempt::default(),
             _root: root,
         };
         replay.recorded(json!(["load"]));
@@ -74,13 +87,18 @@ impl Replay {
         replay
     }
 
+    fn advance(&mut self, input: Value) -> Value {
+        // The recordings share the status bar's clock and time zone.
+        let (result, _) = self.recording.replay(json!([input, NOW, 19_800]), |_| {
+            panic!("bar recordings have no host calls")
+        });
+        result
+    }
+
     /// Returns the recorded result, and scripts the recorded commands, in order, as the only
     /// ones the plugin may send.
     fn recorded(&mut self, input: Value) -> Value {
-        // The recordings share the status bar's clock and time zone.
-        let (mut result, _) = self.recording.replay(json!([input, NOW, 19_800]), |_| {
-            panic!("bar recordings have no host calls")
-        });
+        let mut result = self.advance(input);
         for command in result["commands"].as_array().unwrap() {
             if command == "GetPluginIds" {
                 let ids = json!({"plugin_id": 0, "yinz_pid": 1, "initial_cwd": "/",
@@ -101,6 +119,13 @@ impl Replay {
     fn event(&mut self, event: Event) {
         if let Event::ModeUpdate(mode) = &event {
             self.mode = mode.clone();
+        }
+        if self.last_frame_exempt
+            && matches!(event, Event::Mouse(Mouse::Hover(..) | Mouse::LeftClick(..)))
+        {
+            self.advance(json!(["update", event]));
+            self.exempt.pointer_events += 1;
+            return;
         }
         let redraw = self.recorded(json!(["update", event]));
         let done = self.plugin.update(CLIENT, event.clone()).unwrap();
@@ -123,26 +148,33 @@ impl Replay {
         let Ok(v1::Value::Frame(frame)) = done.value else {
             panic!("missing frame: {done:?}")
         };
-        if self
-            .emoji_active
-            .is_some_and(|active| refitted(&self.mode, active, cols))
-        {
-            let recorded = recorded.as_str().unwrap();
-            let drawn = |frame: &str| cells(frame, rows, cols, &self.mode);
-            let what = format!("{:?} {rows}x{cols}", self.mode.mode);
-            assert!(recorded.contains(JOINED_EMOJI), "{what}: {recorded}");
+        let recorded = recorded.as_str().unwrap();
+        let (rows, cols) = (rows.max(1), cols.max(1));
+        let what = format!("{:?} {rows}x{cols}", self.mode.mode);
+        self.last_frame_exempt = self.exempts(recorded, rows, cols);
+        if self.last_frame_exempt {
             assert!(fits(&frame, rows, cols, &self.mode), "{what}: {frame}");
-            assert!(drawn(recorded) != drawn(&frame), "{what}: {frame}");
-            self.refitted_frames += 1;
-            self.overrun_frames += usize::from(!fits(recorded, rows, cols - 1, &self.mode));
             return;
         }
-        let cells = |frame: &str| cells(frame, rows.max(1), cols.max(1), &self.mode);
-        assert_same_cells(
-            &cells(recorded.as_str().unwrap()),
-            &cells(&frame),
-            &format!("{:?} {rows}x{cols}", self.mode.mode),
-        );
+        let drawn = |frame: &str| cells(frame, rows, cols, &self.mode);
+        assert_same_cells(&drawn(recorded), &drawn(&frame), &what);
+    }
+
+    /// Whether the Rust plugin has to draw this frame differently: the recorded row overran the
+    /// pane, or the order in which the Rust plugin gives up space changed what fits.
+    fn exempts(&mut self, recorded: &str, rows: usize, cols: usize) -> bool {
+        let overran = !fits(recorded, rows, cols, &self.mode);
+        // The recorded row fills the last column, which the Rust plugin always keeps free.
+        let filled = || cols == 1 || !fits(recorded, rows, cols - 1, &self.mode);
+        // The recorded plugin fitted names by their text width, but a joined emoji fills more
+        // columns. At this width it leaves no room for the next tab beside the overflow marker.
+        let emoji = cols == 168
+            && self.mode.capabilities.arrow_fonts
+            && self.emoji_active.is_some_and(|active| active > 0);
+        let reordered = !overran && (filled() || emoji);
+        self.exempt.overran += usize::from(overran);
+        self.exempt.reordered += usize::from(reordered);
+        overran || reordered
     }
 }
 
@@ -177,24 +209,6 @@ fn widths(replay: &mut Replay) {
     }
     for rows in [0, 2] {
         replay.render(rows, 240);
-    }
-}
-
-/// The recorded plugin fitted names by their text width. The terminal places each code point of a
-/// joined emoji by itself, so the family emoji fills six more columns than that and nearly all of
-/// these recorded rows overran the pane. The Rust plugin leaves room for both widths.
-fn refitted(mode: &ModeInfo, active: usize, cols: usize) -> bool {
-    // The active first tab has no name, so renaming it draws a longer placeholder.
-    let placeholder = mode.mode == InputMode::RenameTab;
-    match (mode.capabilities.arrow_fonts, active) {
-        (false, 0) => !placeholder && matches!(cols, 173..=180),
-        (false, 3) => matches!(cols, 169..=180),
-        (false, 6) => matches!(cols, 40..=50 | 82..=92 | 125..=135 | 169..=180),
-        (true, 0) if placeholder => matches!(cols, 172..=180),
-        (true, 0) => matches!(cols, 159..=167),
-        (true, 3) => matches!(cols, 157..=168),
-        (true, 6) => matches!(cols, 34..=42 | 74..=82 | 115..=123 | 157..=168),
-        _ => unreachable!("not recorded"),
     }
 }
 
@@ -233,84 +247,111 @@ fn tab_bar_rust_plugin_matches_recorded_titles_overflow_and_modes() {
             }
         }
     }
-    // In the other four, at 168 columns, the finished recorded row fits. The emoji still leaves no
-    // room for the next tab beside the overflow marker, so the bar stops there.
-    assert_eq!((replay.refitted_frames, replay.overrun_frames), (317, 313));
+    assert_eq!(
+        replay.exempt,
+        Exempt {
+            overran: 658,
+            reordered: 49,
+            pointer_events: 0
+        }
+    );
 }
 
-/// Draws names with joined emoji, which fill more columns than their text width, in panes that are
-/// only just wide enough for the active tab.
+fn start(hostname: &str) -> Harness<TabBar> {
+    let mut bar = Harness::start(TabBar::default(), parent()).unwrap();
+    let ids = json!({"plugin_id": 0, "yinz_pid": 1, "initial_cwd": "/", "client_id": 0,
+        "hostname": hostname, "host_id": "test"});
+    bar.expect_raw(json!("GetPluginIds"), Ok(ids));
+    let events = [
+        EventType::TabUpdate,
+        EventType::ModeUpdate,
+        EventType::Mouse,
+        EventType::InitialKeybinds,
+        EventType::ActivePaneScroll,
+        EventType::HintText,
+        EventType::Timer,
+        EventType::InputReceived,
+    ];
+    for command in [
+        PluginCommand::SetSelectable(false),
+        PluginCommand::Subscribe(events.into()),
+    ] {
+        bar.expect(command, TypedReply::Unit(())).unwrap();
+    }
+    assert!(bar.load(CLIENT, BTreeMap::new(), false).unwrap().loaded);
+    bar
+}
+
+/// Draws one- and two-row bars through the terminal at every narrow width. No row may wrap, and the
+/// active tab and group stay readable down to the width of their first character.
 #[test]
-fn tab_bar_rows_with_joined_emoji_never_wrap_in_a_narrow_pane() {
-    let emoji = "👩\u{200d}💻";
-    for simple in [false, true] {
-        for rows in [1, 2] {
-            let mut bar = Harness::start(TabBar::default(), parent()).unwrap();
-            bar.expect_raw(
-                json!("GetPluginIds"),
-                Ok(
-                    json!({"plugin_id": 0, "yinz_pid": 1, "initial_cwd": "/", "client_id": 0,
-                    "hostname": emoji, "host_id": "test"}),
-                ),
-            );
-            for command in [
-                PluginCommand::SetSelectable(false),
-                PluginCommand::Subscribe(
-                    [
-                        EventType::TabUpdate,
-                        EventType::ModeUpdate,
-                        EventType::Mouse,
-                        EventType::InitialKeybinds,
-                        EventType::ActivePaneScroll,
-                        EventType::HintText,
-                        EventType::Timer,
-                        EventType::InputReceived,
-                    ]
-                    .into(),
-                ),
-            ] {
-                bar.expect(command, TypedReply::Unit(())).unwrap();
-            }
-            assert!(bar.load(CLIENT, BTreeMap::new(), false).unwrap().loaded);
+fn tab_bar_rows_never_wrap_and_keep_the_active_tab_at_any_width() {
+    let plain = ["zeus", "main", "work", "edit"];
+    let long = [
+        "build-server-17.example.com",
+        "payments-api-refactor",
+        "infrastructure",
+        "deploy-staging-and-production",
+    ];
+    let wide = [
+        "日本語ホスト",
+        "長いセッション名",
+        "工程グループ",
+        "界界界界界界界界",
+    ];
+    let emoji = [
+        "👩\u{200d}💻",
+        JOINED_EMOJI,
+        "👩\u{200d}💻👩\u{200d}💻",
+        JOINED_EMOJI,
+    ];
+    let names = [plain, long, wide, emoji];
+    // Every host name with every kind of tab name, and the session and group names in step.
+    for (host, other) in (0..16).map(|index| (index / 4, index % 4)) {
+        let mut bar = start(names[host][0]);
+        let [_, session, group, tab] = names[other];
+        for (simple, flags) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut mode = shipped(InputMode::Normal);
             mode.capabilities.arrow_fonts = simple;
-            mode.session_name = Some(emoji.into());
+            mode.session_name = Some(session.into());
+            if flags {
+                mode.host_fullscreen = Some(true);
+                mode.session_ancestry = vec![session.into()];
+            }
             bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
-            let names = ["one", &emoji.repeat(8), JOINED_EMOJI, "e\u{301}界", "last"];
-            // The host and session names take 13 columns. The shortest tab name takes eight, and a
-            // group name one. Each has two spaces and two arrows, and the last column stays free.
-            let arrows = if simple { 0 } else { 2 };
-            let shortest = if rows == 1 { 8 } else { 1 };
-            let narrowest = 13 + shortest + 2 + arrows + 1;
-            for active in 0..names.len() {
-                let mut tabs = tabs(&names, active);
-                for tab in &mut tabs {
-                    tab.active_swap_layout_name = Some(emoji.into());
-                    // Two rows need several groups.
-                    tab.group = Some(TabGroupInfo {
-                        id: if rows == 1 {
-                            0
-                        } else {
-                            tab.position.get() as u32 / 2
-                        },
-                        name: emoji.repeat(1 + tab.position.get()),
-                    });
+            for rows in [1, 2] {
+                let mut tabs = tabs(&["first", tab, "last"], 1);
+                tabs[1].active_swap_layout_name = Some(tab.into());
+                if flags {
+                    tabs[1].has_bell_notification = true;
+                    tabs[1].other_focused_clients = (2..12).map(ClientId::new).collect();
+                }
+                // Only several groups take a second row.
+                for (id, tab) in tabs.iter_mut().enumerate() {
+                    let id = if rows == 1 || id == 1 { 1 } else { 2 };
+                    let name = group.into();
+                    tab.group = Some(TabGroupInfo { id, name });
                 }
                 bar.update(CLIENT, Event::TabUpdate(tabs)).unwrap();
-                for cols in narrowest..=120 {
+                for cols in 1..=80 {
                     let done = bar.render(CLIENT, rows, cols).unwrap();
                     let Ok(v1::Value::Frame(frame)) = done.value else {
                         panic!("missing frame: {done:?}")
                     };
                     assert_eq!(frame.contains("\r\n"), rows == 2);
-                    assert!(
-                        fits(&frame, rows, cols, &mode),
-                        "tab {active} of a {rows}x{cols} pane: {:?}",
-                        cells(&frame, rows, cols, &mode)
-                            .iter()
-                            .map(|row| row.iter().map(|cell| cell.character).collect())
-                            .collect::<Vec<String>>()
-                    );
+                    let drawn = cells(&frame, rows, cols, &mode);
+                    let text: Vec<String> = drawn
+                        .iter()
+                        .map(|row| row.iter().map(|cell| cell.character).collect())
+                        .collect();
+                    let what = format!("{rows}x{cols} {simple} {flags}: {text:?}");
+                    assert!(fits(&frame, rows, cols, &mode), "{what}");
+                    // An arrow, a space, the character and the free last column.
+                    let first = |name: &str| name.chars().next().unwrap();
+                    if cols >= 4 + usize::from(!simple) {
+                        assert!(text[rows - 1].contains(first(tab)), "{what}");
+                        assert!(rows == 1 || text[0].contains(first(group)), "{what}");
+                    }
                 }
             }
         }
@@ -329,6 +370,7 @@ fn tab_bar_rust_plugin_matches_recorded_large_overflow_counters() {
             replay.render(1, 80);
         }
     }
+    assert_eq!(replay.exempt, Exempt::default());
 }
 
 #[test]
@@ -371,6 +413,14 @@ fn tab_bar_rust_plugin_matches_recorded_markers_multiplayer_and_themes() {
             }
         }
     }
+    assert_eq!(
+        replay.exempt,
+        Exempt {
+            overran: 1055,
+            reordered: 25,
+            pointer_events: 0
+        }
+    );
 }
 
 #[test]
@@ -418,6 +468,14 @@ fn tab_bar_rust_plugin_matches_recorded_mouse_ranges_and_breadcrumbs() {
             }
         }
     }
+    assert_eq!(
+        replay.exempt,
+        Exempt {
+            overran: 114,
+            reordered: 0,
+            pointer_events: 312
+        }
+    );
 }
 
 #[test]
@@ -496,6 +554,14 @@ fn tab_bar_rust_plugin_matches_recorded_swap_scroll_and_styled_hint_lifetimes() 
                 }
             }
         }
+        assert_eq!(
+            replay.exempt,
+            Exempt {
+                overran: 336,
+                reordered: 0,
+                pointer_events: 0
+            }
+        );
     }
 }
 
@@ -549,4 +615,12 @@ fn tab_bar_rust_plugin_matches_recorded_startup_duplicates_and_cached_keybinds()
     }
     replay.event(Event::TabUpdate(vec![])); // No active tab retains the last valid state.
     replay.render(1, 80);
+    assert_eq!(
+        replay.exempt,
+        Exempt {
+            overran: 36,
+            reordered: 3,
+            pointer_events: 0
+        }
+    );
 }

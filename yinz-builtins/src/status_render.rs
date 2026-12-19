@@ -162,6 +162,33 @@ impl Line {
         self.len.max(self.cols)
     }
 
+    /// Cuts painted text so that it fits by both widths, keeping whole characters. Any bar can use
+    /// this as its last resort. It does not cut serialized text or ribbon components.
+    pub(super) fn clip(self, cols: usize) -> Self {
+        if self.room() <= cols {
+            return self;
+        }
+        let mut clipped = Self::default();
+        let mut full = false;
+        for (index, piece) in self.ansi.split("\x1b[").enumerate() {
+            // Every style stays, so a cut piece still resets its own.
+            let (style, text) = match piece.split_once('m') {
+                Some((codes, text)) if index > 0 => (format!("\x1b[{codes}m"), text),
+                _ => (String::new(), piece),
+            };
+            clipped.ansi.push_str(&style);
+            for (cluster, len) in clusters(text) {
+                let next = Self::encoded(cluster.to_owned(), len, grid_width(cluster));
+                full |= clipped.len + next.len > cols || clipped.cols + next.cols > cols;
+                if full {
+                    break;
+                }
+                clipped.add(next);
+            }
+        }
+        clipped
+    }
+
     fn fits(&self, legacy: usize, cols: usize) -> bool {
         self.len <= legacy && self.cols <= cols
     }

@@ -171,11 +171,15 @@ SDK numbers a form's actions before its submission, and escapes recorded labels 
 the Rust plugin sends them as Markdown. The fixture file is not edited.
 
 The tab-bar recordings compare every cell with the Rust plugin, along with commands and update
-decisions, except in 317 frames of `tab_bar_wasm_deno_titles_overflow_and_modes`. One of its tab
-names has a joined family emoji, and the terminal gives each code point of it its own columns. The
-original fitted names by their text width, so 313 of these rows overran the pane. The Rust plugin
-leaves room for both widths, which also hides a tab in the other four. The test lists the pane
-widths, checks both counts and requires each of the Rust rows to fit.
+decisions, except in narrow panes. The original let a row overrun the pane and wrap. The Rust plugin
+fits every row: it drops the session name, shortens the active tab's name, shortens the host name
+and then cuts the row, in that order. A frame is exempt only if its recorded row overran the pane or
+the new order changed what fits at that width. The second group has rows that filled the last
+column, which the Rust plugin keeps free, and four rows at 168 columns where a joined family emoji,
+which fills more columns than its text width, leaves no room for the next tab. Each test asserts
+its exact counts and requires every exempt Rust row to fit. Hovers and clicks on an exempt frame
+are not replayed, because its targets have moved. Unit tests and
+`tab_bar_rows_never_wrap_and_keep_the_active_tab_at_any_width` cover those widths.
 
 The tab-bar recordings predate tab groups, so they cover a single row, and they used a 40-column
 name cap where the shipped one is 45. Replay sets that cap. The group row and the shipped cap have

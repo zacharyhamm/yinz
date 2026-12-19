@@ -23,12 +23,16 @@ struct Bar(Harness<TabBar>);
 
 impl Bar {
     fn new() -> Self {
+        Self::on("host")
+    }
+
+    fn on(hostname: &str) -> Self {
         let mut bar = Harness::start(TabBar::default(), parent()).unwrap();
         bar.expect_raw(
             serde_json::json!("GetPluginIds"),
             Ok(
                 serde_json::json!({"plugin_id": 0, "yinz_pid": 1, "initial_cwd": "/",
-                "client_id": 0, "hostname": "host", "host_id": "test"}),
+                "client_id": 0, "hostname": hostname, "host_id": "test"}),
             ),
         );
         for command in [
@@ -538,13 +542,12 @@ fn tab_bar_fits_joined_emoji_by_the_columns_the_terminal_fills() {
     session.session_name = Some(SessionName::from(emoji));
     bar.mode(&session);
     let long = emoji.repeat(6);
-    // The host and session names take 13 columns, and the shortest tab name takes ten.
     for groups in [1, 2] {
         bar.tabs(&[
             grouped(tab(0, &long, true), 0, &long),
             grouped(tab(1, emoji, false), groups - 1, &long),
         ]);
-        for columns in 24..80 {
+        for columns in 1..80 {
             for row in bar.render(2, columns) {
                 let filled = row.chars().count();
                 assert!(filled < columns, "{filled} of {columns}: {row}");
@@ -557,6 +560,103 @@ fn tab_bar_fits_joined_emoji_by_the_columns_the_terminal_fills() {
     assert_eq!(ellipsize(emoji, 3), "👩…");
     // Some emoji fill fewer columns than their text width, which then decides.
     assert_eq!(ellipsize("❤\u{fe0f}", 1), "…");
+}
+
+/// A short row gives up the session name, then most of the active name, then the host name, and is
+/// cut last. The group row does the same for its active group.
+#[test]
+fn tab_bar_gives_up_space_in_order_and_keeps_targets_inside_the_row() {
+    let mut bar = Bar::on("zeus");
+    let name = "deploy-staging";
+    let mut info = mode(true);
+    info.session_name = Some(SessionName::from("payments-api-refactor"));
+    info.session_ancestry = vec![SessionName::from("parent")];
+    let session = " zeus (payments-api-refactor)  deploy-… ";
+    for (groups, nested, expected) in [
+        (
+            1,
+            false,
+            [(41, session), (40, " zeus  deploy-staging  other  + ")],
+        ),
+        (
+            2,
+            false,
+            [(41, session), (40, " zeus  deploy-staging  other  + ")],
+        ),
+        (
+            1,
+            true,
+            [
+                (50, " zeus (parent ▸ payments-api-refactor)  deploy-… "),
+                (49, " zeus  deploy-staging  other  + "),
+            ],
+        ),
+    ] {
+        info.host_fullscreen = Some(nested);
+        bar.mode(&info);
+        bar.tabs(&[
+            grouped(tab(0, name, true), 0, name),
+            grouped(tab(1, "other", false), groups - 1, "other"),
+        ]);
+        let narrow = [
+            (17, " zeus  deploy-… "),
+            (16, " zeus  deploy… "),
+            (12, " zeus  de… "),
+            (11, " ze…  de… "),
+            (10, " z…  de… "),
+            // Nothing of the host name is left to read.
+            (9, " deplo… "),
+            (6, " de… "),
+            (5, " de…"),
+            (3, " d"),
+            (2, " "),
+            (1, ""),
+        ];
+        for (columns, row) in expected.into_iter().chain(narrow) {
+            let frame = bar.render(2, columns);
+            assert_eq!(frame.len(), groups as usize);
+            assert_eq!(frame[0], row, "{groups} groups, {columns} columns");
+            let breadcrumb = nested && row.contains("parent");
+            assert_eq!(bar.drawn(Target::HostSession), breadcrumb);
+        }
+        assert_eq!(bar.render(2, 9).pop().unwrap(), " deplo… ");
+        for columns in 1..=80 {
+            for (index, row) in bar.render(2, columns).iter().enumerate() {
+                let regions = bar.0.plugin().regions.iter();
+                let end = regions
+                    .filter(|region| region.row == index)
+                    .map(|region| region.columns.end)
+                    .max();
+                assert!(end.unwrap() <= row.chars().count() && row.chars().count() < columns);
+            }
+        }
+    }
+    // Flags leave part of the name, and the clients go first when the tile itself is cut.
+    let mut flagged = tab(0, name, true);
+    flagged.has_bell_notification = true;
+    flagged.other_focused_clients = [1, 2].map(ClientId::new).into();
+    bar.tabs(std::slice::from_ref(&flagged));
+    for (columns, row) in [
+        (21, " zeus  dep… [!] [  ]"),
+        (20, " zeus  de… [!] [  ]"),
+        (19, " ze…  de… [!] [  ]"),
+        (12, " de… [!] [ "),
+        (9, " de… [!]"),
+    ] {
+        assert_eq!(bar.render(1, columns)[0], row, "{columns}");
+    }
+    // The arrows and wide characters are cut whole.
+    bar.mode(&mode(false));
+    bar.tabs(&[tab(0, "界界界", true)]);
+    for (columns, row) in [
+        (8, format!("{ARROW} 界 … {ARROW}")),
+        (7, format!("{ARROW} 界 … ")),
+        (5, format!("{ARROW} 界 ")),
+        (4, format!("{ARROW} ")),
+        (2, ARROW.to_string()),
+    ] {
+        assert_eq!(bar.render(1, columns)[0], row, "{columns}");
+    }
 }
 
 #[test]
