@@ -4678,6 +4678,68 @@ fn provider_status_row_shows_its_text_instead_of_activating() {
     assert!(frame.contains("status-a is not ready"), "{frame}");
 }
 
+/// The text of a status row goes when the row says something else or is gone. Other errors stay.
+#[test]
+fn provider_status_row_text_goes_when_its_row_is_replaced_or_removed() {
+    for (after, row_changes) in [
+        (&["b", "status-a"][..], false),
+        (&["b"], true),
+        (&["status-c", "b"], true),
+        (&[], true),
+    ] {
+        let mut view = SourceView::new();
+        view.reply(&["status-a"]);
+        view.paint();
+        assert_eq!(view.enter(), None);
+        view.reply(after);
+        let frame = view.paint();
+        // The row itself shows the text too, so look only at the palette's last line of text.
+        let footer = frame.lines().rev().nth(1).unwrap();
+        assert_eq!(
+            footer.contains("status-a is not ready"),
+            !row_changes,
+            "{frame}"
+        );
+
+        view.reply(&["status-a"]);
+        view.palette.set_error("SSH unavailable".into());
+        view.reply(after);
+        let frame = view.paint();
+        assert!(frame.contains("SSH unavailable"), "{frame}");
+    }
+}
+
+#[test]
+fn provider_status_row_text_goes_when_the_same_row_reports_another_state() {
+    let mut view = SourceView::new();
+    let row = |description: &str| {
+        let mut row = entry("machine", "box", EntryKind::Plugin);
+        row.description = description.into();
+        section("Sessions", vec![row])
+    };
+    let marked = || ["machine".to_owned()].into();
+    let mut show = |description: &str, status| {
+        view.palette
+            .set_source_section(row(description), status, Some(String::new()));
+        let frame = view.paint();
+        assert_eq!(view.enter().is_some(), frame.contains("Running"), "{frame}");
+        frame
+    };
+    show("loading", marked());
+    // Enter in `show` put the row's text in the footer. An unchanged row keeps it.
+    let twice = |frame: &str| frame.matches("loading").count() == 2;
+    assert!(twice(&show("loading", marked())));
+    let frame = show("discovery failed", marked());
+    assert!(!frame.contains("loading"), "{frame}");
+    let frame = show("Running", Default::default());
+    assert!(!frame.contains("discovery failed"), "{frame}");
+    // The same row can also become a destination without changing its text.
+    show("loading", marked());
+    view.palette
+        .set_source_section(row("loading"), Default::default(), Some(String::new()));
+    assert!(!twice(&view.paint()));
+}
+
 #[test]
 fn provider_status_row_the_user_chose_is_held() {
     let mut view = SourceView::new();

@@ -245,15 +245,32 @@ struct SourceRows {
     await_draw: bool,
 }
 
+/// What a status row says when the user chooses it.
+fn status_text(entry: &Entry) -> String {
+    plain_text(if entry.description.trim().is_empty() {
+        &entry.label
+    } else {
+        &entry.description
+    })
+}
+
 enum PaletteError {
     Message(String),
-    Number { bounds: String, label: String },
+    /// What the status row `id` said when the user chose it.
+    Status {
+        id: String,
+        text: String,
+    },
+    Number {
+        bounds: String,
+        label: String,
+    },
 }
 
 impl PaletteError {
     fn footer(&self, width: usize) -> String {
         match self {
-            Self::Message(message) => message.clone(),
+            Self::Message(message) | Self::Status { text: message, .. } => message.clone(),
             Self::Number { bounds, label } => {
                 // Never clip a bound into a different number when the palette shrinks.
                 if terminal_width(bounds) > width {
@@ -786,6 +803,15 @@ impl CommandPalette {
         let source = self.frame.source.get_or_insert_default();
         source.status_ids = status_ids;
         source.answered = answered;
+        if let Some(PaletteError::Status { id, text }) = &self.frame.error
+            && !(self.is_status(id)
+                && section
+                    .entries
+                    .iter()
+                    .any(|entry| entry.id == *id && status_text(entry) == *text))
+        {
+            self.frame.error = None;
+        }
         let sections = vec![section];
         if self.frame.sections == sections {
             return;
@@ -1388,10 +1414,11 @@ impl CommandPalette {
         self.frame.error = None;
     }
 
-    /// Remove `message` if it is the error on screen. A different error stays.
-    pub fn resolve_error(&mut self, message: &str) {
+    /// Remove `message` if it is the error on screen, and show `replacement` instead. A different
+    /// error stays.
+    pub fn resolve_error(&mut self, message: &str, replacement: Option<String>) {
         if matches!(&self.frame.error, Some(PaletteError::Message(shown)) if shown == message) {
-            self.frame.error = None;
+            self.frame.error = replacement.map(PaletteError::Message);
         }
     }
 
@@ -1829,12 +1856,10 @@ impl CommandPalette {
                         return Outcome::None;
                     }
                     if self.is_status(&entry.id) {
-                        let state = if entry.description.trim().is_empty() {
-                            &entry.label
-                        } else {
-                            &entry.description
-                        };
-                        self.set_error(plain_text(state));
+                        self.frame.error = Some(PaletteError::Status {
+                            id: entry.id.clone(),
+                            text: status_text(entry),
+                        });
                         return Outcome::None;
                     }
                     return Outcome::Activate(entry.id.clone());

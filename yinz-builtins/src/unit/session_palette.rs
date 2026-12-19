@@ -435,6 +435,43 @@ fn a_search_for_a_name_does_not_match_the_counts_and_ages_of_other_rows() {
     );
 }
 
+/// The row shows the tab number first, but is searched in the order that it always was.
+#[test]
+fn a_search_for_a_pane_does_not_match_the_order_its_row_is_shown_in() {
+    let zsh = PaneId::from_legacy(0, false);
+    let live = ["api-dev", "beta", "notes", "web"].map(|name| {
+        let mut state = session(name, name == "web");
+        state.tabs = vec![tab(0, 0, "Tab #1")];
+        let panes = vec![pane(zsh, "zsh")];
+        state.panes.panes.insert(TabPosition::new(0), panes);
+        state
+    });
+    let snapshot = SessionListSnapshot {
+        live_sessions: live.into(),
+        ..Default::default()
+    };
+    let obs = || observation(&snapshot, None);
+    let mut test = PickerTest::new(Kind::Panes);
+    let all = test.page("", obs());
+    let shown: Vec<_> = all.iter().map(|row| row.description.as_str()).collect();
+    assert_eq!(
+        shown,
+        [
+            "Tab 1 · Running · api\\-dev · Tab \\#1",
+            "Tab 1 · Running · beta · Tab \\#1",
+            "Tab 1 · Running · notes · Tab \\#1",
+            "Tab 1 · Running · web · Tab \\#1",
+        ]
+    );
+    for query in ["beta", "zsh beta", "beta · Tab #1 (tab 1) · Running"] {
+        let found = test.page(query, obs());
+        assert_eq!(found.len(), 1, "{query}: {found:?}");
+        assert_eq!(found[0].id, all[1].id);
+    }
+    assert_eq!(test.page("zsh tab 1 running", obs()).len(), all.len());
+    assert!(test.page("Tab 1 · Running · beta", obs()).is_empty());
+}
+
 #[test]
 fn long_discovery_status_labels_keep_distinguishing_host_text() {
     let snapshot = SessionListSnapshot::default();
@@ -1035,8 +1072,8 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
     assert!(rows[1].description.ends_with('…'));
     for query in [
         "displayed name Exited (6)",
-        "Tab 1 · Exited (6) · local",
-        "Tab 1 · Exited (6) · local displayed name",
+        "shell title local",
+        "local · displayed name (tab 1) · Exited (6)",
     ] {
         let exited = test.page(query, observation(&snapshot, None));
         assert_eq!(exited.len(), 1, "{query}");
@@ -1115,14 +1152,9 @@ fn typed_pane_focus_checks_eligibility_and_follows_moves_within_the_session() {
             .description
             .starts_with(&format!("Tab {number} · Running · ")));
         assert!(rows[index].description.ends_with('…'));
-        for query in [
-            format!("{shared} (tab {number})"),
-            rows[index].description.clone(),
-        ] {
-            let matched = test.page(&query, obs());
-            assert_eq!(matched.len(), 1, "{query}");
-            assert_eq!(matched[0].id, rows[index].id);
-        }
+        let matched = test.page(&format!("{shared} (tab {number})"), obs());
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, rows[index].id);
         assert_eq!(test.resolve(&rows[index], obs()), Ok(Intent::FocusPane(id)));
     }
 }

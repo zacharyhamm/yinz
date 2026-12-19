@@ -2356,7 +2356,7 @@ fn session_palette_distinguishes_colliding_ssh_aliases() {
 }
 
 /// The session did not close, so its row stays highlighted below the reason while its machine is
-/// asked again, and Enter then tries again.
+/// asked again, and Enter then tries again. Messages about waiting end when the check does.
 #[test]
 fn session_palette_keeps_the_highlight_after_a_failed_remote_switch() {
     use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
@@ -2364,19 +2364,21 @@ fn session_palette_keeps_the_highlight_after_a_failed_remote_switch() {
     let paths = yinz_integration_tests::test_env::paths();
     yinz_runtime::remote_hosts::remember(paths.cache_dir(), "box").unwrap();
     let bin = tempfile::tempdir().unwrap();
-    let (hold, attempts) = (bin.path().join("hold"), bin.path().join("attempts"));
+    let [hold, deny, attempts] = ["hold", "deny", "attempts"].map(|name| bin.path().join(name));
     let sessions = serde_json::json!({
         "yinz_version": VERSION,
         "contract_version": CLIENT_SERVER_CONTRACT_VERSION,
         "bootstrap_version": REMOTE_BOOTSTRAP_VERSION,
         "sessions": [["work", {"secs": 60, "nanos": 0}, "Running"]],
     });
-    // The machine lists its session, after `hold` is gone, and refuses every attachment.
+    // The machine answers after `hold` is gone. It lists its session unless `deny` exists, and
+    // refuses every attachment.
     yinz_test_support::write_warm_script(
         &bin.path().join("ssh"),
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n*remote-sessions*) while [ -e '{}' ]; do sleep 0.05; done; echo '{sessions}' ;;\n*) echo attempt >> '{}'; echo 'Connection refused' >&2; exit 255 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$*\" in\n*remote-sessions*) while [ -e '{}' ]; do sleep 0.05; done; [ -e '{}' ] && exit 255; echo '{sessions}' ;;\n*) echo attempt >> '{}'; echo 'Connection refused' >&2; exit 255 ;;\nesac\n",
             hold.display(),
+            deny.display(),
             attempts.display()
         ),
     );
@@ -2425,9 +2427,43 @@ fn session_palette_keeps_the_highlight_after_a_failed_remote_switch() {
     yinz.wait_until("the reason stays when the machine has answered", |s| {
         failed(s) && !s.contains("Not confirmed")
     });
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(&deny, "").unwrap();
     yinz.send_stdin(&keys::ENTER);
-    yinz.wait_until("Enter tries again without another selection", |_| {
-        attempted() > first
+    yinz.wait_until("Enter tries again without another selection", |s| {
+        attempted() > first && failed(s) && s.contains("Not confirmed")
+    });
+
+    // Toasts repeat each message and cover the end of the palette's own line.
+    let says = |s: &yinz_integration_tests::GridSnapshot, text: &str| {
+        s.contains(&format!("│{text}")) && highlighted(s, "box / work")
+    };
+    let check_failed = |s: &yinz_integration_tests::GridSnapshot| {
+        says(s, "Select again to retry: discovery failed")
+    };
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the machine is still being asked", |s| {
+        says(s, "Still checking this machine")
+    });
+    std::fs::remove_file(&hold).unwrap();
+    yinz.wait_until("the failure replaces the first message", check_failed);
+
+    std::fs::write(&hold, "").unwrap();
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the machine is asked again", |s| {
+        says(s, "Checking again: discovery failed")
+    });
+    std::fs::remove_file(&hold).unwrap();
+    yinz.wait_until("the failure replaces the second message", check_failed);
+
+    std::fs::remove_file(&deny).unwrap();
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the session is listed again without a message", |s| {
+        highlighted(s, "box / work")
+            && !s.contains("Not confirmed")
+            && ["Checking again", "Select again"]
+                .iter()
+                .all(|text| !says(s, text))
     });
     yinz.quit();
 }

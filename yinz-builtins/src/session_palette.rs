@@ -13,7 +13,7 @@ use std::{
     rc::Rc,
 };
 use yinz_plugin_sdk::{
-    palette::{escape_literal, sanitize, Reply, Scope, View},
+    palette::{escape_literal, sanitize, Reply, ResolvedError, Scope, View},
     types::{
         data::{ConnectToSession, PaneId, PaneInfo, SessionInfo, SessionListSnapshot, TabInfo},
         internal_ids::{SessionName, TabId, TabPosition},
@@ -202,7 +202,7 @@ pub struct Choice {
     /// The row reports a machine's state and is not a destination.
     pub status: bool,
     /// The message that this reply makes out of date.
-    pub resolves: Option<String>,
+    pub resolves: Option<ResolvedError>,
     pub action: Action,
 }
 
@@ -403,11 +403,17 @@ impl Pickers {
             Kind::Sessions => {
                 let inventory = observation.inventory()?;
                 // Every later page repeats this, because the palette can discard a reply.
-                resolved = active
-                    .waiting
-                    .as_ref()
-                    .filter(|(machine, _)| unanswered(inventory, machine).is_none())
-                    .map(|(_, message)| message.clone());
+                resolved = active.waiting.as_ref().and_then(|(machine, message)| {
+                    let replacement = match unanswered(inventory, machine) {
+                        Some(LOADING) => return None,
+                        Some(reason) => Some(format!("Select again to retry: {}", failure(reason))),
+                        None => None,
+                    };
+                    Some(ResolvedError {
+                        error: message.clone(),
+                        replacement,
+                    })
+                });
                 inventory_rows(&active.keep_unanswered(inventory), observation.sessions)
             },
             Kind::Saved => saved_rows(observation.sessions),
@@ -441,6 +447,7 @@ impl Pickers {
             let display_label = label.as_deref().unwrap_or(&full_label);
             let label = clip_line(display_label, "Unnamed destination", TEXT_BYTES);
             let description = single_line(&row.description);
+            // A pane is searched in the order that its row had before the tab number came first.
             let (description, pane_search) = if let Some((tab, status)) = row.pane_status {
                 (
                     format!("Tab {tab} · {status} · {description}"),
@@ -453,9 +460,11 @@ impl Pickers {
                 query_lower.is_empty()
                     || subsequence(&query_lower, &format!("{label} {summary}").to_lowercase())
             };
-            let searched = row.search.unwrap_or(&description);
+            let searched = pane_search
+                .as_deref()
+                .or(row.search)
+                .unwrap_or(&description);
             if matches_query(&full_label, searched)
-                || pane_search.is_some_and(|summary| matches_query(&full_label, &summary))
                 || (display_label != full_label && matches_query(display_label, searched))
                 || matches_query(&label, &clip_line(searched, "", TEXT_BYTES))
             {
@@ -752,6 +761,10 @@ fn unanswered<'a>(inventory: &'a Inventory, destination: &Destination) -> Option
         .filter(|status| *status != NO_SESSIONS)
 }
 
+fn failure(reason: &str) -> String {
+    display(reason, "No answer")
+}
+
 fn effective_machine<'a>(
     inventory: &'a Inventory,
     destination: &'a Destination,
@@ -1045,7 +1058,7 @@ fn resolve_named(
             Some(LOADING) => Err(STILL_LOADING.into()),
             Some(reason) => Ok(Intent::DiscoverAgain(format!(
                 "Checking again: {}",
-                display(reason, "No answer")
+                failure(reason)
             ))),
             None => Err(STALE_SESSION.into()),
         };

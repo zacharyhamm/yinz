@@ -1,7 +1,7 @@
 use super::*;
 use std::time::Duration;
 use yinz_plugin_sdk::{
-    palette::{Action as Row, Command, Context, Field, Message, Reply, Scope, View},
+    palette::{Action as Row, Command, Context, Field, Message, Reply, ResolvedError, Scope, View},
     testing::{parent, Harness},
     types::{
         command_palette::ActionViewport,
@@ -926,8 +926,14 @@ fn a_failed_switch_to_another_machine_can_be_tried_again() {
 
     t.inventory = Some(on_box(None, failure));
     t.poll(3);
-    let kept = vec![machine(failure), work("Running · Not confirmed")];
-    let found = t.find(&view, "", kept);
+    let failed = Row {
+        resolves: Some(ResolvedError {
+            error: reason.into(),
+            replacement: Some(format!("Select again to retry: {failure}")),
+        }),
+        ..machine(failure)
+    };
+    let found = t.find(&view, "", vec![failed, work("Running · Not confirmed")]);
     t.poll(3);
     t.cancels(3);
     let reason = format!("Checking again: {failure}");
@@ -936,7 +942,10 @@ fn a_failed_switch_to_another_machine_can_be_tried_again() {
     t.inventory = Some(on_box(Some("work"), "Running"));
     t.poll(4);
     let back = Row {
-        resolves: Some(reason),
+        resolves: Some(ResolvedError {
+            error: reason,
+            replacement: None,
+        }),
         ..work("Running")
     };
     let found = t.find(&view, "", vec![back]);
@@ -953,9 +962,10 @@ fn a_failed_switch_to_another_machine_can_be_tried_again() {
     t.run(&found, "row:1", &[], done("Session switch requested"));
 }
 
-/// The palette removes the message that `resolves` repeats. The reason for a failed switch stays.
+/// The palette removes or replaces the message that `resolves` repeats. The reason for a failed
+/// switch stays.
 #[test]
-fn a_message_about_waiting_for_a_machine_ends_when_the_machine_answers() {
+fn a_message_about_waiting_for_a_machine_ends_when_the_check_does() {
     let failure = "discovery failed; check SSH and Yinz versions";
     let on_box = |name: Option<&str>, status: &str| Inventory {
         current_machine: Destination::Local,
@@ -972,11 +982,18 @@ fn a_message_about_waiting_for_a_machine_ends_when_the_machine_answers() {
         status: true,
         ..item("row:2", "box", status)
     };
-    let work = |status: &str, resolves: Option<&str>| Row {
-        resolves: resolves.map(str::to_owned),
+    let resolves = |error: &str, replacement: Option<&str>| {
+        Some(ResolvedError {
+            error: error.into(),
+            replacement: replacement.map(str::to_owned),
+        })
+    };
+    let work = |status: &str, resolves: Option<ResolvedError>| Row {
+        resolves,
         ..item("row:1", "box / work", status)
     };
     let kept = || work("Running · Not confirmed", None);
+    let retry = format!("Select again to retry: {failure}");
     let again = format!("Checking again: {failure}");
     for (status, message) in [
         (
@@ -1020,15 +1037,27 @@ fn a_message_about_waiting_for_a_machine_ends_when_the_machine_answers() {
             discovery = 4;
         }
         t.fails(&found, "row:1", &[], message);
+        t.inventory = Some(on_box(None, "loading…"));
         t.poll(discovery);
-        t.find(&view, "", vec![machine(status), kept()]);
+        t.find(&view, "", vec![machine("loading…"), kept()]);
 
         // The palette can discard a reply, so each one repeats the message.
+        t.inventory = Some(on_box(None, failure));
+        for _ in 0..2 {
+            t.poll(discovery);
+            let failed = Row {
+                resolves: resolves(message, Some(&retry)),
+                ..machine(failure)
+            };
+            t.find(&view, "", vec![failed, kept()]);
+        }
+
         t.inventory = Some(on_box(Some("work"), "Running"));
         let mut found = None;
         for _ in 0..2 {
             t.poll(discovery);
-            found = Some(t.find(&view, "", vec![work("Running", Some(message))]));
+            let back = work("Running", resolves(message, None));
+            found = Some(t.find(&view, "", vec![back]));
         }
         let switch = discovery + 1;
         t.poll(discovery);

@@ -448,11 +448,36 @@ fn palette_action_status_and_resolved_error_are_omitted_unless_set() {
 
     let reporting = Action {
         status: true,
-        resolves: Some("Still checking".into()),
+        resolves: Some(ResolvedError {
+            error: "Still checking".into(),
+            replacement: None,
+        }),
         ..action
     };
     let value = serde_json::to_value(&reporting).unwrap();
     assert_eq!(value["status"], true);
-    assert_eq!(value["resolves"], "Still checking");
+    assert_eq!(
+        value["resolves"],
+        serde_json::json!({"error": "Still checking"})
+    );
     assert_eq!(serde_json::from_value::<Action>(value).unwrap(), reporting);
+
+    let replacing = |error: &str, replacement: &str| Action {
+        resolves: Some(ResolvedError {
+            error: error.into(),
+            replacement: Some(replacement.into()),
+        }),
+        ..reporting.clone()
+    };
+    let replaced = replacing("Still checking", "Failed");
+    let value = serde_json::to_value(&replaced).unwrap();
+    assert_eq!(
+        value["resolves"],
+        serde_json::json!({"error": "Still checking", "replacement": "Failed"})
+    );
+    assert_eq!(serde_json::from_value::<Action>(value).unwrap(), replaced);
+    validate_actions(&[replaced]).unwrap();
+    for invalid in [replacing("\u{1b}", "Failed"), replacing("Failed", "\u{1b}")] {
+        assert!(validate_actions(&[invalid]).is_err());
+    }
 }

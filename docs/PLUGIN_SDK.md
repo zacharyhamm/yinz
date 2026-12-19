@@ -1184,10 +1184,12 @@ when false. Hosts older than the flag reject a reply that sets it.
 
 An error from a choice stays in the palette until the next choice or query edit. If
 the source later finds that the error is out of date, such as "Still loading" for a
-row that is now ready, set `Choice::resolves` in the Rust SDK to the exact text on
-any row of its reply. The palette removes the error only if it still shows that
-text. Repeat it in later replies, because the palette can discard one. On the wire
-this is the action's optional `"resolves"` string. Older hosts reject it.
+row that is now ready, set `Choice::resolves` in the Rust SDK on any row of its
+reply. The palette removes the error only if it still shows exactly `error`, and
+shows `replacement` instead if there is one. Repeat it in later replies, because the
+palette can discard one. On the wire this is the action's optional `"resolves"`
+object with `"error"` and an optional `"replacement"`. Older hosts reject it. The
+text of a status row goes away by itself when the row changes or is removed.
 
 Replies still have the 100-action and 256 KiB limits; fetching is cancellable in
 the usual way when the query or view changes.

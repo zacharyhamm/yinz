@@ -58,11 +58,23 @@ pub struct Action {
     /// The row reports a state and is not a destination. Choosing it shows its text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub status: bool,
-    /// An error from this provider that the row's reply makes out of date. The palette removes
-    /// it if it still shows exactly this text.
+    /// An error from this provider that the row's reply makes out of date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
-    pub resolves: Option<String>,
+    pub resolves: Option<ResolvedError>,
+}
+
+/// The palette removes `error` if it still shows exactly this text.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PaletteResolvedError"))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedError {
+    pub error: String,
+    /// The error to show instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub replacement: Option<String>,
 }
 
 /// Ordered table column. Width is a preferred terminal-cell width; omission fills
@@ -382,8 +394,9 @@ pub fn validate_actions(actions: &[Action]) -> Result<(), String> {
         label(&action.label)?;
         label(&action.handle)?;
         plain_text(&action.description)?;
-        if let Some(message) = &action.resolves {
-            plain_text(message)?;
+        if let Some(resolved) = &action.resolves {
+            plain_text(&resolved.error)?;
+            plain_text(resolved.replacement.as_deref().unwrap_or_default())?;
         }
         if let Some(cells) = &action.cells {
             if cells.is_empty() || cells.len() > 16 {

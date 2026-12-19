@@ -10552,15 +10552,15 @@ fn plugin_palette_refresh_sends_nothing_after_the_held_row_is_gone() {
 #[test]
 fn plugin_palette_refresh_removes_only_the_error_it_resolves() {
     use yinz_bus::command_palette::Instruction;
-    use yinz_types::command_palette::{Command, Reply};
+    use yinz_types::command_palette::{Command, Reply, ResolvedError};
     let mut view = SourceView::open(screen());
     view.discovered();
     view.reply(&["a"]);
     view.paint();
-    let refresh = |view: &mut SourceView, resolves: Option<&str>| {
+    let answer = |view: &mut SourceView, resolves| {
         view.refresh();
         let action = yinz_types::command_palette::Action {
-            resolves: resolves.map(str::to_owned),
+            resolves,
             ..source_action("a", 0)
         };
         view.command(Command::Reply {
@@ -10570,6 +10570,15 @@ fn plugin_palette_refresh_removes_only_the_error_it_resolves() {
             }),
         });
         view.paint()
+    };
+    let resolved = |error: &str, replacement: Option<&str>| {
+        Some(ResolvedError {
+            error: error.into(),
+            replacement: replacement.map(str::to_owned),
+        })
+    };
+    let refresh = |view: &mut SourceView, error: Option<&str>| {
+        answer(view, error.and_then(|error| resolved(error, None)))
     };
     view.fail("Still checking");
     assert!(view.paint().contains("Still checking"));
@@ -10581,8 +10590,18 @@ fn plugin_palette_refresh_removes_only_the_error_it_resolves() {
     assert!(!frame.contains("Still checking"), "{frame}");
     assert!(frame.contains("Enter Choose"), "{frame}");
 
+    // A replacement appears only where the error was, however often the provider repeats it.
+    view.fail("Still checking");
+    for _ in 0..2 {
+        let frame = answer(&mut view, resolved("Still checking", Some("Check failed")));
+        assert!(!frame.contains("Still checking"), "{frame}");
+        assert!(frame.contains("Check failed"), "{frame}");
+    }
+
     view.fail("SSH unavailable");
     let frame = refresh(&mut view, Some("Still checking"));
+    assert!(frame.contains("SSH unavailable"), "{frame}");
+    let frame = answer(&mut view, resolved("Still checking", Some("Check failed")));
     assert!(frame.contains("SSH unavailable"), "{frame}");
     for (error, shown) in [("Other", true), ("SSH unavailable", false)] {
         view.screen

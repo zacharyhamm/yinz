@@ -46,9 +46,9 @@ pub struct Choice {
     /// The row reports a state and is not a destination: the palette does not highlight it by
     /// itself, and choosing it shows its description, or its label without one.
     pub status: bool,
-    /// An error from an earlier choice that a source's reply makes out of date. The palette
-    /// removes it if it still shows exactly this text.
-    pub resolves: Option<String>,
+    /// An error from an earlier choice that a source's reply makes out of date, and what to
+    /// show instead, if anything.
+    pub resolves: Option<ResolvedError>,
     callback: Callback,
 }
 impl Choice {

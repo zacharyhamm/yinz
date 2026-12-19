@@ -307,7 +307,7 @@ fn command_boundaries() {
 
 /// Hosts older than the flag reject it, so an ordinary action must not carry it.
 #[test]
-fn palette_action_status_is_omitted_unless_set() {
+fn palette_action_status_and_resolved_error_are_omitted_unless_set() {
     let reply = |action: Value| {
         json!({"CommandPalette":{
             "type":"reply",
@@ -329,4 +329,18 @@ fn palette_action_status_is_omitted_unless_set() {
     command(&explicit, true);
     assert_eq!(encode(decode_command(explicit).unwrap()), plain);
     command(&reply(action(json!({"status":"yes"}))), false);
+    for resolves in [
+        json!({"error":"old"}),
+        json!({"error":"old","replacement":"new"}),
+    ] {
+        let resolving = reply(action(json!({ "resolves": resolves })));
+        command(&resolving, true);
+        assert_eq!(
+            encode(decode_command(resolving.clone()).unwrap()),
+            resolving
+        );
+    }
+    for resolves in [json!("old"), json!({"replacement":"new"})] {
+        command(&reply(action(json!({ "resolves": resolves }))), false);
+    }
 }

@@ -398,6 +398,12 @@ mod managed {
             handle: token(n),
         }
     }
+    fn resolved() -> ResolvedError {
+        ResolvedError {
+            error: "Still checking".into(),
+            replacement: Some("Failed".into()),
+        }
+    }
     fn discover(t: &mut Test, n: usize) {
         reply(
             t,
@@ -430,7 +436,7 @@ mod managed {
             item.aliases.push("alias".into());
             item.cells = Some(vec!["cell".into()]);
             item.status = true;
-            item.resolves = Some("Still checking".into());
+            item.resolves = Some(resolved());
             Ok(Outcome::Complete {
                 notification: "done".into(),
                 view: Some(Page::Actions(ActionList {
@@ -492,7 +498,7 @@ mod managed {
         row.aliases.push("alias".into());
         row.cells = Some(vec!["cell".into()]);
         row.status = true;
-        row.resolves = Some("Still checking".into());
+        row.resolves = Some(resolved());
         reply(
             &mut t,
             s.clone(),

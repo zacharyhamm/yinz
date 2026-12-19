@@ -12916,7 +12916,19 @@
           "type": "string"
         },
         "resolves": {
-          "type": "string"
+          "additionalProperties": false,
+          "properties": {
+            "error": {
+              "type": "string"
+            },
+            "replacement": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "type": "object"
         },
         "status": {
           "type": "boolean"
