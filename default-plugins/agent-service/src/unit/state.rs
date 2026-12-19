@@ -1,4 +1,5 @@
 use super::*;
+use crate::Host;
 use agent_proto::{
     service_api::SnapshotSubscription,
     wire::{AgentEvent, AgentHook, AGENT_COUNTS, AGENT_SNAPSHOT},
@@ -6,9 +7,10 @@ use agent_proto::{
 use project_data::store::Local;
 use serde_json::Value;
 use std::cell::RefCell;
+use yinz_plugin_protocol::TypedReply;
 
 pub(crate) const TERM: TerminalId = TerminalId::new(7);
-const FIRST: TabId = TabId::new(10);
+pub(crate) const FIRST: TabId = TabId::new(10);
 const SECOND: TabId = TabId::new(20);
 const SUBSCRIBER: PluginId = PluginId::new(1);
 
@@ -47,7 +49,7 @@ pub(crate) fn report(buckets: impl IntoIterator<Item = (usize, Vec<PaneInfo>)>) 
     }
 }
 
-fn session(name: &str, panes: PaneManifest, tabs: Vec<TabInfo>) -> SessionInfo {
+pub(crate) fn session(name: &str, panes: PaneManifest, tabs: Vec<TabInfo>) -> SessionInfo {
     SessionInfo {
         name: SessionName::new(name),
         host_id: Some(HostId::new("checkpoint-host")),
@@ -95,20 +97,48 @@ pub(crate) fn payload(messages: &[MessageToPlugin], name: &str) -> Value {
     serde_json::from_str(message.message_payload.as_deref().unwrap()).unwrap()
 }
 
-fn backend() -> CheckedBackend {
+pub(crate) fn backend() -> CheckedBackend {
     let local = Local::shared("agent-service");
     local.define_all(&store::shared_defs()).unwrap();
     CheckedBackend {
         local,
         impairment: None,
         reads: RefCell::default(),
+        raced: RefCell::default(),
+        refuses_writes: false,
     }
 }
 
-struct CheckedBackend {
+pub(crate) struct CheckedBackend {
     local: Local,
-    impairment: Option<(&'static str, bool)>,
+    pub(crate) impairment: Option<(&'static str, bool)>,
     reads: RefCell<Vec<String>>,
+    /// Another writer's batch, committed right after the next read.
+    pub(crate) raced: RefCell<Vec<Mutation>>,
+    pub(crate) refuses_writes: bool,
+}
+
+/// A host that records every command and answers it from a closure.
+pub(crate) struct Script<F> {
+    pub(crate) commands: Vec<PluginCommand>,
+    reply: F,
+}
+
+impl<F: FnMut(&PluginCommand) -> Result<TypedReply>> Script<F> {
+    pub(crate) fn new(reply: F) -> Self {
+        Self {
+            commands: Vec::new(),
+            reply,
+        }
+    }
+}
+
+impl<F: FnMut(&PluginCommand) -> Result<TypedReply>> Host for Script<F> {
+    fn command(&mut self, command: PluginCommand) -> Result<TypedReply> {
+        let reply = (self.reply)(&command);
+        self.commands.push(command);
+        reply
+    }
 }
 
 impl Backend for CheckedBackend {
@@ -123,6 +153,10 @@ impl Backend for CheckedBackend {
         }
         let mut rows = self.local.fetch(request)?;
         rows.truncated |= impairment.is_some();
+        let raced = self.raced.take();
+        if !raced.is_empty() {
+            self.local.apply(raced).unwrap();
+        }
         Ok(rows)
     }
 
@@ -135,6 +169,9 @@ impl Backend for CheckedBackend {
     }
 
     fn apply(&self, mutations: Vec<Mutation>) -> std::result::Result<ApplyReport, WriteError> {
+        if self.refuses_writes {
+            return Err(WriteError::Failed("injected write failure".into()));
+        }
         self.local.apply(mutations)
     }
 
@@ -951,7 +988,10 @@ fn split_reports_hold_the_previous_view_until_reorder_or_move_settles() {
     assert_eq!(view.focused, Some(8));
 }
 
-fn seed_projects<'a>(db: &CheckedBackend, names: impl IntoIterator<Item = (&'a str, Option<i64>)>) {
+pub(crate) fn seed_projects<'a>(
+    db: &CheckedBackend,
+    names: impl IntoIterator<Item = (&'a str, Option<i64>)>,
+) {
     db.apply(
         names
             .into_iter()
@@ -965,7 +1005,7 @@ fn seed_projects<'a>(db: &CheckedBackend, names: impl IntoIterator<Item = (&'a s
     .unwrap();
 }
 
-fn assignment(owner: &Owner, tab: TabId, project: i64) -> Mutation {
+pub(crate) fn assignment(owner: &Owner, tab: TabId, project: i64) -> Mutation {
     Mutation::put(ASSIGNMENT)
         .uid(format!(
             "{}/{}/{}",

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use yinz_tile::prelude::provider::AgentProvider;
 use yinz_tile::prelude::*;
 
-const ASSIGNMENT: &str = "agent_assignment";
+pub(crate) const ASSIGNMENT: &str = "agent_assignment";
 
 #[derive(Default)]
 pub struct BootstrapLookup {
@@ -30,6 +30,12 @@ pub enum PaneChange {
         tab: Option<TabId>,
         checkout: Option<Location>,
         bubblewrap: Option<String>,
+    },
+    /// An accepted submission, or the end of a conversation in this pane. `submitted` is the
+    /// uncut prompt text, and `None` when there is none to keep.
+    Prompt {
+        conversation: String,
+        submitted: Option<String>,
     },
 }
 
@@ -167,6 +173,45 @@ impl State {
 
     pub fn bootstrapped(&self) -> bool {
         self.bootstrapped
+    }
+
+    pub(crate) fn has_counts_subscriber(&self) -> bool {
+        self.subscribers
+            .count_recipients(true, None)
+            .next()
+            .is_some()
+    }
+
+    pub(crate) fn has_tab(&self, id: TabId) -> bool {
+        self.tabs.contains(&id)
+    }
+
+    /// The agent kind of a pane the normal list shows. Hidden panes have none here.
+    pub(crate) fn visible_agent(&self, id: u32) -> Option<(&AgentPane, String)> {
+        let pane = self
+            .view
+            .panes
+            .iter()
+            .flatten()
+            .find(|pane| pane.pane_id == id)?;
+        Some((pane, self.kind(pane)?))
+    }
+
+    pub(crate) fn kind(&self, pane: &AgentPane) -> Option<String> {
+        provider::with_snapshot(&self.providers, || {
+            agents::classify(pane, &self.view.manual_kinds).map(|(kind, _)| kind)
+        })
+    }
+
+    /// Record an assignment after its row is committed.
+    pub(crate) fn record_assignment(&mut self, tab: TabId, project: String) {
+        self.view.tab_projects.insert(tab, project);
+    }
+
+    /// Record a registration after its row is committed.
+    pub(crate) fn record_manual_kind(&mut self, id: u32, kind: String) {
+        self.view.manual_kinds.insert(id, kind);
+        self.update_classification();
     }
 
     pub fn replace_providers(&mut self, providers: Vec<AgentProvider>) {

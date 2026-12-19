@@ -7,13 +7,13 @@ use yinz_tile::prelude::program_status::{ProgramState, ProgramStatusRecord};
 
 const INTERVAL: ElapsedMillis = ElapsedMillis::new(6000);
 
-fn hook(fields: Value) -> Observation {
+pub(crate) fn hook(fields: Value) -> Observation {
     let raw = fields.to_string();
     let hook = serde_json::from_str::<AgentHook>(&raw).unwrap();
     Observation::Hook(AgentEvent::from_hook("claude", TERM, &hook, raw))
 }
 
-fn question(conversation: &str, text: &str) -> Observation {
+pub(crate) fn question(conversation: &str, text: &str) -> Observation {
     hook(json!({
         "hook_event_name": "PreToolUse",
         "session_id": conversation,
@@ -32,7 +32,37 @@ fn notification(conversation: &str) -> Observation {
     }))
 }
 
-fn command(argv: &[&str], is_foreground: bool) -> Observation {
+pub(crate) fn submission(conversation: &str, prompt: Value) -> Observation {
+    hook(json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": conversation, "prompt": prompt,
+    }))
+}
+
+pub(crate) fn session_end(conversation: &str) -> Observation {
+    hook(json!({"hook_event_name": "SessionEnd", "session_id": conversation}))
+}
+
+fn prompt(conversation: &str, submitted: Option<&str>) -> (TerminalId, PaneChange) {
+    (
+        TERM,
+        PaneChange::Prompt {
+            conversation: conversation.into(),
+            submitted: submitted.map(str::to_owned),
+        },
+    )
+}
+
+/// A Claude pane whose provider reported an idle conversation.
+pub(crate) fn reported(conversation: &str) -> PaneInfo {
+    let mut terminal = pane(TERM, "shell", Some("claude"));
+    let mut agent = agents::registered_agent("claude", None);
+    agent.source = AgentSource::Reported;
+    agent.session_id = Some(conversation.into());
+    terminal.process.agent = Some(agent);
+    terminal
+}
+
+pub(crate) fn command(argv: &[&str], is_foreground: bool) -> Observation {
     Observation::Command {
         pane: TERM,
         argv: argv.iter().map(|arg| (*arg).into()).collect(),
@@ -303,21 +333,18 @@ fn checkout_recovers_on_hook_session_end() {
             json!({"hook_event_name": "SessionEnd", "session_id": "one"}),
         ));
         let cwd = terminal.process.cwd.as_deref().unwrap();
-        if newer_pty {
-            assert!(effects.panes.is_empty());
-        } else {
-            assert_eq!(
-                effects.panes,
-                [(
-                    TERM,
-                    PaneChange::Location {
-                        tab: Some(TabId::new(10)),
-                        checkout: Some(Location::new(None::<&str>, cwd)),
-                        bubblewrap: None,
-                    },
-                )]
-            );
+        let mut expected = vec![prompt("one", None)];
+        if !newer_pty {
+            expected.push((
+                TERM,
+                PaneChange::Location {
+                    tab: Some(TabId::new(10)),
+                    checkout: Some(Location::new(None::<&str>, cwd)),
+                    bubblewrap: None,
+                },
+            ));
         }
+        assert_eq!(effects.panes, expected);
         let messages = publish(&mut state);
         let snapshot = payload(&messages, AGENT_SNAPSHOT);
         assert_eq!(snapshot["panes"][0]["cwd"], cwd);
@@ -481,7 +508,7 @@ fn a_pane_outside_the_client_focus_candidates_notifies_before_session_end() {
     assert!(settle(&mut state, vec![terminal, a]).waiting.is_empty());
 }
 
-fn reading(text: &str, output_age: u64) -> BTreeMap<TerminalId, PaneContents> {
+pub(crate) fn reading(text: &str, output_age: u64) -> BTreeMap<TerminalId, PaneContents> {
     BTreeMap::from([(
         TERM,
         PaneContents {
@@ -595,4 +622,99 @@ fn suppression_drops_idle_baseline_and_idle_polls_change_only_the_snapshot() {
     assert_eq!(counts["idle"], 0);
     settle(&mut state, vec![editor]);
     assert!(payload(&publish(&mut state), AGENT_SNAPSHOT)["last_focused_agent"].is_null());
+}
+
+#[test]
+fn accepted_submissions_report_their_uncut_text() {
+    let mut state = state();
+    settle(&mut state, vec![pane(TERM, "shell", Some("claude"))]);
+    let long = "é".repeat(700);
+    for (text, expected) in [
+        (json!("  Fix the parser \n"), Some("Fix the parser")),
+        (json!(long), Some(long.as_str())),
+        (
+            json!("<pasted_content id=\"1\">\nFix it\n</pasted_content id=\"1\">"),
+            Some("Fix it"),
+        ),
+        (json!(" \n "), None),
+        (Value::Null, None),
+    ] {
+        assert_eq!(
+            state.observe_event(submission("one", text)).panes,
+            [prompt("one", expected)]
+        );
+    }
+
+    settle(&mut state, vec![reported("one")]);
+    assert!(state
+        .observe_event(submission("other", json!("Not this pane's conversation")))
+        .panes
+        .is_empty());
+    for name in ["UserPromptSubmit", "SessionEnd"] {
+        let archived = hook(json!({
+            "hook_event_name": name, "session_id": "one", "prompt": "Old", "archive_only": true,
+        }));
+        assert!(state.observe_event(archived).panes.is_empty());
+    }
+}
+
+#[test]
+fn a_session_end_clears_the_prompt_after_the_pane_report_cleared_the_feed() {
+    let mut state = state();
+    settle(&mut state, vec![reported("one")]);
+    let submitted = state.observe_event(submission("one", json!("Fix the parser")));
+    assert_eq!(submitted.panes, [prompt("one", Some("Fix the parser"))]);
+
+    // The host publishes the pane without its agent before it sends the event.
+    let effects = settle(&mut state, vec![pane(TERM, "shell", Some("claude"))]);
+    assert!(state.snapshot().hooks.is_empty());
+    assert!(effects.panes.is_empty());
+    let effects = state.observe_event(session_end("one"));
+    assert_eq!(effects.panes, [prompt("one", None)]);
+}
+
+#[test]
+fn a_session_end_for_another_conversation_clears_the_prompt_and_keeps_the_feed() {
+    let mut state = state();
+    settle(&mut state, vec![reported("one")]);
+    assert_eq!(
+        state.observe_event(session_end("other")).panes,
+        [prompt("other", None)]
+    );
+    assert_eq!(state.snapshot().hooks[&TERM.get()].session_id, "one");
+    assert_eq!(
+        state.observe_event(session_end("one")).panes,
+        [prompt("one", None)]
+    );
+    assert!(state.snapshot().hooks.is_empty());
+}
+
+#[test]
+fn prompts_queued_while_settling_arrive_once_and_in_order() {
+    let mut state = state();
+    let mut terminal = reported("one");
+    terminal.process.exited = true;
+    settle(&mut state, vec![terminal]);
+
+    state.stage_panes(report([(0, vec![reported("two")])]));
+    for event in [submission("two", json!("Next task")), session_end("two")] {
+        assert!(state.observe_event(event).panes.is_empty());
+    }
+    let effects = state.settle_tabs(&[tab(0, TabId::new(10), true)]);
+    assert_eq!(
+        effects.panes,
+        [
+            (TERM, PaneChange::Replaced),
+            prompt("two", Some("Next task")),
+            prompt("two", None),
+        ]
+    );
+    let again = settle(&mut state, vec![reported("two")]);
+    assert!(again.panes.is_empty());
+
+    // A pane missing from the staged report is forgotten when that report settles.
+    state.stage_panes(report([(0, vec![])]));
+    assert!(state.observe_event(session_end("two")).panes.is_empty());
+    let effects = state.settle_tabs(&[tab(0, TabId::new(10), true)]);
+    assert_eq!(effects.panes, [(TERM, PaneChange::Closed)]);
 }

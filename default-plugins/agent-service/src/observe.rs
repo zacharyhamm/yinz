@@ -137,8 +137,21 @@ impl State {
         let Ok(hook) = serde_json::from_str::<AgentHook>(&event.raw) else {
             return;
         };
-        if hook.archive_only()
-            || hook.hook_event_name() != event.hook
+        if hook.archive_only() {
+            return;
+        }
+        if hook.hook_event_name() == agents::HOOK_SESSION_END {
+            // The pane report that precedes this event can already have cleared the feed, so no
+            // check below may decide whether the prompt is forgotten.
+            effects.panes.push((
+                event.pane_id,
+                PaneChange::Prompt {
+                    conversation: hook.session_id().to_owned(),
+                    submitted: None,
+                },
+            ));
+        }
+        if hook.hook_event_name() != event.hook
             || event.session_id.as_deref() != Some(hook.session_id())
             || hook.session_id().is_empty()
         {
@@ -218,6 +231,18 @@ impl State {
                 }
             });
         self.set_feed(id, feed, visible);
+        if event.hook == "UserPromptSubmit" {
+            effects.panes.push((
+                event.pane_id,
+                PaneChange::Prompt {
+                    conversation: hook.session_id().to_owned(),
+                    submitted: hook
+                        .prompt_text()
+                        .map(|text| agents::submitted_prompt(text).trim().to_owned())
+                        .filter(|text| !text.is_empty()),
+                },
+            ));
+        }
         let checkout = self.checkouts.entry(id).or_default();
         if let Some(cwd) = hook.cwd() {
             checkout.hook = Some(normalized(cwd.to_owned()));
@@ -240,8 +265,7 @@ impl State {
         if self.is_settling() {
             return Vec::new();
         }
-        let interval = elapsed.get().max(5000);
-        let window = interval.saturating_add(interval / 2);
+        let window = activity_window(elapsed);
         let mut proposals = Vec::new();
         provider::with_snapshot(&self.providers, || {
             for pane in self
@@ -303,7 +327,13 @@ fn update_pane_cwd(pane: &mut AgentPane, cwd: Option<String>, effects: &mut Effe
     }
 }
 
-fn pane_text(reading: &PaneContents) -> String {
+/// How recent output must be to explain a changed screen, for a poll interval in milliseconds.
+pub(crate) fn activity_window(elapsed: ElapsedMillis) -> u64 {
+    let interval = elapsed.get().max(5000);
+    interval.saturating_add(interval / 2)
+}
+
+pub(crate) fn pane_text(reading: &PaneContents) -> String {
     let mut lines: Vec<_> = reading
         .lines_above_viewport
         .iter()
@@ -326,4 +356,4 @@ fn pane_text(reading: &PaneContents) -> String {
 
 #[cfg(test)]
 #[path = "unit/observe.rs"]
-mod tests;
+pub(crate) mod tests;

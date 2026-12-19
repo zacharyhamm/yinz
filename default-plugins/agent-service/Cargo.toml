@@ -1,6 +1,6 @@
 [package]
 name = "agent-service"
-description = "Typed state and observation decisions for the agent service"
+description = "Typed state, observation, probe, usage, completion, summary and operation decisions for the agent service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,9 @@ workspace = true
 [dependencies]
 agent-proto = { path = "../agent-proto" }
 serde_json = { workspace = true }
+yinz-plugin-protocol = { workspace = true }
 yinz-tile = { path = "../../yinz-tile" }
+yinz-types = { workspace = true }
 
 [dev-dependencies]
 project-data = { path = "../project-data", features = ["test-support"] }
