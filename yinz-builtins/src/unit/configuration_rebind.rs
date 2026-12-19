@@ -1,4 +1,5 @@
 use super::*;
+use yinz_plugin_sdk::types::data::PluginCapabilities;
 use KeyModifier::{Alt, Ctrl, Shift, Super};
 
 fn key(text: &str) -> KeyWithModifier {
@@ -17,6 +18,10 @@ fn info(base: InputMode, bindings: &[(InputMode, &str, Vec<Action>)]) -> ModeInf
         base_mode: Some(base),
         mode: base,
         keybinds: by_mode.into_iter().collect(),
+        capabilities: PluginCapabilities {
+            kitty_keyboard: Some(true),
+            ..Default::default()
+        },
         ..ModeInfo::default()
     }
 }
@@ -46,7 +51,8 @@ fn refresh_tracks_values_and_resets_for_a_new_base() {
         draft.plan(|_, _| panic!("clean draft needs no authority")),
         Ok(RebindPlan {
             edits: BindingEdits::default(),
-            ownership: None
+            ownership: None,
+            witness: Witness::default(),
         })
     );
     draft.toggle_modifier(ModifierField::Secondary, Alt);
@@ -575,4 +581,60 @@ fn enabling_default_primary_with_unknown_secondary_keeps_select_excluded() {
             (Normal, key("Super q"), vec![Action::Quit]),
         ],
     );
+}
+
+#[test]
+fn suggested_unlock_keys_reach_a_legacy_terminal() {
+    for chord in SUGGESTED_UNLOCK_KEYS {
+        assert!(key(chord).legacy_terminal_can_send(), "{chord}");
+    }
+}
+
+#[test]
+fn an_applied_plan_survives_the_update_queued_before_it() {
+    let before = info(
+        Normal,
+        &[
+            (Normal, "Alt n", vec![NEW_PANE]),
+            (Normal, "Alt f", vec![Action::ToggleFloatingPanes]),
+        ],
+    );
+    let after = info(
+        Normal,
+        &[
+            (Normal, "Super n", vec![NEW_PANE]),
+            (Normal, "Super f", vec![Action::ToggleFloatingPanes]),
+        ],
+    );
+    let preset = ManagedOwnership::from_preset(Preset::Default, &Modifiers::new(), &[Alt].into());
+    let mut draft = RebindDraft::default();
+    draft.refresh(&before, Some(preset));
+    to_super(&mut draft);
+    let plan = draft.plan_live().unwrap();
+    draft.adopt(&plan);
+    let adopted = draft.record();
+
+    let mut queued = before.clone();
+    queued.mode = Pane;
+    draft.refresh(&queued, None);
+    assert_eq!(draft.record(), adopted);
+    assert_eq!(draft.secondary(), Some(&[Super].into()));
+    let expected = draft.expected().unwrap();
+    assert_eq!(expected.mode, Pane);
+    assert_eq!(expected.keybinds.len(), after.keybinds.len());
+    for (key, _) in &expected.keybinds[0].1 {
+        assert_eq!(key.key_modifiers, [Super].into());
+    }
+    draft.refresh(&after, None);
+    assert_eq!(draft.record(), adopted);
+
+    // Once the new bindings were seen, the old ones are a real change.
+    draft.refresh(&before, None);
+    assert!(draft.unconfirmed(ModifierField::Secondary));
+
+    // A refused request means that the old bindings were real after all.
+    draft.adopt(&plan);
+    draft.refused();
+    draft.refresh(&before, None);
+    assert!(draft.unconfirmed(ModifierField::Secondary));
 }

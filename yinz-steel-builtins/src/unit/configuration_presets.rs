@@ -2,16 +2,21 @@ use crate::tests::plugin_with_replies;
 use serde_json::json;
 use std::collections::BTreeSet;
 use yinz_builtins::{
+    configuration_ownership::{generated_slots, Excluded, Exclusion, PendingPreset, Record},
     configuration_presets::{generate, Preset},
     configuration_rebind::{
         BindingConflict, BindingEdits, Conflict, FamilyOwnership, Intent, ManagedKey,
-        ManagedOwnership, ModifierField, RebindDraft, RebindPlan, WriteTarget,
+        ManagedOwnership, ModifierField, Modifiers, RebindDraft, RebindPlan, WriteTarget,
+        SUGGESTED_UNLOCK_KEYS,
     },
 };
 use yinz_config::config::Config;
 use yinz_steel::Runtime;
 use yinz_types::{
-    data::{BareKey, InputMode, InputMode::*, KeyModifier, KeyWithModifier, ModeInfo},
+    data::{
+        BareKey, InputMode, InputMode::*, KeyModifier, KeyWithModifier, ModeInfo,
+        PluginCapabilities,
+    },
     input::{actions::Action, keybinds::Keybinds},
 };
 use KeyModifier::{Alt, Ctrl, Super};
@@ -292,15 +297,21 @@ fn refresh_with(
     mode: InputMode,
     ownership: Option<ManagedOwnership>,
 ) {
-    draft.refresh(
-        &ModeInfo {
-            mode,
-            base_mode: config.options.default_mode,
-            keybinds: config.keybinds.to_keybinds_vec(),
-            ..ModeInfo::default()
+    draft.refresh(&mode_info(config, mode, Some(true)), ownership);
+}
+
+fn mode_info(config: &Config, mode: InputMode, kitty_keyboard: Option<bool>) -> ModeInfo {
+    ModeInfo {
+        mode,
+        base_mode: config.options.default_mode,
+        session_name: Some("work".into()),
+        keybinds: config.keybinds.to_keybinds_vec(),
+        capabilities: PluginCapabilities {
+            kitty_keyboard,
+            ..Default::default()
         },
-        ownership,
-    );
+        ..ModeInfo::default()
+    }
 }
 
 fn open_preset(
@@ -476,12 +487,7 @@ fn preset_rebind_clear_default_primary_checks_the_final_locked_routes() {
         .keybinds
         .get_input_mode_mut(&Locked)
         .insert(key("F11"), actions.clone());
-    let mut info = ModeInfo {
-        mode: Normal,
-        base_mode: with_exit.options.default_mode,
-        keybinds: with_exit.keybinds.to_keybinds_vec(),
-        ..ModeInfo::default()
-    };
+    let mut info = mode_info(&with_exit, Normal, Some(true));
     for session_name in [None, Some("another-session".into())] {
         info.session_name = session_name;
         draft.refresh(&info, None);
@@ -1951,4 +1957,785 @@ fn preset_rebind_repeated_secondary_move_rejects_an_identical_destination() {
         "Alt Super Shift n",
         Some(NEW_PANE),
     );
+}
+
+/// A leader family, with leaders whose generated shortcuts do not meet.
+#[derive(Clone, Copy, Debug)]
+struct Leaders {
+    preset: Preset,
+    field: ModifierField,
+}
+
+const LEADERS: [Leaders; 4] = [
+    Leaders {
+        preset: Preset::Default,
+        field: ModifierField::Primary,
+    },
+    Leaders {
+        preset: Preset::UnlockFirst,
+        field: ModifierField::Primary,
+    },
+    Leaders {
+        preset: Preset::Default,
+        field: ModifierField::Secondary,
+    },
+    Leaders {
+        preset: Preset::UnlockFirst,
+        field: ModifierField::Secondary,
+    },
+];
+
+fn modifiers(keys: &[KeyModifier]) -> Modifiers {
+    keys.iter().copied().collect()
+}
+
+impl Leaders {
+    fn start(self) -> Modifiers {
+        match self.field {
+            ModifierField::Primary => modifiers(&[Ctrl]),
+            ModifierField::Secondary => modifiers(&[Alt]),
+        }
+    }
+
+    fn clearable(self) -> bool {
+        self.preset == Preset::Default
+    }
+
+    fn config(self, leader: &Modifiers) -> Config {
+        let (primary, secondary) = match self.field {
+            ModifierField::Primary => (leader.clone(), modifiers(&[Alt])),
+            ModifierField::Secondary => (modifiers(&[Ctrl, KeyModifier::Shift]), leader.clone()),
+        };
+        Config::from_kdl(&generate(self.preset, &primary, &secondary), None).unwrap()
+    }
+
+    fn key(self, leader: &Modifiers) -> KeyWithModifier {
+        let bare = match self.field {
+            ModifierField::Primary => 'g',
+            ModifierField::Secondary => 'n',
+        };
+        KeyWithModifier::new_with_modifiers(BareKey::Char(bare), leader.clone())
+    }
+
+    /// Add another leader's own shortcuts to a keymap.
+    fn add(self, config: &mut Config, leader: &Modifiers) {
+        let toggle = self.preset == Preset::UnlockFirst && self.field == ModifierField::Primary;
+        for (mode, bindings) in self.config(leader).keybinds.0 {
+            for (key, actions) in bindings {
+                if key.key_modifiers == *leader && (!toggle || key == self.key(leader)) {
+                    config
+                        .keybinds
+                        .get_input_mode_mut(&mode)
+                        .insert(key, actions);
+                }
+            }
+        }
+    }
+
+    fn choose(self, draft: &mut RebindDraft, leader: &Modifiers) {
+        if draft.unlock_first() && self.field == ModifierField::Primary {
+            draft.begin_capture();
+            assert_eq!(draft.key(self.key(leader)), Some(Intent::Captured));
+            return;
+        }
+        let current = match self.field {
+            ModifierField::Primary => draft.primary(),
+            ModifierField::Secondary => draft.secondary(),
+        };
+        let current = current.cloned().unwrap_or_default();
+        for modifier in current.symmetric_difference(leader) {
+            draft.toggle_modifier(self.field, *modifier);
+        }
+    }
+
+    fn leader(self, record: &Record) -> Option<KeyWithModifier> {
+        match record.ownership.family(self.field) {
+            FamilyOwnership::Selected { leader, .. } => leader.clone(),
+            _ => None,
+        }
+    }
+}
+
+fn base(config: &Config) -> InputMode {
+    config.options.default_mode.unwrap_or(Normal)
+}
+
+fn update(draft: &mut RebindDraft, config: &Config) {
+    draft.refresh(&mode_info(config, base(config), Some(true)), None);
+}
+
+fn reopen(config: &Config, records: &[&Record]) -> RebindDraft {
+    let mut draft = RebindDraft::default();
+    update(&mut draft, config);
+    assert!(draft.needs_recognition());
+    draft.recognize(records);
+    assert!(!draft.needs_recognition());
+    draft
+}
+
+/// Apply a draft the way the editor does, and give back what it remembers.
+fn apply(draft: &mut RebindDraft, config: &mut Config) -> Record {
+    let plan = draft
+        .plan_live()
+        .unwrap_or_else(|conflict| panic!("{conflict:?}"));
+    for (mode, key) in &plan.edits.keys_to_unbind {
+        config.keybinds.get_input_mode_mut(mode).remove(key);
+    }
+    for (mode, key, actions) in &plan.edits.keys_to_rebind {
+        config
+            .keybinds
+            .get_input_mode_mut(mode)
+            .insert(key.clone(), actions.clone());
+    }
+    draft.adopt(&plan);
+    assert!(!draft.is_dirty());
+    draft.record().unwrap()
+}
+
+fn remove(config: &mut Config, chord: &str) {
+    for bindings in config.keybinds.0.values_mut() {
+        bindings.remove(&key(chord));
+    }
+}
+
+fn uses_modifiers(config: &Config, leader: &Modifiers, action: &Action) -> bool {
+    config.keybinds.0.values().any(|bindings| {
+        bindings.iter().any(|(key, actions)| {
+            key.key_modifiers == *leader && actions.as_slice() == std::slice::from_ref(action)
+        })
+    })
+}
+
+#[test]
+fn rebind_ownership_generated_slots_match_the_parser_and_are_recognized() {
+    preset_matrix(|preset, primary, secondary, source| {
+        let case = format!("{preset:?} ({primary:?}, {secondary:?})");
+        let parse = |text: &str| -> Modifiers {
+            text.split_whitespace()
+                .map(|key| key.parse().unwrap())
+                .collect()
+        };
+        let (primary, secondary) = (parse(primary), parse(secondary));
+        let config = Config::from_kdl(&source, None).unwrap();
+        let info = mode_info(&config, base(&config), None);
+        let mut draft = RebindDraft::default();
+        draft.refresh(
+            &info,
+            Some(ManagedOwnership::from_preset(preset, &primary, &secondary)),
+        );
+        let owned = draft.record().unwrap();
+        assert_eq!(
+            generated_slots(preset, &primary, &secondary),
+            owned.ownership,
+            "{case} generated slots"
+        );
+        let recognized = reopen(&config, &[]).record().unwrap();
+        assert_eq!(recognized, owned, "{case} without a record");
+        assert_eq!(
+            reopen(&config, &[&owned]).record().unwrap(),
+            owned,
+            "{case}"
+        );
+        let preset = PendingPreset {
+            preset,
+            primary,
+            secondary,
+        };
+        assert_eq!(preset.confirm(&info), Some(owned), "{case} preset");
+    });
+}
+
+#[test]
+fn rebind_ownership_goldens_move_and_clear_after_reopening() {
+    use KeyModifier::Shift;
+
+    let target = modifiers(&[Alt, Super]);
+    for (preset, primary, secondary) in [
+        (Preset::Default, &[Ctrl][..], &[Alt][..]),
+        (Preset::Default, &[], &[Alt]),
+        (Preset::Default, &[Ctrl], &[]),
+        (Preset::Default, &[], &[]),
+        (Preset::Default, &[Ctrl], &[Ctrl]),
+        (Preset::Default, &[Ctrl], &[Shift]),
+        (Preset::UnlockFirst, &[Ctrl], &[Alt]),
+        (Preset::UnlockFirst, &[], &[]),
+        (Preset::UnlockFirst, &[Ctrl], &[Alt, Shift]),
+    ] {
+        let source = generate(preset, &modifiers(primary), &modifiers(secondary));
+        let original = Config::from_kdl(&source, None).unwrap();
+        let stored = reopen(&original, &[]).record().unwrap();
+        for records in [vec![], vec![&stored]] {
+            for field in [ModifierField::Primary, ModifierField::Secondary] {
+                let case = format!("{preset:?} {primary:?} {secondary:?} {field:?}");
+                let leaders = Leaders { preset, field };
+                let mut config = original.clone();
+                let mut draft = reopen(&config, &records);
+                leaders.choose(&mut draft, &target);
+                let moved = apply(&mut draft, &mut config);
+                assert_eq!(leaders.leader(&moved), Some(leaders.key(&target)), "{case}");
+                update(&mut draft, &config);
+                assert_eq!(draft.record(), Some(moved.clone()), "{case}");
+
+                let mut draft = reopen(&config, &[&moved]);
+                assert_eq!(draft.record(), Some(moved), "{case}");
+                if preset == Preset::UnlockFirst {
+                    // Without a secondary leader, o in Normal was never one of its shortcuts.
+                    if field == ModifierField::Secondary && !secondary.is_empty() {
+                        leaders.choose(&mut draft, &Modifiers::new());
+                        assert!(matches!(
+                            draft.plan_live(),
+                            Err(Conflict::Binding {
+                                mode: Normal,
+                                key: chord,
+                                reason: BindingConflict::Occupied { .. },
+                            }) if chord == key("o")
+                        ));
+                    }
+                    continue;
+                }
+                leaders.choose(&mut draft, &Modifiers::new());
+                let cleared = apply(&mut draft, &mut config);
+                assert!(
+                    matches!(
+                        cleared.ownership.family(field),
+                        FamilyOwnership::Inactive { .. }
+                    ),
+                    "{case}"
+                );
+                assert_eq!(
+                    reopen(&config, &[&cleared]).record(),
+                    Some(cleared),
+                    "{case}"
+                );
+                // A lost record leaves a keymap without this leader, which can be added again.
+                let mut draft = reopen(&config, &[]);
+                leaders.choose(&mut draft, &target);
+                apply(&mut draft, &mut config);
+            }
+        }
+    }
+}
+
+#[test]
+fn rebind_ownership_two_live_leaders_need_the_user() {
+    for leaders in LEADERS {
+        // Another client saved a move of its own, or the managed file restored the old leader.
+        for other in [modifiers(&[Ctrl, Alt]), leaders.start()] {
+            let case = format!("{leaders:?} {other:?}");
+            let moved = modifiers(&[Super]);
+            let mut config = leaders.config(&leaders.start());
+            let mut open = reopen(&config, &[]);
+            leaders.choose(&mut open, &moved);
+            let row = apply(&mut open, &mut config);
+            leaders.add(&mut config, &other);
+
+            update(&mut open, &config);
+            open.recognize(&[&row]);
+            for mut draft in [open, reopen(&config, &[&row]), reopen(&config, &[])] {
+                assert!(draft.unconfirmed(leaders.field), "{case}");
+                leaders.choose(&mut draft, &modifiers(&[KeyModifier::Shift, Super]));
+                assert_eq!(
+                    draft.plan_live(),
+                    Err(Conflict::OwnershipRequired(leaders.field)),
+                    "{case}"
+                );
+                draft.reset();
+
+                let choices = draft.choices(leaders.field);
+                let found: BTreeSet<_> =
+                    choices.iter().map(|choice| choice.leader.clone()).collect();
+                assert_eq!(
+                    found,
+                    [&moved, &other]
+                        .map(|leader| Some(leaders.key(leader)))
+                        .into(),
+                    "{case}"
+                );
+                for (kept, choice) in [(&other, &moved), (&moved, &other)] {
+                    let answer = choices
+                        .iter()
+                        .find(|found| found.leader == Some(leaders.key(choice)))
+                        .unwrap();
+                    assert_eq!(answer.other_leaders, [leaders.key(kept)], "{case}");
+                    assert!(answer.excluded.is_empty(), "{case} {:?}", answer.excluded);
+
+                    let mut config = config.clone();
+                    let mut draft = reopen(&config, &[&row]);
+                    draft.confirm(leaders.field, answer);
+                    assert!(!draft.unconfirmed(leaders.field), "{case}");
+                    // The other leader was acknowledged in this editor only.
+                    update(&mut draft, &config);
+                    assert!(!draft.unconfirmed(leaders.field), "{case}");
+                    let confirmed = draft.record().unwrap();
+                    assert!(
+                        reopen(&config, &[&confirmed]).unconfirmed(leaders.field),
+                        "{case}"
+                    );
+                    if !leaders.clearable() {
+                        continue;
+                    }
+                    leaders.choose(&mut draft, &Modifiers::new());
+                    let cleared = apply(&mut draft, &mut config);
+                    update(&mut draft, &config);
+                    assert_eq!(draft.record().as_ref(), Some(&cleared), "{case}");
+                    let reopened = reopen(&config, &[&cleared]).record().unwrap();
+                    assert_eq!(leaders.leader(&reopened), Some(leaders.key(kept)), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rebind_ownership_follows_a_leader_that_was_replaced_or_restored() {
+    let (start, moved) = (modifiers(&[Ctrl]), modifiers(&[Super]));
+    for leaders in LEADERS {
+        let original = leaders.config(&start);
+        let mut config = original.clone();
+        let mut draft = reopen(&config, &[]);
+        leaders.choose(&mut draft, &moved);
+        let row = apply(&mut draft, &mut config);
+        // The old leader is back in place of the new one.
+        update(&mut draft, &original);
+        // That update is equal to one queued before the apply, so it changes nothing yet.
+        assert_eq!(draft.record().as_ref(), Some(&row), "{leaders:?}");
+        update(&mut draft, &config);
+        update(&mut draft, &original);
+        assert!(draft.needs_recognition(), "{leaders:?}");
+        draft.recognize(&[&row]);
+        for draft in [draft, reopen(&original, &[&row])] {
+            assert_eq!(
+                leaders.leader(&draft.record().unwrap()),
+                Some(leaders.key(&start)),
+                "{leaders:?}"
+            );
+        }
+        if !leaders.clearable() {
+            continue;
+        }
+
+        let mut config = original.clone();
+        let mut open = reopen(&config, &[]);
+        leaders.choose(&mut open, &Modifiers::new());
+        let cleared = apply(&mut open, &mut config);
+        update(&mut open, &config);
+        for returned in [&start, &modifiers(&[Ctrl, Alt])] {
+            let mut config = config.clone();
+            leaders.add(&mut config, returned);
+            let witness = serde_json::to_string(&cleared.witness).unwrap();
+            assert!(!witness.contains("Ctrl\",\"Alt"), "{witness}");
+            let mut open = reopen(&config, &[&cleared]);
+            assert_eq!(
+                leaders.leader(&open.record().unwrap()),
+                Some(leaders.key(returned)),
+                "{leaders:?}"
+            );
+            let new_leader = modifiers(&[KeyModifier::Shift, Super]);
+            leaders.choose(&mut open, &new_leader);
+            apply(&mut open, &mut config);
+            let action = match leaders.field {
+                ModifierField::Primary => Action::Quit,
+                ModifierField::Secondary => NEW_PANE,
+            };
+            assert!(!uses_modifiers(&config, returned, &action), "{leaders:?}");
+            assert!(uses_modifiers(&config, &new_leader, &action), "{leaders:?}");
+        }
+        // The same, seen by the editor that cleared it.
+        update(&mut open, &original);
+        assert!(open.needs_recognition(), "{leaders:?}");
+        open.recognize(&[&cleared]);
+        assert_eq!(
+            leaders.leader(&open.record().unwrap()),
+            Some(leaders.key(&start)),
+            "{leaders:?}"
+        );
+    }
+}
+
+#[test]
+fn rebind_ownership_partial_second_toggle_is_not_inferred_away() {
+    for leaders in &LEADERS[..2] {
+        let mut config = leaders.config(&modifiers(&[Super]));
+        for (mode, target) in [(Locked, Normal), (Normal, Locked)] {
+            config
+                .keybinds
+                .get_input_mode_mut(&mode)
+                .insert(key("Ctrl Alt g"), vec![switch(target)]);
+        }
+        let draft = reopen(&config, &[]);
+        assert!(draft.unconfirmed(leaders.field), "{leaders:?}");
+        assert!(draft
+            .choices(leaders.field)
+            .iter()
+            .all(|choice| choice.leader.is_some()));
+    }
+}
+
+#[test]
+fn rebind_ownership_unrelated_bindings_only_matter_when_new() {
+    for leaders in LEADERS {
+        let unrelated = match leaders.field {
+            ModifierField::Primary => (Locked, key("Super F9"), vec![switch(Normal)]),
+            ModifierField::Secondary => (Normal, key("Super F9"), vec![NEW_PANE]),
+        };
+        let bind = |config: &mut Config| {
+            let (mode, key, actions) = unrelated.clone();
+            config
+                .keybinds
+                .get_input_mode_mut(&mode)
+                .insert(key, actions);
+        };
+        for known in [true, false] {
+            let mut config = leaders.config(&modifiers(&[Ctrl]));
+            if known {
+                bind(&mut config);
+            }
+            // Leave one shortcut out, so that only a record can describe the keymap.
+            let excluded = match leaders.field {
+                ModifierField::Primary => "Ctrl g",
+                ModifierField::Secondary => "Ctrl f",
+            };
+            config
+                .keybinds
+                .get_input_mode_mut(&Normal)
+                .remove(&key(excluded));
+            let mut draft = reopen(&config, &[]);
+            assert!(draft.unconfirmed(leaders.field), "{leaders:?}");
+            let choice = draft.choices(leaders.field).remove(0);
+            draft.confirm(leaders.field, &choice);
+            let selected = draft.record().unwrap();
+            let mut records = vec![(config.clone(), selected)];
+            if leaders.clearable() {
+                leaders.choose(&mut draft, &Modifiers::new());
+                let inactive = apply(&mut draft, &mut config);
+                records.push((config, inactive));
+            }
+            for (mut config, record) in records {
+                if !known {
+                    bind(&mut config);
+                }
+                let reopened = reopen(&config, &[&record]);
+                assert_eq!(
+                    reopened.unconfirmed(leaders.field),
+                    !known,
+                    "{leaders:?} {record:?}"
+                );
+                if known {
+                    assert_eq!(reopened.record(), Some(record));
+                }
+            }
+        }
+    }
+}
+
+fn excluded(chord: &str, modes: &[InputMode], reason: Exclusion) -> Vec<Excluded> {
+    modes
+        .iter()
+        .map(|mode| Excluded {
+            mode: *mode,
+            key: key(chord),
+            reason,
+        })
+        .collect()
+}
+
+#[test]
+fn rebind_ownership_customized_keymaps_offer_one_leader_with_its_exclusions() {
+    let primary_modes: Vec<_> = MODES
+        .into_iter()
+        .filter(|mode| !matches!(mode, Locked | Select))
+        .collect();
+    let stock = Config::from_default_assets().unwrap();
+    let recognized = reopen(&stock, &[]);
+    assert_eq!(recognized.primary(), Some(&modifiers(&[Ctrl])));
+    assert_eq!(recognized.secondary(), Some(&modifiers(&[Alt])));
+
+    type Edit = Option<Vec<Action>>;
+    let cases: [(Config, ModifierField, &str, &[InputMode], Edit); 6] = [
+        (
+            stock.clone(),
+            ModifierField::Primary,
+            "Ctrl q",
+            &primary_modes,
+            None,
+        ),
+        (
+            stock.clone(),
+            ModifierField::Primary,
+            "Ctrl q",
+            &[Normal],
+            Some(vec![Action::NoOp]),
+        ),
+        (
+            stock.clone(),
+            ModifierField::Primary,
+            "Ctrl p",
+            &[Normal, Tab],
+            Some(vec![Action::NoOp]),
+        ),
+        (
+            stock.clone(),
+            ModifierField::Secondary,
+            "Alt f",
+            &primary_modes,
+            None,
+        ),
+        (
+            stock,
+            ModifierField::Secondary,
+            "Alt n",
+            &primary_modes,
+            None,
+        ),
+        (
+            parsed_preset(Preset::UnlockFirst, &[Alt]),
+            ModifierField::Primary,
+            "Ctrl g",
+            &[Pane],
+            None,
+        ),
+    ];
+    for (mut config, field, chord, modes, edit) in cases {
+        let case = format!("{chord} {modes:?} {edit:?}");
+        let preset = match base(&config) {
+            Locked => Preset::UnlockFirst,
+            _ => Preset::Default,
+        };
+        let leaders = Leaders { preset, field };
+        for mode in modes {
+            let bindings = config.keybinds.get_input_mode_mut(mode);
+            match &edit {
+                Some(actions) => bindings.insert(key(chord), actions.clone()),
+                None => bindings.remove(&key(chord)),
+            };
+        }
+        let reason = match edit {
+            Some(_) => Exclusion::OtherAction,
+            None => Exclusion::NotBound,
+        };
+        let mut draft = reopen(&config, &[]);
+        assert!(draft.unconfirmed(field), "{case}");
+        let choices = draft.choices(field);
+        assert_eq!(choices.len(), 1, "{case}: {choices:?}");
+        let mut expected = excluded(chord, modes, reason);
+        expected.sort_by_key(|excluded| excluded.mode);
+        assert_eq!(choices[0].excluded, expected, "{case}");
+        assert!(choices[0].other_leaders.is_empty(), "{case}");
+
+        draft.confirm(field, &choices[0]);
+        let target = modifiers(&[KeyModifier::Shift, Super]);
+        leaders.choose(&mut draft, &target);
+        let moved = apply(&mut draft, &mut config);
+        let mut replacement = key(chord);
+        replacement.key_modifiers = target;
+        let check = |config: &Config| {
+            for mode in modes {
+                let bindings = &config.keybinds.0[mode];
+                assert_eq!(bindings.get(&key(chord)), edit.as_ref(), "{case} {mode:?}");
+                assert_eq!(bindings.get(&replacement), None, "{case} {mode:?}");
+            }
+        };
+        check(&config);
+        let mut draft = reopen(&config, &[&moved]);
+        assert_eq!(draft.record(), Some(moved), "{case}");
+        if leaders.clearable() {
+            leaders.choose(&mut draft, &Modifiers::new());
+            let cleared = apply(&mut draft, &mut config);
+            check(&config);
+            assert_eq!(
+                reopen(&config, &[&cleared]).record(),
+                Some(cleared),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rebind_ownership_aliases_without_a_leader_offer_no_leader() {
+    let mut config = parsed_preset(Preset::Default, &[]);
+    config
+        .keybinds
+        .get_input_mode_mut(&Normal)
+        .insert(key("Super f"), vec![Action::ToggleFloatingPanes]);
+    let mut draft = reopen(&config, &[]);
+    assert!(draft.unconfirmed(ModifierField::Secondary));
+    assert!(!draft.unconfirmed(ModifierField::Primary));
+    draft.toggle_modifier(ModifierField::Primary, Alt);
+    let choices = draft.choices(ModifierField::Secondary);
+    let offered: Vec<_> = choices.iter().map(|choice| choice.leader.clone()).collect();
+    assert_eq!(offered, [Some(key("Super n")), None]);
+    assert_eq!(choices[0].manages, [(Normal, key("Super f"))].into());
+    assert_eq!(choices[1].stays, [(Normal, key("Super f"))].into());
+
+    // Answering for one leader keeps the pending edit of the other.
+    draft.confirm(ModifierField::Secondary, &choices[1]);
+    assert_eq!(draft.primary(), Some(&modifiers(&[Ctrl, Alt])));
+    draft.toggle_modifier(ModifierField::Secondary, Ctrl);
+    draft.toggle_modifier(ModifierField::Secondary, Super);
+    let record = apply(&mut draft, &mut config);
+    assert_binding(
+        &config.keybinds,
+        Normal,
+        "Super f",
+        Some(Action::ToggleFloatingPanes),
+    );
+    assert_binding(&config.keybinds, Normal, "Ctrl Super n", Some(NEW_PANE));
+    assert_binding(&config.keybinds, Normal, "Ctrl Alt p", Some(switch(Pane)));
+    assert_eq!(reopen(&config, &[&record]).record(), Some(record));
+
+    let mut config = parsed_preset(Preset::UnlockFirst, &[Alt]);
+    remove(&mut config, "Ctrl g");
+    let draft = reopen(&config, &[]);
+    let choices = draft.choices(ModifierField::Primary);
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].leader, None);
+    assert!(choices[0].stays.is_empty(), "{:?}", choices[0].stays);
+}
+
+#[test]
+fn rebind_ownership_lost_locked_exit_can_be_cleared_but_not_moved() {
+    let leaders = LEADERS[0];
+    let mut config = leaders.config(&modifiers(&[Ctrl]));
+    let mut draft = reopen(&config, &[]);
+    config
+        .keybinds
+        .get_input_mode_mut(&Locked)
+        .remove(&key("Ctrl g"));
+    update(&mut draft, &config);
+    draft.recognize(&[]);
+    for mut draft in [draft, reopen(&config, &[])] {
+        assert!(draft.unconfirmed(ModifierField::Primary));
+        let choices = draft.choices(ModifierField::Primary);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(
+            choices[0].excluded,
+            excluded("Ctrl g", &[Locked], Exclusion::NotBound)
+        );
+        draft.confirm(ModifierField::Primary, &choices[0]);
+        leaders.choose(&mut draft, &modifiers(&[Super]));
+        assert!(matches!(
+            draft.plan_live(),
+            Err(Conflict::Binding {
+                reason: BindingConflict::LastLockedExit,
+                ..
+            })
+        ));
+        leaders.choose(&mut draft, &Modifiers::new());
+        let mut config = config.clone();
+        apply(&mut draft, &mut config);
+        assert_binding(&config.keybinds, Normal, "Ctrl g", None);
+    }
+}
+
+#[test]
+fn rebind_ownership_legacy_keyboards_keep_a_locked_exit_they_can_send() {
+    use KeyModifier::Shift;
+
+    let open = |config: &Config, kitty| {
+        let mut draft = RebindDraft::default();
+        draft.refresh(&mode_info(config, base(config), kitty), None);
+        draft.recognize(&[]);
+        draft
+    };
+    let refused = |draft: &RebindDraft| {
+        assert!(matches!(
+            draft.plan_live(),
+            Err(Conflict::Binding {
+                reason: BindingConflict::LastLockedExit,
+                ..
+            })
+        ));
+    };
+    for secondary in [&[Alt][..], &[], &[Alt, Shift]] {
+        for chord in SUGGESTED_UNLOCK_KEYS.into_iter().chain(["Ctrl j"]) {
+            // Capturing the current toggle is no change.
+            let start = if key(chord) == key("Ctrl g") {
+                Alt
+            } else {
+                Ctrl
+            };
+            let source = generate(Preset::UnlockFirst, &[start].into(), &modifiers(secondary));
+            for kitty in [None, Some(false)] {
+                let mut config = Config::from_kdl(&source, None).unwrap();
+                let mut draft = open(&config, kitty);
+                draft.begin_capture();
+                assert_eq!(draft.key(key(chord)), Some(Intent::Captured));
+                apply(&mut draft, &mut config);
+                assert_binding(&config.keybinds, Locked, chord, Some(switch(Normal)));
+                assert_eq!(draft.unlock(), Some(&key(chord)));
+            }
+        }
+        let config = parsed_preset(Preset::UnlockFirst, secondary);
+        for chord in ["Ctrl m", "Ctrl i", "Ctrl [", "Super g", "Ctrl Shift g"] {
+            for kitty in [None, Some(true)] {
+                let mut draft = open(&config, kitty);
+                draft.begin_capture();
+                assert_eq!(draft.key(key(chord)), Some(Intent::Captured));
+                if kitty.is_none() {
+                    refused(&draft);
+                } else {
+                    apply(&mut draft, &mut config.clone());
+                }
+            }
+        }
+    }
+    for secondary in [&[Alt][..], &[]] {
+        let mut config = parsed_preset(Preset::Default, secondary);
+        let mut draft = open(&config, None);
+        draft.toggle_modifier(ModifierField::Primary, Alt);
+        apply(&mut draft, &mut config);
+        assert_binding(&config.keybinds, Locked, "Ctrl Alt g", Some(switch(Normal)));
+    }
+
+    // Locked can still be entered, so the last exit has to be one this client can send.
+    for (exit, allowed) in [("Ctrl m", false), ("Ctrl j", true)] {
+        let mut config = parsed_preset(Preset::Default, &[Alt]);
+        for (mode, chord, target) in [(Locked, exit, Normal), (Normal, "F12", Locked)] {
+            config
+                .keybinds
+                .get_input_mode_mut(&mode)
+                .insert(key(chord), vec![switch(target)]);
+        }
+        let mut draft = open(&config, None);
+        draft.toggle_modifier(ModifierField::Primary, Ctrl);
+        if allowed {
+            apply(&mut draft, &mut config);
+        } else {
+            refused(&draft);
+        }
+    }
+}
+
+#[test]
+fn rebind_ownership_waits_for_the_preset_that_was_sent() {
+    let old = parsed_preset(Preset::Default, &[Alt]);
+    for (preset, primary, secondary) in [
+        (Preset::Default, &[Ctrl][..], &[][..]),
+        (Preset::Default, &[Super], &[Alt]),
+        (Preset::Default, &[], &[]),
+        (Preset::Default, &[], &[Alt]),
+        (Preset::UnlockFirst, &[Ctrl], &[Alt]),
+    ] {
+        let pending = PendingPreset {
+            preset,
+            primary: modifiers(primary),
+            secondary: modifiers(secondary),
+        };
+        let info = |config: &Config| mode_info(config, Normal, None);
+        assert_eq!(pending.confirm(&info(&old)), None, "{pending:?}");
+        let source = generate(preset, &pending.primary, &pending.secondary);
+        let live = Config::from_kdl(&source, None).unwrap();
+        // The base mode can arrive after the bindings.
+        let mut halfway = info(&live);
+        halfway.base_mode = Some(match preset {
+            Preset::Default => Locked,
+            Preset::UnlockFirst => Normal,
+        });
+        assert_eq!(pending.confirm(&halfway), None, "{pending:?}");
+        let record = pending.confirm(&info(&live)).unwrap();
+        let mut draft = RebindDraft::default();
+        draft.restore(&info(&live), record.clone());
+        assert_eq!(draft.record(), Some(record));
+    }
 }

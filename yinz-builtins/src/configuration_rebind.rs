@@ -2,15 +2,22 @@
 
 use crate::{
     common_ui::effective_default_mode,
+    configuration_ownership::{acknowledge, choices, recheck, reopen, Choice, Record, Witness},
     configuration_presets::{
         default_lock_except, Preset, DEFAULT_SECONDARY_EXCEPT, NOTIFICATION_ACTIVATE_EXCEPT,
         NOTIFICATION_ACTIVATE_KEY, NOTIFICATION_GUARD_AMONG, NOTIFICATION_RETURN_EXCEPT,
         NOTIFICATION_RETURN_KEY, UNLOCK_ENTRY_EXCEPT, UNLOCK_SECONDARY_AMONG,
     },
 };
-use std::collections::{BTreeMap, BTreeSet};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 use yinz_plugin_sdk::types::{
-    data::{BareKey, InputMode, InputMode::*, KeyModifier, KeyWithModifier, ModeInfo},
+    data::{
+        BareKey, ExpectedBindings, InputMode, InputMode::*, KeyModifier, KeyWithModifier, ModeInfo,
+    },
     geometry::{Direction, Resize},
     input::actions::Action,
     internal_ids::SessionName,
@@ -36,9 +43,14 @@ const MODES: [InputMode; 17] = [
     Notifications,
 ];
 
-type Modifiers = BTreeSet<KeyModifier>;
-type Slot = (InputMode, KeyWithModifier);
-type Bindings = BTreeMap<Slot, Vec<Action>>;
+/// Toggle keys that the editor suggests while it captures one. Every terminal can send them.
+pub const SUGGESTED_UNLOCK_KEYS: [&str; 4] = ["Ctrl g", "Alt g", "Alt ESC", "Ctrl SPACE"];
+
+pub type Modifiers = BTreeSet<KeyModifier>;
+pub(crate) type Slot = (InputMode, KeyWithModifier);
+pub(crate) type Bindings = BTreeMap<Slot, Vec<Action>>;
+pub(crate) type ManagedSlots = BTreeSet<(InputMode, ManagedKey)>;
+type Catalog = BTreeMap<(InputMode, ManagedKey), Action>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModifierField {
@@ -75,7 +87,7 @@ pub struct BindingEdits {
 
 /// A managed position within a family, independent of its current chord.
 /// The leader represents the lock toggle or a selected New Pane shortcut.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum ManagedKey {
     Leader,
     /// A fixed preset shortcut, or the selected New Pane key if no preset
@@ -83,7 +95,7 @@ pub enum ManagedKey {
     Shortcut(BareKey),
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FamilyOwnership {
     #[default]
     Unknown,
@@ -127,7 +139,7 @@ impl FamilyOwnership {
 }
 
 /// Caller-established ownership for one configured base mode.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ManagedOwnership {
     pub base: InputMode,
     /// The primary modifier in Default or the captured toggle in Unlock First.
@@ -136,6 +148,20 @@ pub struct ManagedOwnership {
 }
 
 impl ManagedOwnership {
+    pub fn family(&self, field: ModifierField) -> &FamilyOwnership {
+        match field {
+            ModifierField::Primary => &self.primary,
+            ModifierField::Secondary => &self.secondary,
+        }
+    }
+
+    pub(crate) fn family_mut(&mut self, field: ModifierField) -> &mut FamilyOwnership {
+        match field {
+            ModifierField::Primary => &mut self.primary,
+            ModifierField::Secondary => &mut self.secondary,
+        }
+    }
+
     /// Ownership of a freshly generated preset with the given modifiers.
     /// Use this at preset creation, where the origin of the bindings is known.
     pub fn from_preset(preset: Preset, primary: &Modifiers, secondary: &Modifiers) -> Self {
@@ -176,6 +202,9 @@ pub struct RebindPlan {
     /// Use after the caller confirms Apply. Carry this through refresh and reopening.
     /// A draft without a snapshot has no ownership to return.
     pub ownership: Option<ManagedOwnership>,
+    /// The unrelated bindings left after the edits. It comes from the snapshot the edits were
+    /// planned from, so a leader that another client adds meanwhile is not in it.
+    pub witness: Witness,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -229,6 +258,9 @@ pub struct RebindDraft {
     secondary: Option<ModifierChoice>,
     unlock: Option<KeyWithModifier>,
     capturing: bool,
+    /// The bindings an applied plan replaced, until an update shows others. Updates queued
+    /// before the plan still carry them.
+    replaced: Option<Bindings>,
 }
 
 struct ModifierChoice {
@@ -239,31 +271,201 @@ struct ModifierChoice {
 
 struct Snapshot {
     live: InputMode,
+    base_mode: Option<InputMode>,
     session_name: Option<SessionName>,
+    kitty_keyboard: Option<bool>,
     bindings: Bindings,
     ownership: ManagedOwnership,
+    witness: Witness,
+    /// Other leaders that were live when the user selected this ownership. They are never
+    /// stored, so the question comes back when the editor opens again.
+    acknowledged: Witness,
+    /// These bindings were already compared with the remembered records and the presets.
+    recognized: bool,
 }
 
 impl RebindDraft {
     /// Refresh the effective keymap. Pass explicit ownership when opening with
-    /// a known selection, replacing it, or confirming a successful Apply.
+    /// a known selection or replacing it.
     /// With no replacement, retain only verified slots from the same base.
     /// A slot lost on refresh stays excluded until the caller selects it again.
+    /// A second live leader ends the ownership, unless the selection already acknowledged it.
     pub fn refresh(&mut self, info: &ModeInfo, ownership: Option<ManagedOwnership>) {
         let base = effective_default_mode(info);
+        let bindings = bindings_of(info);
+        if ownership.is_none()
+            && self.replaced.as_ref() == Some(&bindings)
+            && let Some(snapshot) = &mut self.snapshot
+            && snapshot.ownership.base == base
+        {
+            snapshot.observe(info);
+            return;
+        }
+        self.replaced = None;
         let previous = self.snapshot.take();
         if previous.as_ref().map_or(Normal, |old| old.ownership.base) != base {
             self.reset();
         }
-        let ownership = ownership
-            .or_else(|| previous.map(|previous| previous.ownership))
-            .filter(|ownership| ownership.base == base)
-            .unwrap_or(ManagedOwnership {
-                base,
-                primary: FamilyOwnership::Unknown,
-                secondary: FamilyOwnership::Unknown,
-            });
-        self.snapshot = Some(Snapshot::new(info, ownership));
+        let mut snapshot = Snapshot::new(info, bindings);
+        if let Some(ownership) = ownership {
+            if ownership.base == base {
+                snapshot.ownership = ownership;
+                snapshot.retain_owned();
+                for field in FIELDS {
+                    snapshot.acknowledge(field);
+                }
+            }
+        } else if let Some(previous) = previous.filter(|old| old.ownership.base == base) {
+            snapshot.recognized = previous.recognized && previous.bindings == snapshot.bindings;
+            snapshot.ownership = previous.ownership;
+            snapshot.witness = previous.witness;
+            snapshot.acknowledged = previous.acknowledged;
+            snapshot.retain_owned();
+            for field in FIELDS {
+                recheck(
+                    Family::new(field, base),
+                    &snapshot.bindings,
+                    snapshot.ownership.family_mut(field),
+                    snapshot.witness.family_mut(field),
+                    snapshot.acknowledged.family_mut(field),
+                );
+            }
+        }
+        self.snapshot = Some(snapshot);
+        self.clear_matching_choices();
+    }
+
+    /// Whether [`Self::recognize`] has bindings it has not judged yet.
+    pub fn needs_recognition(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            !snapshot.recognized
+                && FIELDS
+                    .iter()
+                    .any(|field| *snapshot.ownership.family(*field) == FamilyOwnership::Unknown)
+        })
+    }
+
+    /// Resolve families of unknown ownership from remembered records, tried in order, or from
+    /// the layouts the presets generate.
+    pub fn recognize(&mut self, records: &[&Record]) {
+        let Some(snapshot) = &mut self.snapshot else {
+            return;
+        };
+        snapshot.recognized = true;
+        let base = snapshot.ownership.base;
+        for field in FIELDS {
+            if *snapshot.ownership.family(field) == FamilyOwnership::Unknown
+                && let Some((ownership, witness)) = reopen(field, base, &snapshot.bindings, records)
+            {
+                *snapshot.ownership.family_mut(field) = ownership;
+                *snapshot.witness.family_mut(field) = witness;
+            }
+        }
+        self.clear_matching_choices();
+    }
+
+    /// Take a record that is known to describe these bindings, such as a confirmed preset.
+    pub fn restore(&mut self, info: &ModeInfo, record: Record) {
+        self.replaced = None;
+        self.refresh(info, None);
+        if let Some(snapshot) = &mut self.snapshot
+            && snapshot.ownership.base == record.ownership.base
+        {
+            snapshot.ownership = record.ownership;
+            snapshot.witness = record.witness;
+            snapshot.acknowledged = Witness::default();
+        }
+        self.clear_matching_choices();
+    }
+
+    /// Take over a plan that the server applied, ahead of the update that will show it.
+    pub fn adopt(&mut self, plan: &RebindPlan) {
+        let (Some(snapshot), Some(ownership)) = (&mut self.snapshot, &plan.ownership) else {
+            return;
+        };
+        let replaced = snapshot.bindings.clone();
+        for slot in &plan.edits.keys_to_unbind {
+            snapshot.bindings.remove(slot);
+        }
+        for (mode, key, actions) in &plan.edits.keys_to_rebind {
+            snapshot
+                .bindings
+                .insert((*mode, key.clone()), actions.clone());
+        }
+        self.replaced = (replaced != snapshot.bindings).then_some(replaced);
+        snapshot.ownership = ownership.clone();
+        snapshot.witness = plan.witness.clone();
+        let bindings = &snapshot.bindings;
+        snapshot
+            .acknowledged
+            .retain(|slot| bindings.contains_key(slot));
+        snapshot.retain_owned();
+        self.clear_matching_choices();
+    }
+
+    /// The server's bindings are not the snapshot's, so believe the next update as it is.
+    pub fn refused(&mut self) {
+        self.replaced = None;
+    }
+
+    /// The current ownership, as it can be remembered.
+    pub fn record(&self) -> Option<Record> {
+        self.snapshot.as_ref().map(|snapshot| Record {
+            ownership: snapshot.ownership.clone(),
+            witness: snapshot.witness.clone(),
+        })
+    }
+
+    /// The client state that [`Self::plan`] works from.
+    pub fn expected(&self) -> Option<ExpectedBindings> {
+        let snapshot = self.snapshot.as_ref()?;
+        let mut keybinds: Vec<(InputMode, Vec<_>)> = vec![];
+        for ((mode, key), actions) in &snapshot.bindings {
+            let binding = (key.clone(), actions.clone());
+            match keybinds.last_mut() {
+                Some((last, bindings)) if last == mode => bindings.push(binding),
+                _ => keybinds.push((*mode, vec![binding])),
+            }
+        }
+        Some(ExpectedBindings {
+            session_name: snapshot.session_name.clone(),
+            mode: snapshot.live,
+            base_mode: snapshot.base_mode,
+            kitty_keyboard: snapshot.kitty_keyboard,
+            keybinds,
+        })
+    }
+
+    /// Whether the user must say which bindings this family's leader has.
+    pub fn unconfirmed(&self, field: ModifierField) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            matches!(
+                snapshot.ownership.family(field),
+                FamilyOwnership::Unknown | FamilyOwnership::LostLockedExit { .. }
+            )
+        })
+    }
+
+    /// The answers the user can give for an unconfirmed family, best first.
+    pub fn choices(&self, field: ModifierField) -> Vec<Choice> {
+        self.snapshot
+            .as_ref()
+            .filter(|_| self.unconfirmed(field))
+            .map(|snapshot| {
+                choices(
+                    Family::new(field, snapshot.ownership.base),
+                    &snapshot.bindings,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// Take the user's answer for one family. The other family and its pending edit stay.
+    pub fn confirm(&mut self, field: ModifierField, choice: &Choice) {
+        if let Some(snapshot) = &mut self.snapshot {
+            *snapshot.ownership.family_mut(field) = choice.ownership.clone();
+            snapshot.acknowledge(field);
+        }
         self.clear_matching_choices();
     }
 
@@ -367,12 +569,14 @@ impl RebindDraft {
         lookup: impl FnMut(InputMode, &KeyWithModifier) -> WriteTarget<'a>,
     ) -> Result<RebindPlan, Conflict> {
         if !self.is_dirty() {
+            let record = self.record();
             return Ok(RebindPlan {
                 edits: BindingEdits::default(),
-                ownership: self
-                    .snapshot
+                witness: record
                     .as_ref()
-                    .map(|snapshot| snapshot.ownership.clone()),
+                    .map(|record| record.witness.clone())
+                    .unwrap_or_default(),
+                ownership: record.map(|record| record.ownership),
             });
         }
         let snapshot = self
@@ -416,15 +620,35 @@ impl RebindDraft {
                 (*mode != Locked && requests_locked(actions)).then_some(key)
             });
         if let Some(key) = removed_exit.or(added_entry) {
-            changes.check_locked_exit(snapshot.live, snapshot.session_name.as_ref(), key)?;
+            changes.check_locked_exit(snapshot, key)?;
         }
+        let mut witness = snapshot.witness.clone();
+        witness.retain(|slot| {
+            snapshot.bindings.contains_key(slot)
+                && !changes.removals.contains(slot)
+                && !changes.destinations.contains_key(slot)
+        });
         Ok(RebindPlan {
             edits,
             ownership: Some(ownership),
+            witness,
         })
     }
 
-    fn unlock_first(&self) -> bool {
+    /// [`Self::plan`] with the snapshot itself as the write target. The server verifies that
+    /// nothing above the client's own bindings controls an edited slot.
+    pub fn plan_live(&self) -> Result<RebindPlan, Conflict> {
+        let bindings = self.snapshot.as_ref().map(|snapshot| &snapshot.bindings);
+        self.plan(|mode, key| {
+            WriteTarget::Unlayered(
+                bindings
+                    .and_then(|bindings| bindings.get(&(mode, key.clone())))
+                    .map(Vec::as_slice),
+            )
+        })
+    }
+
+    pub fn unlock_first(&self) -> bool {
         self.snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.ownership.base == Locked)
@@ -478,42 +702,138 @@ impl RebindDraft {
     }
 }
 
+pub(crate) fn bindings_of(info: &ModeInfo) -> Bindings {
+    info.keybinds
+        .iter()
+        .flat_map(|(mode, bindings)| {
+            bindings
+                .iter()
+                .map(move |(key, actions)| ((*mode, canonical(key.clone())), actions.clone()))
+        })
+        .collect()
+}
+
+const FIELDS: [ModifierField; 2] = [ModifierField::Primary, ModifierField::Secondary];
+
 impl Snapshot {
-    fn new(info: &ModeInfo, mut ownership: ManagedOwnership) -> Self {
-        let bindings: Bindings = info
-            .keybinds
-            .iter()
-            .flat_map(|(mode, bindings)| {
-                bindings
-                    .iter()
-                    .map(move |(key, actions)| ((*mode, canonical(key.clone())), actions.clone()))
-            })
-            .collect();
-        let primary = if ownership.base == Locked {
-            Family::Unlock
-        } else {
-            Family::Primary
-        };
-        primary.retain_owned(&bindings, &mut ownership.primary);
-        Family::Secondary(ownership.base).retain_owned(&bindings, &mut ownership.secondary);
+    fn new(info: &ModeInfo, bindings: Bindings) -> Self {
         Self {
             live: info.mode,
+            base_mode: info.base_mode,
             session_name: info.session_name.clone(),
+            kitty_keyboard: info.capabilities.kitty_keyboard,
             bindings,
-            ownership,
+            ownership: ManagedOwnership {
+                base: effective_default_mode(info),
+                primary: FamilyOwnership::Unknown,
+                secondary: FamilyOwnership::Unknown,
+            },
+            witness: Witness::default(),
+            acknowledged: Witness::default(),
+            recognized: false,
         }
+    }
+
+    /// Take everything but the bindings from an update.
+    fn observe(&mut self, info: &ModeInfo) {
+        self.live = info.mode;
+        self.base_mode = info.base_mode;
+        self.session_name.clone_from(&info.session_name);
+        self.kitty_keyboard = info.capabilities.kitty_keyboard;
+    }
+
+    fn retain_owned(&mut self) {
+        for field in FIELDS {
+            Family::new(field, self.ownership.base)
+                .retain_owned(&self.bindings, self.ownership.family_mut(field));
+        }
+    }
+
+    /// Accept one family's ownership as the user's own selection.
+    fn acknowledge(&mut self, field: ModifierField) {
+        let (witness, acknowledged) = acknowledge(
+            Family::new(field, self.ownership.base),
+            &self.bindings,
+            self.ownership.family(field),
+        );
+        *self.witness.family_mut(field) = witness;
+        *self.acknowledged.family_mut(field) = acknowledged;
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Family {
+pub(crate) enum Family {
     Primary,
     Unlock,
     Secondary(InputMode),
 }
 
 impl Family {
-    fn catalog(self) -> BTreeMap<(InputMode, ManagedKey), Action> {
+    pub(crate) fn new(field: ModifierField, base: InputMode) -> Self {
+        match field {
+            ModifierField::Primary if base == Locked => Self::Unlock,
+            ModifierField::Primary => Self::Primary,
+            ModifierField::Secondary => Self::Secondary(base),
+        }
+    }
+
+    /// Building a catalog is slow enough to notice when every lookup repeats it.
+    fn catalog(self) -> &'static Catalog {
+        static PRIMARY: OnceLock<Catalog> = OnceLock::new();
+        static UNLOCK: OnceLock<Catalog> = OnceLock::new();
+        static SECONDARY: [OnceLock<Catalog>; MODES.len()] =
+            [const { OnceLock::new() }; MODES.len()];
+        match self {
+            Self::Primary => &PRIMARY,
+            Self::Unlock => &UNLOCK,
+            Self::Secondary(base) => {
+                let index = MODES.iter().position(|mode| *mode == base);
+                &SECONDARY[index.unwrap_or_default()]
+            },
+        }
+        .get_or_init(|| self.build_catalog())
+    }
+
+    /// Whether one of the family's shortcuts has this action in this mode.
+    pub(crate) fn uses(self, mode: InputMode, action: &Action) -> bool {
+        self.catalog()
+            .range((mode, ManagedKey::Leader)..)
+            .take_while(|((candidate, _), _)| *candidate == mode)
+            .any(|(_, candidate)| candidate == action)
+    }
+
+    /// The chords and actions of these slots under a leader.
+    pub(crate) fn bindings(
+        self,
+        leader: &KeyWithModifier,
+        slots: &ManagedSlots,
+    ) -> BTreeMap<Slot, Action> {
+        slots
+            .iter()
+            .filter_map(|slot| {
+                let (key, action) = self.slot_action(*slot, Some(leader.bare_key))?;
+                Some(((slot.0, self.key(Some(leader), key)?), action.clone()))
+            })
+            .collect()
+    }
+
+    fn slot_action(
+        self,
+        slot: (InputMode, ManagedKey),
+        leader_bare: Option<BareKey>,
+    ) -> Option<(ManagedKey, &'static Action)> {
+        let catalog = self.catalog();
+        let key = self.selected_key(catalog, slot, leader_bare);
+        let action = match catalog.get(&(slot.0, key)) {
+            Some(action) => action,
+            // Preserve a confirmed selection so plan can report the mode conflict.
+            None if matches!(self, Self::Secondary(_)) && key == ManagedKey::Leader => &NEW_PANE,
+            None => return None,
+        };
+        Some((key, action))
+    }
+
+    fn build_catalog(self) -> Catalog {
         use ManagedKey::{Leader, Shortcut};
 
         let mut catalog = BTreeMap::new();
@@ -567,11 +887,12 @@ impl Family {
         catalog
     }
 
-    fn preset_slots(self, has_secondary: bool, equal: bool) -> BTreeSet<(InputMode, ManagedKey)> {
+    fn preset_slots(self, has_secondary: bool, equal: bool) -> ManagedSlots {
         use ManagedKey::{Leader, Shortcut};
 
         self.catalog()
-            .into_keys()
+            .keys()
+            .copied()
             .filter(|(mode, key)| {
                 if let Self::Secondary(base) = self {
                     return *key != Leader || *mode == base;
@@ -594,7 +915,7 @@ impl Family {
 
     fn selected_key(
         self,
-        catalog: &BTreeMap<(InputMode, ManagedKey), Action>,
+        catalog: &Catalog,
         slot: (InputMode, ManagedKey),
         leader_bare: Option<BareKey>,
     ) -> ManagedKey {
@@ -626,7 +947,36 @@ impl Family {
         }
     }
 
-    fn retain_owned(self, bindings: &Bindings, ownership: &mut FamilyOwnership) {
+    /// Drop the slots that are not live. Losing a selected Locked exit this way is recorded.
+    pub(crate) fn retain_owned(self, bindings: &Bindings, ownership: &mut FamilyOwnership) {
+        let exit = (Locked, ManagedKey::Leader);
+        let exits = |ownership: &FamilyOwnership| {
+            matches!(self, Self::Primary | Self::Unlock)
+                && matches!(
+                    ownership,
+                    FamilyOwnership::Selected { leader: Some(_), slots }
+                    | FamilyOwnership::LostLockedExit { slots, .. }
+                        if slots.contains(&exit)
+                )
+        };
+        let expected_exit = exits(ownership);
+        self.retain_live(bindings, ownership);
+        if expected_exit
+            && !exits(ownership)
+            && let FamilyOwnership::Selected {
+                leader: Some(leader),
+                slots,
+            } = ownership
+        {
+            *ownership = FamilyOwnership::LostLockedExit {
+                leader: leader.clone(),
+                slots: std::mem::take(slots),
+            };
+        }
+    }
+
+    /// Drop the slots that are not live, whichever they are.
+    pub(crate) fn retain_live(self, bindings: &Bindings, ownership: &mut FamilyOwnership) {
         let (leader, slots) = match ownership {
             FamilyOwnership::Selected { leader, slots } => (leader.as_mut(), slots),
             FamilyOwnership::LostLockedExit { leader, slots } => (Some(leader), slots),
@@ -636,20 +986,12 @@ impl Family {
             *key = canonical(key.clone());
             &*key
         });
-        let exit = (Locked, ManagedKey::Leader);
-        let expected_exit = matches!(self, Self::Primary | Self::Unlock) && slots.contains(&exit);
-        let catalog = self.catalog();
         let mut has_active_slot = false;
         let mut has_binding = false;
         slots.retain(|slot| {
-            let key = self.selected_key(&catalog, *slot, leader.map(|key| key.bare_key));
-            let action = match catalog.get(&(slot.0, key)) {
-                Some(action) => action,
-                // Preserve a confirmed selection so plan can report the mode conflict.
-                None if matches!(self, Self::Secondary(_)) && key == ManagedKey::Leader => {
-                    &NEW_PANE
-                },
-                None => return false,
+            let Some((key, action)) = self.slot_action(*slot, leader.map(|key| key.bare_key))
+            else {
+                return false;
             };
             let Some(key) = self.key(leader, key) else {
                 return true;
@@ -661,15 +1003,8 @@ impl Family {
             has_binding |= retained;
             retained
         });
-        if let Some(leader) = leader {
-            if !has_binding && (has_active_slot || slots.is_empty()) {
-                *ownership = FamilyOwnership::Unknown;
-            } else if expected_exit && !slots.contains(&exit) {
-                *ownership = FamilyOwnership::LostLockedExit {
-                    leader: leader.clone(),
-                    slots: std::mem::take(slots),
-                };
-            }
+        if leader.is_some() && !has_binding && (has_active_slot || slots.is_empty()) {
+            *ownership = FamilyOwnership::Unknown;
         }
     }
 
@@ -735,7 +1070,7 @@ impl Family {
         }
         let catalog = self.catalog();
         for slot in &slots {
-            let key = self.selected_key(&catalog, *slot, Some(leader.bare_key));
+            let key = self.selected_key(catalog, *slot, Some(leader.bare_key));
             if let Some(action) = catalog.get(&(slot.0, key)) {
                 changes.move_binding(
                     slot.0,
@@ -882,11 +1217,15 @@ impl<'a> Changes<'a> {
 
     fn check_locked_exit(
         &self,
-        live: InputMode,
-        session_name: Option<&SessionName>,
+        snapshot: &Snapshot,
         key: &KeyWithModifier,
     ) -> Result<(), Conflict> {
-        let mut locked_reachable = live == Locked;
+        let session_name = snapshot.session_name.as_ref();
+        // An exit counts only if this client's terminal can send its chord.
+        let can_send = |key: &KeyWithModifier| {
+            snapshot.kitty_keyboard == Some(true) || key.legacy_terminal_can_send()
+        };
+        let mut locked_reachable = snapshot.live == Locked;
         let mut has_exit = false;
         let final_bindings = self
             .bindings
@@ -894,15 +1233,15 @@ impl<'a> Changes<'a> {
             .filter(|(slot, _)| {
                 !self.removals.contains(*slot) && !self.destinations.contains_key(*slot)
             })
-            .map(|((mode, _), actions)| (*mode, actions.as_slice()))
+            .map(|((mode, key), actions)| (*mode, key, actions.as_slice()))
             .chain(
                 self.destinations
                     .iter()
-                    .map(|((mode, _), action)| (*mode, std::slice::from_ref(action))),
+                    .map(|((mode, key), action)| (*mode, key, std::slice::from_ref(action))),
             );
-        for (mode, actions) in final_bindings {
+        for (mode, key, actions) in final_bindings {
             if mode == Locked {
-                has_exit |= has_attached_exit(actions, session_name);
+                has_exit |= can_send(key) && has_attached_exit(actions, session_name);
             } else {
                 locked_reachable |= requests_locked(actions);
             }
@@ -975,11 +1314,11 @@ fn canonical(mut key: KeyWithModifier) -> KeyWithModifier {
     key
 }
 
-fn exit_key(key: &KeyWithModifier) -> bool {
+pub(crate) fn exit_key(key: &KeyWithModifier) -> bool {
     matches!(key.bare_key, BareKey::Esc | BareKey::Enter)
 }
 
-fn plain_exit(key: &KeyWithModifier) -> bool {
+pub(crate) fn plain_exit(key: &KeyWithModifier) -> bool {
     exit_key(key) && key.key_modifiers.is_empty()
 }
 
@@ -1009,7 +1348,7 @@ fn toggle_mode(mode: InputMode) -> bool {
     mode == Locked || !UNLOCK_ENTRY_EXCEPT.contains(&mode)
 }
 
-fn toggle_action(mode: InputMode) -> Action {
+pub(crate) fn toggle_action(mode: InputMode) -> Action {
     switch(if mode == Locked { Normal } else { Locked })
 }
 
@@ -1023,7 +1362,7 @@ fn notification_return_action(mode: InputMode) -> Option<Action> {
     }
 }
 
-const NEW_PANE: Action = Action::NewPane {
+pub(crate) const NEW_PANE: Action = Action::NewPane {
     direction: None,
     pane_name: None,
     start_suppressed: false,

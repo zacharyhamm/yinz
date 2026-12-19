@@ -17,6 +17,7 @@ pub mod strider;
 pub mod web_actions;
 
 pub mod configuration_drafts;
+pub mod configuration_ownership;
 pub mod configuration_presets;
 pub mod configuration_rebind;
 pub mod opencode;

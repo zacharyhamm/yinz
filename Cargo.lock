@@ -7268,6 +7268,7 @@ name = "yinz-builtins"
 version = "0.1.2-alpha.43"
 dependencies = [
  "project-data",
+ "serde",
  "serde_json",
  "tempfile",
  "yinz-errors",
