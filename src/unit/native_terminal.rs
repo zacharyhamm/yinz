@@ -777,12 +777,12 @@ fn native_startup_reports_config_source_location() {
         "// café\r\nterminal {\r\n initial_columns 1001\r\n initial_rows 60\r\n}\r\n",
     )
     .unwrap();
-    assert_success(
-        fixture
-            .terminal("skip-drop-in", true, &path)
-            .args(["--headless", "--duration-secs", "3"])
-            .output()
-            .unwrap(),
+    let recording = fixture.capture_until(
+        "skip-drop-in",
+        &mut fixture.headless_terminal("skip-drop-in", true, &path),
+        &path,
+        "the session started without the invalid drop-in",
+        |recording| recording.grid_and_marker(CONTENT).is_some(),
     );
     let log = fixture.log_text();
     assert!(
@@ -806,8 +806,6 @@ fn native_startup_reports_config_source_location() {
         ),
         (Some(100), Some(30))
     );
-    let mut recording = Recording::default();
-    recording.read(&path);
     assert_eq!(recording.grid_and_marker(CONTENT), Some((120, 40)));
 }
 
@@ -1671,7 +1669,8 @@ fn native_headless_uses_builtin_despite_extensionless_collision() {
     .unwrap();
 
     let path = fixture.fixture.path().join("builtin.frames");
-    assert_success(
+    let recording = fixture.capture_until(
+        "native-builtin",
         fixture
             .command()
             .args([
@@ -1679,16 +1678,13 @@ fn native_headless_uses_builtin_despite_extensionless_collision() {
                 "native-builtin",
                 "--create",
                 "--headless",
-                "--duration-secs",
-                "3",
                 "--record",
             ])
-            .arg(&path)
-            .output()
-            .unwrap(),
+            .arg(&path),
+        &path,
+        "the builtin layout's shell",
+        |recording| recording.grid_and_marker(CONTENT).is_some(),
     );
-    let mut recording = Recording::default();
-    recording.read(&path);
     assert!(recording
         .frames
         .first()

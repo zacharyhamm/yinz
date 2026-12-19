@@ -1800,6 +1800,9 @@ fn attachment_generation_graphical_keybinding_keeps_source_until_promotion() {
             },
         );
     }
+    // Opening a window refuses a session that is too busy to answer, such as one held up by a
+    // slow disk after the detach above. Actions wait for it.
+    fixture.action("source", &["list-panes"]);
     let mut driver = Command::new(std::env::current_exe().unwrap());
     fixture.fixture.inherit(&mut driver);
     let output = driver
