@@ -681,6 +681,48 @@ fn installed_headless_lifecycle_exercises_the_permission_modal() {
     assert!(report.passed(), "{report:#?}");
 }
 
+/// The SDK guide presents this hook as ready to bind, so run it as an ordinary file plugin:
+/// mocked unit tests do not enforce the permission that its notification needs.
+#[test]
+fn sdk_guide_agent_waiting_hook_notifies_after_approval() {
+    let guide = include_str!("../../docs/PLUGIN_SDK.md");
+    let (_, section) = guide.split_once("\n### Headless hooks\n").unwrap();
+    let (_, example) = section.split_once("```scheme\n").unwrap();
+    let (example, _) = example.split_once("```\n").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("agent-waiting.scm"), example).unwrap();
+    let path = root.path().join("agent-waiting.integration.test.scm");
+    std::fs::write(&path, r#"
+(test "the firing that loads the hook notifies once approved" (hash "grants" '("RunCommands")) (lambda ()
+  (test-session "start" (hash "rows" 30 "columns" 120 "hooks" (hash "agent_waiting" "./agent-waiting.scm")))
+  (test-wait-for-text "yinz-test>")
+  (define (terminals) (filter (lambda (pane) (not (hash-ref pane "is_plugin"))) (test-session "panes")))
+  (test-wait-for "terminal pane" (lambda () (pair? (terminals))))
+  (define pane (hash "Terminal" (hash-ref (car (terminals)) "id")))
+  (define (report hook) (test-session "report" (hash "pane" pane "kind" "codex" "hook" hook)))
+  (report (hash "hook_event_name" "SessionStart" "session_id" "guide" "source" "startup"))
+  (report (hash "hook_event_name" "PermissionRequest" "session_id" "guide" "turn_id" "turn"
+    "tool_name" "Bash" "tool_input" (hash "command" "true")))
+  (test-wait-for-text "Plugin permissions")
+  (assert (not (string-contains? (test-session "screen") "is waiting for you")))
+  (test-session "key" "Down")
+  (test-session "key" "Enter")
+  (test-wait-for-text "is waiting for you")))
+"#).unwrap();
+    let report = yinz_server::plugin_testing::run(
+        &yinz_integration_tests::test_env::init().join("data"),
+        &path,
+        &PluginTestOptions {
+            kind: PluginTestKind::Integration,
+            ..Default::default()
+        },
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(report.tests.len() == 1 && report.passed(), "{report:#?}");
+}
+
 #[test]
 fn installed_palette_table_wraps_and_opens_original_action() {
     let root = tempfile::tempdir().unwrap();

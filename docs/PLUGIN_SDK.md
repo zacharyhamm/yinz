@@ -944,9 +944,17 @@ See `HookPayload` and `AgentInfo` in [the protocol reference](PLUGIN_PROTOCOL.md
 for the full types. The `context_menu` and `notification` points deliver
 `ContextMenuRequested` and `NotificationRequested` instead of `Hook`.
 
+Receiving hooks needs no permission, but host commands in the handler do. This
+example requests `ChangeApplicationState` for `Notify`, so Yinz asks the user the
+first time it runs. It subscribes before the answer arrives: a handler registered
+only after approval misses the firing that loaded the plugin. After a denial,
+notifications stay off until the plugin is reloaded and the user allows them.
+
 ```scheme
 ;; Bind with: hooks { agent_waiting "file:/path/to/agent-waiting.scm"; }
 (define (load config)
+  ;; Notify needs this permission. The first firing can arrive while the user decides.
+  (define allowed (yinz-wait-for-permissions '("ChangeApplicationState")))
   (yinz-on-event "Hook"
     (lambda (event)
       (when (equal? (hash-ref event "point") "agent_waiting")
@@ -955,12 +963,15 @@ for the full types. The `context_menu` and `notification` points deliver
         (define pane (hash-ref payload "pane_id"))
         (define agent (hash-ref payload "agent"))
         (define detail (hash-ref agent "detail"))
-        (yinz-command (hash "Notify" (list
-          (string-append (hash-ref agent "kind") " in pane " (number->string pane) ": "
-            (if (string? detail) detail "is waiting for you"))
-          (hash "Terminal" pane)
-          json-null))))
-      #f)))
+        (yinz-then allowed
+          (lambda (_)
+            (yinz-command (hash "Notify" (list
+              (string-append (hash-ref agent "kind") " in pane " (number->string pane) ": "
+                (if (string? detail) detail "is waiting for you"))
+              (hash "Terminal" pane)
+              json-null))))))
+      #f))
+  allowed)
 ```
 
 ## Workers
