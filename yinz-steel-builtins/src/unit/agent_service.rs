@@ -739,6 +739,7 @@ fn run_service() -> yinz_steel::Runtime {
         (define (release pane) (as-call "finish-run" pane "Released" 30))
         (define (persist-now) (as-call "persist"))
         (define (repair args) (as-call "repair-history" args))
+        (define (repair-preview) (as-call "repair-snapshot" (hash "run_id" "claude:handoff")))
         (define (load-now) (as-call "load-run" "claude:handoff"))
         (define (snapshot) (hash "stored" stored "rev" store-rev "attempts" attempts "entry-writes" entry-writes
           "runs" (as-get "runs") "dirty" (as-get "dirty-runs") "released" (as-get "released-runs")
@@ -836,6 +837,111 @@ fn first_write_of_an_inline_history_stores_every_entry() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(history(&reloaded), history(&saved["stored"]));
+    }
+}
+
+/// The stored row has no entries once they have rows of their own, so a title taken from the
+/// first prompt is missing from its header. That difference is not a concurrent write.
+#[test]
+fn history_repair_of_an_untitled_run_repeats_without_a_conflict() {
+    let mut prompt = result_entry(1, "fix the parser");
+    prompt["kind"] = json!("prompt");
+    let entries = [prompt, result_entry(2, "done")];
+    for (inline, held) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("inline: {inline}, held: {held}");
+        let mut runtime = run_service();
+        runtime
+            .invoke("own", vec![json!("host"), json!("session")])
+            .unwrap();
+        let store = if inline {
+            "set-inline-store"
+        } else {
+            "set-store"
+        };
+        let mut run = handoff_run("host", "session", &entries);
+        if !held {
+            run["ended_at_ms"] = json!(30);
+            run["outcome"] = json!("completed");
+        }
+        runtime.invoke(store, vec![run, json!(10)]).unwrap();
+        if held {
+            runtime.invoke("restore", vec![]).unwrap();
+        }
+        let mut repair = |sources: &[&str], apply: bool| {
+            let snapshot = runtime
+                .invoke("repair-preview", vec![])
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_eq!(snapshot["run"]["title"], "fix the parser", "{case}");
+            let messages: Vec<_> = sources
+                .iter()
+                .map(|source| {
+                    json!({"source_id":format!("claude:handoff:worker:{source}"), "worker_id":"worker",
+                        "turn_id":source, "created_at_ms":5, "text":source, "incomplete":false})
+                })
+                .collect();
+            let report = runtime
+                .invoke(
+                    "repair",
+                    vec![json!({
+                        "run_id":"claude:handoff", "expected_rev":snapshot["expected_rev"],
+                        "expected_revision":snapshot["run"]["revision"], "apply":apply, "messages":messages,
+                    })],
+                )
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            report["added"].clone()
+        };
+        assert_eq!(repair(&["recovered"], false), 1, "{case}");
+        assert_eq!(repair(&["recovered"], true), 1, "{case}");
+        assert_eq!(repair(&["recovered"], false), 0, "{case}");
+        assert_eq!(repair(&["recovered"], true), 0, "{case}");
+        // A message found later can still be imported.
+        assert_eq!(repair(&["recovered", "later"], true), 1, "{case}");
+
+        let saved = runtime.invoke("snapshot", vec![]).unwrap();
+        let first_write = if inline { json!([1, 2, 3]) } else { json!([3]) };
+        assert_eq!(saved["entry-writes"], json!([first_write, [4]]), "{case}");
+        let texts: Vec<_> = saved["stored"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            ["fix the parser", "done", "recovered", "later"],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn history_repair_of_an_untitled_run_still_conflicts_with_another_writer() {
+    let mut prompt = result_entry(1, "fix the parser");
+    prompt["kind"] = json!("prompt");
+    let held = handoff_run("host", "session", std::slice::from_ref(&prompt));
+    let captured = handoff_run("host", "session", &[prompt, result_entry(2, "racing")]);
+    let mut summarized = held.clone();
+    summarized["summary"] = json!({"title":"Parser work", "text":"Fixed it."});
+    let mut moved = held.clone();
+    moved["yinz_session_name"] = json!("elsewhere");
+    for stored in [captured, summarized, moved] {
+        let mut runtime = run_service();
+        runtime
+            .invoke("own", vec![json!("host"), json!("session")])
+            .unwrap();
+        runtime
+            .invoke("set-store", vec![held.clone(), json!(10)])
+            .unwrap();
+        runtime.invoke("restore", vec![]).unwrap();
+        runtime.invoke("repair-preview", vec![]).unwrap();
+        runtime
+            .invoke("set-store", vec![stored, json!(11)])
+            .unwrap();
+        let error = runtime.invoke("repair-preview", vec![]).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("stored run changed"),
+            "{error:?}"
+        );
     }
 }
 

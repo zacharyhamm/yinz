@@ -359,7 +359,10 @@
   (define stored (as-fetch (as-model "RunByIdRequest" id)))
   (when (null? (hash-ref stored "rows")) (error "run is unavailable"))
   (define header (car (as-model "RunsFromRows" stored)))
-  (unless (and (same-owner header) (equal? (as-model "RunHeader" header) (as-model "RunHeader" run)))
+  ;; The title can come from the first prompt, and entries with rows are not in the stored row.
+  ;; The other fields cover it: the summary is compared, and every entry advances the revision.
+  (define (comparable run) (hash-remove (as-model "RunHeader" run) "title"))
+  (unless (and (same-owner header) (equal? (comparable header) (comparable run)))
     (error "history repair conflict: stored run changed"))
   (define expected (as-row-value stored (car (hash-ref stored "rows")) "rev"))
   (hash "run" (as-model "RunHeader" run) "expected_rev" expected))
