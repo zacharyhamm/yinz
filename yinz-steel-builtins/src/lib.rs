@@ -71,10 +71,6 @@ pub fn fixture_source(tag: &str) -> Option<String> {
 mod tests;
 
 #[cfg(test)]
-#[path = "unit/palette.rs"]
-mod palette_tests;
-
-#[cfg(test)]
 #[path = "unit/configuration.rs"]
 mod configuration_tests;
 

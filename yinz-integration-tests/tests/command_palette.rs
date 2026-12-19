@@ -2636,9 +2636,7 @@ fn configuration_palette_session_draft_can_be_saved_unchanged_permanently() {
         .with_config_dir(config_dir.path().into())
         .with_config("pane_animations false\npane_frames true\npane_frame_style \"full\"\n")
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(PROMPT);
+        .start_with_plugin_server("printf '$ '; exec cat");
     yinz.wait_until("shell ready without a permission prompt", |screen| {
         screen.contains("$") && !screen.contains("Deny")
     });
@@ -2726,9 +2724,8 @@ fn configuration_palette_locked_default_routes_later_client_input_in_locked_mode
         .with_config_dir(config_dir.path().into())
         .with_config("pane_animations false\ndefault_mode \"normal\"\n")
         .with_layout(LayoutInfo::Stringified(r#"layout { pane; pane size=2 borderless=true { plugin location="yinz:status-bar"; }; }"#.into()))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(PROMPT);
+        // The raw terminal passes every key to `cat`, which shows Ctrl q as ^Q.
+        .start_with_plugin_server("stty raw -echo; printf '$ '; exec cat -v");
     yinz.wait_until("shell ready", |screen| screen.contains("$"));
     configuration_query(&yinz, "default mode");
     yinz.wait_until("default mode editor", |screen| {
@@ -2750,12 +2747,79 @@ fn configuration_palette_locked_default_routes_later_client_input_in_locked_mode
     });
     later.send_stdin(&keys::ctrl('q'));
     later.send_stdin(b"still-locked");
-    shell.wait_for_stdin("Ctrl q is input rather than Quit", |bytes| {
-        bytes.ends_with(b"\x11still-locked")
+    later.wait_until("Ctrl q is input rather than Quit", |screen| {
+        screen.contains("^Qstill-locked")
     });
-    assert!(!shell.is_exited());
     assert!(!config_dir.path().join("config.d/yinz-managed.kdl").exists());
     later.quit();
+    yinz.quit();
+}
+
+#[test]
+fn configuration_palette_conflict_keeps_the_draft_until_it_is_reloaded_and_reapplied() {
+    let config_dir = tempfile::tempdir().unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config_dir(config_dir.path().into())
+        .with_config("pane_animations false\npane_frames true\npane_frame_style \"full\"\n")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server("printf '$ '; exec cat");
+    yinz.wait_until("shell ready", |screen| screen.contains("$"));
+    let second = yinz.attach_client(TERMINAL_SIZE);
+    second.wait_until("second client ready", |screen| screen.contains("$"));
+    configuration_query(&yinz, "pane frames");
+    yinz.wait_until("first editor", |screen| {
+        screen.contains("Apply change") && screen.contains("Enabled")
+    });
+    yinz.send_stdin(b"\x1b[C");
+    yinz.wait_until("first draft", |screen| screen.contains("Disabled"));
+
+    second.send_stdin(DO);
+    second.send_stdin(b"Configuration");
+    second.wait_until("second palette", |screen| {
+        screen.contains("› Configuration…")
+    });
+    second.send_stdin(&keys::ENTER);
+    second.wait_until("second submenu", |screen| screen.contains("simplified ui…"));
+    second.send_stdin(b"copy on select");
+    second.wait_until("second setting", |screen| {
+        screen.contains("› copy on select…")
+    });
+    second.send_stdin(&keys::ENTER);
+    second.wait_until("second editor", |screen| screen.contains("Apply change"));
+    second.send_stdin(b"\x1b[C");
+    second.wait_until("second draft", |screen| screen.contains("Disabled"));
+    second.send_stdin(b"\r\r\r");
+    second.wait_until("second edit applied", |screen| {
+        screen.contains("Applied to this session")
+    });
+
+    yinz.send_stdin(b"\r\r\r");
+    yinz.wait_until("conflict keeps the draft", |screen| {
+        screen.contains("Reload before applying your draft")
+            && screen.contains("Apply change")
+            && screen.contains("Disabled")
+    });
+    yinz.send_stdin(b"\x1b[B\r");
+    yinz.wait_until("reapply question", |screen| {
+        screen.contains("Reapply this draft")
+    });
+    yinz.send_stdin(b"\x1b[B\r");
+    yinz.wait_until("reapply form", |screen| {
+        screen.contains("Apply change") && !screen.contains("Reapply this draft")
+    });
+    yinz.send_stdin(b"\r\r");
+    // The second client's notice looks the same, so wait for this palette to close instead.
+    yinz.wait_until("first edit applied", |screen| {
+        screen.contains("$") && !screen.contains("┌") && !screen.contains("Apply change")
+    });
+    second.wait_until("the reapplied edit reaches both clients", |screen| {
+        screen.contains("$") && !screen.contains("┌")
+    });
+    configuration_query(&yinz, "copy on select");
+    yinz.wait_until("the other client's edit remains", |screen| {
+        screen.contains("Apply change") && screen.contains("Disabled")
+    });
+    second.quit();
     yinz.quit();
 }
 

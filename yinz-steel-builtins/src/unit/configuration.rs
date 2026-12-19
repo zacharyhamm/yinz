@@ -1,449 +1,12 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use serde_json::{json, Value};
+use yinz_builtins::configuration_drafts::{Commit, Draft, Layer, NodeId, Pending, Scalar};
 use yinz_config::{config::Config, editor};
-use yinz_types::configuration::{ConfigurationSnapshot, Destination, Patch};
-
-use crate::palette_tests::Palette;
+use yinz_types::configuration::{ConfigurationSnapshot, Destination, Edit, Node, Patch};
 
 fn node(name: &str, arguments: Value, children: Vec<Value>) -> Value {
     json!({"name": name, "arguments": arguments, "properties": {}, "children": children})
-}
-
-fn empty(name: &str) -> Value {
-    node(name, json!([]), vec![])
-}
-
-fn snapshot() -> Value {
-    let setting = node("mouse_mode", json!([true]), vec![]);
-    json!({
-        "action_properties": {}, "action_children": {}, "section_timing": {}, "sections": [], "templates": {},
-        "revision": "revision-one", "notice": "Applied to this session", "overrides": [], "actions": [],
-        "catalog": [{"name": "mouse_mode", "label": "mouse mode", "kind": "boolean", "choices": ["Enabled", "Disabled"],
-            "minimum": null, "maximum": null, "help": "Mouse", "timing": "Applies to this session"}],
-        "saved": [setting], "clients": {"1": [setting]},
-    })
-}
-
-fn with_section(name: &str, root: Value) -> Value {
-    let mut state = snapshot();
-    state["sections"] = json!([name]);
-    state["saved"] = json!([root]);
-    state["clients"] = json!({"1": [root]});
-    state
-}
-
-struct Editor {
-    palette: Palette,
-    view: Value,
-}
-
-impl Editor {
-    fn new(state: Value, root: &str) -> Self {
-        let palette = Palette::for_plugin(
-            "configuration-palette",
-            BTreeMap::from([
-                ("InspectConfiguration".into(), state),
-                ("EditConfiguration".into(), snapshot()),
-            ]),
-        );
-        let mut result = Self {
-            palette,
-            view: Value::Null,
-        };
-        result
-            .execute(result.palette.root("configuration"), Value::Null)
-            .unwrap();
-        result.palette.roots = result.view["actions"].as_array().unwrap().clone();
-        result.choose(root);
-        result
-    }
-
-    fn execute(&mut self, handle: Value, values: Value) -> Result<(), String> {
-        let result = self.palette.execute(handle, values)?;
-        self.view = if result["type"] == "view" {
-            result["view"].clone()
-        } else {
-            result
-        };
-        if self.view["type"] == "actions" && !self.view["source"].is_null() {
-            self.view["actions"] = json!(self.palette.discover(self.view["source"].clone(), ""));
-        }
-        Ok(())
-    }
-
-    fn choose(&mut self, id: &str) {
-        self.choose_with_values(id, json!({}));
-    }
-
-    fn choose_with_values(&mut self, id: &str, values: Value) {
-        let handle = self.view["actions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["id"] == id)
-            .unwrap_or_else(|| panic!("missing action {id} in {}", self.view))["handle"]
-            .clone();
-        self.execute(handle, values).unwrap();
-    }
-
-    fn submit(&mut self, values: Value) {
-        self.execute(self.view["handle"].clone(), values).unwrap();
-    }
-
-    fn writes(&self) -> Vec<Value> {
-        self.palette
-            .host
-            .lock()
-            .unwrap()
-            .commands
-            .iter()
-            .filter_map(|command| command.get("EditConfiguration").cloned())
-            .collect()
-    }
-}
-
-#[test]
-fn configuration_scalar_drafts_submit_value_and_destination_together() {
-    let mut editor = Editor::new(snapshot(), "mouse_mode");
-    assert_eq!(editor.view["title"], "mouse mode");
-    assert_eq!(editor.view["description"], "Mouse");
-    assert!(editor.writes().is_empty());
-    assert_eq!(editor.view["fields"][0]["initialValue"], "Enabled");
-    assert_eq!(editor.view["fields"][1]["initialValue"], "Apply to session");
-    assert_eq!(editor.view["submitLabel"], "Apply change");
-    editor.submit(json!({"value": "Disabled", "destination": "Apply to session"}));
-    assert_eq!(editor.view["type"], "complete");
-    assert_eq!(
-        editor.writes(),
-        [
-            json!({"revision": "revision-one", "destination": "session", "reset": [],
-        "patches": [{"path": ["mouse_mode"], "node": node("mouse_mode", json!([false]), vec![])}]})
-        ]
-    );
-}
-
-#[test]
-fn configuration_ordered_binding_actions_keep_the_selected_order_in_the_draft() {
-    let binding = node(
-        "bind",
-        json!(["Ctrl x"]),
-        vec![empty("Copy"), empty("Quit")],
-    );
-    let root = node(
-        "keybinds",
-        json!([]),
-        vec![node("normal", json!([]), vec![binding])],
-    );
-    let mut editor = Editor::new(with_section("keybinds", root), "keybinds");
-    for choice in [
-        "entry:0", "children", "entry:0", "children", "entry:0", "down",
-    ] {
-        editor.choose(choice);
-    }
-    assert!(editor.writes().is_empty());
-    editor.choose("save");
-    editor.submit(json!({"destination": "Apply to session"}));
-    let writes = editor.writes();
-    let children = &writes[0]["patches"][0]["node"]["children"];
-    assert_eq!(children[0]["name"], "Quit");
-    assert_eq!(children[1]["name"], "Copy");
-}
-
-#[test]
-fn configuration_discovery_selects_repeated_groups_by_position() {
-    let groups = ["normal", "locked"].map(|mode| {
-        node(
-            "shared_among",
-            json!([mode]),
-            vec![node(
-                "bind",
-                json!(["Ctrl a"]),
-                vec![empty(if mode == "normal" { "Quit" } else { "Copy" })],
-            )],
-        )
-    });
-    let state = with_section("keybinds", node("keybinds", json!([]), groups.to_vec()));
-    for id in [
-        "keybinds:1:shared_among",
-        "keybinds:1:shared_among:0:bind:[\"Ctrl a\"]",
-    ] {
-        let mut editor = Editor::new(state.clone(), id);
-        if id.contains("bind:") {
-            editor.choose("children");
-            assert!(editor.view["actions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|item| item["label"].as_str().unwrap().contains("Copy")));
-        } else {
-            editor.choose("edit");
-            assert!(editor.view["fields"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|field| field["initialValue"] == "locked"));
-        }
-    }
-}
-
-#[test]
-fn configuration_discovery_selects_second_separator_and_rejects_changed_revision() {
-    let root = node(
-        "context_menu",
-        json!([]),
-        vec![empty("separator"), empty("item"), empty("separator")],
-    );
-    let mut state = with_section("context_menu", root);
-    let mut editor = Editor::new(state.clone(), "context_menu:2:separator");
-    let original = editor.palette.root("context_menu:2:separator");
-    editor.choose("remove");
-    editor.submit(json!({}));
-    editor.choose("save");
-    editor.submit(json!({"destination": "Apply to session"}));
-    assert_eq!(
-        editor.writes()[0],
-        json!({"revision": "revision-one", "destination": "session", "reset": [],
-        "patches": [{"path": ["context_menu"], "node": node("context_menu", json!([]), vec![empty("separator"), empty("item")])}]})
-    );
-    state["revision"] = json!("revision-two");
-    editor.palette.stub("InspectConfiguration", state);
-    assert!(editor
-        .execute(original, Value::Null)
-        .unwrap_err()
-        .contains("Configuration changed"));
-}
-
-#[test]
-fn configuration_reload_retains_patches_and_permanent_scalar_reconciles_saved_and_effective() {
-    for permanent in [false, true] {
-        let effective = node("mouse_mode", json!([false]), vec![]);
-        let unrelated = node("pane_frames", json!([false]), vec![]);
-        let mut state = snapshot();
-        state["clients"] = json!({"1": [effective, unrelated]});
-        state["saved"]
-            .as_array_mut()
-            .unwrap()
-            .push(node("pane_frames", json!([true]), vec![]));
-        let mut editor = Editor::new(state, "mouse_mode");
-        let mut fresh = snapshot();
-        fresh["revision"] = json!("revision-two");
-        editor.palette.stub("InspectConfiguration", fresh);
-        editor.choose_with_values("reload", json!({"value": "Disabled"}));
-        editor.submit(json!({}));
-        editor.submit(
-            json!({"destination": if permanent {"Save permanently"} else {"Apply to session"}}),
-        );
-        assert_eq!(
-            editor.writes()[0],
-            json!({"revision": "revision-two", "destination": if permanent {"permanent"} else {"session"}, "reset": [],
-            "patches": if permanent {json!([{"path": ["mouse_mode"], "node": effective}])} else {json!([])}})
-        );
-    }
-    for (saved, effective) in [(true, false), (false, true)] {
-        let mut state = snapshot();
-        state["saved"][0]["arguments"] = json!([saved]);
-        state["clients"]["1"][0]["arguments"] = json!([effective]);
-        let mut editor = Editor::new(state, "mouse_mode");
-        editor.submit(json!({"value": "Enabled", "destination": "Save permanently"}));
-        assert_eq!(
-            editor.writes()[0]["patches"],
-            json!([{"path": ["mouse_mode"], "node": node("mouse_mode", json!([true]), vec![])}])
-        );
-    }
-}
-
-fn binding(chords: &[&str], action: &str) -> Value {
-    node("bind", json!(chords), vec![empty(action)])
-}
-
-#[test]
-fn configuration_binding_replacement_and_edit_preserve_unrelated_session_overrides() {
-    for add in [false, true] {
-        let occupied = binding(
-            if add {
-                &["Ctrl b", "Ctrl c"]
-            } else {
-                &["Ctrl b"]
-            },
-            "Quit",
-        );
-        let root = |first| {
-            node(
-                "keybinds",
-                json!([]),
-                vec![node("normal", json!([]), vec![first, occupied.clone()])],
-            )
-        };
-        let mut state = with_section("keybinds", root(binding(&["Ctrl a"], "Quit")));
-        state["clients"] = json!({"1": [root(binding(&["Ctrl a"], "Copy"))]});
-        state["templates"] = json!({"keybinds/*": [binding(&["Ctrl b"], "Copy")]});
-        let mut editor = Editor::new(state, "keybinds");
-        for choice in ["entry:0", "children"] {
-            editor.choose(choice);
-        }
-        if add {
-            for choice in ["add", "template:0"] {
-                editor.choose(choice);
-            }
-            editor.submit(json!({"name": "bind", "arg:0": "Ctrl b"}));
-            assert_eq!(editor.view["confirmation"], true);
-            editor.submit(json!({}));
-        } else {
-            for choice in ["entry:1", "children", "entry:0", "edit"] {
-                editor.choose(choice);
-            }
-            editor.submit(json!({"name": "Copy"}));
-        }
-        editor.choose("save");
-        editor.submit(json!({"destination": "Save permanently"}));
-        let patches = if add {
-            json!([
-                {"path": ["keybinds", "normal", "bind:[\"Ctrl b\",\"Ctrl c\"]"], "node": null},
-                {"path": ["keybinds", "normal", "bind:[\"Ctrl c\"]"], "node": binding(&["Ctrl c"], "Quit")},
-                {"path": ["keybinds", "normal", "bind:[\"Ctrl b\"]"], "node": binding(&["Ctrl b"], "Copy")},
-            ])
-        } else {
-            json!([{ "path": ["keybinds", "normal", "bind:[\"Ctrl b\"]"], "node": binding(&["Ctrl b"], "Copy") }])
-        };
-        assert_eq!(
-            editor.writes()[0],
-            json!({"revision": "revision-one", "destination": "permanent", "reset": [], "patches": patches})
-        );
-    }
-}
-
-#[test]
-fn configuration_scalar_reset_unset_and_startup_destination_preserve_host_timing() {
-    let mut state = snapshot();
-    state["catalog"][0]["timing"] = json!("On next session start");
-    let mut editor = Editor::new(state.clone(), "mouse_mode");
-    editor.choose("reset");
-    assert_eq!(
-        editor.view["fields"][0]["options"],
-        json!(["Save permanently"])
-    );
-    editor.submit(json!({"destination": "Save permanently"}));
-    assert_eq!(editor.writes()[0]["reset"], json!([["mouse_mode"]]));
-    let mut editor = Editor::new(state, "mouse_mode");
-    editor.choose("unset");
-    assert_eq!(editor.view["confirmation"], true);
-    editor.submit(json!({}));
-    editor.submit(json!({"destination": "Save permanently"}));
-    assert_eq!(
-        editor.writes()[0]["patches"],
-        json!([{"path": ["mouse_mode"], "node": null}])
-    );
-}
-
-#[test]
-fn configuration_number_fields_validate_integer_syntax_and_safe_range() {
-    let mut state = snapshot();
-    state["catalog"][0]["kind"] = json!("number");
-    state["catalog"][0]["choices"] = json!([]);
-    state["catalog"][0]["minimum"] = json!(0);
-    state["catalog"][0]["maximum"] = json!(100);
-    state["saved"][0]["arguments"] = json!([5]);
-    state["clients"]["1"][0]["arguments"] = json!([5]);
-    let mut editor = Editor::new(state, "mouse_mode");
-    assert_eq!(editor.view["fields"][0]["type"], "input");
-    assert_eq!(editor.view["fields"][0]["options"]["maximum"], 100);
-    let handle = editor.view["handle"].clone();
-    for invalid in ["", "1.5", " 3 ", "+3", "9007199254740992", "雪"] {
-        assert!(
-            editor
-                .execute(handle.clone(), json!({"value": invalid}))
-                .is_err(),
-            "{invalid}"
-        );
-    }
-    editor
-        .execute(
-            handle,
-            json!({"value": "12", "destination": "Apply to session"}),
-        )
-        .unwrap();
-    assert_eq!(
-        editor.writes()[0]["patches"][0]["node"]["arguments"],
-        json!([12])
-    );
-}
-
-#[test]
-fn configuration_submenu_excludes_theme_settings_and_sections() {
-    let mut state = with_section("themes", node("themes", json!([]), vec![empty("custom")]));
-    for name in [
-        "theme",
-        "theme_dark",
-        "theme_light",
-        "theme_dir",
-        "explicit_theme_hue",
-        "agent_theme_mapping",
-    ] {
-        let mut setting = state["catalog"][0].clone();
-        setting["name"] = json!(name);
-        state["catalog"].as_array_mut().unwrap().push(setting);
-    }
-    let editor = Editor::new(state, "mouse_mode");
-    assert_eq!(
-        editor
-            .palette
-            .roots
-            .iter()
-            .map(|action| action["id"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["mouse_mode"]
-    );
-    assert!(editor.writes().is_empty());
-}
-
-#[test]
-fn configuration_explanations_cover_scalar_fields_and_keep_timing_in_details() {
-    for (kind, value, choices) in [
-        ("boolean", json!(true), json!([])),
-        ("choice", json!("normal"), json!(["normal", "locked"])),
-        ("number", json!(5), json!([])),
-        ("file", json!("/bin/sh"), json!([])),
-        ("directory", json!("/tmp"), json!([])),
-    ] {
-        let mut state = snapshot();
-        state["catalog"][0]["kind"] = json!(kind);
-        state["catalog"][0]["choices"] = choices;
-        state["saved"][0]["arguments"] = json!([value]);
-        state["clients"]["1"][0]["arguments"] = json!([value]);
-        let mut editor = Editor::new(state, "mouse_mode");
-        assert_eq!(editor.palette.roots[0]["label"], "mouse mode…");
-        assert_eq!(editor.palette.roots[0]["description"], "");
-        assert_eq!(editor.view["description"], "Mouse", "{kind}");
-        editor.choose("state");
-        let details = editor.view["text"].as_str().unwrap();
-        assert!(details.contains("Applies to this session"));
-        assert!(details.contains("Client 1"));
-        assert!(editor.writes().is_empty());
-    }
-}
-
-#[test]
-fn configuration_sections_explain_themselves_in_nested_lists_and_forms() {
-    for section in [
-        "keybinds",
-        "env",
-        "plugins",
-        "load_plugins",
-        "hooks",
-        "context_menu",
-        "ui",
-    ] {
-        let root = node(section, json!([]), vec![empty("example")]);
-        let mut editor = Editor::new(with_section(section, root), section);
-        let description = editor.view["description"].clone();
-        assert!(!description.as_str().unwrap().is_empty(), "{section}");
-        editor.choose("entry:0");
-        assert_eq!(editor.view["description"], description);
-        editor.choose("edit");
-        assert_eq!(editor.view["description"], description);
-        assert!(editor.writes().is_empty());
-    }
 }
 
 fn draft_snapshot(
@@ -451,24 +14,30 @@ fn draft_snapshot(
     effective: &Config,
     overrides: Vec<Patch>,
 ) -> ConfigurationSnapshot {
-    let mut snapshot: ConfigurationSnapshot = serde_json::from_value(snapshot()).unwrap();
-    snapshot.saved = editor::inspection_document(saved, None, false).unwrap();
-    snapshot.clients = BTreeMap::from([(
-        "1".into(),
-        editor::inspection_document(effective, None, true).unwrap(),
-    )]);
-    snapshot.overrides = overrides;
-    snapshot.sections = editor::SECTIONS
-        .iter()
-        .map(|&section| section.into())
-        .collect();
-    snapshot
+    ConfigurationSnapshot {
+        revision: "revision-one".into(),
+        saved: editor::inspection_document(saved, None, false).unwrap(),
+        clients: BTreeMap::from([(
+            "1".into(),
+            editor::inspection_document(effective, None, true).unwrap(),
+        )]),
+        overrides,
+        notice: String::new(),
+        catalog: editor::catalog().into_iter().map(Into::into).collect(),
+        actions: editor::action_templates(saved).unwrap(),
+        action_properties: editor::snapshot_action_properties(),
+        action_children: editor::action_children(),
+        sections: editor::SECTIONS
+            .iter()
+            .map(|&section| section.into())
+            .collect(),
+        section_timing: BTreeMap::new(),
+        templates: editor::templates(saved).unwrap(),
+    }
 }
 
 #[test]
 fn configuration_draft_reorder_round_trips_through_host_editor() {
-    use yinz_builtins::configuration_drafts::{Draft, Scalar};
-
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.kdl");
     std::fs::write(
@@ -492,7 +61,7 @@ overlay_tab_plugins {
     };
     let effective = editor::apply(&saved, std::slice::from_ref(&frames)).unwrap();
     let state = draft_snapshot(&saved, &effective, vec![frames.clone()]);
-    let mut draft = Draft::open(&state, "1", "overlay_tab_plugins").unwrap();
+    let mut draft = Draft::open(Rc::new(state.clone()), "1", "overlay_tab_plugins").unwrap();
     let root = draft.root().unwrap();
     draft
         .move_child(root.id(), root.children()[1].id(), 0)
@@ -594,7 +163,7 @@ overlay_tab_plugins {
             draft_snapshot(&saved, &saved, vec![]),
         ),
     ] {
-        let mut draft = Draft::open(&state, "1", "overlay_tab_plugins").unwrap();
+        let mut draft = Draft::open(Rc::new(state.clone()), "1", "overlay_tab_plugins").unwrap();
         let id = draft.root().unwrap().children()[1].id();
         draft
             .set_property(id, "label", Scalar::Text, "Browse")
@@ -610,8 +179,6 @@ overlay_tab_plugins {
 
 #[test]
 fn configuration_draft_repairs_check_nested_and_append_order_during_replay() {
-    use yinz_builtins::configuration_drafts::{Draft, Scalar};
-
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.kdl");
     std::fs::write(
@@ -677,7 +244,7 @@ overlay_tab_plugins { "yinz:configuration" label="Settings"; }
         (Destination::Session, records.to_vec()),
     ] {
         let state = draft_snapshot(&saved, &saved, overrides);
-        let mut draft = Draft::open(&state, "1", "context_menu").unwrap();
+        let mut draft = Draft::open(Rc::new(state.clone()), "1", "context_menu").unwrap();
         let write = draft.root().unwrap().children()[1].children()[0].id();
         draft.reset(write, true).unwrap();
         let error = draft.edit(destination.clone()).unwrap_err().to_string();
@@ -703,7 +270,7 @@ overlay_tab_plugins { "yinz:configuration" label="Settings"; }
     let (_, replayed, _) = disk.preview(&[removal], &[]).unwrap();
     assert_eq!(labels(&replayed), ["A", "C", "B"]);
     let state = draft_snapshot(&saved, &saved, vec![]);
-    let mut draft = Draft::open(&state, "1", "context_menu").unwrap();
+    let mut draft = Draft::open(Rc::new(state.clone()), "1", "context_menu").unwrap();
     let item = &draft.root().unwrap().children()[1];
     let item_id = item.id();
     let write = item.children()[0].id();
@@ -716,7 +283,7 @@ overlay_tab_plugins { "yinz:configuration" label="Settings"; }
     let (_, replayed, _) = disk.preview(&edit.patches, &edit.reset).unwrap();
     assert_eq!(labels(&replayed), ["A", "C"]);
 
-    let tab = |location, label| -> yinz_types::configuration::Node {
+    let tab = |location, label| -> Node {
         serde_json::from_value(json!({"name": location, "properties": {"label": label}})).unwrap()
     };
     let files = Patch {
@@ -726,7 +293,7 @@ overlay_tab_plugins { "yinz:configuration" label="Settings"; }
     };
     let effective = editor::apply(&base, std::slice::from_ref(&files)).unwrap();
     let state = draft_snapshot(&base, &effective, vec![files.clone()]);
-    let mut draft = Draft::open(&state, "1", "overlay_tab_plugins").unwrap();
+    let mut draft = Draft::open(Rc::new(state.clone()), "1", "overlay_tab_plugins").unwrap();
     let append = draft
         .stage_insert(
             draft.root().unwrap().id(),
@@ -788,7 +355,7 @@ context_menu {
     let mut overrides = vec![target.clone(), unrelated.clone()];
     let effective = editor::apply(&base, &overrides).unwrap();
     let state = draft_snapshot(&base, &effective, overrides.clone());
-    let mut draft = Draft::open(&state, "1", "context_menu").unwrap();
+    let mut draft = Draft::open(Rc::new(state.clone()), "1", "context_menu").unwrap();
     let write = draft.root().unwrap().children()[1].children()[0].id();
     draft.reset(write, true).unwrap();
     let edit = draft.edit(Destination::Session).unwrap().unwrap();
@@ -822,7 +389,7 @@ fn configuration_draft_repairs_round_trip_repeated_menu_actions() {
 
     let base = Config::from_kdl(r#"context_menu { A { WriteChars "first"; }; }"#, None).unwrap();
     let state = draft_snapshot(&base, &base, vec![]);
-    let mut draft = Draft::open(&state, "1", "context_menu").unwrap();
+    let mut draft = Draft::open(Rc::new(state.clone()), "1", "context_menu").unwrap();
     let item = &draft.root().unwrap().children()[0];
     let first = item.children()[0].id();
     let write = |text| serde_json::from_value(node("WriteChars", json!([text]), vec![])).unwrap();
@@ -849,7 +416,7 @@ fn configuration_draft_repairs_round_trip_repeated_menu_labels() {
 
     let base = Config::from_kdl(r#"context_menu { Open { WriteChars "first"; }; }"#, None).unwrap();
     let state = draft_snapshot(&base, &base, vec![]);
-    let mut draft = Draft::open(&state, "1", "context_menu").unwrap();
+    let mut draft = Draft::open(Rc::new(state.clone()), "1", "context_menu").unwrap();
     let root = draft.root().unwrap();
     let first = root.children()[0].id();
     let entry = |text| {
@@ -878,8 +445,6 @@ fn configuration_draft_repairs_round_trip_repeated_menu_labels() {
 
 #[test]
 fn configuration_draft_repairs_replace_session_only_chords() {
-    use yinz_builtins::configuration_drafts::{Draft, Scalar};
-
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.kdl");
     std::fs::write(
@@ -908,7 +473,7 @@ fn configuration_draft_repairs_replace_session_only_chords() {
     let overrides = vec![neighbor.clone(), temporary.clone()];
     let effective = editor::apply(&base, &overrides).unwrap();
     let state = draft_snapshot(&base, &effective, overrides);
-    let mut draft = Draft::open(&state, "1", "keybinds").unwrap();
+    let mut draft = Draft::open(Rc::new(state.clone()), "1", "keybinds").unwrap();
     let mode = &draft.root().unwrap().children()[0];
     let chord = mode
         .children()
@@ -965,4 +530,580 @@ fn configuration_draft_repairs_replace_session_only_chords() {
             neighbor.node.as_ref()
         );
     }
+}
+
+/// A session with real configuration files that applies edits in the order the server does.
+struct Host {
+    dir: tempfile::TempDir,
+    clients: BTreeMap<String, Config>,
+    overrides: Vec<Patch>,
+}
+
+impl Host {
+    /// Client 2 starts with the settings of `second` on top of the files.
+    fn new(config: &str, second: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.kdl"), config).unwrap();
+        let mut host = Self {
+            dir,
+            clients: BTreeMap::new(),
+            overrides: vec![],
+        };
+        let saved = host.saved();
+        let other = Config::from_kdl(second, Some(saved.clone())).unwrap();
+        host.clients = BTreeMap::from([("1".into(), saved), ("2".into(), other)]);
+        host
+    }
+
+    fn file(&self, name: &str, text: &str) {
+        let directory = self.dir.path().join("config.d");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(name), text).unwrap();
+    }
+
+    fn disk(&self) -> editor::Disk {
+        editor::Disk::read(
+            Some(&self.dir.path().join("config.kdl")),
+            Some(self.dir.path()),
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap()
+    }
+
+    fn saved(&self) -> Config {
+        self.disk().preview(&[], &[]).unwrap().1
+    }
+
+    fn client(&self, id: &str) -> Config {
+        editor::apply(&self.clients[id], &self.overrides).unwrap()
+    }
+
+    fn inspect(&self) -> ConfigurationSnapshot {
+        self.inspect_with(&self.saved())
+    }
+
+    fn inspect_with(&self, saved: &Config) -> ConfigurationSnapshot {
+        let mut state = draft_snapshot(saved, saved, self.overrides.clone());
+        state.clients = self
+            .clients
+            .keys()
+            .map(|id| {
+                let nodes = editor::inspection_document(&self.client(id), None, true).unwrap();
+                (id.clone(), nodes)
+            })
+            .collect();
+        state
+    }
+
+    fn stage(&self, edit: &Edit) -> (Self, ConfigurationSnapshot, Option<(String, Config)>) {
+        let patches = editor::normalize_patches(&edit.patches).unwrap();
+        let expanded = |path: &Vec<String>| editor::expand_binding_paths(path).unwrap();
+        let reset: Vec<_> = edit.reset.iter().flat_map(expanded).collect();
+        let patched = patches.iter().map(|patch| patch.path.clone());
+        let touched: Vec<_> = patched.chain(reset.iter().cloned()).collect();
+        let mut staged = Self {
+            dir: tempfile::tempdir().unwrap(),
+            clients: self.clients.clone(),
+            overrides: self.overrides.clone(),
+        };
+        staged
+            .overrides
+            .retain(|old| !touched.iter().any(|path| old.path.starts_with(path)));
+        for path in &touched {
+            let mut overrides = staged.overrides.iter();
+            if overrides.any(|old| path.starts_with(&old.path)) {
+                staged.overrides.push(Patch {
+                    path: path.clone(),
+                    node: None,
+                    reset: true,
+                });
+            }
+        }
+        if edit.destination == Destination::Session {
+            staged.overrides.extend(patches);
+            let snapshot = staged.inspect_with(&self.saved());
+            return (staged, snapshot, None);
+        }
+        let (fragment, saved, underlay) = self.disk().preview(&patches, &reset).unwrap();
+        let nodes = editor::document(&saved).unwrap();
+        let saved_patches: Vec<_> = touched
+            .iter()
+            .map(|path| Patch {
+                path: path.clone(),
+                node: editor::find_node(&nodes, path).cloned(),
+                reset: false,
+            })
+            .collect();
+        for config in staged.clients.values_mut() {
+            *config = editor::apply(config, &saved_patches).unwrap();
+        }
+        let snapshot = staged.inspect_with(&saved);
+        (staged, snapshot, Some((fragment, underlay)))
+    }
+
+    fn write(&mut self, edit: &Edit) {
+        let (staged, _, write) = self.stage(edit);
+        if let Some((fragment, underlay)) = write {
+            let overlay = self.disk().overlay;
+            Config::try_write_editor_fragment(&overlay, &fragment, underlay, || Ok(())).unwrap();
+        }
+        self.clients = staged.clients;
+        self.overrides = staged.overrides;
+    }
+
+    /// Ask for the preview where the draft needs one, as the palette does.
+    fn commit(&self, draft: &Draft, destination: Destination) -> Commit {
+        match draft.commit(destination).unwrap() {
+            Pending::Ready(commit) => {
+                // This edit was compared without a preview, so it has to mean the same.
+                let edit = commit.clone().into_edit();
+                let (_, after, _) = self.stage(&edit);
+                for nodes in after.clients.values() {
+                    for patch in &edit.patches {
+                        let found = editor::find_node(nodes, &patch.path);
+                        assert_eq!(found, patch.node.as_ref(), "{:?}", patch.path);
+                    }
+                }
+                commit
+            },
+            Pending::Preview(preview) => {
+                let (_, after, _) = self.stage(&preview.request());
+                preview.finish(&after).unwrap()
+            },
+        }
+    }
+
+    fn draft(&self, name: &str) -> Draft {
+        Draft::open(Rc::new(self.inspect()), "1", name).unwrap()
+    }
+}
+
+/// The name and layer of every value that a commit replaces.
+fn replaced(commit: &Commit) -> Vec<(String, Layer)> {
+    let replaces = commit.replaces().iter();
+    replaces
+        .map(|value| (value.path.join("/"), value.layer.clone()))
+        .collect()
+}
+
+fn child(draft: &Draft, name: &str) -> NodeId {
+    let children = draft.root().unwrap().children();
+    let found = children.iter().find(|child| child.node().name == name);
+    found.unwrap_or_else(|| panic!("no {name}")).id()
+}
+
+fn set_property(draft: &mut Draft, name: &str, property: &str, value: &str) {
+    let id = child(draft, name);
+    draft
+        .set_property(id, property, Scalar::Text, value)
+        .unwrap();
+}
+
+fn tabs(config: &Config) -> Vec<(String, String)> {
+    let tabs = config.overlay_tab_plugin_declarations().into_iter();
+    tabs.map(|tab| (tab.location, tab.label)).collect()
+}
+
+const BOTH: [Destination; 2] = [Destination::Session, Destination::Permanent];
+
+const TABS: &str = r#"
+overlay_tab_plugins {
+    "yinz:configuration" label="Settings"
+}
+"#;
+
+fn tab(location: &str, label: &str) -> Node {
+    serde_json::from_value(json!({"name": location, "properties": {"label": label}})).unwrap()
+}
+
+/// Append a tab through the host, as another client would.
+fn append_tab(host: &mut Host, destination: Destination, location: &str, label: &str) {
+    let mut draft = host.draft("overlay_tab_plugins");
+    let root = draft.root().unwrap().id();
+    let end = draft.root().unwrap().children().len();
+    let change = draft.stage_insert(root, end, tab(location, label)).unwrap();
+    draft.apply(change, false).unwrap();
+    let commit = host.commit(&draft, destination);
+    host.write(&commit.into_edit());
+}
+
+fn labels(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+    let entries = entries.iter();
+    entries
+        .map(|(location, label)| ((*location).into(), (*label).into()))
+        .collect()
+}
+
+#[test]
+fn configuration_commits_widen_to_what_the_host_can_replay() {
+    for destination in BOTH {
+        let mut host = Host::new(TABS, "");
+        append_tab(&mut host, destination.clone(), "yinz:strider", "Files");
+        append_tab(&mut host, destination.clone(), "yinz:file-finder", "Find");
+        let mut draft = host.draft("overlay_tab_plugins");
+        set_property(&mut draft, "yinz:strider", "label", "Browse");
+        assert!(draft.edit(destination.clone()).is_err());
+        let commit = host.commit(&draft, destination.clone());
+        assert_eq!(replaced(&commit), []);
+        host.write(&commit.into_edit());
+        let expected = labels(&[
+            ("yinz:configuration", "Settings"),
+            ("yinz:strider", "Browse"),
+            ("yinz:file-finder", "Find"),
+        ]);
+        for client in ["1", "2"] {
+            assert_eq!(tabs(&host.client(client)), expected, "{destination:?}");
+        }
+        if destination == Destination::Permanent {
+            assert_eq!(tabs(&host.saved()), expected);
+        }
+    }
+
+    // A plugin alias that so far exists only in the session.
+    let alias = |location: &str| {
+        serde_json::from_value::<Node>(
+            json!({"name": "mine", "properties": {"location": location}}),
+        )
+        .unwrap()
+    };
+    for destination in BOTH {
+        let mut host = Host::new("", "");
+        let mut draft = host.draft("plugins");
+        let root = draft.root().unwrap();
+        let change = draft
+            .stage_insert(root.id(), root.children().len(), alias("yinz:strider"))
+            .unwrap();
+        draft.apply(change, false).unwrap();
+        let commit = host.commit(&draft, Destination::Session);
+        host.write(&commit.into_edit());
+        let mut draft = host.draft("plugins");
+        set_property(&mut draft, "mine", "location", "yinz:tab-bar");
+        let commit = host.commit(&draft, destination.clone());
+        // The files do not have the alias that the editor shows.
+        let expected = match destination {
+            Destination::Session => vec![],
+            Destination::Permanent => vec![("plugins/mine".to_owned(), Layer::Saved)],
+        };
+        assert_eq!(replaced(&commit), expected);
+        host.write(&commit.into_edit());
+        let state = host.inspect();
+        let path = ["plugins", "mine"].map(str::to_owned);
+        for nodes in state.clients.values() {
+            let found = editor::find_node(nodes, &path).unwrap();
+            assert_eq!(found.properties["location"], "yinz:tab-bar");
+        }
+        assert_eq!(
+            editor::find_node(&state.saved, &path).is_some(),
+            destination == Destination::Permanent
+        );
+    }
+}
+
+#[test]
+fn configuration_reload_keeps_tabs_that_were_added_meanwhile() {
+    for destination in BOTH {
+        let mut host = Host::new(TABS, "");
+        append_tab(&mut host, destination.clone(), "yinz:strider", "Files");
+        let mut draft = host.draft("overlay_tab_plugins");
+        set_property(&mut draft, "yinz:strider", "label", "Browse");
+        append_tab(&mut host, destination.clone(), "yinz:file-finder", "Find");
+        let draft = draft.rebase(Rc::new(host.inspect())).unwrap();
+        let commit = host.commit(&draft, destination.clone());
+        assert_eq!(replaced(&commit), []);
+        host.write(&commit.into_edit());
+        let expected = labels(&[
+            ("yinz:configuration", "Settings"),
+            ("yinz:strider", "Browse"),
+            ("yinz:file-finder", "Find"),
+        ]);
+        assert_eq!(tabs(&host.client("1")), expected);
+        assert_eq!(tabs(&host.client("2")), expected);
+        if destination == Destination::Permanent {
+            assert_eq!(tabs(&host.saved()), expected);
+        }
+    }
+}
+
+#[test]
+fn configuration_replacements_name_the_differing_layers_for_renames_and_additions() {
+    let aliases = |value: &str| {
+        format!("plugins {{\n first location=\"yinz:strider\"\n second location=\"{value}\"\n}}\n")
+    };
+    for destination in BOTH {
+        for adding in [false, true] {
+            let mut host = Host::new(&aliases("yinz:tab-bar"), &aliases("yinz:status-bar"));
+            let mut draft = host.draft("plugins");
+            let node = serde_json::from_value::<Node>(
+                json!({"name": "second", "properties": {"location": "yinz:strider"}}),
+            )
+            .unwrap();
+            let change = if adding {
+                let root = draft.root().unwrap();
+                draft.stage_insert(root.id(), root.children().len(), node)
+            } else {
+                draft.stage_replace(child(&draft, "first"), node)
+            };
+            draft.apply(change.unwrap(), true).unwrap();
+            let commit = host.commit(&draft, destination.clone());
+            // The file holds the value that the editor showed.
+            assert_eq!(
+                replaced(&commit),
+                [("plugins/second".to_owned(), Layer::Client("2".into()))],
+                "{destination:?} adding={adding}"
+            );
+            assert_eq!(
+                commit.replaces()[0].current[0].properties["location"],
+                "yinz:status-bar"
+            );
+            host.write(&commit.into_edit());
+            let path = ["plugins", "second"].map(str::to_owned);
+            for nodes in host.inspect().clients.values() {
+                let found = editor::find_node(nodes, &path).unwrap();
+                assert_eq!(found.properties["location"], "yinz:strider");
+            }
+        }
+    }
+}
+
+#[test]
+fn configuration_permanent_commits_list_only_layers_that_the_files_let_them_change() {
+    let alias = |value: &str| format!("plugins {{ mine location=\"{value}\"; }}\n");
+    // `yinz-managed.kdl` overrides the first file, and the second one overrides it.
+    for (name, wins) in [("aa-local.kdl", true), ("zz-local.kdl", false)] {
+        let mut host = Host::new("", "");
+        host.file(name, &alias("yinz:tab-bar"));
+        let saved = host.saved();
+        let shown = Config::from_kdl(&alias("yinz:status-bar"), Some(saved.clone())).unwrap();
+        host.clients = BTreeMap::from([("1".into(), shown), ("2".into(), saved)]);
+        let mut draft = host.draft("plugins");
+        let node = serde_json::from_value::<Node>(
+            json!({"name": "mine", "properties": {"location": "yinz:strider"}}),
+        )
+        .unwrap();
+        let root = draft.root().unwrap();
+        let change = draft
+            .stage_insert(root.id(), root.children().len(), node)
+            .unwrap();
+        draft.apply(change, true).unwrap();
+        let commit = host.commit(&draft, Destination::Permanent);
+        let mine = || "plugins/mine".to_owned();
+        let expected = if wins {
+            vec![(mine(), Layer::Saved), (mine(), Layer::Client("2".into()))]
+        } else {
+            vec![]
+        };
+        assert_eq!(replaced(&commit), expected, "{name}");
+        host.write(&commit.into_edit());
+        let path = ["plugins", "mine"].map(str::to_owned);
+        let saved = host.inspect().saved;
+        let found = editor::find_node(&saved, &path).unwrap();
+        let expected = if wins { "yinz:strider" } else { "yinz:tab-bar" };
+        assert_eq!(found.properties["location"], expected, "{name}");
+    }
+}
+
+#[test]
+fn configuration_default_edits_and_resets_list_nothing() {
+    let host = Host::new("", "");
+    let mut draft = host.draft("pane_frames");
+    draft.set_scalar("Disabled").unwrap();
+    for destination in BOTH {
+        assert_eq!(replaced(&host.commit(&draft, destination)), []);
+    }
+    let mut draft = host.draft("keybinds");
+    let mode = draft.root().unwrap().children()[0].children();
+    let binding = mode.iter().find(|entry| entry.node().name == "bind");
+    let id = binding.unwrap().id();
+    draft.remove(id).unwrap();
+    for destination in BOTH {
+        assert_eq!(replaced(&host.commit(&draft, destination)), []);
+    }
+
+    // One preview resets every setting. Each commit then compares only its own.
+    let state = Rc::new(host.inspect());
+    for destination in BOTH {
+        let all = Edit {
+            revision: state.revision.clone(),
+            destination: destination.clone(),
+            patches: vec![],
+            reset: state
+                .catalog
+                .iter()
+                .map(|setting| vec![setting.name.clone()])
+                .collect(),
+            preview: true,
+        };
+        let (_, after, _) = host.stage(&all);
+        for setting in &state.catalog {
+            let draft = Draft::open(state.clone(), "1", &setting.name).unwrap();
+            let draft = draft.reset_only(draft.root().unwrap().id()).unwrap();
+            let pending = match draft.commit(destination.clone()) {
+                Ok(Pending::Preview(preview)) => preview,
+                Ok(Pending::Ready(commit)) => panic!("{commit:?} needs a preview"),
+                Err(error) => {
+                    assert!(setting.timing.starts_with("On next"), "{error}");
+                    continue;
+                },
+            };
+            assert_eq!(pending.request().reset, [[setting.name.clone()]]);
+            let commit = pending.finish(&after).unwrap();
+            assert_eq!(replaced(&commit), [], "{}", setting.name);
+        }
+    }
+}
+
+#[test]
+fn configuration_resets_tell_managed_values_from_the_users_file() {
+    let frames = |value| Edit {
+        revision: String::new(),
+        destination: Destination::Session,
+        patches: vec![Patch {
+            path: vec!["pane_frames".into()],
+            node: Some(
+                serde_json::from_value(node("pane_frames", json!([value]), vec![])).unwrap(),
+            ),
+            reset: false,
+        }],
+        reset: vec![],
+        preview: false,
+    };
+    for managed in [false, true] {
+        let mut host = Host::new(if managed { "" } else { "pane_frames true\n" }, "");
+        if managed {
+            host.write(&Edit {
+                destination: Destination::Permanent,
+                ..frames(true)
+            });
+        }
+        host.write(&frames(false));
+        let draft = host.draft("pane_frames");
+        let draft = draft.reset_only(draft.root().unwrap().id()).unwrap();
+        let saved = |commit: &Commit| {
+            let mut found = replaced(commit);
+            found.retain(|(_, layer)| *layer == Layer::Saved);
+            found.len()
+        };
+        assert_eq!(saved(&host.commit(&draft, Destination::Session)), 0);
+        let commit = host.commit(&draft, Destination::Permanent);
+        assert_eq!(saved(&commit), usize::from(managed));
+        host.write(&commit.into_edit());
+        assert_eq!(host.saved().options.pane_frames, (!managed).then_some(true));
+    }
+}
+
+#[test]
+fn configuration_palette_lists_the_full_default_configuration() {
+    use yinz_plugin_sdk::{
+        palette::{Command, Context, Reply, Scope},
+        testing::{parent, Harness},
+        Actor, PluginCommand, TypedReply,
+    };
+
+    let host = Host::new("", "");
+    let snapshot = host.inspect();
+    let sections = snapshot.clients["1"].iter();
+    let bindings: usize = sections
+        .filter(|node| node.name == "keybinds")
+        .flat_map(|node| &node.children)
+        .map(|mode| mode.children.len())
+        .sum();
+    assert!(bindings > 100, "expected the full default keybinding tree");
+    let actor = || Actor {
+        id: 1,
+        generation: None,
+    };
+    let context = || -> Context {
+        serde_json::from_value(
+            json!({"clientId": 1, "paneId": {"Terminal": 4}, "tabId": 7, "currentProject": null}),
+        )
+        .unwrap()
+    };
+    let scope = |revision| Scope {
+        registration: "palette:1".into(),
+        opening: 1,
+        view: 1,
+        revision,
+    };
+    // The strict harness ends the turn at the reply, which it still records and decodes.
+    let query = |query: &str, snapshot: &ConfigurationSnapshot| {
+        let mut harness = Harness::start(
+            yinz_builtins::configuration_palette::ConfigurationPalette,
+            parent(),
+        )
+        .unwrap();
+        let subscribe = PluginCommand::Subscribe([yinz_types::data::EventType::BeforeClose].into());
+        harness.expect(subscribe, TypedReply::Unit(())).unwrap();
+        let unit =
+            |command: Command| (PluginCommand::CommandPalette(command), TypedReply::Unit(()));
+        let (register, done) = unit(Command::Register {
+            id: "configuration".into(),
+            title: "Configuration".into(),
+            registration: "palette:1".into(),
+            static_actions: true,
+        });
+        harness.expect(register, done).unwrap();
+        harness.register_provider(actor(), "configuration").unwrap();
+        let replies: [Reply; 2] = [
+            serde_json::from_value(json!({"type": "actions", "actions": [{
+                "id": "configuration", "label": "Configuration…", "aliases": ["settings"],
+                "description": "", "handle": "palette:2"}]}))
+            .unwrap(),
+            serde_json::from_value(json!({"type": "view", "view": {
+                "type": "actions", "title": "Configuration", "actions": [],
+                "source": "palette:3"}}))
+            .unwrap(),
+        ];
+        for (revision, reply) in (1..).zip(replies) {
+            let (command, done) = unit(Command::Reply {
+                scope: scope(revision),
+                result: Ok(reply),
+            });
+            harness.expect(command, done).unwrap();
+        }
+        harness
+            .discover(actor(), scope(1), context(), "", None)
+            .unwrap();
+        harness
+            .execute(actor(), scope(2), context(), "palette:2".into(), None)
+            .unwrap();
+        harness.verify().unwrap();
+        harness
+            .expect(
+                PluginCommand::InspectConfiguration(None),
+                TypedReply::Configuration(snapshot.clone()),
+            )
+            .unwrap();
+        harness
+            .discover(
+                actor(),
+                scope(3),
+                context(),
+                query,
+                Some("palette:3".into()),
+            )
+            .unwrap_err();
+        let last = harness.commands().last().unwrap().decoded.clone();
+        let Some(PluginCommand::CommandPalette(Command::Reply {
+            result: Ok(Reply::Actions { actions }),
+            ..
+        })) = last
+        else {
+            panic!("{last:?}");
+        };
+        actions
+    };
+    let first = query("", &snapshot);
+    assert_eq!(first.len(), 100);
+    assert!(first.iter().any(|action| action.id == "simplified_ui"));
+    let bindings = query("keybinding", &snapshot);
+    assert_eq!(bindings.len(), 100);
+    let quit = query("keybinding quit", &snapshot);
+    assert!(!quit.is_empty() && quit.len() < 100);
+    // The last configured entries can be found, although the list stops at 100.
+    let modes = snapshot.clients["1"]
+        .iter()
+        .find(|node| node.name == "keybinds")
+        .unwrap();
+    let last = modes.children.last().unwrap();
+    assert!(!query(&format!("keybinding {}", last.name), &snapshot).is_empty());
 }

@@ -102,6 +102,11 @@ fn installed_builtin_strider_stale() {
     run_builtin_with_stale_source("strider");
 }
 
+#[test]
+fn installed_builtin_configuration_palette_stale() {
+    run_builtin_with_stale_source("configuration-palette");
+}
+
 macro_rules! builtin_cases {
     ($($case:ident => $tag:literal),+ $(,)?) => {
         const CASE_TAGS: &[&str] = &[$($tag),+];

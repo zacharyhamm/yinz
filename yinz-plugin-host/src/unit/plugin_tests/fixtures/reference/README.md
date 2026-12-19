@@ -165,6 +165,11 @@ ownership. These are the only intended differences:
 
 The fixture files are not edited.
 
+The configuration-palette recording replays against the Rust plugin that replaced its Scheme port.
+It compares every command and reply. The replay maps the recorded callback numbers, because the Rust
+SDK numbers a form's actions before its submission, and escapes recorded labels and titles, because
+the Rust plugin sends them as Markdown. The fixture file is not edited.
+
 ## Run the comparisons
 
 The tests always replay the checked reference fixtures.

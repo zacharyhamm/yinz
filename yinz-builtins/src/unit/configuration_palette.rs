@@ -1,0 +1,1149 @@
+use super::*;
+use crate::configuration_drafts::tests::{
+    binding, keymap, layers, leaf, location, node, section, snapshot, written,
+};
+use yinz_plugin_sdk::{
+    palette::{Command, Context, Message, Reply, Scope},
+    protocol,
+    testing::{parent, Harness},
+    types::{configuration::Patch, internal_ids::TerminalId, pane_id::PaneId},
+    Actor,
+};
+
+const CLIENT: Actor = Actor {
+    id: 1,
+    generation: None,
+};
+
+/// Drives one palette opening and plays the host.
+///
+/// [`Harness`] needs the reply to each command before the plugin sends it. This runs the
+/// whole session again for each new command, so every run also repeats all earlier ones.
+struct Editor {
+    steps: Vec<Message>,
+    script: Vec<(Value, Result<Value, String>)>,
+    /// What the host holds. An accepted write replaces it.
+    state: ConfigurationSnapshot,
+    /// Answers the next preview in place of [`written`].
+    preview: Option<ConfigurationSnapshot>,
+    refusal: Option<String>,
+    previews: Vec<Edit>,
+    writes: Vec<Edit>,
+    /// The view on screen, or the final reply.
+    view: Value,
+    /// The entries of a list view.
+    found: Vec<Value>,
+}
+
+impl Editor {
+    /// Open the Configuration list.
+    fn start(state: ConfigurationSnapshot) -> Self {
+        let mut editor = Self {
+            steps: vec![],
+            script: vec![],
+            state,
+            preview: None,
+            refusal: None,
+            previews: vec![],
+            writes: vec![],
+            view: Value::Null,
+            found: vec![],
+        };
+        let root = editor.discover(None, "");
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0]["id"], "configuration");
+        assert_eq!(root[0]["label"], "Configuration…");
+        assert_eq!(root[0]["aliases"], json!(["settings"]));
+        editor.execute(&root[0]["handle"], None).unwrap();
+        assert_eq!(editor.view["title"], "Configuration");
+        editor
+    }
+
+    /// Open the Configuration list and choose an entry.
+    fn open(state: ConfigurationSnapshot, id: &str) -> Self {
+        let mut editor = Self::start(state);
+        editor.choose(id);
+        editor
+    }
+
+    fn scope(&self) -> Scope {
+        Scope {
+            registration: "palette:1".into(),
+            opening: 1,
+            view: 1,
+            revision: self.steps.len() as u64 + 1,
+        }
+    }
+
+    fn context(&self) -> Context {
+        Context {
+            client_id: 1,
+            pane_id: PaneId::Terminal(TerminalId::new(4)),
+            tab_id: 7,
+            current_project: None,
+            timezone: None,
+            viewport: None,
+        }
+    }
+
+    fn answer(&mut self, command: &Value) -> Result<Value, String> {
+        let snapshot = |state: &ConfigurationSnapshot| Ok(json!(state));
+        let Some(edit) = command.get("EditConfiguration") else {
+            return match command.get("InspectConfiguration") {
+                Some(_) => snapshot(&self.state),
+                None => Ok(Value::Null),
+            };
+        };
+        let edit: Edit = serde_json::from_value(edit.clone()).unwrap();
+        if let Some(refusal) = self.refusal.take() {
+            return Err(refusal);
+        }
+        if edit.revision != self.state.revision {
+            return Err("Configuration changed. Reload before applying your draft.".into());
+        }
+        if edit.preview {
+            let result = self.preview.take();
+            let result = result.unwrap_or_else(|| written(&self.state, &edit));
+            self.previews.push(edit);
+            return snapshot(&result);
+        }
+        self.state = written(&self.state, &edit);
+        self.state.revision.push('+');
+        self.state.notice = "Applied".into();
+        self.writes.push(edit);
+        snapshot(&self.state)
+    }
+
+    fn send(&mut self, message: Message) -> Result<Reply, String> {
+        self.steps.push(message);
+        loop {
+            let mut harness = Harness::start(ConfigurationPalette, parent()).unwrap();
+            for (command, reply) in &self.script {
+                harness.expect_raw(command.clone(), reply.clone());
+            }
+            let mut complete = harness.load(CLIENT, BTreeMap::new(), false).is_ok();
+            for step in &self.steps {
+                complete = complete && harness.palette(CLIENT, step.clone()).is_ok();
+            }
+            if complete {
+                harness.verify().unwrap();
+                let last = harness.commands().last().unwrap().decoded.clone();
+                let Some(PluginCommand::CommandPalette(Command::Reply { result, .. })) = last
+                else {
+                    panic!("no reply: {last:?}");
+                };
+                if let Ok(reply) = &result {
+                    assert!(json!(reply).to_string().len() < 256 * 1024);
+                }
+                return result;
+            }
+            let commands = harness.commands();
+            assert_eq!(
+                commands.len(),
+                self.script.len() + 1,
+                "{:?}",
+                harness.verify_script()
+            );
+            let command = commands.last().unwrap().call.command.clone();
+            protocol::decode_command(command.clone()).unwrap();
+            let reply = self.answer(&command);
+            self.script.push((command, reply));
+        }
+    }
+
+    fn discover(&mut self, source: Option<String>, query: &str) -> Vec<Value> {
+        let message = Message::Discover {
+            scope: self.scope(),
+            context: self.context(),
+            query: query.into(),
+            source,
+        };
+        match self.send(message).unwrap() {
+            Reply::Actions { actions } => actions.iter().map(|action| json!(action)).collect(),
+            reply => panic!("{reply:?}"),
+        }
+    }
+
+    fn search(&mut self, query: &str) -> Vec<String> {
+        let source = self.view["source"].as_str().map(str::to_owned);
+        assert!(source.is_some(), "{}", self.view);
+        self.found = self.discover(source, query);
+        let found = self.found.iter();
+        found
+            .map(|action| action["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn execute(&mut self, handle: &Value, values: Option<Value>) -> Result<(), String> {
+        let message = Message::Execute {
+            scope: self.scope(),
+            context: self.context(),
+            handle: handle.as_str().unwrap().into(),
+            values: values.map(|values| serde_json::from_value(values).unwrap()),
+        };
+        let reply = json!(self.send(message)?);
+        self.view = match reply.get("view") {
+            Some(view) if reply["type"] == "view" => view.clone(),
+            _ => reply,
+        };
+        self.found.clear();
+        Ok(())
+    }
+
+    fn handle(&mut self, id: &str) -> Value {
+        if self.view["type"] == "actions" && self.found.is_empty() {
+            self.search("");
+        }
+        let actions = match self.view["type"].as_str() {
+            Some("actions") => &self.found,
+            _ => self.view["actions"].as_array().unwrap(),
+        };
+        let found = actions.iter().find(|action| action["id"] == id);
+        found.unwrap_or_else(|| panic!("no {id} in {}", self.view))["handle"].clone()
+    }
+
+    fn choose(&mut self, id: &str) {
+        let handle = self.handle(id);
+        self.execute(&handle, None).unwrap();
+    }
+
+    fn choose_all(&mut self, ids: &[&str]) {
+        for id in ids {
+            self.choose(id);
+        }
+    }
+
+    /// Use a form's action after typing `values`.
+    fn act(&mut self, id: &str, values: Value) {
+        let handle = self.handle(id);
+        self.execute(&handle, Some(values)).unwrap();
+    }
+
+    fn try_submit(&mut self, values: Value) -> Result<(), String> {
+        let handle = self.view["handle"].clone();
+        self.execute(&handle, Some(values))
+    }
+
+    fn submit(&mut self, values: Value) {
+        self.try_submit(values).unwrap();
+    }
+
+    /// Approve the confirmation on screen.
+    fn approve(&mut self) {
+        assert_eq!(self.view["confirmation"], true, "{}", self.view);
+        assert_eq!(self.view["fields"], json!([]));
+        self.submit(json!({}));
+    }
+
+    fn apply(&mut self, destination: &str) {
+        self.submit(json!({"destination": destination}));
+    }
+
+    fn written(&self) -> &Edit {
+        assert_eq!(self.view["type"], "complete", "{}", self.view);
+        assert_eq!(self.view["notification"], "Applied");
+        assert_eq!(self.writes.len(), 1);
+        &self.writes[0]
+    }
+
+    fn field(&self, id: &str) -> &Value {
+        let fields = self.view["fields"].as_array().unwrap();
+        let found = fields.iter().find(|field| field["id"] == id);
+        found.unwrap_or_else(|| panic!("no field {id} in {}", self.view))
+    }
+
+    fn entries(&mut self) -> Vec<String> {
+        self.search("");
+        let found = self.found.iter();
+        found
+            .filter(|action| action["id"].as_str().unwrap().starts_with("entry:"))
+            .map(|action| action["label"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+fn mouse(value: Value) -> Node {
+    node("mouse_mode", vec![value], vec![])
+}
+
+fn setting(name: &str) -> ConfigurationSetting {
+    ConfigurationSetting {
+        name: name.into(),
+        label: name.replace('_', " "),
+        kind: "boolean".into(),
+        choices: vec!["Enabled".into(), "Disabled".into()],
+        minimum: None,
+        maximum: None,
+        help: "Mouse".into(),
+        timing: "Applies to this session".into(),
+    }
+}
+
+/// `mouse_mode` as client 1, client 2 and the file hold it.
+fn settings(first: bool, second: bool, saved: bool) -> ConfigurationSnapshot {
+    let mut state = layers(
+        mouse(json!(first)),
+        mouse(json!(second)),
+        mouse(json!(saved)),
+    );
+    state.sections.clear();
+    state.catalog = vec![setting("mouse_mode")];
+    state
+}
+
+fn valued(kind: &str, value: Value, choices: &[&str]) -> ConfigurationSnapshot {
+    let mut state = settings(true, true, true);
+    state.catalog[0].kind = kind.into();
+    state.catalog[0].choices = choices.iter().map(|choice| (*choice).into()).collect();
+    state.saved = vec![mouse(value.clone())];
+    for client in state.clients.values_mut() {
+        *client = vec![mouse(value.clone())];
+    }
+    state
+}
+
+fn set(path: &[&str], node: Option<Node>) -> Patch {
+    Patch {
+        path: path.iter().map(|part| (*part).into()).collect(),
+        node,
+        reset: false,
+    }
+}
+
+#[test]
+fn settings_submit_their_value_and_destination_together() {
+    for (label, destination) in [
+        (SESSION, Destination::Session),
+        (PERMANENT, Destination::Permanent),
+    ] {
+        let mut editor = Editor::open(settings(true, true, true), "mouse_mode");
+        assert_eq!(editor.view["title"], "mouse mode");
+        assert_eq!(editor.view["description"], "Mouse");
+        assert_eq!(editor.view["submitLabel"], "Apply change");
+        assert_eq!(editor.field("value")["initialValue"], "Enabled");
+        assert_eq!(
+            editor.field("value")["options"],
+            json!(["Enabled", "Disabled"])
+        );
+        assert_eq!(
+            editor.field("destination")["options"],
+            json!([SESSION, PERMANENT])
+        );
+        assert_eq!(editor.field("destination")["initialValue"], SESSION);
+        // An unrelated change does not move the draft to another revision.
+        assert!(editor.writes.is_empty() && editor.previews.is_empty());
+        editor.submit(json!({"value": "Disabled", "destination": label}));
+        let edit = editor.written().clone();
+        assert_eq!(
+            edit,
+            Edit {
+                revision: "opening-revision".into(),
+                destination,
+                patches: vec![set(&["mouse_mode"], Some(mouse(json!(false))))],
+                reset: vec![],
+                preview: false,
+            }
+        );
+        assert!(json!(edit).get("preview").is_none());
+        // Only a permanent write asks the host for its result first.
+        let previewed = label == PERMANENT;
+        assert_eq!(editor.previews.len(), usize::from(previewed));
+        for preview in &editor.previews {
+            assert!(preview.preview);
+            assert_eq!(preview.patches, edit.patches);
+        }
+    }
+}
+
+#[test]
+fn startup_settings_can_only_be_saved_permanently() {
+    for timing in ["On next session start", "On next client start"] {
+        let mut state = settings(true, true, true);
+        state.catalog[0].timing = timing.into();
+        let mut editor = Editor::open(state, "mouse_mode");
+        assert_eq!(editor.field("destination")["options"], json!([PERMANENT]));
+        assert_eq!(editor.field("destination")["initialValue"], PERMANENT);
+        editor.submit(json!({"value": "Disabled", "destination": PERMANENT}));
+        assert_eq!(editor.written().destination, Destination::Permanent);
+    }
+    let mut state = snapshot(section("env", vec![node("A", vec![json!("1")], vec![])]));
+    state
+        .section_timing
+        .insert("env".into(), "On next session start".into());
+    let mut editor = Editor::open(state, "env");
+    editor.choose("save");
+    assert_eq!(editor.field("destination")["options"], json!([PERMANENT]));
+}
+
+#[test]
+fn unchanged_and_differing_settings_reconcile_with_the_chosen_destination() {
+    for permanent in [false, true] {
+        let mut editor = Editor::open(settings(false, false, true), "mouse_mode");
+        let destination = if permanent { PERMANENT } else { SESSION };
+        editor.submit(json!({"value": "Disabled", "destination": destination}));
+        let expected = permanent.then(|| set(&["mouse_mode"], Some(mouse(json!(false)))));
+        assert_eq!(
+            editor.written().patches,
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
+    for saved in [false, true] {
+        let mut editor = Editor::open(settings(!saved, !saved, saved), "mouse_mode");
+        editor.submit(json!({"value": "Enabled", "destination": PERMANENT}));
+        assert_eq!(
+            editor.written().patches,
+            [set(&["mouse_mode"], Some(mouse(json!(true))))]
+        );
+    }
+}
+
+#[test]
+fn a_conflict_keeps_the_form_and_a_reload_reapplies_the_draft() {
+    for permanent in [false, true] {
+        let destination = if permanent { PERMANENT } else { SESSION };
+        let mut editor = Editor::open(settings(false, false, true), "mouse_mode");
+        let form = editor.view.clone();
+        editor.state = settings(true, true, true);
+        editor.state.revision = "fresh".into();
+        let values = json!({"value": "Disabled", "destination": destination});
+        // A session save of an unchanged draft writes nothing, so it must also conflict.
+        let error = editor.try_submit(values.clone()).unwrap_err();
+        assert_eq!(
+            error,
+            "Configuration changed. Reload before applying your draft."
+        );
+        assert_eq!(editor.view, form);
+        editor.act("reload", values);
+        assert!(editor.view["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Configuration reloaded\\. Reapply"));
+        editor.approve();
+        assert!(editor.writes.is_empty());
+        editor.apply(destination);
+        let expected = permanent.then(|| set(&["mouse_mode"], Some(mouse(json!(false)))));
+        assert_eq!(editor.written().revision, "fresh");
+        assert_eq!(
+            editor.written().patches,
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn removing_a_setting_asks_first_and_names_the_values_it_replaces() {
+    let mut editor = Editor::open(settings(true, false, true), "mouse_mode");
+    let form = editor.view.clone();
+    editor.choose("unset");
+    assert_eq!(
+        editor.view["title"],
+        escape_literal(
+            "Remove this configured value? The setting's automatic behavior will apply."
+        )
+    );
+    editor.approve();
+    editor.apply(SESSION);
+    assert_eq!(editor.view["confirmation"], true);
+    assert_eq!(
+        editor.view["description"],
+        escape_literal("mouse_mode, client 2: false")
+    );
+    assert!(editor.writes.is_empty());
+    // Going back to the form leaves no pending removal.
+    editor.view = form;
+    editor.submit(json!({"value": "Disabled", "destination": SESSION}));
+    assert_eq!(
+        editor.written().patches,
+        [set(&["mouse_mode"], Some(mouse(json!(false))))]
+    );
+
+    let mut editor = Editor::open(settings(true, false, true), "mouse_mode");
+    editor.choose("unset");
+    editor.approve();
+    editor.apply(SESSION);
+    editor.approve();
+    assert_eq!(editor.written().patches, [set(&["mouse_mode"], None)]);
+}
+
+#[test]
+fn resets_preview_their_effect_at_the_revision_of_the_form() {
+    for (label, destination) in [
+        (SESSION, Destination::Session),
+        (PERMANENT, Destination::Permanent),
+    ] {
+        // The saved value survives, so there is nothing to approve.
+        let mut editor = Editor::open(settings(false, false, true), "mouse_mode");
+        editor.choose("reset");
+        let fields = editor.view["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0]["id"], "destination");
+        editor.preview = Some(settings(true, true, true));
+        editor.apply(label);
+        let edit = editor.written();
+        assert_eq!(edit.reset, [["mouse_mode"]]);
+        assert!(edit.patches.is_empty());
+        assert_eq!(edit.destination, destination);
+        assert_eq!(editor.previews.len(), 1);
+        assert_eq!(editor.previews[0].revision, "opening-revision");
+        assert_eq!(editor.previews[0].reset, edit.reset);
+    }
+    let mut editor = Editor::open(settings(false, false, true), "mouse_mode");
+    editor.choose("reset");
+    let form = editor.view.clone();
+    editor.refusal = Some("The disk is gone".into());
+    let error = editor.try_submit(json!({"destination": PERMANENT}));
+    assert_eq!(error.unwrap_err(), "The disk is gone");
+    assert_eq!(editor.view, form);
+    // The reset removes a managed value.
+    let mut after = settings(true, true, true);
+    after.saved.clear();
+    editor.preview = Some(after);
+    editor.apply(PERMANENT);
+    assert_eq!(
+        editor.view["description"],
+        escape_literal("mouse_mode, saved configuration: true")
+    );
+    assert!(editor.writes.is_empty());
+    editor.approve();
+    assert_eq!(editor.written().reset, [["mouse_mode"]]);
+}
+
+#[test]
+fn setting_fields_follow_their_kind_and_keep_the_stored_value() {
+    let mut state = valued("number", json!(5), &[]);
+    state.catalog[0].minimum = Some(0);
+    state.catalog[0].maximum = Some(100);
+    let mut editor = Editor::open(state.clone(), "mouse_mode");
+    let field = editor.field("value");
+    assert_eq!(field["type"], "input");
+    assert_eq!(field["initialValue"], "5");
+    assert_eq!(field["options"]["kind"], "number");
+    assert_eq!(field["options"]["minimum"], 0);
+    assert_eq!(field["options"]["maximum"], 100);
+    let form = editor.view.clone();
+    for invalid in ["", "1.5", " 3 ", "+3", "9007199254740992", "101", "雪"] {
+        editor
+            .try_submit(json!({"value": invalid, "destination": SESSION}))
+            .unwrap_err();
+        assert_eq!(editor.view, form, "{invalid:?}");
+    }
+    editor.submit(json!({"value": "12", "destination": SESSION}));
+    assert_eq!(
+        editor.written().patches,
+        [set(&["mouse_mode"], Some(mouse(json!(12))))]
+    );
+
+    state.saved = vec![mouse(json!("85%"))];
+    state.clients.insert("1".into(), vec![mouse(json!("85%"))]);
+    let editor = Editor::open(state, "mouse_mode");
+    assert_eq!(editor.field("value")["initialValue"], "85");
+
+    // The catalog no longer offers the current choice.
+    let mut editor = Editor::open(valued("choice", json!("old"), &["a", "b"]), "mouse_mode");
+    let field = editor.field("value");
+    assert_eq!(field["options"], json!(["old", "a", "b"]));
+    assert_eq!(field["initialValue"], "old");
+    editor.submit(json!({"value": "old", "destination": SESSION}));
+    assert!(editor.written().patches.is_empty());
+
+    for (kind, value, shown) in [
+        ("file", "/bin/sh", "file"),
+        ("directory", "/tmp", "directory"),
+        ("text", "  two\n\tlines ", "multiline"),
+    ] {
+        let mut editor = Editor::open(valued(kind, json!(value), &[]), "mouse_mode");
+        let field = editor.field("value");
+        assert_eq!(field["initialValue"], value, "{kind}");
+        let kind = match field["type"].as_str() {
+            Some("directory") => "directory",
+            _ => field["options"]["kind"].as_str().unwrap(),
+        };
+        assert_eq!(kind, shown);
+        editor.choose("state");
+        let details = editor.view["text"].as_str().unwrap();
+        for part in ["Mouse", "Applies to this session", "Saved", "Client 1"] {
+            assert!(details.contains(part), "{details}");
+        }
+        assert!(details.ends_with("Session override\\: No"));
+    }
+}
+
+#[test]
+fn discovery_covers_settings_sections_entries_and_bindings_in_order() {
+    let mut state = snapshot(section(
+        "keybinds",
+        vec![
+            section("normal", vec![binding(&["Ctrl a", "Ctrl b"], &["Quit"])]),
+            section("locked", vec![binding(&["Ctrl c"], &["Copy"])]),
+        ],
+    ));
+    let env = section("env", vec![node("MY_*PATH*", vec![json!("x")], vec![])]);
+    state.clients.get_mut("1").unwrap().push(env);
+    state.sections.push("env".into());
+    state.catalog = [
+        "copy_command",
+        "theme",
+        "theme_dark",
+        "theme_light",
+        "theme_dir",
+        "explicit_theme_hue",
+        "agent_theme_mapping",
+    ]
+    .map(setting)
+    .into();
+    state.sections.push("themes".into());
+    let themes = section("themes", vec![leaf("custom")]);
+    state.clients.get_mut("1").unwrap().push(themes);
+    let mut editor = Editor::start(state);
+    let first = "keybinds:0:normal:0:bind:[\"Ctrl a\",\"Ctrl b\"]";
+    let second = "keybinds:1:locked:0:bind:[\"Ctrl c\"]";
+    assert_eq!(
+        editor.search(""),
+        [
+            "copy_command",
+            "keybinds",
+            "keybinds:0:normal",
+            "keybinds:1:locked",
+            "env",
+            "env:0:MY_*PATH*",
+            first,
+            second
+        ]
+    );
+    let labels: Vec<_> = editor.found.iter().map(|entry| &entry["label"]).collect();
+    assert_eq!(*labels[0], "copy command…");
+    assert_eq!(*labels[5], escape_literal("env: MY_*PATH*…"));
+    assert_eq!(
+        *labels[6],
+        escape_literal("keybinding normal: Ctrl a Ctrl b…")
+    );
+    assert!(editor.found.iter().all(|entry| entry["description"] == ""));
+    for (query, ids) in [
+        ("clipboard", &["copy_command"][..]),
+        ("keybindings QUIT", &[first]),
+        ("my_*path*", &["env:0:MY_*PATH*"]),
+        ("ctrl locked", &[second]),
+        ("theme", &[]),
+        ("custom", &[]),
+    ] {
+        assert_eq!(editor.search(query), ids, "{query}");
+    }
+    assert!(editor.search("keybindings").contains(&"keybinds".into()));
+}
+
+#[test]
+fn odd_names_and_large_configurations_still_give_a_valid_list() {
+    let mut children: Vec<_> = (0..300)
+        .map(|index| location(&format!("plugin{index}"), "x"))
+        .collect();
+    children[0].name = "a\tb\u{1b}[31m*".into();
+    children[1].name = "\u{7}".into();
+    children[2].name = "long".repeat(1000);
+    let mut editor = Editor::start(snapshot(section("plugins", children)));
+    let ids = editor.search("");
+    assert_eq!(ids.len(), RESULTS);
+    for entry in &editor.found {
+        let label = entry["label"].as_str().unwrap();
+        assert!(!label.trim().is_empty() && !label.contains(char::is_control));
+        assert!(label.chars().count() < 1000);
+    }
+    assert_eq!(editor.search("plugin299").len(), 1);
+}
+
+#[test]
+fn discovered_positions_select_repeated_entries_and_refuse_a_changed_revision() {
+    let groups = ["normal", "locked"].map(|mode| {
+        let action = if mode == "normal" { "Quit" } else { "Copy" };
+        node(
+            "shared_among",
+            vec![json!(mode)],
+            vec![binding(&["Ctrl a"], &[action])],
+        )
+    });
+    let state = snapshot(section("keybinds", groups.into()));
+    let mut editor = Editor::open(state.clone(), "keybinds:1:shared_among");
+    editor.choose("edit");
+    assert_eq!(editor.field("arg:0")["initialValue"], "locked");
+    let mut editor = Editor::open(state, "keybinds:1:shared_among:0:bind:[\"Ctrl a\"]");
+    editor.choose("children");
+    assert_eq!(editor.entries(), ["1\\. Copy"]);
+
+    let state = snapshot(section(
+        "context_menu",
+        vec![leaf("separator"), leaf("item"), leaf("separator")],
+    ));
+    let mut editor = Editor::start(state);
+    let list = editor.view.clone();
+    let last = editor.handle("context_menu:2:separator");
+    editor.state.revision = "changed".into();
+    let error = editor.execute(&last, None).unwrap_err();
+    assert_eq!(
+        error,
+        "Configuration changed. Search again before selecting an entry."
+    );
+    editor.view = list;
+    editor.found.clear();
+    editor.choose("context_menu:2:separator");
+    editor.choose("remove");
+    editor.approve();
+    assert_eq!(editor.entries(), ["1\\. separator", "2\\. item"]);
+    editor.choose("save");
+    editor.apply(SESSION);
+    assert_eq!(
+        editor.written().patches,
+        [set(
+            &["context_menu"],
+            Some(section(
+                "context_menu",
+                vec![leaf("separator"), leaf("item")]
+            ))
+        )]
+    );
+}
+
+#[test]
+fn actions_keep_the_chosen_order() {
+    let state = snapshot(keymap(vec![binding(
+        &["Ctrl x"],
+        &["Copy", "Quit", "Detach"],
+    )]));
+    let mut editor = Editor::open(state, "keybinds");
+    editor.choose_all(&["entry:0", "children", "entry:0", "children"]);
+    editor.choose_all(&["entry:0", "down", "entry:2", "up", "entry:0", "up"]);
+    assert_eq!(editor.entries(), ["1\\. Quit", "2\\. Detach", "3\\. Copy"]);
+    assert!(editor.writes.is_empty() && editor.previews.is_empty());
+    editor.choose("save");
+    editor.apply(SESSION);
+    assert_eq!(
+        editor.written().patches,
+        [set(
+            &["keybinds", "normal", "bind:[\"Ctrl x\"]"],
+            Some(binding(&["Ctrl x"], &["Quit", "Detach", "Copy"]))
+        )]
+    );
+}
+
+#[test]
+fn bindings_name_existing_actions_and_move_only_the_claimed_chords() {
+    let mut state = snapshot(keymap(vec![
+        binding(&["Ctrl a"], &["Copy"]),
+        binding(&["Ctrl b", "Ctrl c"], &["Quit"]),
+    ]));
+    state
+        .templates
+        .insert("keybinds/*".into(), vec![binding(&["Ctrl x"], &["Copy"])]);
+    let mut editor = Editor::open(state.clone(), "keybinds:0:normal");
+    editor.choose_all(&["children", "add", "template:0"]);
+    assert_eq!(editor.view["submitLabel"], "Keep in draft");
+    assert_eq!(editor.field("arg:0")["options"]["kind"], "key");
+    editor.submit(json!({"name": "bind", "arg:0": "Ctrl b"}));
+    assert_eq!(
+        editor.view["title"],
+        escape_literal("Replace binding Ctrl b? Existing actions: Quit")
+    );
+    let confirmation = editor.view.clone();
+    editor.approve();
+    assert_eq!(editor.entries().len(), 3);
+    editor.choose("save");
+    editor.apply(PERMANENT);
+    let target = |chord: &str| ["keybinds", "normal", chord].map(str::to_owned).to_vec();
+    let patches = &editor.written().patches;
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    assert_eq!(patches[0].path, target("bind:[\"Ctrl b\"]"));
+    assert_eq!(patches[0].node, Some(binding(&["Ctrl b"], &["Copy"])));
+    assert_eq!(confirmation["confirmation"], true);
+
+    // A free chord still asks.
+    let mut editor = Editor::open(state, "keybinds:0:normal");
+    editor.choose_all(&["children", "add", "template:0"]);
+    editor.submit(json!({"name": "bind", "arg:0": "Ctrl y"}));
+    assert_eq!(
+        editor.view["title"],
+        escape_literal("Replace binding Ctrl y? Existing actions: none")
+    );
+}
+
+#[test]
+fn replaced_values_in_other_layers_need_approval() {
+    let keys = |action: &str| {
+        keymap(vec![
+            binding(&["Ctrl a"], &["Copy"]),
+            binding(&["Ctrl b"], &[action]),
+        ])
+    };
+    let plugins =
+        |value: &str| section("plugins", vec![location("a", "same"), location("b", value)]);
+    let mut bindings = layers(keys("Quit"), keys("Detach"), keys("NoOp"));
+    bindings
+        .templates
+        .insert("keybinds/*".into(), vec![leaf("bind")]);
+    let mut aliases = layers(plugins("one"), plugins("two"), plugins("three"));
+    aliases
+        .templates
+        .insert("plugins".into(), vec![location("b", "new")]);
+    type Step = fn(&mut Editor);
+    let rebind: Step = |editor| {
+        editor.choose_all(&["entry:0", "children", "entry:0", "edit"]);
+        editor.submit(json!({"name": "bind", "arg:0": "Ctrl b"}));
+        editor.approve();
+    };
+    let unbind: Step = |editor| {
+        editor.choose_all(&["entry:0", "children", "entry:1", "remove"]);
+        editor.approve();
+    };
+    let rename: Step = |editor| {
+        editor.choose_all(&["entry:0", "edit"]);
+        editor.submit(json!({"name": "b"}));
+        assert_eq!(
+            editor.view["title"],
+            escape_literal("Replace b? Existing entry: location=one")
+        );
+        editor.approve();
+    };
+    let add: Step = |editor| {
+        editor.choose_all(&["add", "template:0"]);
+        editor.submit(json!({"name": "b"}));
+        editor.approve();
+    };
+    let remove: Step = |editor| {
+        editor.choose_all(&["entry:1", "remove"]);
+        editor.approve();
+    };
+    for (state, step, entry, other, saved) in [
+        (
+            &bindings,
+            rebind,
+            "keybinds / normal / Ctrl b",
+            "Detach",
+            "NoOp",
+        ),
+        (
+            &bindings,
+            unbind,
+            "keybinds / normal / Ctrl b",
+            "Detach",
+            "NoOp",
+        ),
+        (
+            &aliases,
+            rename,
+            "plugins / b",
+            "location=two",
+            "location=three",
+        ),
+        (
+            &aliases,
+            add,
+            "plugins / b",
+            "location=two",
+            "location=three",
+        ),
+        (
+            &aliases,
+            remove,
+            "plugins / b",
+            "location=two",
+            "location=three",
+        ),
+    ] {
+        for destination in [SESSION, PERMANENT] {
+            let mut editor = Editor::open(state.clone(), &state.sections[0]);
+            step(&mut editor);
+            editor.choose("save");
+            editor.apply(destination);
+            assert!(editor.writes.is_empty(), "{}", editor.view);
+            let mut expected = vec![format!("{entry}, client 2: {other}")];
+            if destination == PERMANENT {
+                expected.insert(0, format!("{entry}, saved configuration: {saved}"));
+            }
+            assert_eq!(
+                editor.view["description"],
+                escape_literal(&expected.join("\n"))
+            );
+            editor.approve();
+            assert!(!editor.written().patches.is_empty());
+        }
+    }
+}
+
+#[test]
+fn leaving_an_editor_writes_nothing() {
+    let mut state = snapshot(section("plugins", vec![location("a", "one")]));
+    state.clients.insert(
+        "2".into(),
+        vec![section("plugins", vec![location("a", "two")])],
+    );
+    let mut editor = Editor::open(state, "plugins");
+    editor.choose_all(&["entry:0"]);
+    let menu = editor.view.clone();
+    editor.choose("remove");
+    // Back from the confirmation keeps the entry.
+    editor.view = menu.clone();
+    editor.found.clear();
+    editor.choose("edit");
+    editor.act(
+        "add-argument",
+        json!({"name": "a", "prop:location": "typed"}),
+    );
+    // Back from a form drops what it held.
+    editor.view = menu.clone();
+    editor.found.clear();
+    editor.choose("edit");
+    assert_eq!(editor.field("prop:location")["initialValue"], "one");
+    editor.view = menu;
+    editor.found.clear();
+    editor.choose("remove");
+    editor.approve();
+    editor.choose("save");
+    editor.apply(SESSION);
+    assert_eq!(editor.view["confirmation"], true);
+    let dismiss = |opening| Message::Dismiss { opening };
+    editor.steps.push(dismiss(1));
+    assert!(editor.writes.is_empty());
+}
+
+#[test]
+fn entries_gain_lose_and_rename_values_in_the_draft() {
+    let mut state = snapshot(keymap(vec![binding(&["Ctrl a"], &["NewPane"])]));
+    let mut pane = leaf("NewPane");
+    pane.arguments = vec![json!("left"), json!(3)];
+    state.clients.get_mut("1").unwrap()[0].children[0].children[0].children = vec![pane.clone()];
+    state.saved = state.clients["1"].clone();
+    state.action_properties.insert(
+        "NewPane".into(),
+        BTreeMap::from([
+            ("name".into(), ActionPropertyValue::String("title".into())),
+            ("floating".into(), ActionPropertyValue::Bool(true)),
+        ]),
+    );
+    state.action_children.insert(
+        "NewPane".into(),
+        vec![node("cwd", vec![json!("/tmp")], vec![])],
+    );
+    let mut editor = Editor::open(state, "keybinds:0:normal:0:bind:[\"Ctrl a\"]");
+    editor.choose_all(&["children", "entry:0", "edit"]);
+    assert_eq!(editor.field("arg:1")["options"]["kind"], "number");
+    let error = editor.try_submit(json!({"name": " "})).unwrap_err();
+    assert_eq!(error, "Name is required");
+    // Each action keeps what was typed before it.
+    editor.act("add-property", json!({"arg:0": "right", "arg:1": "4"}));
+    assert_eq!(editor.search(""), ["floating", "name"]);
+    editor.choose("floating");
+    assert_eq!(editor.field("value")["initialValue"], "Enabled");
+    editor.submit(json!({"value": "Disabled"}));
+    assert_eq!(editor.field("arg:0")["initialValue"], "right");
+    editor.act("add-argument", json!({}));
+    editor
+        .try_submit(json!({"name": "", "type": "Boolean", "value": "yes"}))
+        .unwrap_err();
+    editor.submit(json!({"name": "", "type": "Text", "value": "extra"}));
+    editor.act("remove-value", json!({}));
+    assert_eq!(
+        editor.search(""),
+        ["arg:0", "arg:1", "arg:2", "prop:floating"]
+    );
+    editor.choose("arg:0");
+    editor.submit(json!({}));
+    editor.choose_all(&["children", "add", "template:0"]);
+    assert_eq!(editor.field("arg:0")["options"]["kind"], "directory");
+    editor.submit(json!({"arg:0": "/var"}));
+    assert_eq!(editor.entries(), ["1\\. cwd"]);
+    editor.choose("save");
+    editor.apply(SESSION);
+    let mut changed = pane;
+    changed.arguments = vec![json!(4), json!("extra")];
+    changed.properties.insert("floating".into(), json!(false));
+    changed.children = vec![node("cwd", vec![json!("/var")], vec![])];
+    let patches = &editor.written().patches;
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].node.as_ref().unwrap().children, [changed]);
+}
+
+#[test]
+fn unknown_entries_take_named_properties() {
+    let state = snapshot(section("plugins", vec![location("a", "one")]));
+    let mut editor = Editor::open(state, "plugins");
+    editor.choose_all(&["entry:0", "edit"]);
+    editor.act("add-property", json!({}));
+    editor
+        .try_submit(json!({"name": "", "type": "Text", "value": ""}))
+        .unwrap_err();
+    editor.submit(json!({"name": "a\tb", "type": "Number", "value": "7"}));
+    assert_eq!(editor.field("prop:a\\u0009b")["initialValue"], "7");
+    editor.submit(json!({"prop:a\\u0009b": "8"}));
+    editor.choose("save");
+    editor.apply(SESSION);
+    let node = editor.written().patches[0].node.clone().unwrap();
+    assert_eq!(node.properties["a\tb"], json!(8));
+    // Without a template, an added entry starts blank.
+    let mut editor = Editor::open(snapshot(section("plugins", vec![])), "plugins");
+    editor.choose_all(&["add", "template:0"]);
+    assert_eq!(editor.field("name")["initialValue"], "entry");
+}
+
+#[test]
+fn entries_with_many_fields_edit_one_at_a_time() {
+    let mut plugin = leaf("a");
+    plugin.properties = (0..FORM_FIELDS)
+        .map(|index| (format!("key{index:02}"), json!(index.to_string())))
+        .collect();
+    let mut editor = Editor::open(snapshot(section("plugins", vec![plugin])), "plugins");
+    editor.choose_all(&["entry:0", "edit"]);
+    assert_eq!(editor.view["type"], "actions");
+    assert_eq!(editor.search("").len(), FORM_FIELDS + 1);
+    editor.choose("prop:key07");
+    assert_eq!(editor.view["fields"].as_array().unwrap().len(), 1);
+    editor.submit(json!({"prop:key07": "changed"}));
+    editor.choose("save");
+    editor.apply(SESSION);
+    let node = editor.written().patches[0].node.clone().unwrap();
+    assert_eq!(node.properties["key07"], "changed");
+    assert_eq!(node.properties["key08"], "8");
+}
+
+#[test]
+fn hooks_can_be_disabled() {
+    let hook = node(
+        "after_new_pane",
+        vec![json!("notify")],
+        vec![leaf("background")],
+    );
+    let state = snapshot(section("hooks", vec![hook, leaf("after_new_tab")]));
+    let mut editor = Editor::open(state, "hooks");
+    editor.choose_all(&["entry:0", "disable", "save"]);
+    editor.apply(SESSION);
+    let patches = &editor.written().patches;
+    let path = |patch: &Patch| patch.path.len() == 2 && patch.path[1] == "after_new_pane";
+    assert!(patches.iter().all(path), "{patches:?}");
+    assert_eq!(
+        patches[0].node,
+        Some(node("after_new_pane", vec![json!("")], vec![]))
+    );
+    let mut editor = Editor::open(
+        snapshot(section("plugins", vec![location("a", "one")])),
+        "plugins",
+    );
+    editor.choose("entry:0");
+    assert!(!editor.search("").contains(&"disable".into()));
+}
+
+#[test]
+fn removed_entries_fail_instead_of_changing_their_neighbor() {
+    let state = snapshot(section(
+        "plugins",
+        vec![location("a", "one"), location("b", "two")],
+    ));
+    let mut editor = Editor::open(state, "plugins");
+    editor.choose("entry:0");
+    let menu = editor.view.clone();
+    editor.choose("edit");
+    let form = editor.view.clone();
+    editor.view = menu;
+    editor.found.clear();
+    editor.choose("remove");
+    editor.approve();
+    editor.view = form;
+    editor.try_submit(json!({"name": "a"})).unwrap_err();
+    editor
+        .try_submit(json!({"prop:location": "changed"}))
+        .unwrap_err();
+}
+
+#[test]
+fn sections_explain_themselves_in_lists_and_forms() {
+    for name in [
+        "keybinds",
+        "env",
+        "plugins",
+        "load_plugins",
+        "overlay_tab_plugins",
+        "hooks",
+        "context_menu",
+        "ui",
+    ] {
+        let state = snapshot(section(name, vec![leaf("example")]));
+        let mut editor = Editor::open(state, name);
+        let help = section_help(name);
+        assert!(!help.is_empty());
+        for step in ["", "entry:0", "edit"] {
+            if !step.is_empty() {
+                editor.choose(step);
+            }
+            assert_eq!(editor.view["description"], help, "{name} {step}");
+        }
+    }
+}
+
+#[test]
+fn reapplied_sections_keep_entries_that_another_client_added() {
+    let tabs = |entries: &[(&str, &str)]| {
+        section(
+            "overlay_tab_plugins",
+            entries
+                .iter()
+                .map(|(name, value)| location(name, value))
+                .collect(),
+        )
+    };
+    for (destination, newer) in [
+        (SESSION, false),
+        (SESSION, true),
+        (PERMANENT, false),
+        (PERMANENT, true),
+    ] {
+        let state = snapshot(tabs(&[("a", "1"), ("b", "1")]));
+        let mut editor = Editor::open(state, "overlay_tab_plugins");
+        editor.choose_all(&["entry:0", "edit"]);
+        editor.submit(json!({"prop:location": "mine"}));
+        editor.choose("save");
+        let theirs = if newer { "theirs" } else { "1" };
+        let fresh = snapshot(tabs(&[("a", theirs), ("b", "1"), ("c", "1")]));
+        editor.state = fresh;
+        editor.state.revision = "fresh".into();
+        let values = json!({"destination": destination});
+        editor.try_submit(values.clone()).unwrap_err();
+        editor.act("reload", values.clone());
+        editor.approve();
+        editor.submit(values);
+        if newer {
+            assert!(editor.writes.is_empty());
+            let description = editor.view["description"].as_str().unwrap();
+            assert!(
+                description.contains(&escape_literal("overlay_tab_plugins / a, client 1")),
+                "{description}"
+            );
+            editor.approve();
+        }
+        assert_eq!(editor.written().revision, "fresh");
+        let names = |nodes: &[Node]| {
+            let children = nodes[0].children.iter();
+            children
+                .map(|node| (node.name.clone(), node.properties["location"].clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&editor.state.clients["1"]),
+            [("a", "mine"), ("b", "1"), ("c", "1")]
+                .map(|(name, value)| (name.to_owned(), json!(value)))
+        );
+    }
+}
+
+#[test]
+fn many_long_replaced_values_still_fit_in_one_reply() {
+    let plugins = |value: &str| {
+        let children = (0..30).map(|index| location(&format!("p{index:02}"), value));
+        section("plugins", children.collect())
+    };
+    let long = "*".repeat(5_000);
+    let state = layers(plugins("one"), plugins(&long), plugins("one"));
+    let mut editor = Editor::open(state, "plugins");
+    editor.choose("reset");
+    editor.preview = Some(layers(plugins("one"), plugins("one"), plugins("one")));
+    editor.apply(SESSION);
+    let description = editor.view["description"].as_str().unwrap();
+    assert!(description.contains("plugins \\/ p00\\, client 2"));
+    assert!(description.ends_with("more values"), "{description}");
+    editor.approve();
+    assert_eq!(editor.written().reset, [["plugins"]]);
+}

@@ -6448,6 +6448,9 @@
           },
           "type": "array"
         },
+        "preview": {
+          "type": "boolean"
+        },
         "reset": {
           "items": {
             "items": {

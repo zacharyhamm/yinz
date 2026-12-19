@@ -192,6 +192,7 @@ fn builtin_resolution_loader() {
         "new-agent",
         "project-store",
         "strider",
+        "configuration-palette",
     ] {
         let retired = root.join(format!("{tag}.scm"));
         assert!(!retired.exists());

@@ -34,6 +34,9 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("configuration", || {
         yinz_plugin_sdk::run(yinz_builtins::configuration::Configuration::default())
     }),
+    ("configuration-palette", || {
+        yinz_plugin_sdk::run(yinz_builtins::configuration_palette::ConfigurationPalette)
+    }),
     ("file-finder", || {
         yinz_plugin_sdk::run(yinz_builtins::file_finder::FileFinder::default())
     }),

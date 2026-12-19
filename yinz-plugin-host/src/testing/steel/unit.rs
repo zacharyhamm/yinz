@@ -630,7 +630,6 @@ builtin_scheme_suites! {
     scheme_builtin_tab_bar_unit => "tab-bar",
     scheme_builtin_compact_bar_unit => "compact-bar",
     scheme_builtin_status_bar_unit => "status-bar",
-    scheme_builtin_configuration_palette_unit => "configuration-palette",
     scheme_builtin_web_unit => "web",
 }
 builtin_scheme_suites! {

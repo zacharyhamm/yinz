@@ -86,4 +86,8 @@ pub struct Edit {
     pub patches: Vec<Patch>,
     #[serde(default)]
     pub reset: Vec<Vec<String>>,
+    /// Reply with the configuration this edit would produce, without applying it. The
+    /// reply keeps the submitted revision and an empty notice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
 }

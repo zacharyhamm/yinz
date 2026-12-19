@@ -1338,7 +1338,7 @@ interface ConfigurationNode {name: string; arguments: JsonValue[]; properties: R
 
 interface ConfigurationPatch {reset?: boolean; path: string[]; node: ConfigurationNode | null;}
 
-interface ConfigurationEdit {revision: string; destination: "session" | "permanent"; patches: ConfigurationPatch[]; reset: string[][];}
+interface ConfigurationEdit {revision: string; destination: "session" | "permanent"; patches: ConfigurationPatch[]; reset: string[][]; preview?: boolean;}
 
 interface ConfigurationSetting {name: string; label: string; kind: string; choices: string[]; minimum: number | null; maximum: number | null; help: string; timing: string;}
 
@@ -1392,6 +1392,12 @@ rejects unknown fields on the node itself. Omitted arguments, properties and
 children decode as empty collections. For `EditConfiguration` patch input, the
 editor converts arguments and properties to KDL and accepts only strings,
 booleans and integer values representable as signed 64-bit numbers.
+
+Set `preview` to true in an `EditConfiguration` request to ask what the edit would
+do. The host checks the revision and the edit as for a write, then replies with
+the resulting snapshot without applying or saving anything. That snapshot keeps
+the submitted revision and an empty notice, so the same edit without `preview`
+still applies if nothing else changed. Omitting the field means false.
 
 A project config read can return the original source and default configuration
 with a parse error in `error`. A rejected write raises a command error.

@@ -116,8 +116,8 @@ Yinz ships both Steel plugins and Rust SDK builtins. The shared
 `yinz:quit-confirmation` pane, the `yinz:agent-exit` view over an exited agent,
 the `yinz:multiple-select` pane-group overlay, the `yinz:new-agent` launcher, the
 `yinz:strider` file browser, the `yinz:configuration` pane, the background
-`yinz:session-palette`,
-`yinz:layout-palette` and `yinz:plugin-palette` providers and the headless `yinz:agent-policy`,
+`yinz:session-palette`, `yinz:layout-palette`,
+`yinz:plugin-palette` and `yinz:configuration-palette` providers and the headless `yinz:agent-policy`,
 `yinz:link`, `yinz:file-finder` and `yinz:project-store` plugins run in the
 bundled Rust runner.
 Their Scheme files only drive integration tests. See
@@ -688,8 +688,8 @@ messages, and the normal history, placement, and lifetime settings apply.
 
 ## Management palette and forms
 
-The shared `yinz:session-palette`, `yinz:layout-palette`, and `yinz:plugin-palette`
-background plugins supply management commands by default.
+The shared `yinz:session-palette`, `yinz:layout-palette`, `yinz:plugin-palette`,
+and `yinz:configuration-palette` background plugins supply management commands by default.
 `load_plugins clear-defaults=true` removes them unless the block explicitly loads them.
 The Session Manager, Layout Manager, and Plugin Manager windows have been removed.
 Their default shortcuts (`Ctrl o`, then `w`, `l`, or `p`) now open the command palette.
@@ -717,6 +717,19 @@ You can reload or close a plugin from its actions or the corresponding root comm
 **Load plugin…** accepts a URL, alias, or file and supports foreground or background placement.
 Foreground opens a pane only for plugins that declare one.
 Use **Edit configuration…** to add, change, or remove configuration entries before loading.
+
+Use **Configuration…** to search and edit settings, configuration sections, and key bindings.
+The theme picker handles theme settings.
+**Apply to session** changes every client until the session ends. **Save permanently** writes
+the managed configuration file. Settings that take effect at startup offer only the latter.
+Changes to a section stay in a draft until you choose **Review and apply draft…**.
+Closing the palette discards the draft.
+Clients and the saved configuration can hold different values. If applying a change would
+replace a value that the editor did not show, a confirmation names the entry, the client or
+saved configuration, and its current value.
+If the configuration changed after you opened the editor, the change is refused and the draft
+stays open. **Reload configuration (keep draft)** reapplies the draft to the current
+configuration and keeps entries that others added.
 
 SDK forms accept optional `actions`. Each action has `"id"`, `"label"`, and a `"run"` procedure taking `(values context)`.
 The callback receives current field values keyed by field ID, like `"onSubmit"`.

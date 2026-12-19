@@ -21,6 +21,17 @@ impl SessionConfiguration {
         notice: &str,
         theme: Option<&str>,
     ) -> Result<ConfigurationSnapshot, String> {
+        let (_, saved, _) = disk.preview(&[], &[])?;
+        self.snapshot_with(&saved, self.editor_revision(disk), notice, theme)
+    }
+
+    fn snapshot_with(
+        &self,
+        saved: &Config,
+        revision: String,
+        notice: &str,
+        theme: Option<&str>,
+    ) -> Result<ConfigurationSnapshot, String> {
         let clients = self
             .runtime_config
             .keys()
@@ -35,20 +46,19 @@ impl SessionConfiguration {
                 ))
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
-        let (_, saved, _) = disk.preview(&[], &[])?;
         Ok(ConfigurationSnapshot {
-            revision: self.editor_revision(disk),
+            revision,
             catalog: editor::catalog().into_iter().map(Into::into).collect(),
-            saved: editor::inspection_document(&saved, theme, false)?,
+            saved: editor::inspection_document(saved, theme, false)?,
             clients,
             overrides: self.editor_overrides.clone(),
             notice: notice.into(),
-            actions: editor::action_templates(&saved)?,
+            actions: editor::action_templates(saved)?,
             action_properties: editor::snapshot_action_properties(),
             action_children: editor::action_children(),
             sections: editor::SECTIONS.iter().map(|&name| name.into()).collect(),
             section_timing: BTreeMap::from([("env".into(), "On next session start".into())]),
-            templates: editor::templates(&saved)?,
+            templates: editor::templates(saved)?,
         })
     }
 
@@ -61,6 +71,19 @@ impl SessionConfiguration {
             },
         }
     }
+}
+
+struct StagedEdit {
+    state: SessionConfiguration,
+    write: Option<PendingWrite>,
+    changes: Vec<(ClientId, Config)>,
+    notice: String,
+}
+
+struct PendingWrite {
+    fragment: String,
+    saved: Config,
+    underlay: Config,
 }
 
 impl SessionMetaData {
@@ -114,6 +137,7 @@ impl SessionMetaData {
             },
             patches,
             reset: vec![],
+            preview: false,
         };
         self.apply_configuration_edit(&disk, edit, Some(cancelled), Some((client, request)))?;
         Ok(())
@@ -146,6 +170,9 @@ impl SessionMetaData {
         if edit.revision != self.session_configuration.editor_revision(&disk) {
             return Err("Configuration changed. Reload before applying your draft.".into());
         }
+        if edit.preview {
+            return self.preview_configuration_edit(&disk, edit);
+        }
         let notice = self.apply_configuration_edit(&disk, edit, None, None)?;
         let disk = Disk::read(
             self.config_file_path.as_deref(),
@@ -156,16 +183,28 @@ impl SessionMetaData {
             .editor_snapshot(&disk, &notice, None)
     }
 
-    fn apply_configuration_edit(
-        &mut self,
+    /// The configuration `edit` would produce. Nothing is written, stored or announced.
+    fn preview_configuration_edit(
+        &self,
+        disk: &Disk,
+        edit: Edit,
+    ) -> Result<ConfigurationSnapshot, String> {
+        let revision = edit.revision.clone();
+        let staged = self.stage_configuration_edit(disk, edit, false)?;
+        let saved = match staged.write {
+            Some(write) => write.saved,
+            None => disk.preview(&[], &[])?.1,
+        };
+        staged.state.snapshot_with(&saved, revision, "", None)
+    }
+
+    /// Check an edit and compute its result on a copy of the session state.
+    fn stage_configuration_edit(
+        &self,
         disk: &Disk,
         mut edit: Edit,
-        cancelled: Option<&std::sync::atomic::AtomicBool>,
-        theme_reply: Option<(ClientId, uuid::Uuid)>,
-    ) -> Result<String, String> {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err("Theme selection was cancelled".into());
-        }
+        theme_picker: bool,
+    ) -> Result<StagedEdit, String> {
         if edit.patches.len() + edit.reset.len() > 1024 {
             return Err("Too many configuration edits".into());
         }
@@ -223,7 +262,7 @@ impl SessionMetaData {
             staged.editor_overrides.extend(edit.patches.clone());
         }
         let mut notice = "Applied to this session, including future clients".to_owned();
-        let pending_write = if edit.destination == Destination::Permanent {
+        let write = if edit.destination == Destination::Permanent {
             let (fragment, saved, underlay) = disk.preview(&edit.patches, &edit.reset)?;
             // Keep client-specific values; only the submitted paths are reconciled with disk.
             let saved_nodes = editor::document(&saved)?;
@@ -252,7 +291,7 @@ impl SessionMetaData {
                 ));
             }
             staged.materialize_application_theme_source();
-            staged.saved_config = saved;
+            staged.saved_config = saved.clone();
             // The watcher's reload of this write is suppressed, so the session theme source
             // takes the saved values here, like every runtime config.
             for config in staged
@@ -265,7 +304,7 @@ impl SessionMetaData {
                 *config = editor::apply(config, &saved_patches)?;
             }
             notice = "Saved permanently".into();
-            if theme_reply.is_none() {
+            if !theme_picker {
                 let (_, previous_saved, _) = disk.preview(&[], &[])?;
                 let expected_nodes =
                     editor::document(&editor::apply(&previous_saved, &edit.patches)?)?;
@@ -289,7 +328,11 @@ impl SessionMetaData {
                     notice.push_str("; startup settings take effect on next client start");
                 }
             }
-            Some((fragment, underlay))
+            Some(PendingWrite {
+                fragment,
+                saved,
+                underlay,
+            })
         } else {
             None
         };
@@ -334,27 +377,57 @@ impl SessionMetaData {
             &staged.editor_overrides,
         )?)
         .map_err(|e| format!("{e:#}"))?;
+        Ok(StagedEdit {
+            state: staged,
+            write,
+            changes,
+            notice,
+        })
+    }
+
+    fn apply_configuration_edit(
+        &mut self,
+        disk: &Disk,
+        edit: Edit,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        theme_reply: Option<(ClientId, uuid::Uuid)>,
+    ) -> Result<String, String> {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err("Theme selection was cancelled".into());
+        }
+        let permanent = edit.destination == Destination::Permanent;
+        let StagedEdit {
+            state: mut staged,
+            write,
+            mut changes,
+            notice,
+        } = self.stage_configuration_edit(disk, edit, theme_reply.is_some())?;
         let registry = self.senders.session.clone();
         let commit = || -> Result<(), String> {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err("Theme selection was cancelled".into());
             }
-            if let Some((fragment, underlay)) = pending_write {
-                Config::try_write_editor_fragment(&disk.overlay, &fragment, underlay, || {
-                    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                        return Err("Theme selection was cancelled".into());
-                    }
-                    let now = Disk::read(
-                        self.config_file_path.as_deref(),
-                        self.config_dir.as_deref(),
-                        &self.config_search().map_err(|error| format!("{error:#}"))?,
-                    )?;
-                    if now != *disk {
-                        Err("Configuration changed on disk. Reload before saving.".into())
-                    } else {
-                        Ok(())
-                    }
-                })?;
+            if let Some(write) = write {
+                Config::try_write_editor_fragment(
+                    &disk.overlay,
+                    &write.fragment,
+                    write.underlay,
+                    || {
+                        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                            return Err("Theme selection was cancelled".into());
+                        }
+                        let now = Disk::read(
+                            self.config_file_path.as_deref(),
+                            self.config_dir.as_deref(),
+                            &self.config_search().map_err(|error| format!("{error:#}"))?,
+                        )?;
+                        if now != *disk {
+                            Err("Configuration changed on disk. Reload before saving.".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )?;
                 self.account_editor_save(&mut staged);
                 for (_, config) in &mut changes {
                     config.plugin_runners.clone_from(&staged.runners);
@@ -386,7 +459,7 @@ impl SessionMetaData {
                 .context("acknowledging theme edit")
                 .non_fatal();
         }
-        self.propagate_configuration_changes(changes, edit.destination == Destination::Permanent);
+        self.propagate_configuration_changes(changes, permanent);
         Ok(notice)
     }
 }

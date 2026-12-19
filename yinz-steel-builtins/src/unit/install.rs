@@ -30,7 +30,8 @@ fn fresh_install_omits_retired_palette_sources() {
     let data = tempfile::tempdir().unwrap();
     install(&asset_dir(), data.path()).unwrap();
     let root = data.path().join("plugins/builtins");
-    for tag in ["layout-palette", "session-palette"] {
+    assert!(!root.join("testing/palette.scm").exists());
+    for tag in ["layout-palette", "session-palette", "configuration-palette"] {
         assert!(!root.join(format!("{tag}.scm")).exists());
         assert!(!root.join(format!("{tag}.test.scm")).exists());
         assert!(root.join(format!("{tag}.integration.test.scm")).is_file());

@@ -5302,6 +5302,7 @@ overlay_tab_plugins {{}}"#
                         reset: false,
                     }],
                     reset: vec![],
+                    preview: false,
                 }))
                 .unwrap();
             });
@@ -7560,6 +7561,7 @@ plugin_runners { sibling "R"; }"#,
                         revision,
                         patches,
                         reset: vec![],
+                        preview: false,
                     }))
                     .unwrap();
                 }),
@@ -8298,6 +8300,7 @@ plugin_runners { sibling "R"; }"#,
                             revision: snapshot.revision,
                             patches,
                             reset: vec![],
+                            preview: false,
                         }))
                         .unwrap();
                     });

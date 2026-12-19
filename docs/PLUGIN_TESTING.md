@@ -49,11 +49,14 @@ URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
 Run any one case from the repository root. The inventory checks compare the
 case table with the required tags and installed drivers. Only source-backed
 builtins have Scheme entrypoints. The shared-test driver exercises the bundled
-Rust SDK pane through its URL. The session-palette, layout-palette and
-plugin-palette drivers do the same for background palette providers. Their unit
-tests are in `yinz-builtins/src/unit/layout_palette.rs` and, beside it,
-`plugin_palette.rs`, `session_palette.rs` and `session_palette_actions.rs`. The
-new-agent driver launches stub agents, and its unit tests are in `new_agent.rs`
+Rust SDK pane through its URL. The session-palette, layout-palette, plugin-palette and
+configuration-palette drivers do the same for background palette providers.
+Their unit tests are in `yinz-builtins/src/unit/layout_palette.rs`, and in
+`session_palette.rs`, `session_palette_actions.rs`, `plugin_palette.rs` and
+`configuration_palette.rs` beside it. The edits that
+configuration-palette drafts are tested in `configuration_drafts.rs` there, and
+against real configuration files in `yinz-steel-builtins/src/unit/configuration.rs`.
+The new-agent driver launches stub agents, and its unit tests are in `new_agent.rs`
 there. The strider driver exercises the file browser pane, whose unit tests are
 in `strider.rs` in the same directory. The configuration driver covers first-run setup, with unit tests in
 `configuration.rs` there. Its leader-key cases need exact key bytes, saved files
@@ -89,6 +92,7 @@ cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_bui
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_palette$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_palette_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_stale$/)' --no-tests fail
 cargo x integration-test -- --test configuration_wizard -j 16 --no-tests fail

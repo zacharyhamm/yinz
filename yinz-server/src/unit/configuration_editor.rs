@@ -214,6 +214,7 @@ fn configuration_reply_snapshots_match_public_contract() {
         destination: Destination::Session,
         patches: vec![mouse(false)],
         reset: vec![],
+        preview: false,
     };
     let edited = session.configuration_editor(Some(edit.clone())).unwrap();
     let wire = assert_snapshot(&edited, false);
@@ -329,7 +330,8 @@ fn configuration_transactions_preserve_temporary_edits_and_reject_failed_or_stal
             revision: stale,
             destination: Destination::Permanent,
             patches: vec![mouse(true)],
-            reset: vec![]
+            reset: vec![],
+            preview: false,
         }))
         .unwrap_err()
         .contains("Reload"));
@@ -575,6 +577,7 @@ fn permanent_binding_reconciliation_keeps_both_modes() {
                 reset: false,
             }],
             reset: vec![],
+            preview: false,
         }))
         .unwrap();
     assert_eq!(result.notice, "Saved permanently");
@@ -606,6 +609,7 @@ fn permanent_binding_reconciliation_keeps_both_modes() {
                     reset: false,
                 }],
                 reset: vec![],
+                preview: false,
             }))
             .unwrap();
         let config = session
@@ -660,6 +664,7 @@ fn permanent_preview_matches_watcher_layout_precedence_and_preserves_client_valu
             destination: Destination::Permanent,
             patches: vec![mouse(false)],
             reset: vec![],
+            preview: false,
         }))
         .unwrap();
     assert!(result.notice.contains("another configuration layer"));
@@ -776,6 +781,7 @@ fn captured_key_spellings_survive_save_remove_and_reset() {
                 } else {
                     vec![]
                 },
+                preview: false,
             }))
             .unwrap();
         assert_eq!(result.notice, "Saved permanently");
@@ -821,6 +827,7 @@ fn submit(
         destination,
         patches,
         reset,
+        preview: false,
     }));
     if result.is_ok() {
         assert_effective_configuration_matches_recompute(&session.session_configuration);
@@ -1620,6 +1627,7 @@ fn configuration_transaction_rechecks_disk_before_writing_without_a_snapshot() {
                 destination: Destination::Permanent,
                 patches: vec![mouse(false)],
                 reset: vec![],
+                preview: false,
             },
             None,
             Some((ClientId::new(1), uuid::Uuid::new_v4())),
@@ -1668,6 +1676,7 @@ fn editor_rejects_stale_draft_after_theme_confirmation() {
                 destination,
                 patches: vec![mouse(false)],
                 reset: vec![],
+                preview: false,
             }))
             .unwrap_err();
         assert!(error.contains("Reload"), "{error}");
@@ -2032,6 +2041,7 @@ fn runner_editor_case(replace: bool, selected: bool, site: bool, change: Option<
         destination: Destination::Permanent,
         patches: vec![mouse(false)],
         reset: vec![],
+        preview: false,
     };
     assert!(session.configuration_editor(Some(stale)).is_err());
     assert_eq!(runners(&session).as_deref(), Some("R"));
@@ -2116,4 +2126,205 @@ fn plugin_runners_editor_changed_disk() {
             runner_editor_case(replace, selected, site, Some(change));
         }
     }
+}
+
+/// Every file below `dir`, with its contents.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, String> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(tree(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read_to_string(path).unwrap());
+        }
+    }
+    files
+}
+
+fn frames(value: bool) -> Patch {
+    let mut patch = mouse(value);
+    patch.path = vec!["pane_frames".into()];
+    patch.node.as_mut().unwrap().name = "pane_frames".into();
+    patch
+}
+
+fn with_clients(
+    dir: &Path,
+) -> (
+    SessionMetaData,
+    channels::Receiver<(ScreenInstruction, yinz_types::diagnostics::ErrorContext)>,
+) {
+    let base = Config::load(None, Some(dir), false, &yinz_runtime::ConfigSearch::empty()).unwrap();
+    let (mut session, screen_rx) = session(dir);
+    let state = &mut session.session_configuration;
+    state.set_saved_configuration(base.clone());
+    for id in [1, 2] {
+        state.set_client_runtime_configuration(ClientId::new(id), base.clone());
+    }
+    (session, screen_rx)
+}
+
+fn saved_value(snapshot: &ConfigurationSnapshot, name: &str) -> Option<serde_json::Value> {
+    find_node(&snapshot.saved, &[name.into()]).map(|node| node.arguments[0].clone())
+}
+
+#[test]
+fn configuration_previews_match_the_write_and_change_nothing() {
+    for destination in [Destination::Session, Destination::Permanent] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.kdl"),
+            "mouse_mode true\npane_frames true\n",
+        )
+        .unwrap();
+        let (mut session, screen_rx) = with_clients(dir.path());
+        submit(
+            &mut session,
+            Destination::Permanent,
+            vec![mouse(false)],
+            vec![],
+        )
+        .unwrap();
+        submit(
+            &mut session,
+            Destination::Session,
+            vec![mouse(true)],
+            vec![],
+        )
+        .unwrap();
+        let before = session.configuration_editor(None).unwrap();
+        let files = tree(dir.path());
+        screen_rx.try_iter().for_each(drop);
+
+        let edit = Edit {
+            revision: before.revision.clone(),
+            destination: destination.clone(),
+            patches: vec![frames(false)],
+            reset: vec![vec!["mouse_mode".into()]],
+            preview: true,
+        };
+        let preview = session.configuration_editor(Some(edit.clone())).unwrap();
+        assert_eq!(preview.revision, before.revision);
+        assert_eq!(preview.notice, "");
+        assert_eq!(session.configuration_editor(None).unwrap(), before);
+        assert_eq!(tree(dir.path()), files);
+        assert_eq!(screen_rx.try_iter().count(), 0);
+
+        // The preview left the revision current, so the same edit still applies.
+        let written = session
+            .configuration_editor(Some(Edit {
+                preview: false,
+                ..edit
+            }))
+            .unwrap();
+        assert_ne!(written.revision, before.revision);
+        assert_ne!(written.notice, "");
+        assert_eq!(
+            preview,
+            ConfigurationSnapshot {
+                revision: before.revision,
+                notice: String::new(),
+                ..written
+            }
+        );
+        assert_eq!(
+            saved_value(&preview, "mouse_mode"),
+            Some(json!(destination == Destination::Permanent))
+        );
+    }
+}
+
+#[test]
+fn configuration_previews_are_refused_like_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.kdl"), "mouse_mode true\n").unwrap();
+    let (mut session, _screen_rx) = with_clients(dir.path());
+    let revision = session.configuration_editor(None).unwrap().revision;
+    let env = Patch {
+        path: vec!["env".into()],
+        node: None,
+        reset: false,
+    };
+    let mut unknown = mouse(false);
+    unknown.path = vec!["unknown".into()];
+    unknown.node.as_mut().unwrap().name = "unknown".into();
+    for (revision, destination, patch) in [
+        ("stale", Destination::Permanent, mouse(false)),
+        (revision.as_str(), Destination::Session, env),
+        (revision.as_str(), Destination::Permanent, unknown),
+    ] {
+        let mut refused = |preview| {
+            session
+                .configuration_editor(Some(Edit {
+                    revision: revision.into(),
+                    destination: destination.clone(),
+                    patches: vec![patch.clone()],
+                    reset: vec![],
+                    preview,
+                }))
+                .unwrap_err()
+        };
+        assert_eq!(refused(true), refused(false));
+    }
+}
+
+#[test]
+fn configuration_previews_tell_managed_values_from_other_files() {
+    let preview = |files: &[(&str, &str)], managed: bool, edit: (Vec<Patch>, Vec<Vec<String>>)| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("config.d")).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let (mut session, _screen_rx) = with_clients(dir.path());
+        if managed {
+            submit(
+                &mut session,
+                Destination::Permanent,
+                vec![frames(true)],
+                vec![],
+            )
+            .unwrap();
+        }
+        submit(
+            &mut session,
+            Destination::Session,
+            vec![frames(false)],
+            vec![],
+        )
+        .unwrap();
+        let before = session.configuration_editor(None).unwrap();
+        assert_eq!(saved_value(&before, "pane_frames"), Some(json!(true)));
+        let (patches, reset) = edit;
+        let after = session
+            .configuration_editor(Some(Edit {
+                revision: before.revision,
+                destination: Destination::Permanent,
+                patches,
+                reset,
+                preview: true,
+            }))
+            .unwrap();
+        saved_value(&after, "pane_frames")
+    };
+    let reset = || (vec![], vec![vec!["pane_frames".into()]]);
+    let set = || (vec![frames(false)], vec![]);
+    let text = "pane_frames true\n";
+
+    // Only a reset of a value in the managed file removes it. The inspections are alike.
+    assert_eq!(
+        preview(&[("config.kdl", text)], false, reset()),
+        Some(json!(true))
+    );
+    assert_eq!(preview(&[("config.kdl", "")], true, reset()), None);
+    // A file that loads after yinz-managed.kdl overrides a permanent patch.
+    assert_eq!(
+        preview(&[("config.d/aa-local.kdl", text)], false, set()),
+        Some(json!(false))
+    );
+    assert_eq!(
+        preview(&[("config.d/zz-local.kdl", text)], false, set()),
+        Some(json!(true))
+    );
 }

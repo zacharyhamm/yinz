@@ -2,9 +2,16 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod commit;
+mod rebase;
+
+use commit::entries_at;
+pub use commit::{Commit, Layer, Pending, Preview, Replacement};
+use rebase::Frozen;
 use serde_json::Value;
 use yinz_errors::prelude::*;
 use yinz_plugin_sdk::types::{
@@ -75,6 +82,29 @@ impl DraftNode {
         false
     }
 
+    fn path(&self, indices: &[usize]) -> Vec<String> {
+        let mut path = vec![key(&self.fields)];
+        let mut node = self;
+        for &index in indices {
+            node = &node.children[index];
+            path.push(key(&node.fields));
+        }
+        path
+    }
+
+    /// The entry at a path of keys, or `None` if it is missing or repeated.
+    fn find(&self, path: &[String]) -> Option<&Self> {
+        let (name, tail) = path.split_first()?;
+        (key(&self.fields) == *name).then_some(())?;
+        tail.iter().try_fold(self, |node, part| {
+            let mut matches = node
+                .children
+                .iter()
+                .filter(|child| key(&child.fields) == *part);
+            matches.next().filter(|_| matches.next().is_none())
+        })
+    }
+
     fn at(&self, indices: &[usize]) -> Option<&Self> {
         indices
             .iter()
@@ -94,7 +124,7 @@ enum Placement {
     Replace(NodeId),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PendingChange {
     placement: Placement,
     node: Node,
@@ -150,60 +180,91 @@ impl Scalar<'_> {
     }
 }
 
-pub struct Draft<'a> {
-    snapshot: &'a ConfigurationSnapshot,
-    client: &'a str,
-    name: &'a str,
-    setting: Option<&'a ConfigurationSetting>,
-    original: Option<&'a Node>,
+/// Clones keep their node IDs, so an ID stays valid in a copy.
+#[derive(Clone, Debug)]
+pub struct Draft {
+    snapshot: Rc<ConfigurationSnapshot>,
+    /// The inspection the user opened. A rebase replaces only `snapshot`.
+    shown: Rc<ConfigurationSnapshot>,
+    client: String,
+    name: String,
+    original: Option<Node>,
     opening: DraftNode,
     live: DraftNode,
     explicit: BTreeSet<NodeId>,
+    /// Entries put in place of another entry. Inserting over an entry keeps its ID.
+    replaced: BTreeSet<NodeId>,
     resets: BTreeSet<NodeId>,
     unset: bool,
+    frozen: Option<Frozen>,
 }
 
-impl<'a> Draft<'a> {
-    pub fn open(
-        snapshot: &'a ConfigurationSnapshot,
-        client: &'a str,
-        name: &'a str,
-    ) -> Result<Self> {
-        let setting = snapshot.catalog.iter().find(|setting| setting.name == name);
-        if setting.is_none() && !snapshot.sections.iter().any(|section| section == name) {
+impl Draft {
+    pub fn open(snapshot: Rc<ConfigurationSnapshot>, client: &str, name: &str) -> Result<Self> {
+        if !snapshot.catalog.iter().any(|setting| setting.name == name)
+            && !snapshot.sections.iter().any(|section| section == name)
+        {
             bail!("Configuration section {name:?} is outside the palette's editing scope");
         }
-        let original = root(effective(snapshot, client), name)?;
-        let live = DraftNode::new(original.cloned().unwrap_or_else(|| Node {
-            name: name.to_owned(),
-            arguments: vec![],
-            properties: BTreeMap::new(),
-            children: vec![],
-        }));
+        let original = root(effective(&snapshot, client), name)?.cloned();
+        let live = DraftNode::new(original.clone().unwrap_or_else(|| empty_node(name)));
         Ok(Self {
+            shown: snapshot.clone(),
             snapshot,
-            client,
-            name,
-            setting,
+            client: client.to_owned(),
+            name: name.to_owned(),
             original,
             opening: live.clone(),
             live,
             explicit: BTreeSet::new(),
+            replaced: BTreeSet::new(),
             resets: BTreeSet::new(),
             unset: false,
+            frozen: None,
         })
+    }
+
+    pub fn snapshot(&self) -> &ConfigurationSnapshot {
+        &self.snapshot
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The catalog setting this draft edits, or `None` for a section.
+    pub fn setting(&self) -> Option<&ConfigurationSetting> {
+        let mut catalog = self.snapshot.catalog.iter();
+        catalog.find(|setting| setting.name == self.name)
     }
 
     pub fn root(&self) -> Option<&DraftNode> {
         (!self.unset).then_some(&self.live)
     }
 
+    pub fn entry(&self, id: NodeId) -> Result<&DraftNode> {
+        self.live
+            .at(&self.position(id)?)
+            .context("Missing draft entry")
+    }
+
+    pub fn parent(&self, id: NodeId) -> Result<NodeId> {
+        let mut indices = self.position(id)?;
+        indices.pop().context("A section has no parent entry")?;
+        Ok(self.live.at(&indices).context("Missing parent")?.id)
+    }
+
+    /// The names that lead from the section to this entry, as an edit spells them.
+    pub fn path(&self, id: NodeId) -> Result<Vec<String>> {
+        Ok(self.live.path(&self.position(id)?))
+    }
+
     pub fn original(&self) -> Option<&Node> {
-        self.original
+        self.original.as_ref()
     }
 
     pub fn saved(&self) -> Result<Option<&Node>> {
-        root(&self.snapshot.saved, self.name)
+        root(&self.snapshot.saved, &self.name)
     }
 
     pub fn resolve_opening_position(
@@ -217,7 +278,7 @@ impl<'a> Draft<'a> {
             || snapshot.revision != self.snapshot.revision
             || client != self.client
             || name != self.name
-            || root(effective(snapshot, client), name)? != self.original
+            || root(effective(snapshot, client), name)? != self.original.as_ref()
         {
             bail!("The selection belongs to a different configuration inspection");
         }
@@ -231,20 +292,23 @@ impl<'a> Draft<'a> {
     }
 
     pub fn set_scalar(&mut self, input: &str) -> Result<()> {
-        let setting = self.setting.context("Select a catalog setting")?;
+        let setting = self.setting().context("Select a catalog setting")?;
+        let current = self.live.fields.arguments.first().and_then(Value::as_str);
         let kind = match setting.kind.as_str() {
             "boolean" => Scalar::Boolean,
             "number" => Scalar::Integer {
                 minimum: setting.minimum,
                 maximum: setting.maximum,
             },
+            // A configuration can hold a value that the catalog does not offer.
+            _ if current == Some(input) => Scalar::Text,
             _ if !setting.choices.is_empty() => Scalar::Choice(&setting.choices),
             _ => Scalar::Text,
         };
         let value = kind.parse(input)?;
         if self.unset {
             self.live = DraftNode::new(Node {
-                name: self.name.into(),
+                name: self.name.clone(),
                 arguments: vec![value],
                 properties: BTreeMap::new(),
                 children: vec![],
@@ -311,8 +375,33 @@ impl<'a> Draft<'a> {
         Ok(())
     }
 
+    /// Change the values of one entry. Values that stay the same must also be the same in the
+    /// other layers for the edit to carry them.
+    pub fn replace_fields(
+        &mut self,
+        id: NodeId,
+        arguments: Vec<Value>,
+        properties: BTreeMap<String, Value>,
+    ) -> Result<()> {
+        let indices = self.position(id)?;
+        self.validate_field_target(&indices)?;
+        let entry = self.live.at_mut(&indices).context("Missing draft entry")?;
+        let fields = Node {
+            name: entry.fields.name.clone(),
+            arguments,
+            properties,
+            children: vec![],
+        };
+        if key(&fields) != key(&entry.fields) {
+            bail!("Replace the entry to change its key");
+        }
+        validate_payload(&fields, indices.len())?;
+        entry.fields = fields;
+        Ok(())
+    }
+
     fn validate_field_target(&self, indices: &[usize]) -> Result<()> {
-        if indices.is_empty() && self.setting.is_some() {
+        if indices.is_empty() && self.setting().is_some() {
             bail!("Use the catalog to edit this setting");
         }
         Ok(())
@@ -354,7 +443,7 @@ impl<'a> Draft<'a> {
     fn stage(&self, placement: Placement, mut node: Node) -> Result<PendingChange> {
         let (parent, index) = self.place(placement)?;
         let parent_node = self.live.at(&parent).context("Missing parent")?;
-        if index > parent_node.children.len() || self.setting.is_some() {
+        if index > parent_node.children.len() || self.setting().is_some() {
             bail!("Invalid configuration insertion or replacement target");
         }
         validate_payload(&node, parent.len() + 1)?;
@@ -378,7 +467,7 @@ impl<'a> Draft<'a> {
         let new_key = key(&node);
         let changes_key = target.as_ref().is_none_or(|target| key(target) != new_key);
         let repeats = allows_repeat(
-            self.name,
+            &self.name,
             &parent_node.fields.name,
             &node.name,
             parent.len(),
@@ -494,12 +583,13 @@ impl<'a> Draft<'a> {
         }
         if whole {
             self.explicit.insert(id);
+            self.replaced.insert(id);
         }
         Ok(id)
     }
 
     pub fn replace_section(&mut self, node: Node) -> Result<()> {
-        if node.name != self.name || self.setting.is_some() {
+        if node.name != self.name || self.setting().is_some() {
             bail!("The replacement must name the draft section");
         }
         validate_payload(&node, 0)?;
@@ -520,6 +610,7 @@ impl<'a> Draft<'a> {
             self.live.replace(replacement);
         }
         self.explicit.insert(self.live.id);
+        self.replaced.insert(self.live.id);
         Ok(())
     }
 
@@ -568,6 +659,21 @@ impl<'a> Draft<'a> {
         Ok(())
     }
 
+    /// Drop every other change and reset this opening entry.
+    pub fn reset_only(&self, id: NodeId) -> Result<Self> {
+        let mut draft = Self {
+            live: self.opening.clone(),
+            explicit: BTreeSet::new(),
+            replaced: BTreeSet::new(),
+            resets: BTreeSet::new(),
+            unset: false,
+            frozen: None,
+            ..self.clone()
+        };
+        draft.reset(id, true)?;
+        Ok(draft)
+    }
+
     fn position(&self, id: NodeId) -> Result<Vec<usize>> {
         let mut indices = vec![];
         if self.unset || !self.live.position(id, &mut indices) {
@@ -599,7 +705,7 @@ impl<'a> Draft<'a> {
         {
             bail!("Reset needs an opening configuration entry");
         }
-        let mut path = vec![self.name.to_owned()];
+        let mut path = vec![self.name.clone()];
         let mut parent = &self.opening;
         for index in indices {
             let child = &parent.children[index];
@@ -620,6 +726,15 @@ impl<'a> Draft<'a> {
     }
 }
 
+fn empty_node(name: &str) -> Node {
+    Node {
+        name: name.to_owned(),
+        arguments: vec![],
+        properties: BTreeMap::new(),
+        children: vec![],
+    }
+}
+
 fn effective<'a>(snapshot: &'a ConfigurationSnapshot, client: &str) -> &'a [Node] {
     snapshot
         .clients
@@ -635,7 +750,7 @@ fn concrete_mode(name: &str) -> bool {
     name.bytes().all(|b| !b.is_ascii_uppercase()) && name.parse::<InputMode>().is_ok()
 }
 
-fn is_chord_node(name: &str) -> bool {
+pub(crate) fn is_chord_node(name: &str) -> bool {
     matches!(name, "bind" | "unbind")
 }
 
@@ -646,7 +761,7 @@ fn allows_repeat(root: &str, parent: &str, child: &str, depth: usize) -> bool {
         || parent == "keybinds" && matches!(child, "shared" | "shared_among" | "shared_except")
 }
 
-fn key(node: &Node) -> String {
+pub(crate) fn key(node: &Node) -> String {
     if is_chord_node(&node.name) {
         format!(
             "{}:{}",
@@ -724,8 +839,18 @@ fn validate_payload(node: &Node, depth: usize) -> Result<()> {
     Ok(())
 }
 
-impl Draft<'_> {
+impl Draft {
+    /// The narrowest edit that writes this draft and nothing else, in every inspected layer.
+    /// [`Self::commit`] also handles drafts that have no such edit.
     pub fn edit(&self, destination: Destination) -> Result<Option<Edit>> {
+        self.scoped_edit(destination, false)
+    }
+
+    /// With `wide`, replace whole entries or sections without comparing the other layers.
+    fn scoped_edit(&self, destination: Destination, wide: bool) -> Result<Option<Edit>> {
+        if let Some(frozen) = &self.frozen {
+            return frozen.edit(&self.snapshot, destination);
+        }
         let placeholder = self.live.node();
         let current = if self.unset
             || (self.original.is_none()
@@ -736,10 +861,9 @@ impl Draft<'_> {
         } else {
             Some(placeholder)
         };
-        let path = vec![self.name.to_owned()];
-        let scalar_set = self.setting.is_some() && self.explicit.contains(&self.live.id);
-        if !self.unset && self.resets.is_empty() && !scalar_set && current.as_ref() == self.original
-        {
+        let path = vec![self.name.clone()];
+        let scalar_set = self.setting().is_some() && self.explicit.contains(&self.live.id);
+        if !self.unset && self.resets.is_empty() && !scalar_set && current == self.original {
             return Ok(None);
         }
 
@@ -747,21 +871,21 @@ impl Draft<'_> {
         if !permanent
             && (self.name == "env"
                 || self
-                    .setting
+                    .setting()
                     .is_some_and(|setting| startup_only(&setting.timing))
                 || self
                     .snapshot
                     .section_timing
-                    .get(self.name)
+                    .get(&self.name)
                     .is_some_and(|timing| startup_only(timing)))
         {
             bail!("This configuration setting can only be saved permanently");
         }
-        let before = self.original.map(diff_node);
+        let before = self.original.as_ref().map(diff_node);
         let after = current.as_ref().map(diff_node);
         let documents = std::iter::once(self.snapshot.saved.as_slice())
             .chain(self.snapshot.clients.values().map(Vec::as_slice))
-            .map(|document| root(document, self.name).map(|node| node.map(diff_node)))
+            .map(|document| projected(document, &self.name))
             .collect::<Result<Vec<_>>>()?;
         let overrides = self
             .snapshot
@@ -772,26 +896,15 @@ impl Draft<'_> {
             .collect::<Result<Vec<_>>>()?;
         let mut diff = Diff {
             permanent,
-            scalar: self.setting.is_some(),
+            scalar: self.setting().is_some(),
+            wide,
             opening: &self.opening,
             live: &self.live,
             documents,
             overrides,
-            whole: BTreeSet::new(),
+            whole: self.whole_paths()?,
             patches: vec![],
         };
-        for &id in &self.explicit {
-            let Ok(indices) = self.position(id) else {
-                continue;
-            };
-            let mut parts = path.clone();
-            let mut parent = &self.live;
-            for index in indices {
-                parent = &parent.children[index];
-                parts.push(key(&parent.fields));
-            }
-            diff.whole.extend(expanded_paths(&parts)?);
-        }
         if self.unset
             || (scalar_set
                 && (before != after
@@ -802,6 +915,9 @@ impl Draft<'_> {
             diff.emit(&path, before.as_ref(), after.as_ref(), true)?;
         } else {
             diff.compare(&path, before.as_ref(), after.as_ref())?;
+        }
+        if wide {
+            diff.widen(before.as_ref(), after.as_ref())?;
         }
         let mut resets = BTreeSet::new();
         for &id in &self.resets {
@@ -838,11 +954,25 @@ impl Draft<'_> {
             destination,
             patches: diff.patches,
             reset: resets.into_iter().collect(),
+            preview: false,
         }))
     }
 }
 
-fn startup_only(timing: &str) -> bool {
+impl Draft {
+    /// The entries to write whole, even where only part of them changed.
+    fn whole_paths(&self) -> Result<BTreeSet<Vec<String>>> {
+        let mut whole = BTreeSet::new();
+        for &id in &self.explicit {
+            if let Ok(path) = self.path(id) {
+                whole.extend(expanded_paths(&path)?);
+            }
+        }
+        Ok(whole)
+    }
+}
+
+pub(crate) fn startup_only(timing: &str) -> bool {
     matches!(timing, "On next session start" | "On next client start")
 }
 
@@ -923,6 +1053,10 @@ fn diff_node(root: &Node) -> Node {
     root
 }
 
+fn projected(document: &[Node], name: &str) -> Result<Option<Node>> {
+    Ok(root(document, name)?.map(diff_node))
+}
+
 // Host map sections have a canonical display order independent of edit-record order.
 fn ordered(parent: &[String]) -> bool {
     match parent.first().map(String::as_str) {
@@ -965,6 +1099,8 @@ fn lookup<'a>(
 struct Diff<'a> {
     permanent: bool,
     scalar: bool,
+    /// Skip the checks that a patch carries only drafted values into the other layers.
+    wide: bool,
     opening: &'a DraftNode,
     live: &'a DraftNode,
     documents: Vec<Option<Node>>,
@@ -1107,7 +1243,10 @@ impl Diff<'_> {
                 })
                 .transpose()?;
             let explicit = self.whole.contains(&[path, &[key(&canonical)]].concat());
-            if !explicit && let (Some(next), Some(replacement)) = (next, &replacement) {
+            if !explicit
+                && !self.wide
+                && let (Some(next), Some(replacement)) = (next, &replacement)
+            {
                 self.check_moved_binding(path, next, replacement)?;
             }
             self.emit(
@@ -1260,7 +1399,7 @@ impl Diff<'_> {
         let whole_binding = whole
             && matches!(path, [root, mode, _] if root == "keybinds" && concrete_mode(mode))
             && after.is_some_and(|node| is_chord_node(&node.name));
-        for root in &self.documents {
+        for root in self.documents.iter().filter(|_| !self.wide) {
             let observed = lookup(
                 root.as_ref(),
                 path,
@@ -1280,13 +1419,18 @@ impl Diff<'_> {
         }
         let overridden = self.overrides.iter().flat_map(|(_, paths)| paths);
         if !whole
+            && !self.wide
             && overridden.clone().any(|other| {
                 intersects(path, other) && !(other == path && no_carried_values(before, after))
             })
         {
             bail!("Replacement would reconcile an overlapping session override at {path:?}");
         }
-        if insertion && path.len() > 1 && overridden.clone().any(|other| path.starts_with(other)) {
+        if insertion
+            && !self.wide
+            && path.len() > 1
+            && overridden.clone().any(|other| path.starts_with(other))
+        {
             bail!("Insertion overlaps an existing session override at {path:?}");
         }
         let mut node = after.cloned();
@@ -1311,6 +1455,45 @@ impl Diff<'_> {
             node,
             reset: false,
         });
+        Ok(())
+    }
+
+    /// Replace each patch with one for the smallest scope that every written layer accepts.
+    fn widen(&mut self, before: Option<&Node>, after: Option<&Node>) -> Result<()> {
+        let written = usize::from(!self.permanent);
+        let mut scopes = Vec::<(Vec<String>, Patch)>::new();
+        for patch in std::mem::take(&mut self.patches) {
+            let depth = match patch.path[0].as_str() {
+                "context_menu" | "overlay_tab_plugins" => 1,
+                "keybinds" => 3,
+                _ => 2,
+            };
+            let mut path = patch.path.clone();
+            path.truncate(depth);
+            while path.len() > 1
+                && self.documents[written..]
+                    .iter()
+                    .any(|root| entries_at(root.as_ref(), &path[..path.len() - 1]).is_empty())
+            {
+                path.pop();
+            }
+            scopes.push((path, patch));
+        }
+        let paths: BTreeSet<_> = scopes.iter().map(|(path, _)| path.clone()).collect();
+        let mut seen = BTreeSet::new();
+        for (path, patch) in scopes {
+            let covered = (1..path.len()).any(|end| paths.contains(&path[..end]));
+            if covered || !seen.insert(path.clone()) {
+                continue;
+            }
+            if path == patch.path {
+                self.patches.push(patch);
+            } else {
+                let old = lookup(before, &path, true)?;
+                let new = lookup(after, &path, true)?;
+                self.emit(&path, old, new, true)?;
+            }
+        }
         Ok(())
     }
 
@@ -1440,17 +1623,34 @@ fn no_carried_values(before: Option<&Node>, after: Option<&Node>) -> bool {
             && before.arguments != after.arguments)
 }
 
+/// Whether the draft keeps each old argument. Adding or removing one can move the others.
+fn carried_arguments(before: &[Value], after: &[Value]) -> Vec<bool> {
+    if before.len() == after.len() {
+        return before.iter().zip(after).map(|(a, b)| a == b).collect();
+    }
+    let matching = |(a, b): &(&Value, &Value)| a == b;
+    let start = before.iter().zip(after).take_while(matching).count();
+    let (rest, new) = (&before[start..], &after[start..]);
+    let end = rest
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(matching)
+        .count();
+    (0..before.len())
+        .map(|i| i < start || i >= before.len() - end)
+        .collect()
+}
+
 // For a reordered or repeated collection the inspected sibling sequence is the proof
 // that a containing replacement carries the same entries. For fields compare only
 // values that the draft did not change.
 fn carried_matches(before: &Node, after: &Node, observed: &Node) -> bool {
     before.arguments.len() == observed.arguments.len()
-        && before
-            .arguments
-            .iter()
-            .zip(&observed.arguments)
-            .enumerate()
-            .all(|(i, (old, actual))| after.arguments.get(i) != Some(old) || old == actual)
+        && carried_arguments(&before.arguments, &after.arguments)
+            .into_iter()
+            .zip(before.arguments.iter().zip(&observed.arguments))
+            .all(|(carried, (old, actual))| !carried || old == actual)
         && before
             .properties
             .keys()
@@ -1464,4 +1664,4 @@ fn carried_matches(before: &Node, after: &Node, observed: &Node) -> bool {
 
 #[cfg(test)]
 #[path = "unit/configuration_drafts.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -26,7 +26,7 @@ priority = 100
 # These palette flows make many sequential render round trips across panes and clients.
 # Run them without competing integration sessions so each step can make progress under load.
 [[profile.default.overrides]]
-filter = 'binary(command_palette) & (test(=command_palette_creates_renames_navigates_and_confirms_closing) | test(=command_palette_finds_created_tabs_and_panes) | test(=configuration_palette_session_draft_can_be_saved_unchanged_permanently))'
+filter = 'binary(command_palette) & (test(=command_palette_creates_renames_navigates_and_confirms_closing) | test(=command_palette_finds_created_tabs_and_panes) | test(=configuration_palette_session_draft_can_be_saved_unchanged_permanently) | test(=configuration_palette_conflict_keeps_the_draft_until_it_is_reloaded_and_reapplied))'
 threads-required = "num-test-threads"
 priority = 100
 

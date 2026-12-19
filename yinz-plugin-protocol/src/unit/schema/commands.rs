@@ -228,6 +228,7 @@ fn command_boundaries() {
     }
     for sample in [
         json!({"SetTimeout":-1.5}),
+        json!({"EditConfiguration":{"revision":"a","destination":"permanent","reset":[["x"]],"patches":[],"preview":true}}),
         json!({"GetClientTimezone":{"client_id":12}}),
         json!({"SetTabProjects":{"0":"a","10":"b"}}),
         json!({"RequestPluginPermissions":["AuthorPlugins"]}),

@@ -182,18 +182,8 @@ impl Sessions {
         let newer = fixtures.local_binary;
         fs::copy(&newer, candidate.join("yinz")).unwrap();
         yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &candidate).unwrap();
-        fs::write(
-            local
-                .data
-                .join("plugins/builtins/configuration-palette.scm"),
-            OLD_PLUGIN,
-        )
-        .unwrap();
-        fs::write(
-            candidate.join("plugins/builtins/configuration-palette.scm"),
-            NEW_PLUGIN,
-        )
-        .unwrap();
+        fs::write(local.data.join("plugins/builtins/web.scm"), OLD_PLUGIN).unwrap();
+        fs::write(candidate.join("plugins/builtins/web.scm"), NEW_PLUGIN).unwrap();
         let version = installed_version(&newer);
         assert!(
             crate::update::version(&version).unwrap()
@@ -213,14 +203,8 @@ impl Sessions {
             &far.join("config.kdl"),
             "detachable_panes true\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\n",
         );
-        write_remote(
-            &far.join("data/plugins/builtins/configuration-palette.scm"),
-            OLD_PLUGIN,
-        );
-        write_remote(
-            &far.join("candidate/plugins/builtins/configuration-palette.scm"),
-            NEW_PLUGIN,
-        );
+        write_remote(&far.join("data/plugins/builtins/web.scm"), OLD_PLUGIN);
+        write_remote(&far.join("candidate/plugins/builtins/web.scm"), NEW_PLUGIN);
         let remote_environment = format!("HOME={f}/home TMPDIR={f}/tmp XDG_CONFIG_HOME={f}/config XDG_DATA_HOME={f}/data XDG_CACHE_HOME={f}/cache XDG_RUNTIME_DIR={f}/runtime YINZ_TEST_CACHE_DIR={f}/cache YINZ_SOCKET_DIR={f}/sockets", f=far.display());
         write_remote(&far.join("bin/yinz"), &format!("#!/bin/sh\nexec env {remote_environment} {f}/yinz --config {f}/config.kdl --data-dir {f}/data \"$@\"\n", f=far.display()));
         remote(&format!("chmod +x {}/bin/yinz", far.display()));
@@ -465,7 +449,7 @@ impl Sessions {
         let plugin = list["plugins"].as_array().unwrap().iter().find(|plugin| {
             plugin["location"]
                 .as_str()
-                .is_some_and(|location| location.contains("configuration-palette"))
+                .is_some_and(|location| location.contains("web"))
         })?;
         let id = format!("plugin_{}", plugin["id"].as_u64().unwrap());
         let log: serde_json::Value = serde_json::from_slice(&self.local.success(&[
@@ -926,7 +910,7 @@ fn sequence(remote_first: bool) {
                 SESSION,
                 "plugins",
                 "start",
-                "yinz:configuration-palette",
+                "yinz:web",
                 "--json",
             ]);
             let before_reload = observe(
@@ -943,7 +927,7 @@ fn sequence(remote_first: bool) {
                 SESSION,
                 "plugins",
                 "reload",
-                "yinz:configuration-palette",
+                "yinz:web",
                 "--json",
             ]);
             let reloaded = observe("retained builtin reload", || {

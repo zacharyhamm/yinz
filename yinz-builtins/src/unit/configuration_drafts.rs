@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-fn node(name: &str, arguments: Vec<Value>, children: Vec<Node>) -> Node {
+pub(crate) fn node(name: &str, arguments: Vec<Value>, children: Vec<Node>) -> Node {
     Node {
         name: name.into(),
         arguments,
@@ -10,15 +10,15 @@ fn node(name: &str, arguments: Vec<Value>, children: Vec<Node>) -> Node {
     }
 }
 
-fn leaf(name: &str) -> Node {
+pub(crate) fn leaf(name: &str) -> Node {
     node(name, vec![], vec![])
 }
 
-fn section(name: &str, children: Vec<Node>) -> Node {
+pub(crate) fn section(name: &str, children: Vec<Node>) -> Node {
     node(name, vec![], children)
 }
 
-fn snapshot(saved: Node) -> ConfigurationSnapshot {
+pub(crate) fn snapshot(saved: Node) -> ConfigurationSnapshot {
     ConfigurationSnapshot {
         revision: "opening-revision".into(),
         sections: vec![saved.name.clone()],
@@ -43,19 +43,19 @@ fn patch(path: &[&str], node: Node) -> Patch {
     }
 }
 
-fn open_draft<'a>(state: &'a ConfigurationSnapshot, name: &'a str) -> Draft<'a> {
-    Draft::open(state, "1", name).unwrap()
+fn open_draft(state: &ConfigurationSnapshot, name: &str) -> Draft {
+    Draft::open(Rc::new(state.clone()), "1", name).unwrap()
 }
 
-fn at(draft: &Draft<'_>, position: &[usize]) -> NodeId {
+fn at(draft: &Draft, position: &[usize]) -> NodeId {
     draft.root().unwrap().at(position).unwrap().id()
 }
 
-fn wire(edit: &Draft<'_>, destination: Destination) -> Edit {
+fn wire(edit: &Draft, destination: Destination) -> Edit {
     edit.edit(destination).unwrap().unwrap()
 }
 
-fn conflict(draft: &Draft<'_>, destination: Destination, message: &str) {
+fn conflict(draft: &Draft, destination: Destination, message: &str) {
     let error = draft.edit(destination).unwrap_err().to_string();
     assert!(
         error.contains(message),
@@ -328,11 +328,11 @@ fn cross_layer_ambiguity_and_presence_are_checked_even_for_narrow_paths() {
     );
 }
 
-fn keymap(bindings: Vec<Node>) -> Node {
+pub(crate) fn keymap(bindings: Vec<Node>) -> Node {
     section("keybinds", vec![section("normal", bindings)])
 }
 
-fn binding(chords: &[&str], actions: &[&str]) -> Node {
+pub(crate) fn binding(chords: &[&str], actions: &[&str]) -> Node {
     node(
         "bind",
         chords.iter().map(|chord| json!(chord)).collect(),
@@ -610,7 +610,7 @@ fn exact_text_opaque_values_and_absent_fallbacks() {
     let mut option = node("A", vec![json!("  original\n")], vec![]);
     option.properties.insert("opaque".into(), Value::Null);
     let state = snapshot(section("env", vec![option]));
-    let mut draft = Draft::open(&state, "absent", "env").unwrap();
+    let mut draft = Draft::open(Rc::new(state.clone()), "absent", "env").unwrap();
     assert_eq!(draft.original(), draft.saved().unwrap());
     let id = at(&draft, &[0]);
     draft.set_argument(id, 0, Scalar::Text, "").unwrap();
@@ -629,7 +629,7 @@ fn exact_text_opaque_values_and_absent_fallbacks() {
 
     let mut empty = state.clone();
     empty.saved.clear();
-    let draft = Draft::open(&empty, "absent", "env").unwrap();
+    let draft = Draft::open(Rc::new(empty.clone()), "absent", "env").unwrap();
     assert!(draft.original().is_none());
     assert!(draft.edit(Destination::Permanent).unwrap().is_none());
 
@@ -638,7 +638,7 @@ fn exact_text_opaque_values_and_absent_fallbacks() {
         vec![node("text", vec![json!("old")], vec![])],
     ));
     state.saved.push(leaf("terminal"));
-    assert!(Draft::open(&state, "absent", "terminal").is_err());
+    assert!(Draft::open(Rc::new(state.clone()), "absent", "terminal").is_err());
     let mut draft = open_draft(&state, "ui");
     let text = at(&draft, &[0]);
     for input in ["  text\n", ""] {
@@ -839,4 +839,779 @@ fn themes_cannot_carry_name_only_inspection_nodes() {
         .set_property(root, "changed", Scalar::Text, "value")
         .unwrap();
     conflict(&draft, Destination::Session, "full theme");
+}
+
+const BOTH: [Destination; 2] = [Destination::Session, Destination::Permanent];
+
+/// What the layers hold when every written layer takes the patches as they are. The real
+/// host is covered by the round trips in `yinz-steel-builtins`.
+pub(crate) fn written(state: &ConfigurationSnapshot, edit: &Edit) -> ConfigurationSnapshot {
+    fn set(nodes: &mut Vec<Node>, parent: &[String], path: &[String], node: Option<&Node>) {
+        let (part, tail) = path.split_first().unwrap();
+        let wanted = part_of(parent, part);
+        let found = nodes
+            .iter()
+            .position(|node| part_of(parent, &key(node)) == wanted);
+        match (found, node) {
+            (Some(index), _) if !tail.is_empty() => {
+                let parent = [parent, std::slice::from_ref(part)].concat();
+                set(&mut nodes[index].children, &parent, tail, node);
+            },
+            (Some(index), Some(node)) => nodes[index] = node.clone(),
+            (Some(_), None) => nodes.retain(|node| part_of(parent, &key(node)) != wanted),
+            (None, Some(node)) if tail.is_empty() => nodes.push(node.clone()),
+            (None, Some(_)) => panic!("missing parent for {path:?}"),
+            (None, None) => {},
+        }
+    }
+    fn part_of(parent: &[String], part: &str) -> String {
+        match (parent, chord_path(part)) {
+            ([root, _], Ok(Some((_, args)))) if root == "keybinds" && args.len() == 1 => {
+                format!("{:?}", parse_chord(&args[0]).unwrap())
+            },
+            _ => part.to_owned(),
+        }
+    }
+    let mut after = state.clone();
+    let mut layers: Vec<_> = after.clients.values_mut().collect();
+    if edit.destination == Destination::Permanent {
+        layers.push(&mut after.saved);
+    }
+    for layer in layers {
+        *layer = layer.iter().map(diff_node).collect();
+        for path in &edit.reset {
+            set(layer, &[], path, None);
+        }
+        for patch in &edit.patches {
+            set(layer, &[], &patch.path, patch.node.as_ref());
+        }
+    }
+    after
+}
+
+/// Finish a commit against the result that [`written`] gives.
+fn committed(draft: &Draft, destination: Destination) -> Commit {
+    match draft.commit(destination).unwrap() {
+        Pending::Ready(commit) => commit,
+        Pending::Preview(preview) => {
+            let request = preview.request();
+            assert!(request.preview);
+            let commit = preview
+                .finish(&written(draft.snapshot(), &request))
+                .unwrap();
+            assert_eq!(
+                commit.clone().into_edit(),
+                Edit {
+                    preview: false,
+                    ..request
+                }
+            );
+            commit
+        },
+    }
+}
+
+/// Every listed value as `path @ layer = names or values`.
+fn listed(draft: &Draft, destination: Destination) -> Vec<String> {
+    let commit = committed(draft, destination);
+    let replaces = commit.replaces().iter();
+    replaces
+        .map(|replacement| {
+            let layer = match &replacement.layer {
+                Layer::Saved => "saved".to_owned(),
+                Layer::Client(id) => id.clone(),
+            };
+            let current: Vec<_> = replacement
+                .current
+                .iter()
+                .map(|node| {
+                    if is_chord_node(&node.name) || replacement.section {
+                        let children = node.children.iter().map(|child| child.name.as_str());
+                        children.collect::<Vec<_>>().join("+")
+                    } else {
+                        let mut values: Vec<_> =
+                            node.arguments.iter().map(Value::to_string).collect();
+                        values.extend(node.properties.values().map(Value::to_string));
+                        values.join("+")
+                    }
+                })
+                .collect();
+            format!("{} @ {layer} = {current:?}", replacement.path.join("/"))
+        })
+        .collect()
+}
+
+/// Client 1 holds `first`, client 2 `second`, and the file `saved`.
+pub(crate) fn layers(first: Node, second: Node, saved: Node) -> ConfigurationSnapshot {
+    let mut state = snapshot(first);
+    state.clients.insert("2".into(), vec![second]);
+    state.saved = vec![saved];
+    state
+}
+
+pub(crate) fn location(name: &str, value: &str) -> Node {
+    Node {
+        properties: BTreeMap::from([("location".into(), json!(value))]),
+        ..leaf(name)
+    }
+}
+
+fn rename(draft: &mut Draft, position: &[usize], name: &str) {
+    let id = at(draft, position);
+    let node = Node {
+        name: name.into(),
+        ..draft.entry(id).unwrap().node()
+    };
+    let change = draft.stage_replace(id, node).unwrap();
+    draft.apply(change, true).unwrap();
+}
+
+fn add(draft: &mut Draft, parent: &[usize], node: Node) -> NodeId {
+    let parent = at(draft, parent);
+    let end = draft.entry(parent).unwrap().children().len();
+    let change = draft.stage_insert(parent, end, node).unwrap();
+    draft.apply(change, true).unwrap()
+}
+
+#[test]
+fn commit_falls_back_to_the_smallest_scope_that_every_layer_accepts() {
+    // A changed middle entry of an ordered section.
+    for root in ["context_menu", "overlay_tab_plugins"] {
+        let state = snapshot(section(
+            root,
+            ["a", "b", "c"].map(|name| location(name, name)).to_vec(),
+        ));
+        let mut draft = open_draft(&state, root);
+        let id = at(&draft, &[1]);
+        draft
+            .set_property(id, "location", Scalar::Text, "new")
+            .unwrap();
+        let commit = committed(&draft, Destination::Permanent);
+        assert!(commit.replaces().is_empty());
+        let edit = commit.into_edit();
+        assert_eq!(edit.patches.len(), 1);
+        let changed = edit.patches[0].node.as_ref().unwrap();
+        let order = changed.children.iter().map(|child| child.name.as_str());
+        assert_eq!(order.collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(changed.children[1].properties["location"], "new");
+    }
+    // An entry that exists only in the session.
+    let base = || vec![location("a", "one")];
+    let with = |extra| section("plugins", [base(), vec![extra]].concat());
+    let mut state = snapshot(with(location("b", "two")));
+    state.saved = vec![section("plugins", base())];
+    state
+        .overrides
+        .push(patch(&["plugins", "b"], location("b", "two")));
+    for destination in BOTH {
+        let mut draft = open_draft(&state, "plugins");
+        let id = at(&draft, &[1]);
+        draft
+            .set_property(id, "location", Scalar::Text, "new")
+            .unwrap();
+        let commit = committed(&draft, destination.clone());
+        // The file never had the entry that the editor showed.
+        let expected = match destination {
+            Destination::Session => vec![],
+            Destination::Permanent => vec![Replacement {
+                layer: Layer::Saved,
+                path: vec!["plugins".into(), "b".into()],
+                current: vec![],
+                section: false,
+            }],
+        };
+        assert_eq!(commit.replaces(), expected);
+        assert_eq!(
+            commit.into_edit().patches,
+            [patch(&["plugins", "b"], location("b", "new"))],
+            "{destination:?}"
+        );
+    }
+    // A chord that a session edit removed.
+    let quit = || binding(&["Ctrl x"], &["Quit"]);
+    let path = ["keybinds", "normal", "bind:[\"Ctrl x\"]"];
+    let mut state = snapshot(keymap(vec![binding(&["Ctrl c"], &["Copy"])]));
+    state.saved = vec![keymap(vec![binding(&["Ctrl c"], &["Copy"]), quit()])];
+    state.overrides.push(Patch {
+        node: None,
+        ..patch(&path, quit())
+    });
+    for destination in BOTH {
+        let mut draft = open_draft(&state, "keybinds");
+        add(&mut draft, &[0], binding(&["Ctrl x"], &["NoOp"]));
+        conflict(&draft, destination.clone(), "Insertion would replace");
+        let edit = committed(&draft, destination).into_edit();
+        assert_eq!(
+            edit.patches,
+            [patch(&path, binding(&["Ctrl x"], &["NoOp"]))]
+        );
+    }
+}
+
+#[test]
+fn wider_commits_keep_the_errors_that_are_not_about_layers() {
+    let refused = |draft: &Draft, destination, message: &str| {
+        let error = draft.commit(destination).unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+    };
+    let mut state = snapshot(section("env", vec![node("A", vec![json!("1")], vec![])]));
+    state
+        .section_timing
+        .insert("env".into(), "On next session start".into());
+    let mut draft = open_draft(&state, "env");
+    let id = at(&draft, &[0]);
+    draft.set_argument(id, 0, Scalar::Text, "2").unwrap();
+    refused(
+        &draft,
+        Destination::Session,
+        "can only be saved permanently",
+    );
+    assert!(draft.commit(Destination::Permanent).is_ok());
+
+    // Chord spellings that the host cannot tell apart in a replay.
+    let state = layers(
+        keymap(vec![binding(&["Ctrl a"], &["Quit"])]),
+        keymap(vec![binding(&["ctrl a"], &["Quit"])]),
+        keymap(vec![binding(&["Ctrl a"], &["Quit"])]),
+    );
+    let mut draft = open_draft(&state, "keybinds");
+    let id = at(&draft, &[0, 0, 0]);
+    let change = draft.stage_replace(id, leaf("Copy")).unwrap();
+    draft.apply(change, true).unwrap();
+    let narrow = draft.edit(Destination::Session).unwrap_err().to_string();
+    refused(&draft, Destination::Session, &narrow);
+
+    // A reset that overlaps the entry written by the same draft.
+    let state = snapshot(section("plugins", vec![location("a", "1")]));
+    let mut draft = open_draft(&state, "plugins");
+    let id = at(&draft, &[0]);
+    draft
+        .set_property(id, "location", Scalar::Text, "2")
+        .unwrap();
+    draft.reset(id, true).unwrap();
+    let narrow = draft.edit(Destination::Session).unwrap_err().to_string();
+    refused(&draft, Destination::Session, &narrow);
+}
+
+#[test]
+fn commits_list_the_bindings_of_other_layers_that_they_replace() {
+    let keys = |action: &str| {
+        keymap(vec![
+            binding(&["Ctrl a"], &["Copy"]),
+            binding(&["Ctrl b"], &[action]),
+        ])
+    };
+    let state = layers(keys("Quit"), keys("Detach"), keys("Quit"));
+    let target = "keybinds/normal/bind:[\"Ctrl b\"] @ 2 = [\"Detach\"]";
+    for destination in BOTH {
+        // Move one chord onto another.
+        let mut draft = open_draft(&state, "keybinds");
+        let id = at(&draft, &[0, 0]);
+        let moved = binding(&["Ctrl b"], &["Copy"]);
+        let change = draft.stage_replace(id, moved).unwrap();
+        draft.apply(change, true).unwrap();
+        assert_eq!(listed(&draft, destination.clone()), [target]);
+
+        let mut draft = open_draft(&state, "keybinds");
+        draft.remove(at(&draft, &[0, 1])).unwrap();
+        assert_eq!(listed(&draft, destination.clone()), [target]);
+
+        // Editing the actions of one binding replaces all of them.
+        let mut draft = open_draft(&state, "keybinds");
+        rename(&mut draft, &[0, 1, 0], "NoOp");
+        assert_eq!(listed(&draft, destination.clone()), [target]);
+    }
+    // The spelling of a chord and its group do not matter.
+    let grouped = keymap(vec![binding(&["ctrl b", "ctrl a"], &["Quit"])]);
+    let state = layers(keys("Quit"), grouped, keys("Quit"));
+    let mut draft = open_draft(&state, "keybinds");
+    draft.remove(at(&draft, &[0, 1])).unwrap();
+    if let Ok(Pending::Preview(preview)) = draft.commit(Destination::Session) {
+        let after = written(&state, &preview.request());
+        assert_eq!(preview.finish(&after).unwrap().replaces(), []);
+    }
+}
+
+#[test]
+fn saved_only_differences_are_listed_only_for_permanent_commits() {
+    let keys = |action: &str| keymap(vec![binding(&["Ctrl b"], &[action])]);
+    let state = layers(keys("Quit"), keys("Quit"), keys("Detach"));
+    let mut draft = open_draft(&state, "keybinds");
+    rename(&mut draft, &[0, 0, 0], "NoOp");
+    assert_eq!(listed(&draft, Destination::Session), [""; 0]);
+    assert_eq!(
+        listed(&draft, Destination::Permanent),
+        ["keybinds/normal/bind:[\"Ctrl b\"] @ saved = [\"Detach\"]"]
+    );
+}
+
+#[test]
+fn replacing_an_existing_entry_lists_every_differing_layer() {
+    type Entry = fn(&str, &str) -> Node;
+    let cases: [(&str, Entry); 5] = [
+        ("plugins", location),
+        ("overlay_tab_plugins", location),
+        ("load_plugins", location),
+        ("hooks", |name, value| {
+            node(name, vec![json!(value)], vec![])
+        }),
+        ("env", |name, value| node(name, vec![json!(value)], vec![])),
+    ];
+    for (root, entry) in cases {
+        let names = if root == "hooks" {
+            ["after_new_pane", "after_new_tab"]
+        } else {
+            ["a", "b"]
+        };
+        let of = |value: &str| section(root, vec![entry(names[0], "same"), entry(names[1], value)]);
+        let state = layers(of("one"), of("two"), of("three"));
+        for destination in BOTH {
+            if root == "env" && destination == Destination::Session {
+                continue;
+            }
+            let mut expected = vec![];
+            if destination == Destination::Permanent {
+                expected.push(format!("{root}/{} @ saved = {:?}", names[1], ["\"three\""]));
+            }
+            expected.push(format!("{root}/{} @ 2 = {:?}", names[1], ["\"two\""]));
+            for adding in [false, true] {
+                let mut draft = open_draft(&state, root);
+                if adding {
+                    add(&mut draft, &[], entry(names[1], "new"));
+                } else {
+                    rename(&mut draft, &[0], names[1]);
+                }
+                let check = |draft: &Draft, step: &str| {
+                    let mut found = listed(draft, destination.clone());
+                    // A whole ordered section also reports the changed order.
+                    found.retain(|line| {
+                        line.contains(names[1]) && !line.starts_with(&format!("{root} @"))
+                    });
+                    assert_eq!(
+                        found, expected,
+                        "{root} adding={adding} {destination:?} {step}"
+                    );
+                };
+                check(&draft, "once");
+                let copy = draft.clone();
+                check(&copy, "cloned");
+                let index = usize::from(adding);
+                let id = at(&draft, &[index]);
+                let fields = entry(names[1], "later");
+                draft
+                    .replace_fields(id, fields.arguments, fields.properties)
+                    .unwrap();
+                check(&draft, "edited");
+                let mut fresh = state.clone();
+                fresh.revision = "fresh".into();
+                let draft = draft.rebase(Rc::new(fresh)).unwrap();
+                check(&draft, "rebased");
+            }
+            // The same change made only to the fields of the same entry is approved as shown.
+            let mut draft = open_draft(&state, root);
+            let id = at(&draft, &[1]);
+            let fields = entry(names[1], "new");
+            draft
+                .replace_fields(id, fields.arguments, fields.properties)
+                .unwrap();
+            assert_eq!(listed(&draft, destination), [""; 0], "{root}");
+        }
+    }
+}
+
+#[test]
+fn commits_list_nothing_for_values_that_stay_or_were_shown() {
+    let plugins = |value: &str| section("plugins", vec![location("a", value)]);
+    let replace = |state: &ConfigurationSnapshot| {
+        let mut draft = open_draft(state, "plugins");
+        add(&mut draft, &[], location("a", "new"));
+        draft
+    };
+    for destination in BOTH {
+        // Equal layers.
+        let draft = replace(&layers(plugins("1"), plugins("1"), plugins("1")));
+        assert_eq!(listed(&draft, destination.clone()), [""; 0]);
+        // The other layers already hold the new value.
+        let draft = replace(&layers(plugins("1"), plugins("new"), plugins("new")));
+        assert_eq!(listed(&draft, destination.clone()), [""; 0]);
+        // The layers have no entry, and the editor showed one.
+        let none = || section("plugins", vec![]);
+        let draft = replace(&layers(plugins("1"), none(), none()));
+        let found = listed(&draft, destination.clone());
+        assert!(
+            found.contains(&"plugins/a @ 2 = []".to_owned()),
+            "{found:?}"
+        );
+        // A new entry that no layer has.
+        let mut draft = open_draft(&layers(none(), none(), none()), "plugins");
+        add(&mut draft, &[], location("a", "new"));
+        assert_eq!(listed(&draft, destination.clone()), [""; 0]);
+        // An unchanged draft still gives an edit to send.
+        let draft = open_draft(&layers(plugins("1"), plugins("2"), plugins("3")), "plugins");
+        let commit = committed(&draft, destination);
+        assert_eq!(commit.replaces(), []);
+        assert!(commit.into_edit().patches.is_empty());
+    }
+}
+
+fn flag(value: bool) -> Node {
+    node("flag", vec![json!(value)], vec![])
+}
+
+/// One boolean setting, with a value for client 1, client 2 and the file.
+fn setting_layers(first: bool, second: bool, saved: bool) -> ConfigurationSnapshot {
+    let mut state = layers(flag(first), flag(second), flag(saved));
+    state.sections.clear();
+    state.catalog = vec![ConfigurationSetting {
+        name: "flag".into(),
+        label: "flag".into(),
+        kind: "boolean".into(),
+        choices: vec!["Enabled".into(), "Disabled".into()],
+        minimum: None,
+        maximum: None,
+        help: String::new(),
+        timing: "Applies to this session".into(),
+    }];
+    state
+}
+
+fn preview(draft: &Draft, destination: Destination) -> Preview {
+    match draft.commit(destination).unwrap() {
+        Pending::Preview(preview) => preview,
+        Pending::Ready(commit) => panic!("{commit:?} needs a preview"),
+    }
+}
+
+#[test]
+fn setting_a_scalar_lists_nothing_and_removing_it_follows_the_layers() {
+    let state = setting_layers(true, false, false);
+    for destination in BOTH {
+        let mut draft = open_draft(&state, "flag");
+        draft.set_scalar("Disabled").unwrap();
+        assert_eq!(listed(&draft, destination.clone()), [""; 0]);
+        let mut draft = open_draft(&state, "flag");
+        draft.remove(at(&draft, &[])).unwrap();
+        let mut expected = vec!["flag @ 2 = [\"false\"]"];
+        if destination == Destination::Permanent {
+            expected.insert(0, "flag @ saved = [\"false\"]");
+        }
+        assert_eq!(listed(&draft, destination), expected);
+    }
+}
+
+#[test]
+fn resets_list_only_what_the_host_preview_changes() {
+    let reset = |state: &ConfigurationSnapshot| {
+        let draft = open_draft(state, "flag");
+        draft.reset_only(at(&draft, &[])).unwrap()
+    };
+    for destination in BOTH {
+        // An untouched default.
+        let state = setting_layers(true, true, true);
+        let pending = preview(&reset(&state), destination.clone());
+        assert_eq!(pending.request().reset, [["flag"]]);
+        assert!(pending.request().patches.is_empty());
+        assert_eq!(pending.finish(&state).unwrap().replaces(), []);
+
+        // A session override hides a saved value, which the reset keeps.
+        let state = setting_layers(false, false, true);
+        let after = setting_layers(true, true, true);
+        let pending = preview(&reset(&state), destination.clone());
+        assert_eq!(pending.finish(&after).unwrap().replaces(), []);
+
+        // Only client 2 had a value that nobody saw.
+        let state = setting_layers(false, true, true);
+        let after = setting_layers(false, false, true);
+        let pending = preview(&reset(&state), destination.clone());
+        let commit = pending.finish(&after).unwrap();
+        assert_eq!(commit.replaces().len(), 1);
+        assert_eq!(commit.replaces()[0].layer, Layer::Client("2".into()));
+
+        let mut other = after.clone();
+        other.revision = "another".into();
+        assert!(preview(&reset(&state), destination).finish(&other).is_err());
+    }
+    // The same override over a managed value, which a permanent reset removes.
+    let state = setting_layers(false, false, true);
+    let mut after = setting_layers(true, true, true);
+    after.saved.clear();
+    let commit = preview(&reset(&state), Destination::Permanent)
+        .finish(&after)
+        .unwrap();
+    assert_eq!(
+        commit.replaces(),
+        [Replacement {
+            layer: Layer::Saved,
+            path: vec!["flag".into()],
+            current: vec![flag(true)],
+            section: false,
+        }]
+    );
+}
+
+#[test]
+fn resetting_a_section_names_the_entries_it_changes() {
+    let plugins =
+        |value: &str| section("plugins", vec![location("a", "same"), location("b", value)]);
+    let state = layers(plugins("1"), plugins("2"), plugins("1"));
+    let mut draft = open_draft(&state, "plugins");
+    // Other changes do not belong to a reset.
+    add(&mut draft, &[], location("c", "new"));
+    let draft = draft.reset_only(at(&draft, &[])).unwrap();
+    for destination in BOTH {
+        let pending = preview(&draft, destination);
+        assert!(pending.request().patches.is_empty());
+        let after = layers(plugins("1"), plugins("1"), plugins("1"));
+        let commit = pending.finish(&after).unwrap();
+        assert_eq!(commit.replaces().len(), 1);
+        assert_eq!(commit.replaces()[0].path, ["plugins", "b"]);
+        assert_eq!(commit.replaces()[0].current, [location("b", "2")]);
+    }
+}
+
+#[test]
+fn permanent_patches_follow_the_preview_when_another_file_wins() {
+    let plugins = |value: &str| section("plugins", vec![location("a", value)]);
+    let state = layers(plugins("1"), plugins("2"), plugins("3"));
+    let mut draft = open_draft(&state, "plugins");
+    add(&mut draft, &[], location("a", "new"));
+    // A later file keeps its own value, so the write changes neither the file nor client 2.
+    let after = layers(plugins("3"), plugins("2"), plugins("3"));
+    let commit = preview(&draft, Destination::Permanent)
+        .finish(&after)
+        .unwrap();
+    assert_eq!(commit.replaces(), []);
+    let commit = preview(&draft, Destination::Permanent)
+        .finish(&layers(plugins("3"), plugins("3"), plugins("3")))
+        .unwrap();
+    assert_eq!(commit.replaces().len(), 1);
+    assert_eq!(commit.replaces()[0].current, [location("a", "2")]);
+}
+
+#[test]
+fn fields_can_be_added_and_removed_while_shifted_ones_stay_guarded() {
+    let tab = |values: &[&str]| {
+        section(
+            "plugins",
+            vec![node(
+                "a",
+                values.iter().map(|value| json!(value)).collect(),
+                vec![],
+            )],
+        )
+    };
+    let mut state = layers(tab(&["x", "y"]), tab(&["x", "y"]), tab(&["x", "y"]));
+    let mut draft = open_draft(&state, "plugins");
+    let id = at(&draft, &[0]);
+    draft
+        .replace_fields(id, vec![json!("y")], BTreeMap::new())
+        .unwrap();
+    for destination in BOTH {
+        assert_eq!(listed(&draft, destination.clone()), [""; 0]);
+        assert!(draft.edit(destination).is_ok());
+    }
+    // Client 2 has another value at the argument that moves.
+    state.clients.insert("2".into(), vec![tab(&["x", "z"])]);
+    let mut draft = open_draft(&state, "plugins");
+    let id = at(&draft, &[0]);
+    draft
+        .replace_fields(id, vec![json!("y")], BTreeMap::new())
+        .unwrap();
+    assert!(draft.edit(Destination::Session).is_err());
+    assert_eq!(
+        listed(&draft, Destination::Session),
+        ["plugins/a @ 2 = [\"\\\"x\\\"+\\\"z\\\"\"]"]
+    );
+    let keys = snapshot(keymap(vec![binding(&["Ctrl a"], &["Quit"])]));
+    let mut draft = open_draft(&keys, "keybinds");
+    let id = at(&draft, &[0, 0]);
+    assert!(draft
+        .replace_fields(id, vec![json!("Ctrl b")], BTreeMap::new())
+        .is_err());
+}
+
+#[test]
+fn current_choices_stay_valid_when_the_catalog_drops_them() {
+    let mut state = snapshot(node("flag", vec![json!("old")], vec![]));
+    state.sections.clear();
+    state.catalog = setting_layers(true, true, true).catalog;
+    state.catalog[0].kind = "choice".into();
+    state.catalog[0].choices = vec!["new".into()];
+    let mut draft = open_draft(&state, "flag");
+    draft.set_scalar("old").unwrap();
+    assert!(draft.set_scalar("other").is_err());
+    draft.set_scalar("new").unwrap();
+    assert!(draft.set_scalar("old").is_err());
+}
+
+#[test]
+fn rebased_settings_keep_the_edit_from_before_the_reload() {
+    let state = setting_layers(false, false, true);
+    let mut fresh = setting_layers(true, true, true);
+    fresh.revision = "fresh".into();
+    let mut draft = open_draft(&state, "flag");
+    draft.set_scalar("Disabled").unwrap();
+    let draft = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    let draft = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    let edit = committed(&draft, Destination::Session).into_edit();
+    assert_eq!(edit.revision, "fresh");
+    assert!(edit.patches.is_empty());
+    let edit = committed(&draft, Destination::Permanent).into_edit();
+    assert_eq!(edit.patches, [patch(&["flag"], flag(false))]);
+
+    // A removal and a reset look at the fresh layers.
+    let state = setting_layers(true, true, true);
+    fresh.clients.insert("2".into(), vec![flag(false)]);
+    let mut draft = open_draft(&state, "flag");
+    draft.remove(at(&draft, &[])).unwrap();
+    let draft = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    assert_eq!(
+        listed(&draft, Destination::Session),
+        ["flag @ 2 = [\"false\"]"]
+    );
+    let draft = open_draft(&state, "flag");
+    let draft = draft.reset_only(at(&draft, &[])).unwrap();
+    let draft = draft.rebase(Rc::new(fresh)).unwrap();
+    let request = preview(&draft, Destination::Session).request();
+    assert_eq!(
+        (request.revision.as_str(), request.reset),
+        ("fresh", vec![vec!["flag".to_owned()]])
+    );
+}
+
+fn tabs(entries: &[(&str, &str)]) -> Node {
+    section(
+        "overlay_tab_plugins",
+        entries
+            .iter()
+            .map(|(name, value)| location(name, value))
+            .collect(),
+    )
+}
+
+fn refreshed(node: Node) -> ConfigurationSnapshot {
+    let mut state = layers(node.clone(), node.clone(), node);
+    state.revision = "fresh".into();
+    state
+}
+
+fn children(edit: &Edit) -> Vec<(String, Value)> {
+    assert_eq!(edit.patches.len(), 1, "{edit:?}");
+    let node = edit.patches[0].node.as_ref().unwrap();
+    let children = node.children.iter();
+    children
+        .map(|child| (child.name.clone(), child.properties["location"].clone()))
+        .collect()
+}
+
+#[test]
+fn rebased_entries_keep_their_place_and_list_newer_values() {
+    let old = [("a", "1"), ("b", "1")];
+    let state = refreshed(tabs(&old));
+    let mut draft = open_draft(&state, "overlay_tab_plugins");
+    let id = at(&draft, &[0]);
+    draft
+        .set_property(id, "location", Scalar::Text, "mine")
+        .unwrap();
+    for destination in BOTH {
+        // Another client appended an entry.
+        let fresh = refreshed(tabs(&[("a", "1"), ("b", "1"), ("c", "1")]));
+        let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
+        // A second reload applies the same changes again.
+        let rebased = rebased.rebase(Rc::new(fresh)).unwrap();
+        let commit = committed(&rebased, destination.clone());
+        assert_eq!(commit.replaces(), []);
+        let edit = commit.into_edit();
+        assert_eq!(edit.revision, "fresh");
+        if destination == Destination::Permanent {
+            let order = [("a", "mine"), ("b", "1"), ("c", "1")];
+            assert_eq!(
+                children(&edit),
+                order.map(|(name, value)| (name.to_owned(), json!(value)))
+            );
+        }
+        // Another client changed the same entry.
+        let fresh = refreshed(tabs(&[("a", "theirs"), ("b", "1")]));
+        let rebased = draft.rebase(Rc::new(fresh)).unwrap();
+        let found = listed(&rebased, destination);
+        assert!(
+            found.contains(&"overlay_tab_plugins/a @ 1 = [\"\\\"theirs\\\"\"]".to_owned()),
+            "{found:?}"
+        );
+    }
+}
+
+#[test]
+fn rebased_orders_list_what_they_drop_and_lost_targets_fail() {
+    let state = refreshed(tabs(&[("a", "1"), ("b", "1")]));
+    let mut draft = open_draft(&state, "overlay_tab_plugins");
+    draft
+        .move_child(at(&draft, &[]), at(&draft, &[1]), 0)
+        .unwrap();
+    let fresh = Rc::new(refreshed(tabs(&[("a", "1"), ("b", "1"), ("c", "1")])));
+    let rebased = draft.rebase(fresh).unwrap();
+    for destination in BOTH {
+        let found = listed(&rebased, destination);
+        assert!(
+            found.contains(&"overlay_tab_plugins/c @ 1 = [\"\\\"1\\\"\"]".to_owned()),
+            "{found:?}"
+        );
+    }
+
+    // Another client removed the edited entry, so the draft puts it back.
+    let plugins = |names: &[&str]| {
+        section(
+            "plugins",
+            names.iter().map(|name| location(name, "1")).collect(),
+        )
+    };
+    let state = refreshed(plugins(&["a", "b"]));
+    let mut draft = open_draft(&state, "plugins");
+    let id = at(&draft, &[0]);
+    draft
+        .set_property(id, "location", Scalar::Text, "mine")
+        .unwrap();
+    let fresh = Rc::new(refreshed(plugins(&["b"])));
+    let rebased = draft.rebase(fresh.clone()).unwrap();
+    for destination in BOTH {
+        let found = listed(&rebased, destination);
+        assert!(
+            found.contains(&"plugins/a @ 1 = []".to_owned()),
+            "{found:?}"
+        );
+    }
+    let mut draft = open_draft(&state, "plugins");
+    draft.remove(at(&draft, &[0])).unwrap();
+    let rebased = draft.rebase(fresh.clone()).unwrap();
+    assert_eq!(rebased.edit(Destination::Session).unwrap(), None);
+    let mut draft = open_draft(&state, "plugins");
+    draft.reset(at(&draft, &[0]), true).unwrap();
+    let error = draft.rebase(fresh).unwrap_err().to_string();
+    assert!(error.contains("no longer exists"), "{error}");
+}
+
+#[test]
+fn rebased_bindings_leave_the_other_chords_of_a_fresh_group_alone() {
+    let state = refreshed(keymap(vec![binding(&["Ctrl a"], &["Quit"])]));
+    let group = || binding(&["Ctrl a", "Ctrl b"], &["Quit"]);
+    let fresh = Rc::new(refreshed(keymap(vec![group()])));
+    let mut draft = open_draft(&state, "keybinds");
+    rename(&mut draft, &[0, 0, 0], "NoOp");
+    let rebased = draft.rebase(fresh.clone()).unwrap();
+    let mode = rebased.root().unwrap().children()[0].node();
+    assert_eq!(mode.children[0], binding(&["Ctrl b"], &["Quit"]));
+    assert_eq!(mode.children[1].children, [leaf("NoOp")]);
+    for destination in BOTH {
+        let edit = committed(&rebased, destination).into_edit();
+        assert_eq!(edit.patches.len(), 1, "{edit:?}");
+        assert_eq!(
+            edit.patches[0].node.as_ref().unwrap().children,
+            [leaf("NoOp")]
+        );
+    }
+    let mut draft = open_draft(&state, "keybinds");
+    draft.remove(at(&draft, &[0, 0])).unwrap();
+    let rebased = draft.rebase(fresh).unwrap();
+    let mode = rebased.root().unwrap().children()[0].node();
+    assert_eq!(mode.children, [binding(&["Ctrl b"], &["Quit"])]);
 }
