@@ -86,3 +86,31 @@
     (test-wait-for "agent pane takes focus" (lambda () (other-terminal-focused? first-terminal)))
     (s-text "focused") (s-key "Enter")
     (test-wait-for-text "AGENT_INPUT=focused")))
+
+;; The wizard checks the parent folder before the host creates the project in it. This `stat`
+;; reports the folder that was checked and then, once, puts another one in its place.
+(test "first-run creates nothing in a parent folder that was replaced after its check"
+  (hash "grants" '("RunCommands")) (lambda ()
+    (define home (s-fixture (hash "parent/marker" "")
+        (hash "stat" "/usr/bin/stat \"$@\" || exit 1\nhere=$(pwd -P)\ncase \"$here\" in */parent) [ -e \"$here.checked\" ] || { mv \"$here\" \"$here.checked\" && mkdir \"$here\"; } ;; esac")))
+    (s-start (hash "columns" 160 "rows" 40))
+    (test-wait-for-text "yinz-test>")
+    (s-load "yinz:configuration" (hash "configuration" (hash "is_setup_wizard" "true")))
+    (test-wait-for-text "How would you like to interact with Yinz?")
+    (s-key "Enter")
+    (test-wait-for-text "Choose your first project")
+    (s-key "Shift Tab") (s-key "Enter") (s-key "Down") (s-key "Enter")
+    (test-wait-for-text "Parent directory")
+    (s-key "Enter") (s-key "Ctrl u") (s-text "~/parent")
+    (s-key "Tab") (s-text "new")
+    (s-key "Tab") (s-key "Tab") (s-key "Enter")
+    (test-wait-for-text "the parent folder was replaced after it was checked; nothing was created")
+    (assert (string-contains? (s-screen) "Choose your first project"))
+    ;; A folder or a registered project left behind would refuse the same request now.
+    (s-key "Enter")
+    (test-wait-for-text "Start working")
+    (s-key "Esc")
+    (test-wait-for "wizard closes" (lambda ()
+        (not (t-any (lambda (pane) (equal? (t-get pane "plugin_url" #f) "yinz:configuration")) (s-panes)))))
+    (s-text "echo \"CHECKED=$(ls -A parent.checked) REPLACEMENT=$(ls -A parent).\"") (s-key "Enter")
+    (test-wait-for-text "CHECKED=marker REPLACEMENT=new.")))

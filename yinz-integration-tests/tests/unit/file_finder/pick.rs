@@ -487,8 +487,7 @@ fn first_run_wizard_renders_at_its_centered_size_before_any_terminal_resize() {
         .with_layout(yinz_types::data::LayoutInfo::Stringified(
             "layout { pane; floating_panes { pane { plugin location=\"yinz:configuration\" { is_setup_wizard \"true\"; }; }; }; }".into()
         ))
-        .start();
-    yinz.expect_pty_spawn().output(PROMPT);
+        .start_with_plugin_server(SHELL);
     // The 32-row pane has a 30-row content area. Help belongs on its last row,
     // not the last row of the smaller rectangle used to allocate the pane.
     let top = (size.rows - 32) / 2;

@@ -22,9 +22,12 @@ keybinds {
 }
 "#,
         )
-        .start();
-    let terminal = yinz.expect_pty_spawn();
-    terminal.output(PROMPT);
+        // The shell reports the size its pane gets.
+        .start_with_plugin_server(
+            r#"trap 'printf "SIZE %s\r\n" "$(stty size)"' WINCH
+printf '$ '
+while :; do read -r _ || sleep 0.1; done"#,
+        );
     yinz.wait_until("terminal ready", |grid| grid.contains("$ "));
     yinz.send_stdin(&keys::ctrl('b'));
     yinz.wait_until("Configuration floating pane shown", |grid_snapshot| {
@@ -39,12 +42,13 @@ keybinds {
         cols: 140,
         rows: 30,
     });
-    terminal.wait_for_size(
-        "terminal pane resized to the larger display",
-        |cols, _rows| cols > 120,
-    );
-    yinz.wait_until("display settled at the new size", |grid_snapshot| {
-        grid_snapshot.status_bar_appears()
+    yinz.wait_until("display and terminal settled at the new size", |grid| {
+        let resized = grid.lines().iter().any(|line| {
+            let size = line.split_once("SIZE ").map(|(_, size)| size.trim());
+            size.and_then(|size| size.split_once(' ')?.1.parse().ok())
+                .is_some_and(|columns: u16| columns > 120)
+        });
+        resized && grid.status_bar_appears()
     });
 
     yinz.send_stdin(&keys::ctrl('p'));

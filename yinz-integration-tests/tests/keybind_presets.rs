@@ -4,8 +4,7 @@ use insta::assert_snapshot;
 use std::{fs, path::Path};
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
-    claim_first_terminal_and_wait_for_prompt, keys, normalized, start_yinz, GridSnapshot,
-    TestSession, TERMINAL_SIZE,
+    keys, normalized, GridSnapshot, TestRunner, TestSession, TERMINAL_SIZE,
 };
 use yinz_types::data::InputMode;
 use yinz_types::input::{actions::Action, options::Options};
@@ -96,8 +95,23 @@ fn assert_status_bar_snapshot(name: &str, grid_snapshot: GridSnapshot) {
 /// stale default mode.
 #[test]
 fn switching_keybind_presets_updates_the_status_bar_without_a_new_tab() {
-    let mut yinz = start_yinz();
-    claim_first_terminal_and_wait_for_prompt(&yinz);
+    let mut yinz = TestRunner::new(TERMINAL_SIZE).start_with_plugin_server("printf '$ '; exec cat");
+    yinz.wait_until("the shell's prompt", |grid| grid.contains("$ "));
+    yinz.wait_for_app_load();
+    // Without names of their own, the tab and the pane take the name of the shell's process once
+    // it is found.
+    for name in [
+        CliAction::RenameTab {
+            name: "Tab #1".into(),
+            tab_id: None,
+        },
+        CliAction::RenamePane {
+            name: "Pane #1".into(),
+            pane_id: None,
+        },
+    ] {
+        assert_eq!(yinz.run_cli_action(name), 0);
+    }
 
     yinz.send_stdin(&keys::ctrl('o'));
     yinz.send_stdin(&keys::key('c'));

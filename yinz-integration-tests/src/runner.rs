@@ -104,6 +104,11 @@ impl TestRunner {
     pub fn start_with_plugin_server(self, script: &str) -> TestSession {
         let shell = test_env::init().join(test_env::unique_session_name());
         yinz_test_support::write_warm_script(&shell, script);
+        self.start_with_plugin_server_and_shell(&shell)
+    }
+
+    /// As `start_with_plugin_server`, with a shell that the test owns and can break.
+    pub fn start_with_plugin_server_and_shell(self, shell: &std::path::Path) -> TestSession {
         let binary = yinz_server::plugin_testing::binary().unwrap();
         let mut server = std::process::Command::new(binary);
         server
