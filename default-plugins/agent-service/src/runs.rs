@@ -77,6 +77,9 @@ pub struct Runs {
     held: BTreeMap<String, Held>,
     bindings: BTreeMap<u32, Binding>,
     last_runs: BTreeMap<u32, LastRun>,
+    /// For each pane with a published run id, or a clear, that no view has shown yet: the id its
+    /// record last showed, then every id published since. A view can be older than any of these.
+    unseen: BTreeMap<u32, Vec<Option<String>>>,
 }
 
 /// The panes of one settled view, with the run each agent is on.
@@ -88,6 +91,8 @@ struct View<'a> {
     live: Vec<(u32, String)>,
     /// Panes whose run could not be determined because a read failed.
     unresolved: BTreeSet<u32>,
+    /// Panes whose record does not show the latest published id yet.
+    unseen: BTreeSet<u32>,
 }
 
 impl View<'_> {
@@ -99,34 +104,33 @@ impl View<'_> {
     fn names(&self, pane: u32, run: &str) -> bool {
         self.named.get(&pane).is_some_and(|id| id == run)
     }
+
+    /// The run id in a pane's record.
+    fn recorded(&self, pane: u32) -> Option<&str> {
+        let agent = self.panes.get(&pane)?.provider_agent.as_ref()?;
+        let id = agent.run_id.as_deref()?.trim();
+        (!id.is_empty()).then_some(id)
+    }
 }
 
 /// Work in progress while one view settles.
 struct Settling<'a> {
     view: View<'a>,
     now_ms: i64,
-    commands: Vec<PluginCommand>,
+    /// The run ids to give to panes, in order. `None` clears a pane's id.
+    published: Vec<(u32, Option<String>)>,
 }
 
 impl Settling<'_> {
     fn publish(&mut self, pane: u32, run: Option<&str>) {
-        self.commands.push(PluginCommand::SetPaneAgentRun {
-            pane_id: PaneId::Terminal(TerminalId::new(pane)),
-            run_id: run.map(str::to_owned),
-        });
+        self.published.push((pane, run.map(str::to_owned)));
     }
 
     /// Clear the run id this binding gave its pane, or one the record kept from an earlier
     /// server, but not the id of another run.
     fn unpublish(&mut self, pane: u32, binding: &Binding) {
-        let Some(info) = self.view.panes.get(&pane) else {
-            return;
-        };
-        let recorded = info
-            .provider_agent
-            .as_ref()
-            .and_then(|agent| agent.run_id.as_deref());
-        if recorded.map_or(binding.confirmed, |id| id.trim() == binding.run) {
+        let unseen = binding.confirmed && self.view.unseen.contains(&pane);
+        if unseen || self.view.recorded(pane) == Some(&binding.run) {
             self.publish(pane, None);
         }
     }
@@ -260,7 +264,7 @@ impl Runs {
         let mut settling = Settling {
             view: self.view(state, visible, &ended, backend, &mut errors),
             now_ms,
-            commands: Vec::new(),
+            published: Vec::new(),
         };
         let (mut settled, closing) = self.keep_held(&ended, &mut settling);
         // A waiting pane that takes one of these runs opens it again before this returns.
@@ -284,7 +288,51 @@ impl Runs {
             self.finish(pane, RunOutcome::Replaced, Pending::Edit, &mut settling);
             self.adopt(pane, &run, &mut settling);
         }
-        (settling.commands, combined(errors))
+        (self.send(settling), combined(errors))
+    }
+
+    /// Forget the published ids that this view shows or that can no longer reach their pane.
+    /// Returns the panes whose latest one is still to come.
+    fn observe_published(&mut self, view: &View) -> BTreeSet<u32> {
+        self.unseen.retain(|pane, ids| {
+            if !view.panes.contains_key(pane) {
+                return false;
+            }
+            let recorded = view.recorded(*pane);
+            match ids.iter().position(|id| id.as_deref() == recorded) {
+                Some(shown) => {
+                    ids.drain(..shown);
+                },
+                // A new record can still receive them.
+                None if recorded.is_none() => ids[0] = None,
+                // Another writer's id replaced them.
+                None => return false,
+            }
+            ids.len() > 1
+        });
+        self.unseen.keys().copied().collect()
+    }
+
+    fn send(&mut self, settling: Settling) -> Vec<PluginCommand> {
+        let Settling {
+            view, published, ..
+        } = settling;
+        published
+            .into_iter()
+            .map(|(pane, run_id)| {
+                let ids = self
+                    .unseen
+                    .entry(pane)
+                    .or_insert_with(|| vec![view.recorded(pane).map(str::to_owned)]);
+                if ids.last() != Some(&run_id) {
+                    ids.push(run_id.clone());
+                }
+                PluginCommand::SetPaneAgentRun {
+                    pane_id: PaneId::Terminal(TerminalId::new(pane)),
+                    run_id,
+                }
+            })
+            .collect()
     }
 
     /// Follow a session rename. Bases keep the old owner until a write is acknowledged.
@@ -314,7 +362,9 @@ impl Runs {
             named: BTreeMap::new(),
             live: Vec::new(),
             unresolved: BTreeSet::new(),
+            unseen: BTreeSet::new(),
         };
+        view.unseen = self.observe_published(&view);
         self.last_runs.retain(|id, _| view.panes.contains_key(id));
         for (&id, pane) in &view.panes {
             let needed = is_active(pane) || self.bindings.contains_key(&id);

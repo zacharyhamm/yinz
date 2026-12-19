@@ -159,17 +159,9 @@ impl<'a> Server<'a> {
 
     fn settle(&mut self, effects: &Effects) -> std::result::Result<Commands, String> {
         let (commands, result) = self.runs.settle(&self.state, effects, 99, self.db);
-        let commands = commands
-            .into_iter()
-            .map(|command| match command {
-                PluginCommand::SetPaneAgentRun {
-                    pane_id: PaneId::Terminal(pane),
-                    run_id,
-                } => (pane.get(), run_id),
-                other => panic!("unexpected command: {other:?}"),
-            })
-            .collect();
-        result.map(|()| commands).map_err(|err| err.to_string())
+        result
+            .map(|()| published(commands))
+            .map_err(|err| err.to_string())
     }
 
     fn update(&mut self, panes: Vec<PaneInfo>) -> Commands {
@@ -211,6 +203,20 @@ impl<'a> Server<'a> {
     fn write(&self, id: &str) -> std::result::Result<ApplyReport, WriteError> {
         self.db.apply(self.runs.pending_writes(id).unwrap())
     }
+}
+
+/// The run id each command gives to a pane.
+fn published(commands: Vec<PluginCommand>) -> Commands {
+    commands
+        .into_iter()
+        .map(|command| match command {
+            PluginCommand::SetPaneAgentRun {
+                pane_id: PaneId::Terminal(pane),
+                run_id,
+            } => (pane.get(), run_id),
+            other => panic!("unexpected command: {other:?}"),
+        })
+        .collect()
 }
 
 fn entry(revision: u64, text: &str) -> RunEntry {
@@ -1162,6 +1168,14 @@ fn foreign_runs() -> Db {
     db
 }
 
+/// A store in which X and Y are this server's, in panes 1 and 2.
+fn restorable_runs() -> Db {
+    let db = Db::new();
+    db.save(&stored_run("x", 1));
+    db.save(&stored_run("y", 2));
+    db
+}
+
 #[test]
 fn pane_that_changes_conversation_adopts_the_new_run_in_the_same_settle() {
     for new in [None, Some(5), Some(8)] {
@@ -1240,41 +1254,95 @@ fn clearing_a_run_id_spares_the_id_of_another_run() {
     assert_eq!(server.update(vec![other, agent(8, "x")]), [set(8, X)]);
 }
 
+/// What can happen to pane 7 before its record shows the run id that was just published to it.
+#[test]
+fn run_id_published_just_before_its_binding_ends_is_cleared() {
+    let cleared = || vec![(7, None)];
+    for stale in [None, Some("claude:z")] {
+        let on = |session: &str, run: Option<&str>| {
+            record(7, json!({"session_id": session, "run_id": run}))
+        };
+        let exited = |session: &str, run: Option<&str>| {
+            let fields = json!({"session_id": session, "run_id": run, "state": "Exited"});
+            record(7, fields)
+        };
+        let opened = |db| {
+            let (server, commands) = Server::started(db, vec![on("x", stale)]);
+            assert_eq!(commands, [set(7, X)]);
+            server
+        };
+        let db = foreign_runs();
+
+        // The agent exits. A view that shows the id later needs no second clear.
+        let mut server = opened(&db);
+        assert_eq!(server.update(vec![exited("x", stale)]), cleared());
+        for shown in [stale, Some(X), None] {
+            assert_eq!(server.update(vec![exited("x", shown)]), []);
+        }
+        assert!(server.runs.unseen.is_empty());
+
+        // The pane is rerun or its command ends.
+        for change in [PaneChange::Replaced, PaneChange::CommandReleased] {
+            let mut server = opened(&db);
+            let effects = Effects {
+                panes: vec![(TerminalId::new(7), change)],
+                ..Default::default()
+            };
+            assert_eq!(server.settle(&effects).unwrap(), cleared());
+        }
+
+        // The agent moves to another run and exits, while the record shows any earlier id.
+        for shown in [stale, Some(X), None] {
+            let mut server = opened(&db);
+            let moved = vec![on("y", stale)];
+            assert_eq!(server.update(moved), [(7, None), set(7, Y)]);
+            assert_eq!(server.update(vec![exited("y", shown)]), cleared());
+            assert_eq!(server.update(vec![exited("y", Some(Y))]), []);
+        }
+
+        // The record is replaced by one without an id, which can still receive this one.
+        let mut server = opened(&db);
+        assert_eq!(server.update(vec![shell(7)]), []);
+        assert_eq!(server.update(vec![exited("new", None)]), cleared());
+
+        // The pane vanishes, and its record with it. Nothing is left to clear in a new pane.
+        let mut server = opened(&db);
+        assert_eq!(server.update(vec![shell(8)]), []);
+        assert_eq!(
+            server.outcome(X),
+            (RunOutcome::Closed, Some(Pending::Adopt))
+        );
+        assert!(server.runs.unseen.is_empty());
+        assert_eq!(server.update(vec![exited("x", stale)]), []);
+
+        // Once the id was shown, or another writer replaced it, a different id is not ours.
+        for shown in [Some(X), Some("claude:new")] {
+            let mut server = opened(&db);
+            assert_eq!(server.update(vec![on("x", shown)]), []);
+            assert_eq!(server.update(vec![exited("new", Some("claude:new"))]), []);
+            assert_eq!(server.bound(), []);
+        }
+    }
+}
+
 /// Where one pane is: which run its agent is on, and whether the pane is suppressed.
 type Place = (Option<&'static str>, bool);
 type Layout = [Place; 3];
+/// The run id in each pane's record.
+type Ids = BTreeMap<u32, String>;
 
-/// Settle one view and check the rule for who holds a run. `ids` are the run ids published to
-/// the panes so far.
-fn settle_by_the_rule(
-    runs: &mut Runs,
-    db: &Db,
-    layout: &Layout,
-    state: &State,
-    ids: &mut BTreeMap<u32, String>,
-) {
-    let settle = |runs: &mut Runs| {
-        let (commands, result) = runs.settle(state, &Effects::default(), 99, db);
-        result.unwrap();
-        commands
-    };
+/// A run id that another service put in the records. No pane's agent is on it.
+const OTHER: &str = "claude:z";
+
+/// Settle one view and check the rule for who holds a run. Returns the commands.
+fn settle_by_the_rule(runs: &mut Runs, db: &Db, layout: &Layout, state: &State) -> Commands {
     let is_on = |pane: u32, run: &str| layout[pane as usize - 1].0 == Some(run);
     let before = runs.bindings.clone();
-    for command in settle(runs) {
-        let PluginCommand::SetPaneAgentRun {
-            pane_id: PaneId::Terminal(pane),
-            run_id,
-        } = command
-        else {
-            panic!("unexpected command: {command:?}");
-        };
-        match run_id {
-            Some(run) => {
-                assert!(is_on(pane.get(), &run), "{run} published to {pane:?}");
-                ids.insert(pane.get(), run)
-            },
-            None => ids.remove(&pane.get()),
-        };
+    let commands = settle_view(runs, db, state);
+    for (pane, run) in &commands {
+        if let Some(run) = run {
+            assert!(is_on(*pane, run), "{run} published to {pane}");
+        }
     }
     for run in [X, Y] {
         let holder = |bindings: &BTreeMap<u32, Binding>| {
@@ -1295,19 +1363,63 @@ fn settle_by_the_rule(
         }
         if first.is_some() {
             assert_eq!(runs.held[run].run.outcome, RunOutcome::Active, "{run}");
-            assert_eq!(new.and_then(|pane| ids.get(&pane)).unwrap(), run);
         }
     }
-    for (pane, run) in ids.iter() {
-        assert_eq!(runs.bindings.get(pane).map(|bound| &bound.run), Some(run));
-    }
-    let after = (runs.bindings.clone(), runs.held.clone());
-    assert_eq!(settle(runs), [], "the same view again");
-    assert!(after == (runs.bindings.clone(), runs.held.clone()));
+    assert_settled(runs, db, state);
+    commands
 }
 
-/// Every placement of three panes on two runs, shown or suppressed, followed by every other one.
-fn every_change_of_view_follows_the_rule(db: &Db) {
+fn settle_view(runs: &mut Runs, db: &Db, state: &State) -> Commands {
+    let (commands, result) = runs.settle(state, &Effects::default(), 99, db);
+    result.unwrap();
+    published(commands)
+}
+
+/// The same view again changes nothing.
+fn assert_settled(runs: &mut Runs, db: &Db, state: &State) {
+    let before = (runs.bindings.clone(), runs.held.clone());
+    assert_eq!(settle_view(runs, db, state), [], "the same view again");
+    assert!(before == (runs.bindings.clone(), runs.held.clone()));
+}
+
+/// Put these run ids and this agent state in the records of a view.
+fn show(state: &mut State, ids: &Ids, agent_state: AgentState) {
+    let panes = state.view.panes.iter_mut().flatten();
+    for pane in panes.chain(&mut state.view.suppressed_panes) {
+        if let Some(agent) = &mut pane.provider_agent {
+            agent.run_id = ids.get(&pane.pane_id).cloned();
+            agent.state = agent_state;
+        }
+    }
+}
+
+/// Carry out commands as the host does: a pane without an agent has no record to change.
+fn apply(ids: &mut Ids, commands: &Commands, layout: &Layout) {
+    for (pane, run) in commands {
+        match run {
+            Some(run) if layout[*pane as usize - 1].0.is_some() => {
+                ids.insert(*pane, run.clone());
+            },
+            _ => {
+                ids.remove(pane);
+            },
+        }
+    }
+}
+
+/// Show every record as it is now. Only the pane that holds a run may have its id.
+fn catch_up(runs: &mut Runs, db: &Db, state: &mut State, ids: &Ids, agent_state: AgentState) {
+    show(state, ids, agent_state);
+    assert_settled(runs, db, state);
+    for (pane, id) in ids {
+        let run = runs.bindings.get(pane).map(|bound| &bound.run);
+        assert!(id == OTHER || run == Some(id), "{pane} kept {id}");
+    }
+}
+
+/// Every placement of three panes on two runs, shown or suppressed, followed by every other one,
+/// and then by the exit of every agent. With `lag`, each view is older than the last commands.
+fn every_change_of_view_follows_the_rule(db: &Db, lag: bool) {
     let places: [Place; 5] = [
         (None, false),
         (Some("x"), false),
@@ -1315,48 +1427,93 @@ fn every_change_of_view_follows_the_rule(db: &Db) {
         (Some("y"), false),
         (Some("y"), true),
     ];
-    let views: Vec<(Layout, State)> = (0..places.len().pow(3))
-        .map(|case| {
-            let layout = [0, 1, 2].map(|pane| places[case / places.len().pow(pane) % places.len()]);
-            let panes = (1..).zip(layout).map(|(id, (session, suppressed))| {
-                let pane = session.map_or_else(|| shell(id), |session| agent(id, session));
-                if suppressed {
-                    hidden(pane)
-                } else {
-                    pane
-                }
-            });
-            let mut server = Server::new(db, "h1", "main");
-            server.observe(panes.collect());
-            let run = |session| if session == "x" { X } else { Y };
-            (
-                layout.map(|(session, suppressed)| (session.map(run), suppressed)),
-                server.state,
-            )
-        })
-        .collect();
-    for (layout, state) in &views {
+    // Each late record costs more reads, and with fewer places this still covers both layers.
+    let places = if lag { &places[..4] } else { &places[..] };
+    let views = || -> Vec<(Layout, State)> {
+        (0..places.len().pow(3))
+            .map(|case| {
+                let layout =
+                    [0, 1, 2].map(|pane| places[case / places.len().pow(pane) % places.len()]);
+                let panes = (1..).zip(layout).map(|(id, (session, suppressed))| {
+                    let pane = session.map_or_else(|| shell(id), |session| agent(id, session));
+                    if suppressed {
+                        hidden(pane)
+                    } else {
+                        pane
+                    }
+                });
+                let mut server = Server::new(db, "h1", "main");
+                server.observe(panes.collect());
+                let run = |session| if session == "x" { X } else { Y };
+                (
+                    layout.map(|(session, suppressed)| (session.map(run), suppressed)),
+                    server.state,
+                )
+            })
+            .collect()
+    };
+    let mut seconds = views();
+    for (layout, state) in &mut views() {
         let mut first = Runs::default();
-        let mut ids = BTreeMap::new();
+        let mut first_ids = Ids::new();
+        if lag {
+            let agents = (1..).zip(*layout).filter(|(_, place)| place.0.is_some());
+            first_ids.extend(agents.map(|(pane, _)| (pane, OTHER.to_owned())));
+        }
+        show(state, &first_ids, AgentState::Busy);
         first.restore(state, db).unwrap();
-        settle_by_the_rule(&mut first, db, layout, state, &mut ids);
-        for (layout, state) in &views {
-            settle_by_the_rule(&mut first.clone(), db, layout, state, &mut ids.clone());
+        let first_commands = settle_by_the_rule(&mut first, db, layout, state);
+
+        for (layout, state) in &mut seconds {
+            let (mut runs, mut ids) = (first.clone(), first_ids.clone());
+            if !lag {
+                apply(&mut ids, &first_commands, layout);
+            }
+            // A record goes with its agent, and otherwise keeps its id in a new session.
+            ids.retain(|pane, _| layout[*pane as usize - 1].0.is_some());
+            show(state, &ids, AgentState::Busy);
+            let commands = settle_by_the_rule(&mut runs, db, layout, state);
+            if lag {
+                apply(&mut ids, &first_commands, layout);
+                let (mut runs, mut ids) = (runs.clone(), ids.clone());
+                show(state, &ids, AgentState::Exited);
+                let last_commands = settle_view(&mut runs, db, state);
+                apply(&mut ids, &commands, layout);
+                apply(&mut ids, &last_commands, layout);
+                catch_up(&mut runs, db, state, &ids, AgentState::Exited);
+                assert!(ids.values().all(|id| id == OTHER), "{ids:?}");
+
+                show(state, &ids, AgentState::Busy);
+            }
+            apply(&mut ids, &commands, layout);
+            catch_up(&mut runs, db, state, &ids, AgentState::Busy);
+            for (pane, bound) in &runs.bindings {
+                if layout[*pane as usize - 1].0 == Some(&bound.run) {
+                    assert_eq!(ids.get(pane), Some(&bound.run));
+                }
+            }
         }
     }
 }
 
 #[test]
 fn every_change_of_view_with_adopted_runs_follows_the_rule() {
-    every_change_of_view_follows_the_rule(&foreign_runs());
+    every_change_of_view_follows_the_rule(&foreign_runs(), false);
+}
+
+#[test]
+fn every_change_of_view_with_adopted_runs_and_late_records_follows_the_rule() {
+    every_change_of_view_follows_the_rule(&foreign_runs(), true);
 }
 
 #[test]
 fn every_change_of_view_with_restored_runs_follows_the_rule() {
-    let db = Db::new();
-    db.save(&stored_run("x", 1));
-    db.save(&stored_run("y", 2));
-    every_change_of_view_follows_the_rule(&db);
+    every_change_of_view_follows_the_rule(&restorable_runs(), false);
+}
+
+#[test]
+fn every_change_of_view_with_restored_runs_and_late_records_follows_the_rule() {
+    every_change_of_view_follows_the_rule(&restorable_runs(), true);
 }
 
 #[test]
