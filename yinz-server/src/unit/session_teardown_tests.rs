@@ -315,7 +315,7 @@ fn a_repeat_removal_leaves_newer_connections_alone() {
 }
 
 #[test]
-fn disconnect_retires_only_the_clients_cli_pipes() {
+fn disconnect_forgets_only_the_clients_cli_pipes() {
     let (screen_tx, _screen_rx) = channels::unbounded();
     let (plugin_tx, plugin_rx) = channels::unbounded();
     let session = Arc::new(RwLock::new(Some(session_with(
@@ -327,7 +327,7 @@ fn disconnect_retires_only_the_clients_cli_pipes() {
         let mut state = state.write().unwrap();
         let disconnected = state.new_client().unwrap();
         let other = state.new_client().unwrap();
-        state.associate_pipe_with_client("repl".into(), disconnected);
+        state.associate_pipe_with_client("owned".into(), disconnected);
         state.associate_pipe_with_client("other".into(), other);
         (disconnected, other)
     };
@@ -338,10 +338,7 @@ fn disconnect_retires_only_the_clients_cli_pipes() {
         .map(|(instruction, _)| instruction)
         .collect();
     assert!(
-        matches!(cleanup.as_slice(), [
-        PluginInstruction::CliPipesDisconnected(pipes),
-        PluginInstruction::RemoveClient(id),
-    ] if pipes == &["repl"] && *id == disconnected),
+        matches!(cleanup.as_slice(), [PluginInstruction::RemoveClient(id)] if *id == disconnected),
         "{cleanup:?}"
     );
     assert_eq!(
@@ -349,10 +346,10 @@ fn disconnect_retires_only_the_clients_cli_pipes() {
         HashMap::from([("other".into(), other)])
     );
     remove_client_and_flush_forwards(disconnected, &mut os, &state, &session).unwrap();
-    assert!(plugin_rx.try_iter().all(|(instruction, _)| !matches!(
-        instruction,
-        PluginInstruction::CliPipesDisconnected(_)
-    )));
+    assert_eq!(
+        state.read().unwrap().pipes,
+        HashMap::from([("other".into(), other)])
+    );
 }
 
 /// A client that leaves takes its passthrough, mode and configuration with it. A plugin unload

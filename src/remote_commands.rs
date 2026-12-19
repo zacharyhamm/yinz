@@ -51,11 +51,7 @@ fn route(command: Option<&Command>) -> Route {
             Sessions::ListAliases => Route::Local,
         },
         Some(
-            Command::Action(_)
-            | Command::Repl { .. }
-            | Command::Subscribe(_)
-            | Command::Events(_)
-            | Command::Data(_),
+            Command::Action(_) | Command::Subscribe(_) | Command::Events(_) | Command::Data(_),
         ) => Route::Session,
         Some(Command::Agent(command)) => match command {
             Agent::Claude { .. }

@@ -58,12 +58,9 @@ for grant in range(3, 80):
         render += 1
     if kind == "Tick" and render == 4 and not polled:
         polled = redraw = True
-    if kind == "Eval":
-        assert "eval" in caps
-        result = {"Eval": {"values": ["42"]}}
     if kind == "UnloadStatus":
         result = {"Status": {"finished": True}}
     if kind in ("Pipe", "Palette", "Web"):
         assert kind.lower() in caps
     send({"Finished": dict(exchange_id=grant, value={"Ok": result}, output="", diagnostics="",
-                           render_requested=redraw, loaded=kind not in ("Describe", "DescribeNames", "Eval"))})
+                           render_requested=redraw, loaded=kind not in ("Describe", "DescribeNames"))})

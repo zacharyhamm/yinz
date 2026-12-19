@@ -1201,11 +1201,6 @@ fn remote_cli_uses_forwarded_sessions_and_local_inputs() {
         "--file",
         fragment.to_str().unwrap(),
     ]);
-    let out = call(&["repl", "--eval", "(+ 20 22)"]);
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("42"),
-        "{out:?}"
-    );
     call(&["plugins", "list", "--running", "--json"]);
     call(&[
         "action",

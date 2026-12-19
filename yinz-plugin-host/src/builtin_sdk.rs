@@ -46,7 +46,6 @@ impl Runner for Sdk {
         Ok(RunnerSpec {
             path: prepared.path.clone(),
             label: "builtin-sdk".into(),
-            reserved_pipe: None,
             required: &[],
             recipe: Recipe::BuiltinSdk {
                 tag: self.tag,

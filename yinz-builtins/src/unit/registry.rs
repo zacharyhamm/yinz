@@ -28,12 +28,19 @@ fn registry_lookup_is_exact() {
                 assert_eq!(builtin.pane, pane);
                 Destination::Sdk
             },
-            "repl" => Destination::Repl,
             _ => Destination::Steel,
         };
         assert_eq!(builtin.destination, expected);
     }
-    for invalid in ["", "unknown", "Repl", "yinz:repl", "repl.scm", "../repl"] {
+    for invalid in [
+        "",
+        "unknown",
+        "Link",
+        "yinz:link",
+        "link.scm",
+        "../link",
+        "repl",
+    ] {
         assert_eq!(lookup(invalid), None, "{invalid:?}");
     }
 }

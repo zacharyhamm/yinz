@@ -13,9 +13,6 @@ pub mod options;
 #[path = "unit/options.rs"]
 mod options_tests;
 #[cfg(test)]
-#[path = "unit/repl.rs"]
-mod repl_tests;
-#[cfg(test)]
 #[path = "unit/session_checkpoint_tests.rs"]
 mod session_checkpoint_tests;
 pub mod session_picker;

@@ -164,7 +164,7 @@ fn evaluation_persists_and_captures_output() {
 }
 
 #[test]
-fn later_repl_mutations_are_visible_to_existing_closures() {
+fn later_mutations_are_visible_to_existing_closures() {
     let mut runtime = runtime();
     runtime
         .eval("(define counter 0) (define (read-counter) counter)")
@@ -314,24 +314,9 @@ fn model_conversion_uses_bounded_inbound_limits_without_command_encoding() {
 }
 
 #[test]
-fn repl_parser_recognizes_multiline_forms() {
-    assert!(!source_complete("(+ 1"));
-    assert!(!source_complete("'"));
-    assert!(source_complete("(+ 1 2)"));
-    assert!(source_complete(")"));
-    assert!(source_complete("; comment"));
-    assert!(!source_complete("\"unfinished string"));
-    assert!(source_complete("\"finished string\""));
-    assert!(!source_complete("#| outer #| nested |#"));
-    assert!(source_complete("#| outer #| nested |# |#"));
-    assert!(!source_complete("|unfinished identifier"));
-}
-
-#[test]
 fn source_nesting_is_bounded_before_recursive_parsing() {
     let mut runtime = runtime();
     for source in ["(".repeat(129), "'".repeat(129)] {
-        assert!(source_complete(&source));
         assert!(runtime
             .eval(&source)
             .unwrap_err()
@@ -344,7 +329,6 @@ fn source_nesting_is_bounded_before_recursive_parsing() {
 #[test]
 fn comment_chains_do_not_recurse_in_the_source_guard() {
     let comments = "; comment\n".repeat(30_000);
-    assert!(source_complete(&comments));
     assert_eq!(runtime().eval(&(comments + "42")).unwrap().values, ["42"]);
     assert!(validate_source(&format!("{}1", "'; comment\n".repeat(129))).is_err());
 }

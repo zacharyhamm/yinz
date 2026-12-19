@@ -106,14 +106,13 @@ yinz --remote build-box --session work action list-panes --json
 yinz --session work events --remote build-box
 yinz --remote build-box --session work agent list --json
 yinz --remote build-box --session work data catalog
-yinz --remote build-box --session work repl --eval '(+ 1 2)'
 yinz --remote build-box --session work run --cwd /srv/project -- make test
 yinz list-sessions --remote build-box --short
 yinz kill-session --remote build-box work
 ```
 
 Actions, pane run/edit/plugin/pipe commands, agent control and archives, data,
-REPL, render subscriptions, event streams, and read-only watchers use the remote
+render subscriptions, event streams, and read-only watchers use the remote
 session. Plugin lifecycle commands and logs, pane adoption, session listing,
 and session kill/delete commands also support `--remote`. All-session lifecycle
 commands apply to the selected SSH host and ask for confirmation on the local

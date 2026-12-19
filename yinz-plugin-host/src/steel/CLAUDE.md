@@ -4,8 +4,8 @@ Steel plugins are Scheme modules executed by `yinz-steel`. The user guides are
 `docs/PLUGINS.md`, `docs/PLUGIN_SDK.md`, and `docs/PLUGIN_TESTING.md`.
 
 This directory builds the Steel `RunnerSpec` and owns Scheme source preparation,
-discovery, the reserved REPL pipe, authoring and provider inspection. The source loader resolves Steel through the session runner registry.
-Ordinary registry inputs use public v1 and have no Steel image or reserved pipe. See [plugin_process](../plugin_process/mod.rs) for
+discovery, authoring and provider inspection. The source loader resolves Steel through the session runner registry.
+Ordinary registry inputs use public v1 and have no Steel image. See [plugin_process](../plugin_process/mod.rs) for
 process lifetime, actor scopes and delivery and [the worker loop](../plugin_process/workers.rs)
 for named jobs. The engine and guest SDK
 live in `yinz-steel/src`; builtin source assets live in
@@ -29,7 +29,7 @@ prompting or updating the cache. Only an advertised describe confirms the
 effective pane. Skip unsupported broadcast pipes and diagnose directed ones.
 
 Scheme scanning, source guards, confinement, the prompt and grant cache,
-source-based worker discovery, native compatibility and REPL extensions are Steel-specific.
+source-based worker discovery and native compatibility are Steel-specific.
 Manifest workers use the prepared roster and share fixed grants with their parent.
 After pane confirmation, an advertised describe-names must confirm the full
 roster before launch. Require workers on the parent and every child Ready for
@@ -168,8 +168,8 @@ without changing the raw event contract. Reserved RPC and SDK pipes are consumed
 before the user's pipe callback.
 
 `render` can return text or a deferred text result. Plugin output and diagnostic
-logs use separate bounded ports. Drain both after execution, including errors,
-workers, and REPL evaluations. `yinz-log` must never become visible frame content.
+logs use separate bounded ports. Drain both after execution, including errors
+and workers. `yinz-log` must never become visible frame content.
 Every diagnostic line retains the plugin's source identity so CLI and host log
 queries isolate aliases and repository plugins correctly.
 

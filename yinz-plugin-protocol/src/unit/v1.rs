@@ -16,16 +16,16 @@ fn goldens<T: serde::de::DeserializeOwned + serde::Serialize + PartialEq + std::
 }
 #[test]
 fn v1_all_message_goldens() {
-    goldens::<HostMessage>(include_str!("v1/host.json"), 26);
+    goldens::<HostMessage>(include_str!("v1/host.json"), 25);
     let data = include_str!("v1/runner.json");
-    goldens::<RunnerMessage>(data, 23);
+    goldens::<RunnerMessage>(data, 22);
     let messages: Vec<RunnerMessage> = serde_json::from_str(data).unwrap();
     let hosts: Vec<HostMessage> = serde_json::from_str(include_str!("v1/host.json")).unwrap();
     let HostMessage::Initialize(parent) = &hosts[1] else {
         panic!()
     };
     // Check the nested successes against the commands in the opposite direction.
-    for (call, reply) in [(&messages[1], &hosts[23]), (&messages[3], &hosts[25])] {
+    for (call, reply) in [(&messages[1], &hosts[22]), (&messages[3], &hosts[24])] {
         let (RunnerMessage::HostCall(call), HostMessage::HostReply(reply)) = (call, reply) else {
             panic!("expected HostCall and HostReply")
         };
@@ -43,28 +43,31 @@ fn v1_all_message_goldens() {
     let HostMessage::Initialize(worker) = &hosts[2] else {
         panic!()
     };
-    let RunnerMessage::Finished(mut limit) = messages[12].clone() else {
+    let RunnerMessage::Finished(mut limit) = messages[11].clone() else {
+        panic!()
+    };
+    let HostMessage::Call(call) = &hosts[3] else {
         panic!()
     };
     let mut session = Session::negotiate(&Hello::new(false), Ready::steel(false)).unwrap();
     session.initialize(parent).unwrap();
-    session
+    // Only module evaluation reports the limit; a later call cannot.
+    let mut loading = session.clone();
+    loading
         .finish(&mut Finished::success(2, Value::Unit))
         .unwrap();
-    let HostMessage::Call(mut call) = hosts[3].clone() else {
-        panic!()
-    };
-    call.operation = serde_json::from_str(r#"{"Eval":{"source":"42"}}"#).unwrap();
-    session.call(&call).unwrap();
+    loading.call(call).unwrap();
     limit.exchange_id = 3;
+    assert!(loading.finish(&mut limit.clone()).is_err());
+    limit.exchange_id = 2;
     assert_eq!(limit.value.as_ref().unwrap_err(), EVAL_LIMIT);
     let mut bad = limit.clone();
     bad.value = Err("error".into());
     assert!(session.finish(&mut bad).is_err());
     session.finish(&mut limit).unwrap();
-    assert!(!session.failed());
+    assert!(session.failed());
     // Small examples use an exact-fit frame budget to require alternate ports.
-    for message in &messages[21..] {
+    for message in &messages[20..] {
         let RunnerMessage::Finished(mut f) = message.clone() else {
             panic!()
         };
@@ -106,14 +109,17 @@ fn v1_strict_shapes_and_session_transitions() {
         r#"{"Tick":null}"#,
         r#"{"Load":[{},true]}"#,
         r#"{"Update":{"event":null},"Update":{"event":1}}"#,
+        r#"{"Eval":{"source":"42"}}"#,
     ] {
         assert!(serde_json::from_str::<Operation>(text).is_err(), "{text}");
     }
     assert!(serde_json::from_str::<Value>(r#"{"Unit":null}"#).is_err());
     let mut r = Ready::steel(false);
-    r.capabilities.push("future".into());
+    assert!(!r.capabilities.iter().any(|name| name == "eval"));
+    // An unknown name is ignored, including one an older runner still advertises.
+    r.capabilities.extend(["future", "eval"].map(String::from));
     let mut s = Session::negotiate(&Hello::new(false), r).unwrap();
-    assert!(!s.ready().supports("future"));
+    assert!(!s.ready().supports("future") && !s.ready().supports("eval"));
     let messages: Vec<HostMessage> = serde_json::from_str(include_str!("v1/host.json")).unwrap();
     let HostMessage::Initialize(init) = &messages[1] else {
         panic!()

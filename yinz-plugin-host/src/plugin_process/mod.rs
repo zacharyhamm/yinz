@@ -115,9 +115,6 @@ use describe_observation::{Event as Report, Probe};
 #[cfg(test)]
 pub(crate) use tests::{describe_observation, preparation_observation, source_observation};
 
-#[cfg(test)]
-use crate::steel::repl::ReplPoll;
-
 pub struct PluginProcess {
     #[cfg(test)]
     pub(crate) probe: Probe,
@@ -133,10 +130,6 @@ pub struct PluginProcess {
     #[cfg(test)]
     cleanup_probe: Option<peer::CleanupProbe>,
     label: String,
-    reserved_pipe: Option<spec::ReservedPipe>,
-    pub(crate) repl_pipe: Option<String>,
-    #[cfg(test)]
-    pub(crate) next_repl_poll: Option<ReplPoll>,
     disposed: bool,
     render_owners: std::collections::HashSet<crate::ClientId>,
     first_render_started: Option<Instant>,
@@ -479,7 +472,6 @@ impl PluginProcess {
             path,
             label,
             required,
-            reserved_pipe,
             recipe,
         } = spec;
         #[cfg(test)]
@@ -655,10 +647,6 @@ impl PluginProcess {
             #[cfg(test)]
             cleanup_probe: None,
             label: label.clone(),
-            reserved_pipe,
-            repl_pipe: None,
-            #[cfg(test)]
-            next_repl_poll: None,
             disposed: false,
             render_owners: Default::default(),
             first_render_started: Some(started),
@@ -1004,21 +992,8 @@ impl PluginProcess {
     }
 
     pub fn pipe(&mut self, message: &PipeMessage) -> Result<bool> {
-        self.deliver_pipe(message, None)
-    }
-
-    pub(crate) fn deliver_pipe(
-        &mut self,
-        message: &PipeMessage,
-        access: Option<&crate::pipes::ReplDelivery>,
-    ) -> Result<bool> {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Pipe");
-        if let Some(hook) = self.reserved_pipe
-            && let Some(changed) = hook(self, message, access)?
-        {
-            return Ok(changed);
-        }
         self.env().require_capability("pipe")?;
         let message = serde_json::to_value(message).context("encoding Steel pipe message")?;
         self.call_for_redraw(|runtime| runtime.pipe(message))

@@ -114,7 +114,6 @@ enum Expected {
     Unit,
     Frame,
     Status,
-    Eval,
     Pane,
     Names,
 }
@@ -235,7 +234,6 @@ impl Session {
             Pipe(_) => Some("pipe"),
             Palette(_) => Some("palette"),
             Web(_) => Some("web"),
-            Eval(_) => Some("eval"),
             Message(_) | Event(_) => Some("workers"),
             _ => None,
         };
@@ -267,10 +265,6 @@ impl Session {
             call.group == Group::Start || self.completed,
             "missing group start"
         );
-        ensure!(
-            call.group != Group::ResetDisplay || matches!(op, Tick) && call.entry == Entry::Restore,
-            "invalid display reset"
-        );
         match call.entry {
             Entry::Restore => ensure!(
                 matches!(op, Tick)
@@ -282,7 +276,6 @@ impl Session {
         let expected = match op {
             Render(_) => Expected::Frame,
             UnloadStatus => Expected::Status,
-            Eval(_) => Expected::Eval,
             Describe(_) => Expected::Pane,
             DescribeNames => Expected::Names,
             _ => Expected::Unit,
@@ -367,7 +360,6 @@ impl Session {
                     Value::Unit => Expected::Unit,
                     Value::Frame(_) | Value::Unchanged => Expected::Frame,
                     Value::Status(_) => Expected::Status,
-                    Value::Eval(_) => Expected::Eval,
                     Value::Pane(_) => Expected::Pane,
                     Value::Names(_) => Expected::Names,
                 };
@@ -382,8 +374,7 @@ impl Session {
                     None => {},
                     Some(ErrorDetail::Entry) if p.acting => {},
                     Some(ErrorDetail::EvalLimit)
-                        if matches!(p.expected, Expected::Init | Expected::Eval)
-                            && message == EVAL_LIMIT => {},
+                        if p.expected == Expected::Init && message == EVAL_LIMIT => {},
                     Some(ErrorDetail::Setup(_)) if p.expected == Expected::Init => {},
                     Some(ErrorDetail::InitErrorLimit(_)) if f.worker_init.is_some() => {},
                     _ => bail!("invalid error detail"),
@@ -392,7 +383,7 @@ impl Session {
         }
         if matches!(
             p.expected,
-            Expected::Init | Expected::Bind | Expected::Pane | Expected::Names | Expected::Eval
+            Expected::Init | Expected::Bind | Expected::Pane | Expected::Names
         ) {
             ensure!(
                 !f.render_requested && !f.loaded,

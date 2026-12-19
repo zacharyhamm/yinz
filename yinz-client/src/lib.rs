@@ -8,7 +8,6 @@ compile_error!("Yinz does not support Windows");
 
 pub mod cli_client;
 mod client_loop;
-pub mod repl;
 pub mod session_target;
 pub mod update;
 pub use client_loop::ClientOutcome;

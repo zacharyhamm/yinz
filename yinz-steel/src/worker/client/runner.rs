@@ -388,12 +388,12 @@ impl<'a> Group<'a> {
         ensure!(
             !matches!(
                 operation,
-                v::Operation::Describe(_) | v::Operation::DescribeNames | v::Operation::Eval(_)
+                v::Operation::Describe(_) | v::Operation::DescribeNames
             ),
             "expected a lifecycle operation"
         );
         if !runtime.ordinary {
-            let result = runtime.scoped_request(operation.into(), false, entry)?;
+            let result = runtime.scoped_request(operation.into(), entry)?;
             return Ok(if render {
                 result
                     .ordinary()

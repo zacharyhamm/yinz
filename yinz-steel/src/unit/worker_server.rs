@@ -973,7 +973,7 @@ fn finished_fallback_failures_exit_worker_loop() {
 
 #[test]
 fn invalid_continuations_and_failed_drains() {
-    for payload in [r#"{"Next":"Unload"}"#, r#"{"Poll":"Tick"}"#] {
+    for payload in [r#"{"Next":"Unload"}"#, r#"{"HostReply":{"Ok":null}}"#] {
         let fixture = Fixture::new([output(Phase::Ready, READY), call(payload)]);
         assert_eq!(fixture.run().to_string(), "unexpected Steel host reply");
     }
@@ -981,7 +981,7 @@ fn invalid_continuations_and_failed_drains() {
         output(Phase::Ready, READY),
         eval("42"),
         eval_result("42"),
-        call(r#"{"Poll":{"Invoke":["other",[]]}}"#),
+        call(r#"{"HostReply":{"Ok":null}}"#),
     ]);
     assert_eq!(fixture.run().to_string(), "unexpected Steel host reply");
 
@@ -1529,7 +1529,7 @@ fn actor_call_entry_callback_reservation() {
 fn actor_call_outer_read() {
     for (tag, req) in [
         (1, r#"{"Next":"Tick"}"#),
-        (3, r#"{"Poll":"Tick"}"#),
+        (3, r#"{"Next":"Tick"}"#),
         (1, r#"{"Call":"UnloadStatus"}"#),
         (1, r#"{"Call":{"DescribePaneV1":{"configuration":{}}}}"#),
         (1, r#"{"Call":"DescribeNames"}"#),
@@ -1794,7 +1794,7 @@ fn v1_guest_scope_original_cost_and_normalization() {
     }
 }
 
-// A completed initialization, then one acting Eval, a finite catch and a queued
+// A completed initialization, then one acting Update, a finite catch and a queued
 // later turn. Only the outer loop advances the input cursor.
 struct CallbackIo {
     wire: Mutex<Wire>,
@@ -1802,6 +1802,7 @@ struct CallbackIo {
     output: Mutex<Vec<u8>>,
     events: Mutex<Vec<&'static str>>,
     reserve_fault: bool,
+    plugin: String,
 }
 impl Read for &CallbackIo {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1819,6 +1820,9 @@ impl Write for &CallbackIo {
 impl FrameIo for Arc<CallbackIo> {
     fn wire(&self) -> Option<&Mutex<Wire>> {
         Some(&self.wire)
+    }
+    fn setup(&self, runtime: &mut Runtime) {
+        runtime.eval(&self.plugin).unwrap();
     }
     fn input(&self) -> impl Read + '_ {
         self.as_ref()
@@ -1880,15 +1884,17 @@ fn shipping_callback_failure(native: bool, reserve_fault: bool) {
     } else {
         r#"(hash "FsRead" (hash))"#
     };
-    let source = format!(
-        r#"(with-handler (lambda (e) #f) (yinz-command {command}))
-        (with-handler (lambda (e) #f) (yinz-command "GetYinzVersion"))"#
+    let plugin = format!(
+        r#"(define (update event)
+        (with-handler (lambda (e) #f) (yinz-command {command}))
+        (with-handler (lambda (e) #f) (yinz-command "GetYinzVersion"))
+        #f)"#
     );
     let call = |id| {
         v::CODEC
             .encode_json(&json!({"Call":{
                 "exchange_id": id, "generation": 1, "actor":{"id":7,"generation":null},
-                "operation":{"Eval":{"source":source}}
+                "operation":{"Update":{"event":"InputReceived"}}
             }}))
             .unwrap()
     };
@@ -1919,6 +1925,7 @@ fn shipping_callback_failure(native: bool, reserve_fault: bool) {
         output: Mutex::default(),
         events: Mutex::default(),
         reserve_fault,
+        plugin,
     });
     let error = run(io.clone()).unwrap_err();
     assert_eq!(

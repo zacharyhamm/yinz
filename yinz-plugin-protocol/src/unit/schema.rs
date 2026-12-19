@@ -234,7 +234,7 @@ fn plugin_schema_inventory_and_message_goldens() {
         event(&json!({unit:null}), false);
     }
     let mut operations = BTreeSet::new();
-    for (host, source, count) in [(true, HOST, 26), (false, RUNNER, 23)] {
+    for (host, source, count) in [(true, HOST, 25), (false, RUNNER, 22)] {
         let samples = samples(source);
         assert_eq!(samples.len(), count);
         for (index, sample) in samples.iter().enumerate() {
@@ -255,7 +255,7 @@ fn plugin_schema_inventory_and_message_goldens() {
             }
         }
     }
-    assert_eq!(operations.len(), 17);
+    assert_eq!(operations.len(), 16);
     assert_eq!(operations, tags("Operation"));
 }
 
@@ -285,9 +285,9 @@ fn plugin_schema_host_omissions() {
             .extend(fields.as_object().unwrap().clone());
         normalize(raw, load);
     }
-    for (i, group) in [(5, "reset_display"), (12, "continue")] {
+    for i in [5, 12] {
         assert_eq!(host[i]["Call"]["entry"], "restore");
-        assert_eq!(host[i]["Call"]["group"], group);
+        assert_eq!(host[i]["Call"]["group"], "continue");
         for key in ["entry", "group"] {
             let mut single = host[i].clone();
             single["Call"].as_object_mut().unwrap().remove(key).unwrap();
@@ -338,7 +338,7 @@ fn plugin_schema_host_omissions() {
         "empty",
     );
     assert_eq!(host[1]["Initialize"]["entry"], "/a");
-    assert_eq!(runner[16]["Finished"]["busy"], false);
+    assert_eq!(runner[15]["Finished"]["busy"], false);
     assert!(runner[1]["HostCall"].get("actor").is_none());
     assert_eq!(runner[2].pointer("/HostCall/actor"), Some(&Value::Null));
     assert!(runner[3]["HostCall"]["actor"].is_object());
@@ -399,7 +399,7 @@ fn plugin_schema_host_omissions() {
     );
     for (base, path, direction) in [
         (&host[1], "/Initialize/runner", true),
-        (&host[23], "/HostReply/reply/Ok", true),
+        (&host[22], "/HostReply/reply/Ok", true),
     ] {
         message(
             &replace(base, path, json!({MARKER:"%%%"})),
@@ -460,7 +460,7 @@ fn plugin_schema_locations_and_results() {
         json!({"Unknown":null}),
     ] {
         message(
-            &replace(&host[23], "/HostReply/reply", bad),
+            &replace(&host[22], "/HostReply/reply", bad),
             true,
             false,
             "reply tag",
@@ -503,7 +503,7 @@ fn base64_cases(mut test: impl FnMut(&str, bool)) {
 #[test]
 fn plugin_schema_encoded_finished() {
     let runner = samples(RUNNER);
-    for index in [21, 22] {
+    for index in [20, 21] {
         let sample = &runner[index];
         message(sample, false, true, "encoded Finished");
         for (i, key) in [
@@ -517,7 +517,7 @@ fn plugin_schema_encoded_finished() {
         {
             let path = format!("/Finished/{key}");
             let port = sample.pointer(&path).unwrap();
-            if index == 21 && i != 2 {
+            if index == 20 && i != 2 {
                 assert!(port.is_string());
                 continue;
             }
@@ -1619,7 +1619,7 @@ fn documented_frames_match_goldens() {
         json!({"$yinz-bytes":"literal"})
     );
     let mut expected = [
-        &h[0], &r[0], &h[1], &r[4], &h[3], &r[1], &h[23], &r[4], &h[22], &r[4], &h[13], &r[5],
+        &h[0], &r[0], &h[1], &r[4], &h[3], &r[1], &h[22], &r[4], &h[21], &r[4], &h[13], &r[5],
     ]
     .map(Clone::clone);
     expected[1]["Ready"]["capabilities"] = json!(["render"]);
@@ -1636,7 +1636,7 @@ fn documented_frames_match_goldens() {
         body["exchange_id"] = json!(id);
     }
     for (index, tag) in [(4, "Call"), (5, "HostCall"), (10, "Call")] {
-        expected[index][tag]["actor"] = h[22]["Call"]["actor"].clone();
+        expected[index][tag]["actor"] = h[21]["Call"]["actor"].clone();
     }
     expected[6]["HostReply"]["next_id"] = json!(4);
     for index in [7, 9, 11] {

@@ -400,11 +400,11 @@ fn builtin_resolution_config() {
         scheme.initial_userspace_configuration.inner()["override"],
         "caller"
     );
+    assert_eq!(lookup("repl"), None);
     assert_eq!(
-        select("repl-alias").unwrap().location,
-        builtin_plugin("repl").location
+        select("repl-alias").unwrap_err().to_string(),
+        "unknown builtin repl"
     );
-    assert_eq!(lookup("repl").unwrap().destination, Destination::Repl);
     assert_eq!(lookup("tab-bar").unwrap().destination, Destination::Steel);
     let explicit = select("explicit").unwrap();
     assert_eq!(

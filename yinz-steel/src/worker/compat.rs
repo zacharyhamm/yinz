@@ -51,11 +51,6 @@ impl Operation {
             Web(request) => O::Web(v::Web { request }),
             Describe { configuration } => O::Describe(v::Configuration { configuration }),
             DescribeNames => O::DescribeNames,
-            Eval {
-                source,
-                path: None,
-                root: None,
-            } => O::Eval(v::Eval { source }),
             _ => bail!("operation unavailable in protocol 1"),
         })
     }
@@ -89,11 +84,6 @@ impl From<v::Operation> for Operation {
                 configuration: d.configuration,
             },
             DescribeNames => Self::DescribeNames,
-            Eval(e) => Self::Eval {
-                source: e.source,
-                path: None,
-                root: None,
-            },
         }
     }
 }
@@ -107,7 +97,6 @@ pub(super) fn call(
     let (group, op) = match request {
         Request::Call(o) => (v::Group::Start, o),
         Request::Next(o) => (v::Group::Continue, o),
-        Request::Poll(o) => (v::Group::ResetDisplay, o),
         _ => bail!("expected outer request"),
     };
     let (entry, actor) = match entry {
@@ -133,7 +122,6 @@ pub(super) fn request(call: v::Call) -> Result<(Option<Entry>, Request)> {
     let request = match call.group {
         v::Group::Start => Request::Call(op),
         v::Group::Continue => Request::Next(op),
-        v::Group::ResetDisplay => Request::Poll(op),
     };
     if let Some(e) = &entry {
         e.validate(&request)?
@@ -197,10 +185,8 @@ pub(super) fn terminal(
         },
         Arm::Ok(Output::Value(value)) if names => Ok(v::Value::Names(value)),
         Arm::Ok(Output::Value(value)) => Ok(v::Value::Pane(value)),
-        Arm::Ok(Output::Eval(eval)) => Ok(v::Value::Eval(v::Values {
-            values: eval.values,
-        })),
-        Arm::Ok(Output::Unit) => Ok(v::Value::Unit),
+        // Only module evaluation reaches this projection, and its values stay in the runner.
+        Arm::Ok(Output::Eval(_) | Output::Unit) => Ok(v::Value::Unit),
         _ => bail!("unexpected Steel result"),
     };
     Ok(f)
@@ -266,10 +252,6 @@ pub(super) fn finished(f: v::Finished, kind: ResultKind) -> Result<Finished> {
             })?,
             v::Value::Unchanged => Output::Lifecycle(state),
             v::Value::Pane(value) | v::Value::Names(value) => Output::Value(value),
-            v::Value::Eval(e) => Output::Eval(crate::EvalOutput {
-                values: e.values,
-                output: String::new(),
-            }),
         }),
     };
     Ok(Finished {

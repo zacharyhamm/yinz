@@ -537,7 +537,10 @@ impl Charges {
             layout.encoding == encoding && layout.compact_output == marked,
             "noncanonical native terminal"
         );
-        let mut terminal = compat::terminal(
+        if let Arm::Ok(Output::Eval(eval)) = &arm {
+            ensure!(eval.values.is_empty(), "unexpected module values");
+        }
+        let terminal = compat::terminal(
             state.current(),
             state.is_worker(),
             state.expects_names(),
@@ -545,11 +548,6 @@ impl Charges {
             text,
             logs,
         )?;
-        if state.evaluating_module()
-            && matches!(&terminal.value, Ok(v::Value::Eval(values)) if values.values.is_empty())
-        {
-            terminal.value = Ok(v::Value::Unit);
-        }
         ensure!(
             v::measure(&terminal)? > limits.ports.frame - 13,
             "redundant private result"

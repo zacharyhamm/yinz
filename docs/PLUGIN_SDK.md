@@ -236,7 +236,7 @@ pending work except an open picker. Save its selection for a fresh render.
 | `yinz-register-workers` | `Plugin::register_workers` |
 | `yinz-post-worker`, `yinz-post-plugin` | `Host::post_worker`, `Host::post_plugin` |
 | `yinz-wait-for-event` | No general wait helper. Subscribe and match in `update`. |
-| Steel `require`, REPL evaluation, Scheme test macros | No SDK equivalents. Use Rust modules and Cargo tests. |
+| Steel `require`, Scheme test macros | No SDK equivalents. Use Rust modules and Cargo tests. |
 
 ### Test without a session
 
@@ -538,14 +538,7 @@ Rendered text has a 16 MiB limit, including printed and returned text together.
 Formatted evaluation results have a separate aggregate 16 MiB limit.
 Outside rendering, printed output has a separate 16 MiB budget. The 4 MiB
 diagnostic budget includes the newline added by each `yinz-log`. Operations
-within one callback share these write budgets. The session REPL returns
-printed output to the CLI and starts a fresh display budget for polling,
-while diagnostics still share the original budget and go to the plugin log.
-The worker checks queued output separately. If escaping it would exceed
-the 96 MiB worker frame limit, the REPL omits that fragment even when the
-expression succeeds. The remaining reply must fit the 64 MiB IPC limit.
-For large results, use smaller expressions and check state before repeating
-any side effects.
+within one callback share these write budgets.
 
 All callbacks are optional. Use `(yinz-request-render)` after a state change that
 needs a new render. Outside `render`, output goes to the plugin log. `yinz-log`

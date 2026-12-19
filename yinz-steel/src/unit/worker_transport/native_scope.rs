@@ -754,7 +754,9 @@ fn run(input: &Inputs, case: Case, name: &str, stop_at_channels: Option<&mut usi
             let _root = initialize_with(
                 &mut runtime,
                 r#"(define (echo value) value)
-                (set! yinz-pane-declared? (lambda (cfg) (echo (hash-ref cfg "text"))))"#,
+                (set! yinz-pane-declared? (lambda (cfg) (echo (hash-ref cfg "text"))))
+                (define (update event)
+                  (display (utf8-length (yinz-command "large reply"))) #f)"#,
             );
             round_trip(&mut runtime, &scope);
             drop(runtime);

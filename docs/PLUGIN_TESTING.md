@@ -18,8 +18,8 @@ yinz plugins test quit-confirmation --kind integration
 yinz plugins test --file ./example.test.scm --filter "timer" --json
 ```
 
-Bare builtin tags take precedence over names in `user_plugin_dir`. Steel and
-REPL tags select the installed entry and its adjacent suites. For SDK tags,
+Bare builtin tags take precedence over names in `user_plugin_dir`. Steel
+tags select the installed entry and its adjacent suites. For SDK tags,
 `--kind integration` and `--kind all` select only the installed regular file
 `plugins/builtins/TAG.integration.test.scm`. A missing driver or symlink fails
 selection. The Scheme driver loads the Rust plugin through `yinz:TAG`. It needs

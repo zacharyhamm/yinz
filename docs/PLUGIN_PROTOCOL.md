@@ -26,7 +26,6 @@ grant. There are no unsolicited messages.
 | Render | `{"Frame":"text"}` or `"Unchanged"` |
 | UnloadStatus | `{"Status":{"finished":true}}` with a boolean completion flag |
 | Describe, DescribeNames | `{"Pane":true}` or `{"Pane":false}`, `{"Names":[]}` with actual names |
-| Eval (Steel extension) | Eval object with values |
 
 Workers share Tick and PermissionResult with parents and require `workers`.
 Parents advertise `render` for panes and optional `describe` and
@@ -38,7 +37,7 @@ scope and requires a null permission ID. Explicit null means detached.
 Keep diagnostic text separate
 from display `output`. Workers include `busy`, parents omit it.
 
-On Initialize (including private Bind), Describe, DescribeNames and Eval,
+On Initialize (including private Bind), Describe and DescribeNames,
 `loaded` and `render_requested` must both be false. The same holds for
 every guest `value.Err`, which also forbids `busy: true`. Other successes
 report actual load completion and redraw state independently of success.

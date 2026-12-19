@@ -1,6 +1,5 @@
 use super::*;
 use crate::plugin_map::{PluginMap, RunningPlugin};
-use crate::steel::repl;
 use crate::test_env::test_env;
 use serde_json::json;
 use std::collections::HashSet;
@@ -415,7 +414,6 @@ fn expected_builtin_pane(name: &str) -> PaneDeclaration {
         | "layout-palette"
         | "plugin-palette"
         | "configuration-palette"
-        | "repl"
         | "web" => PaneDeclaration::None,
         other => panic!("{other} has no expected pane declaration; add it to this table"),
     }
@@ -608,89 +606,66 @@ fn callback_context_preserves_and_restores_the_acting_client() {
     }
 }
 
-fn repl_env() -> PluginEnv {
-    let mut env = env();
-    env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(
-        &yinz_types::input::layout::RunPlugin {
-            location: RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("repl")),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    env
-}
-
-type ReplReplies = channels::Receiver<(
-    yinz_bus::ServerInstruction,
-    yinz_types::diagnostics::ErrorContext,
-)>;
-
-fn session_repl(data: Option<&Path>) -> (PluginProcess, ReplReplies) {
-    let mut env = repl_env();
-    let (sender, receiver) = channels::unbounded();
-    env.senders.to_server = Some(SenderWithContext::new(sender));
-    let plugin = if let Some(data) = data {
-        let selected =
-            crate::steel::preparation::script_source(&env.plugin_config, None, data).unwrap();
-        env.resolved_source_path = Some(selected.path.clone());
-        PluginProcess::new(&selected.source, &selected.path, env, Arc::default()).unwrap()
-    } else {
-        PluginProcess::new(
-            "",
-            &yinz_steel_builtins::asset_dir().join("repl.scm"),
-            env,
-            Arc::default(),
-        )
-        .unwrap()
-    };
-    (plugin, receiver)
-}
-
-fn repl_eval(receiver: &ReplReplies, plugin: &mut PluginProcess, source: &str) -> Value {
-    use yinz_bus::ServerInstruction;
-    plugin
-        .pipe(&PipeMessage::new(
-            PipeSource::Cli("repl-test".into()),
-            "__yinz_repl_eval",
-            &Some(source.into()),
-            &None,
-            true,
-        ))
-        .unwrap();
-    let (instruction, _) = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
-    let ServerInstruction::CliPipeOutput(pipe, output) = instruction else {
-        panic!("unexpected REPL response: {instruction:?}");
-    };
-    assert_eq!(pipe, "repl-test");
-    serde_json::from_str::<Value>(&output).unwrap()
-}
-
 #[test]
-fn session_repl_imports_from_retained_builtin_generation() {
+fn builtin_imports_come_from_the_retained_generation() {
     use std::fs;
     use yinz_runtime::builtin_generation::{builtin_path, pin_session_generation};
 
+    const TAG: &str = "strider";
     let data = tempfile::tempdir().unwrap();
     let data = data.path().canonicalize().unwrap();
     let plugins = data.join("plugins");
     let tree = plugins.join("builtins");
+    let entry = tree.join(format!("{TAG}.scm"));
     let install = |value| {
         fs::create_dir_all(&tree).unwrap();
-        fs::write(tree.join("repl.scm"), format!("(define initial {value})")).unwrap();
+        fs::write(
+            &entry,
+            format!(
+                r#"(yinz-declare-pane)
+                (require "./unseen.scm")
+                (define initial {value})
+                (define (render rows columns)
+                  (string-append (number->string (+ initial unseen)) "|" (yinz-plugin-location)
+                    "|" (yinz-plugin-resolve "./unseen.scm") "|"
+                    (with-handler (lambda (e) (error-object-message e))
+                      (yinz-plugin-resolve "./replacement.scm"))))"#
+            ),
+        )
+        .unwrap();
         fs::write(
             tree.join("unseen.scm"),
             format!("(provide unseen) (define unseen {value})"),
         )
         .unwrap();
     };
+    let start = |source: Option<&str>| {
+        let mut env = env();
+        env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(
+            &yinz_types::input::layout::RunPlugin {
+                location: RunPluginLocation::Yinz(PluginTag::new(TAG)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let selected =
+            crate::steel::preparation::script_source(&env.plugin_config, None, &data).unwrap();
+        env.resolved_source_path = Some(selected.path.clone());
+        let source = source.unwrap_or(&selected.source);
+        PluginProcess::new(source, &selected.path, env, Arc::default())
+    };
+    let frame = |plugin: &mut PluginProcess| -> Vec<String> {
+        String::from_utf8(plugin.render(3, 200).unwrap())
+            .unwrap()
+            .split('|')
+            .map(str::to_owned)
+            .collect()
+    };
+    let url = |path: &Path| url::Url::from_file_path(path).unwrap().to_string();
+    let replacement = r#"(require "./replacement.scm") (define value replacement)"#;
     install(20);
     let old = pin_session_generation(&data).unwrap();
-    let (mut running, running_replies) = session_repl(Some(&data));
-    assert!(
-        repl_eval(&running_replies, &mut running, "(define remembered 2)")
-            .get("error")
-            .is_none()
-    );
+    let mut running = start(None).unwrap();
     {
         let publisher = fs::File::open(&plugins).unwrap();
         publisher.try_lock().unwrap();
@@ -704,102 +679,47 @@ fn session_repl_imports_from_retained_builtin_generation() {
         .unwrap();
         fs::remove_dir_all(backup).unwrap();
     }
-    let import = r#"(require "./unseen.scm") (+ initial unseen remembered)"#;
-    let replacement = r#"(require "./replacement.scm") replacement"#;
-    let resolve_replacement = r#"(yinz-plugin-resolve "./replacement.scm")"#;
-    let identity =
-        |path: &Path| json!([format!("\"{}\"", url::Url::from_file_path(path).unwrap())]);
     // The resolver holds its own source identity. Check it against the same
     // generation as imports, including a target only the replacement has.
-    let check_retained = |replies: &ReplReplies, plugin: &mut PluginProcess, entry: &Path| {
+    let check_retained = |plugin: &mut PluginProcess, entry: &Path| {
+        let frame = frame(plugin);
         assert_eq!(
-            repl_eval(replies, plugin, "(yinz-plugin-location)")["values"],
-            identity(entry)
+            frame[..3],
+            [
+                "40".to_owned(),
+                url(entry),
+                url(&entry.with_file_name("unseen.scm"))
+            ]
         );
-        assert_eq!(
-            repl_eval(replies, plugin, r#"(yinz-plugin-resolve "./unseen.scm")"#)["values"],
-            identity(&entry.with_file_name("unseen.scm"))
+        assert!(
+            frame[3].contains("pinned plugin target is unavailable"),
+            "{frame:?}"
         );
-        assert!(repl_eval(replies, plugin, resolve_replacement)["error"]
-            .as_str()
-            .unwrap()
-            .contains("pinned plugin target is unavailable"));
     };
-    assert!(
-        repl_eval(&running_replies, &mut running, replacement)["error"]
-            .as_str()
-            .unwrap()
-            .contains("pinned module is unavailable")
-    );
-    assert_eq!(
-        repl_eval(&running_replies, &mut running, import)["values"],
-        json!(["42"])
-    );
-    check_retained(&running_replies, &mut running, &tree.join("repl.scm"));
-    let retained = builtin_path(&data, "repl").unwrap().canonicalize().unwrap();
-    assert_ne!(retained, tree.join("repl.scm"));
-    let (mut late, late_replies) = session_repl(Some(&data));
-    repl_eval(&late_replies, &mut late, "(define remembered 2)");
-    assert_eq!(
-        repl_eval(&late_replies, &mut late, import)["values"],
-        json!(["42"])
-    );
-    check_retained(&late_replies, &mut late, &retained);
-    assert!(repl_eval(&late_replies, &mut late, replacement)["error"].is_string());
+    check_retained(&mut running, &entry);
+    let retained = builtin_path(&data, TAG).unwrap().canonicalize().unwrap();
+    assert_ne!(retained, entry);
+    let mut late = start(None).unwrap();
+    check_retained(&mut late, &retained);
+    let error = format!("{:#}", start(Some(replacement)).err().unwrap());
+    assert!(error.contains("pinned module is unavailable"), "{error}");
     late.dispose_with_cleanup(true);
     running.dispose_with_cleanup(true);
     drop(old);
 
     let _new = pin_session_generation(&data).unwrap();
-    let (mut fresh, fresh_replies) = session_repl(Some(&data));
-    repl_eval(&fresh_replies, &mut fresh, "(define remembered 2)");
+    let mut fresh = start(None).unwrap();
     assert_eq!(
-        repl_eval(&fresh_replies, &mut fresh, import)["values"],
-        json!(["202"])
-    );
-    assert_eq!(
-        repl_eval(&fresh_replies, &mut fresh, resolve_replacement)["values"],
-        identity(&tree.join("replacement.scm"))
-    );
-    assert_eq!(
-        repl_eval(&fresh_replies, &mut fresh, replacement)["values"],
-        json!(["1"])
+        frame(&mut fresh),
+        [
+            "200".to_owned(),
+            url(&entry),
+            url(&tree.join("unseen.scm")),
+            url(&tree.join("replacement.scm"))
+        ]
     );
     fresh.dispose_with_cleanup(true);
-}
-
-#[test]
-fn session_repl_keeps_definitions_and_rejects_non_cli_evaluation() {
-    let (mut plugin, receiver) = session_repl(None);
-    let evaluate = |plugin: &mut PluginProcess, source: &str| repl_eval(&receiver, plugin, source);
-    assert!(evaluate(&mut plugin, "(define answer 40)")
-        .get("error")
-        .is_none());
-    assert_eq!(
-        evaluate(&mut plugin, "(+ answer 2)")["values"],
-        json!(["42"])
-    );
-    plugin
-        .pipe(&PipeMessage::new(
-            PipeSource::Plugin(yinz_types::internal_ids::PluginId::new(9)),
-            "__yinz_repl_eval",
-            &Some("(define forbidden 99)".into()),
-            &None,
-            true,
-        ))
-        .unwrap();
-    assert!(receiver.try_recv().is_err());
-    assert!(evaluate(&mut plugin, "forbidden")["error"].is_string());
-    assert_eq!(
-        evaluate(&mut plugin, "(+ answer 3)")["values"],
-        json!(["43"])
-    );
-    assert!(plugin
-        .env()
-        .input_pipes_to_unblock
-        .lock()
-        .unwrap()
-        .contains("repl-test"));
+    start(Some(replacement)).unwrap().dispose_with_cleanup(true);
 }
 
 #[test]
@@ -3927,123 +3847,6 @@ fn swept_retirement_preserves_survivor_redraw() {
     check_survivor_redraw(false);
 }
 
-#[test]
-fn repl_tick_reports_failure_and_preserves_output() {
-    use yinz_bus::ServerInstruction;
-    let mut env = env();
-    env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(
-        &yinz_types::input::layout::RunPlugin {
-            location: RunPluginLocation::Yinz(PluginTag::new("repl")),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let (sender, receiver) = channels::unbounded();
-    env.senders.to_server = Some(SenderWithContext::new(sender));
-    let mut plugin = PluginProcess::new(
-        "",
-        &yinz_steel_builtins::asset_dir().join("repl.scm"),
-        env,
-        Arc::default(),
-    )
-    .unwrap();
-    let message = |pipe: &str, source: &str| {
-        PipeMessage::new(
-            PipeSource::Cli(pipe.into()),
-            "__yinz_repl_eval",
-            &Some(source.into()),
-            &None,
-            true,
-        )
-    };
-    for suffix in ["(void)", r#"(error "eval failed")"#] {
-        let source = format!(
-            r#"(display "immediate")
-            (%async-enqueue %async-client #f (lambda () (display " queued") (error "tick failed")))
-            {suffix}"#
-        );
-        assert!(!plugin.pipe(&message("owner", &source)).unwrap());
-        let ServerInstruction::CliPipeOutput(pipe, output) = receiver.try_recv().unwrap().0 else {
-            panic!("missing REPL output")
-        };
-        assert_eq!(pipe, "owner");
-        let reply: Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(reply["output"], "immediate queued");
-        assert!(
-            reply["error"].as_str().unwrap().contains("tick failed"),
-            "{reply}"
-        );
-        assert!(plugin
-            .env()
-            .input_pipes_to_unblock
-            .lock()
-            .unwrap()
-            .remove("owner"));
-    }
-    assert!(plugin.pipe(&message("other", "1")).is_err());
-    assert!(!plugin.pipe(&message("owner", "(+ 40 2)")).unwrap());
-    let ServerInstruction::CliPipeOutput(pipe, output) = receiver.try_recv().unwrap().0 else {
-        panic!("missing recovery")
-    };
-    assert_eq!(pipe, "owner");
-    let reply: Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(reply["values"], json!(["42"]));
-    assert!(reply.get("error").is_none());
-    assert!(plugin
-        .env()
-        .input_pipes_to_unblock
-        .lock()
-        .unwrap()
-        .contains("owner"));
-    plugin.dispose_with_cleanup(true);
-}
-
-#[test]
-fn repl_reply_at_ipc_limit_and_one_over() {
-    use yinz_ipc::ipc::{ServerToClientMsg, MAX_IPC_FRAME_LEN};
-    for pipe in ["p", "a-longer-pipe-name"] {
-        // Find the exact transport boundary independently of the REPL encoder.
-        let mut low = MAX_IPC_FRAME_LEN - 128;
-        let mut high = MAX_IPC_FRAME_LEN;
-        while low + 1 < high {
-            let n = (low + high) / 2;
-            if ServerToClientMsg::cli_pipe_output(pipe.into(), "a".repeat(n)).is_ok() {
-                low = n;
-            } else {
-                high = n;
-            }
-        }
-        let mut reply = json!({"values":["42"],"output":"\0\n","error":"bad"});
-        let remaining = low - reply.to_string().len();
-        reply["output"] = Value::String(format!("\0\n{}", "x".repeat(remaining)));
-        let exact = repl::encode_reply(pipe, &reply).unwrap();
-        assert_eq!(exact.len(), low);
-        assert!(serde_json::from_str::<Value>(&exact).unwrap() == reply);
-        drop(exact);
-        let Value::String(text) = &mut reply["output"] else {
-            unreachable!()
-        };
-        text.push('x');
-        let overflow = repl::encode_reply(pipe, &reply).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&overflow).unwrap(),
-            json!({"values":[],"output":"","error":"REPL reply exceeds the 64 MiB IPC limit"})
-        );
-    }
-    for key in ["values", "error"] {
-        let text = "\0".repeat(MAX_IPC_FRAME_LEN / 6 + 1);
-        let mut reply = json!({"values":[],"output":""});
-        reply[key] = if key == "values" {
-            Value::Array(vec![Value::String(text)])
-        } else {
-            Value::String(text)
-        };
-        assert!(repl::encode_reply("pipe", &reply)
-            .unwrap()
-            .contains("REPL reply exceeds"));
-    }
-}
-
 /// Scoped to the canonical entry, including clones on the same executor.
 pub(crate) mod describe_observation {
     use super::*;
@@ -4339,13 +4142,12 @@ fn actor_call_host_entry_failure() {
         (set! yinz-async-enter (lambda (actor)
           (set! yinz-async-enter original)
           (display "early") (yinz-log "hook") (error "entry error"))) json-null)
+      (define (update event) (error "update body"))
       (define (render rows cols) (error "render body"))
       (arm)"#,
     );
     p.with_runtime(true, |c| {
-        let error = c
-            .evaluate("42", |_, _| panic!("entry failure polled"))
-            .unwrap_err();
+        let error = c.update(json!("InputReceived")).unwrap_err();
         assert!(error.to_string().contains("entry error"));
         assert_eq!(c.output, "early");
         assert_eq!(std::mem::take(&mut c.logs).finish(), "hook\n");
@@ -4378,8 +4180,10 @@ fn actor_call_host_entry_failure() {
     })
     .unwrap();
     p.with_runtime(true, |c| {
-        let (reply, _) = c.evaluate(r#"(error "eval body")"#, |g, e| g.acting(e).repl_poll())?;
-        assert!(reply["error"].as_str().unwrap().contains("eval body"));
+        let error = c.update(json!("InputReceived")).unwrap_err();
+        assert!(error.to_string().contains("update body"));
+        assert_eq!(c.value("polls")?, 0);
+        c.tick()?;
         assert_eq!(c.value("polls")?, 1);
         Ok(())
     })
@@ -4397,30 +4201,6 @@ fn actor_call_stationary_cancellation() {
     assert!(p.disposed && p.replies.is_none());
     assert!(p.env().issued_actors.is_empty());
     assert_eq!(runtime_count(), before);
-}
-
-#[test]
-fn actor_call_repl_reply_budget() {
-    use yinz_ipc::ipc::MAX_IPC_FRAME_LEN;
-    let reply = json!({"values":["42"],"output":"\0\n","error":"bad"});
-    let bytes = reply.to_string().len();
-    for pipe in ["p", "a-longer-pipe-name"] {
-        // Field 9 wraps two strings with one-byte tags. Near 64 MiB,
-        // the output and enclosing message each need four varint bytes.
-        let overhead = 1 + 4 + 1 + 1 + pipe.len() + 1 + 4;
-        let padding = MAX_IPC_FRAME_LEN.checked_sub(bytes + overhead).unwrap();
-        assert_eq!(bytes + padding + overhead, 64 * 1024 * 1024);
-        assert!(bytes + padding + 1 + overhead > MAX_IPC_FRAME_LEN);
-        assert_eq!(
-            repl::encode_bounded(pipe, &reply, bytes).unwrap(),
-            reply.to_string()
-        );
-        let fallback = repl::encode_bounded(pipe, &reply, bytes - 1).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&fallback).unwrap()["error"],
-            "REPL reply exceeds the 64 MiB IPC limit"
-        );
-    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4459,7 +4239,7 @@ fn observe_runtime_frames(runtime: &mut Runtime) -> impl Fn() -> [Vec<Value>; 2]
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn v1_strict_entry_overflow_skips_repl_poll() {
+fn v1_strict_entry_overflow_skips_the_operation() {
     use yinz_plugin_protocol::v1;
     let mut runtime = Runtime::reduced_test(false, |_, _, _| panic!(), |_| Ok(())).unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -4501,9 +4281,7 @@ fn v1_strict_entry_overflow_skips_repl_poll() {
     let mut env = Some(environment);
     let mut runtime = Client::steel(runtime);
     let mut callback = Callback::new(&mut runtime, Some(&mut env), Arc::default(), client);
-    let error = callback
-        .evaluate("42", |g, e| g.acting(e).repl_poll())
-        .unwrap_err();
+    let error = callback.update(json!("InputReceived")).unwrap_err();
     assert_eq!(error.to_string(), v1::EVAL_LIMIT);
     assert_eq!(callback.output, "\0".repeat(1290));
     assert_eq!(std::mem::take(&mut callback.logs).finish(), "entry\n");
@@ -4511,7 +4289,7 @@ fn v1_strict_entry_overflow_skips_repl_poll() {
     assert_eq!((read.len(), write.len()), (1, 1));
     assert_eq!(
         write[0]["Call"]["operation"],
-        json!({"Eval":{"source":"42"}})
+        json!({"Update":{"event":"InputReceived"}})
     );
     assert_eq!(read[0]["Finished"]["error_detail"], "Entry");
     assert!(!callback.worker.steel().unwrap().failed());
@@ -4582,7 +4360,6 @@ fn v1_missing_capabilities_and_pending_requests() {
                 .unwrap_err(),
         ),
         ("web", p.web(json!({})).unwrap_err()),
-        ("eval", p.env().require_capability("eval").unwrap_err()),
         (
             "workers",
             p.env().require_capability("workers").unwrap_err(),
@@ -4746,27 +4523,10 @@ fn v1_guest_context_to_issued_dispatch() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn v1_repl_and_web_capture_boundaries() {
+fn v1_web_capture_boundaries() {
     let mut p =
         plugin(r#"(set! yinz-web-dispatch (lambda (r) (display "web") (yinz-log "message") #f))"#);
     let frames = observe_frames(&p);
-    for (s, fail) in [
-        (r#"(begin (display "ok") 42)"#, false),
-        (r#"(begin (display "ok") (error "bad"))"#, true),
-    ] {
-        let reply = p
-            .with_runtime(true, |c| {
-                c.evaluate(s, |worker, entry| worker.acting(entry).repl_poll())
-                    .map(|r| r.0)
-            })
-            .unwrap();
-        assert_eq!(reply["output"], "ok");
-        assert_eq!(reply.get("error").is_some(), fail);
-        let [read, write] = frames();
-        assert_eq!((read.len(), write.len()), (2, 2));
-        assert_eq!(write[1]["Call"]["entry"], "restore");
-        assert_eq!(write[1]["Call"]["group"], "reset_display");
-    }
     p.web(json!({})).unwrap();
     let [read, write] = frames();
     assert_eq!(write[0]["Call"]["operation"], json!({"Web":{"request":{}}}));
@@ -4991,7 +4751,6 @@ fn builtin_permission_cancellation_preserves_detached_owner_wait_in_same_drain()
     let spec = RunnerSpec {
         path: root.path().join("sdk"),
         label: "sdk-permission-fixture".into(),
-        reserved_pipe: None,
         required: &[],
         recipe: Recipe::Command {
             server_environment: std::env::vars_os,

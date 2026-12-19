@@ -41,7 +41,6 @@ impl Entry {
                     | Palette(_)
                     | Web(_)
                     | Render(..)
-                    | Eval { root: None, .. }
                     | Unload
                     | WorkerMessage { .. }
                     | WorkerEvent(_)
@@ -50,9 +49,7 @@ impl Entry {
             ),
             (
                 Self::Restore(_),
-                Request::Call(Tick)
-                | Request::Poll(Tick)
-                | Request::Next(PermissionResult { .. } | Tick | Cancel),
+                Request::Call(Tick) | Request::Next(PermissionResult { .. } | Tick | Cancel),
             ) => true,
             _ => false,
         };
@@ -149,7 +146,6 @@ impl From<Load> for Operation {
 pub(super) enum Request {
     Call(Operation),
     Next(Operation),
-    Poll(Operation),
     HostReply(std::result::Result<Value, String>),
 }
 

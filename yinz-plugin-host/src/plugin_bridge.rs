@@ -147,7 +147,6 @@ struct PipeDelivery {
     render_clients: Vec<ClientId>,
     message: PipeMessage,
     request: Option<PipeRequestId>,
-    owner: Option<crate::pipes::ReplDelivery>,
 }
 
 impl EventOrPipeMessage {
@@ -259,9 +258,6 @@ pub struct PluginBridge {
     server_session: crate::ServerSession,
     default_shell: Option<TerminalAction>,
     pending_pipes: PendingPipes,
-    // Bound before delivery, so disconnect can retire a REPL whose loader has not run yet.
-    repl_pipe_owners: HashMap<PluginId, String>,
-    repl_active: HashMap<PluginId, Arc<std::sync::atomic::AtomicBool>>,
     layout_dir: Option<PathBuf>,
     user_plugin_dir: Option<PathBuf>,
     pub(crate) site_plugin_dir: Option<PathBuf>,
@@ -475,8 +471,6 @@ impl PluginBridge {
             server_session,
             default_shell,
             pending_pipes: Default::default(),
-            repl_pipe_owners: Default::default(),
-            repl_active: Default::default(),
             layout_dir,
             user_plugin_dir,
             site_plugin_dir: None,
@@ -1313,22 +1307,6 @@ impl PluginBridge {
         let mut requests = HashMap::new();
         let mut deliveries = vec![];
         for (plugin, client, message) in messages {
-            if let (Some(plugin), PipeSource::Cli(pipe)) = (plugin, &message.source) {
-                let run = self
-                    .run_plugin_of_loading_plugin_id(plugin)
-                    .cloned()
-                    .or_else(|| self.run_plugin_of_plugin_id(plugin));
-                if run.is_some_and(|run| matches!(run.location, RunPluginLocation::Yinz(tag) if tag.to_string() == "repl"))
-                    && let std::collections::hash_map::Entry::Vacant(entry) =
-                        self.repl_pipe_owners.entry(plugin)
-                {
-                    entry.insert(pipe.clone());
-                    // Invalidate reserved broadcasts still waiting on the executor.
-                    if let Some(previous) = self.repl_active.remove(&plugin) {
-                        previous.store(false, Ordering::Release);
-                    }
-                }
-            }
             let request = if let PipeSource::Cli(stream) = &message.source {
                 Some(
                     *requests
@@ -1338,27 +1316,11 @@ impl PluginBridge {
             } else {
                 None
             };
-            if let (Some(id), Some(r)) = (plugin, request) {
-                self.pending_pipes.target(r, id);
-            }
             self.admit_pipe(plugin, None, client, message, request, &mut deliveries);
         }
         self.schedule_pipes(deliveries, shutdown_sender, notification_end);
         self.finish_pipe_requests();
         Ok(())
-    }
-
-    pub fn cli_pipes_disconnected(&mut self, pipes: &[String]) {
-        let plugins: Vec<_> = self
-            .repl_pipe_owners
-            .iter()
-            .filter_map(|(plugin, pipe)| pipes.contains(pipe).then_some(*plugin))
-            .collect();
-        for plugin in plugins {
-            self.unload_plugin(plugin)
-                .context("unloading disconnected session REPL")
-                .non_fatal();
-        }
     }
 
     /// Resolve live state for both direct delivery and replay. Metadata only identifies a
@@ -1412,21 +1374,6 @@ impl PluginBridge {
                     vec![owner]
                 },
                 message: message.clone(),
-                owner: request.and_then(|request| {
-                    let targeted = self.pending_pipes.targeted(request, id);
-                    let reserved = matches!(message.name.as_str(), "__yinz_repl_eval" | "__yinz_repl_close");
-                    if !(targeted || reserved) {
-                        return None;
-                    }
-                    let owner = self.repl_pipe_owners.get(&id).cloned();
-                    if owner.is_none() && !self.run_plugin_of_plugin_id(id).is_some_and(|run|
-                        matches!(run.location, RunPluginLocation::Yinz(tag) if tag.to_string() == "repl"))
-                    {
-                        return None;
-                    }
-                    let valid = self.repl_active.entry(id).or_insert_with(|| Arc::new(AtomicBool::new(true))).clone();
-                    Some(crate::pipes::ReplDelivery { owner, valid, targeted })
-                }),
                 request,
             });
         }
@@ -1509,7 +1456,6 @@ impl PluginBridge {
                 render_clients,
                 message,
                 request,
-                owner,
             } = delivery;
             let guard = shutdown.clone();
             let notification = notification_end.take();
@@ -1529,7 +1475,6 @@ impl PluginBridge {
                         &render_clients,
                         &mut instance,
                         &message,
-                        owner.as_ref(),
                         directed,
                         request,
                         &mut assets,

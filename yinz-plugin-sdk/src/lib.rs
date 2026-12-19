@@ -359,9 +359,9 @@ impl Error {
 /// Finish all writes (including child and thread writes) within the hook.
 /// Rust stdout and [Host::output] share 16 MiB, [Host::log] has 4 MiB
 /// including newlines. Each turn returns its own UTF-8 fragments. Continue
-/// shares the remaining budgets, Start renews both and ResetDisplay Tick
-/// renews only display. Invalid or oversized ports are discarded. Render
-/// text and supervisor stderr are separate. Each JSON frame fits 96 MiB.
+/// shares the remaining budgets and Start renews both. Invalid or oversized
+/// ports are discarded. Render text and supervisor stderr are separate. Each
+/// JSON frame fits 96 MiB.
 pub fn run(plugin: impl Plugin) -> Result<(), Error> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

@@ -393,7 +393,7 @@ fn test_agent_requests_reject_remote_spawn_and_launch_before_forwarding() {
 }
 
 #[test]
-fn connected_repl_cli_evaluates_with_session_host_access() {
+fn connected_cli_fixture_reaches_the_owned_session() {
     let mut session = OwnedSession::new(crate::testing::fixture_data().path(), None).unwrap();
     let entry = session.root().join("case.test.scm");
     fs::write(&entry, "").unwrap();
@@ -405,7 +405,7 @@ fn connected_repl_cli_evaluates_with_session_host_access() {
         Controller::new(session.root().to_owned(), vec![PermissionType::RunCommands]);
     let binary = binary().unwrap().to_string_lossy().replace('\'', "'\\''");
     controller.call("fixture", json!({"files": {}, "commands": {
-        "connected-cli": format!(r#"exec '{binary}' --session plugin-test repl --eval '(define id (hash-ref (yinz-command "GetPluginIds") "plugin_id")) (if (number? id) (+ 20 22) (error "missing plugin ID"))'"#)
+        "connected-cli": format!(r#"exec '{binary}' --session plugin-test action list-panes --json"#)
     }}), &loader).unwrap();
     controller.call("start", json!({}), &loader).unwrap();
     let mut command = Command::new(session.root().join("fixtures/connected-cli"));
@@ -417,7 +417,8 @@ fn connected_repl_cli_evaluates_with_session_host_access() {
         String::from_utf8_lossy(&output.stderr),
         session.diagnostics()
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+    let panes: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!panes.as_array().unwrap().is_empty(), "{panes}");
     session.shutdown().unwrap();
 }
 

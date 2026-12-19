@@ -2196,7 +2196,6 @@ fn builtin_runner_kind(builtin: &Builtin) -> &'static str {
     match builtin.destination {
         Destination::Steel => "steel",
         Destination::Sdk => "sdk",
-        Destination::Repl => "repl",
     }
 }
 

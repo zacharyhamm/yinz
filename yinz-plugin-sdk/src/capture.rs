@@ -67,10 +67,6 @@ impl Budget {
         match group {
             Group::Start => Self::full(limits),
             Group::Continue => self,
-            Group::ResetDisplay => Self {
-                display: limits.display,
-                ..self
-            },
         }
     }
     /// Report capture success independently of any existing terminal error.

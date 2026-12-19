@@ -5,8 +5,8 @@
 //! slot or a multipane, however it was started.
 //!
 //! Every test here pairs the absence of a pane with positive evidence that the plugin did what
-//! it was started for (a pipe answered, a REPL evaluated, a reload took effect), so none of them
-//! can pass because nothing happened.
+//! it was started for (a pipe answered, a reload took effect), so none of them can pass because
+//! nothing happened.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -279,46 +279,6 @@ fn a_cold_pipe_to_an_undeclared_plugin_delivers_without_a_pane() {
     let all = panes(&yinz);
     assert_eq!(all.len(), 1, "{all:#?}");
     assert!(!all[0].pane_info.focus.is_floating);
-    yinz.quit();
-}
-
-#[test]
-fn the_repl_leaves_no_plugin_pane_before_during_or_after() {
-    let mut yinz = bare_session("", "layout { pane; }");
-    assert_no_plugin_pane(&yinz, "before the REPL connects");
-    let mut repl = yinz_client::repl::Client::connect(
-        &yinz_integration_tests::test_env::paths(),
-        &yinz.session_name().into(),
-        None,
-    )
-    .unwrap();
-    let reply = repl.eval("(+ 40 2)").unwrap();
-    assert!(
-        reply.get("error").is_none() && reply.to_string().contains("42"),
-        "the REPL did not evaluate: {reply}"
-    );
-    let repls = instances_of(&yinz, "repl");
-    assert_eq!(repls.len(), 1, "{repls:#?}");
-    let repl_id = repls[0].id;
-    assert_eq!(repls[0].state, PluginState::Running);
-    assert_eq!(repls[0].pane, Some(false));
-    assert_no_plugin_pane(&yinz, "while the REPL is connected");
-    assert!(
-        !yinz.snapshot().contains("Scheme REPL"),
-        "the REPL must not float a pane:\n{}",
-        yinz.snapshot().text
-    );
-    // A second expression reaches the same instance.
-    let reply = repl.eval("(string-append \"head\" \"less\")").unwrap();
-    assert!(reply.to_string().contains("headless"), "{reply}");
-    assert_eq!(instances_of(&yinz, "repl").len(), 1);
-    repl.close().unwrap();
-    wait_for_plugins(&yinz, "the closed REPL to unload", |list| {
-        list.iter().all(|plugin| plugin.id != repl_id)
-    });
-    drop(repl);
-    assert_no_plugin_pane(&yinz, "after the REPL disconnected");
-    assert!(!String::from_utf8_lossy(&yinz.raw_bytes()).contains("Scheme REPL"));
     yinz.quit();
 }
 

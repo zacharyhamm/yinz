@@ -1152,10 +1152,17 @@ fn background_startup_rejections_leave_lifecycle_commands_usable() {
     let directory = tempfile::tempdir().unwrap();
     let plugin = directory.path().join("valid.scm");
     fs::write(&plugin, "(void)").unwrap();
+    // A retired builtin's source can outlive the upgrade. It must never be evaluated.
+    let data = tempfile::tempdir().unwrap();
+    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    let stale = data.path().join("plugins/builtins/repl.scm");
+    assert!(!stale.exists());
+    fs::write(&stale, "(void)").unwrap();
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config_dir(directory.path().to_owned())
+        .with_data_dir(data.path().to_owned())
         .with_config(&format!(
-            "load_plugins clear-defaults=true {{\n  \"unknown-alias\"\n  \"yinz:unknown-builtin\"\n  \"file:{}\"\n}}",
+            "load_plugins clear-defaults=true {{\n  \"unknown-alias\"\n  \"yinz:unknown-builtin\"\n  \"yinz:repl\"\n  \"file:{}\"\n}}",
             plugin.display()
         ))
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
@@ -1166,10 +1173,13 @@ fn background_startup_rejections_leave_lifecycle_commands_usable() {
         grid.contains("STARTUP SURVIVED")
     });
     let first = wait_for_plugin_state(&yinz, &plugin, PluginState::Running);
-    assert!(lifecycle(&yinz, Op::List, &plugin, None)
-        .plugins
-        .iter()
-        .any(|status| status.id == first.id));
+    let list = lifecycle(&yinz, Op::List, &plugin, None).plugins;
+    assert!(list.iter().any(|status| status.id == first.id));
+    assert!(
+        list.iter().all(|status| !status.location.contains("repl")),
+        "{list:?}"
+    );
+    assert_eq!(fs::read_to_string(&stale).unwrap(), "(void)");
     assert_eq!(
         lifecycle(&yinz, Op::Start, &plugin, None).plugins[0].id,
         first.id

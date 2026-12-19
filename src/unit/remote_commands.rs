@@ -17,7 +17,6 @@ fn remote_is_global_and_routes_each_live_command_family() {
                 (vec!["data", "catalog"], Route::Session),
                 (vec!["events"], Route::Session),
                 (vec!["subscribe", "--pane-id", "1"], Route::Session),
-                (vec!["repl", "--eval", "(+ 1 2)"], Route::Session),
                 (vec!["watch", "work"], Route::Session),
                 (vec!["plugins", "list", "--running"], Route::Host),
                 (vec!["plugins", "log", "plugin_1"], Route::Host),
@@ -89,7 +88,9 @@ fn remote_helper_rejects_incompatible_and_non_host_requests_before_dispatch() {
         (CLIENT_SERVER_CONTRACT_VERSION + 1, None),
         (
             CLIENT_SERVER_CONTRACT_VERSION,
-            Some(Command::Repl { eval: None }),
+            Some(Command::Data(yinz_cli::args::Data::Catalog {
+                namespace: None,
+            })),
         ),
     ] {
         let request = Request {

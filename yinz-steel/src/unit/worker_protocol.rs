@@ -309,7 +309,6 @@ pub(in crate::worker) fn assert_legacy_wire() {
         ),
         (r#"{"Call":"Unload"}"#, Request::Call(Unload)),
         (r#"{"Next":{"Render":[1,1]}}"#, Request::Next(Render(1, 1))),
-        (r#"{"Poll":"Tick"}"#, Request::Poll(Tick)),
         (
             r#"{"HostReply":{"Ok":{"value":42}}}"#,
             Request::HostReply(Ok(json!({"value": 42}))),
@@ -518,18 +517,18 @@ pub(in crate::worker) fn assert_legacy_wire() {
     })
     .is_err());
 
-    let good = legacy_frame(r#"{"Poll":"Tick"}"#);
+    let good = legacy_frame(r#"{"Next":"Tick"}"#);
     let probe = Probe::input([&[0; 4][..], &good].concat());
     let error = probe.read::<Request>().err().unwrap();
     assert_eq!(error.to_string(), "decode Steel worker frame");
     assert!(error.downcast_ref::<serde_json::Error>().unwrap().is_eof());
     assert_eq!(*probe.reads.lock().unwrap(), [4]);
     assert!(probe.reservations.lock().unwrap().is_empty());
-    assert!(matches!(probe.read().unwrap(), Request::Poll(Tick)));
+    assert!(matches!(probe.read().unwrap(), Request::Next(Tick)));
 
     let probe = Probe::input([legacy_frame("{"), good.clone()].concat());
     assert!(probe.read::<Request>().is_err());
-    assert!(matches!(probe.read().unwrap(), Request::Poll(Tick)));
+    assert!(matches!(probe.read().unwrap(), Request::Next(Tick)));
     for (bytes, context) in [
         (&good[..3], "read Steel worker frame length"),
         (&good[..good.len() - 1], "read Steel worker frame"),
@@ -1270,7 +1269,7 @@ fn actor_call_legacy_matrix() {
             r#"{"Eval":{"source":"42","path":null,"root":null}}"#,
             45,
             4 + 4 + 4,
-            true,
+            false,
             false,
         ),
         (
@@ -1319,7 +1318,7 @@ fn actor_call_legacy_matrix() {
             false,
         ),
     ] {
-        for phase in ["Call", "Next", "Poll"] {
+        for phase in ["Call", "Next"] {
             let literal = format!(r#"{{"{phase}":{op}}}"#);
             let req: Request = serde_json::from_str(&literal).unwrap();
             let frame = STEEL_CODEC.encode_json(&req).unwrap();
@@ -1340,7 +1339,7 @@ fn actor_call_legacy_matrix() {
                     Entry::Enter(actor.clone())
                         .encode(&req, frame.len())
                         .is_ok(),
-                    enter && phase != "Poll"
+                    enter
                 );
                 assert_eq!(
                     Entry::Restore(actor).encode(&req, frame.len()).is_ok(),

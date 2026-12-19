@@ -367,77 +367,6 @@ fn load_initial_tick_both_faults() {
     }
 }
 
-#[test]
-fn cli_repl_both_faults() {
-    const STREAM: &str = "direct-repl";
-    for fault in BOTH {
-        let direct = owner();
-        let mut env = repl_env();
-        env.client_id = CALLER;
-        let (tx, rx) = channels::unbounded();
-        env.senders.to_server = Some(SenderWithContext::new(tx));
-        let mut plugin = PluginProcess::new(
-            "",
-            &yinz_steel_builtins::asset_dir().join("repl.scm"),
-            env,
-            Arc::default(),
-        )
-        .unwrap();
-        let site = Site::new(plugin.env());
-        assert_eq!(site.generation, Some(plugin.generation()));
-        assert_eq!(site.parent, site.generation);
-        assert!(plugin
-            .env()
-            .input_pipes_to_unblock
-            .lock()
-            .unwrap()
-            .is_empty());
-        let w = direct.witness();
-        w.watch(&[CliPipeOutput, UnblockCliPipeInput]);
-        w.inject(fault, GetPluginIds, |_| true);
-        let expression = r#"(let ((ids (yinz-command "GetPluginIds")))
-            (if (and (= (hash-ref ids "plugin_id") 1) (= (hash-ref ids "client_id") 4))
-                (begin (display "direct-ok") 73591) 0))"#;
-        assert!(!plugin
-            .pipe(&PipeMessage::new(
-                PipeSource::Cli(STREAM.into()),
-                "__yinz_repl_eval",
-                &Some(expression.into()),
-                &None,
-                true,
-            ))
-            .unwrap());
-        assert_eq!(Site::new(plugin.env()), site);
-        let yinz_bus::ServerInstruction::CliPipeOutput(stream, output) = rx.try_recv().unwrap().0
-        else {
-            panic!("missing CLI output");
-        };
-        assert_eq!(stream, STREAM);
-        assert_eq!(
-            serde_json::from_str::<Value>(&output).unwrap(),
-            json!({"values":["73591"],"output":"direct-ok"})
-        );
-        assert!(rx.try_recv().is_err());
-        assert_eq!(
-            *plugin.env().input_pipes_to_unblock.lock().unwrap(),
-            HashSet::from([STREAM.to_owned()])
-        );
-        drop(plugin);
-        let report = direct.finish_fault(&[fault]);
-        let stack = &["Pipe", "Repl(direct-repl)"];
-        check_calls(
-            &report,
-            &site,
-            0,
-            &[
-                (GetPluginIds, CALLER, stack, None),
-                (CliPipeOutput, CALLER, stack, None),
-                (UnblockCliPipeInput, CALLER, stack, None),
-            ],
-        );
-    }
-}
-
 const A: ClientId = ClientId::for_attachment(2, AttachmentGeneration([2; 16]));
 const B: ClientId = ClientId::for_attachment(3, AttachmentGeneration([3; 16]));
 const CUSTOM: &str = "Update(CustomMessage)";
@@ -641,10 +570,13 @@ fn retire(fault: Fault, how: Retirement) {
         r#"
         (define (unload)
           (define ids (yinz-command "GetPluginIds"))
-          (when (and (= (hash-ref ids "plugin_id") 1) (= (hash-ref ids "client_id") 4))
+          (when (and (= (hash-ref ids "plugin_id") 1) (= (hash-ref ids "client_id") 1))
             (yinz-command (hash "Subscribe" '("CustomMessage")))))
     "#,
     );
+    // Cleanup acts for the instance owner, not the last caller.
+    let owner = plugin.env().owner_client_id;
+    assert_ne!(owner, CALLER);
     let subscriptions = plugin.env().subscriptions.clone();
     let senders = plugin.env().senders.clone();
     assert!(subscriptions.lock().unwrap().is_empty());
@@ -679,7 +611,7 @@ fn retire(fault: Fault, how: Retirement) {
         *subscriptions.lock().unwrap(),
         HashSet::from([EventType::CustomMessage])
     );
-    bus.subscribed(CALLER, EventType::CustomMessage);
+    bus.subscribed(owner, EventType::CustomMessage);
     if wrapper.is_some() {
         let instruction = bus.next();
         let PluginInstruction::ReleasePluginInstancePipes(id, instance) = instruction else {
@@ -717,8 +649,8 @@ fn retire(fault: Fault, how: Retirement) {
         &bus.site,
         0,
         &[
-            (GetPluginIds, CALLER, &["Unload"], None),
-            (Subscribe, CALLER, &["Unload"], None),
+            (GetPluginIds, owner, &["Unload"], None),
+            (Subscribe, owner, &["Unload"], None),
         ],
     );
     if let Some(mut running) = wrapper {

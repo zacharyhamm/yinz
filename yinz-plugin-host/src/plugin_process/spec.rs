@@ -5,16 +5,9 @@ use std::{ffi::OsString, path::PathBuf};
 use yinz_runtime::{builtins::BUILTIN_SDK_RUNNER_ARG, own_binary::VerifiedImage};
 use yinz_steel::runner_client::{Initialization, Payload};
 
-pub(crate) type ReservedPipe = fn(
-    &mut PluginProcess,
-    &PipeMessage,
-    Option<&crate::pipes::ReplDelivery>,
-) -> Result<Option<bool>>;
-
 pub(crate) struct RunnerSpec {
     pub path: PathBuf,
     pub label: String,
-    pub reserved_pipe: Option<ReservedPipe>,
     pub required: &'static [&'static str],
     pub recipe: Recipe,
 }

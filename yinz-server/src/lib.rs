@@ -412,23 +412,7 @@ fn remove_client_and_flush_forwards(
         }
     }
     let _ = os_input.remove_client(client_id);
-    let pipes: Vec<_> = session_state
-        .read()
-        .to_anyhow()
-        .context("access client state")?
-        .pipes
-        .iter()
-        .filter(|(_, owner)| **owner == client_id)
-        .map(|(pipe, _)| pipe.clone())
-        .collect();
     with_session_mut(session_data, |session| {
-        if !pipes.is_empty() {
-            session
-                .senders
-                .send_to_plugin(PluginInstruction::CliPipesDisconnected(pipes))
-                .context("retiring disconnected CLI pipes")
-                .non_fatal();
-        }
         session.forget_client(client_id);
         session.detach_client(client_id);
     })?;

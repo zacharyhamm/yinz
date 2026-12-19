@@ -1160,7 +1160,6 @@ done
                 PluginInstruction::ReserveClient(..) | PluginInstruction::AddClient(..),
             ) => "plugin attachment",
             Sent::Plugin(PluginInstruction::RemoveClient(..)) => "plugin departure",
-            Sent::Plugin(PluginInstruction::CliPipesDisconnected(..)) => "CLI pipe cleanup",
             _ => return,
         };
         observed.lock().push(kind);

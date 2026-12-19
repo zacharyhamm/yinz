@@ -1979,14 +1979,14 @@ fn worker_callback_port_budgets_and_recovery() {
         out.result.unwrap();
         assert_eq!(out.logs.len(), 4 * MIB);
         assert!(g.eval(&" ".repeat(crate::MAX_SOURCE_BYTES + 1)).is_err());
-        quiet(g.repl_poll().unwrap());
+        quiet(g.tick().unwrap());
         assert!(g.invoke("more", vec![]).unwrap().result.is_err());
     }
     assert_eq!(quiet(worker.value("runs").unwrap()), 0);
     for k in [2, 3] {
         let mut g = worker.group();
         quiet(g.eval("(set! armed #t)").unwrap());
-        quiet(g.repl_poll().unwrap());
+        quiet(g.tick().unwrap());
         drop(g);
         let mut g = worker.group();
         let enter = g.invoke("yinz-async-enter", vec![json!(1)]).unwrap();
@@ -2010,7 +2010,7 @@ fn worker_callback_port_budgets_and_recovery() {
         assert!(out.logs.is_empty());
         repeated(&out.output[..16777205], 16777205, 0);
         repeated(&out.output[16777205..], k, b'x');
-        quiet(g.repl_poll().unwrap());
+        quiet(g.tick().unwrap());
         drop(g);
         let mut g = worker.group();
         quiet(g.invoke("yinz-async-enter", vec![json!(1)]).unwrap());
@@ -2021,7 +2021,7 @@ fn worker_callback_port_budgets_and_recovery() {
             ),
             [(k - 1).to_string()]
         );
-        quiet(g.repl_poll().unwrap());
+        quiet(g.tick().unwrap());
         assert_eq!(g.process_id(), pid);
     }
 }
@@ -3154,10 +3154,10 @@ fn actor_call_pre_hook_actor() {
         Ok(json!(null))
     })
     .unwrap();
+    quiet(w.acting(Entry::Enter(a.clone())).tick().unwrap());
     quiet(
-        w.acting(Entry::Enter(a.clone()))
-            .eval(
-                r#"
+        w.eval(
+            r#"
         (define previous %async-actor)
         (define original yinz-async-enter)
         (define gate #f)
@@ -3170,21 +3170,37 @@ fn actor_call_pre_hook_actor() {
           (yinz-then gate (lambda (_) (yinz-command "resumed")))
           (when fail (error "before delegation"))
           (original previous))
+        (define (body)
+          (set! runs (+ runs 1))
+          (yinz-command "body")
+          (display %async-client))
+        (define (resume)
+          (yinz-resolve! gate #t)
+          (yinz-async-poll)
+          (yinz-command "after")
+          (set! fail #t)
+          (set! yinz-async-enter wrapper))
+        (define (update event)
+          (if (equal? event "InputReceived") (body) (resume))
+          #f)
         (set! yinz-async-enter wrapper)"#,
-            )
-            .unwrap(),
+        )
+        .unwrap(),
     );
-    let body = r#"(begin (set! runs (+ runs 1)) (yinz-command "body") %async-client)"#;
-    assert_eq!(
-        quiet(w.acting(Entry::Enter(b.clone())).eval(body).unwrap()),
-        ["2"]
-    );
+    let body = || json!("InputReceived");
+    let out = w.acting(Entry::Enter(b.clone())).update(body()).unwrap();
+    out.result.unwrap();
+    assert_eq!(out.output, "2");
     assert_eq!(
         quiet(w.value("%async-actor").unwrap()),
         b.clone().into_sdk()
     );
-    quiet(w.acting(Entry::Enter(a.clone())).eval(r#"(begin (yinz-resolve! gate #t) (yinz-async-poll) (yinz-command "after") (set! fail #t) (set! yinz-async-enter wrapper))"#).unwrap());
-    let out = w.acting(Entry::Enter(b.clone())).eval(body).unwrap();
+    quiet(
+        w.acting(Entry::Enter(a.clone()))
+            .update(json!({"Timer": 1.0}))
+            .unwrap(),
+    );
+    let out = w.acting(Entry::Enter(b.clone())).update(body()).unwrap();
     assert!(out.entry_failed);
     assert!(out
         .result
@@ -3205,7 +3221,7 @@ fn actor_call_pre_hook_actor() {
 }
 
 #[test]
-fn actor_call_eval_poll() {
+fn actor_call_update_then_restore() {
     use super::{Actor, Entry};
     let actor = Actor {
         id: u32::MAX,
@@ -3215,23 +3231,24 @@ fn actor_call_eval_poll() {
     quiet(
         w.eval(
             r#"(define saved yinz-async-enter)
-      (set! yinz-async-enter (lambda (a) (display "entry") (yinz-log "e") (saved a)))"#,
+      (set! yinz-async-enter (lambda (a) (display "entry") (yinz-log "e") (saved a)))
+      (define (update event) (display "body") (yinz-log "v") (display %async-client) #f)"#,
         )
         .unwrap(),
     );
     let mut g = w.group();
     let out = g
         .acting(Entry::Enter(actor.clone()))
-        .eval(r#"(display "eval") (yinz-log "v") %async-client"#)
+        .update(json!("InputReceived"))
         .unwrap();
-    assert_eq!(out.output, "entryeval");
+    assert_eq!(out.output, "entrybody4294967295");
     assert_eq!(out.logs, "e\nv\n");
-    assert_eq!(out.result.unwrap(), ["4294967295"]);
-    quiet(g.acting(Entry::Restore(actor)).repl_poll().unwrap());
+    out.result.unwrap();
+    quiet(g.acting(Entry::Restore(actor)).tick().unwrap());
 }
 
 #[test]
-fn v1_confined_root_and_later_eval() {
+fn v1_confined_root_and_later_update() {
     for native in [false, true] {
         let mut w = if native {
             WorkerRuntime::owned_test(&binary(), |_, _, _| panic!("source callback"), |_| Ok(()))
@@ -3266,7 +3283,10 @@ fn v1_confined_root_and_later_eval() {
         let init = w
             .initialize(
                 identity,
-                r#"(require "./constant.scm") (display answer)"#,
+                r#"(require "./constant.scm") (display answer)
+                (define (update event)
+                  (if (equal? event "InputReceived") (error "failed") (display (+ answer 1)))
+                  #f)"#,
                 &path,
                 params,
             )
@@ -3278,21 +3298,19 @@ fn v1_confined_root_and_later_eval() {
                 id: 7,
                 generation: None
             }))
-            .eval("(error \"failed\")")
+            .update(json!("InputReceived"))
             .unwrap()
             .result
             .is_err());
-        assert_eq!(
-            w.acting(super::Entry::Enter(v1::Actor {
+        let update = w
+            .acting(super::Entry::Enter(v1::Actor {
                 id: 7,
-                generation: None
+                generation: None,
             }))
-            .eval("(+ answer 1)")
-            .unwrap()
-            .result
-            .unwrap(),
-            ["43"]
-        );
+            .update(json!({"Timer": 1.0}))
+            .unwrap();
+        update.result.unwrap();
+        assert_eq!(update.output, "43");
         assert_eq!(pid, w.process_id());
     }
 }

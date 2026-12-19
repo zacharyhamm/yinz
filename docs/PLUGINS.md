@@ -196,36 +196,6 @@ Use an explicit Scheme extension with `plugins write`. Checked writes keep a bac
 replacing a file. Formatting parses only the named file, without loading its imports.
 It adjusts indentation and preserves comments, strings, and line breaks.
 
-Start a Scheme REPL connected to a running Yinz session:
-
-```sh
-yinz repl
-yinz repl --eval '(+ 20 22)'
-printf '(define answer 42)\nanswer\n' | yinz repl
-```
-
-The interactive REPL keeps definitions between expressions and accepts multiline input.
-Use `:quit` or Ctrl-D to exit. Interactive errors leave the REPL open.
-With `--eval` or piped input, an evaluation error produces a nonzero exit status.
-The connected REPL combines evaluation and queued output in one reply.
-Queued output that exceeds the worker's 96 MiB limit after JSON escaping
-is omitted, even on success. If the remaining encoded reply exceeds the
-64 MiB IPC limit, the REPL reports an evaluation error without partial output.
-The interactive session keeps its definitions. As with other evaluation errors,
-piped input and `--eval` exit unsuccessfully.
-All input modes require a running session and support Yinz host commands.
-Inside Yinz, the REPL selects the current session. Outside Yinz, it selects the sole running session.
-If no sessions are running, or several are running outside Yinz, the command fails.
-Use `--session NAME` to override automatic selection:
-
-```sh
-yinz --session work repl
-yinz --session work repl --eval '(yinz-command "GetPluginIds")'
-```
-
-The REPL keeps its own Scheme definitions and uses the session's host command dispatcher.
-Each REPL has a separate headless plugin instance. Exiting with `:quit` or Ctrl-D closes that instance.
-
 Put unit tests in an adjacent `hello.test.scm` file:
 
 ```scheme
@@ -348,7 +318,7 @@ Use `--session NAME` before `plugins` to select a session. These commands work w
 Plain `plugins list` includes Scheme files and `plugin.kdl` in sorted `files`.
 Each item in `manifests` has a path and either its declared runner or a parse diagnostic.
 The `builtins` array lists the executable's registered `location` and `runner_kind`
-(`steel`, `sdk`, or `repl`). Without a configured managed directory, `directory`
+(`steel` or `sdk`). Without a configured managed directory, `directory`
 is null and both source arrays are empty.
 
 Use `plugins check TAG` to verify an SDK builtin's factory registration and see

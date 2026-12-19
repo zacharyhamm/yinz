@@ -301,11 +301,6 @@ fn run(io: impl FrameIo) -> Result<()> {
                 op
             },
             Request::Next(op) if completed => op,
-            Request::Poll(Operation::Tick) if completed => {
-                runtime.output.reset_charge()?;
-                prior = 0;
-                Operation::Tick
-            },
             _ => anyhow::bail!("unexpected Steel host reply"),
         };
         let mut display = String::new();

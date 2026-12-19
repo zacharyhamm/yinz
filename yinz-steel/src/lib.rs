@@ -1,4 +1,4 @@
-//! Steel execution shared by plugins and the Yinz REPL.
+//! Steel execution for plugins.
 
 mod agent_model;
 pub mod analysis;
@@ -9,7 +9,6 @@ pub mod format;
 mod html;
 pub mod manifest;
 pub mod modules;
-pub mod repl;
 mod sandbox;
 mod text;
 pub mod ui;
@@ -22,7 +21,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
-use steel::parser::parser::{ParseError, Parser};
 use steel::parser::{lexer::TokenStream, tokens::TokenType};
 use steel::rerrs::ErrorKind;
 use steel::rvals::{IntoSteelVal, SteelVal};
@@ -973,15 +971,6 @@ impl Runtime {
 
 fn scheme_error(error: impl std::fmt::Display) -> steel::SteelErr {
     steel::SteelErr::new(ErrorKind::Generic, error.to_string())
-}
-
-/// Invalid complete input is evaluated immediately so the REPL can report its error.
-pub fn source_complete(source: &str) -> bool {
-    if validate_source(source).is_err() {
-        return true;
-    }
-    !Parser::new(source, None)
-        .any(|expression| matches!(expression, Err(ParseError::UnexpectedEOF(..))))
 }
 
 fn validate_source(source: &str) -> Result<()> {

@@ -160,9 +160,6 @@ fn sdk_invalid_turns_and_eof() {
         Operation::Describe(Configuration {
             configuration: json!({}),
         }),
-        Operation::Eval(Eval {
-            source: String::new(),
-        }),
         Operation::Message(Message {
             name: "m".into(),
             payload: String::new(),
@@ -212,7 +209,7 @@ fn sdk_invalid_turns_and_eof() {
 #[test]
 fn invalid_group_never_resets_balances() {
     for (op, entry) in [
-        (Operation::Tick, Entry::Enter),
+        (Operation::Cancel, Entry::Enter),
         (load(false), Entry::Restore),
     ] {
         let mut d = driver();
@@ -222,7 +219,7 @@ fn invalid_group_never_resets_balances() {
         d.budget.log = 2;
         let mut c = call(4, op);
         c.entry = entry;
-        c.group = Group::ResetDisplay;
+        c.group = Group::Start;
         d.wire.io.input = frame(HostMessage::Call(c)).into();
         assert!(d.step().is_err());
         assert_eq!((d.budget.display, d.budget.log), (1, 2));

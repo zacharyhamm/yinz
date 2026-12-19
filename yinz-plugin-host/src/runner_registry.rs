@@ -71,7 +71,7 @@ impl RunnerRegistry {
                     tag: builtin.tag,
                     pane: crate::builtin_sdk::pane_declaration(builtin.pane),
                 })),
-                Destination::Steel | Destination::Repl => None,
+                Destination::Steel => None,
             });
         }
         self.manifest(config, attempt)
@@ -229,7 +229,6 @@ impl RunnerRegistry {
             path: path.into(),
             label: name.into(),
             required,
-            reserved_pipe: None,
             recipe: Recipe::Command {
                 program,
                 args,

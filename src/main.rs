@@ -11,7 +11,6 @@ mod portable_skills;
 mod recovery;
 mod remote_commands;
 mod remote_session;
-mod repl;
 mod session_menu;
 mod set_password;
 #[cfg(test)]
@@ -434,13 +433,6 @@ fn main() {
         );
         if let Err(error) = result {
             yinz_client::remote_failure::report_bootstrap_error(&error);
-            remote_commands::exit(1);
-        }
-        return;
-    }
-    if let Some(Command::Repl { eval }) = &opts.command {
-        if let Err(error) = repl::run(paths, &opts, eval.as_deref()) {
-            eprintln!("Error: {error:#}");
             remote_commands::exit(1);
         }
         return;

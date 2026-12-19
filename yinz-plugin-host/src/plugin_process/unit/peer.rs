@@ -18,7 +18,6 @@ pub(crate) fn spec(path: &Path, mode: &str) -> RunnerSpec {
     RunnerSpec {
         path: path.to_owned(),
         label: "fixture".into(),
-        reserved_pipe: None,
         required: if mode == "host-parent" {
             &["render"]
         } else {
@@ -634,7 +633,6 @@ pub(crate) mod registry {
         assert!(selected(&registry, Path::new("relative")).is_err());
         for exec in [false, true] {
             let spec = command(root, &peer(), "registry-ok", None, exec);
-            assert!(spec.reserved_pipe.is_none());
             let Recipe::Command { args, payload, .. } = spec.recipe else {
                 panic!()
             };

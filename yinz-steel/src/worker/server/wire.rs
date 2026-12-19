@@ -444,9 +444,6 @@ impl Wire {
         )?;
         let evaluating = self.session.evaluating_module();
         if self.init {
-            if matches!(f.value, Ok(v::Value::Eval(_))) {
-                f.value = Ok(v::Value::Unit)
-            }
             if worker && !self.native {
                 // Initialization is a standalone diagnostic drain. Materialize the final suffix here.
                 if let Some(edit) = f.edit.take() {
@@ -494,7 +491,7 @@ impl Wire {
         if f.worker_init.is_none() && v::measure(&f)? > self.limits.ports.frame - 13 {
             if self.native {
                 let success = f.value.is_ok();
-                let kind = if evaluating || matches!(f.value, Ok(v::Value::Eval(_))) {
+                let kind = if evaluating {
                     protocol::ResultKind::Eval
                 } else {
                     protocol::ResultKind::Lifecycle
@@ -527,7 +524,7 @@ impl Wire {
             f.loaded = false;
             f.render_requested = false;
             f.busy = worker.then_some(false);
-            // The host must still skip the REPL poll if entry never reached Eval.
+            // The host must still know that entry stopped before the operation began.
             f.error_detail = f.error_detail.filter(|d| *d == v::ErrorDetail::Entry);
         }
         let success = f.value.is_ok();

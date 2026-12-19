@@ -373,11 +373,6 @@ impl Targets<'_> {
                     "source checks are unsupported for Steel builtin yinz:{tag}; {detail}"
                 ));
             },
-            Destination::Repl => {
-                report
-                    .diagnostics
-                    .push(format!("yinz:{tag} is a REPL builtin with no source check"));
-            },
         }
         print_report(&report, json, None, Some(builtin))
     }

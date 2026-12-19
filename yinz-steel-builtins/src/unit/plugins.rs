@@ -177,7 +177,13 @@ fn the_test_host_refuses_own_pane_commands_only_from_plugins_without_a_pane() {
             "{declaration}\n(define (load configuration) (yinz-command (hash \"RenamePluginPane\" (list 42 \"x\"))) (yinz-command \"HideSelf\"))"
         );
         std::panic::catch_unwind(|| {
-            plugin_with_source("repl", &source, configuration, BTreeMap::new(), "")
+            plugin_with_source(
+                "agent-opencode",
+                &source,
+                configuration,
+                BTreeMap::new(),
+                "",
+            )
         })
         .map(|(_, host)| host.lock().unwrap().commands.len())
     };
@@ -255,7 +261,7 @@ fn builtin_harness_records_fs_write_and_web_request_bytevectors_as_legacy_bytes(
     let raw = Arc::new(Mutex::new(Vec::new()));
     let observed = raw.clone();
     let (mut runtime, host) = plugin_with_command_observer(
-        "repl",
+        "agent-opencode",
         "(define (load configuration) json-null)",
         json!({}),
         [

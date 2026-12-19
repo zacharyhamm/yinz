@@ -126,7 +126,7 @@ fn sample(command: CommandType) -> TypedReply {
         Clients | Plugins | TabIds => json!([7, 8]),
         NullableTabId => json!(14),
         NewTabPane | NullableNewTabPane => json!({"tab_id":7,"pane_id":{"Terminal":3}}),
-        PluginIds => samples(HOST)[23]["HostReply"]["reply"]["Ok"].take(),
+        PluginIds => samples(HOST)[22]["HostReply"]["reply"]["Ok"].take(),
         PluginInfo => json!({"pluginId":5,"background":false,"pane":null}),
         PluginCheck => json!({"diagnostics":["a"],"warnings":["b"],"permissions":["AuthorPlugins"],
             "formatted_source":"x","pane":"none","outline":[{"kind":"Define","line":1,"text":"x"}]}),

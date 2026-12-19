@@ -15,7 +15,7 @@ pub use session::*;
 pub const VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const CODEC: FrameCodec = FrameCodec::new(MAX_FRAME);
-pub const CAPABILITIES: [&str; 6] = ["render", "pipe", "palette", "web", "workers", "eval"];
+pub const CAPABILITIES: [&str; 5] = ["render", "pipe", "palette", "web", "workers"];
 pub const NATIVE: &str = "yinz-steel-native/1";
 /// Private builtin runner payload and permission cancellation marker.
 #[doc(hidden)]
@@ -183,7 +183,7 @@ pub struct Call {
     #[cfg_attr(any(test, feature = "schema"), schemars(extend("const" = "restore")))]
     pub entry: Entry,
     #[serde(default, skip_serializing_if = "Group::is_start")]
-    #[cfg_attr(any(test, feature = "schema"), schemars(extend("enum" = ["continue", "reset_display"])))]
+    #[cfg_attr(any(test, feature = "schema"), schemars(extend("const" = "continue")))]
     pub group: Group,
     pub operation: Operation,
 }
@@ -283,13 +283,6 @@ pub struct Render {
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Eval {
-    pub source: String,
-}
-
-#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Retire {
     #[serde(deserialize_with = "object")]
     pub client: Actor,
@@ -316,13 +309,6 @@ pub struct Message {
 #[serde(deny_unknown_fields)]
 pub struct Status {
     pub finished: bool,
-}
-
-#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Values {
-    pub values: Vec<String>,
 }
 
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
@@ -435,7 +421,6 @@ pub enum Group {
     #[default]
     Start,
     Continue,
-    ResetDisplay,
 }
 impl Group {
     fn is_start(&self) -> bool {
@@ -459,7 +444,6 @@ pub enum Operation {
     Pipe(Delivery),
     Palette(Delivery),
     Web(Web),
-    Eval(Eval),
     Describe(Configuration),
     DescribeNames,
     Message(Message),
@@ -473,7 +457,6 @@ pub enum Value {
     Frame(String),
     Unchanged,
     Status(Status),
-    Eval(Values),
     Pane(Json),
     Names(Json),
 }
@@ -572,16 +555,7 @@ fn end_variant<'de, A: de::MapAccess<'de>, T>(mut map: A, value: T) -> Result<T,
 }
 tagged!(Role, [Parent = "parent"], [Worker = "worker"], []);
 tagged!(Entry, [Enter = "enter", Restore = "restore"], [], []);
-tagged!(
-    Group,
-    [
-        Start = "start",
-        Continue = "continue",
-        ResetDisplay = "reset_display"
-    ],
-    [],
-    []
-);
+tagged!(Group, [Start = "start", Continue = "continue"], [], []);
 tagged!(
     Origin,
     [Setup = "setup", Eval = "eval", Bind = "bind"],
@@ -607,7 +581,6 @@ tagged!(
         Pipe,
         Palette,
         Web,
-        Eval,
         Describe,
         Message,
         Event
@@ -617,7 +590,7 @@ tagged!(
 tagged!(
     Value,
     [Unit = "Unit", Unchanged = "Unchanged"],
-    [Status, Eval],
+    [Status],
     [Frame, Pane, Names]
 );
 tagged!(

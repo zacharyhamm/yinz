@@ -354,8 +354,8 @@ fn host_script(
             "status" => None,
             "save" => Some(2),
             "held" if mode == "host-pending" => Some(3),
-            "load" | "permission" | "answer" | "held" => Some(1),
-            "unload" if mode == "host-pending" => Some(1),
+            // Cleanup acts for the instance owner, not the last caller.
+            "load" | "permission" | "answer" | "held" | "unload" | "cancel" => Some(1),
             _ => Some(2),
         };
         assert_eq!(actor.as_ref().map(|a| a.id), expected, "{step}");

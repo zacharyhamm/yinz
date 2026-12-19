@@ -824,124 +824,6 @@ fn close_pane_by_ref_targets_only_the_named_supervisor() {
 }
 
 #[test]
-fn repl_connects_automatically_and_preserves_input_and_output_behavior() {
-    let session = Session::with_setup(|dir| {
-        let config = dir.join("config.kdl");
-        let source = std::fs::read_to_string(&config).unwrap();
-        std::fs::write(
-            config,
-            source.replace("detachable_panes false", "detachable_panes true"),
-        )
-        .unwrap();
-    });
-    let expression = r#"(define id (hash-ref (yinz-command "GetPluginIds") "plugin_id")) (if (number? id) (+ 20 22) (error "missing plugin ID"))"#;
-    let output = command(session.0.path())
-        .args(["repl", "--eval", expression])
-        .output()
-        .unwrap();
-    assert_eq!(success(output), json!(42));
-    assert_eq!(
-        success(session.run(&["repl"], Some("(define answer 6)\n(* answer 7)\n"))),
-        json!(42)
-    );
-    for input in [None, Some("(display \"before\") (error \"failed\")")] {
-        let args = if input.is_some() {
-            vec!["repl"]
-        } else {
-            vec!["repl", "--eval", "(display \"before\") (error \"failed\")"]
-        };
-        let output = session.run(&args, input);
-        assert!(!output.status.success());
-        assert_eq!(output.stdout, b"before");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("failed"));
-    }
-
-    // A real pane supplies session metadata and a terminal for interactive input.
-    let output = session.run(
-        &[
-            "action",
-            "new-pane",
-            "--",
-            env!("CARGO_BIN_EXE_yinz"),
-            "repl",
-        ],
-        None,
-    );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let pane = String::from_utf8(output.stdout).unwrap();
-    let pane = pane.trim();
-    success(session.run(
-        &[
-            "action",
-            "pane-wait",
-            pane,
-            "--contains",
-            "Connected to Yinz session portable-test.",
-        ],
-        None,
-    ));
-    let terminal = pane.strip_prefix("terminal_").unwrap();
-    let output = session.run(
-        &[
-            "action",
-            "write-chars",
-            "--pane-id",
-            terminal,
-            "(define answer\n  42)\nmissing-name\n",
-        ],
-        None,
-    );
-    assert!(output.status.success());
-    // The error prefix can scroll out of a short pane before the full diagnostic arrives.
-    let error_wait = session.run(
-        &[
-            "action",
-            "pane-wait",
-            pane,
-            "--contains",
-            "Cannot reference an identifier",
-        ],
-        None,
-    );
-    if !error_wait.status.success() {
-        let dump = session.run(&["action", "dump-screen", "--pane-id", pane], None);
-        eprintln!(
-            "REPL viewport at timeout: {}",
-            String::from_utf8_lossy(&dump.stdout)
-        );
-    }
-    success(error_wait);
-    assert!(session
-        .run(
-            &[
-                "action",
-                "write-chars",
-                "--pane-id",
-                terminal,
-                "(display \"answer=\") (+ answer 1)\n"
-            ],
-            None,
-        )
-        .status
-        .success());
-    success(session.run(
-        &["action", "pane-wait", pane, "--contains", "answer=43"],
-        None,
-    ));
-    assert!(session
-        .run(
-            &["action", "write-chars", "--pane-id", terminal, ":quit\n"],
-            None,
-        )
-        .status
-        .success());
-}
-
-#[test]
 fn background_operations_data_revisions_and_waits_work_without_chat() {
     let session = Session::new();
     let pane = session.1.as_str();
@@ -2334,156 +2216,6 @@ fn attached_client_capture_retains_early_exit_output() {
 #[path = "terminal_startup_size.rs"]
 mod terminal_startup_size;
 
-fn verified_repl_session() -> Session {
-    Session::start_with_command(
-        |dir, start| {
-            // Use the server's verified running image for Steel's compact capture transport.
-            start.env_remove("YINZ_COMPILATION_WORKER");
-            let config = dir.join("config.kdl");
-            let contents = std::fs::read_to_string(&config).unwrap();
-            std::fs::write(
-                config,
-                contents.replace("detachable_panes false", "detachable_panes true"),
-            )
-            .unwrap();
-        },
-        true,
-    )
-}
-
-#[test]
-fn repl_verified_server_combines_eval_and_poll_output() {
-    let session = verified_repl_session();
-    let expression = r#"(begin (display "eval-")
-        (%async-enqueue %async-client #f (lambda () (display "poll-"))) 42)"#;
-    let reply = session.run(&["repl", "--eval", expression], None);
-    assert!(
-        reply.status.success(),
-        "{}",
-        String::from_utf8_lossy(&reply.stderr)
-    );
-    assert_eq!(reply.stdout, b"eval-poll-42\n");
-}
-
-#[test]
-fn repl_oversized_reply_keeps_session() {
-    let session = verified_repl_session();
-    let reply = session.run(&["repl","--eval",r#"(begin (display "kept")
-        (%async-enqueue %async-client #f (lambda () (display (make-string 16777216 (integer->char 0))))) 42)"#],None);
-    assert!(
-        reply.status.success(),
-        "{}",
-        String::from_utf8_lossy(&reply.stderr)
-    );
-    assert_eq!(reply.stdout, b"kept42\n");
-    let reply = session.run(
-        &["repl"],
-        Some(
-            r#"(begin
-        (%async-enqueue %async-client #f (lambda () (display "poll-ok") (error "poll-failed")))
-        (display (make-string 16777216 (integer->char 0))) 42)"#,
-        ),
-    );
-    assert!(!reply.status.success());
-    assert_eq!(reply.stdout, b"poll-ok");
-    assert!(String::from_utf8_lossy(&reply.stderr).contains("poll-failed"));
-
-    let reference = session.0.path().join("repl.ref");
-    let pane = session.run(
-        &[
-            "action",
-            "new-pane",
-            "--",
-            "/bin/sh",
-            "-c",
-            r#"printf %s "$YINZ_PANE_REF" > "$1"; exec "$2" repl"#,
-            "repl",
-            reference.to_str().unwrap(),
-            env!("CARGO_BIN_EXE_yinz"),
-        ],
-        None,
-    );
-    assert!(
-        pane.status.success(),
-        "{}",
-        String::from_utf8_lossy(&pane.stderr)
-    );
-    let pane = std::str::from_utf8(&pane.stdout).unwrap().trim();
-    let wait = |text: &str| {
-        // pane-wait matches physical rows. Check the complete diagnostic
-        // across soft wraps after observing its final words.
-        let observed =
-            success(session.run(&["action", "pane-wait", pane, "--contains", text], None));
-        observed["viewport"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|line| line.as_str().unwrap())
-            .collect::<String>()
-    };
-    wait("Connected to Yinz session portable-test.");
-    let reference = std::fs::read_to_string(reference).unwrap();
-    assert!(!reference.is_empty());
-    let send = |input: &str| {
-        let result = command(session.0.path())
-            .env("YINZ_PANE_REF", &reference)
-            .args(["action", "write-chars", "--pane-id", pane, input])
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-    };
-    send("(define runs 0)\n(begin (set! runs (+ runs 1)) (display (make-string 16777216 (integer->char 0))) 42)\n");
-    assert!(wait("96 MiB").contains("result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB"));
-    send("(display \"recovered=\") (+ 100 runs)\n");
-    wait("recovered=101");
-    send("(begin (set! runs (+ runs 1)) (display (make-string 6291456 (integer->char 0))) (%async-enqueue %async-client #f (lambda () (display (make-string 6291456 (integer->char 0))))) 42)\n");
-    assert!(wait("IPC limit").contains("REPL reply exceeds the 64 MiB IPC limit"));
-    send("(display \"recovered=\") (+ 100 runs)\n");
-    wait("recovered=102");
-    send(":quit\n");
-}
-
-#[test]
-fn v1_repl_short_eval_with_session_host_access() {
-    let session = Session::new();
-    let expression = r#"(if (number? (hash-ref (yinz-command "GetPluginIds") "plugin_id")) (+ 20 22) (error "missing plugin ID"))"#;
-    assert_eq!(
-        success(session.run(&["repl", "-e", expression], None)),
-        json!(42)
-    );
-}
-
-#[test]
-fn v1_repl_reports_missing_eval_capability() {
-    let session = Session::start_with_command(
-        |dir, start| {
-            // Only the REPL should launch the strict peer with no capabilities.
-            std::fs::write(
-                dir.join("config.kdl"),
-                "detachable_panes false\nload_plugins clear-defaults=true\n",
-            )
-            .unwrap();
-            let worker = dir.join("v1_peer");
-            std::fs::write(
-                worker.with_extension("py"),
-                include_str!("../../yinz-plugin-host/src/unit/v1_peer.py"),
-            )
-            .unwrap();
-            yinz_test_support::write_warm_script(&worker, r#"exec python3 -I -B "$0.py""#);
-            start
-                .env("YINZ_COMPILATION_WORKER", &worker)
-                .env("YINZ_TEST_WORKER_GENERATION", &worker);
-        },
-        false,
-    );
-    let out = session.run(&["repl", "-e", "42"], None);
-    failure(out, "runner strict 1 lacks capability eval");
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod manifests {
     use super::*;
@@ -3681,7 +3413,7 @@ fn plugin_status_pins_session_and_transport_failure() {
             "plugins",
             "status",
             "strider",
-            "repl",
+            "link",
             "strider",
             "plugin_42",
         ])
@@ -3758,7 +3490,7 @@ fn plugin_status_pins_session_and_transport_failure() {
         };
         anyhow::ensure!(
             request.operation == PluginOperation::Inspect
-                && request.target.as_deref() == Some("repl"),
+                && request.target.as_deref() == Some("link"),
             "unexpected second request: {request:?}"
         );
         // The second connection closed without a reply. Keep listening to detect a retry.
@@ -3785,7 +3517,7 @@ fn plugin_status_pins_session_and_transport_failure() {
     assert_eq!(rows[0], "yinz:strider declared runner: steel (not loaded)");
     assert!(
         rows[1].starts_with(
-            "yinz:repl declared runner: repl (runtime status unknown: session disconnected"
+            "yinz:link declared runner: sdk (runtime status unknown: session disconnected"
         ),
         "{rows:?}"
     );
@@ -3831,7 +3563,7 @@ fn plugin_status_interrupts_inspect() {
                 "plugins",
                 "status",
                 "strider",
-                "repl",
+                "link",
             ])
             .spawn()
             .unwrap();
@@ -3978,6 +3710,7 @@ fn builtin_sdk_inspection_offline() {
         &stale,
         &install.join("test-fixture-unknown.scm"),
         &install.join("strider.scm"),
+        &install.join("repl.scm"),
     ] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, scheme).unwrap();
@@ -3990,13 +3723,17 @@ fn builtin_sdk_inspection_offline() {
         ("test-fixture", "sdk"),
         ("test-fixture-unknown", "sdk"),
         ("strider", "steel"),
-        ("repl", "repl"),
     ] {
         assert!(list["builtins"].as_array().unwrap().contains(&json!({
             "location": format!("yinz:{tag}"),
             "runner_kind": runner_kind,
         })));
     }
+    assert!(list["builtins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["location"] != "yinz:repl"));
     for name in ["test-fixture", "sdk", "yinz:%74est-fixture"] {
         let report = success(run(&["check", name, "--json"]));
         assert_eq!(
@@ -4027,7 +3764,7 @@ fn builtin_sdk_inspection_offline() {
             &["check", "strider"],
             "check the installed source with --file",
         ),
-        (&["check", "repl"], "no source check"),
+        (&["check", "yinz:repl"], "unknown builtin plugin"),
     ] {
         let out = run(&[args, &["--json"]].concat());
         assert!(!out.status.success());

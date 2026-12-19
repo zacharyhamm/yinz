@@ -4932,10 +4932,7 @@
               "$ref": "#/definitions/Group"
             }
           ],
-          "enum": [
-            "continue",
-            "reset_display"
-          ]
+          "const": "continue"
         },
         "operation": {
           "$ref": "#/definitions/Operation"
@@ -7296,18 +7293,6 @@
         "restore"
       ],
       "type": "string"
-    },
-    "Eval": {
-      "additionalProperties": false,
-      "properties": {
-        "source": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "source"
-      ],
-      "type": "object"
     },
     "Event": {
       "oneOf": [
@@ -9815,8 +9800,7 @@
     "Group": {
       "enum": [
         "start",
-        "continue",
-        "reset_display"
+        "continue"
       ],
       "type": "string"
     },
@@ -12538,18 +12522,6 @@
           },
           "required": [
             "Web"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "Eval": {
-              "$ref": "#/definitions/Eval"
-            }
-          },
-          "required": [
-            "Eval"
           ],
           "type": "object"
         },
@@ -28058,18 +28030,6 @@
         {
           "additionalProperties": false,
           "properties": {
-            "Eval": {
-              "$ref": "#/definitions/Values"
-            }
-          },
-          "required": [
-            "Eval"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
             "Pane": true
           },
           "required": [
@@ -28088,21 +28048,6 @@
           "type": "object"
         }
       ]
-    },
-    "Values": {
-      "additionalProperties": false,
-      "properties": {
-        "values": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "values"
-      ],
-      "type": "object"
     },
     "WarpHiddenPane": {
       "additionalProperties": false,

@@ -97,7 +97,7 @@ impl Probe {
         }
         assert!(self.stages.len() < 3, "unexpected additional staged frame");
         let (phase, reply_ok) = match request {
-            Request::Call(_) | Request::Next(_) | Request::Poll(_) => (Stage::Call, None),
+            Request::Call(_) | Request::Next(_) => (Stage::Call, None),
             Request::HostReply(reply) => {
                 let after_cap = self.stages.last().is_some_and(|stage| {
                     stage.phase == Stage::HostReply && stage.failure == Some(StageFailure::Cap)
@@ -282,14 +282,13 @@ fn reaped(pid: u32) {
 }
 
 fn assert_recovery(worker: &mut WorkerRuntime, pid: u32) {
-    let answer = if worker.wire.is_some() {
-        worker
-            .acting(Entry::Enter(acting_client()))
-            .eval("(+ 40 2)")
+    if worker.wire.is_some() {
+        let tick = worker.acting(Entry::Enter(acting_client())).tick();
+        tick.unwrap().result.unwrap();
     } else {
-        worker.eval("(+ 40 2)")
-    };
-    assert_eq!(answer.unwrap().result.unwrap(), ["42"]);
+        let answer = worker.eval("(+ 40 2)").unwrap();
+        assert_eq!(answer.result.unwrap(), ["42"]);
+    }
     assert_eq!(worker.process_id(), pid);
 }
 
@@ -430,7 +429,7 @@ fn worker_call_reserve_failure_is_unsent_and_preserves_pid() {
 }
 
 #[test]
-fn worker_call_reserve_failure_on_repl_poll_is_unsent() {
+fn worker_call_reserve_failure_in_group_is_unsent() {
     let mut worker = history();
     let pid = worker.process_id();
     {
@@ -445,7 +444,7 @@ fn worker_call_reserve_failure_on_repl_poll_is_unsent() {
             fault: Some(Stage::Call),
             ..Probe::default()
         });
-        let error = group.repl_poll().unwrap_err();
+        let error = group.tick().unwrap_err();
         let stage = assert_unsent(&mut group, StageFailure::Reserve);
         assert_reserve_error(&error, &stage);
         assert!(!group.failed());
@@ -454,9 +453,9 @@ fn worker_call_reserve_failure_on_repl_poll_is_unsent() {
     let eval = group.eval("answer").unwrap();
     assert_eq!(eval.result.unwrap(), ["42"]);
     assert!(eval.output.is_empty() && eval.logs.is_empty());
-    let poll = group.repl_poll().unwrap();
-    poll.result.unwrap();
-    assert!(poll.output.is_empty() && poll.logs.is_empty());
+    let tick = group.tick().unwrap();
+    tick.result.unwrap();
+    assert!(tick.output.is_empty() && tick.logs.is_empty());
     assert_eq!(group.process_id(), pid);
 }
 
@@ -861,13 +860,19 @@ fn round_trip(runtime: &mut WorkerRuntime, scope: &native_scope::Scope) {
             Ok(json!(text))
         }
     });
-    let source = r#"(utf8-length (yinz-command "large reply"))"#;
-    let reply = if runtime.wire.is_some() {
-        runtime.acting(Entry::Enter(acting_client())).eval(source)
+    if runtime.wire.is_some() {
+        // The wired plugin displays the reply's length from its update hook.
+        let reply = runtime
+            .acting(Entry::Enter(acting_client()))
+            .update(json!("InputReceived"))
+            .unwrap();
+        reply.result.unwrap();
+        assert_eq!(reply.output, "9437184");
     } else {
-        runtime.eval(source)
-    };
-    assert_eq!(reply.unwrap().result.unwrap(), ["9437184"]);
+        let source = r#"(utf8-length (yinz-command "large reply"))"#;
+        let reply = runtime.eval(source).unwrap();
+        assert_eq!(reply.result.unwrap(), ["9437184"]);
+    }
     scope.mark("bytes9437184", 35);
     assert_recovery(runtime, pid);
     assert!(runtime.process.status().unwrap().is_none());
@@ -1629,14 +1634,14 @@ fn actor_call_unsent() {
     let mut g = w.group();
     let enter = Entry::Enter(acting_client());
     let restore = Entry::Restore(acting_client());
-    // Refusal before the first exchange cannot create a Poll continuation.
+    // Refusal before the first exchange cannot create a continuation.
     let before = g.group;
     g.probe = Some(Probe {
         capture_wire: true,
         source_len: Some(MAX_SOURCE_BYTES + 1),
         ..Default::default()
     });
-    let error = g.acting(enter.clone()).eval("42").unwrap_err();
+    let error = g.eval("42").unwrap_err();
     assert_eq!(error.to_string(), "Steel source exceeds 8 MiB");
     let probe = g.probe.take().unwrap();
     assert_eq!(probe.exchanges, 0);
@@ -1648,12 +1653,8 @@ fn actor_call_unsent() {
         capture_wire: true,
         ..Default::default()
     });
-    g.acting(restore.clone())
-        .repl_poll()
-        .unwrap()
-        .result
-        .unwrap();
-    check_transfer(&mut g, 4, r#"{"Call":"Tick"}"#, false);
+    g.acting(enter.clone()).tick().unwrap().result.unwrap();
+    check_transfer(&mut g, 2, r#"{"Call":"Tick"}"#, false);
     g.eval("(define saved 42)").unwrap().result.unwrap();
     for test in 0..5 {
         let before = g.group;
@@ -1663,7 +1664,7 @@ fn actor_call_unsent() {
             ..Default::default()
         });
         let error = match test {
-            0 => g.acting(restore.clone()).repl_poll().unwrap_err(),
+            0 => g.acting(restore.clone()).tick().unwrap_err(),
             1 => g.acting(enter.clone()).tick().unwrap_err(),
             2 => g
                 .acting(Entry::Enter(Actor {
@@ -1673,12 +1674,7 @@ fn actor_call_unsent() {
                 .tick()
                 .unwrap_err(),
             3 => g
-                .eval_request(
-                    "0",
-                    Some(Path::new(std::ffi::OsStr::from_bytes(b"\xff"))),
-                    None,
-                    Some(enter.clone()),
-                )
+                .eval_with_path("0", Some(Path::new(std::ffi::OsStr::from_bytes(b"\xff"))))
                 .unwrap_err(),
             _ => g.acting(restore.clone()).update(json!(null)).unwrap_err(),
         };
@@ -1691,14 +1687,7 @@ fn actor_call_unsent() {
         if test < 2 {
             assert_reserve_error(&error, &probe.stages[0]);
         }
-        assert_eq!(
-            g.acting(enter.clone())
-                .eval("saved")
-                .unwrap()
-                .result
-                .unwrap(),
-            ["42"]
-        );
+        assert_eq!(g.eval("saved").unwrap().result.unwrap(), ["42"]);
         assert_eq!(g.process_id(), pid);
     }
 }
@@ -1710,7 +1699,7 @@ fn actor_call_real_worker() {
     for (tag, op) in [
         (2, r#"{"Call":"Tick"}"#),
         (2, r#"{"Next":"Tick"}"#),
-        (4, r#"{"Poll":"Tick"}"#),
+        (4, r#"{"Next":"Tick"}"#),
     ] {
         g.probe = Some(Probe {
             capture_wire: true,
@@ -1718,7 +1707,7 @@ fn actor_call_real_worker() {
         });
         if tag == 4 {
             g.acting(Entry::Restore(acting_client()))
-                .repl_poll()
+                .tick()
                 .unwrap()
                 .result
                 .unwrap();
@@ -1941,7 +1930,7 @@ fn ordinary_wire(native: bool) {
         assert_eq!(ready["Ready"]["exchange_id"], 1);
         assert_eq!(ready["Ready"]["version"], 1);
         assert_eq!(ready["Ready"]["runner"]["name"], "steel");
-        let mut caps = vec!["render", "pipe", "palette", "web", "workers", "eval"];
+        let mut caps = vec!["render", "pipe", "palette", "web", "workers"];
         if native {
             caps.push("yinz-steel-native/1")
         }
@@ -2245,40 +2234,31 @@ fn v1_native_exact_fit_describe_and_load() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn v1_native_repl_compact_captures_keep_session() {
+fn v1_native_compact_captures_keep_session() {
     let mut w = reduced(true, Box::new(|_, _, _| panic!()));
     let _dir = initialize_with(
         &mut w,
-        "(define zeros (make-string 1366 (integer->char 0)))",
+        r#"(define zeros (make-string 1366 (integer->char 0)))
+        (define (update event) (display "kept")
+          (%async-enqueue %async-client #f (lambda () (display zeros))) #f)"#,
     );
     let pid = w.process_id();
     // Six JSON bytes per NUL exceed the 8192-byte frame within the 2048-byte display budget.
     let mut group = w.group();
-    let eval = group
+    let update = group
         .acting(Entry::Enter(acting_client()))
-        .eval(
-            r#"(begin (display "kept")
-            (%async-enqueue %async-client #f (lambda () (display zeros))) 42)"#,
-        )
+        .update(json!("InputReceived"))
         .unwrap();
-    assert_eq!(eval.result.unwrap(), ["42"]);
-    assert_eq!(eval.output, "kept");
-    let poll = group
+    update.result.unwrap();
+    // The update's own poll drains the callback into the same capture.
+    assert_eq!(update.output, format!("kept{}", "\0".repeat(1366)));
+    let tick = group
         .acting(Entry::Restore(acting_client()))
-        .repl_poll()
+        .tick()
         .unwrap();
-    poll.result.unwrap();
-    assert_eq!(poll.output, "\0".repeat(1366));
+    tick.result.unwrap();
+    assert!(tick.output.is_empty());
     drop(group);
-    let eval = w
-        .acting(Entry::Enter(acting_client()))
-        .eval("(begin (display zeros) 42)")
-        .unwrap();
-    assert!(eval.eval_limit);
-    assert_eq!(
-        eval.result.unwrap_err().to_string(),
-        protocol::FINISHED_LIMIT_MESSAGE
-    );
     assert_recovery(&mut w, pid);
 }
 
@@ -2286,7 +2266,11 @@ fn v1_native_repl_compact_captures_keep_session() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn v1_confined_unsent_and_reuse() {
     for native in [false, true] {
-        let (_root, mut w, init) = v1_session(native, v1::Role::Parent, "(define saved 42)");
+        let (_root, mut w, init) = v1_session(
+            native,
+            v1::Role::Parent,
+            "(define saved 42) (define (update event) (display saved) #f)",
+        );
         init.result.unwrap();
         let pid = w.process_id();
         let trace = record_wire(&mut w);
@@ -2302,10 +2286,9 @@ fn v1_confined_unsent_and_reuse() {
             .is_err());
         assert!(trace.lock().unwrap().iter().all(Vec::is_empty));
         assert!(!group.failed());
-        assert_eq!(
-            group.acting(actor).eval("saved").unwrap().result.unwrap(),
-            ["42"]
-        );
+        let update = group.acting(actor).update(json!("InputReceived")).unwrap();
+        update.result.unwrap();
+        assert_eq!(update.output, "42");
         assert_eq!(group.process_id(), pid);
         assert_eq!(group.wire.as_ref().unwrap().current(), 3);
     }
@@ -2313,7 +2296,7 @@ fn v1_confined_unsent_and_reuse() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn v1_confined_actor_load_pipe_and_poll() {
+fn v1_confined_actor_load_pipe_and_tick() {
     for native in [false, true] {
         let (_root, mut w, init) = v1_session(
             native,
@@ -2332,7 +2315,7 @@ fn v1_confined_actor_load_pipe_and_poll() {
         assert_eq!(pipe.output, "pipe");
         group
             .acting(Entry::Restore(acting_client()))
-            .repl_poll()
+            .tick()
             .unwrap()
             .result
             .unwrap();
@@ -2349,7 +2332,7 @@ fn v1_confined_actor_load_pipe_and_poll() {
                 json!({"Pipe":{"message":{"name":"hi"}}}),
                 json!("continue"),
             ),
-            (5, json!("Tick"), json!("reset_display")),
+            (5, json!("Tick"), json!("continue")),
         ] {
             let msg = STEEL_CODEC.read_json::<Value>(&mut rest).unwrap();
             assert_eq!(msg["Call"]["actor"], json!(acting_client()));
@@ -2373,38 +2356,32 @@ fn v1_confined_actor_load_pipe_and_poll() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn v1_reduced_eval_value_admission() {
     for native in [false, true] {
-        let mut w = reduced(native, Box::new(|_, _, _| panic!()));
-        let _dir = initialize_parent(&mut w);
-        let pid = w.process_id();
         // Each formatted string includes two quotes. Check the individual
         // formatter and the cumulative budget independently of display.
-        for (source, expected) in [
-            (r#"(make-string 2046 #\x)"#, vec![2048]),
-            (
-                r#"(make-string 1022 #\x) (make-string 1022 #\y)"#,
-                vec![1024, 1024],
-            ),
-            (r#"(make-string 2047 #\x)"#, vec![]),
-            (r#"(make-string 1022 #\x) (make-string 1023 #\y)"#, vec![]),
+        for (source, accepted) in [
+            (r#"(make-string 2046 #\x)"#, true),
+            (r#"(make-string 1022 #\x) (make-string 1022 #\y)"#, true),
+            (r#"(make-string 2047 #\x)"#, false),
+            (r#"(make-string 1022 #\x) (make-string 1023 #\y)"#, false),
         ] {
-            let result = w
-                .acting(Entry::Enter(acting_client()))
-                .eval(&format!(r#"(display "kept") {source}"#))
-                .unwrap();
+            let w = reduced(native, Box::new(|_, _, _| panic!()));
+            let source = format!(r#"(display "kept") {source}"#);
+            let (_root, mut w, result) = initialize_session(w, v1::Role::Parent, &source);
             assert_eq!(result.output, "kept");
             assert!(!result.eval_limit && !result.entry_failed);
-            if expected.is_empty() {
-                let error = result.result.unwrap_err();
+            if !accepted {
+                let error = result.result.unwrap_err().into_error();
                 assert!(
                     format!("{error:#}").contains("Steel values exceed"),
                     "{error:#}"
                 );
             } else {
-                let values = result.result.unwrap();
-                assert_eq!(values.iter().map(String::len).collect::<Vec<_>>(), expected);
+                // Module values are admitted against the budget but never leave the runner.
+                assert!(result.result.unwrap().is_empty());
+                let pid = w.process_id();
+                assert_recovery(&mut w, pid);
             }
         }
-        assert_recovery(&mut w, pid);
     }
 
     // Exercise the receiving side independently. A correct runner never
@@ -2532,19 +2509,21 @@ fn v1_mixed_nested_reply_limits() {
             native,
             Box::new(move |_, _, _| Ok(json!("x".repeat(8192 - 23 + usize::from(over))))),
         );
-        let _dir = initialize_parent(&mut w);
+        let _dir = initialize_with(
+            &mut w,
+            &format!("(define (update event) (display (string-length {CATCH_HOST_ERROR})) #f)"),
+        );
         let pid = w.process_id();
         let trace = record_wire(&mut w);
         let out = w
             .acting(Entry::Enter(acting_client()))
-            .eval(&format!("(string-length {CATCH_HOST_ERROR})"))
-            .unwrap()
-            .result
+            .update(json!("InputReceived"))
             .unwrap();
+        out.result.unwrap();
         let private = native && !over;
         assert_eq!(
-            out,
-            [if private { 8169 } else { FALLBACK.len() }.to_string()]
+            out.output,
+            if private { 8169 } else { FALLBACK.len() }.to_string()
         );
         let data = trace.lock().unwrap();
         let mut rest = data[1].as_slice();
@@ -2567,13 +2546,11 @@ fn v1_mixed_nested_reply_limits() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn v1_mixed_terminal_pair_limits() {
     let mut w = reduced(true, Box::new(|_, _, _| panic!()));
-    let _dir = initialize_parent(&mut w);
+    let _dir = initialize_with(
+        &mut w,
+        r#"(define (render r c) (yinz-log "paired") (make-string 8161 #\x))"#,
+    );
     let actor = Entry::Enter(acting_client());
-    w.acting(actor.clone())
-        .eval(r#"(define (render r c) (yinz-log "paired") (make-string 8161 #\x))"#)
-        .unwrap()
-        .result
-        .unwrap();
     let trace = record_wire(&mut w);
     let render = w.acting(actor.clone()).render(4, 10).unwrap();
     assert_eq!(render.result.unwrap().frame.unwrap(), "x".repeat(8161));

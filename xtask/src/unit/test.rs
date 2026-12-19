@@ -182,15 +182,11 @@ fn steel_native_unit_reservations_cover_exact_roster() {
         "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_update_preserves_output_limit))",
         "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_load_preserves_grouped_output_limit))",
         "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_output_limit_stops_batch))",
-        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::connected_repl_combined_overflow_recovers))",
-        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::connected_repl_preserves_legacy_replies))",
-        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::connected_repl_preserves_shared_log_budget))",
-        "(package(=yinz-plugin-host) & test(=plugin_process::tests::repl_reply_at_ipc_limit_and_one_over))",
+        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::update_hook_and_queued_jobs_share_the_log_budget))",
         "(package(=yinz-plugin-host) & test(=plugin_process::tests::git_probe_encoding_error_keeps_guest_chain))",
         "(package(=yinz-plugin-host) & test(=plugin_process::tests::data_fetch_encoding_error_keeps_guest_chain))",
         "(package(=yinz-plugin-host) & test(=plugin_process::tests::data_watch_encoding_error_preserves_registered_watch_and_guest_chain))",
         "(package(=yinz-plugin-host) & test(=plugin_process::tests::data_catalog_encoding_error_keeps_guest_chain))",
-        "(package(=yinz) & test(=repl_oversized_reply_keeps_session))",
     ] {
         assert!(filter.contains(case), "missing full-pool rule for {case}");
     }

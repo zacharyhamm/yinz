@@ -2791,77 +2791,6 @@ fn unloading_pending_plugin_stops_animation_before_executor_retirement() {
 }
 
 #[test]
-fn steel_repl_disconnect_unloads_only_its_active_pipe_owner() {
-    let mut test = TestBridge::new();
-    let plugin = PluginId::new(41);
-    // The REPL builtin declares no pane, like the source the ledger is told about here.
-    let mut context = test.context(41, 1, "(void)");
-    context.plugin_config = PluginConfig::from_run_plugin(&RunPlugin {
-        location: RunPluginLocation::Yinz(PluginTag::new("repl")),
-        ..Default::default()
-    })
-    .unwrap();
-    test.load(context).unwrap();
-    test.pipe(plugin, "owned-repl-pipe");
-    test.settle(plugin);
-    assert_eq!(
-        test.bridge
-            .repl_pipe_owners
-            .get(&plugin)
-            .map(String::as_str),
-        Some("owned-repl-pipe")
-    );
-    test.bridge
-        .cli_pipes_disconnected(&["unrelated-pipe".into()]);
-    assert!(test.bridge.run_plugin_of_plugin_id(plugin).is_some());
-    test.bridge
-        .cli_pipes_disconnected(&["owned-repl-pipe".into()]);
-    assert!(test.bridge.run_plugin_of_plugin_id(plugin).is_none());
-    assert!(test.bridge.repl_pipe_owners.is_empty());
-    test.bridge
-        .cli_pipes_disconnected(&["owned-repl-pipe".into()]);
-}
-
-#[test]
-fn steel_repl_disconnect_retires_a_cached_pipe_before_its_loader_runs() {
-    let mut test = TestBridge::new();
-    let plugin = PluginId::new(42);
-    let cancel = test.bridge.cancel_token(plugin);
-    test.bridge.loading_plugins.insert((
-        plugin,
-        RunPlugin {
-            location: RunPluginLocation::Yinz(PluginTag::new("repl")),
-            ..Default::default()
-        },
-    ));
-    test.bridge
-        .cached_events_for_pending_plugins
-        .insert(plugin, vec![]);
-    test.pipe(plugin, "loading-repl-pipe");
-    assert_eq!(
-        test.bridge
-            .repl_pipe_owners
-            .get(&plugin)
-            .map(String::as_str),
-        Some("loading-repl-pipe")
-    );
-    assert!(!test.bridge.cached_events_for_pending_plugins[&plugin].is_empty());
-    test.bridge
-        .cli_pipes_disconnected(&["loading-repl-pipe".into()]);
-    assert!(cancel.load(Ordering::Acquire));
-    assert_eq!(cancellation_marks(&test.bridge), vec![plugin]);
-    assert!(test
-        .bridge
-        .run_plugin_of_loading_plugin_id(plugin)
-        .is_none());
-    assert!(!test
-        .bridge
-        .cached_events_for_pending_plugins
-        .contains_key(&plugin));
-    assert!(test.bridge.repl_pipe_owners.is_empty());
-}
-
-#[test]
 fn a_stale_steel_failure_does_not_paint_an_error() {
     let mut test = TestBridge::new();
     let plugin_id = PluginId::new(7);
@@ -11111,18 +11040,34 @@ fn implicit_bridge_drop_collects_held_named_worker_after_mismatch() {
 }
 
 #[test]
-fn owned_cli_repl_records_eval_output_and_unblock() {
+fn owned_cli_pipe_records_command_output_and_unblock() {
     let mut test = TestBridge::new();
     let client = probe_client();
     test.connect(&[client]);
     let plugin = PluginId::new(41);
-    let mut context = test.attachment_context(41, client, "(void)");
-    context.plugin_config = PluginConfig::from_run_plugin(&RunPlugin {
-        location: RunPluginLocation::Yinz(PluginTag::new("repl")),
-        ..Default::default()
-    })
-    .unwrap();
+    let context = test.attachment_context(
+        41,
+        client,
+        r#"(define (pipe message)
+          (define stream (hash-ref (hash-ref message "source") "Cli"))
+          (define ids (yinz-command "GetPluginIds"))
+          (yinz-command (hash "CliPipeOutput" (list stream
+            (if (and (= (hash-ref ids "plugin_id") 41) (= (hash-ref ids "client_id") 2))
+              (hash-ref message "payload") "wrong identity"))))
+          (yinz-command (hash "UnblockCliPipeInput" stream))
+          #f)"#,
+    );
     test.load(context).unwrap();
+    let running = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(plugin, Some(client))
+        .unwrap();
+    *running.lock().unwrap().env().permissions.lock().unwrap() =
+        Some(HashSet::from([PermissionType::ReadCliPipes]));
+    drop(running);
     let instance = test.instance_id(plugin, client);
     let w = test.witness();
     w.watch(&[
@@ -11132,7 +11077,6 @@ fn owned_cli_repl_records_eval_output_and_unblock() {
     ]);
     let stream = "owned-probe";
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    let expression = r#"(let ((ids (yinz-command "GetPluginIds"))) (if (and (= (hash-ref ids "plugin_id") 41) (= (hash-ref ids "client_id") 2)) 73591 0))"#;
     test.bridge
         .pipe_messages(
             vec![(
@@ -11140,8 +11084,8 @@ fn owned_cli_repl_records_eval_output_and_unblock() {
                 Some(client),
                 PipeMessage::new(
                     PipeSource::Cli(stream.into()),
-                    "__yinz_repl_eval",
-                    &Some(expression.into()),
+                    "probe",
+                    &Some("73591".into()),
                     &None,
                     true,
                 ),
@@ -11155,14 +11099,11 @@ fn owned_cli_repl_records_eval_output_and_unblock() {
         .receiver::<ServerInstruction>()
         .try_iter()
         .filter_map(|(i, _)| match i {
-            ServerInstruction::CliPipeOutput(s, text) if s == stream => {
-                Some(serde_json::from_str::<serde_json::Value>(&text).unwrap())
-            },
+            ServerInstruction::CliPipeOutput(s, text) if s == stream => Some(text),
             _ => None,
         })
         .collect();
-    assert_eq!(outputs.len(), 1);
-    assert_eq!(outputs[0]["values"][0], "73591");
+    assert_eq!(outputs, ["73591"]);
     let prior = test.owner().wait(|r| r.checked.len() >= 3);
     drop(test);
     let end = w.snapshot();
@@ -11176,7 +11117,7 @@ fn owned_cli_repl_records_eval_output_and_unblock() {
         ]) {
             let o = r.verify(check);
             assert_eq!(o.command, kind);
-            assert_eq!(o.callbacks, ["Pipe", "Repl(owned-probe)"]);
+            assert_eq!(o.callbacks, ["Pipe"]);
             assert_eq!(
                 (o.site().plugin, o.site().instance, o.site().actor, o.thread),
                 (plugin, instance, client, r.id("slot:0"))
@@ -11630,192 +11571,46 @@ fn v1_render_assets_distinguish_unchanged_empty_and_tick() {
     );
 }
 
-fn targeted_repl(cached: bool, eval: bool, competitor: &str) {
-    check_repl_owner(cached, eval, competitor, None)
-}
-
-fn check_repl_owner(cached: bool, eval: bool, competitor: &str, broadcast: Option<bool>) {
+#[test]
+fn v1_cached_pipe_refusal_and_instance_completion() {
     let mut test = TestBridge::new();
     let client = probe_client();
     test.connect(&[client]);
     let plugin = PluginId::new(41);
-    let mut ctx = test.attachment_context(41, client, "(void)");
+    let mut context = test.attachment_context(41, client, "(void)");
     let run = RunPlugin {
-        location: RunPluginLocation::Yinz(PluginTag::new("repl")),
+        location: context.plugin_config.location.clone(),
         ..Default::default()
     };
-    ctx.plugin_config = PluginConfig::from_run_plugin(&run).unwrap();
-    let log = strict_peer(&test, &mut ctx, if eval { "eval" } else { "" });
+    let log = strict_peer(&test, &mut context, "");
+    test.bridge.loading_plugins.insert((plugin, run));
+    test.bridge.cache_plugin_events(plugin);
+    test.pipe(plugin, "A");
+    test.pipe(plugin, "B");
+    assert!(test.bridge.pending_pipes.has_recipient(plugin));
+    test.load(context).unwrap();
+    let before = wire_ops(&log);
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
-    let deliver = |test: &mut TestBridge, stream: &str, name: &str| {
-        let msg = PipeMessage::new(
-            PipeSource::Cli(stream.into()),
-            name,
-            &Some("42".into()),
-            &None,
-            true,
-        );
-        test.bridge
-            .pipe_messages(
-                vec![(Some(plugin), Some(client), msg)],
-                shutdown.clone(),
-                None,
-            )
-            .unwrap();
-    };
-    let broadcast_first = |test: &mut TestBridge| {
-        let queued = broadcast?;
-        let gate = (queued && !cached).then(|| test.hold_executor(plugin));
-        let message = PipeMessage::new(
-            PipeSource::Cli("broadcast".into()),
-            "__yinz_repl_eval",
-            &Some("42".into()),
-            &None,
-            false,
-        );
-        test.bridge
-            .pipe_messages(vec![(None, Some(client), message)], shutdown.clone(), None)
-            .unwrap();
-        assert!(!test.bridge.repl_pipe_owners.contains_key(&plugin));
-        if !queued {
-            test.settle(plugin);
-            let output = test.receiver::<ServerInstruction>().try_iter().filter(|(msg, _)| {
-                matches!(msg, ServerInstruction::CliPipeOutput(stream, _) if stream == "broadcast")
-            }).count();
-            assert_eq!(output, 1);
-            assert_eq!(test.pipe_acknowledgements(), ["broadcast"]);
-        }
-        gate
-    };
-    if cached {
-        test.bridge.loading_plugins.insert((plugin, run));
-        test.bridge.cache_plugin_events(plugin);
-        assert!(broadcast_first(&mut test).is_none());
-        deliver(&mut test, "A", "ordinary");
-        assert_eq!(test.bridge.repl_pipe_owners[&plugin], "A");
-        deliver(&mut test, "B", competitor);
-        assert!(test.bridge.pending_pipes.has_recipient(plugin));
-        test.load(ctx).unwrap();
-        test.bridge
-            .apply_cached_events_and_resizes_for_plugin(plugin, shutdown.clone())
-            .unwrap();
-    } else {
-        test.load(ctx).unwrap();
-        let gate = broadcast_first(&mut test);
-        deliver(&mut test, "A", "ordinary");
-        if let Some(gate) = gate {
-            gate.send(()).unwrap();
-        }
-        assert_eq!(test.bridge.repl_pipe_owners[&plugin], "A");
-        deliver(&mut test, "B", competitor);
-    }
+    test.bridge
+        .apply_cached_events_and_resizes_for_plugin(plugin, shutdown)
+        .unwrap();
     test.settle(plugin);
     let mut failures = test.pipe_failures();
     failures.sort();
-    if broadcast == Some(true) {
-        assert_eq!(failures, ["A", "B", "broadcast"]);
-    } else {
-        assert_eq!(failures, ["A", "B"]);
-    }
+    assert_eq!(failures, ["A", "B"]);
     assert!(!test.bridge.pending_pipes.has_recipient(plugin));
-    let before = wire_ops(&log);
-    assert_eq!(
-        before.iter().filter(|op| op.as_str() == "Eval").count(),
-        usize::from(broadcast == Some(false))
-    );
-    assert!(!before
-        .iter()
-        .any(|op| matches!(op.as_str(), "Pipe" | "Unload")));
-    test.bridge.cli_pipes_disconnected(&["B".into()]);
-    assert_eq!(test.bridge.repl_pipe_owners[&plugin], "A");
-    deliver(&mut test, "A", "__yinz_repl_eval");
-    test.settle(plugin);
-    let owner_reply = |test: &TestBridge| {
-        let mut outputs = vec![];
-        for (instruction, _) in test.receiver::<ServerInstruction>().try_iter() {
-            if let ServerInstruction::CliPipeOutput(stream, text) = instruction {
-                assert_eq!(stream, "A");
-                outputs.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
-            }
-        }
-        assert_eq!(outputs.len(), 1);
-        outputs.pop().unwrap()
-    };
-    let reply = owner_reply(&test);
-    if eval {
-        assert_eq!(reply["values"][0], "42");
-        assert_eq!(&wire_ops(&log)[before.len()..], ["Eval", "Tick"]);
-    } else {
-        assert_eq!(reply["values"], serde_json::json!([]));
-        assert_eq!(reply["output"], "");
-        let error = reply["error"].as_str().unwrap();
-        assert!(error.contains("plugin 41 ("), "{error}");
-        assert!(
-            error.contains("runner strict 1 lacks capability eval"),
-            "{error}"
-        );
-        assert_eq!(before, wire_ops(&log));
-    }
-    assert_eq!(test.pipe_acknowledgements(), ["A"]);
-    if !eval {
-        deliver(&mut test, "A", "__yinz_repl_close");
-        test.settle(plugin);
-        assert_eq!(
-            owner_reply(&test),
-            serde_json::json!({"values": [], "output": ""})
-        );
-        let mut unloads = vec![];
-        let mut completions = vec![];
-        for (msg, _) in test.receiver::<PluginInstruction>().try_iter() {
-            match msg {
-                PluginInstruction::Unload(id) => unloads.push(id),
-                PluginInstruction::PipeCompleted(completion) => completions.push(completion),
-                _ => {},
-            }
-        }
-        assert_eq!(unloads, [plugin]);
-        assert_eq!(test.complete(completions), ["A"]);
-        assert_eq!(before, wire_ops(&log));
-    }
-    test.bridge.cli_pipes_disconnected(&["A".into()]);
-    test.bridge
-        .cli_pipes_disconnected(&["B".into(), "A".into()]);
-    assert!(!test.bridge.repl_pipe_owners.contains_key(&plugin));
-    assert!(!test.bridge.pending_pipes.has_recipient(plugin));
+    assert_eq!(wire_ops(&log), before);
 }
+
 #[test]
-fn v1_repl_targeted_owner_after_pipe_refusal() {
-    for queued in [false, true] {
-        check_repl_owner(false, true, "__yinz_repl_close", Some(queued));
-    }
-    for name in ["__yinz_repl_eval", "__yinz_repl_close"] {
-        targeted_repl(false, true, name)
-    }
-}
-#[test]
-fn v1_repl_targeted_owner_across_cached_replay() {
-    check_repl_owner(true, true, "__yinz_repl_eval", Some(true));
-    for name in ["__yinz_repl_close", "__yinz_repl_eval"] {
-        targeted_repl(true, true, name)
-    }
-}
-#[test]
-fn v1_repl_eval_and_pipe_independent_ownership() {
-    targeted_repl(false, false, "__yinz_repl_eval")
-}
-#[test]
-fn v1_cached_pipe_refusal_and_instance_completion() {
-    targeted_repl(true, false, "__yinz_repl_close")
-}
-#[test]
-fn v1_pipe_refusal_and_reserved_dispatch() {
+fn v1_pipe_refusal_never_reaches_the_runner() {
     let mut test = TestBridge::new();
     let mut ctx = test.context(43, 1, "(void)");
     let plugin = ctx.plugin_id;
-    let log = strict_peer(&test, &mut ctx, "eval");
+    let log = strict_peer(&test, &mut ctx, "");
     test.load(ctx).unwrap();
     let before = wire_ops(&log);
-    for name in ["ordinary", "__yinz_repl_eval", "__yinz_repl_close"] {
+    for name in ["first", "second"] {
         test.pipe(plugin, name);
         test.settle(plugin);
         assert_eq!(test.pipe_failures(), [name]);

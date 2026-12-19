@@ -812,10 +812,6 @@ impl PluginBridge {
         self.builds.cancel(pid);
         self.web.retire_plugin(pid);
         self.pane_hooks.retain(|_, plugin_id| *plugin_id != pid);
-        if let Some(active) = self.repl_active.remove(&pid) {
-            active.store(false, std::sync::atomic::Ordering::Release);
-        }
-        self.repl_pipe_owners.remove(&pid);
         self.cancel_plugin_picks(pid);
         let _ = self
             .senders

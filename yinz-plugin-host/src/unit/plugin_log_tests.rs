@@ -26,139 +26,6 @@ impl log::Log for Capture {
 }
 
 #[test]
-fn connected_repl_separates_stdout_and_queryable_diagnostics_on_success_and_failure() {
-    use serde_json::{json, Value};
-    use yinz_bus::{channels, ServerInstruction};
-    use yinz_runtime::channels::SenderWithContext;
-    use yinz_types::data::{PipeMessage, PipeSource, PluginTag};
-
-    static CAPTURE: OnceLock<Capture> = OnceLock::new();
-    let capture = CAPTURE.get_or_init(|| Capture(Watched::new(Vec::new())));
-    log::set_logger(capture).unwrap();
-    log::set_max_level(log::LevelFilter::Debug);
-    let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().canonicalize().unwrap();
-    let mut env = test_env();
-    env.plugin_cwd = cwd.clone();
-    env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(&RunPlugin {
-        location: RunPluginLocation::Yinz(PluginTag::new("repl")),
-        ..Default::default()
-    })
-    .unwrap();
-    let identity = env.log_identity();
-    let (sender, receiver) = channels::unbounded();
-    env.senders.to_server = Some(SenderWithContext::new(sender));
-    let mut plugin = PluginProcess::new(
-        "",
-        &yinz_steel_builtins::asset_dir().join("repl.scm"),
-        env,
-        Default::default(),
-    )
-    .unwrap();
-    let cases = [
-        (
-            r#"(display "visible") (yinz-log "success diagnostic") 42"#,
-            "visible",
-            "success diagnostic",
-            None,
-        ),
-        (
-            r#"(display "before failure") (yinz-log "eval diagnostic") (error "eval failed")"#,
-            "before failure",
-            "eval diagnostic",
-            Some("eval failed"),
-        ),
-        (
-            r#"(display "immediate") (yinz-then 0 (lambda (_) (display " queued") (yinz-log "queued diagnostic"))) (void)"#,
-            "immediate queued",
-            "queued diagnostic",
-            None,
-        ),
-        (
-            r#"(%async-enqueue %async-client #f (lambda () (display "poll output") (yinz-log "poll diagnostic") (error "poll failed")))"#,
-            "poll output",
-            "poll diagnostic",
-            Some("poll failed"),
-        ),
-    ];
-    for (source, stdout, diagnostic, error) in cases {
-        plugin
-            .pipe(&PipeMessage::new(
-                PipeSource::Cli("repl-logs".into()),
-                "__yinz_repl_eval",
-                &Some(source.into()),
-                &None,
-                true,
-            ))
-            .unwrap();
-        let (instruction, _) = receiver
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
-        let ServerInstruction::CliPipeOutput(pipe, output) = instruction else {
-            panic!("unexpected REPL response: {instruction:?}");
-        };
-        assert_eq!(pipe, "repl-logs");
-        let reply: Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(reply["output"], stdout);
-        if let Some(error) = error {
-            assert!(reply["error"].as_str().unwrap().contains(error), "{reply}");
-        } else {
-            assert!(reply.get("error").is_none(), "{reply}");
-        }
-        if diagnostic == "success diagnostic" {
-            assert_eq!(reply["values"], json!(["42"]));
-        }
-        assert!(capture
-            .0
-            .get()
-            .iter()
-            .any(|line| line.contains(&identity) && line.ends_with(diagnostic)));
-    }
-    let log_dir = cwd.join(format!("yinz-{}/yinz-log", nix::unistd::Uid::current()));
-    std::fs::create_dir_all(&log_dir).unwrap();
-    let log_file = log_dir.join("yinz.log");
-    std::fs::write(
-        &log_file,
-        capture.0.get().join("\n") + "\nunrelated diagnostic\n",
-    )
-    .unwrap();
-    let env = test_env();
-    let api = plugin_log_lines(&env, "yinz:repl", 100, &log_file).unwrap();
-    for (_, stdout, diagnostic, _) in cases {
-        assert!(api.contains(diagnostic), "{api}");
-        assert!(!api.contains(stdout), "{api}");
-    }
-    assert!(!api.contains("unrelated"));
-    let config = cwd.join("config.kdl");
-    std::fs::write(&config, "").unwrap();
-    let output = std::process::Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
-        .current_dir(&cwd)
-        .env("TMPDIR", &cwd)
-        .env("YINZ_SOCKET_DIR", cwd.join("no-sessions"))
-        .env_remove("YINZ_SESSION_NAME")
-        .args([
-            "--config",
-            config.to_str().unwrap(),
-            "plugins",
-            "log",
-            "yinz:repl",
-            "--lines",
-            "100",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(reply["output"], api);
-    assert_eq!(reply["historical"], true);
-}
-
-#[test]
 fn external_plugin_logs_are_isolated_through_cli_and_host() {
     static CAPTURE: OnceLock<Capture> = OnceLock::new();
     let capture = CAPTURE.get_or_init(|| Capture(Watched::new(Vec::new())));
@@ -527,7 +394,7 @@ fn standalone(faults: &[rv::Fault], unwind: bool) {
 use serde_json::{json, Value};
 use yinz_bus::ServerInstruction;
 use yinz_runtime::channels::{self, SenderWithContext};
-use yinz_types::data::{Event, PipeMessage, PipeSource, PluginTag};
+use yinz_types::data::{Event, PipeMessage, PipeSource};
 
 type Inbox<T> = channels::Receiver<(T, yinz_types::diagnostics::ErrorContext)>;
 
@@ -561,48 +428,37 @@ struct Host {
     plugin: PluginProcess,
     tag: String,
     ticks: Inbox<crate::PluginInstruction>,
-    server: Inbox<ServerInstruction>,
-    dir: tempfile::TempDir,
+    _server: Inbox<ServerInstruction>,
+    _dir: tempfile::TempDir,
     // Release the verifier after the plugin, including on unwind.
-    direct: rv::Direct,
+    _direct: rv::Direct,
 }
 
 impl Host {
-    fn start(source: &str, repl: bool) -> Self {
-        Self::start_with(source, repl, None)
+    fn start(source: &str) -> Self {
+        Self::start_with(source, None)
     }
 
-    fn start_with(source: &str, repl: bool, peer: Option<&SteelPeer>) -> Self {
-        Self::start_mode(source, repl, peer, false)
+    fn start_with(source: &str, peer: Option<&SteelPeer>) -> Self {
+        Self::start_mode(source, peer, false)
     }
 
     // Standalone display eligibility requires the negotiated compact encoding.
-    fn compatible(source: &str, repl: bool) -> Self {
-        Self::start_mode(source, repl, None, true)
+    fn compatible(source: &str) -> Self {
+        Self::start_mode(source, None, true)
     }
 
-    fn start_mode(source: &str, repl: bool, peer: Option<&SteelPeer>, native: bool) -> Self {
+    fn start_mode(source: &str, peer: Option<&SteelPeer>, native: bool) -> Self {
         install_capture();
         let direct = rv::direct().expect("fresh direct owner");
-        direct
-            .witness()
-            .watch(&[Cmd::CliPipeOutput, Cmd::UnblockCliPipeInput]);
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let path = cwd.join("main.scm");
         std::fs::write(&path, source).unwrap();
         let mut env = test_env();
         env.plugin_cwd = cwd;
-        if repl {
-            env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(&RunPlugin {
-                location: RunPluginLocation::Yinz(PluginTag::new("repl")),
-                ..Default::default()
-            })
-            .unwrap();
-        } else {
-            env.plugin_config.path = path.clone();
-            env.plugin_config.location = RunPluginLocation::File(path.clone());
-        }
+        env.plugin_config.path = path.clone();
+        env.plugin_config.location = RunPluginLocation::File(path.clone());
         let tag = format!(
             "{} [steel:{}] ",
             env.log_identity(),
@@ -622,63 +478,14 @@ impl Host {
             plugin,
             tag,
             ticks,
-            server,
-            dir,
-            direct,
+            _server: server,
+            _dir: dir,
+            _direct: direct,
         }
     }
 
     fn logs(&self) -> Vec<String> {
         records(&self.tag)
-    }
-
-    fn eval(&mut self, source: &str) -> Value {
-        let pipe = "repl-check";
-        let witness = self.direct.witness();
-        let before = witness.snapshot().checked.len();
-        let generation = self.plugin.generation();
-        let pending = self.plugin.env().input_pipes_to_unblock.clone();
-        pending.lock().unwrap().clear();
-        assert!(!self
-            .plugin
-            .pipe(&PipeMessage::new(
-                PipeSource::Cli(pipe.into()),
-                "__yinz_repl_eval",
-                &Some(source.into()),
-                &None,
-                true
-            ))
-            .unwrap());
-        let (ServerInstruction::CliPipeOutput(bound, text), _) = self.server.try_recv().unwrap()
-        else {
-            panic!("expected CLI output")
-        };
-        let report = witness.snapshot();
-        let calls = &report.checked[before..];
-        assert_eq!(calls.len(), 2);
-        for (check, expected) in calls
-            .iter()
-            .zip([Cmd::CliPipeOutput, Cmd::UnblockCliPipeInput])
-        {
-            assert_eq!(check.origin.command, expected);
-            assert_eq!(check.origin.callbacks, ["Pipe", "Repl(repl-check)"]);
-            assert_eq!(check.origin.site().generation, Some(generation));
-        }
-        assert!(calls[0].origin.sequence < calls[1].origin.sequence);
-        assert_eq!(bound, pipe);
-        assert!(self.server.is_empty());
-        assert_eq!(
-            *pending.lock().unwrap(),
-            [pipe.to_owned()].into_iter().collect()
-        );
-        assert_eq!(self.plugin.generation(), generation);
-        serde_json::from_str(&text).unwrap()
-    }
-
-    fn quiet(&mut self, source: &str, value: &str) {
-        let reply = self.eval(source);
-        assert_eq!(reply, json!({"output":"","values":[value]}));
-        assert!(self.logs().is_empty());
     }
 }
 
@@ -693,7 +500,6 @@ fn steel_palette_returns_redraw_and_separate_logs() {
     (begin (set! palette-first #f) (display "palette display") (yinz-log "palette log") #t)
     #f))
 (define (render rows cols) "clean")"#,
-        false,
     );
     assert!(host.plugin.pane_declared(&Default::default()).unwrap());
     host.plugin.load(&Default::default(), true).unwrap();
@@ -712,7 +518,6 @@ fn unload_failure_keeps_captures_through_disposal() {
     let host = Host::start(
         r#"(define (unload)
         (display "unload display") (yinz-log "unload log") (error "unload broke"))"#,
-        false,
     );
     let mut plugin = host.plugin;
     plugin.dispose_with_cleanup(true);
@@ -809,7 +614,6 @@ fn module_and_timer_diagnostics_keep_physical_source_tags() {
         r#"(display "module") (yinz-log "module log")
       (define (update event) (display "timer") (yinz-log "timer log") (error "timer broke"))
       (define (render rows cols) (yinz-log "render log") "frame")"#,
-        false,
     );
     assert_eq!(host.logs(), ["module", "module log"]);
     let error = host
@@ -837,7 +641,6 @@ fn large_module_initialization_keeps_generation() {
 (display (make-string 1048576 #\d))
 (yinz-log (make-string 3145728 #\l))
 (string->symbol (make-string 16252928 (integer->char 0)))"#,
-        false,
     );
     let generation = host.plugin.generation();
     let lines = host.logs();
@@ -860,9 +663,8 @@ fn load_fixture(a: usize, b: usize, x: usize, ch: &str) -> Host {
 // Load and its initial render request now share a typed operation. Exercise
 // the same limits across two operations by writing during actor entry too.
 fn load_with_prelude(a: usize, b: usize, x: usize, ch: &str, prelude: usize) -> Host {
-    Host::compatible(
-        &format!(
-            r#"(yinz-declare-pane)
+    Host::compatible(&format!(
+        r#"(yinz-declare-pane)
 (define runs 0)
 (define enter yinz-async-enter)
 (define armed #t)
@@ -877,9 +679,7 @@ fn load_with_prelude(a: usize, b: usize, x: usize, ch: &str, prelude: usize) -> 
  (yinz-log "arm log") (set! runs (+ runs 1)) (original)))
 (define (update event) (display (make-string 16777216 #\f)) #t)
 (define (render rows cols) (number->string runs))"#
-        ),
-        false,
-    )
+    ))
 }
 
 #[test]
@@ -967,7 +767,6 @@ fn steel_update_preserves_output_limit() {
  (when (or (= n 0) (= n 3)) (error "primary"))
  #t)
 (define (render rows cols) (number->string runs))"#,
-        false,
     );
     let generation = host.plugin.generation();
     let mut control = String::new();
@@ -1015,20 +814,17 @@ fn steel_update_preserves_output_limit() {
 #[test]
 fn steel_output_limit_stops_batch() {
     for fit in [true, false] {
-        let host = Host::compatible(
-            &format!(
-                r#"(yinz-declare-pane)
+        let host = Host::compatible(&format!(
+            r#"(yinz-declare-pane)
 (define runs 0)
 (define (update event)
  (set! runs (+ runs 1))
  (when (= runs 2) (display (make-string {} (integer->char 0))) (display "{}"))
  (yinz-log (number->string runs)) #t)
 (define (render rows cols) (yinz-log "render") "frame")"#,
-                if fit { 16777210 } else { 16777211 },
-                if fit { "xxxxx" } else { "" }
-            ),
-            false,
-        );
+            if fit { 16777210 } else { 16777211 },
+            if fit { "xxxxx" } else { "" }
+        ));
         let mut plugin = crate::plugin_map::RunningPlugin::new(host.plugin, 10, 80);
         let env = plugin.env();
         let id = env.plugin_id;
@@ -1075,207 +871,41 @@ fn steel_output_limit_stops_batch() {
     }
 }
 
-const WORKER_LIMIT:&str="result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
-const IPC_LIMIT: &str = "REPL reply exceeds the 64 MiB IPC limit";
-
 #[test]
-fn connected_repl_keeps_eval_after_unsent_poll() {
-    use yinz_plugin_protocol::frame::FrameError;
-
-    fn reserve_error() -> anyhow::Error {
-        let cause = Vec::<u8>::new().try_reserve_exact(usize::MAX).unwrap_err();
-        anyhow::Error::new(FrameError::EncodeReserve(cause)).context("serialize Steel worker frame")
-    }
-
-    let mut host = Host::start("(define runs 0)", true);
-    let generation = host.plugin.generation();
-    for (last, values, runs) in [
-        ("42", json!(["42"]), "1"),
-        (r#"(error "eval failed")"#, json!([]), "2"),
-    ] {
-        // The transport test injects the reservation fault in the codec. Here
-        // reproduce its outer error without sending Poll to the live worker.
-        host.plugin.next_repl_poll = Some(|_, _| Err(reserve_error()));
-        let reply = host.eval(&format!(
-            r#"(begin (set! runs (+ runs 1)) (display "kept") (yinz-log "diagnostic") {last})"#
-        ));
-        assert_eq!(
-            reply,
-            json!({"values":values, "output":"kept", "error":format!("{:#}", reserve_error())})
-        );
-        assert_eq!(host.logs(), ["diagnostic"]);
-        host.quiet("runs", runs);
-        assert_eq!(host.plugin.generation(), generation);
-    }
-}
-
-#[test]
-fn connected_repl_propagates_worker_loss_before_poll() {
-    let mut host = Host::start("", true);
-    host.plugin.next_repl_poll = Some(|worker, entry| {
-        worker.interruption_handle().interrupt();
-        let result = worker.acting(entry).repl_poll();
-        assert!(worker.failed());
-        result
-    });
-    let message = PipeMessage::new(
-        PipeSource::Cli("repl-check".into()),
-        "__yinz_repl_eval",
-        &Some(r#"(begin (yinz-log "before loss") 42)"#.into()),
-        &None,
-        true,
+fn update_hook_and_queued_jobs_share_the_log_budget() {
+    let mut host = Host::start(
+        r#"(yinz-declare-pane)
+(define completed 0)
+(define (queue thunk) (%async-enqueue %async-client #f thunk))
+(define (update event)
+  (define case (hash-ref event "CustomMessage"))
+  (define name (car case))
+  (define argument (cadr case))
+  (set! completed 0)
+  (cond
+    ((equal? name "log")
+     (yinz-log (make-string 2097152 #\a))
+     (queue (lambda ()
+       (yinz-log (make-string (string->number argument) #\b)) (set! completed 1))))
+    ((equal? name "full") (yinz-log (make-string 4194303 #\c)))
+    (else
+     (display "first") (yinz-log "hook-raw") (%web-diagnostic argument)
+     (queue (lambda ()
+       (display "second") (yinz-log "job-raw")
+       (when (equal? argument "displaced") (yinz-log (make-string 4194245 #\q)))
+       (set! completed 1) (error "job-failed")))))
+  #f)
+(define (render rows cols) (number->string completed))"#,
     );
-    assert!(host.plugin.pipe(&message).is_err());
-    assert!(host.server.is_empty());
-    let pending = &host.plugin.env().input_pipes_to_unblock;
-    assert!(pending.lock().unwrap().is_empty());
-    assert_eq!(host.logs(), ["before loss"]);
-}
-
-#[test]
-fn connected_repl_combined_overflow_recovers() {
-    let mut host = Host::start("(define runs 0)", true);
-    for (i, failure) in ["42", r#"(error "eval failed")"#].into_iter().enumerate() {
-        let reply = host.eval(&format!(
-            r#"(begin
-          (display (make-string 6291456 (integer->char 0)))
-          (%async-enqueue %async-client #f (lambda ()
-             (set! runs (+ runs 1)) (display (make-string 6291456 (integer->char 0)))))
-          {failure})"#
-        ));
-        assert_eq!(reply, json!({"values":[],"output":"","error":IPC_LIMIT}));
-        assert!(host.logs().is_empty());
-        host.quiet("runs", &(i + 1).to_string());
-    }
-}
-
-#[test]
-fn connected_repl_preserves_legacy_replies() {
-    let mut host = Host::compatible(
-        r#"(define runs 0)
-(define (huge) (display (make-string 16777216 (integer->char 0))))
-(define (fail) (error "poll-failed"))
-(define (schedule large)
-  (%async-enqueue %async-client #f (lambda ()
-    (set! runs (+ runs 1))
-    (if large (huge) (display "poll-ok"))
-    (yinz-log "poll diagnostic") (fail))))"#,
-        true,
-    );
-    let reply = host.eval(
-        r#"(begin (display "kept") (%async-enqueue %async-client #f
-     (lambda () (set! runs (+ runs 1)) (huge))) 42)"#,
-    );
-    assert_eq!(reply, json!({"values":["42"],"output":"kept"}));
-    host.quiet("runs", "1");
-    let mut control = Value::Null;
-    for (i, expr) in [
-        "(begin (schedule #f) 42)",
-        "(begin (schedule #f) (huge) 42)",
-        r#"(begin (schedule #f) (huge) (error "eval failure"))"#,
-        r#"(begin (schedule #t) (display "kept") 42)"#,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let reply = host.eval(expr);
-        assert_eq!(
-            reply["values"],
-            if i == 0 || i == 3 {
-                json!(["42"])
-            } else {
-                json!([])
-            }
-        );
-        assert_eq!(reply["output"], if i == 3 { "kept" } else { "poll-ok" });
-        if i == 0 {
-            control = reply["error"].clone();
-            let text = control.as_str().unwrap();
-            assert!(
-                text.contains("poll-failed") && text.contains("main.scm:"),
-                "{text}"
-            );
-        }
-        assert_eq!(reply["error"], control);
-        assert_eq!(host.logs(), ["poll diagnostic"]);
-        host.quiet("runs", &(i + 2).to_string());
-    }
-    let reply=host.eval(r#"(begin (set! runs (+ runs 1)) (display "hidden") (string->symbol (make-string 16777216 (integer->char 0))))"#);
-    assert_eq!(reply, json!({"values":[],"output":"","error":WORKER_LIMIT}));
-    host.quiet("runs", "6");
-    let reply = host.eval(
-        r#"(begin (%async-enqueue %async-client #f (lambda () (display "poll-only")))
-        (huge) (error "kept failure"))"#,
-    );
-    assert_eq!(reply["output"], "poll-only");
-    assert!(reply["error"].as_str().unwrap().contains("kept failure"));
-    host.quiet("runs", "6");
-
-    let setup=host.eval(r#"(set! runs 0) (define armed #f) (define emissions 0)
-(define saved-enter yinz-async-enter)
-(set! yinz-async-enter (lambda (actor)
- (when armed (set! armed #f) (set! emissions (+ emissions 1)) (display (make-string 1 (integer->char 0))))
- (saved-enter actor)))"#);
-    assert!(setup.get("error").is_none(), "{setup}");
-    for (i, (display, error)) in [
-        (
-            r#"(display (make-string 16777205 (integer->char 0))) (display "xx")"#,
-            Some(IPC_LIMIT),
-        ),
-        (
-            r#"(display (make-string 16777205 (integer->char 0))) (display "xxx")"#,
-            Some(WORKER_LIMIT),
-        ),
-        (r#"(display "visible")"#, None),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        host.quiet("(begin (set! armed #t) 0)", "0");
-        let reply = host.eval(&format!("(begin (set! runs (+ runs 1)) {display} 42)"));
-        if let Some(message) = error {
-            assert_eq!(reply, json!({"values":[],"output":"","error":message}));
-        } else {
-            assert_eq!(reply, json!({"values":["42"],"output":"\0visible"}));
-        }
-        assert!(host.logs().is_empty());
-        host.quiet(
-            "(if (and (= runs emissions) (not armed)) runs -1)",
-            &(i + 1).to_string(),
-        );
-    }
-    host.plugin.dispose_with_cleanup(true);
-    assert!(host.logs().is_empty());
-}
-
-#[test]
-fn connected_repl_preserves_shared_log_budget() {
-    let mut host = Host::start("(define completed 0)", true);
-    for (len, queued, failed) in [
-        (2097152, true, false),
-        (2097152, false, false),
-        (2097150, true, false),
-        (2097151, true, false),
-        (2097152, true, true),
-    ] {
-        let enqueue = if queued {
-            "%async-enqueue %async-client #f (lambda ()"
-        } else {
-            "yinz-then 0 (lambda (_)"
-        };
-        let last = if failed {
-            r#"(error "eval lost")"#
-        } else {
-            "42"
-        };
-        let reply = host.eval(&format!(
-            r#"(begin (set! completed 0)
-           (yinz-log (make-string 2097152 #\a))
-           ({enqueue} (yinz-log (make-string {len} #\b)) (set! completed 1)))
-           {last})"#
-        ));
-        assert_eq!(reply["output"], "");
+    let update = |host: &mut Host, name: &str, argument: &str| {
+        let result = host
+            .plugin
+            .update(&Event::CustomMessage(name.into(), argument.into()));
         let lines = host.logs();
+        (result.map_err(|error| format!("{error:#}")), lines)
+    };
+    for len in [2097152, 2097150, 2097151] {
+        let (result, lines) = update(&mut host, "log", &len.to_string());
         all_bytes(&lines[0], 2097152, b'a');
         if len == 2097152 {
             assert_eq!(lines.len(), 1);
@@ -1283,73 +913,37 @@ fn connected_repl_preserves_shared_log_budget() {
             assert_eq!(lines.len(), 2);
             all_bytes(&lines[1], len, b'b');
         }
-        if len == 2097150 {
-            assert!(reply.get("error").is_none());
-        } else if queued {
-            assert!(
-                reply["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("unable to write string to port"),
-                "{reply}"
-            );
+        let fits = len == 2097150;
+        if fits {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.contains("unable to write string to port"), "{error}");
         }
-        host.quiet("completed", if len == 2097150 { "1" } else { "0" });
-    }
-    let reply = host.eval(r#"(begin (yinz-log (make-string 4194303 #\c)) 42)"#);
-    assert_eq!(reply["values"], json!(["42"]));
-    all_bytes(&host.logs()[0], 4194303, b'c');
-    for last in ["42", r#"(error "failed")"#] {
-        let reply=host.eval(&format!(r#"(begin (display (make-string 9437184 #\a))
-           (%async-enqueue %async-client #f (lambda () (display (make-string 9437184 #\b)))) {last})"#));
-        let stdout = reply["output"].as_str().unwrap();
-        all_bytes(&stdout[..9437184], 9437184, b'a');
-        all_bytes(&stdout[9437184..], 9437184, b'b');
-        assert_eq!(reply.get("error").is_some(), last != "42");
+        let completed: &[u8] = if fits { b"1" } else { b"0" };
+        assert_eq!(host.plugin.render(10, 80).unwrap(), completed);
         assert!(host.logs().is_empty());
     }
-    for (token, filler) in [
-        ("delayed", ""),
-        ("displaced", r"(yinz-log (make-string 4194245 #\q))"),
-    ] {
-        let reply = host.eval(&format!(
-            r#"(begin (set! completed 0)
-         (display "first") (yinz-log "eval-raw") (%web-diagnostic "{token}")
-         (%async-enqueue %async-client #f (lambda ()
-          (display "second") (yinz-log "poll-raw") {filler}
-          (set! completed (+ completed 1)) (error "poll-failed"))) 42)"#
-        ));
-        assert_eq!(reply["values"], json!(["42"]));
-        assert_eq!(reply["output"], "firstsecond");
-        assert!(reply["error"].as_str().unwrap().contains("poll-failed"));
-        let lines = host.logs();
-        assert_eq!(lines[..2], ["eval-raw", "poll-raw"]);
-        if filler.is_empty() {
+    let (result, lines) = update(&mut host, "full", "");
+    result.unwrap();
+    all_bytes(&lines[0], 4194303, b'c');
+    for token in ["delayed", "displaced"] {
+        let (result, lines) = update(&mut host, "web", token);
+        assert!(result.unwrap_err().contains("job-failed"));
+        assert_eq!(lines[..3], ["firstsecond", "hook-raw", "job-raw"]);
+        if token == "delayed" {
             assert_eq!(
-                lines[2..],
+                lines[3..],
                 [
                     "web handler: Error: Generic: delayed",
                     "Error: Generic: delayed"
                 ]
             );
-            let log = host.dir.path().join("web.log");
-            std::fs::write(
-                &log,
-                lines
-                    .iter()
-                    .map(|line| format!("{}{line}\n", host.tag))
-                    .collect::<String>(),
-            )
-            .unwrap();
-            let queried = plugin_log_lines(&test_env(), "yinz:repl", 100, &log).unwrap();
-            for line in lines {
-                assert!(queried.contains(&line));
-            }
         } else {
-            all_bytes(&lines[2], 4194245, b'q');
-            assert_eq!(lines[3..], ["", "[web diagnostics truncated or dropped]"]);
+            all_bytes(&lines[3], 4194245, b'q');
+            assert_eq!(lines[4..], ["", "[web diagnostics truncated or dropped]"]);
         }
-        host.quiet("completed", "1");
+        assert_eq!(host.plugin.render(10, 80).unwrap(), b"1");
     }
     host.plugin.dispose_with_cleanup(true);
     assert!(host.logs().is_empty());
@@ -1705,18 +1299,13 @@ if mode=="old":
 if mode=="named-bind":
     assert request("Call","BindNamedSteelWorkerToHandler")==name
     fail(mode)
-if mode=="repl":
-    for source in ("first","second"):
-        assert request("Call","Eval",(1,1,0))==dict(source=source,path=None,root=None)
-        first=source=="first"
-        finish({"Eval":["eval-value" if first else "quiet"]},"eval-display/" if first else "","eval-log\n" if first else "")
-        request("Poll","Tick",(3,1,0))
-        if first:
-            stderr("poll",b"repl-fd2\n")
-            finish("poll-error","poll-display","poll-log\n",True)
-        else:
-            receipt("reuse")
-            finish({"Lifecycle":{"render_requested":False,"loaded":False}})
+if mode=="error":
+    update()
+    stderr("error",b"error-fd2\n")
+    finish("op-error","op-display","op-log\n",True)
+    update()
+    receipt("reuse")
+    state()
     hold()
 a=(2,2,1)
 b=(2,2,2)
@@ -2203,16 +1792,14 @@ fn steel_stderr_exit_and_terminal() {
 }
 
 #[test]
-fn connected_repl_stderr_at_poll_error() {
-    let peer = SteelPeer::new("repl");
-    let mut host = Host::start_with("module", true, Some(&peer));
+fn steel_stderr_at_operation_error() {
+    let peer = SteelPeer::new("error");
+    let mut host = Host::start_with("module", Some(&peer));
     let generation = host.plugin.generation();
-    assert_eq!(
-        host.eval("first"),
-        json!({"values":["eval-value"],"output":"eval-display/poll-display","error":"poll-error"})
-    );
-    let pid = peer.live(&["rooted", "poll"]);
-    let stderr = format!("{}[generation={generation}] [stderr] repl-fd2", host.tag);
+    let error = host.plugin.update(&Event::BeforeClose).unwrap_err();
+    assert_eq!(error.to_string(), "op-error");
+    let pid = peer.live(&["rooted", "error"]);
+    let stderr = format!("{}[generation={generation}] [stderr] error-fd2", host.tag);
     let lines = capture().0.get();
     assert_eq!(
         lines
@@ -2222,52 +1809,25 @@ fn connected_repl_stderr_at_poll_error() {
             .collect::<Vec<_>>(),
         [
             stderr.clone(),
-            format!("{}eval-log", host.tag),
-            format!("{}poll-log", host.tag)
+            format!("{}op-display", host.tag),
+            format!("{}op-log", host.tag)
         ]
     );
-    assert!(!lines.iter().any(|s| s.contains("-display")));
-    let file = host.dir.path().join("log");
-    fs::write(&file, lines.join("\n")).unwrap();
-    let logs = plugin_log_lines(host.plugin.env(), "yinz:repl", 100, &file).unwrap();
-    assert_eq!(
-        logs.lines()
-            .filter(|s| s.contains("repl-fd2"))
-            .collect::<Vec<_>>(),
-        [&stderr]
-    );
-    assert!(
-        !plugin_log_lines(host.plugin.env(), "yinz:other", 100, &file)
-            .unwrap()
-            .contains("repl-fd2")
-    );
-    assert_eq!(host.eval("second"), json!({"values":["quiet"],"output":""}));
+    assert!(!host.plugin.update(&Event::BeforeClose).unwrap());
     assert_eq!(host.plugin.generation(), generation);
-    assert_eq!(peer.live(&["rooted", "poll", "reuse"]), pid);
+    assert_eq!(peer.live(&["rooted", "error", "reuse"]), pid);
     host.plugin.dispose_with_cleanup(false);
-    peer.reaped(&["rooted", "poll", "reuse"]);
+    peer.reaped(&["rooted", "error", "reuse"]);
     assert_eq!(stderr_records(), [stderr]);
-    assert_eq!(
-        capture()
-            .0
-            .get()
-            .iter()
-            .filter(|s| s.contains("repl-fd2"))
-            .count(),
-        1
-    );
 }
 
 fn description_host(pane: &str, names: &str) -> Host {
-    Host::compatible(
-        &format!(
-            r#"
+    Host::compatible(&format!(
+        r#"
         (set! yinz-pane-declared? (lambda (cfg) {pane}))
         (set! yinz-worker-names (lambda () {names}))
         (define (load cfg) (void))"#
-        ),
-        false,
-    )
+    ))
 }
 
 #[test]
@@ -2403,7 +1963,7 @@ fn wire_actor(byte: u8) -> crate::ClientId {
 #[test]
 fn actor_call_host_wire() {
     let peer = SteelPeer::new("wire");
-    let mut host = Host::start_with("module", false, Some(&peer));
+    let mut host = Host::start_with("module", Some(&peer));
     let p = &mut host.plugin;
     assert!(p.pane_declared(&Default::default()).unwrap());
     assert!(p.worker_names().unwrap().is_empty());
@@ -2429,7 +1989,7 @@ fn actor_call_host_wire() {
 fn actor_call_host_group() {
     use yinz_types::data::PermissionStatus;
     let peer = SteelPeer::new("group");
-    let mut host = Host::start_with("module", false, Some(&peer));
+    let mut host = Host::start_with("module", Some(&peer));
     let p = &mut host.plugin;
     p.env_mut().client_id = wire_actor(2);
     for id in ["one", "two"] {
@@ -2468,7 +2028,7 @@ fn actor_call_host_group() {
 #[test]
 fn actor_call_cleanup_wire() {
     let peer = SteelPeer::new("cleanup");
-    let mut host = Host::start_with("module", false, Some(&peer));
+    let mut host = Host::start_with("module", Some(&peer));
     let p = &mut host.plugin;
     for client in [wire_actor(1), crate::ClientId::new(7), wire_actor(2)] {
         p.env()
@@ -2608,30 +2168,9 @@ fn actor_call_load_entry_writes() {
 }
 
 #[test]
-fn actor_call_armed_repl() {
-    let mut host = Host::start("(define runs 0)", true);
-    let setup = host.eval(
-        r#"(define armed #f) (define emissions 0)
-      (define saved-enter yinz-async-enter)
-      (set! yinz-async-enter (lambda (actor)
-        (when armed (set! armed #f) (set! emissions (+ emissions 1))
-          (display (make-string 1 (integer->char 0))))
-        (saved-enter actor)))"#,
-    );
-    assert!(setup.get("error").is_none(), "{setup}");
-    // This idle Poll has no queued Scheme jobs that switch their own origins.
-    host.quiet("(begin (set! armed #t) 0)", "0");
-    let reply = host.eval(r#"(begin (set! runs (+ runs 1)) (display "visible") 42)"#);
-    assert_eq!(reply, json!({"values":["42"],"output":"\0visible"}));
-    host.quiet("(if (and (= runs emissions) (not armed)) runs -1)", "1");
-    assert!(host.logs().is_empty());
-}
-
-#[test]
 fn v1_reporter_phases_and_source_tags() {
     let mut host = Host::start(
         r#"(display "module") (yinz-log "initial") (define (update e) (display "update") (yinz-log "diagnostic") (error "stopped"))"#,
-        false,
     );
     assert_eq!(host.logs(), ["module", "initial"]);
     let error = host

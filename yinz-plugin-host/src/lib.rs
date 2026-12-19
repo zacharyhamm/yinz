@@ -812,9 +812,6 @@ pub fn plugin_thread_main(
             PluginInstruction::RemoveClient(client_id) => {
                 plugin_bridge.remove_client(client_id);
             },
-            PluginInstruction::CliPipesDisconnected(pipes) => {
-                plugin_bridge.cli_pipes_disconnected(&pipes);
-            },
             PluginInstruction::ResolveAgentEventProjects {
                 version,
                 agents,

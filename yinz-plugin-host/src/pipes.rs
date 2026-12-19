@@ -22,7 +22,6 @@ pub struct PendingPipes {
 struct PendingPipe {
     stream: String,
     queued: HashSet<(PluginId, u64)>,
-    targeted: HashSet<PluginId>,
     callbacks: HashSet<Owner>,
     holds: HashSet<Owner>,
     failure: Option<String>,
@@ -41,16 +40,6 @@ impl PendingPipes {
         self.next_request
     }
 
-    pub fn target(&mut self, request: PipeRequestId, plugin: PluginId) {
-        if let Some(p) = self.requests.get_mut(&request) {
-            p.targeted.insert(plugin);
-        }
-    }
-    pub fn targeted(&self, request: PipeRequestId, plugin: PluginId) -> bool {
-        self.requests
-            .get(&request)
-            .is_some_and(|p| p.targeted.contains(&plugin))
-    }
     pub fn processing(
         &mut self,
         request: PipeRequestId,
@@ -212,58 +201,20 @@ pub fn report_pipe_changes(
     }
 }
 
-/// Snapshot of the bridge decision for this recipient, including an unclaimed broadcast.
-pub(crate) struct ReplDelivery {
-    pub owner: Option<String>,
-    pub valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub targeted: bool,
-}
-
-impl ReplDelivery {
-    fn accepts(&self, stream: &str, name: &str) -> bool {
-        self.valid.load(std::sync::atomic::Ordering::Acquire)
-            && match &self.owner {
-                Some(owner) => owner == stream,
-                None => !self.targeted && name == "__yinz_repl_eval",
-            }
-    }
-}
-
 pub(crate) fn apply_pipe_message_to_plugin(
     plugin_id: PluginId,
     client_id: ClientId,
     render_clients: &[ClientId],
     running_plugin: &mut RunningPlugin,
     pipe_message: &PipeMessage,
-    repl: Option<&ReplDelivery>,
     directed: bool,
     request: Option<PipeRequestId>,
     plugin_render_assets: &mut Vec<PluginRenderAsset>,
     senders: &ThreadSenders,
 ) -> Result<()> {
     let unavailable = running_plugin.is_unavailable();
-    if let (Some(request), PipeSource::Cli(stream)) = (request, &pipe_message.source)
-        && !unavailable
-        && repl.is_some_and(|decision| !decision.accepts(stream, &pipe_message.name))
-    {
-        report_pipe_changes(
-            running_plugin,
-            HashMap::new(),
-            Some((request, Err("REPL belongs to a different CLI pipe".into()))),
-            senders,
-        );
-        return Ok(());
-    }
     let env = running_plugin.env();
-    let reserved = matches!(&env.plugin_config.location,yinz_types::input::layout::RunPluginLocation::Yinz(tag) if tag.to_string()=="repl")
-        && matches!(
-            pipe_message.name.as_str(),
-            "__yinz_repl_eval" | "__yinz_repl_close"
-        );
-    if !unavailable
-        && !reserved
-        && let Err(error) = env.require_capability("pipe")
-    {
+    if !unavailable && let Err(error) = env.require_capability("pipe") {
         let result = if directed {
             let selected = env
                 .plugin_config
@@ -296,7 +247,7 @@ pub(crate) fn apply_pipe_message_to_plugin(
         );
         running_plugin.env_mut().client_id = client_id;
         let render = running_plugin
-            .pipe(pipe_message, repl)
+            .pipe(pipe_message)
             .with_context(|| format!("Failed to apply pipe to plugin {plugin_id}"))?;
         if render == Some(true) && running_plugin.has_area() {
             plugin_render_assets.extend(render_plugin_for_clients(

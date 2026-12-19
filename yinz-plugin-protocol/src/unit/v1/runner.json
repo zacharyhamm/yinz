@@ -1,5 +1,5 @@
 [
-{"Ready":{"exchange_id":1,"version":1,"runner":{"name":"script","version":"2"},"capabilities":["render","pipe","palette","web","workers","eval","future"]}},
+{"Ready":{"exchange_id":1,"version":1,"runner":{"name":"script","version":"2"},"capabilities":["render","pipe","palette","web","workers","future"]}},
 {"HostCall":{"exchange_id":4,"permission_id":null,"command":"GetPluginIds"}},
 {"HostCall":{"exchange_id":5,"actor":null,"permission_id":"p","command":"GetPluginIds"}},
 {"HostCall":{"exchange_id":6,"actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"},"permission_id":"p","command":"GetPluginIds"}},
@@ -7,7 +7,6 @@
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Frame":""}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":"Unchanged"},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Status":{"finished":true}}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
-{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Eval":{"values":["42"]}}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Pane":true}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Names":["one"]}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"error"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","error_detail":"Entry"}},

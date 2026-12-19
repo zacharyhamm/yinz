@@ -505,13 +505,11 @@ message and size rules as `Err` and `CompactErr`. A required result pair
 uses plain `Prefix(Ent)` and an immediate terminal reference.
 
 After success the setter reasserts the selected actor. Subsequent private
-answers, Tick after answers, REPL Poll and Cancel use the setter alone for
+answers, Tick after answers and Cancel use the setter alone for
 outer entry. Scheme may still call the live binding while switching to a
 saved job or cleanup origin and back. The first private answer before Tick
 enters its requester. Each cleanup reply enters its own actor afresh and
-Cancel restores the unload actor. An unsent Eval can still be followed by
-a restore-only Tick, using Call when no request has completed. An entry
-failure on Eval skips polling.
+Cancel restores the unload actor.
 
 ### Private Steel operations and results
 
@@ -521,14 +519,12 @@ the selected Git commit. After process confinement the child opens the root,
 freezes installed builtin sources and resolves imports and plugin locations
 locally. Each parent and named worker keeps its host installation read guard
 through validated module evaluation. Startup `Ready` precedes graph loading.
-Later evaluations, including REPL calls, reuse that root with fresh graph
-accounting. Root setup errors carry the message and ordered causes separately
+Root setup errors carry the message and ordered causes separately
 from ordinary evaluation error strings.
 
 The public terminal is Finished. There are no output or log requests.
-The omitted group starts a callback budget. `continue` continues both ports
-and the REPL's `reset_display` wraps Tick and continues only
-the log budget. Each operation transfers its own display. Render clears stale
+The omitted group starts a callback budget. `continue` continues both ports.
+Each operation transfers its own display. Render clears stale
 display and entry writes only after entry succeeds. Entry and body share
 port charges and publish their fragments together. Deferred web diagnostics
 follow all raw log lines.
@@ -537,10 +533,8 @@ and publishes the final lines once under the plugin's source identity.
 
 The original standalone JSON size still determines eligibility. For render
 text that means 31 bytes plus the JSON-escaped content, even for a direct lifecycle
-return. Eval includes formatted values and all pending display, including
-actor entry. An oversized standalone result returns the same transport-limit
-error with both captures. A distinct Eval fallback records that the successful
-evaluation already consumed its display. The worker remains usable. The host
+return. An oversized standalone result returns the same transport-limit
+error with both captures. The worker remains usable. The host
 checks ordinary display once per callback against the original Text limit
 before logging it. On overflow it omits that display, keeps the separate logs
 and gives a guest error precedence over the output error.
@@ -1064,7 +1058,7 @@ uses the private request prelude described above (#608).
   head reaches the host, later requests include earlier grants, and a private
   completion resolves the requesting work exactly once.
 
-For public v1, Initialize, private Bind, Describe, DescribeNames and Eval
+For public v1, Initialize, private Bind, Describe and DescribeNames
 always report false for both `loaded` and `render_requested`. All guest
 errors do too and cannot report busy true. Other successes report actual
 lifecycle state. Success alone does not imply loaded. See [result kinds](PLUGIN_PROTOCOL.md#public-v1-exchanges).
@@ -1163,11 +1157,11 @@ an error. The standalone runner uses `decode_typed_reply` to check each
 successful reply against the command it sent.
 
 Finished value wraps Unit, Frame(text), Unchanged, Status {finished},
-Eval {values}, Pane or Names in Ok, or contains Err with a string.
+Pane or Names in Ok, or contains Err with a string.
 The optional error_detail distinguishes Entry, EvalLimit, Setup causes
 and the strict named limit. EvalLimit requires the exact Err string
 `result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB`
-during Eval or module evaluation. Failed initialization, including binding,
+during module evaluation. Failed initialization, including binding,
 ends the session after the terminal is flushed. A web edit carries written, keep and suffix
 (Replace or Unchanged). An Unchanged render omits only that recipient's
 asset. Frame with an empty string sends an explicit empty asset.
@@ -1175,9 +1169,7 @@ asset. Frame with an empty string sends an explicit empty asset.
 For Steel, Describe with configuration runs only for a scanned declaration. Compare
 the evaluated pane before the separate DescribeNames. Validate the full
 raw roster before scheduling one worker per distinct exact name in first
-occurrence order. Steel worker startup remains asynchronous. The first targeted
-CLI stream owns a configured REPL through ordinary Pipe refusal and replay.
-Eval and Close are reserved independently of Pipe. Only the owner may close.
+occurrence order. Steel worker startup remains asynchronous.
 
 The scripted v1_runner speaks public frames using the protocol crate alone.
 The separate sdk_runner exercises the same supervisor with an ordinary
@@ -1362,9 +1354,7 @@ under [Named workers](#named-workers).
 (including a trigger for worker-addressed ticks), and its interval. Default:
 none. V1 sends `tick` only on the listed triggers. Owner: #392.
 
-*Today* the private Steel migration adds no periodic trigger. The session
-REPL also uses the typed `Tick` for its existing post-evaluation poll, even
-when evaluation fails. The v1 `eval` extension remains separate.
+*Today* the private Steel migration adds no periodic trigger.
 
 **Open**: recipient validity of deferred frames (validity per recipient,
 printed-frame ownership, release of retired captures, retired worker render
@@ -1399,7 +1389,7 @@ parent Load can proceed without waiting for worker Initialize or binding.
 Workers share the parent's fixed manifest grants and permission queue, even
 when the grant set is empty.
 
-Steel plugins declare workers in source. After Eval, the host queries the
+Steel plugins declare workers in source. After module evaluation, the host queries the
 same supervised parent in two stages with host commands disabled.
 When a scan exists, `Describe` calls `yinz-pane-declared?` to seal the declaration.
 The host publishes display then diagnostics under the source identity and
@@ -1542,7 +1532,7 @@ deadline. Failed or interrupted instances skip guest cleanup.
 ## Capabilities
 
 **Decision**: a runner advertises capabilities in `Ready`. The initial names are
-`render`, `pipe`, `palette`, `web`, `workers`, `describe`, `describe-names` and `eval`.
+`render`, `pipe`, `palette`, `web`, `workers`, `describe` and `describe-names`.
 
 | Capability | Enables | Host behaviour when the runner lacks it | Status |
 |---|---|---|---|
@@ -1553,7 +1543,6 @@ deadline. Failed or interrupted instances skip guest cleanup.
 | `palette` | `palette` calls | The host never sends `palette`; the plugin offers no palette entries. | **Decision** |
 | `web` | `web` calls | The host never sends `web`; the plugin offers no web routes. | **Decision** |
 | `workers` | the `worker {name}` role | A plugin that declares workers fails to load. | **Implemented** |
-| `eval` | the Steel-extension `Eval` operation | Not used by the plugin lifecycle. `yinz repl` and tooling require it and refuse a runner without it. | **Decision** |
 
 **Decision**: a load failure for a missing capability carries a diagnostic that
 names the plugin, the runner and the capability.
@@ -2702,7 +2691,7 @@ public v1 alongside verified native Steel. `selected` scopes actors,
 combines entry with the operation. Steel SDK calls below execute inside
 `yinz-steel/src/worker/server.rs`. For manifests compare `manifest.rs`
 (`spec`, `grants`, `pane_declared`, `worker_names`) with `steel/preparation.rs`.
-Only Steel uses `inspect` in `steel/agent_provider.rs`, `repl_pipe` and
+Only Steel uses `inspect` in `steel/agent_provider.rs` and
 `confine_process`. `yinz-plugin-authoring/src/manifest.rs::require_scheme`
 keeps source editing separate.
 
@@ -2720,7 +2709,6 @@ to `reply_model` and `decode_typed_reply`. In `yinz-plugin-sdk/src`,
 | `yinz-async-enter` for each reply during the unload grace | `plugin_process/mod.rs` (`dispose_with_cleanup`) | Removed: an `update` call carries the reply's acting client | #608 | **Implemented** |
 | `yinz-async-retire` for lost recipients and explicit disconnects | Steel worker | `RetireClient` names the client and optional attachment generation | #392 | **Implemented** |
 | `yinz-async-poll` on tick | Steel worker | `Tick` | #392 | **Implemented** |
-| Post-evaluation poll | `steel/repl.rs` | Steel `evaluate` retains its follow-up Tick behind the REPL boundary. | #392, #397 | **Implemented** for private Steel |
 | `yinz-async-unloaded` and `yinz-async-cancel` | Steel worker | `UnloadStatus` and `Cancel` | #392 | **Implemented** |
 | `yinz-async-permission` | Steel worker | `PermissionResult` | #392 | **Implemented** |
 | `yinz-request-render` after load | Steel worker | `initial_render` arms the next poll | #392 | **Implemented** |
@@ -2732,7 +2720,7 @@ to `reply_model` and `decode_typed_reply`. In `yinz-plugin-sdk/src`,
 | `yinz-worker-ready` | Steel SDK | `busy` on the callback result | #393 | **Implemented** for Steel and manifest runners |
 | `yinz-worker-message` | Steel SDK | Public v1 `Message`, private Steel `WorkerMessage` | #393 | **Implemented** for Steel and manifest runners |
 | `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Implemented** |
-| Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Eval is capability-gated. Value and Invoke stay private to Steel | #397, #401 | **Implemented** |
+| Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | All three stay private to Steel | #397, #401 | **Implemented** |
 | Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Steel uses `SourceRoot::file` and `with_location` inside the worker without callback messages | #396 | **Implemented** |
 | Two round trips (enter, call with captures) | `plugin_process/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Finished` | #608 | **Implemented** |
 | Outbound command context | `plugin_process/mod.rs`, `yinz-steel/src/worker/protocol.rs`, `yinz-steel/src/async.scm` | Separate `HostCall` fields | #394 | **Implemented** |
@@ -2754,5 +2742,4 @@ to `reply_model` and `decode_typed_reply`. In `yinz-plugin-sdk/src`,
 | Compilation-worker tooling (`yinz plugins check`, `format`, `write`, `edit`) | `yinz-plugin-authoring` | Kept as a Steel-runner extension; manifest check and listing for other runners | #414 | **Implemented** |
 | `.test.scm` unit tests | Steel test runner | Steel-only. Rust plugins use `testing::Harness` for hooks and deferred work | #410, #411 | **Implemented** |
 | `.integration.test.scm` session tests | Steel test runner | [Scheme suites for Steel and local manifest plugins](PLUGIN_TESTING.md#testing-non-steel-plugins) | #416 | **Implemented** |
-| `yinz repl` | `steel/repl.rs`, CLI | Eval is capability-gated. Value and Invoke stay private to Steel | #397, #401 | **Implemented** |
 | `confine_process` | `yinz-steel/src/worker/server.rs` | Kept as a Steel-runner extension; host descriptor closing at spawn for other runners | #404 | **Implemented** |

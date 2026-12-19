@@ -221,7 +221,6 @@ pub enum PluginInstruction {
     ),
     AddClient(ClientId),
     RemoveClient(ClientId),
-    CliPipesDisconnected(Vec<String>),
     NewTab(
         Option<PathBuf>,
         Option<TerminalAction>,

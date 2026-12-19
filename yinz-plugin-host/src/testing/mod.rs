@@ -105,9 +105,7 @@ impl TestRunners<'_> {
         use yinz_runtime::builtins::{lookup, Destination};
         if let Some(builtin) = lookup(name) {
             let path = match builtin.destination {
-                Destination::Steel | Destination::Repl => {
-                    yinz_steel_builtins::builtin_path(data_dir, name)?
-                },
+                Destination::Steel => yinz_steel_builtins::builtin_path(data_dir, name)?,
                 Destination::Sdk => {
                     anyhow::ensure!(
                         options.kind != PluginTestKind::Unit,

@@ -653,16 +653,6 @@ pub enum Command {
         #[clap(required_unless_present = "new")]
         session_name: Option<String>,
     },
-    /// Evaluate Steel Scheme in a running session, interactively, from stdin, or with --eval.
-    ///
-    /// Use --session NAME to select a session. Otherwise, use the current session,
-    /// or the sole running session when outside Yinz. Outside Yinz, no or multiple
-    /// running sessions is an error.
-    Repl {
-        /// Evaluate one expression or program and exit.
-        #[clap(short = 'e', long)]
-        eval: Option<String>,
-    },
     /// Prepare a persistent project Bubblewrap environment (Linux).
     #[clap(subcommand)]
     Bubblewrap(Bubblewrap),

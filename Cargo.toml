@@ -41,7 +41,6 @@ yinz-storage = { workspace = true }
 yinz-process = { path = "yinz-process", version = "0.1.2-alpha.42" }
 yinz-codex = { workspace = true }
 yinz-muse = { workspace = true }
-yinz-steel = { workspace = true }
 yinz-web = { workspace = true }
 tokio = { workspace = true }
 yinz-client = { path = "yinz-client/", version = "0.1.2-alpha.42" }

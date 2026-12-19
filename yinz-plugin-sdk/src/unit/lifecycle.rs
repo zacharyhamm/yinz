@@ -448,7 +448,6 @@ impl Plugin for Fill {
         h.log(
             match h.actor().generation.as_ref().unwrap().as_bytes()[35] {
                 b'1' => "aa",
-                b'2' => "aaa",
                 _ => "aaaaa",
             },
         );
@@ -457,12 +456,7 @@ impl Plugin for Fill {
 }
 #[test]
 fn sdk_group_capture_resets() {
-    for (group, n, over) in [
-        (Group::Start, 3, false),
-        (Group::ResetDisplay, 1, false),
-        (Group::ResetDisplay, 2, true),
-        (Group::Continue, 1, true),
-    ] {
+    for (group, n, over) in [(Group::Start, 3, false), (Group::Continue, 1, true)] {
         let mut t = Harness::start(Fill, parent()).unwrap();
         t.driver.wire.limits.display = 8;
         t.driver.wire.limits.log = 6;
@@ -498,7 +492,6 @@ fn sdk_group_capture_resets() {
             },
             match n {
                 1 => "aa\n",
-                2 => "",
                 _ => "aaaaa\n",
             },
         );

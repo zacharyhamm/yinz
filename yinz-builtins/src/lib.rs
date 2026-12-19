@@ -34,7 +34,6 @@ pub const BUILTIN_SDK_RUNNER_ARG: &str = "--builtin-sdk-runner";
 pub enum Destination {
     Steel,
     Sdk,
-    Repl,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,11 +131,6 @@ pub const BUILTINS: &[Builtin] = &[
         tag: "shared-test",
         destination: Destination::Sdk,
         pane: PanePolicy::Always,
-    },
-    Builtin {
-        tag: "repl",
-        destination: Destination::Repl,
-        pane: PanePolicy::None,
     },
     Builtin::steel("web", PanePolicy::None),
 ];

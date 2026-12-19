@@ -682,6 +682,24 @@ fn plugin_launch_help_explains_early_build_acknowledgement() {
 }
 
 #[test]
+fn repl_is_not_a_command() {
+    for args in [
+        &["yinz", "repl"][..],
+        &["yinz", "repl", "--eval", "1"],
+        &["yinz", "--remote", "host", "repl"],
+    ] {
+        let error = try_parse_cli(args).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::InvalidSubcommand,
+            "{args:?}: {error}"
+        );
+    }
+    let help = try_parse_cli(["yinz", "--help"]).unwrap_err().to_string();
+    assert!(!help.to_lowercase().contains("repl "), "{help}");
+}
+
+#[test]
 fn help_preserves_the_existing_cli() {
     for (args, expected) in [
         (

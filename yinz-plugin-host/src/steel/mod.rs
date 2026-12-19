@@ -2,7 +2,6 @@
 pub(crate) mod agent_provider;
 pub(crate) mod authoring;
 pub(crate) mod preparation;
-pub(crate) mod repl;
 mod workers;
 use crate::plugin_map::PluginEnv;
 use crate::plugin_process::{PluginProcess, Recipe, RunnerSpec};
@@ -61,7 +60,6 @@ pub(crate) fn spec(source: Arc<str>, path: &Path) -> RunnerSpec {
         path: path.to_owned(),
         label: "steel".into(),
         required: &[],
-        reserved_pipe: Some(PluginProcess::repl_pipe),
         recipe: Recipe::Steel(Spec {
             source,
             #[cfg(test)]

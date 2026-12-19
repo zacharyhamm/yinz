@@ -153,9 +153,9 @@ pub struct Outcome<T, E = anyhow::Error> {
     pub result: Result<T, E>,
     pub output: String,
     pub logs: String,
-    /// The successful Eval took display before the legacy result exceeded its limit.
+    /// Module evaluation took display before the legacy result exceeded its limit.
     pub eval_limit: bool,
-    /// Entry stopped before the operation (in particular Render or Eval) began.
+    /// Entry stopped before the operation (in particular Render) began.
     pub entry_failed: bool,
     web: Option<(usize, Option<usize>)>,
 }
@@ -369,13 +369,10 @@ impl Drop for Group<'_> {
         self.0.group = None;
     }
 }
+#[cfg(any(test, feature = "test-support"))]
 impl Group<'_> {
     pub fn failed(&self) -> bool {
         self.0.failed
-    }
-
-    pub fn repl_poll(&mut self) -> Result<Outcome<LifecycleResult>> {
-        Ok(self.0.request(Operation::Tick, true)?.lifecycle(false))
     }
 }
 
@@ -408,7 +405,7 @@ impl Acting<'_> {
     fn lifecycle(self, op: Operation) -> Result<Outcome<LifecycleResult>> {
         Ok(self
             .worker
-            .scoped_request(op, false, Some(self.entry))?
+            .scoped_request(op, Some(self.entry))?
             .lifecycle(false))
     }
 
@@ -440,7 +437,7 @@ impl Acting<'_> {
     pub fn render(self, rows: usize, columns: usize) -> Result<Outcome<LifecycleResult>> {
         Ok(self
             .worker
-            .scoped_request(Operation::Render(rows, columns), false, Some(self.entry))?
+            .scoped_request(Operation::Render(rows, columns), Some(self.entry))?
             .ordinary()
             .map_result(|result| result.and_then(Output::into_render)))
     }
@@ -465,17 +462,6 @@ impl Acting<'_> {
     }
     pub fn cancel(self) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::Cancel)
-    }
-    pub fn eval(self, source: &str) -> Result<Outcome<Vec<String>>> {
-        self.worker
-            .eval_request(source, None, None, Some(self.entry))
-            .map(|outcome| outcome.map_result(|result| result.map_err(EvalError::into_error)))
-    }
-    pub fn repl_poll(self) -> Result<Outcome<LifecycleResult>> {
-        Ok(self
-            .worker
-            .scoped_request(Operation::Tick, true, Some(self.entry))?
-            .lifecycle(false))
     }
 }
 
@@ -779,16 +765,19 @@ impl WorkerRuntime {
         Group(self)
     }
 
+    /// Only the historical endpoint evaluates source outside Initialize.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn eval(&mut self, source: &str) -> Result<Outcome<Vec<String>>> {
         self.eval_with_path(source, None)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn eval_with_path(
         &mut self,
         source: &str,
         path: Option<&Path>,
     ) -> Result<Outcome<Vec<String>>> {
-        self.eval_request(source, path, None, None)
+        self.eval_request(source, path, None)
             .map(|outcome| outcome.map_result(|result| result.map_err(EvalError::into_error)))
     }
 
@@ -800,15 +789,15 @@ impl WorkerRuntime {
         path: Option<&Path>,
         root: SourceParams,
     ) -> Result<Outcome<Vec<String>, EvalError>> {
-        self.eval_request(source, path, Some(Box::new(root)), None)
+        self.eval_request(source, path, Some(Box::new(root)))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn eval_request(
         &mut self,
         source: &str,
         path: Option<&Path>,
         root: Option<Box<SourceParams>>,
-        entry: Option<Entry>,
     ) -> Result<Outcome<Vec<String>, EvalError>> {
         let source_len = source.len();
         #[cfg(test)]
@@ -822,15 +811,11 @@ impl WorkerRuntime {
             bail!("Steel source exceeds 8 MiB");
         }
         Ok(self
-            .scoped_request(
-                Operation::Eval {
-                    source: source.to_owned(),
-                    path: path.map(Path::to_owned),
-                    root,
-                },
-                false,
-                entry,
-            )?
+            .request(Operation::Eval {
+                source: source.to_owned(),
+                path: path.map(Path::to_owned),
+                root,
+            })?
             .map(|output| {
                 let Output::Eval(eval) = output else {
                     unreachable!("validated Steel Eval")
@@ -957,11 +942,11 @@ impl WorkerRuntime {
     }
     fn lifecycle(&mut self, operation: Operation) -> Result<Outcome<LifecycleResult>> {
         let status = matches!(operation, Operation::UnloadStatus);
-        Ok(self.request(operation, false)?.lifecycle(status))
+        Ok(self.request(operation)?.lifecycle(status))
     }
 
     fn call(&mut self, operation: Operation) -> Result<Outcome<Output>> {
-        Ok(self.request(operation, false)?.ordinary())
+        Ok(self.request(operation)?.ordinary())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -978,14 +963,13 @@ impl WorkerRuntime {
         Instant::now()
     }
 
-    fn request(&mut self, operation: Operation, poll: bool) -> Result<Outcome<Output, EvalError>> {
-        self.scoped_request(operation, poll, None)
+    fn request(&mut self, operation: Operation) -> Result<Outcome<Output, EvalError>> {
+        self.scoped_request(operation, None)
     }
 
     fn scoped_request(
         &mut self,
         operation: Operation,
-        poll: bool,
         entry: Option<Entry>,
     ) -> Result<Outcome<Output, EvalError>> {
         let now = self.now();
@@ -1004,7 +988,7 @@ impl WorkerRuntime {
         if let Some(observer) = &self.observer {
             observer(Observation::Budget(now, deadline));
         }
-        self.request_before(operation, deadline, poll, entry)
+        self.request_before(operation, deadline, entry)
     }
 
     #[cfg(test)]
@@ -1013,32 +997,23 @@ impl WorkerRuntime {
         operation: Operation,
         deadline: Instant,
     ) -> Result<Outcome<Output>> {
-        Ok(self
-            .request_before(operation, deadline, false, None)?
-            .ordinary())
+        Ok(self.request_before(operation, deadline, None)?.ordinary())
     }
 
     fn request_before(
         &mut self,
         operation: Operation,
         deadline: Instant,
-        poll: bool,
         entry: Option<Entry>,
     ) -> Result<Outcome<Output, EvalError>> {
         self.admit_process()?;
         // Encoding failed before any request bytes were sent; the worker is still synchronized.
         let kind = operation.kind();
         let mut charges = self.group.unwrap_or_default();
-        if poll {
-            charges.display = 0;
-            charges.escaped = 0;
-        }
-        let request = if !charges.completed {
-            Request::Call(operation)
-        } else if poll {
-            Request::Poll(operation)
-        } else {
+        let request = if charges.completed {
             Request::Next(operation)
+        } else {
+            Request::Call(operation)
         };
         let exchange = if let Some(state) = self.wire.clone() {
             #[cfg(test)]
@@ -1262,7 +1237,6 @@ impl WorkerRuntime {
             let (form, operation) = match request {
                 Request::Call(op) => ("Call", Some(op)),
                 Request::Next(op) => ("Next", Some(op)),
-                Request::Poll(op) => ("Poll", Some(op)),
                 Request::HostReply(_) => ("HostReply", None),
             };
             let name = match operation {

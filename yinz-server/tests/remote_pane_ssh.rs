@@ -2866,7 +2866,6 @@ fn remote_cli_session_commands() {
     assert!(!panes.as_array().unwrap().is_empty());
     cli(&["agent", "list", "--json"]);
     cli(&["data", "catalog"]);
-    assert!(cli(&["repl", "--eval", "(+ 20 22)"]).contains("42"));
     cli(&["plugins", "list", "--running", "--json"]);
     let fragment = local.path().join("fragment.kdl");
     std::fs::write(&fragment, "pane_frames false\n").unwrap();
