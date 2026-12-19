@@ -8,10 +8,7 @@
 //!
 //! The pane is an SDK builtin, so it runs only under the real plugin server, with real shells.
 
-use std::{
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
     keys, test_env, GridSnapshot, LayoutInfo, Size, TestClient, TestRunner, TestSession,
@@ -294,19 +291,23 @@ impl Home {
     }
 }
 
-/// A read-only folder, until this is dropped. A failed test must not leave one behind.
-struct Unwritable(PathBuf);
+/// A folder where the lock file of the managed file belongs, so that no save works until this is
+/// dropped. Unlike a read-only folder, it does no harm if a killed test leaves it behind.
+struct SavesFail(PathBuf);
 
-impl Unwritable {
-    fn new(folder: PathBuf) -> Self {
-        std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o555)).unwrap();
-        Self(folder)
+impl SavesFail {
+    fn new(drop_ins: &Path) -> Self {
+        let lock = drop_ins.join(".yinz-managed.kdl.lock");
+        // An earlier save leaves its lock file. Nobody holds it between saves.
+        let _ = std::fs::remove_file(&lock);
+        std::fs::create_dir(&lock).unwrap();
+        Self(lock)
     }
 }
 
-impl Drop for Unwritable {
+impl Drop for SavesFail {
     fn drop(&mut self) {
-        let _ = std::fs::set_permissions(&self.0, PermissionsExt::from_mode(0o755));
+        let _ = std::fs::remove_dir(&self.0);
     }
 }
 
@@ -549,7 +550,7 @@ fn a_failed_save_says_so_and_keeps_the_earlier_saved_leader() {
     let (managed, saved) = (home.managed(), ownership_of("saved"));
     assert_eq!(saved.len(), 1);
 
-    let unwritable = Unwritable::new(home.drop_ins());
+    let saves_fail = SavesFail::new(&home.drop_ins());
     yinz.toggle_secondary(&[ALT, SUPER]);
     yinz.send(&keys::ctrl('a'));
     let grid = yinz.says("Applied to this session, but not saved.");
@@ -558,7 +559,7 @@ fn a_failed_save_says_so_and_keeps_the_earlier_saved_leader() {
         "{grid}"
     );
     assert!(!grid.contains("Applied and saved"), "{grid}");
-    drop(unwritable);
+    drop(saves_fail);
     assert_eq!(home.managed(), managed);
     assert_eq!(ownership_of("saved"), saved);
 
@@ -587,10 +588,10 @@ fn a_failed_save_says_that_the_change_is_live_in_an_80x24_terminal() {
     // The narrow layout has no labels in front of the leaders.
     yinz.wait("the leaders", |grid| grid.contains("> Alt"));
     yinz.toggle_secondary(&[ALT, SUPER]);
-    let unwritable = Unwritable::new(home.drop_ins());
+    let saves_fail = SavesFail::new(&home.drop_ins());
     yinz.send(&keys::ctrl('a'));
     yinz.says("Applied to this session, but not saved. Failed to write configuration file");
-    drop(unwritable);
+    drop(saves_fail);
     assert_eq!(home.managed(), "");
     yinz.quit();
 }
