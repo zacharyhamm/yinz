@@ -93,6 +93,12 @@ pub(super) fn is_color_capable(font: &FontRef<'static>) -> bool {
     layered || font.color_strikes().count() > 0
 }
 
+/// Whether this face declares colors, drawable or not. The outlines of one the rasterizer
+/// cannot draw are usually empty, so it cannot stand in for a monochrome face either.
+pub(super) fn declares_color(font: &FontRef<'static>) -> bool {
+    font.color_palettes().count() > 0 || is_color_capable(font)
+}
+
 /// swash draws only the version 0 glyph records of a `COLR` table. A COLRv1 font usually has
 /// none: its glyphs are paint graphs, behind offsets that version 0 does not define.
 pub(super) fn has_flat_layers(colr: &[u8]) -> bool {
