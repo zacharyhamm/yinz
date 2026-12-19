@@ -7,6 +7,7 @@
 //! with the session it kills (`terminate_orphans_of_session`). Without those the
 //! only evidence a pane survived is a stray process in `ps`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use yinz_types::internal_ids::{SessionName, SupervisorId};
@@ -91,6 +92,24 @@ pub fn statuses(sockets: &Path) -> Result<Vec<HostStatus>> {
     Ok(collect(sockets)?
         .into_iter()
         .map(|entry| entry.status)
+        .collect())
+}
+
+/// The sessions with a pane under `sockets` whose command is still running, whether or not the
+/// session itself is.
+///
+/// Fails when a supervisor does not answer, unlike [`statuses`]: the caller asks in order to
+/// learn that nothing is left, and a missing answer does not show that.
+pub fn sessions_with_processes(sockets: &Path) -> Result<BTreeSet<SessionName>> {
+    sessions_with_processes_in(&protocol::socket_dir(sockets))
+}
+
+pub(crate) fn sessions_with_processes_in(dir: &Path) -> Result<BTreeSet<SessionName>> {
+    Ok(collect_from_checked(dir, true)?
+        .into_iter()
+        .filter(|entry| entry.status.child_exit_status.is_none())
+        // A broker's panes name no session: they belong to one on another machine.
+        .filter_map(|entry| entry.status.session_name)
         .collect())
 }
 

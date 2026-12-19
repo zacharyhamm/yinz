@@ -1458,26 +1458,202 @@ impl Drop for LiveSession {
     }
 }
 
-#[test]
-fn palette_history_resumes_an_active_run_only_when_its_session_on_this_host_stopped() {
+/// A pane supervisor that answers status queries until it is dropped.
+struct Supervisor {
+    socket: std::path::PathBuf,
+    stopped: Arc<AtomicBool>,
+    server: Option<thread::JoinHandle<()>>,
+}
+
+impl Supervisor {
+    /// One without a status hangs up on the query.
+    fn start(name: &str, status: Option<serde_json::Value>) -> Self {
+        use crate::pty_host::protocol::{
+            read_msg, socket_dir, write_msg, HostToServerMsg, ServerToHostMsg,
+        };
+
+        let dir = socket_dir(crate::test_env::test_paths().socket_dir());
+        fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join(format!("{name}.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let server = thread::spawn(move || loop {
+            let (mut connection, _) = listener.accept().unwrap();
+            if stop.load(atomic::Ordering::Acquire) {
+                return;
+            }
+            // A liveness probe connects and sends nothing.
+            let request = read_msg::<ServerToHostMsg, _>(&mut connection);
+            if let (Ok(Some(ServerToHostMsg::Query)), Some(status)) = (request, &status) {
+                let status = serde_json::from_value(status.clone()).unwrap();
+                write_msg(&mut connection, &HostToServerMsg::Status(status)).unwrap();
+            }
+        });
+        Self {
+            socket,
+            stopped,
+            server: Some(server),
+        }
+    }
+
+    fn of_session(session: &str, has_process: bool) -> Self {
+        let status = serde_json::json!({
+            "host_id": session, "session_name": session, "terminal_id": 7,
+            "command": "codex", "cwd": null, "child_pid": 2, "host_pid": 1,
+            "started_at_unix": 0, "attached": false, "buffered_bytes": 0,
+            "child_exit_status": if has_process { None } else { Some(0) },
+        });
+        Self::start(session, Some(status))
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.stopped.store(true, atomic::Ordering::Release);
+        std::os::unix::net::UnixStream::connect(&self.socket).unwrap();
+        self.server.take().unwrap().join().unwrap();
+        fs::remove_file(&self.socket).unwrap();
+    }
+}
+
+fn session_with(name: &str, panes: Vec<PaneInfo>) -> yinz_types::data::SessionInfo {
+    let mut info = yinz_types::data::SessionInfo {
+        name: name.into(),
+        ..Default::default()
+    };
+    info.panes.panes.insert(Default::default(), panes);
+    info
+}
+
+fn save_session(info: &yinz_types::data::SessionInfo) {
+    yinz_runtime::session_checkpoint::write_checkpoint(
+        &crate::test_env::test_paths()
+            .session_info_dir()
+            .join(&info.name),
+        &yinz_session::metadata::session_info::to_string(info).unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+}
+
+/// Make `info` the session that history is opened in.
+fn open_session(info: yinz_types::data::SessionInfo) {
+    use yinz_bus::background_jobs::{background_jobs_main, session_scan_state, BackgroundJob};
+
+    if session_scan_state().is_none() {
+        let (tx, rx) = unbounded();
+        SenderWithContext::new(tx)
+            .send(BackgroundJob::Exit)
+            .unwrap();
+        let bus =
+            yinz_bus::thread_bus::Bus::new(vec![rx], None, None, None, None, None, None, None);
+        background_jobs_main(bus.or_sink(), None, true).unwrap();
+    }
+    let state = session_scan_state().unwrap();
+    *state.current_session_name.lock().unwrap() = info.name.clone();
+    *state.current_session_info.lock().unwrap() = info;
+}
+
+/// Check that the list, the run's own view and the launch agree on whether it can be resumed.
+fn assert_active_run_resumes(session: &str, host: &str, can_resume: bool, case: &str) {
     use agent_proto::agents::{rows, RunOutcome};
     use yinz_bus::command_palette::{
         query::{AgentQuery, ARCHIVE_FIELDS},
         HistoryAction, HistoryReply,
     };
 
+    let (temp, data) = repository();
+    let mut recorded = recorded_run(temp.path());
+    recorded.outcome = RunOutcome::Active;
+    recorded.ended_at_ms = None;
+    recorded.yinz_session_name = session.into();
+    recorded.host_id = HostId::new(host);
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &rows::run_mutations(&recorded, REV_ABSENT),
+        )
+        .unwrap();
+    let execute = |action| run(&request(temp.path(), AgentAction::History(action)), &data);
+
+    for text in ["", "needle"] {
+        let query = AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap();
+        let (reply, _) = execute(HistoryAction::Search(query));
+        let AgentReply::History(HistoryReply::Rows { rows, .. }) = reply.unwrap() else {
+            panic!("expected search rows")
+        };
+        assert_eq!(rows.len(), usize::from(can_resume), "{case}, {text:?}");
+        for row in rows {
+            assert!(row.description.contains("Session stopped"), "{case}");
+        }
+    }
+    // The second one is a refresh, which joins two pages.
+    for (from, query) in [(None, ""), (Some(1), ""), (None, "needle")] {
+        let (reply, _) = execute(HistoryAction::Run {
+            id: recorded.id.clone(),
+            from,
+            query: query.into(),
+        });
+        let AgentReply::History(HistoryReply::Run { header, rows, .. }) = reply.unwrap() else {
+            panic!("expected timeline")
+        };
+        let offered = rows
+            .iter()
+            .filter(|row| matches!(row.action, HistoryAction::Resume { .. }))
+            .count();
+        let case = format!("{case}, {from:?}, {query:?}");
+        assert_eq!(offered, usize::from(can_resume), "{case}");
+        let ids: std::collections::BTreeSet<_> = rows.iter().map(|row| &row.id).collect();
+        assert_eq!(ids.len(), rows.len(), "repeated row, {case}: {rows:?}");
+        for id in ["previous", "latest"] {
+            assert!(rows.iter().any(|row| row.id == id), "{id}, {case}");
+        }
+        let outcome = if can_resume {
+            "Session stopped"
+        } else {
+            "Active"
+        };
+        assert_eq!(header.status, format!("codex · {outcome}"), "{case}");
+    }
+    let by_id = rows::run_by_id_request(&recorded.id);
+    let stored = || {
+        let fetched = data
+            .plugin_data()
+            .fetch(project_data::store::SHARED, &by_id);
+        fetched.unwrap()
+    };
+    let unchanged = stored();
+    let (reply, commands) = execute(HistoryAction::Resume {
+        id: recorded.id.clone(),
+    });
+    if can_resume {
+        assert!(matches!(reply.unwrap(), AgentReply::Launched(_)), "{case}");
+        assert!(commands[0].args.iter().any(|arg| arg == "archived"));
+    } else {
+        let error = reply.unwrap_err();
+        assert!(error.contains("This run is active"), "{case}: {error}");
+        assert!(commands.is_empty(), "{case}");
+    }
+    // The launched agent takes the run over. History itself never changes it.
+    assert_eq!(stored(), unchanged, "{case}");
+}
+
+#[test]
+#[serial_test::serial(plugin_tests)]
+fn palette_history_resumes_an_active_run_only_when_its_session_on_this_host_stopped() {
     let sockets = crate::test_env::test_paths().socket_dir().to_path_buf();
     fs::create_dir_all(&sockets).unwrap();
+    open_session(session_with("resume-here", vec![]));
     let _live = LiveSession::start(sockets.join("resume-live"));
-    // A server that is running but does not answer.
-    let silent = sockets.join("resume-silent");
-    let _silent = yinz_ipc::consts::ipc_bind(&silent).unwrap();
+    save_session(&session_with("resume-live", vec![]));
     // A crashed server leaves a socket that nothing listens on.
     drop(std::os::unix::net::UnixListener::bind(sockets.join("resume-crashed")).unwrap());
 
     for (session, host, can_resume) in [
         ("resume-killed", "test-host", true),
         ("resume-crashed", "test-host", true),
+        ("resume-here", "test-host", false),
         ("resume-live", "test-host", false),
         ("resume-silent", "test-host", false),
         ("resume-killed", "other-host", false),
@@ -1485,74 +1661,111 @@ fn palette_history_resumes_an_active_run_only_when_its_session_on_this_host_stop
         ("", "test-host", false),
         ("not/a/session", "test-host", false),
     ] {
-        let case = format!("{session:?} on {host:?}");
-        let (temp, data) = repository();
-        let mut recorded = recorded_run(temp.path());
-        recorded.outcome = RunOutcome::Active;
-        recorded.ended_at_ms = None;
-        recorded.yinz_session_name = session.into();
-        recorded.host_id = HostId::new(host);
-        data.plugin_data()
-            .apply(
-                project_data::store::SHARED,
-                &rows::run_mutations(&recorded, REV_ABSENT),
-            )
-            .unwrap();
-        let execute = |action| run(&request(temp.path(), AgentAction::History(action)), &data);
-
-        for text in ["", "needle"] {
-            let query = AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap();
-            let (reply, _) = execute(HistoryAction::Search(query));
-            let AgentReply::History(HistoryReply::Rows { rows, .. }) = reply.unwrap() else {
-                panic!("expected search rows")
-            };
-            assert_eq!(rows.len(), usize::from(can_resume), "{case}, {text:?}");
-            for row in rows {
-                assert!(row.description.contains("Session stopped"), "{case}");
-            }
-        }
-        for query in ["", "needle"] {
-            let (reply, _) = execute(HistoryAction::Run {
-                id: recorded.id.clone(),
-                from: None,
-                query: query.into(),
-            });
-            let AgentReply::History(HistoryReply::Run { header, rows, .. }) = reply.unwrap() else {
-                panic!("expected timeline")
-            };
-            let offered = rows
-                .iter()
-                .any(|row| matches!(row.action, HistoryAction::Resume { .. }));
-            assert_eq!(offered, can_resume, "{case}, {query:?}");
-            let outcome = if can_resume {
-                "Session stopped"
-            } else {
-                "Active"
-            };
-            assert_eq!(header.status, format!("codex · {outcome}"), "{case}");
-        }
-        let before = rows::run_by_id_request(&recorded.id);
-        let stored = || {
-            let fetched = data
-                .plugin_data()
-                .fetch(project_data::store::SHARED, &before);
-            fetched.unwrap()
-        };
-        let unchanged = stored();
-        let (reply, commands) = execute(HistoryAction::Resume {
-            id: recorded.id.clone(),
-        });
-        if can_resume {
-            assert!(matches!(reply.unwrap(), AgentReply::Launched(_)), "{case}");
-            assert!(commands[0].args.iter().any(|arg| arg == "archived"));
-        } else {
-            let error = reply.unwrap_err();
-            assert!(error.contains("This run is active"), "{case}: {error}");
-            assert!(commands.is_empty(), "{case}");
-        }
-        // The launched agent takes the run over. History itself never changes it.
-        assert_eq!(stored(), unchanged, "{case}");
+        // A server that is running but does not answer.
+        let _silent = (session == "resume-silent")
+            .then(|| yinz_ipc::consts::ipc_bind(&sockets.join(session)).unwrap());
+        assert_active_run_resumes(
+            session,
+            host,
+            can_resume,
+            &format!("{session:?} on {host:?}"),
+        );
     }
+}
+
+#[test]
+#[serial_test::serial(plugin_tests)]
+fn palette_history_resumes_a_stopped_sessions_run_only_when_no_agent_is_left_on_it() {
+    use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
+
+    let sockets = crate::test_env::test_paths().socket_dir().to_path_buf();
+    fs::create_dir_all(&sockets).unwrap();
+    let owner = "left-owner";
+    let check = |can_resume, case: &str| {
+        assert_active_run_resumes(owner, "test-host", can_resume, case);
+    };
+    let pane = |session_id: &str, run_id: Option<&str>, state| PaneInfo {
+        process: PaneInfoProcess {
+            agent: Some(AgentInfo {
+                kind: "codex".into(),
+                state,
+                source: AgentSource::Reported,
+                detail: None,
+                waiting_on: None,
+                wait_reason: None,
+                wait_needs_a_person: false,
+                cwd: None,
+                session_id: Some(session_id.into()),
+                run_id: run_id.map(str::to_owned),
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let on_the_run = || pane("archived", None, AgentState::Busy);
+    let here = |panes| open_session(session_with("left-here", panes));
+
+    // A server that was killed outright leaves its panes running.
+    here(vec![]);
+    let supervisor = Supervisor::of_session(owner, true);
+    check(false, "a pane of the crashed owner still runs");
+    drop(supervisor);
+    let supervisor = Supervisor::of_session(owner, false);
+    check(true, "the crashed owner's pane has ended");
+    drop(supervisor);
+    let supervisor = Supervisor::start("left-mute", None);
+    check(false, "a supervisor does not say whose pane it runs");
+    drop(supervisor);
+
+    // This session.
+    for (panes, can_resume, case) in [
+        (vec![on_the_run()], false, "an agent here is on the run"),
+        (
+            vec![pane("archived", Some("other"), AgentState::Idle)],
+            false,
+            "an agent here has the conversation",
+        ),
+        (
+            vec![pane("other", Some("codex:archived"), AgentState::Idle)],
+            false,
+            "an agent here names the run",
+        ),
+        (
+            vec![pane("other", None, AgentState::Busy)],
+            true,
+            "an agent here is on another run",
+        ),
+        (
+            vec![pane("archived", None, AgentState::Exited)],
+            true,
+            "the agent here has exited",
+        ),
+    ] {
+        here(panes);
+        check(can_resume, case);
+    }
+    let mut closed = on_the_run();
+    closed.process.exited = true;
+    here(vec![closed]);
+    check(true, "the agent's pane here has ended");
+
+    // Another running session.
+    here(vec![]);
+    let live = LiveSession::start(sockets.join("left-peer"));
+    check(false, "a running session has not said which agents it has");
+    save_session(&session_with("left-peer", vec![on_the_run()]));
+    check(false, "an agent in a running session is on the run");
+    drop(live);
+    check(true, "the other session has stopped too");
+    let supervisor = Supervisor::of_session("left-peer", true);
+    check(
+        false,
+        "the other session's server crashed but its agent runs",
+    );
+    drop(supervisor);
+    let _live = LiveSession::start(sockets.join("left-peer"));
+    save_session(&session_with("left-peer", vec![]));
+    check(true, "no agent in the running session is on the run");
 }
 
 #[test]

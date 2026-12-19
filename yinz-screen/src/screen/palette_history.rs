@@ -613,6 +613,10 @@ impl Screen {
                 status,
             } => {
                 let mut rows = rows;
+                // Its agent is still there, so resuming would start a second one.
+                if browser.live.is_some() {
+                    rows.retain(|row| !matches!(row.action, HistoryAction::Resume { .. }));
+                }
                 let mut events = events;
                 if let Some((id, query)) = request.as_ref().and_then(HistoryAction::scope) {
                     let scope = (id.to_owned(), query.clone());

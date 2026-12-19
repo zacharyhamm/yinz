@@ -6947,6 +6947,76 @@ fn history_latest_polling_case(tools: bool, worker: Option<&str>) {
 }
 
 #[test]
+fn history_of_a_live_agent_never_offers_resume() {
+    use yinz_bus::command_palette::{
+        AgentAction, AgentReply, AgentRequest, HistoryAction, HistoryRow, Instruction,
+    };
+    use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
+    let mut screen = screen();
+    let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
+    tab.set_pane_agent(
+        PaneId::Terminal(TerminalId::new(1)),
+        Some(AgentInfo {
+            kind: "codex".into(),
+            state: AgentState::Busy,
+            source: AgentSource::Reported,
+            detail: None,
+            waiting_on: None,
+            wait_reason: None,
+            wait_needs_a_person: false,
+            cwd: None,
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+        }),
+    );
+    let (tx, requests) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let next = || loop {
+        let (instruction, _) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        if let PluginInstruction::PaletteAgent(request) = instruction
+            && matches!(request.action, AgentAction::History(_))
+        {
+            break *request;
+        }
+    };
+    let row = |id: &str, label: &str, action| HistoryRow {
+        id: id.into(),
+        label: label.into(),
+        description: String::new(),
+        action,
+    };
+    let workers = HistoryAction::Workers { id: "run".into() };
+    let resume = HistoryAction::Resume { id: "run".into() };
+    let reply = |request: &AgentRequest| Instruction::AgentReply {
+        client: CLIENT,
+        opening: request.opening,
+        step: request.step,
+        reply: Ok(AgentReply::History(history_run(vec![
+            row("resume", "Resume", resume.clone()),
+            row("workers", "Workers…", workers.clone()),
+        ]))),
+    };
+    let receiver = screen_wired_to_server(&mut screen);
+    let mut grid = grid_for_render_snapshot(SIZE);
+    let live = screen.live_palette_agents().pop().unwrap();
+    screen.toggle_command_palette(CLIENT);
+    for live in [None, Some(live)] {
+        let is_live = live.is_some();
+        let action = HistoryAction::Run {
+            id: "run".into(),
+            from: None,
+            query: String::new(),
+        };
+        screen.open_palette_history(CLIENT, live, Some(action));
+        screen.plugin_palette_instruction(reply(&next()));
+        let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert!(frame.contains("Workers…"), "{frame}");
+        assert_eq!(frame.contains("Focus"), is_live, "{frame}");
+        assert_eq!(frame.contains("Resume"), !is_live, "{frame}");
+    }
+}
+
+#[test]
 fn history_opens_at_tail_and_polls_before_explicit_backfill_preserving_manual_scroll() {
     use yinz_bus::command_palette::{
         AgentAction, AgentReply, HistoryAction, HistoryRow, Instruction,

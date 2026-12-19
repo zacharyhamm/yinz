@@ -1259,6 +1259,49 @@ fn sweeping_a_session_terminates_only_the_orphans_labelled_with_it() {
     );
 }
 
+/// A pane that outlives its server counts for its session until its command exits. The
+/// supervisor itself stays, so that the pane can still be adopted.
+#[test]
+fn an_orphan_counts_for_its_session_only_while_its_command_runs() {
+    let dir = tempfile::tempdir().expect("failed to create a temp dir");
+    let wrapper = write_host_wrapper_with_socket_dir(dir.path(), &dir.path().join("sock"));
+    let exit = dir.path().join("exit");
+    let command = format!("until [ -e '{}' ]; do sleep 0.05; done", exit.display());
+    let pending = spawn_real_host_via(&wrapper, "crashed", sh(&command))
+        .expect("spawning a real supervisor failed");
+    let _guard = KillOnDrop(pending.host_pid);
+    let control_socket = pending
+        .control_socket
+        .clone()
+        .expect("the supervisor should have bound a socket");
+    let socket_dir = control_socket
+        .parent()
+        .expect("a socket has a directory")
+        .to_owned();
+    let reports: Reports = Arc::default();
+    let SpawnedHost { handle, master, .. } = pending.finish(recording_quit_cb(&reports), None);
+    // See `sweeping_a_session_terminates_only_the_orphans_labelled_with_it`.
+    let _released = handle.release();
+    drop(master);
+    wait_until(
+        || query(&control_socket).is_ok_and(|status| !status.attached),
+        "the supervisor to notice it is detached",
+    );
+    let sessions = || {
+        crate::pty_host::cli::sessions_with_processes_in(&socket_dir)
+            .expect("the supervisor should answer")
+    };
+    assert_eq!(sessions(), [SessionName::new("crashed")].into());
+
+    std::fs::write(&exit, "").expect("failed to let the pane exit");
+    wait_until(
+        || sessions().is_empty(),
+        "the exited pane to stop counting for its session",
+    );
+    query(&control_socket).expect("the supervisor should outlive its pane's command");
+    terminate_via_socket(&control_socket).expect("failed to terminate the supervisor");
+}
+
 /// The sweep is by name, but only of what nobody holds: a supervisor a live server
 /// is attached to keeps its pane whatever session it is labelled with.
 #[test]

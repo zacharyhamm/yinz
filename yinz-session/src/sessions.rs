@@ -675,20 +675,27 @@ pub fn read_live_session_states(
         .into_iter()
         .filter_map(|probe| probe.join().ok().flatten())
     {
-        let raw_session_info = SessionCheckpoint::read(&session_info_cache_dir.join(&session_name))
-            .and_then(|checkpoint| {
-                fs::read_to_string(checkpoint.metadata_path())
-                    .context("failed to read session checkpoint metadata")
-            });
-        if let Ok(raw_session_info) = raw_session_info
-            && let Ok(mut session_info) =
-                crate::metadata::session_info::from_string(&raw_session_info, current_session_name)
+        if let Ok(mut session_info) =
+            read_session_state(current_session_name, &session_name, session_info_cache_dir)
         {
             session_info.creation_time = creation_time;
             session_infos_on_machine.insert(session_name, session_info);
         }
     }
     session_infos_on_machine
+}
+
+/// What a session last saved about itself. It can have stopped since.
+pub fn read_session_state(
+    current_session_name: &SessionName,
+    session_name: &SessionName,
+    session_info_cache_dir: &Path,
+) -> anyhow::Result<SessionInfo> {
+    let checkpoint = SessionCheckpoint::read(&session_info_cache_dir.join(session_name))?;
+    let raw_session_info = fs::read_to_string(checkpoint.metadata_path())
+        .context("failed to read session checkpoint metadata")?;
+    crate::metadata::session_info::from_string(&raw_session_info, current_session_name)
+        .map_err(|error| anyhow::anyhow!("failed to parse session checkpoint metadata: {error}"))
 }
 
 pub fn read_live_session_states_default_dirs(

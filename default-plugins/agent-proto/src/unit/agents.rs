@@ -1653,19 +1653,22 @@ fn stored_legacy_run_outcomes_are_normalized_before_resume() {
 }
 
 #[test]
-fn active_run_can_be_resumed_only_when_its_session_on_this_host_has_stopped() {
+fn active_run_can_be_resumed_only_when_its_session_on_this_host_abandoned_it() {
     use crate::launch::{may_be_live, resume_directory};
     use yinz_types::internal_ids::HostId;
 
     let here = HostId::new("here");
-    for (host, has_stopped, is_live) in [
-        ("here", true, false),
-        ("here", false, true),
-        ("there", true, true),
-        ("", true, true),
+    for (host, machine, is_abandoned, is_live) in [
+        ("here", None, true, false),
+        ("here", None, false, true),
+        ("there", None, true, true),
+        ("", None, true, true),
+        // The remote machine can keep the pane after this host's session is gone.
+        ("here", Some("build-box"), true, true),
     ] {
         let mut run = a_run_with_entries("claude:session-1", "yinz", 7, &["asked"]).header();
         run.host_id = HostId::new(host);
+        run.host = machine.map(str::to_owned);
         run.yinz_session_name = "owner".into();
         run.cwd = Some("/work".into());
         run.outcome = RunOutcome::Active;
@@ -1673,13 +1676,14 @@ fn active_run_can_be_resumed_only_when_its_session_on_this_host_has_stopped() {
         let mut asked = Vec::new();
         let live = may_be_live(&run, &here, |session| {
             asked.push(session.to_string());
-            has_stopped
+            is_abandoned
         });
-        let case = format!("{host:?}, stopped: {has_stopped}");
+        let case = format!("{host:?}, {machine:?}, abandoned: {is_abandoned}");
         assert_eq!(live, is_live, "{case}");
-        // What is known about this host's sessions says nothing about another host's.
-        assert_eq!(asked.len(), usize::from(host == "here"), "{case}");
-        let directory = resume_directory(&run, &here, |_| has_stopped);
+        // What is known about this host says nothing about another one.
+        let is_asked = host == "here" && machine.is_none();
+        assert_eq!(asked.len(), usize::from(is_asked), "{case}");
+        let directory = resume_directory(&run, &here, |_| is_abandoned);
         assert_eq!(directory.is_err(), is_live, "{case}");
 
         run.outcome = RunOutcome::Closed;

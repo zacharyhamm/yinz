@@ -5,17 +5,25 @@ use agent_proto::{
     agents::{AgentRunHeader, RunOutcome},
     run_history as history, store,
 };
-use std::{cell::RefCell, collections::BTreeMap, path::Path, sync::atomic};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::atomic,
+};
 use yinz_bus::command_palette::{AgentReply, AgentRequest};
 use yinz_bus::command_palette::{
     HistoryAction, HistoryEvent, HistoryHeader, HistoryReply, HistoryRow, PromptRecord,
 };
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_ipc::probe::SessionProbe;
-use yinz_session::sessions::{session_status, validate_session_name};
+use yinz_runtime::errors::prelude::*;
+use yinz_session::sessions::{
+    get_sessions_with_status, read_session_state, session_status, validate_session_name,
+};
 use yinz_storage::data_access::DataAccess;
 use yinz_tile::prelude::*;
-use yinz_types::agent::AgentSpawnSpec;
+use yinz_types::agent::{AgentInfo, AgentSpawnSpec, AgentState};
 
 struct Reader<'a>(&'a DataAccess);
 impl store::Backend for Reader<'_> {
@@ -55,6 +63,71 @@ struct Sessions<'a> {
     /// `None` leaves every session's state unknown.
     context: Option<&'a yinz_runtime::RuntimeContext>,
     stopped: RefCell<BTreeMap<SessionName, bool>>,
+    /// `None` inside when it could not be found out.
+    remaining: OnceCell<Option<Remaining>>,
+}
+
+/// What still runs on this host, in any session.
+struct Remaining {
+    /// Sessions with a pane process. A server that is killed outright leaves its panes running.
+    sessions: BTreeSet<SessionName>,
+    /// The agents in every session that is running or has a pane process.
+    agents: Vec<AgentInfo>,
+}
+
+impl Remaining {
+    fn read(paths: &yinz_runtime::RuntimePaths) -> Result<Self> {
+        let state = yinz_bus::background_jobs::session_scan_state()
+            .context("this session's agents are not known yet")?;
+        // In memory, because the saved state of this session can lag.
+        let info = state
+            .current_session_info
+            .lock()
+            .map_err(|_| anyhow!("session state lock poisoned"))?
+            .clone();
+        if info.name.is_empty() {
+            bail!("this session's agents are not known yet");
+        }
+        let sessions = crate::pty_host::cli::sessions_with_processes(paths.socket_dir())
+            .context("cannot tell which panes are still running")?;
+        let running = get_sessions_with_status(paths)
+            .map_err(std::io::Error::from)
+            .context("cannot list the running sessions")?;
+        let mut others: BTreeSet<_> = running
+            .into_iter()
+            .filter(|(_, _, status)| *status != SessionProbe::Absent)
+            .map(|(name, _, _)| name)
+            .chain(sessions.iter().cloned())
+            .collect();
+        let current = info.name.clone();
+        others.remove(&current);
+        let mut agents = live_agents(info);
+        for name in others {
+            let info = read_session_state(&current, &name, paths.session_info_dir())
+                .with_context(|| format!("cannot tell which agents session {name} has"))?;
+            agents.extend(live_agents(info));
+        }
+        Ok(Self { sessions, agents })
+    }
+
+    fn may_have_agent_on(&self, run: &AgentRunHeader) -> bool {
+        self.sessions.contains(&run.yinz_session_name)
+            || self.agents.iter().any(|agent| {
+                agent.history_run().as_ref() == Some(&run.id)
+                    || agent.kind == run.kind
+                        && !run.session_id.is_empty()
+                        && agent.session_id.as_ref() == Some(&run.session_id)
+            })
+    }
+}
+
+fn live_agents(info: SessionInfo) -> Vec<AgentInfo> {
+    let panes = info.panes.panes.into_values().flatten();
+    panes
+        .filter(|pane| !pane.process.exited)
+        .filter_map(|pane| pane.process.agent)
+        .filter(|agent| agent.state != AgentState::Exited)
+        .collect()
 }
 
 impl<'a> Sessions<'a> {
@@ -62,6 +135,7 @@ impl<'a> Sessions<'a> {
         Self {
             context: senders.context().ok().map(|context| &**context),
             stopped: RefCell::default(),
+            remaining: OnceCell::new(),
         }
     }
 
@@ -85,10 +159,30 @@ impl<'a> Sessions<'a> {
         stopped
     }
 
+    /// Whether the session that owns this run is known to have stopped with no agent left on the
+    /// run. Another session can have the same conversation open.
+    fn is_abandoned(&self, run: &AgentRunHeader) -> bool {
+        let Some(context) = self.context else {
+            return false;
+        };
+        self.has_stopped(&run.yinz_session_name)
+            && self
+                .remaining
+                .get_or_init(|| {
+                    Remaining::read(&context.paths)
+                        .inspect_err(|error| {
+                            log::warn!("Not offering to resume active runs: {error:#}")
+                        })
+                        .ok()
+                })
+                .as_ref()
+                .is_some_and(|remaining| !remaining.may_have_agent_on(run))
+    }
+
     fn may_be_live(&self, run: &AgentRunHeader) -> bool {
         let unknown = HostId::default();
         let host = self.context.map_or(&unknown, |context| &context.host_id);
-        agent_proto::launch::may_be_live(run, host, |name| self.has_stopped(name))
+        agent_proto::launch::may_be_live(run, host, |_| self.is_abandoned(run))
     }
 
     /// The outcome to show. An active run whose session has stopped has no agent.
@@ -657,8 +751,8 @@ pub(super) fn execute(
         HistoryAction::Resume { id } => {
             let h = history::run_header(&backend, id)?.ok_or("Run no longer retained")?;
             let context = senders.context().map_err(|error| format!("{error:#}"))?;
-            let cwd = agent_proto::launch::resume_directory(&h, &context.host_id, |name| {
-                sessions.has_stopped(name)
+            let cwd = agent_proto::launch::resume_directory(&h, &context.host_id, |_| {
+                sessions.is_abandoned(&h)
             })?;
             let mut command = yinz_agent_runtime::launch::resume_command(
                 &h.kind,
@@ -770,7 +864,13 @@ fn conversation_refresh(
                     activity_ranges.push(range);
                 }
             }
-            rows.extend(tail_rows.into_iter().filter(|r| r.id != "received"));
+            // Both pages have rows such as Resume. A repeated one would be a second button, and
+            // each refresh would move the keyboard focus back to the first.
+            let mut tail_rows = tail_rows;
+            tail_rows.retain(|row| row.id != "received");
+            let repeated: BTreeSet<_> = tail_rows.iter().map(|row| row.id.as_str()).collect();
+            rows.retain(|row| !repeated.contains(row.id.as_str()));
+            rows.extend(tail_rows);
         }
     }
     Ok(reply)

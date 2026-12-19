@@ -677,3 +677,56 @@ fn orphan_sweep_ignores_a_supervisor_that_hangs_up_on_discovery() {
         "a live listener's socket must never be unlinked"
     );
 }
+
+#[test]
+fn sessions_with_processes_counts_every_running_pane_and_needs_every_answer() {
+    use protocol::{HostToServerMsg, ServerToHostMsg};
+    let dir = tempfile::tempdir().expect("TEST");
+    // Answers one liveness probe and one query.
+    let supervisor = |name: &str, status: Option<serde_json::Value>| {
+        let path = dir.path().join(format!("{name}.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("TEST");
+        std::thread::spawn(move || {
+            drop(listener.accept().expect("TEST"));
+            let (mut stream, _) = listener.accept().expect("TEST");
+            assert!(matches!(
+                protocol::read_msg::<ServerToHostMsg, _>(&mut stream).expect("TEST"),
+                Some(ServerToHostMsg::Query)
+            ));
+            if let Some(status) = status {
+                let status = serde_json::from_value(status).expect("TEST");
+                protocol::write_msg(&mut stream, &HostToServerMsg::Status(status)).expect("TEST");
+            }
+            std::fs::remove_file(path).expect("TEST");
+        })
+    };
+    let status = |session: Option<&str>, attached, exited: bool| {
+        serde_json::json!({
+            "host_id": "id", "session_name": session, "terminal_id": 0,
+            "command": "sleep", "cwd": null, "child_pid": 2, "host_pid": 1,
+            "started_at_unix": 0, "attached": attached, "buffered_bytes": 0,
+            "child_exit_status": exited.then_some(0)
+        })
+    };
+
+    let supervisors = [
+        ("orphaned", status(Some("orphaned"), false, false)),
+        ("attached", status(Some("attached"), true, false)),
+        ("ended", status(Some("ended"), false, true)),
+        ("broker", status(None, true, false)),
+    ]
+    .map(|(name, status)| supervisor(name, Some(status)));
+    let sessions = sessions_with_processes_in(dir.path()).expect("TEST");
+    let sessions: Vec<_> = sessions.iter().map(SessionName::as_str).collect();
+    assert_eq!(sessions, ["attached", "orphaned"]);
+    for supervisor in supervisors {
+        supervisor.join().expect("TEST");
+    }
+
+    let mute = supervisor("mute", None);
+    assert!(sessions_with_processes_in(dir.path()).is_err());
+    mute.join().expect("TEST");
+    assert!(sessions_with_processes_in(&dir.path().join("absent"))
+        .expect("TEST")
+        .is_empty());
+}
