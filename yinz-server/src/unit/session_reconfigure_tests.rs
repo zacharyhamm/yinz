@@ -8635,6 +8635,512 @@ plugin_runners { sibling "R"; }"#,
             .cloned()
     }
 
+    type Rebind = Vec<(InputMode, KeyWithModifier, Vec<Action>)>;
+    type Unbind = Vec<(InputMode, KeyWithModifier)>;
+
+    impl Fixture {
+        /// The client's live state as its plugins hold it.
+        fn expected(&self, client: ClientId) -> yinz_types::data::ExpectedBindings {
+            self.with(|session| {
+                let configuration = &session.session_configuration;
+                let base_mode = configuration.get_client_default_input_mode(&client);
+                yinz_types::data::ExpectedBindings {
+                    session_name: Some(session.senders.session.current()),
+                    mode: session
+                        .current_input_modes
+                        .get(&client)
+                        .copied()
+                        .unwrap_or(base_mode),
+                    base_mode: Some(base_mode),
+                    kitty_keyboard: None,
+                    keybinds: configuration
+                        .with_plugin_defaults(configuration.get_client_configuration(&client))
+                        .keybinds
+                        .to_keybinds_vec(),
+                }
+            })
+        }
+
+        fn guarded(
+            &self,
+            client: ClientId,
+            (rebind, unbind): (Rebind, Unbind),
+            save: bool,
+            expected: yinz_types::data::ExpectedBindings,
+        ) -> RebindOutcome {
+            rebind_client_keys_guarded(
+                client,
+                yinz_bus::server_instruction::GuardedRebind {
+                    keys_to_rebind: rebind,
+                    keys_to_unbind: unbind,
+                    write_config_to_disk: save,
+                    expected,
+                },
+                &self.state,
+                &self.session,
+            )
+            .unwrap()
+        }
+
+        /// Everything a refused rebinding must leave alone.
+        fn untouched(&self) -> (String, Option<Vec<u8>>, Vec<u8>) {
+            let live = self.with(|session| {
+                let state = &session.session_configuration;
+                let clients: BTreeMap<_, _> = state.runtime_config.iter().collect();
+                format!("{:?}{clients:?}", state.saved_config)
+            });
+            (
+                live,
+                std::fs::read(self.managed()).ok(),
+                std::fs::read(self.dir.path().join("config.kdl")).unwrap(),
+            )
+        }
+    }
+
+    use yinz_types::data::{BareKey, RebindOutcome};
+
+    /// Move `Ctrl Alt y` from nothing to Quit.
+    fn quit_edit() -> (Rebind, Unbind) {
+        (
+            vec![(InputMode::Normal, key("Ctrl Alt y"), vec![Action::Quit])],
+            vec![],
+        )
+    }
+
+    fn assert_conflict(outcome: RebindOutcome, expected: &str) {
+        match outcome {
+            RebindOutcome::Conflict { reason } => {
+                assert!(reason.contains(expected), "{reason:?} for {expected:?}")
+            },
+            other => panic!("expected a conflict about {expected:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn guarded_rebind_refuses_each_stale_field_and_changes_nothing() {
+        let other = ClientId::new(2);
+        let f = Fixture::new(&[CLIENT, other]);
+        // An existing managed file must stay byte-identical too.
+        f.rebind(
+            CLIENT,
+            vec![(InputMode::Normal, key("Ctrl Alt z"), vec![Action::Quit])],
+            vec![],
+            true,
+        )
+        .unwrap();
+        f.drain();
+        let before = f.untouched();
+        assert!(before.1.is_some());
+        let current = f.expected(CLIENT);
+        let stale = |change: &dyn Fn(&mut yinz_types::data::ExpectedBindings)| {
+            let mut expected = current.clone();
+            change(&mut expected);
+            expected
+        };
+        let normal = |expected: &mut yinz_types::data::ExpectedBindings| {
+            expected
+                .keybinds
+                .iter()
+                .position(|(mode, _)| *mode == InputMode::Normal)
+                .unwrap()
+        };
+        let cases = [
+            (stale(&|e| e.session_name = Some("old".into())), "renamed"),
+            (stale(&|e| e.session_name = None), "renamed"),
+            (stale(&|e| e.mode = InputMode::Scroll), "input mode"),
+            (
+                stale(&|e| e.base_mode = Some(InputMode::Locked)),
+                "default input mode",
+            ),
+            (stale(&|e| e.kitty_keyboard = Some(true)), "keyboard"),
+            (
+                stale(&|e| {
+                    let i = normal(e);
+                    e.keybinds[i].1.pop();
+                }),
+                "bindings",
+            ),
+            (
+                stale(&|e| {
+                    let i = normal(e);
+                    e.keybinds[i]
+                        .1
+                        .push((key("Ctrl Alt x"), vec![Action::Quit]));
+                }),
+                "bindings",
+            ),
+            (
+                stale(&|e| {
+                    let i = normal(e);
+                    e.keybinds[i].1[0].1 = vec![Action::Quit, Action::Quit];
+                }),
+                "bindings",
+            ),
+        ];
+        for (expected, reason) in cases {
+            for save in [false, true] {
+                assert_conflict(
+                    f.guarded(CLIENT, quit_edit(), save, expected.clone()),
+                    reason,
+                );
+                assert_eq!(f.untouched(), before, "{reason}");
+                f.silent();
+            }
+        }
+        // Order, empty modes and the spelling of a shifted letter do not matter.
+        let mut reordered = current.clone();
+        reordered.kitty_keyboard = Some(false);
+        reordered.keybinds.reverse();
+        reordered.keybinds.push((InputMode::Notifications, vec![]));
+        for (_, bindings) in &mut reordered.keybinds {
+            bindings.reverse();
+            for (key, _) in bindings {
+                if let BareKey::Char(c) = key.bare_key
+                    && c.is_ascii_uppercase()
+                {
+                    *key = KeyWithModifier::new_with_modifiers(
+                        BareKey::Char(c.to_ascii_lowercase()),
+                        key.key_modifiers.clone(),
+                    )
+                    .with_shift_modifier();
+                }
+            }
+        }
+        assert_eq!(
+            f.guarded(CLIENT, quit_edit(), false, reordered),
+            RebindOutcome::Applied
+        );
+    }
+
+    #[test]
+    fn guarded_rebind_accepts_the_bindings_a_plugin_received_over_the_wire() {
+        let f = Fixture::new(&[CLIENT]);
+        let expected = f.expected(CLIENT);
+        let wire = serde_json::to_value(&expected).unwrap();
+        let expected = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            f.guarded(CLIENT, quit_edit(), false, expected),
+            RebindOutcome::Applied
+        );
+    }
+
+    #[test]
+    fn guarded_rebind_refuses_a_masked_slot() {
+        // A plugin default: refills a cleared key, and is hidden by the client's own binding.
+        let f = Fixture::new(&[CLIENT]);
+        f.with(|session| {
+            session
+                .session_configuration
+                .register_plugin_default_keybinds(
+                    PluginId::new(2),
+                    normal_mode_keybinds(&[("Ctrl Alt y", Action::NoOp), ("Alt x", Action::NoOp)]),
+                )
+        });
+        let before = f.untouched();
+        assert_conflict(
+            f.guarded(CLIENT, quit_edit(), false, f.expected(CLIENT)),
+            "plugin default",
+        );
+        assert_eq!(f.untouched(), before);
+
+        // The client binds the key itself, so nothing is masked until the binding is cleared.
+        f.rebind(
+            CLIENT,
+            vec![(InputMode::Normal, key("Alt x"), vec![Action::Quit])],
+            vec![],
+            false,
+        )
+        .unwrap();
+        let before = f.untouched();
+        let clear = || (vec![], vec![(InputMode::Normal, key("Alt x"))]);
+        assert_conflict(
+            f.guarded(CLIENT, clear(), true, f.expected(CLIENT)),
+            "plugin default",
+        );
+        assert_eq!(f.untouched(), before);
+
+        // A session editor override.
+        let f = Fixture::new(&[CLIENT]);
+        f.with(|session| {
+            let changes = yinz_config::editor::keybinding_changes(
+                &Keybinds::default(),
+                &normal_mode_keybinds(&[("Ctrl Alt y", Action::NoOp)]),
+            );
+            let state = &mut session.session_configuration;
+            state.editor_overrides = yinz_config::editor::keybinding_patches(&changes).unwrap();
+            state.recompute_effective_keybinds();
+        });
+        let before = f.untouched();
+        assert_conflict(
+            f.guarded(CLIENT, quit_edit(), true, f.expected(CLIENT)),
+            "session override",
+        );
+        assert_eq!(f.untouched(), before);
+    }
+
+    #[test]
+    fn guarded_rebind_refuses_a_departed_client_and_an_unwritable_action() {
+        let f = Fixture::new(&[CLIENT]);
+        let departed = ClientId::new(9);
+        let before = f.untouched();
+        for save in [false, true] {
+            assert_conflict(
+                f.guarded(departed, quit_edit(), save, f.expected(departed)),
+                "no longer attached",
+            );
+        }
+        let named = Action::NewPane {
+            direction: None,
+            pane_name: Some("named".into()),
+            start_suppressed: false,
+        };
+        let edit = vec![(InputMode::Normal, key("Ctrl Alt y"), vec![named])];
+        assert_conflict(
+            f.guarded(CLIENT, (edit, vec![]), true, f.expected(CLIENT)),
+            "Ctrl Alt y",
+        );
+        assert_eq!(f.untouched(), before);
+        f.silent();
+    }
+
+    #[test]
+    fn guarded_rebind_saves_even_when_the_mode_changes_before_the_commit() {
+        let f = Fixture::new(&[CLIENT]);
+        let session = f.session.clone();
+        AFTER_GUARDED_WRITE.set(Some(Box::new(move || {
+            // The write holds no session lock, so another thread can change the mode here.
+            let mut session = session
+                .try_write()
+                .expect("the write holds the session lock");
+            let session = session.as_mut().unwrap();
+            assert_eq!(
+                bound(
+                    &session
+                        .session_configuration
+                        .get_client_configuration(&CLIENT)
+                        .keybinds,
+                    InputMode::Normal,
+                    "Ctrl Alt y"
+                ),
+                Some(vec![Action::Quit])
+            );
+            session
+                .change_input_mode(CLIENT, InputMode::Locked, None)
+                .unwrap();
+        })));
+        assert_eq!(
+            f.guarded(CLIENT, quit_edit(), true, f.expected(CLIENT)),
+            RebindOutcome::Saved
+        );
+        assert!(AFTER_GUARDED_WRITE.take().is_none());
+        assert_eq!(f.expected(CLIENT).mode, InputMode::Locked);
+        let reloaded = f.reload();
+        assert_eq!(reloaded.keybinds, f.client_config(CLIENT).keybinds);
+        f.with(|session| {
+            let saved = &session.session_configuration.saved_config;
+            assert_eq!(saved.keybinds, reloaded.keybinds);
+        });
+        // Nothing is left to save, which is also a successful save.
+        assert_eq!(
+            f.guarded(CLIENT, (vec![], vec![]), true, f.expected(CLIENT)),
+            RebindOutcome::Saved
+        );
+    }
+
+    #[test]
+    fn guarded_rebind_saves_earlier_unsaved_bindings_with_an_empty_draft() {
+        let f = Fixture::new(&[CLIENT]);
+        assert_eq!(
+            f.guarded(CLIENT, quit_edit(), false, f.expected(CLIENT)),
+            RebindOutcome::Applied
+        );
+        assert!(!f.managed().exists());
+        assert_eq!(
+            f.guarded(CLIENT, (vec![], vec![]), true, f.expected(CLIENT)),
+            RebindOutcome::Saved
+        );
+        assert_eq!(
+            bound(&f.reload().keybinds, InputMode::Normal, "Ctrl Alt y"),
+            Some(vec![Action::Quit])
+        );
+    }
+
+    #[test]
+    fn guarded_rebind_reports_a_failed_write_with_the_change_live() {
+        let f = Fixture::new(&[CLIENT]);
+        // A file where the overlay directory belongs.
+        std::fs::write(f.dir.path().join("config.d"), "blocked").unwrap();
+        let outcome = f.guarded(CLIENT, quit_edit(), true, f.expected(CLIENT));
+        let RebindOutcome::AppliedNotSaved { file_path, reason } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(!reason.is_empty());
+        assert_eq!(
+            bound(
+                &f.client_config(CLIENT).keybinds,
+                InputMode::Normal,
+                "Ctrl Alt y"
+            ),
+            Some(vec![Action::Quit])
+        );
+        let (reconfigures, failures) = f.plugin_messages();
+        assert_eq!(failures, [(file_path, Some(reason))]);
+        assert_eq!(reconfigures.len(), 1);
+        assert!(!reconfigures[0].2, "the bindings are not on disk");
+        f.with(|session| {
+            let saved = &session.session_configuration.saved_config;
+            assert_eq!(
+                bound(&saved.keybinds, InputMode::Normal, "Ctrl Alt y"),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn guarded_rebind_keeps_two_clients_independent() {
+        let other = ClientId::new(2);
+        let f = Fixture::new(&[CLIENT, other]);
+        let (mine, theirs) = (f.expected(CLIENT), f.expected(other));
+        assert_eq!(
+            f.guarded(CLIENT, quit_edit(), false, mine),
+            RebindOutcome::Applied
+        );
+        assert_eq!(f.screen_reconfigures().len(), 1);
+        // The other client's draft is not stale: nothing of its own changed.
+        assert_eq!(f.expected(other), theirs);
+        let edit = vec![(InputMode::Normal, key("Ctrl Alt y"), vec![Action::NoOp])];
+        assert_eq!(
+            f.guarded(other, (edit, vec![]), false, theirs),
+            RebindOutcome::Applied
+        );
+        for (client, action) in [(CLIENT, Action::Quit), (other, Action::NoOp)] {
+            let keybinds = f.client_config(client).keybinds;
+            assert_eq!(
+                bound(&keybinds, InputMode::Normal, "Ctrl Alt y"),
+                Some(vec![action])
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_rebind_native_client() {
+        let f = Fixture::new(&[CLIENT]);
+        f.with(|session| session.observe_native_decision(CLIENT, &native_selected()));
+        f.drain();
+        let legacy = f.expected(CLIENT);
+        assert_conflict(f.guarded(CLIENT, quit_edit(), false, legacy), "keyboard");
+        for save in [false, true] {
+            let mut expected = f.expected(CLIENT);
+            expected.kitty_keyboard = Some(true);
+            let outcome = f.guarded(CLIENT, quit_edit(), save, expected);
+            let wanted = if save {
+                RebindOutcome::Saved
+            } else {
+                RebindOutcome::Applied
+            };
+            assert_eq!(outcome, wanted);
+        }
+    }
+
+    #[test]
+    fn guarded_rebind_disabled_protocol() {
+        let f = Fixture::new(&[CLIENT]);
+        f.with(|session| session.report_keyboard_support(CLIENT, true));
+        f.apply(
+            CLIENT,
+            "support_kitty_keyboard_protocol false",
+            false,
+            false,
+        )
+        .unwrap();
+        let mut capable = f.expected(CLIENT);
+        capable.kitty_keyboard = Some(true);
+        assert_conflict(f.guarded(CLIENT, quit_edit(), false, capable), "keyboard");
+        for legacy in [None, Some(false)] {
+            let mut expected = f.expected(CLIENT);
+            expected.kitty_keyboard = legacy;
+            assert_eq!(
+                f.guarded(CLIENT, quit_edit(), false, expected),
+                RebindOutcome::Applied
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_rebind_legacy_unlock_keys() {
+        let toggle = |mode| vec![Action::SwitchToMode { input_mode: mode }];
+        // Move every binding of `from` to `to`, as the wizard's plan does.
+        let moved = |keybinds: &Keybinds, from: &str, to: &str| -> (Rebind, Unbind) {
+            keybinds
+                .0
+                .iter()
+                .filter_map(|(mode, bindings)| {
+                    let actions = bindings.get(&key(from))?.clone();
+                    Some(((*mode, key(to), actions), (*mode, key(from))))
+                })
+                .unzip()
+        };
+        let exit = |f: &Fixture, chord: &str| {
+            bound(&f.client_config(CLIENT).keybinds, InputMode::Locked, chord)
+        };
+
+        // Unlock First: one key enters and leaves Locked. No client here reported a keyboard.
+        let f = Fixture::new(&[CLIENT]);
+        f.with(|session| {
+            let mut config = session.session_configuration.saved_config.clone();
+            config.options.default_mode = Some(InputMode::Locked);
+            config.keybinds = Keybinds::default();
+            for (mode, target) in [
+                (InputMode::Locked, InputMode::Normal),
+                (InputMode::Normal, InputMode::Locked),
+                (InputMode::Pane, InputMode::Locked),
+            ] {
+                config
+                    .keybinds
+                    .0
+                    .entry(mode)
+                    .or_default()
+                    .insert(key("Ctrl g"), toggle(target));
+            }
+            session
+                .session_configuration
+                .set_client_runtime_configuration(CLIENT, config);
+        });
+        let mut current = "Ctrl g";
+        for next in ["Alt g", "Alt Esc", "Ctrl Space", "Ctrl g"] {
+            let edits = moved(&f.client_config(CLIENT).keybinds, current, next);
+            assert_eq!(edits.0.len(), 3);
+            assert_eq!(
+                f.guarded(CLIENT, edits, false, f.expected(CLIENT)),
+                RebindOutcome::Applied,
+                "{next}"
+            );
+            assert_eq!(exit(&f, next), Some(toggle(InputMode::Normal)), "{next}");
+            assert_eq!(exit(&f, current), None, "{current}");
+            current = next;
+        }
+
+        // Default: the primary leader moves from Ctrl to Ctrl Alt.
+        let f = Fixture::new(&[CLIENT]);
+        let keybinds = f.client_config(CLIENT).keybinds;
+        let mut edits: (Rebind, Unbind) = Default::default();
+        for letter in ["g", "t", "n", "h", "s", "o", "q"] {
+            let (rebind, unbind) = moved(
+                &keybinds,
+                &format!("Ctrl {letter}"),
+                &format!("Ctrl Alt {letter}"),
+            );
+            edits.0.extend(rebind);
+            edits.1.extend(unbind);
+        }
+        assert_eq!(
+            f.guarded(CLIENT, edits, false, f.expected(CLIENT)),
+            RebindOutcome::Applied
+        );
+        assert_eq!(exit(&f, "Ctrl Alt g"), Some(toggle(InputMode::Normal)));
+        assert_eq!(exit(&f, "Ctrl g"), None);
+    }
+
     #[test]
     fn named_first_run_with_only_system_layers_saves_the_wizard_preset_per_user() {
         use std::fs;

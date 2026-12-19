@@ -2204,6 +2204,48 @@ pub struct PluginIds {
     pub max_session_name_bytes: Option<usize>,
 }
 
+/// The part of a client's [`ModeInfo`] that a guarded rebinding was planned from.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpectedBindings {
+    pub session_name: Option<SessionName>,
+    pub mode: InputMode,
+    pub base_mode: Option<InputMode>,
+    /// [`PluginCapabilities::kitty_keyboard`]. Absent means a legacy keyboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kitty_keyboard: Option<bool>,
+    pub keybinds: KeybindsVec,
+}
+
+impl From<&ModeInfo> for ExpectedBindings {
+    fn from(mode: &ModeInfo) -> Self {
+        Self {
+            session_name: mode.session_name.clone(),
+            mode: mode.mode,
+            base_mode: mode.base_mode,
+            kitty_keyboard: mode.capabilities.kitty_keyboard,
+            keybinds: mode.keybinds.clone(),
+        }
+    }
+}
+
+/// What a guarded rebinding did. A host error instead of an outcome means it is unknown.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RebindOutcome {
+    /// Refused. Nothing changed, live or on disk.
+    Conflict { reason: String },
+    /// Live for this client. No save was requested.
+    Applied,
+    /// Live, and the managed configuration file holds this client's keybindings.
+    Saved,
+    /// Live, but the managed configuration file could not be written.
+    AppliedNotSaved {
+        file_path: Option<PathBuf>,
+        reason: String,
+    },
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct PluginCapabilities {
@@ -3397,6 +3439,14 @@ pub enum PluginCommand {
         keys_to_rebind: Vec<(InputMode, KeyWithModifier, Vec<Action>)>,
         keys_to_unbind: Vec<(InputMode, KeyWithModifier)>,
         write_config_to_disk: bool,
+    },
+    /// Rebind this client's keys only if its bindings are still the ones the edits were planned
+    /// from. Answers with a [`RebindOutcome`]. A save also updates the shared saved bindings.
+    RebindKeysGuarded {
+        keys_to_rebind: Vec<(InputMode, KeyWithModifier, Vec<Action>)>,
+        keys_to_unbind: Vec<(InputMode, KeyWithModifier)>,
+        write_config_to_disk: bool,
+        expected: Box<ExpectedBindings>,
     },
     RegisterDefaultKeybindings(String),
     /// Register a provider for this plugin instance. Requires RunCommands.

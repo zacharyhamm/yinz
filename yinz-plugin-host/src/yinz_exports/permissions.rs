@@ -498,6 +498,7 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::DataUnwatch
         | CommandType::DataCatalog => PermissionType::PluginData,
         CommandType::RebindKeys
+        | CommandType::RebindKeysGuarded
         | CommandType::RegisterDefaultKeybindings
         | CommandType::InspectConfiguration
         | CommandType::EditConfiguration

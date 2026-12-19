@@ -19,8 +19,8 @@ pub use yinz_plugin_host::run_compilation_worker;
 pub use yinz_plugin_host::testing as plugin_testing;
 mod configuration;
 use configuration::{
-    rebind_client_keys, reconfigure_all_clients, reconfigure_client, report_changes_in_config_file,
-    SessionConfiguration,
+    rebind_client_keys, rebind_client_keys_guarded, reconfigure_all_clients, reconfigure_client,
+    report_changes_in_config_file, SessionConfiguration,
 };
 mod locked_escape;
 pub(crate) use yinz_bus::pty;
@@ -3345,6 +3345,26 @@ fn run_server(
                         &session_data,
                     )
                     .non_fatal();
+                },
+                ServerInstruction::RebindKeysGuarded {
+                    client_id,
+                    rebind,
+                    reply,
+                } => {
+                    // Without an answer the plugin reports the outcome as unknown.
+                    match rebind_client_keys_guarded(
+                        client_id,
+                        *rebind,
+                        &session_state,
+                        &session_data,
+                    ) {
+                        Ok(outcome) => {
+                            let _ = reply.send(outcome);
+                        },
+                        Err(error) => Err::<(), _>(error)
+                            .context("rebinding keys against expected bindings")
+                            .non_fatal(),
+                    }
                 },
                 ServerInstruction::TerminalPixelDimensions {
                     client_id,

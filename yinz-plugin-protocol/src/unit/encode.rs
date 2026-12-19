@@ -202,7 +202,7 @@ fn direct_and_action_bytes_are_shaped_for_empty_and_non_utf8_payloads() {
         for slot in 0..4 {
             direct(slot, len);
         }
-        for container in 0..3 {
+        for container in [0, 1, 2, 4, 5] {
             for leaf in 0..9 {
                 for wrapped in [false, true] {
                     action(container, leaf, wrapped, len);

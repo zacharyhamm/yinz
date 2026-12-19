@@ -75,6 +75,12 @@ See `yinz plugins docs protocol` for [results](PLUGIN_PROTOCOL.md#typed-synchron
 For example, the clock subscribes before RunCommand and checks the later
 RunCommandResult by context. Acknowledgement alone says nothing about exit.
 
+To change key bindings from a draft the user has been editing, send
+`PluginCommand::RebindKeysGuarded` with `ExpectedBindings::from(&mode_info)`, where
+`mode_info` is the one the draft was planned from. The reply is a `RebindOutcome`.
+A `Conflict` changed nothing, so refresh the draft and let the user try again. An
+error leaves the outcome unknown. The command needs the `Reconfigure` permission.
+
 ### Rust command palette
 
 The Git pin above predates the palette helpers. Use a checkout containing

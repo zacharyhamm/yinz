@@ -141,6 +141,12 @@ pub enum ServerInstruction {
         write_config_to_disk: bool,
         plugin_id: Option<PluginId>,
     },
+    /// Rebind one client's keys against the bindings the edits were planned from.
+    RebindKeysGuarded {
+        client_id: ClientId,
+        rebind: Box<GuardedRebind>,
+        reply: crossbeam::channel::Sender<yinz_types::data::RebindOutcome>,
+    },
     ClearMouseHelpText(ClientId),
     ClearCommandOutputFlash(PaneId),
     /// Relay a forwarded-query dispatch from Screen to the server main
@@ -175,6 +181,15 @@ pub enum ServerInstruction {
         client_id: ClientId,
         supported: bool,
     },
+}
+
+/// `PluginCommand::RebindKeysGuarded`.
+#[derive(Debug, Clone)]
+pub struct GuardedRebind {
+    pub keys_to_rebind: Vec<(InputMode, KeyWithModifier, Vec<Action>)>,
+    pub keys_to_unbind: Vec<(InputMode, KeyWithModifier)>,
+    pub write_config_to_disk: bool,
+    pub expected: yinz_types::data::ExpectedBindings,
 }
 
 impl ErrorInstruction for ServerInstruction {

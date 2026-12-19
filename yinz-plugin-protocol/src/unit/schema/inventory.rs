@@ -49,6 +49,7 @@ const GROUPS: &[(&str,&str)] = &[
     ("ResolvedProject","ResolveProject:O"),
     ("ValidatedProjectMatch","ValidateProjectMatch:N"),
     ("Configuration","InspectConfiguration:N EditConfiguration:N"),
+    ("Rebind","RebindKeysGuarded:O"),
     ("ProjectConfig","ProjectConfigRead:O ProjectConfigWrite:O"),
     ("DataSchema","DataDefineEntity:O"),
     ("DataApply","DataApply:O"),
@@ -154,7 +155,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             );
         }
     }
-    ensure!(expected.len() == 281 && models.len() == 56);
+    ensure!(expected.len() == 282 && models.len() == 57);
     ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 161);
     ensure!(
         expected
@@ -163,7 +164,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             .count()
             == 29
     );
-    for (form, count) in [("U", 59), ("N", 99), ("T", 55), ("O", 68)] {
+    for (form, count) in [("U", 59), ("N", 99), ("T", 55), ("O", 69)] {
         ensure!(expected.values().filter(|(_, f)| *f == form).count() == count);
     }
     let defs = &document["definitions"];
@@ -182,10 +183,10 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             "wrong reply {name}"
         );
     }
-    ensure!(kinds.len() == 281 && lookup.len() == 281);
+    ensure!(kinds.len() == 282 && lookup.len() == 282);
     let union = defs["GrantedSuccess"]["anyOf"].as_array().unwrap();
     ensure!(
-        union.len() == 56
+        union.len() == 57
             && union
                 .iter()
                 .map(|v| v["$ref"].as_str().unwrap().to_owned())
@@ -238,7 +239,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
         }
     }
     ensure!(
-        seen.len() == 281
+        seen.len() == 282
             && seen == rows(guide, "CommandArgs")
             && seen == rows(guide, "CommandReplies")
     );

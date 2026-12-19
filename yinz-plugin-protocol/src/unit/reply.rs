@@ -1771,6 +1771,40 @@ fn sdk_configuration_snapshots_keep_typed_nodes_and_open_json() {
 }
 
 #[test]
+fn guarded_rebind_outcomes() {
+    use yinz_types::data::RebindOutcome::*;
+    let command = CommandType::RebindKeysGuarded;
+    for (wire, outcome) in [
+        (json!("Applied"), Applied),
+        (json!("Saved"), Saved),
+        (
+            json!({"Conflict":{"reason":"changed"}}),
+            Conflict {
+                reason: "changed".into(),
+            },
+        ),
+        (
+            json!({"AppliedNotSaved":{"file_path":null,"reason":"full"}}),
+            AppliedNotSaved {
+                file_path: None,
+                reason: "full".into(),
+            },
+        ),
+    ] {
+        typed(command, wire, TypedReply::Rebind(outcome));
+    }
+    // A unit reply is not an outcome.
+    for wire in [
+        json!(null),
+        json!(true),
+        json!("Conflict"),
+        json!({"Saved":{}}),
+    ] {
+        invalid(&command, wire);
+    }
+}
+
+#[test]
 fn recorded_legacy_pick_request_survives_sdk_decode() {
     use yinz_types::pick::{PickKind, PickOptions, PickRequest};
     use CommandType::Pick;

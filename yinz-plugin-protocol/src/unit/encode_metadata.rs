@@ -72,22 +72,47 @@ fn later_wrapped_action_origins_are_validated_in_all_command_containers() {
     fn wrapped(client: ClientId) -> Action {
         skip_confirm(skip_confirm(run(client)))
     }
-    let rebind = |client| PluginCommand::RebindKeys {
-        keys_to_rebind: vec![
-            (
-                InputMode::Normal,
-                KeyWithModifier::new(BareKey::Char('a')),
-                vec![Action::CloseFocus],
-            ),
-            (
-                InputMode::Normal,
-                KeyWithModifier::new(BareKey::Char('b')),
-                vec![Action::CloseFocus, wrapped(client)],
-            ),
-        ],
-        keys_to_unbind: vec![],
-        write_config_to_disk: false,
-    };
+    fn rebind(client: ClientId) -> PluginCommand {
+        PluginCommand::RebindKeys {
+            keys_to_rebind: vec![
+                (
+                    InputMode::Normal,
+                    KeyWithModifier::new(BareKey::Char('a')),
+                    vec![Action::CloseFocus],
+                ),
+                (
+                    InputMode::Normal,
+                    KeyWithModifier::new(BareKey::Char('b')),
+                    vec![Action::CloseFocus, wrapped(client)],
+                ),
+            ],
+            keys_to_unbind: vec![],
+            write_config_to_disk: false,
+        }
+    }
+    fn guarded(keys: PluginCommand, live: Vec<Action>) -> PluginCommand {
+        let PluginCommand::RebindKeys { keys_to_rebind, .. } = keys else {
+            unreachable!()
+        };
+        PluginCommand::RebindKeysGuarded {
+            keys_to_rebind,
+            keys_to_unbind: vec![],
+            write_config_to_disk: false,
+            expected: Box::new(yinz_types::data::ExpectedBindings {
+                session_name: None,
+                mode: InputMode::Normal,
+                base_mode: None,
+                kitty_keyboard: None,
+                keybinds: vec![
+                    (InputMode::Locked, vec![]),
+                    (
+                        InputMode::Normal,
+                        vec![(KeyWithModifier::new(BareKey::Char('a')), live)],
+                    ),
+                ],
+            }),
+        }
+    }
     let menu_with_origin = |client| {
         menu(vec![
             ContextMenuItem::new("Earlier", vec![Action::CloseFocus]),
@@ -99,7 +124,7 @@ fn later_wrapped_action_origins_are_validated_in_all_command_containers() {
         ])
     };
     type CommandFixture = fn(ClientId) -> PluginCommand;
-    let cases: [(CommandFixture, &str, &str); 3] = [
+    let cases: [(CommandFixture, &str, &str); 5] = [
         (
             |client| run_action(skip_confirm(skip_confirm(run(client)))),
             "RunAction[0]",
@@ -109,6 +134,16 @@ fn later_wrapped_action_origins_are_validated_in_all_command_containers() {
             rebind,
             "RebindKeys.keys_to_rebind[1][2][1]",
             "/RebindKeys/keys_to_rebind/1/2/1",
+        ),
+        (
+            |client| guarded(rebind(client), vec![]),
+            "RebindKeysGuarded.keys_to_rebind[1][2][1]",
+            "/RebindKeysGuarded/keys_to_rebind/1/2/1",
+        ),
+        (
+            |client| guarded(rebind(CLIENT), vec![Action::CloseFocus, wrapped(client)]),
+            "RebindKeysGuarded.expected.keybinds[1][1][0][1][1]",
+            "/RebindKeysGuarded/expected/keybinds/1/1/0/1/1",
         ),
         (
             menu_with_origin,

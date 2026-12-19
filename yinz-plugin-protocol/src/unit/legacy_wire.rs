@@ -158,8 +158,30 @@ pub(super) fn action_container(container: usize, action: Value) -> (Value, &'sta
             ]}}),
             "/SetContextMenu/items/1/3/0",
         ),
+        4 => {
+            let mut command = guarded_rebind();
+            command["RebindKeysGuarded"]["keys_to_rebind"][0][2][1] = action;
+            (command, "/RebindKeysGuarded/keys_to_rebind/0/2/1")
+        },
+        5 => {
+            let mut command = guarded_rebind();
+            command["RebindKeysGuarded"]["expected"]["keybinds"][0][1][0][1][1] = action;
+            (command, "/RebindKeysGuarded/expected/keybinds/0/1/0/1/1")
+        },
         _ => unreachable!(),
     }
+}
+
+/// Each action list holds one action besides the slot a container test fills.
+fn guarded_rebind() -> Value {
+    let actions = json!([{"SearchInput":{"input":[42]}}, "Quit"]);
+    json!({"RebindKeysGuarded":{
+        "keys_to_rebind":[["Normal",[{"Char":"k"},["Alt"]],actions]],
+        "keys_to_unbind":[],"write_config_to_disk":false,
+        "expected":{"session_name":"work","mode":"Normal","base_mode":"Normal","keybinds":[
+            ["Normal",[[[{"Char":"k"},["Alt"]],actions]]]
+        ]}
+    }})
 }
 
 pub(super) fn action_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
@@ -167,6 +189,18 @@ pub(super) fn action_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
         PluginCommand::RunAction(action, _) => action,
         PluginCommand::RebindKeys { keys_to_rebind, .. } => &mut keys_to_rebind[0].2[1],
         PluginCommand::SetContextMenu { items, .. } => &mut items[1].actions[0],
+        // Whichever list the container filled in.
+        PluginCommand::RebindKeysGuarded {
+            keys_to_rebind,
+            expected,
+            ..
+        } => {
+            if matches!(keys_to_rebind[0].2[1], Action::Quit) {
+                &mut expected.keybinds[0].1[0].1[1]
+            } else {
+                &mut keys_to_rebind[0].2[1]
+            }
+        },
         _ => panic!("expected an Action container"),
     };
     while let Action::SkipConfirm { action: inner } = action {
@@ -427,7 +461,7 @@ fn direct_and_action_containers_accept_empty_and_non_utf8_bytes() {
             let (wire, path) = direct_fixture(slot);
             check_blob(wire, path, true, bytes, direct_bytes);
         }
-        for container in 0..4 {
+        for container in 0..6 {
             for leaf in 0..9 {
                 check_action(container, leaf, bytes);
             }
@@ -466,7 +500,7 @@ fn named_and_positional_blob_slots_accept_both_input_shapes() {
 #[test]
 fn action_arrays_are_required_in_legacy_containers() {
     let action = wrapped(wrapped(json!({"SearchInput":{"input":[0,128,255]}})));
-    for container in 0..4 {
+    for container in 0..6 {
         let (mut wire, root) = action_container(container, action.clone());
         let mut decoded = decode_command(wire.clone()).unwrap();
         assert_eq!(action_bytes(&mut decoded), SMALL);

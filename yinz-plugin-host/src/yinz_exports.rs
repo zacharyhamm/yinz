@@ -50,6 +50,9 @@ thread_local! {
 }
 mod execution;
 mod filesystem;
+#[cfg(test)]
+#[path = "unit/guarded_rebind.rs"]
+mod guarded_rebind_tests;
 mod launch_transaction;
 #[cfg(test)]
 #[path = "unit/layout_cwd_tests.rs"]
@@ -160,8 +163,8 @@ use plugins::{
     get_local_utc_offset, get_plugin_alias_configuration, get_plugin_ids, get_plugin_ids_for_url,
     get_plugin_info, get_session_environment_variables, get_user_plugin_dir, get_yinz_version,
     intercept_key_presses, load_new_plugin, message_to_plugin, post_message_to,
-    post_message_to_plugin, project_config, read_plugin_log, rebind_keys, reconfigure,
-    register_default_keybindings, reload_plugin, reload_plugin_by_url, report_panic,
+    post_message_to_plugin, project_config, read_plugin_log, rebind_keys, rebind_keys_guarded,
+    reconfigure, register_default_keybindings, reload_plugin, reload_plugin_by_url, report_panic,
     set_selectable, show_cursor, start_or_reload_plugin, subscribe, unblock_cli_pipe_input,
     unsubscribe,
 };
@@ -1353,6 +1356,23 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 keys_to_unbind,
                 write_config_to_disk,
             } => rebind_keys(env, keys_to_rebind, keys_to_unbind, write_config_to_disk)?,
+            PluginCommand::RebindKeysGuarded {
+                keys_to_rebind,
+                keys_to_unbind,
+                write_config_to_disk,
+                expected,
+            } => {
+                return finish(rebind_keys_guarded(
+                    env,
+                    yinz_bus::server_instruction::GuardedRebind {
+                        keys_to_rebind,
+                        keys_to_unbind,
+                        write_config_to_disk,
+                        expected: *expected,
+                    },
+                ))
+                .map_err(guest_error)
+            },
             PluginCommand::RegisterDefaultKeybindings(keybindings) => {
                 register_default_keybindings(env, keybindings)?
             },

@@ -160,6 +160,7 @@ fn sample(command: CommandType) -> TypedReply {
             "notice":"n","actions":[node()],"action_properties":{"x":{"a":3}},"action_children":{"x":[node()]},
             "sections":["a"],"section_timing":{"a":"now"},"templates":{"a":[node()]}})
         },
+        Rebind => json!({"AppliedNotSaved":{"file_path":"/a","reason":"full"}}),
         ProjectConfig => {
             json!({"root":"/","source":"a","error":null,"config":{"default_branch":"dev","sections":{"a":node()}}})
         },
@@ -233,6 +234,7 @@ fn invalid(model: ReplyModel, valid: &Value) -> Value {
         ResolvedProject => replace(valid, "/root", Value::Null),
         ValidatedProjectMatch => replace(valid, "/branch", Value::Null),
         Configuration => missing("templates"),
+        Rebind => json!({"AppliedNotSaved": without(valid["AppliedNotSaved"].clone(), "reason")}),
         ProjectConfig => replace(
             valid,
             "/config",
@@ -280,8 +282,8 @@ fn every_command_validates_both_granted_writers() {
             message(&envelope(Ok(value)), true, true, &name);
         }
     }
-    assert_eq!(visited.len(), 281);
-    assert_eq!(validators.len(), 56);
+    assert_eq!(visited.len(), 282);
+    assert_eq!(validators.len(), 57);
     let selected = CommandType::iter()
         .map(|cmd| format!("#/definitions/Reply{}", inventory::model_name(&cmd)))
         .collect::<BTreeSet<_>>();

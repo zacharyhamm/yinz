@@ -90,7 +90,7 @@ for its current-server fallback. Rust authors can use
 
 At compact command, event and reply byte positions the writer uses `{"$yinz-bytes":"…"}`.
 Readers also accept legacy byte arrays and positional plugin-data rows. Actions inside
-events, `RebindKeys` and `SetContextMenu` retain integer arrays. `RunAction`
+events, `RebindKeys`, `RebindKeysGuarded` and `SetContextMenu` retain integer arrays. `RunAction`
 uses compact bytes. In `DataApply`, direct binary comparisons in `Update.filter`
 use numeric arrays. See the [wire format](PLUGIN_RUNNERS.md#wire-format) for
 the full list of byte positions. Pane render reports use keys such as
@@ -454,6 +454,7 @@ interface CommandArgs {
   QuitYinz: undefined;
   ReadPluginLog: { lines: Integer; name: string };
   RebindKeys: { keys_to_rebind: [Wire<"InputMode">, Wire<"KeyWithModifier">, Wire<"Action">[]][]; keys_to_unbind: [Wire<"InputMode">, Wire<"KeyWithModifier">][]; write_config_to_disk: boolean };
+  RebindKeysGuarded: { expected: Wire<"ExpectedBindings">; keys_to_rebind: [Wire<"InputMode">, Wire<"KeyWithModifier">, Wire<"Action">[]][]; keys_to_unbind: [Wire<"InputMode">, Wire<"KeyWithModifier">][]; write_config_to_disk: boolean };
   Reconfigure: [string, boolean];
   RegisterAgentProvider: Wire<"AgentProvider">;
   RegisterDefaultKeybindings: string;
@@ -740,6 +741,7 @@ interface CommandReplies {
   QuitYinz: null;
   ReadPluginLog: string;
   RebindKeys: null;
+  RebindKeysGuarded: Wire<"RebindOutcome">;
   Reconfigure: null;
   RegisterAgentProvider: AgentProvider[]; // Wire<"ReplyAgentProviders">
   RegisterDefaultKeybindings: null;
@@ -1333,6 +1335,23 @@ The shared Rust types for these bare success values are available from both
 | `ProjectConfigRead`, `ProjectConfigWrite` | `project_config::Snapshot` |
 | `GetSessionInventory` | `session_destination::Inventory` |
 | `SwitchSessionDestination` | `session_destination::ClientReply` |
+
+`RebindKeysGuarded` answers with `data::RebindOutcome`. Its `expected` value is
+the part of the client's `ModeInfo` that the edits were planned from: session
+name, live mode, base mode, `capabilities.kitty_keyboard` and the complete
+keybindings. Omit `kitty_keyboard` when `ModeInfo` omits it. The server compares
+these values and applies the edits in one step. It also refuses an edit to a key
+that a session override or a plugin default controls.
+
+| Outcome | Meaning |
+|---|---|
+| `{"Conflict": {"reason": string}}` | Refused. Nothing changed, live or on disk. |
+| `"Applied"` | Live for this client. No save was requested. |
+| `"Saved"` | Live, and the managed configuration file holds this client's keybindings. |
+| `{"AppliedNotSaved": {"file_path": string or null, "reason": string}}` | Live, but the file could not be written. |
+
+A host error means the outcome is unknown. The change may have been applied.
+`RebindKeys` keeps its null reply and checks nothing.
 
 The configuration snapshot requires `templates`, a map from path patterns such
 as `keybinds/*` and `ui/pane_frames` to node lists. Each reply node holds arbitrary

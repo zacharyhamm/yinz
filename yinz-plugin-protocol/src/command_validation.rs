@@ -1,7 +1,10 @@
 use anyhow::{ensure, Result};
 use std::fmt;
 use yinz_types::{
-    data::{CommandOrPlugin, OriginatingPlugin, PluginCommand, WarpedPane, WarpedTab},
+    data::{
+        CommandOrPlugin, InputMode, KeyWithModifier, OriginatingPlugin, PluginCommand, WarpedPane,
+        WarpedTab,
+    },
     input::{
         actions::Action,
         command::RunCommandAction,
@@ -31,17 +34,33 @@ pub fn validate_command_native_metadata(command: &PluginCommand) -> Result<()> {
             validate_action(path, action)
         }),
         PluginCommand::RebindKeys { keys_to_rebind, .. } => {
-            for (binding, (_, _, actions)) in keys_to_rebind.iter().enumerate() {
-                for (index, action) in actions.iter().enumerate() {
-                    path.with(
-                        &[
-                            Field("RebindKeys.keys_to_rebind"),
-                            Index(binding),
-                            Index(2),
-                            Index(index),
-                        ],
-                        |path| validate_action(path, action),
-                    )?;
+            validate_rebound_keys(&mut path, "RebindKeys.keys_to_rebind", keys_to_rebind)
+        },
+        PluginCommand::RebindKeysGuarded {
+            keys_to_rebind,
+            expected,
+            ..
+        } => {
+            validate_rebound_keys(
+                &mut path,
+                "RebindKeysGuarded.keys_to_rebind",
+                keys_to_rebind,
+            )?;
+            for (mode, (_, bindings)) in expected.keybinds.iter().enumerate() {
+                for (binding, (_, actions)) in bindings.iter().enumerate() {
+                    for (index, action) in actions.iter().enumerate() {
+                        path.with(
+                            &[
+                                Field("RebindKeysGuarded.expected.keybinds"),
+                                Index(mode),
+                                Index(1),
+                                Index(binding),
+                                Index(1),
+                                Index(index),
+                            ],
+                            |path| validate_action(path, action),
+                        )?;
+                    }
                 }
             }
             Ok(())
@@ -64,6 +83,22 @@ pub fn validate_command_native_metadata(command: &PluginCommand) -> Result<()> {
         },
         _ => Ok(()),
     }
+}
+
+fn validate_rebound_keys(
+    path: &mut Path,
+    field: &'static str,
+    keys_to_rebind: &[(InputMode, KeyWithModifier, Vec<Action>)],
+) -> Result<()> {
+    for (binding, (_, _, actions)) in keys_to_rebind.iter().enumerate() {
+        for (index, action) in actions.iter().enumerate() {
+            path.with(
+                &[Field(field), Index(binding), Index(2), Index(index)],
+                |path| validate_action(path, action),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

@@ -79,6 +79,7 @@ pub(crate) fn denied(
     match kind {
         InspectConfiguration
         | EditConfiguration
+        | RebindKeysGuarded
         | FsRead
         | FsList
         | FsMetadata

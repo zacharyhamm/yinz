@@ -2690,23 +2690,11 @@ fn save_rebound_keys(
                 if !target.save_only {
                     session.session_configuration = staged.configuration;
                 }
-                let mut changes = session
-                    .session_configuration
-                    .commit_saved_keybinds(staged.saved, &staged.changes);
-                // The rebinding already changed this client's runtime config, so the commit
-                // may not report it, but its screen and plugins have not heard of it yet.
-                if !target.save_only && !changes.iter().any(|(id, _)| *id == target.client_id) {
-                    changes.push((
-                        target.client_id,
-                        session
-                            .session_configuration
-                            .get_client_configuration(&target.client_id),
-                    ));
-                }
-                let mut state = session.session_configuration.clone();
-                session.account_editor_save(&mut state);
-                session.session_configuration = state;
-                session.try_propagate_configuration_changes(changes, true)
+                session.commit_saved_rebind(
+                    staged.saved,
+                    &staged.changes,
+                    (!target.save_only).then_some(target.client_id),
+                )
             })?
             .transpose()?;
             Ok(())
@@ -2724,6 +2712,257 @@ fn save_rebound_keys(
                 })?;
             }
             Err(anyhow!("{reason}"))
+        },
+    }
+}
+
+/// One canonical form for bindings held in maps and received as lists: no empty modes, and the
+/// key's own equality, which reads `G` as Shift g.
+fn keybinds_by_slot(
+    keybinds: &yinz_types::data::KeybindsVec,
+) -> HashMap<(InputMode, &KeyWithModifier), &[Action]> {
+    keybinds
+        .iter()
+        .flat_map(|(mode, bindings)| {
+            bindings
+                .iter()
+                .map(move |(key, actions)| ((*mode, key), actions.as_slice()))
+        })
+        .collect()
+}
+
+/// The plugin wire drops some native-only action metadata, so actions that differ only there
+/// are the same binding to a plugin.
+fn same_actions(ours: &[Action], theirs: &[Action]) -> bool {
+    ours == theirs
+        || match (serde_json::to_value(ours), serde_json::to_value(theirs)) {
+            (Ok(ours), Ok(theirs)) => ours == theirs,
+            _ => false,
+        }
+}
+
+struct GuardedSave {
+    changes: Vec<yinz_config::editor::KeybindingChange>,
+    saved: Config,
+    fragment: String,
+}
+
+impl SessionMetaData {
+    /// Why the client's live state is not the one a guarded rebinding was planned from.
+    fn expected_bindings_conflict(
+        &self,
+        client_id: ClientId,
+        expected: &yinz_types::data::ExpectedBindings,
+    ) -> Option<&'static str> {
+        let configuration = &self.session_configuration;
+        if expected.session_name.as_ref() != Some(&self.senders.session.current()) {
+            return Some("the session was renamed");
+        }
+        let base_mode = configuration.get_client_default_input_mode(&client_id);
+        let mode = self.current_input_modes.get(&client_id).copied();
+        if expected.mode != mode.unwrap_or(base_mode) {
+            return Some("the input mode changed");
+        }
+        if expected.base_mode.unwrap_or_default() != base_mode {
+            return Some("the default input mode changed");
+        }
+        if expected.kitty_keyboard.unwrap_or(false) != self.keyboard_capability(client_id) {
+            return Some("the keyboard's capabilities changed");
+        }
+        let live = configuration
+            .with_plugin_defaults(configuration.get_client_configuration(&client_id))
+            .keybinds
+            .to_keybinds_vec();
+        let (live, expected) = (
+            keybinds_by_slot(&live),
+            keybinds_by_slot(&expected.keybinds),
+        );
+        let same = live.len() == expected.len()
+            && live.iter().all(|(slot, actions)| {
+                expected
+                    .get(slot)
+                    .is_some_and(|expected| same_actions(actions, expected))
+            });
+        (!same).then_some("the key bindings changed")
+    }
+
+    /// Check a guarded rebinding and make it live, all under the caller's session lock. `Err`
+    /// is the reason for a conflict, which changed nothing.
+    fn apply_guarded_rebind(
+        &mut self,
+        client_id: ClientId,
+        rebind: yinz_bus::server_instruction::GuardedRebind,
+    ) -> Result<Option<GuardedSave>, String> {
+        use yinz_config::editor;
+
+        if let Some(reason) = self.expected_bindings_conflict(client_id, &rebind.expected) {
+            return Err(reason.into());
+        }
+        let yinz_bus::server_instruction::GuardedRebind {
+            keys_to_rebind,
+            keys_to_unbind,
+            write_config_to_disk,
+            ..
+        } = rebind;
+        // Editor overrides and plugin defaults sit above the client's own bindings. One on an
+        // edited slot would hide the edit or refill a cleared key.
+        let mut edited: HashMap<(InputMode, KeyWithModifier), Option<Vec<Action>>> = keys_to_unbind
+            .iter()
+            .map(|(mode, key)| ((*mode, key.clone()), None))
+            .collect();
+        edited.extend(
+            keys_to_rebind
+                .iter()
+                .map(|(mode, key, actions)| ((*mode, key.clone()), Some(actions.clone()))),
+        );
+        let slots = |configuration: &SessionConfiguration| {
+            let own = configuration.base_client_configuration(&client_id);
+            let effective = configuration
+                .with_plugin_defaults(configuration.get_client_configuration(&client_id));
+            let find = |config: &Config, (mode, key): &(InputMode, KeyWithModifier)| {
+                config
+                    .keybinds
+                    .get_actions_for_key_in_mode(mode, key)
+                    .cloned()
+            };
+            edited
+                .keys()
+                .map(|slot| (slot.clone(), (find(&own, slot), find(&effective, slot))))
+                .collect::<Vec<_>>()
+        };
+        let masked = |(_, key): &(InputMode, KeyWithModifier)| {
+            format!("{key} is set by a session override or a plugin default")
+        };
+        for (slot, (own, effective)) in slots(&self.session_configuration) {
+            if own != effective {
+                return Err(masked(&slot));
+            }
+        }
+        let mut staged = self.session_configuration.clone();
+        let (new_config, changed) = staged.rebind_keys(&client_id, keys_to_rebind, keys_to_unbind);
+        for (slot, (_, effective)) in slots(&staged) {
+            if effective != edited[&slot] {
+                return Err(masked(&slot));
+            }
+        }
+        let save = if write_config_to_disk {
+            let changes = editor::keybinding_changes(
+                &staged.saved_config.keybinds,
+                &staged.base_client_configuration(&client_id).keybinds,
+            );
+            let patches = editor::keybinding_patches(&changes)?;
+            let saved = editor::apply(&staged.saved_config, &patches)?;
+            let fragment = editor::patches_to_kdl(&patches)?.to_string();
+            Some(GuardedSave {
+                changes,
+                saved,
+                fragment,
+            })
+        } else {
+            None
+        };
+        self.session_configuration = staged;
+        if let (Some(config), true) = (new_config, changed) {
+            self.propagate_configuration_changes(vec![(client_id, config)], false);
+        }
+        Ok(save)
+    }
+
+    /// Mark the bindings a save wrote as saved and tell the threads.
+    fn commit_saved_rebind(
+        &mut self,
+        saved: Config,
+        saved_changes: &[yinz_config::editor::KeybindingChange],
+        requester: Option<ClientId>,
+    ) -> Result<()> {
+        let mut changes = self
+            .session_configuration
+            .commit_saved_keybinds(saved, saved_changes);
+        // The requester's runtime config may already hold the bindings, so the commit does not
+        // report it, but its screen and plugins have not heard of the save.
+        if let Some(client_id) = requester
+            && !changes.iter().any(|(id, _)| *id == client_id)
+        {
+            changes.push((
+                client_id,
+                self.session_configuration
+                    .get_client_configuration(&client_id),
+            ));
+        }
+        let mut state = self.session_configuration.clone();
+        self.account_editor_save(&mut state);
+        self.session_configuration = state;
+        self.try_propagate_configuration_changes(changes, true)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs between a guarded save's write and its commit.
+    static AFTER_GUARDED_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `RebindKeysGuarded`. The expected bindings are compared once, under the lock that makes the
+/// change live: a mode change on another thread is ordered wholly before or after it. The save
+/// follows without the lock and cannot turn into a conflict.
+pub(super) fn rebind_client_keys_guarded(
+    client_id: ClientId,
+    rebind: yinz_bus::server_instruction::GuardedRebind,
+    session_state: &Arc<RwLock<SessionState>>,
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+) -> Result<yinz_types::data::RebindOutcome> {
+    use yinz_types::data::RebindOutcome;
+
+    let conflict = |reason: String| Ok(RebindOutcome::Conflict { reason });
+    // Clients leave on this thread, so the answer holds for the rest of the request.
+    if !session_state
+        .read()
+        .to_anyhow()
+        .context("failed to read which clients are attached")?
+        .is_interactive(&client_id)
+    {
+        return conflict("the client is no longer attached".into());
+    }
+    let applied = with_session_mut(session_data, |session| {
+        session.apply_guarded_rebind(client_id, rebind)
+    })?
+    .context("session is unavailable")?;
+    let save = match applied {
+        Err(reason) => return conflict(reason),
+        Ok(None) => return Ok(RebindOutcome::Applied),
+        Ok(Some(save)) => save,
+    };
+    if save.changes.is_empty() {
+        return Ok(RebindOutcome::Saved);
+    }
+    let written = write_managed_config_fragment(session_data, &save.fragment)
+        .unwrap_or_else(|error| Err((None, format!("{error:#}"), WriteFailureKind::OutputIo)));
+    #[cfg(test)]
+    if let Some(hook) = AFTER_GUARDED_WRITE.take() {
+        hook();
+    }
+    match written {
+        Ok(_) => {
+            // The file is written whatever happens to the delivery.
+            with_session_mut(session_data, |session| {
+                session.commit_saved_rebind(save.saved, &save.changes, Some(client_id))
+            })
+            .and_then(|committed| committed.transpose())
+            .context("marking the saved key rebinding")
+            .map(drop)
+            .non_fatal();
+            Ok(RebindOutcome::Saved)
+        },
+        Err((file_path, reason, _)) => {
+            with_session(session_data, |session| {
+                session
+                    .report_config_write_failure(file_path.clone(), Some(reason.clone()))
+                    .non_fatal()
+            })
+            .map(drop)
+            .non_fatal();
+            Ok(RebindOutcome::AppliedNotSaved { file_path, reason })
         },
     }
 }

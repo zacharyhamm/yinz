@@ -6024,6 +6024,9 @@
         "RebindKeys": {
           "$ref": "#/definitions/ReplyUnit"
         },
+        "RebindKeysGuarded": {
+          "$ref": "#/definitions/ReplyRebind"
+        },
         "Reconfigure": {
           "$ref": "#/definitions/ReplyUnit"
         },
@@ -8969,6 +8972,79 @@
         }
       ]
     },
+    "ExpectedBindings": {
+      "additionalProperties": false,
+      "properties": {
+        "base_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InputMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "keybinds": {
+          "items": {
+            "items": [
+              {
+                "$ref": "#/definitions/InputMode"
+              },
+              {
+                "items": {
+                  "items": [
+                    {
+                      "$ref": "#/definitions/KeyWithModifier"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/definitions/Action"
+                      },
+                      "type": "array"
+                    }
+                  ],
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              }
+            ],
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "kitty_keyboard": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/definitions/InputMode"
+        },
+        "session_name": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "session_name",
+        "mode",
+        "base_mode",
+        "keybinds"
+      ],
+      "type": "object"
+    },
     "FetchRequest": {
       "additionalProperties": false,
       "properties": {
@@ -9755,6 +9831,9 @@
         },
         {
           "$ref": "#/definitions/ReplyProjectProviders"
+        },
+        {
+          "$ref": "#/definitions/ReplyRebind"
         },
         {
           "$ref": "#/definitions/ReplyResolvedProject"
@@ -17533,6 +17612,71 @@
         {
           "additionalProperties": false,
           "properties": {
+            "RebindKeysGuarded": {
+              "additionalProperties": false,
+              "properties": {
+                "expected": {
+                  "$ref": "#/definitions/ExpectedBindings"
+                },
+                "keys_to_rebind": {
+                  "items": {
+                    "items": [
+                      {
+                        "$ref": "#/definitions/InputMode"
+                      },
+                      {
+                        "$ref": "#/definitions/KeyWithModifier"
+                      },
+                      {
+                        "items": {
+                          "$ref": "#/definitions/Action"
+                        },
+                        "type": "array"
+                      }
+                    ],
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "type": "array"
+                  },
+                  "type": "array"
+                },
+                "keys_to_unbind": {
+                  "items": {
+                    "items": [
+                      {
+                        "$ref": "#/definitions/InputMode"
+                      },
+                      {
+                        "$ref": "#/definitions/KeyWithModifier"
+                      }
+                    ],
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": "array"
+                },
+                "write_config_to_disk": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "keys_to_rebind",
+                "keys_to_unbind",
+                "write_config_to_disk",
+                "expected"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "RebindKeysGuarded"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "RegisterDefaultKeybindings": {
               "type": "string"
             }
@@ -20524,6 +20668,67 @@
       ],
       "type": "object"
     },
+    "RebindOutcome": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Conflict": {
+              "additionalProperties": false,
+              "properties": {
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "reason"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Conflict"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "Applied",
+          "type": "string"
+        },
+        {
+          "const": "Saved",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "AppliedNotSaved": {
+              "additionalProperties": false,
+              "properties": {
+                "file_path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_path",
+                "reason"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "AppliedNotSaved"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "RegexHighlight": {
       "additionalProperties": false,
       "properties": {
@@ -21287,6 +21492,9 @@
         "$ref": "#/definitions/ProjectProvider"
       },
       "type": "array"
+    },
+    "ReplyRebind": {
+      "$ref": "#/definitions/RebindOutcome"
     },
     "ReplyResolvedProject": {
       "allOf": [

@@ -804,7 +804,9 @@ shapes. Steel emits numeric arrays there and charges an item per byte. A
 `Mutation::Update` payload requires an object.
 
 The same Action byte leaves, including under repeated `SkipConfirm.action`,
-use numeric arrays in `RebindKeys.keys_to_rebind[*][2][*]` and
+use numeric arrays in `RebindKeys.keys_to_rebind[*][2][*]`, in both action lists
+of `RebindKeysGuarded` (`keys_to_rebind[*][2][*]` and
+`expected.keybinds[*][1][*][1][*]`) and in
 `SetContextMenu.items[*].actions[*]`. The command encoder emits populated menu
 action lists in order and omits empty lists. Menu events omit actions.
 The reader also accepts positional menu items of the form
@@ -882,6 +884,10 @@ false. Successful client inventories retain the supplied flag, which the stock
 client sets to false. The host's unsupported-client fallback sets it to true.
 A successful switch reply preserves the client's tag, including
 `{"Inventory": ...}` when supplied. See the [protocol shapes](PLUGIN_PROTOCOL.md).
+
+**Implemented (#799)** · `RebindKeysGuarded` answers with
+`data::RebindOutcome`. See the [protocol reference](PLUGIN_PROTOCOL.md) for its
+outcomes.
 
 **Implemented (#516)** · Production handlers and the SDK use these six models.
 The host checks each granted `TypedReply` against the incoming command and

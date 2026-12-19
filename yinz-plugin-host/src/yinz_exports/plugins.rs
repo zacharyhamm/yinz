@@ -525,6 +525,25 @@ pub(super) fn rebind_keys(
     Ok(())
 }
 
+/// An error means the outcome is unknown: the server may still have applied the change.
+pub(super) fn rebind_keys_guarded(
+    env: &PluginEnv,
+    rebind: yinz_bus::server_instruction::GuardedRebind,
+) -> Result<TypedReply> {
+    let (reply, receiver) = crossbeam::channel::bounded(1);
+    env.senders
+        .send_to_server(ServerInstruction::RebindKeysGuarded {
+            client_id: env.client_id,
+            rebind: Box::new(rebind),
+            reply,
+        })
+        .context("requesting a guarded key rebinding")?;
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .map(TypedReply::Rebind)
+        .context("the server did not confirm the key rebinding")
+}
+
 pub(super) fn register_default_keybindings(env: &PluginEnv, keybindings: String) -> Result<()> {
     let parsed = yinz_config::kdl::keybinds::from_string(
         keybindings,
