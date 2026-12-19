@@ -3,7 +3,7 @@ use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use swash::{tag_from_bytes, FontRef};
+use swash::{tag_from_bytes, FontRef, TableProvider};
 
 pub(super) const STATIC_FACE: u16 = 0;
 
@@ -83,8 +83,20 @@ pub(super) fn weight_coords(font: &FontRef<'_>, weight: u16) -> Vec<i16> {
     }
 }
 
+/// Whether the rasterizer can draw this face's colors, not merely whether it declares some.
+/// Taking a face it cannot draw would hide one that it can.
 pub(super) fn is_color_capable(font: &FontRef<'static>) -> bool {
-    font.color_palettes().count() > 0 || font.color_strikes().count() > 0
+    let layered = font.color_palettes().count() > 0
+        && font
+            .table_by_tag(tag_from_bytes(b"COLR"))
+            .is_some_and(has_flat_layers);
+    layered || font.color_strikes().count() > 0
+}
+
+/// swash draws only the version 0 glyph records of a `COLR` table. A COLRv1 font usually has
+/// none: its glyphs are paint graphs, behind offsets that version 0 does not define.
+pub(super) fn has_flat_layers(colr: &[u8]) -> bool {
+    matches!(colr, [_, _, high, low, ..] if u16::from_be_bytes([*high, *low]) > 0)
 }
 
 pub(super) fn face(data: &'static [u8], name: &str) -> Result<FontRef<'static>> {

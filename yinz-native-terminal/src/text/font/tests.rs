@@ -872,6 +872,16 @@ fn the_emoji_face_is_the_only_color_capable_embedded_one() {
 }
 
 #[test]
+fn only_version_0_color_layers_count_as_drawable() {
+    use crate::text::font::files::has_flat_layers;
+    // Version, then the number of version 0 base glyph records.
+    assert!(has_flat_layers(&[0, 0, 0, 1]));
+    assert!(has_flat_layers(&[0, 1, 1, 0]), "a v1 table may carry both");
+    assert!(!has_flat_layers(&[0, 1, 0, 0]));
+    assert!(!has_flat_layers(&[0, 1]));
+}
+
+#[test]
 fn an_emoji_stays_in_color_even_when_system_fonts_are_consulted() {
     let mut fonts = FontStack::new(DEFAULT_FONT_SIZE, true).unwrap();
     let glyph = glyph_of(&mut fonts, FaceStyle::Regular, '\u{1f600}');
