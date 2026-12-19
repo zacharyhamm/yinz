@@ -1,9 +1,8 @@
 use crate::plugin_tests::reference_trace::{Scenario, Trace};
 use serde_json::{json, Value};
-use std::sync::{atomic::AtomicU64, Mutex};
 use std::{
     collections::BTreeMap,
-    sync::{atomic::Ordering, Arc},
+    sync::{Arc, Mutex},
 };
 use yinz_types::data::PluginCommand;
 
@@ -13,17 +12,20 @@ struct Pair {
     commands: Arc<Mutex<Vec<(Value, u32)>>>,
     tokens: [BTreeMap<String, String>; 2],
     last: [Vec<Value>; 2],
-    now: Arc<AtomicU64>,
 }
 
-struct Reference {
+pub(super) struct Reference {
     trace: Trace,
     replies: Arc<Mutex<BTreeMap<String, Value>>>,
-    commands: Vec<(Value, u32)>,
+    pub(super) commands: Vec<(Value, u32)>,
 }
 
 impl Reference {
-    fn new(name: &str, configuration: Value, replies: Arc<Mutex<BTreeMap<String, Value>>>) -> Self {
+    pub(super) fn new(
+        name: &str,
+        configuration: Value,
+        replies: Arc<Mutex<BTreeMap<String, Value>>>,
+    ) -> Self {
         let trace = Trace::new("deno", name, configuration, std::path::Path::new(""));
         Self {
             trace,
@@ -32,7 +34,7 @@ impl Reference {
         }
     }
 
-    fn step(&mut self, operation: Value, now: u64) -> Value {
+    pub(super) fn step(&mut self, operation: Value, now: u64) -> Value {
         // Recorded replies guard every assumption made by the original fixed-reply host.
         let input =
             json!({"operation":operation,"now":now,"replies":*self.replies.lock().unwrap()});
@@ -67,8 +69,6 @@ impl Pair {
         let commands = Arc::new(Mutex::new(Vec::new()));
         let recorded = commands.clone();
         let answers = replies.clone();
-        let now = Arc::new(AtomicU64::new(0));
-        let clock = now.clone();
         let mut steel = yinz_steel::Runtime::new_with_clock(
             move |actor, _, command: Value| {
                 let client = actor.map_or(1, |a| a.id);
@@ -84,7 +84,7 @@ impl Pair {
                     .cloned()
                     .unwrap_or(Value::Null))
             },
-            move || clock.load(Ordering::SeqCst),
+            || 0,
         )
         .unwrap();
         let mut root = yinz_steel::modules::SourceRoot::file(
@@ -106,7 +106,6 @@ impl Pair {
             commands,
             tokens: Default::default(),
             last: Default::default(),
-            now,
         };
         pair.compare_commands();
         pair
@@ -129,10 +128,7 @@ impl Pair {
                     }
                     if let Some(run) = command.get_mut("RunCommand") {
                         let context = run[3].as_object_mut().unwrap();
-                        if let Some(token) = context
-                            .remove("__yinz_async")
-                            .or_else(|| context.remove("agent-exit"))
-                        {
+                        if let Some(token) = context.remove("__yinz_async") {
                             let next = format!("request:{}", tokens.len());
                             let mapped = tokens.entry(format!("request:{token}")).or_insert(next);
                             context.insert("request".into(), json!(mapped));
@@ -170,47 +166,8 @@ impl Pair {
         );
     }
 
-    fn event(&mut self, event: Value) {
-        self.events([event.clone(), event]);
-    }
-
-    fn events(&mut self, events: [Value; 2]) {
-        let [reference_event, event] = events;
-        let reference = self.reference.step(
-            json!({"update":reference_event}),
-            self.now.load(Ordering::SeqCst),
-        );
-        let actual = self.steel.update(event.clone()).unwrap();
-        assert_eq!(
-            json!(actual),
-            reference,
-            "Steel/Deno update decision for {event}"
-        );
-        self.compare_commands();
-    }
-
-    fn at(&mut self, milliseconds: u64) {
-        self.now.store(milliseconds, Ordering::SeqCst);
-        self.event(json!({"Timer":0.0}));
-    }
-
-    fn command_reply(&mut self, code: i32, stdout: &str, stderr: &str) {
-        let events = self.last.each_ref().map(|commands| {
-            let run = commands
-                .iter()
-                .rev()
-                .find_map(|command| command.get("RunCommand"))
-                .unwrap();
-            json!({"RunCommandResult":[code,stdout.as_bytes(),stderr.as_bytes(),run[3]]})
-        });
-        self.events(events);
-    }
-
     fn palette_dispatch(&mut self, messages: [Value; 2]) {
-        self.reference.step(
-            json!({"palette":messages[0]}),
-            self.now.load(Ordering::SeqCst),
-        );
+        self.reference.step(json!({"palette":messages[0]}), 0);
         self.steel.palette(messages[1].clone()).unwrap();
         self.compare_commands();
     }
@@ -230,10 +187,7 @@ impl Pair {
     }
 
     fn render(&mut self, rows: usize, columns: usize) {
-        let reference = self.reference.step(
-            json!({"render":[rows,columns]}),
-            self.now.load(Ordering::SeqCst),
-        );
+        let reference = self.reference.step(json!({"render":[rows,columns]}), 0);
         let actual = self.steel.render(rows, columns).unwrap();
         let cells = |text: &str| {
             let mut grid = yinz_terminal::panes::grid::Grid::new(
@@ -331,90 +285,6 @@ fn opencode_provider_deno_steel_runtime_parity() {
     let _scenario = Scenario::new("opencode_provider_deno_steel_runtime_parity");
     let mut pair = Pair::new("agent-opencode", json!({}));
     pair.render(1, 80);
-}
-
-#[test]
-fn agent_exit_deno_steel_runtime_parity() {
-    let _scenario = Scenario::new("agent_exit_deno_steel_runtime_parity");
-    for configuration in [
-        json!({}),
-        json!({"agent_pane_id":"7","agent_cwd":"/work","agent_target":"ssh"}),
-    ] {
-        let mut pair = Pair::new("agent-exit", configuration);
-        for (rows, columns) in [(10, 80), (5, 30), (1, 10)] {
-            pair.render(rows, columns);
-        }
-        for key in ["Enter", "Esc"] {
-            pair.event(json!({"Key":{"bare_key":key,"key_modifiers":[]}}));
-        }
-    }
-}
-
-#[test]
-fn agent_exit_checkout_deno_steel_runtime_parity() {
-    let _scenario = Scenario::new("agent_exit_checkout_deno_steel_runtime_parity");
-    for outcome in [
-        "dirty", "unmerged", "merged", "changed", "partial", "timeout",
-    ] {
-        let mut pair = Pair::with_replies(
-            "agent-exit",
-            json!({
-                "agent_pane_id":"7", "agent_cwd":"/repo/topic", "agent_target":"local",
-            }),
-            BTreeMap::from([(
-                "ProjectConfigRead".into(),
-                json!({"config":{"default_branch":"main"},"error":null}),
-            )]),
-        );
-        let head = "0123456789012345678901234567890123456789";
-        let listing = format!("worktree /repo\0HEAD {head}\0branch refs/heads/main\0\0worktree /repo/topic\0HEAD {head}\0branch refs/heads/topic\0\0");
-        pair.command_reply(0, "/repo/topic\n", "");
-        pair.command_reply(0, &listing, "");
-        pair.render(24, 100);
-        pair.event(json!({"Key":{"bare_key":"Delete","key_modifiers":[]}}));
-        pair.command_reply(0, &listing, "");
-        pair.render(24, 100);
-        pair.event(json!({"Key":{"bare_key":"Delete","key_modifiers":[]}}));
-        if outcome == "timeout" {
-            pair.at(10_000);
-        } else {
-            pair.command_reply(128, "", "origin unavailable");
-        }
-        if outcome == "changed" {
-            pair.command_reply(0, &listing.replace(head, &"1".repeat(40)), "");
-        } else {
-            pair.command_reply(0, &listing, "");
-            pair.command_reply(
-                0,
-                if outcome == "dirty" {
-                    " M tracked.txt\n"
-                } else {
-                    ""
-                },
-                "",
-            );
-            if outcome != "dirty" {
-                pair.command_reply(
-                    0,
-                    if outcome == "unmerged" || outcome == "timeout" {
-                        head
-                    } else {
-                        ""
-                    },
-                    "",
-                );
-                if outcome == "merged" || outcome == "partial" {
-                    pair.command_reply(0, "", "");
-                    pair.command_reply(
-                        if outcome == "partial" { 128 } else { 0 },
-                        "",
-                        "branch changed concurrently",
-                    );
-                }
-            }
-        }
-        pair.render(24, 100);
-    }
 }
 
 fn palette_message(

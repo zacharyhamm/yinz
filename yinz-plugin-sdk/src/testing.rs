@@ -143,6 +143,16 @@ enum ExpectedCommand {
 }
 
 impl ExpectedCommand {
+    /// Event sets have no order, so subscriptions cannot match by their JSON.
+    fn typed(command: PluginCommand) -> Result<Self, Error> {
+        Ok(match command {
+            PluginCommand::Subscribe(_) | PluginCommand::Unsubscribe(_) => {
+                Self::Subscription(Box::new(command))
+            },
+            _ => Self::Exact(protocol::encode_command(command).map_err(Error::local)?),
+        })
+    }
+
     fn matches(&self, actual: &Recorded) -> bool {
         match self {
             Self::Exact(json) => actual.call.command == *json,
@@ -199,16 +209,24 @@ impl<P: Plugin> Harness<P> {
         &self.driver.wire.io.terminals
     }
 
+    /// Queue a command that the host refuses with `diagnostic`. Commands match as in
+    /// [Self::expect].
+    pub fn expect_refused(
+        &mut self,
+        command: PluginCommand,
+        diagnostic: &str,
+    ) -> Result<(), Error> {
+        let expected = ExpectedCommand::typed(command)?;
+        let script = &mut self.driver.wire.io.script;
+        script.push_back((expected, Err(diagnostic.to_owned())));
+        Ok(())
+    }
+
     /// Queue a command and a matching typed success. Subscribe and Unsubscribe
     /// compare event sets by membership. Other commands match their exact JSON.
     pub fn expect(&mut self, command: PluginCommand, reply: TypedReply) -> Result<(), Error> {
         let kind = CommandType::from(&command);
-        let expected = match command {
-            PluginCommand::Subscribe(_) | PluginCommand::Unsubscribe(_) => {
-                ExpectedCommand::Subscription(Box::new(command))
-            },
-            _ => ExpectedCommand::Exact(protocol::encode_command(command).map_err(Error::local)?),
-        };
+        let expected = ExpectedCommand::typed(command)?;
         let reply = protocol::encode_typed_reply(&kind, reply).map_err(Error::local)?;
         self.driver.wire.io.script.push_back((expected, Ok(reply)));
         Ok(())

@@ -90,6 +90,15 @@ They compare commands, update decisions and cells in the same way. The original 
 did not fit, and the Rust plugin clips it. Nine renders at 34x12 and 20x6 (columns by rows) therefore
 compare the affected rows with explicit clipped text. The fixture files are not edited.
 
+The agent-exit recordings also replay against the Rust plugin that replaced its Scheme port.
+Replay maps the recorded `__yinz_async` context key to `agent-exit` and drops the repeated
+`Subscribe` calls, because the plugin subscribes once when it loads. It completes the recorded
+`ProjectConfigRead` reply with the `root` and `source` fields that the typed SDK requires.
+Two of the 91 recorded steps differ on purpose: Esc after Enter in
+`agent_exit_deno_steel_runtime_parity` instances 0 and 1. The original closed a second time, which
+could close the pane that Enter had just restarted. The Rust plugin ignores keys once it has closed.
+The test asserts both recorded steps and their count. The fixture files are not edited.
+
 ## Run the comparisons
 
 The tests always replay the checked reference fixtures.

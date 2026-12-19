@@ -757,3 +757,26 @@ fn sdk_shared_table_bytes() {
     assert_eq!(runtime.value("output").unwrap(), json!(expected));
     assert_eq!(runtime.take_output().unwrap(), "");
 }
+
+#[test]
+fn wrap_preserves_terminal_columns_indentation_and_blank_lines() {
+    let mut runtime = runtime();
+    for (text, width, expected) in [
+        ("", 10, vec![""]),
+        ("aaa bbb ccc", 7, vec!["aaa bbb", "ccc"]),
+        ("one\n\ntwo", 20, vec!["one", "", "two"]),
+        ("    indented", 40, vec!["    indented"]),
+        ("abc defghijk", 4, vec!["abc", "defg", "hijk"]),
+        ("界界界", 4, vec!["界界", "界"]),
+        ("a\tb", 8, vec!["a    b"]),
+        ("a  ", 2, vec!["a"]),
+    ] {
+        runtime
+            .eval(&format!(
+                "(define wrapped (yinz-ui-wrap {} {width}))",
+                json!(text)
+            ))
+            .unwrap();
+        assert_eq!(runtime.value("wrapped").unwrap(), json!(expected));
+    }
+}

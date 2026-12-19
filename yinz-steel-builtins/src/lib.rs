@@ -79,10 +79,6 @@ mod palette_tests;
 mod configuration_tests;
 
 #[cfg(test)]
-#[path = "unit/agent_exit.rs"]
-mod agent_exit_tests;
-
-#[cfg(test)]
 #[path = "unit/bars.rs"]
 mod bar_tests;
 

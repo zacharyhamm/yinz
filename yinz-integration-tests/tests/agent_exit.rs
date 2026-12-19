@@ -1,0 +1,333 @@
+#![cfg(unix)]
+//! The default `agent_exit` hook over a held agent pane, with real Git repositories.
+//! The view runs from the verified server image, as it does for users.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+use yinz_cli::args::CliAction;
+use yinz_integration_tests::{
+    default_timeout, keys, GridSnapshot, LayoutInfo, TestRunner, TestSession,
+};
+use yinz_test_support::write_warm_script;
+use yinz_types::pane_size::Size;
+
+const DELETE: &[u8] = b"\x1b[3~";
+const OFFER: &str = "Delete: Delete worktree & branch and close pane";
+const CONFIRM: &str = "Delete again: confirm deletion. Esc: cancel.";
+const OTHER_PANE: &str = "other pane$";
+
+/// A repository whose `topic` branch is checked out in a secondary worktree.
+struct Fixture {
+    root: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Self { root };
+        fs::create_dir(fixture.repo()).unwrap();
+        fixture.git(&["init", "--quiet", "--initial-branch=main"]);
+        // The plugin's own Git commands read these too.
+        for (key, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            fixture.git(&["config", key, value]);
+        }
+        fixture.git(&["commit", "--quiet", "--allow-empty", "-m", "base"]);
+        let topic = fixture.topic();
+        fixture.git(&[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "topic",
+            topic.to_str().unwrap(),
+        ]);
+        fixture
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().canonicalize().unwrap().join(name)
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.path("repo")
+    }
+
+    fn topic(&self) -> PathBuf {
+        self.path("topic")
+    }
+
+    fn run_git(&self, directory: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap()
+    }
+
+    fn git(&self, args: &[&str]) {
+        let output = self.run_git(&self.repo(), args);
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    fn commit_topic(&self) {
+        let args = ["commit", "--quiet", "--allow-empty", "-m", "topic"];
+        let output = self.run_git(&self.topic(), &args);
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn revision(&self, reference: &str) -> Option<String> {
+        let output = self.run_git(
+            &self.repo(),
+            &["rev-parse", "--verify", "--quiet", reference],
+        );
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).unwrap())
+    }
+
+    fn assert_preserved(&self, revision: &Option<String>) {
+        assert!(revision.is_some());
+        assert!(self.topic().join(".git").is_file(), "the worktree is gone");
+        assert_eq!(self.revision("refs/heads/topic"), *revision);
+    }
+
+    /// Start a session whose agent has exited, with the hook's view over its pane.
+    fn exited_agent(&self) -> TestSession {
+        // The host restarts only commands that it recognizes as agents.
+        let agent = self.path("claude");
+        let runs = self.runs_file();
+        write_warm_script(
+            &agent,
+            &format!(
+                "printf 'agent running\\n'\n\
+                 echo \"$YINZ_PANE_ID\" >> '{}'\n\
+                 read -r _",
+                runs.display()
+            ),
+        );
+        let layout = format!(
+            "layout {{\n pane command=\"{}\" cwd=\"{}\" focus=true\n pane\n}}",
+            agent.display(),
+            self.topic().display()
+        );
+        let size = Size {
+            rows: 50,
+            cols: 150,
+        };
+        let yinz = TestRunner::new(size)
+            .with_layout(LayoutInfo::Stringified(layout))
+            .start_with_plugin_server(&format!("printf '{OTHER_PANE} '\nexec cat"));
+        yinz.wait_until("the agent and the other pane run", |screen| {
+            screen.contains("agent running") && screen.contains(OTHER_PANE)
+        });
+        wait_for("the first run marker", || self.runs().len() == 1);
+        let pane_id = self.agent_pane();
+        let (code, reported) = yinz.run_cli_action_reporting(CliAction::AgentReport {
+            pane_id: Some(format!("terminal_{pane_id}")),
+            kind: Some("claude".into()),
+            state: Some("idle".into()),
+            detail: None,
+            cwd: None,
+            hook_json: false,
+            clear: false,
+            run_id: None,
+        });
+        assert_eq!(code, 0, "{reported}");
+        let listed = terminals(&yinz);
+        let pane = listed.iter().find(|pane| pane["id"] == pane_id).unwrap();
+        assert_eq!(pane["agent"]["kind"], "claude", "{pane}");
+        yinz.send_stdin(&keys::ENTER);
+        wait_for_text(&yinz, OFFER);
+        yinz
+    }
+
+    fn runs_file(&self) -> PathBuf {
+        self.path("runs")
+    }
+
+    /// The pane ID of every run of the agent.
+    fn runs(&self) -> Vec<String> {
+        fs::read_to_string(self.runs_file())
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn agent_pane(&self) -> u64 {
+        self.runs()[0].parse().unwrap()
+    }
+}
+
+/// Wait for a change outside the screen.
+fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + default_timeout();
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Compare letters and digits only, so wrapping and pane frames do not matter.
+fn shows(screen: &GridSnapshot, text: &str) -> bool {
+    let plain = |text: &str| -> String { text.chars().filter(|c| c.is_alphanumeric()).collect() };
+    plain(&screen.lines().concat()).contains(&plain(text))
+}
+
+fn wait_for_text(yinz: &TestSession, text: &str) {
+    yinz.wait_until(text, |screen| shows(screen, text));
+}
+
+fn confirm_deletion(yinz: &TestSession) {
+    yinz.send_stdin(DELETE);
+    wait_for_text(yinz, CONFIRM);
+    yinz.send_stdin(DELETE);
+}
+
+fn terminals(yinz: &TestSession) -> Vec<serde_json::Value> {
+    let (code, listed) = yinz.run_cli_action_reporting(CliAction::ListPanes {
+        tab: false,
+        command: false,
+        state: true,
+        geometry: false,
+        all: true,
+        json: true,
+    });
+    assert_eq!(code, 0, "{listed}");
+    let panes: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+    panes
+        .into_iter()
+        .filter(|pane| pane["is_plugin"] == false)
+        .collect()
+}
+
+#[test]
+fn refused_cleanup_keeps_the_worktree_and_restarts_the_same_pane() {
+    let fixture = Fixture::new();
+    fixture.commit_topic();
+    let revision = fixture.revision("refs/heads/topic");
+    let untracked = fixture.topic().join("untracked");
+    fs::write(&untracked, "work in progress").unwrap();
+    let mut yinz = fixture.exited_agent();
+
+    confirm_deletion(&yinz);
+    wait_for_text(&yinz, "Worktree has uncommitted changes");
+    fixture.assert_preserved(&revision);
+    assert_eq!(fs::read_to_string(&untracked).unwrap(), "work in progress");
+
+    fs::remove_file(&untracked).unwrap();
+    confirm_deletion(&yinz);
+    wait_for_text(&yinz, "Cannot verify commits merged into local main");
+    fixture.assert_preserved(&revision);
+
+    assert_eq!(fixture.runs().len(), 1);
+    yinz.send_stdin(&keys::ENTER);
+    wait_for("the second run marker", || fixture.runs().len() == 2);
+    let runs = fixture.runs();
+    assert_eq!(runs[0], runs[1], "the agent must restart in its own pane");
+    yinz.wait_until("the restarted agent replaces the view", |screen| {
+        screen.contains("agent running") && !shows(screen, "retry cleanup")
+    });
+    yinz.quit();
+}
+
+#[test]
+fn verified_cleanup_removes_the_worktree_and_closes_only_the_agent_pane() {
+    let fixture = Fixture::new();
+    let agent = fixture.topic();
+    let mut yinz = fixture.exited_agent();
+    let pane_id = fixture.agent_pane();
+    assert!(terminals(&yinz).iter().any(|pane| pane["id"] == pane_id));
+
+    confirm_deletion(&yinz);
+    yinz.wait_until("the view closes", |screen| {
+        !shows(screen, CONFIRM) && screen.contains(OTHER_PANE)
+    });
+    wait_for("the agent pane to close", || {
+        !terminals(&yinz).iter().any(|pane| pane["id"] == pane_id)
+    });
+    assert!(!agent.exists());
+    assert_eq!(fixture.revision("refs/heads/topic"), None);
+    assert_eq!(fixture.runs().len(), 1);
+
+    // The other pane keeps the session usable.
+    assert_eq!(terminals(&yinz).len(), 1);
+    yinz.send_stdin(b"still here");
+    yinz.wait_until("the other pane takes input", |screen| {
+        screen.contains("still here")
+    });
+    yinz.quit();
+}
+
+/// Lets the blocked fetch finish, also when the test fails, so that no Git process outlives it.
+struct Release(PathBuf);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "");
+    }
+}
+
+#[test]
+fn fetch_that_finishes_after_its_deadline_proves_nothing() {
+    let fixture = Fixture::new();
+    fixture.commit_topic();
+    let revision = fixture.revision("refs/heads/topic");
+    // Only the remote's main contains the topic. A late fetch would prove the merge.
+    let origin = fixture.path("origin.git");
+    let origin = origin.to_str().unwrap();
+    fixture.git(&["init", "--quiet", "--bare", origin]);
+    fixture.git(&["push", "--quiet", origin, "topic:main"]);
+    fixture.git(&["remote", "add", "origin", origin]);
+    let upload_pack = fixture.path("upload-pack");
+    let (blocked, release) = (fixture.path("blocked"), fixture.path("release"));
+    write_warm_script(
+        &upload_pack,
+        &format!(
+            "touch '{}'\n\
+             attempts=0\n\
+             while [ ! -e '{}' ]; do\n\
+             attempts=$((attempts + 1))\n\
+             [ \"$attempts\" -le 1200 ] || exit 1\n\
+             sleep 0.05\n\
+             done\n\
+             exec git upload-pack \"$@\"",
+            blocked.display(),
+            release.display()
+        ),
+    );
+    let upload_pack = upload_pack.to_str().unwrap();
+    fixture.git(&["config", "remote.origin.uploadpack", upload_pack]);
+    let mut yinz = fixture.exited_agent();
+    // Dropped before the session, which waits for its processes.
+    let release = Release(release);
+
+    confirm_deletion(&yinz);
+    wait_for("the fetch to block", || blocked.exists());
+    wait_for_text(&yinz, "git timed out after 10000 ms");
+    wait_for_text(&yinz, "Cannot verify commits merged into local main");
+    fixture.assert_preserved(&revision);
+    assert_eq!(fixture.revision("refs/remotes/origin/main"), None);
+
+    drop(release);
+    wait_for("the late fetch to finish", || {
+        fixture.revision("refs/remotes/origin/main") == revision
+    });
+    yinz.send_stdin(DELETE);
+    wait_for_text(&yinz, CONFIRM);
+    fixture.assert_preserved(&revision);
+    yinz.quit();
+}

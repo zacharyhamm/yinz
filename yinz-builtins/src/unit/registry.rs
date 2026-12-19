@@ -11,7 +11,7 @@ fn registry_lookup_is_exact() {
     for builtin in BUILTINS {
         assert_eq!(lookup(builtin.tag), Some(builtin));
         let expected = match builtin.tag {
-            "multiple-select" | "quit-confirmation" | "shared-test" => {
+            "agent-exit" | "multiple-select" | "quit-confirmation" | "shared-test" => {
                 assert_eq!(builtin.pane, PanePolicy::Always);
                 Destination::Sdk
             },

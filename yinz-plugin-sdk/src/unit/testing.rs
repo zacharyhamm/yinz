@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     json,
     lifecycle::{actor, load},
+    types::data::EventType,
     v1::{Role, Value, Worker},
     Capabilities, Host,
 };
@@ -105,6 +106,34 @@ fn sdk_scripts_are_strict() -> Result<(), Error> {
     );
     t.verify()?;
     t.verify_script()?;
+    Ok(())
+}
+
+struct Subscribes;
+impl Subscribes {
+    fn command() -> PluginCommand {
+        let events = [EventType::Key, EventType::Mouse, EventType::PaneUpdate];
+        PluginCommand::Subscribe(events.into())
+    }
+}
+impl Plugin for Subscribes {
+    fn update(&mut self, _: Event, h: &mut Host<'_>) -> bool {
+        let result = h.command(Self::command());
+        assert!(matches!(result, Err(Error::Host(reason)) if reason == "not now"));
+        false
+    }
+}
+
+#[test]
+fn sdk_script_refuses_subscriptions_in_any_order() -> Result<(), Error> {
+    // Every set iterates in its own random order.
+    for _ in 0..32 {
+        let mut t = Harness::start(Subscribes, parent())?;
+        t.expect_refused(Subscribes::command(), "not now")?;
+        let done = t.update(actor(1), Event::InputReceived)?;
+        assert_eq!(done.value, Ok(Value::Unit));
+        t.verify()?;
+    }
     Ok(())
 }
 

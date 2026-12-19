@@ -25,6 +25,9 @@ static RUNNERS: &[(&str, Runner)] = &[
             format_source,
         ))
     }),
+    ("agent-exit", || {
+        yinz_plugin_sdk::run(yinz_builtins::agent_exit::AgentExit::default())
+    }),
     ("agent-policy", || {
         yinz_plugin_sdk::run(yinz_builtins::agent_policy::AgentPolicy)
     }),

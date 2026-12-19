@@ -102,7 +102,7 @@ Keep the first release to setup. Defer `.worktreeinclude`, teardown hooks, and
 a general environment-provider framework. Setup must respect Yinz's isolated
 build rule: do not share or copy mutable `target/` artifacts between worktrees.
 Preserve the existing clean-and-merged checks in
-[`agent-exit.scm`](../../yinz-steel-builtins/assets/plugins/agent-exit.scm).
+[`agent_exit.rs`](../../yinz-builtins/src/agent_exit.rs).
 BB's automatic, forceful worktree removal is unsuitable for this adoption.
 
 **Acceptance checks.** A marker-producing setup runs before the agent, exactly

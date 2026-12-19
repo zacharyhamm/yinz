@@ -910,16 +910,36 @@ pub fn a_newly_reachable_command_works_end_to_end() {
     );
 }
 
-/// The shipped `agent_exit` hook, loaded the way the hook dispatcher loads it: by builtin tag,
-/// with the hook payload as its configuration.
-fn agent_exit_hook(payload: BTreeMap<String, String>) -> RunPluginOrAlias {
-    yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-        "yinz:agent-exit",
-        &Some(payload),
-        None,
-        None,
-    )
-    .expect("the builtin agent-exit hook resolves")
+/// Stands in for the shipped `agent_exit` hook, whose verified image cannot start in process.
+/// It closes the pane it covers and then itself, in the same order.
+const AGENT_EXIT_HOOK_SCM: &str = r#"
+(yinz-declare-pane)
+(define text "waiting")
+(define pane #f)
+(define (load config)
+  (set! pane (string->number (hash-ref config "agent_pane_id")))
+  (yinz-on-event "Key" (lambda (event)
+    (when (equal? (hash-ref event "bare_key") "Esc")
+      (yinz-command (hash "CloseTerminalPane" pane))
+      (yinz-command "CloseSelf"))
+    #f))
+  (yinz-then (yinz-wait-for-permissions '("ChangeApplicationState"))
+    (lambda (ignored) (set! text "exit hook ready") (yinz-request-render))))
+(define (render rows cols) text)
+"#;
+
+fn agent_exit_hook(directory: &std::path::Path) -> RunPlugin {
+    let source = directory.join("exit.scm");
+    std::fs::write(&source, AGENT_EXIT_HOOK_SCM).unwrap();
+    yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", source.display()))
+        .unwrap()
+}
+
+fn agent_exit_hooks(directory: &std::path::Path) -> yinz_types::input::hooks::Hooks {
+    yinz_types::input::hooks::Hooks::from_data(BTreeMap::from([(
+        HookPoint::AgentExit,
+        RunPluginOrAlias::RunPlugin(agent_exit_hook(directory)),
+    )]))
 }
 
 fn agent_exit_payload() -> BTreeMap<String, String> {
@@ -935,71 +955,6 @@ fn agent_exit_payload() -> BTreeMap<String, String> {
         ("agent_exit_code".to_owned(), "0".to_owned()),
         ("agent_command".to_owned(), "codex".to_owned()),
     ])
-}
-
-#[test]
-#[serial(plugin_tests)]
-pub fn the_agent_exit_hook_renders_the_screen_it_replaced() {
-    // The hook now renders positioned UI components, whose text is serialized as byte codes.
-    let temp_folder = tempdir().unwrap();
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let (plugin_thread_sender, screen_receiver, teardown) =
-        owned_default(Some(plugin_host_folder), None);
-    let client_id = ClientId::new(1);
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let received_screen_instructions = teardown.screen_log(screen_receiver);
-
-    let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
-        should_float: Some(false),
-        should_be_open_in_place: false,
-        close_replaced_pane: false,
-        pane_title: Some("agent_exit_hook".to_owned()),
-        run_plugin_or_alias: agent_exit_hook(agent_exit_payload()),
-        tab_id: Some(TabId::new(1)),
-        pane_id_to_replace: None,
-        client_id,
-        size,
-        cwd: None,
-        focused_plugin_id: None,
-        skip_cache: false,
-        should_focus_plugin: None,
-        floating_pane_coordinates: None,
-        completion_tx: None,
-        overlay_placement: None,
-    })));
-    let ready_text = "Esc: close pane"
-        .as_bytes()
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    observed!(teardown, received_screen_instructions.render(&ready_text));
-    teardown.finish();
-
-    let rendered = rendered_output(&received_screen_instructions.lock()).join("\n");
-    let contains = |text: &str| {
-        let codes = text
-            .as_bytes()
-            .iter()
-            .map(u8::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        rendered.contains(&codes)
-    };
-    assert!(
-        contains("No local checkout is available."),
-        "got: {rendered}"
-    );
-    assert!(
-        contains("Directory: /work/.worktrees/topic"),
-        "the payload's cwd is shown, got: {rendered}"
-    );
-    assert!(contains("Enter: restart agent"), "got: {rendered}");
-    assert!(contains("Esc: close pane"), "got: {rendered}");
 }
 
 /// The `AddPlugin` a hook produces, as (plugin id, pane it replaces).
@@ -1027,8 +982,9 @@ pub fn the_agent_exit_hook_opens_a_pane_in_place_of_the_one_that_exited() {
     // this one load the plugin directly, which is the half that was already covered.
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
+    let hooks = agent_exit_hooks(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        owned_default(Some(plugin_host_folder), None);
+        owned_with_hooks(Some(plugin_host_folder), None, None, hooks);
     let client_id = ClientId::new(1);
 
     let received_screen_instructions = teardown.screen_log(screen_receiver);
@@ -1276,8 +1232,9 @@ pub fn the_agent_exit_hook_opens_again_after_the_first_one_is_closed() {
     // shape agent produces continuously - it must not change the answer.
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
+    let hooks = agent_exit_hooks(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        owned_default(Some(plugin_host_folder), None);
+        owned_with_hooks(Some(plugin_host_folder), None, None, hooks);
     let client_id = ClientId::new(1);
 
     let received_screen_instructions = teardown.screen_log(screen_receiver);
@@ -1308,7 +1265,11 @@ pub fn the_agent_exit_hook_opens_again_after_the_first_one_is_closed() {
         pipe_id: "cache-warmer".to_owned(),
         name: "ping".to_owned(),
         payload: None,
-        plugin: Some("yinz:agent-exit".to_owned()),
+        // The same location and configuration as the hook, so this finds its instance.
+        plugin: Some(format!(
+            "file:{}",
+            temp_folder.path().join("exit.scm").display()
+        )),
         args: None,
         configuration: Some(agent_exit_payload()),
         floating: Some(false),
@@ -1348,79 +1309,6 @@ pub fn the_agent_exit_hook_opens_again_after_the_first_one_is_closed() {
 
 #[test]
 #[serial(plugin_tests)]
-pub fn the_agent_exit_hook_restarts_the_pane_on_enter() {
-    // Enter restarts the pane the hook stands in for. It reaches the pane through
-    // `RerunCommandPane`, which finds it among the suppressed panes - the hook does not need to
-    // know the command, because the pane replays the one it already holds.
-    let temp_folder = tempdir().unwrap();
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let (plugin_thread_sender, screen_receiver, teardown) =
-        owned_default(Some(plugin_host_folder), None);
-    let client_id = ClientId::new(1);
-    let size = Size { cols: 80, rows: 10 };
-
-    let received_screen_instructions = teardown.screen_log(screen_receiver);
-
-    let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
-        should_float: Some(false),
-        should_be_open_in_place: false,
-        close_replaced_pane: false,
-        pane_title: Some("agent_exit_hook".to_owned()),
-        run_plugin_or_alias: agent_exit_hook(agent_exit_payload()),
-        tab_id: Some(TabId::new(1)),
-        pane_id_to_replace: None,
-        client_id,
-        size,
-        cwd: None,
-        focused_plugin_id: None,
-        skip_cache: false,
-        should_focus_plugin: None,
-        floating_pane_coordinates: None,
-        completion_tx: None,
-        overlay_placement: None,
-    })));
-    observed!(
-        teardown,
-        received_screen_instructions.wait("exit hook ready for Enter", |log| (!rendered_output(
-            log
-        )
-        .is_empty())
-        .then_some(()))
-    );
-    let checkpoint = received_screen_instructions.lock().len();
-    let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
-        None,
-        Some(client_id),
-        Event::Key(KeyWithModifier::new(BareKey::Enter)),
-    )]));
-    observed!(
-        teardown,
-        received_screen_instructions.seen_since(checkpoint, "RerunCommandPane", 1, |e| matches!(
-            e,
-            ScreenInstruction::RerunCommandPane(..)
-        ))
-    );
-    teardown.finish();
-
-    let rerun = received_screen_instructions
-        .lock()
-        .iter()
-        .any(|instruction| {
-            matches!(
-                instruction,
-                ScreenInstruction::RerunCommandPane(TERMINAL_7, _)
-            )
-        });
-    assert!(
-        rerun,
-        "expected Enter to rerun pane 7, got: {:?}",
-        received_screen_instructions.lock()
-    );
-}
-
-#[test]
-#[serial(plugin_tests)]
 pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
     // Escape closes the pane the hook stands in for, and only then itself: closing the suppressed
     // pane first is what stops it being restored when this one goes.
@@ -1428,11 +1316,18 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, pty_receiver, screen_receiver, teardown) =
         owned_pty(Some(plugin_host_folder), None, None);
+    let cache_path = temp_folder.path().join("permissions_test.kdl");
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
 
     let received_pty_instructions = teardown.pty_log(pty_receiver);
-    let received_screen_instructions = teardown.screen_log(screen_receiver);
+    let received_screen_instructions = teardown.grant(
+        screen_receiver,
+        cache_path,
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
+    );
+    let hook = agent_exit_hook(temp_folder.path()).with_configuration(agent_exit_payload());
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -1440,7 +1335,7 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
         should_be_open_in_place: false,
         close_replaced_pane: false,
         pane_title: Some("agent_exit_hook".to_owned()),
-        run_plugin_or_alias: agent_exit_hook(agent_exit_payload()),
+        run_plugin_or_alias: RunPluginOrAlias::RunPlugin(hook),
         tab_id: Some(TabId::new(1)),
         pane_id_to_replace: None,
         client_id,
@@ -1455,9 +1350,8 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
     })));
     observed!(
         teardown,
-        received_screen_instructions.wait("exit hook ready for Escape", |instructions| {
-            (!rendered_output(instructions).is_empty()).then_some(())
-        })
+        // Drawn only once the hook may close the pane.
+        received_screen_instructions.render("exit hook ready")
     );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,

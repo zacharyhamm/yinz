@@ -337,10 +337,9 @@ load_plugins {
 //               arrives as configuration: agent_pane_id, agent_cwd,
 //               agent_exit_code, agent_command.
 //
-// The default is a Scheme plugin shipped with yinz. Your own is a plugin you
-// write into your plugin folder - `yinz-steel-builtins/assets/plugins/agent-exit.scm`
-// is the reference implementation to read - and then bind here by name. See
-// docs/PLUGINS.md.
+// The default is a Rust plugin shipped with yinz. `yinz-builtins/src/agent_exit.rs`
+// is the reference implementation to read. Your own can still be a Scheme plugin:
+// write it into your plugin folder and bind it here by name. See docs/PLUGINS.md.
 hooks {
     agent_exit "yinz:agent-exit"
     // agent_exit "file:my-agent-exit.scm"   // from your plugin folder

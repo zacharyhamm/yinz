@@ -32,8 +32,8 @@ fn install_replaces_shipped_files_and_preserves_unrelated_files() {
     let data = tempfile::tempdir().unwrap();
     std::fs::create_dir(source.path().join("shared")).unwrap();
     std::fs::write(source.path().join("shared/module.scm"), "first").unwrap();
-    std::fs::write(source.path().join("agent-exit.scm"), "entry").unwrap();
-    std::fs::write(source.path().join("agent-exit.test.scm"), "suite").unwrap();
+    std::fs::write(source.path().join("strider.scm"), "entry").unwrap();
+    std::fs::write(source.path().join("strider.test.scm"), "suite").unwrap();
     install(source.path(), data.path()).unwrap();
     let root = data.path().join("plugins/builtins");
     std::fs::write(root.join("custom.scm"), "unrelated").unwrap();
@@ -52,24 +52,24 @@ fn install_replaces_shipped_files_and_preserves_unrelated_files() {
         std::fs::read_to_string(data.path().join("plugin-data.db")).unwrap(),
         "database"
     );
-    assert!(root.join("agent-exit.test.scm").is_file());
+    assert!(root.join("strider.test.scm").is_file());
     assert_eq!(
-        builtin_path(data.path(), "agent-exit").unwrap(),
-        root.join("agent-exit.scm")
+        builtin_path(data.path(), "strider").unwrap(),
+        root.join("strider.scm")
     );
-    assert!(builtin_path(data.path(), "../agent-exit").is_err());
+    assert!(builtin_path(data.path(), "../strider").is_err());
     assert_eq!(
         builtin_path(data.path(), "custom").unwrap_err().to_string(),
         "unknown builtin plugin 'custom'"
     );
     let empty = tempfile::tempdir().unwrap();
-    let error = builtin_path(empty.path(), "agent-exit")
+    let error = builtin_path(empty.path(), "strider")
         .unwrap_err()
         .to_string();
     assert!(error.contains(
         &empty
             .path()
-            .join("plugins/builtins/agent-exit.scm")
+            .join("plugins/builtins/strider.scm")
             .display()
             .to_string()
     ));
@@ -93,10 +93,10 @@ fn reinstall_replaces_file_symlinks_without_writing_their_targets() {
     let data = tempfile::tempdir().unwrap();
     let outside = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(outside.path(), "unrelated").unwrap();
-    std::fs::write(source.path().join("agent-exit.scm"), "shipped").unwrap();
+    std::fs::write(source.path().join("strider.scm"), "shipped").unwrap();
     let root = data.path().join("plugins/builtins");
     std::fs::create_dir_all(&root).unwrap();
-    let target = root.join("agent-exit.scm");
+    let target = root.join("strider.scm");
     std::os::unix::fs::symlink(outside.path(), &target).unwrap();
     install(source.path(), data.path()).unwrap();
     assert!(!target.is_symlink());

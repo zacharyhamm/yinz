@@ -48,6 +48,11 @@ fn installed_builtin_layout_palette_stale() {
 }
 
 #[test]
+fn installed_builtin_agent_exit_stale() {
+    run_builtin_with_stale_source("agent-exit");
+}
+
+#[test]
 fn installed_builtin_agent_policy_stale() {
     run_builtin_with_stale_source("agent-policy");
 }
