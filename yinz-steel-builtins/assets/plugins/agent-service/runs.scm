@@ -68,6 +68,8 @@
       (set! entries (hash-insert entries id (sort (if latest (cons latest held) held)
             (lambda (left right) (< (hash-ref left "revision") (hash-ref right "revision"))))))) (hash-keys->list prose))
   (list entries tool-ids))
+;; Each snapshot is (run storage-revision stored-through). A run recorded before entries had
+;; rows keeps its timeline in the payload; stored-through is 0 so its next write adds the rows.
 (define (hydrate rows)
   (define runs (as-model "RunsFromRows" rows))
   (define revisions (foldl (lambda (row revisions)
@@ -83,12 +85,13 @@
               (define id (hash-ref run "id"))
               (define revision (hash-ref revisions id))
               (define stored (as-field current id #f))
+              (define entries (as-field (car stored-entries) id #f))
+              (define stored-through (if entries (hash-ref run "revision") 0))
               (and (as-present? stored) (= revision stored)
-                ;; Every hydrated entry is already stored.
                 (begin
                   (when (hash-contains? (cadr stored-entries) id)
                     (as-map-set! "tool-ids" id (hash-ref (cadr stored-entries) id)))
-                  (list (compact (hash-insert run "entries" (as-field (car stored-entries) id (hash-ref run "entries"))) (hash-ref run "revision")) revision)))) runs)))
+                  (list (compact (if entries (hash-insert run "entries" entries) run) stored-through) revision stored-through)))) runs)))
       ;; Each run validates independently; one concurrent write must not drop the others.
       (filter (lambda (snapshot) snapshot) snapshots))))
 (define (remember-run snapshot)
@@ -96,7 +99,7 @@
   (define id (hash-ref run "id"))
   (as-map-set! "run-revisions" id (cadr snapshot))
   (as-map-set! "run-bases" id run)
-  (as-map-set! "persisted" id (hash-ref run "revision"))
+  (as-map-set! "persisted" id (caddr snapshot))
   run)
 (define (stored-run id)
   (as-safe (lambda ()
@@ -220,8 +223,12 @@
   (define id (hash-ref run "id"))
   (define expected (as-map-get "run-revisions" id 0))
   (define released (as-map-get "released-runs" id #f))
+  ;; The base names the owner in the stored row. After an unsaved rename that is not our name.
+  (define base (as-map-get "run-bases" id #f))
+  (define stored-owner (if base
+      (hash "host_id" (hash-ref base "host_id") "yinz_session_name" (hash-ref base "yinz_session_name")) (as-owner)))
   (define mutations (list (if (and released (> expected 0))
-        (as-model "RunOwnedMutation" run (as-owner) expected) (as-model "RunMutation" run expected))))
+        (as-model "RunOwnedMutation" run stored-owner expected) (as-model "RunMutation" run expected))))
   (define previous (as-map-get "persisted" id 0))
   (for-each (lambda (entry)
       (when (> (hash-ref entry "revision") previous)
@@ -369,8 +376,11 @@
   (define added (filter (lambda (entry) (> (hash-ref entry "revision") (hash-ref run "revision"))) (hash-ref repaired "entries")))
   (when (and (hash-ref args "apply") (pair? added))
     (define expected (hash-ref args "expected_rev"))
+    ;; The write clears a timeline kept in the payload, so it must also carry those entries.
+    (define persisted (as-map-get "persisted" id 0))
+    (define unsaved (filter (lambda (entry) (> (hash-ref entry "revision") persisted)) (hash-ref repaired "entries")))
     (yinz-data-apply "shared:yinz" (cons (as-model "RunMutation" repaired expected)
-        (map (lambda (entry) (as-model "EntryMutation" id (hash-ref run "host_id") entry)) added)))
+        (map (lambda (entry) (as-model "EntryMutation" id (hash-ref run "host_id") entry)) unsaved)))
     (as-map-set! "run-revisions" id (+ expected 1))
     (as-map-set! "run-bases" id repaired)
     (as-map-set! "persisted" id (hash-ref repaired "revision"))

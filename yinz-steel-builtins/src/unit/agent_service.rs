@@ -382,6 +382,9 @@ const RUN_STORE_PRELUDE: &str = r#"
     (define stored #f) (define store-rev 0) (define attempts '())
     (define fail-read #f) (define race-retry #f) (define race-read #f) (define metadata-reads 0)
     (define (set-store run rev) (set! stored run) (set! store-rev rev))
+    ;; A run recorded before entries had rows: its timeline is in the payload until a write clears it.
+    (define inline-history #f) (define entry-writes '())
+    (define (set-inline-store run rev) (set-store run rev) (set! inline-history #t))
     (define (faults read race) (set! fail-read read) (set! race-retry race) (set! metadata-reads 0))
     (define (commit-during-read run) (set! race-read run))
     (define (rows columns values) (hash "columns" columns "rows" values "truncated" #f "next_cursor" json-null))
@@ -402,10 +405,11 @@ const RUN_STORE_PRELUDE: &str = r#"
           (rows '("uid" "rev" "payload" "host_id" "yinz_session_name")
             (if (and (equal? fail-read "missing") (= metadata-reads 2)) '()
               (list (list (hash "Text" "claude:handoff") (hash "Int" store-rev)
-                (hash "Text" (yinz-json-string (hash-insert stored "entries" '())))
+                (hash "Text" (yinz-json-string (if inline-history stored (hash-insert stored "entries" '()))))
                 (hash "Text" (hash-ref stored "host_id")) (hash "Text" (hash-ref stored "yinz_session_name")))))))
         (rows '("run_id" "revision" "event_id" "kind" "text" "created_at_ms")
-          (map (lambda (entry) (cons (hash "Text" "claude:handoff") (entry-row entry))) (hash-ref stored "entries")))))
+          (map (lambda (entry) (cons (hash "Text" "claude:handoff") (entry-row entry)))
+            (if inline-history '() (hash-ref stored "entries"))))))
     (define (yinz-data-fetch-all namespace request) (yinz-data-fetch namespace request))
     (define (matches-owner predicate)
       (cond ((hash-contains? predicate "And")
@@ -430,13 +434,16 @@ const RUN_STORE_PRELUDE: &str = r#"
                 "kind" "result" "text" "racing source" "created_at_ms" 20))))))
       (unless (= expected store-rev) (error "conflict"))
       (define payload (cadr (car (filter (lambda (pair) (equal? (car pair) "payload")) (hash-ref put "values")))))
-      (define entries (hash-ref stored "entries"))
+      (define before (if inline-history '() (hash-ref stored "entries")))
+      (define entries before)
       (for-each (lambda (mutation)
           (define values (hash-ref (hash-ref mutation "Put") "values"))
           (define decoded (yinz-agent-model "agents" "EntriesFromRows"
               (list (rows (map car values) (list (map cadr values))))))
           (set! entries (append entries (hash-ref decoded "claude:handoff")))) (cdr mutations))
       (set! stored (hash-insert (yinz-json-parse (hash-ref payload "Text")) "entries" entries))
+      (set! inline-history #f)
+      (set! entry-writes (append entry-writes (list (map (lambda (entry) (hash-ref entry "revision")) (list-tail entries (length before))))))
       (set! store-rev (+ store-rev 1)) #t)
 "#;
 
@@ -710,6 +717,217 @@ fn obsolete_releases_persist_pending_entries_without_overwriting_the_destination
         assert_eq!(committed["bases"], json!({}));
         runtime.invoke("persist-now", vec![]).unwrap();
         assert_eq!(runtime.invoke("snapshot", vec![]).unwrap(), committed);
+    }
+}
+
+/// A run service over the mock store, for tests that drive the registered run handlers.
+fn run_service() -> yinz_steel::Runtime {
+    plugin_with_source(
+        "agent-service",
+        r#"
+        (require "./agent-service/state.scm" "./agent-service/messages.scm" "./agent-service/runs.scm")
+        (define (own host session) (as-set! "host" host) (as-set! "session" session))
+        (define (restore) (as-call "restore-runs"))
+        (define (rename session) (as-set-session! session))
+        (define (append-local pane text)
+          (define run (append-entry (as-map-get "runs" pane #f) "result" text #f json-null 20))
+          (as-map-set! "runs" pane run) (as-map-set! "dirty-runs" "claude:handoff" run))
+        (define (adopt pane)
+          (as-set! "panes" (list (hash "pane_id" pane "agent" (hash "run_id" "claude:handoff" "kind" "claude" "state" "Busy" "source" "Reported"))))
+          (as-call "adopt-arrived-runs"))
+        (define (relocate pane host) (as-map-set! "hosts" pane host) (as-call "relocate-run" pane))
+        (define (release pane) (as-call "finish-run" pane "Released" 30))
+        (define (persist-now) (as-call "persist"))
+        (define (repair args) (as-call "repair-history" args))
+        (define (load-now) (as-call "load-run" "claude:handoff"))
+        (define (snapshot) (hash "stored" stored "rev" store-rev "attempts" attempts "entry-writes" entry-writes
+          "runs" (as-get "runs") "dirty" (as-get "dirty-runs") "released" (as-get "released-runs")
+          "adoptions" (as-get "adoptions")))
+        "#,
+        json!({}),
+        BTreeMap::new(),
+        RUN_STORE_PRELUDE,
+    )
+    .0
+}
+
+fn result_entry(revision: usize, text: &str) -> serde_json::Value {
+    json!({"revision":revision, "kind":"result", "text":text, "event_id":null, "created_at_ms":20})
+}
+
+fn handoff_run(host: &str, session: &str, entries: &[serde_json::Value]) -> serde_json::Value {
+    json!({
+        "id":"claude:handoff", "pane_id":7, "kind":"claude", "session_id":"handoff",
+        "host_id":host, "yinz_session_name":session, "started_at_ms":1,
+        "ended_at_ms":null, "outcome":"active", "revision":entries.len(), "summarized_revision":0,
+        "cwd":null, "host":null, "summary":null, "entries":entries,
+    })
+}
+
+#[test]
+fn first_write_of_an_inline_history_stores_every_entry() {
+    let inline = [result_entry(1, "first"), result_entry(2, "second")];
+    for write in ["relocate", "append", "repair"] {
+        let mut runtime = run_service();
+        runtime
+            .invoke("own", vec![json!("host"), json!("session")])
+            .unwrap();
+        runtime
+            .invoke(
+                "set-inline-store",
+                vec![handoff_run("host", "session", &inline), json!(10)],
+            )
+            .unwrap();
+        // Repair also accepts a run that no pane holds.
+        if write != "repair" {
+            runtime.invoke("restore", vec![]).unwrap();
+        }
+        let expected_writes = match write {
+            "relocate" => {
+                runtime
+                    .invoke("relocate", vec![json!(7), json!("build-box")])
+                    .unwrap();
+                runtime.invoke("persist-now", vec![]).unwrap();
+                json!([[1, 2]])
+            },
+            "append" => {
+                for text in ["third", "fourth"] {
+                    runtime
+                        .invoke("append-local", vec![json!(7), json!(text)])
+                        .unwrap();
+                    runtime.invoke("persist-now", vec![]).unwrap();
+                }
+                json!([[1, 2, 3], [4]])
+            },
+            _ => {
+                let repaired = runtime
+                    .invoke(
+                        "repair",
+                        vec![json!({
+                            "run_id":"claude:handoff", "expected_rev":10, "expected_revision":2, "apply":true,
+                            "messages":[{"source_id":"claude:handoff:worker:source", "worker_id":"worker",
+                                "turn_id":"turn", "created_at_ms":5, "text":"recovered", "incomplete":false}],
+                        })],
+                    )
+                    .unwrap();
+                assert_eq!(repaired["added"], 1);
+                json!([[1, 2, 3]])
+            },
+        };
+        let saved = runtime.invoke("snapshot", vec![]).unwrap();
+        assert_eq!(saved["entry-writes"], expected_writes, "write: {write}");
+        assert_eq!(saved["dirty"], json!({}));
+        let stored = saved["stored"]["entries"].as_array().unwrap();
+        assert_eq!(stored[..2], inline);
+
+        // A fresh service reads the same history back from the entry rows.
+        runtime.invoke("as-reset!", vec![]).unwrap();
+        runtime
+            .invoke("own", vec![json!("host"), json!("session")])
+            .unwrap();
+        let reloaded = runtime.invoke("load-now", vec![]).unwrap();
+        // The mock's entry rows leave out attribution columns.
+        let history = |run: &serde_json::Value| {
+            run["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| (entry["revision"].clone(), entry["text"].clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(history(&reloaded), history(&saved["stored"]));
+    }
+}
+
+#[test]
+fn release_after_a_failed_rename_closes_the_row_under_the_new_name() {
+    for stored_host in ["host", ""] {
+        let mut runtime = run_service();
+        runtime
+            .invoke("own", vec![json!("host"), json!("old-name")])
+            .unwrap();
+        let entries = [result_entry(1, "original")];
+        runtime
+            .invoke(
+                "set-store",
+                vec![handoff_run(stored_host, "old-name", &entries), json!(10)],
+            )
+            .unwrap();
+        runtime.invoke("restore", vec![]).unwrap();
+        runtime.invoke("rename", vec![json!("new-name")]).unwrap();
+        runtime.invoke("write-failures", vec![json!(true)]).unwrap();
+        runtime.invoke("persist-now", vec![]).unwrap();
+        runtime
+            .invoke("write-failures", vec![json!(false)])
+            .unwrap();
+        let unsaved = runtime.invoke("snapshot", vec![]).unwrap();
+        assert_eq!(unsaved["stored"]["yinz_session_name"], "old-name");
+
+        runtime.invoke("release", vec![json!(7)]).unwrap();
+        runtime.invoke("persist-now", vec![]).unwrap();
+        let closed = runtime.invoke("snapshot", vec![]).unwrap();
+        assert_eq!(closed["stored"]["host_id"], "host");
+        assert_eq!(closed["stored"]["yinz_session_name"], "new-name");
+        assert_eq!(closed["stored"]["outcome"], "closed");
+        assert_eq!(closed["stored"]["ended_at_ms"], 30);
+        assert_eq!(closed["stored"]["entries"], json!(entries));
+        assert_eq!(closed["rev"], 11, "stored host: {stored_host:?}");
+        assert_eq!(closed["dirty"], json!({}));
+        assert_eq!(closed["released"], json!({}));
+    }
+}
+
+#[test]
+fn unsaved_adoption_never_closes_a_run_whose_pane_returned_to_its_source() {
+    for local_entry in [false, true] {
+        let mut runtime = run_service();
+        runtime
+            .invoke("own", vec![json!("host"), json!("destination")])
+            .unwrap();
+        let original = result_entry(1, "original");
+        runtime
+            .invoke(
+                "set-store",
+                vec![
+                    handoff_run("host", "source", std::slice::from_ref(&original)),
+                    json!(10),
+                ],
+            )
+            .unwrap();
+        runtime.invoke("adopt", vec![json!(8)]).unwrap();
+        if local_entry {
+            runtime
+                .invoke("append-local", vec![json!(8), json!("destination")])
+                .unwrap();
+        }
+        runtime.invoke("write-failures", vec![json!(true)]).unwrap();
+        runtime.invoke("persist-now", vec![]).unwrap();
+        runtime
+            .invoke("write-failures", vec![json!(false)])
+            .unwrap();
+        runtime.invoke("release", vec![json!(8)]).unwrap();
+
+        // The source has its pane back and commits the live run before the stale close.
+        let mut entries = vec![original, result_entry(2, "source")];
+        let live = handoff_run("host", "source", &entries);
+        runtime.invoke("set-store", vec![live, json!(11)]).unwrap();
+        runtime.invoke("persist-now", vec![]).unwrap();
+
+        if local_entry {
+            entries.push(result_entry(3, "destination"));
+        }
+        let settled = runtime.invoke("snapshot", vec![]).unwrap();
+        let stored = &settled["stored"];
+        assert_eq!(stored["entries"], json!(entries));
+        assert_eq!(stored["revision"], entries.len());
+        assert_eq!(stored["host_id"], "host");
+        assert_eq!(stored["yinz_session_name"], "source");
+        assert_eq!(stored["pane_id"], 7);
+        assert_eq!(stored["outcome"], "active");
+        assert_eq!(stored["ended_at_ms"], json!(null));
+        for pending in ["runs", "dirty", "released", "adoptions"] {
+            assert_eq!(settled[pending], json!({}), "{pending}");
+        }
     }
 }
 
