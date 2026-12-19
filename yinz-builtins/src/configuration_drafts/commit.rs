@@ -73,8 +73,12 @@ impl Draft {
     /// showed, so values that only the session holds are kept.
     pub fn commit(&self, destination: Destination) -> Result<Pending> {
         let mut edit = self.smallest_edit(&destination)?;
-        if edit.is_none() && destination == Destination::Permanent && self.setting().is_none() {
-            edit = self.against_saved()?.smallest_edit(&destination)?;
+        if edit.is_none()
+            && destination == Destination::Permanent
+            && self.setting().is_none()
+            && self.first.as_deref().unwrap_or(self).changes()?.is_empty()
+        {
+            edit = self.shown_against_saved()?.smallest_edit(&destination)?;
         }
         let edit = edit.unwrap_or_else(|| Edit {
             revision: self.snapshot.revision.clone(),
@@ -338,7 +342,7 @@ fn reorders(values: &Values<'_>) -> bool {
     sorted(&old) == sorted(&new) || kept(&old) != kept(&new)
 }
 
-fn same(path: &[String], left: &[&Node], right: &[&Node]) -> bool {
+pub(super) fn same(path: &[String], left: &[&Node], right: &[&Node]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -378,6 +382,15 @@ fn part_identity(parent: &[String], part: &str) -> Identity {
         return Identity::Chord(chord);
     }
     Identity::Key(part.to_owned())
+}
+
+/// Whether `path` names the entry at `outer` or one inside it.
+pub(super) fn within(path: &[String], outer: &[String]) -> bool {
+    outer.len() <= path.len()
+        && (0..outer.len()).all(|index| {
+            part_identity(&path[..index], &path[index])
+                == part_identity(&outer[..index], &outer[index])
+        })
 }
 
 /// Every entry at this path in a projected section.

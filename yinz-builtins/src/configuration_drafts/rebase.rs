@@ -51,7 +51,8 @@ impl Frozen {
 
 impl Draft {
     /// Apply this draft's own changes to a fresh inspection. Entries that other clients added
-    /// stay in place, unless the draft itself changed the order of their section.
+    /// stay in place, unless the draft itself changed the order of their section. Finish the
+    /// draft first: another rebase starts again from the edits made before the first one.
     pub fn rebase(&self, fresh: Rc<ConfigurationSnapshot>) -> Result<Self> {
         if self.setting().is_some() {
             return Ok(Self {
@@ -60,33 +61,31 @@ impl Draft {
                 ..self.clone()
             });
         }
-        let mut draft = self.replayed(fresh, &self.client)?;
-        for &id in &self.resets {
+        // An earlier reload can hide an edit that its client already had.
+        let first = self.first.clone();
+        let first = first.unwrap_or_else(|| Rc::new(self.clone()));
+        let mut draft = first.replayed(fresh, &self.client)?;
+        for &id in &first.resets {
             let target = draft
                 .opening
-                .find(&self.reset_path(id)?)
+                .find(&first.reset_path(id)?)
                 .context("The entry to reset no longer exists")?
                 .id;
             draft.reset(target, true)?;
         }
-        let first = self.first.clone();
-        draft.first = Some(first.unwrap_or_else(|| Rc::new(self.clone())));
+        draft.first = Some(first);
         Ok(draft)
     }
 
-    /// This draft as a change to the saved configuration, for a draft that changes nothing for
-    /// its client. If the user edited nothing, the change is everything the editor showed.
-    pub(super) fn against_saved(&self) -> Result<Self> {
+    /// For a draft without edits: everything the editor showed, as a change to the saved
+    /// configuration.
+    pub(super) fn shown_against_saved(&self) -> Result<Self> {
         let first = self.first.as_deref().unwrap_or(self);
-        let source = if first.changes()?.is_empty() {
-            let saved = Self::open(first.snapshot.clone(), SAVED, &self.name)?;
-            Self {
-                live: first.live.clone(),
-                unset: first.original.is_none() && saved.original.is_some(),
-                ..saved
-            }
-        } else {
-            first.clone()
+        let saved = Self::open(first.snapshot.clone(), SAVED, &self.name)?;
+        let source = Self {
+            live: first.live.clone(),
+            unset: first.original.is_none() && saved.original.is_some(),
+            ..saved
         };
         if self.first.is_none() {
             return Ok(source);
@@ -118,7 +117,7 @@ impl Draft {
     }
 
     /// This draft's changes by entry, without regard to the other layers.
-    fn changes(&self) -> Result<Vec<Patch>> {
+    pub(super) fn changes(&self) -> Result<Vec<Patch>> {
         let path = vec![self.name.clone()];
         if self.unset {
             return Ok(vec![Patch {
@@ -133,6 +132,7 @@ impl Draft {
             permanent: true,
             scalar: false,
             wide: true,
+            reapplied: false,
             opening: &self.opening,
             live: &self.live,
             documents: vec![Some(before.clone())],

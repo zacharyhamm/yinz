@@ -732,7 +732,8 @@ replace a value that the editor did not show, a confirmation names the entry, th
 saved configuration, and its current value.
 If the configuration changed after you opened the editor, the change is refused and the draft
 stays open. **Reload configuration (keep draft)** reapplies the draft to the current
-configuration and keeps entries that others added.
+configuration and keeps entries that others added. Every edit in a section draft still reaches
+the chosen destination, even if your client already has the value from someone else.
 
 SDK forms accept optional `actions`. Each action has `"id"`, `"label"`, and a `"run"` procedure taking `(values context)`.
 The callback receives current field values keyed by field ID, like `"onSubmit"`.

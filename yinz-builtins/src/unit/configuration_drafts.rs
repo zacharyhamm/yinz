@@ -1691,6 +1691,7 @@ fn reloaded_field_edits_list_exactly_the_layers_they_replace() {
                     let case = (second, saved, new_first, new_second, new_saved, permanent);
                     if !written {
                         assert_eq!(new_first, after, "{case:?}");
+                        assert_eq!(new_second, after, "{case:?}");
                         assert!(!permanent || new_saved == after, "{case:?}");
                     }
                     let layers = [
@@ -1716,6 +1717,149 @@ fn reloaded_field_edits_list_exactly_the_layers_they_replace() {
         }
     }
     assert!(lists > 0);
+}
+
+/// Edit two entries, then try each combination of the opened, the drafted and a newer value for
+/// both in every layer after a reload.
+#[test]
+fn reloaded_edits_reach_every_written_layer_that_lacks_them() {
+    type Section = fn(&str, &str) -> Node;
+    let sections: [Section; 3] = [
+        |a, b| section("plugins", vec![location("a", a), location("b", b)]),
+        |a, b| tabs(&[("a", a), ("b", b)]),
+        |a, b| keymap(vec![binding(&["Ctrl a"], &[a]), binding(&["Ctrl b"], &[b])]),
+    ];
+    let values = ["Quit", "NoOp", "Detach"];
+    let [old, mine, theirs] = values;
+    let pairs: Vec<_> = values
+        .iter()
+        .flat_map(|a| values.map(|b| (*a, b)))
+        .collect();
+    for build in sections {
+        let mut draft = {
+            let node = build(old, old);
+            open_draft(
+                &layers(node.clone(), node.clone(), node),
+                &build(old, old).name,
+            )
+        };
+        for index in [0, 1] {
+            if draft.name() == "keybinds" {
+                rename(&mut draft, &[0, index, 0], mine);
+            } else {
+                let id = at(&draft, &[index]);
+                draft
+                    .set_property(id, "location", Scalar::Text, mine)
+                    .unwrap();
+            }
+        }
+        // In the second case, an earlier reload found both edits in every layer.
+        let held = Rc::new(refreshed(build(mine, mine)));
+        let reloaded = draft.rebase(held).unwrap();
+        for destination in BOTH {
+            let commit = committed(&reloaded, destination);
+            assert!(commit.into_edit().patches.is_empty());
+        }
+        for draft in [draft, reloaded] {
+            for (&first, &second) in pairs.iter().flat_map(|a| pairs.iter().map(move |b| (a, b))) {
+                for &saved in &pairs {
+                    let mut fresh = layers(
+                        build(first.0, first.1),
+                        build(second.0, second.1),
+                        build(saved.0, saved.1),
+                    );
+                    fresh.revision = "fresh".into();
+                    let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
+                    for destination in BOTH {
+                        let permanent = destination == Destination::Permanent;
+                        let case = (draft.name(), first, second, saved, permanent);
+                        let commit = committed(&rebased, destination);
+                        let after = written(&fresh, &commit.clone().into_edit());
+                        let drafted = [build(mine, mine)];
+                        assert_eq!(after.clients["1"], drafted, "{case:?}");
+                        assert_eq!(after.clients["2"], drafted, "{case:?}");
+                        let kept = [build(saved.0, saved.1)];
+                        let expected = if permanent { &drafted } else { &kept };
+                        assert_eq!(&after.saved, expected, "{case:?}");
+                        // Only the newer value is new to the user.
+                        let mut newer = vec![first.0, first.1, second.0, second.1];
+                        if permanent {
+                            newer.extend([saved.0, saved.1]);
+                        }
+                        newer.retain(|value| *value == theirs);
+                        assert_eq!(commit.replaces().len(), newer.len(), "{case:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reloaded_additions_and_removals_reach_the_layers_that_lack_them() {
+    let plugins = |names: &[&str]| {
+        let entries = names.iter().map(|name| location(name, "1"));
+        section("plugins", entries.collect())
+    };
+    let opened = plugins(&["a", "b"]);
+    let state = layers(opened.clone(), opened.clone(), opened.clone());
+    let mut draft = open_draft(&state, "plugins");
+    rename(&mut draft, &[0], "c");
+    let reload = |draft: &Draft, first: Node| {
+        let mut fresh = layers(first, opened.clone(), opened.clone());
+        fresh.revision = "fresh".into();
+        draft.rebase(Rc::new(fresh)).unwrap()
+    };
+    for destination in BOTH {
+        let rebased = reload(&draft, plugins(&["c", "b"]));
+        let commit = committed(&rebased, destination);
+        assert_eq!(
+            commit.clone().into_edit().patches,
+            [
+                Patch {
+                    node: None,
+                    ..patch(&["plugins", "a"], leaf("a"))
+                },
+                patch(&["plugins", "c"], location("c", "1")),
+            ]
+        );
+    }
+
+    // The client has no such section any more. The other entries stay.
+    let mut draft = open_draft(&state, "plugins");
+    draft.remove(at(&draft, &[0])).unwrap();
+    let mut fresh = state.clone();
+    fresh.clients.insert("1".into(), vec![]);
+    let rebased = draft.rebase(Rc::new(fresh)).unwrap();
+    for destination in BOTH {
+        let edit = committed(&rebased, destination).into_edit();
+        assert_eq!(edit.patches.len(), 1);
+        assert_eq!(edit.patches[0].path, ["plugins", "a"]);
+        assert_eq!(edit.patches[0].node, None);
+    }
+
+    // A nested value has nowhere to go if a client lost the entry around it.
+    let nested = |value: Option<&str>| {
+        let mut entry = location("a", "1");
+        entry
+            .children
+            .extend(value.map(|value| node("size", vec![json!(value)], vec![])));
+        section("plugins", vec![entry, location("b", "1")])
+    };
+    let state = refreshed(nested(Some("big")));
+    let mut draft = open_draft(&state, "plugins");
+    draft.remove(at(&draft, &[0, 0])).unwrap();
+    let mut fresh = state.clone();
+    fresh.clients.insert("1".into(), vec![nested(None)]);
+    let rebased = draft.rebase(Rc::new(fresh.clone())).unwrap();
+    let edit = committed(&rebased, Destination::Permanent).into_edit();
+    assert_eq!(edit.patches[0].path, ["plugins", "a", "size"]);
+    fresh.clients.insert("1".into(), vec![plugins(&["b"])]);
+    let rebased = draft.rebase(Rc::new(fresh)).unwrap();
+    for destination in BOTH {
+        let error = rebased.commit(destination).unwrap_err().to_string();
+        assert!(error.contains("no longer has"), "{error}");
+    }
 }
 
 #[test]

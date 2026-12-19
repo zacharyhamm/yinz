@@ -1233,6 +1233,49 @@ fn a_reload_names_the_values_that_unedited_fields_replace() {
 }
 
 #[test]
+fn a_reload_still_writes_edits_that_another_client_already_applied() {
+    let plugins = |a: &str, b: &str| section("plugins", vec![location("a", a), location("b", b)]);
+    // What the clients hold when the draft is submitted.
+    let partly = [plugins("mine", "one"), plugins("mine", "one")];
+    let own_client = [plugins("mine", "mine"), plugins("one", "one")];
+    for (clients, destination) in [
+        (&partly, SESSION),
+        (&partly, PERMANENT),
+        (&own_client, SESSION),
+        (&own_client, PERMANENT),
+    ] {
+        let opened = plugins("one", "one");
+        let mut editor = Editor::open(snapshot(opened.clone()), "plugins");
+        for entry in ["entry:0", "entry:1"] {
+            let list = editor.view.clone();
+            editor.choose_all(&[entry, "edit"]);
+            editor.submit(json!({"prop:location": "mine"}));
+            editor.back(&list);
+        }
+        editor.choose("save");
+        let [first, second] = clients.clone();
+        editor.state = layers(first, second, opened.clone());
+        editor.state.revision = "fresh".into();
+        let values = json!({"destination": destination});
+        editor.try_submit(values.clone()).unwrap_err();
+        editor.act("reload", values.clone());
+        editor.approve();
+        editor.submit(values);
+        let edit = editor.written().clone();
+        assert_eq!(edit.revision, "fresh");
+        let drafted = [plugins("mine", "mine")];
+        assert_eq!(editor.state.clients["1"], drafted);
+        assert_eq!(editor.state.clients["2"], drafted);
+        let saved = if destination == PERMANENT {
+            drafted
+        } else {
+            [opened]
+        };
+        assert_eq!(editor.state.saved, saved);
+    }
+}
+
+#[test]
 fn hooks_can_be_disabled() {
     let hook = node(
         "after_new_pane",

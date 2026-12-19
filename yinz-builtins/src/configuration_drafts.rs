@@ -9,7 +9,7 @@ use std::{
 mod commit;
 mod rebase;
 
-use commit::entries_at;
+use commit::{entries_at, holds_bindings, same, within};
 pub use commit::{Commit, Layer, Pending, Preview, Replacement};
 use rebase::Frozen;
 use serde_json::Value;
@@ -197,7 +197,8 @@ pub struct Draft {
     resets: BTreeSet<NodeId>,
     unset: bool,
     frozen: Option<Frozen>,
-    /// This draft before its first rebase. It tells the user's edits from newer values.
+    /// This draft before its first rebase. It holds all of the user's edits, and tells them from
+    /// newer values.
     first: Option<Rc<Self>>,
 }
 
@@ -867,7 +868,16 @@ impl Draft {
         };
         let path = vec![self.name.clone()];
         let scalar_set = self.setting().is_some() && self.explicit.contains(&self.live.id);
-        if !self.unset && self.resets.is_empty() && !scalar_set && current == self.original {
+        let drafted = match &self.first {
+            Some(first) => first.changes()?,
+            None => vec![],
+        };
+        if !self.unset
+            && self.resets.is_empty()
+            && !scalar_set
+            && drafted.is_empty()
+            && current == self.original
+        {
             return Ok(None);
         }
 
@@ -902,6 +912,7 @@ impl Draft {
             permanent,
             scalar: self.setting().is_some(),
             wide,
+            reapplied: false,
             opening: &self.opening,
             live: &self.live,
             documents,
@@ -919,6 +930,9 @@ impl Draft {
             diff.emit(&path, before.as_ref(), after.as_ref(), true)?;
         } else {
             diff.compare(&path, before.as_ref(), after.as_ref())?;
+        }
+        if let Some(first) = &self.first {
+            diff.reapply(&drafted, &diff_node(&first.opening.node()), after.as_ref())?;
         }
         if wide {
             diff.widen(before.as_ref(), after.as_ref())?;
@@ -1105,6 +1119,8 @@ struct Diff<'a> {
     scalar: bool,
     /// Skip the checks that a patch carries only drafted values into the other layers.
     wide: bool,
+    /// Accept layers that already hold the value to write.
+    reapplied: bool,
     opening: &'a DraftNode,
     live: &'a DraftNode,
     documents: Vec<Option<Node>>,
@@ -1230,35 +1246,88 @@ impl Diff<'_> {
             {
                 continue;
             }
-            let entered = next.or(previous).context("Missing binding")?;
-            let mut canonical = entered.clone();
-            normalize_arguments(&mut canonical.arguments)?;
-            let wire = self.binding_path(path, &chord, &key(&canonical))?;
-            let wire_path = [path, &[wire]].concat();
-            let replacement = next
-                .map(|node| {
-                    let mut node = node.clone();
-                    let (_, args) = chord_path(&wire_path[2])?.context("Invalid binding target")?;
-                    if !wire_path[2].starts_with(&format!("{}:", node.name)) {
-                        bail!("Binding kind differs between configuration layers");
-                    }
-                    node.arguments = args;
-                    Ok(node)
-                })
-                .transpose()?;
-            let explicit = self.whole.contains(&[path, &[key(&canonical)]].concat());
-            if !explicit
-                && !self.wide
-                && let (Some(next), Some(replacement)) = (next, &replacement)
-            {
-                self.check_moved_binding(path, next, replacement)?;
+            self.emit_binding(path, &chord, previous, next)?;
+        }
+        Ok(())
+    }
+
+    /// Write one chord of the key mode at `path`, as the layers spell it.
+    fn emit_binding(
+        &mut self,
+        path: &[String],
+        chord: &KeyWithModifier,
+        previous: Option<&Node>,
+        next: Option<&Node>,
+    ) -> Result<()> {
+        let entered = next.or(previous).context("Missing binding")?;
+        let mut canonical = entered.clone();
+        normalize_arguments(&mut canonical.arguments)?;
+        let wire = self.binding_path(path, chord, &key(&canonical))?;
+        let wire_path = [path, &[wire]].concat();
+        let replacement = next
+            .map(|node| {
+                let mut node = node.clone();
+                let (_, args) = chord_path(&wire_path[2])?.context("Invalid binding target")?;
+                if !wire_path[2].starts_with(&format!("{}:", node.name)) {
+                    bail!("Binding kind differs between configuration layers");
+                }
+                node.arguments = args;
+                Ok(node)
+            })
+            .transpose()?;
+        let explicit = self.whole.contains(&[path, &[key(&canonical)]].concat());
+        if !explicit
+            && !self.wide
+            && let (Some(next), Some(replacement)) = (next, &replacement)
+        {
+            self.check_moved_binding(path, next, replacement)?;
+        }
+        self.emit(
+            &wire_path,
+            previous,
+            replacement.as_ref(),
+            explicit || next.is_none() || previous.is_none(),
+        )
+    }
+
+    /// Add the edits from before a reload that the selected client already holds but another
+    /// written layer does not. `opened` is the section before the user's edits.
+    fn reapply(&mut self, edits: &[Patch], opened: &Node, after: Option<&Node>) -> Result<()> {
+        self.reapplied = true;
+        let written = usize::from(!self.permanent);
+        for Patch { path, .. } in edits {
+            if self.patches.iter().any(|patch| within(path, &patch.path)) {
+                continue;
             }
-            self.emit(
-                &wire_path,
-                previous,
-                replacement.as_ref(),
-                explicit || next.is_none() || previous.is_none(),
-            )?;
+            let next = entries_at(after, path);
+            let mut layers = self.documents[written..].iter();
+            if layers.all(|root| same(path, &entries_at(root.as_ref(), path), &next)) {
+                continue;
+            }
+            self.patches.retain(|patch| !within(&patch.path, path));
+            let previous = entries_at(Some(opened), path).first().copied();
+            let next = next.first().copied();
+            let (parent, part) = match &path[..] {
+                [parent @ .., part] => (parent, part),
+                [] => bail!("An edit must name a configuration entry"),
+            };
+            if holds_bindings(parent) {
+                let (_, args) = chord_path(part)?.context("Invalid binding path")?;
+                let chord = parse_chord(args.first().context("Invalid binding path")?)?;
+                self.emit_binding(parent, &chord, previous, next)?;
+                continue;
+            }
+            // The host would create the missing parent without its values.
+            if next.is_none()
+                && parent.len() > 1
+                && self.documents[written..]
+                    .iter()
+                    .any(|root| entries_at(root.as_ref(), parent).is_empty())
+            {
+                bail!("Cannot remove {path:?} everywhere, because a client or the saved configuration no longer has {parent:?}");
+            }
+            let whole = self.whole.contains(path) || previous.is_none() || next.is_none();
+            self.emit(path, previous, next, whole)?;
         }
         Ok(())
     }
@@ -1403,7 +1472,11 @@ impl Diff<'_> {
         let whole_binding = whole
             && matches!(path, [root, mode, _] if root == "keybinds" && concrete_mode(mode))
             && after.is_some_and(|node| is_chord_node(&node.name));
+        let value = Vec::from_iter(after);
         for root in self.documents.iter().filter(|_| !self.wide) {
+            if self.reapplied && same(path, &entries_at(root.as_ref(), path), &value) {
+                continue;
+            }
             let observed = lookup(
                 root.as_ref(),
                 path,
@@ -1480,6 +1553,10 @@ impl Diff<'_> {
                     .any(|root| entries_at(root.as_ref(), &path[..path.len() - 1]).is_empty())
             {
                 path.pop();
+            }
+            // The selected client already lacks everything here. Remove only the drafted entry.
+            if patch.node.is_none() && entries_at(after, &path).is_empty() {
+                path.clone_from(&patch.path);
             }
             scopes.push((path, patch));
         }

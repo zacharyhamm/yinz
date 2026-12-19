@@ -825,6 +825,70 @@ fn configuration_reload_keeps_tabs_that_were_added_meanwhile() {
 }
 
 #[test]
+fn configuration_reload_writes_edits_that_the_session_already_has() {
+    let config = r#"
+plugins {
+    aaa location="yinz:strider" cwd="/one"
+    bbb location="yinz:strider" cwd="/one"
+}
+"#;
+    let cwd = |nodes: &[Node], name: &str| {
+        let path = ["plugins", name, "cwd"].map(str::to_owned);
+        editor::find_node(nodes, &path).unwrap().arguments[0].clone()
+    };
+    let set_cwd = |draft: &mut Draft, name: &str| {
+        let alias = draft.entry(child(draft, name)).unwrap();
+        let id = alias.children()[0].id();
+        draft.set_argument(id, 0, Scalar::Text, "/new").unwrap();
+    };
+    for destination in BOTH {
+        let mut host = Host::new(config, "");
+        let mut draft = host.draft("plugins");
+        set_cwd(&mut draft, "aaa");
+        set_cwd(&mut draft, "bbb");
+        // Another client applies one of the edits to the session first.
+        let mut other = host.draft("plugins");
+        set_cwd(&mut other, "aaa");
+        let commit = host.commit(&other, Destination::Session);
+        host.write(&commit.into_edit());
+        let draft = draft.rebase(Rc::new(host.inspect())).unwrap();
+        let commit = host.commit(&draft, destination.clone());
+        assert_eq!(replaced(&commit), []);
+        host.write(&commit.into_edit());
+        let state = host.inspect();
+        let saved = match destination {
+            Destination::Session => "/one",
+            Destination::Permanent => "/new",
+        };
+        for name in ["aaa", "bbb"] {
+            for nodes in state.clients.values() {
+                assert_eq!(cwd(nodes, name), "/new");
+            }
+            assert_eq!(cwd(&state.saved, name), saved);
+        }
+    }
+
+    // Two tabs were edited, and the session already has the first edit.
+    let mut host = Host::new(TABS, "");
+    append_tab(&mut host, Destination::Permanent, "yinz:strider", "Files");
+    let mut draft = host.draft("overlay_tab_plugins");
+    set_property(&mut draft, "yinz:configuration", "label", "Setup");
+    set_property(&mut draft, "yinz:strider", "label", "Browse");
+    let mut other = host.draft("overlay_tab_plugins");
+    set_property(&mut other, "yinz:configuration", "label", "Setup");
+    let commit = host.commit(&other, Destination::Session);
+    host.write(&commit.into_edit());
+    let draft = draft.rebase(Rc::new(host.inspect())).unwrap();
+    let commit = host.commit(&draft, Destination::Permanent);
+    assert_eq!(replaced(&commit), []);
+    host.write(&commit.into_edit());
+    let expected = labels(&[("yinz:configuration", "Setup"), ("yinz:strider", "Browse")]);
+    assert_eq!(tabs(&host.saved()), expected);
+    assert_eq!(tabs(&host.client("1")), expected);
+    assert_eq!(tabs(&host.client("2")), expected);
+}
+
+#[test]
 fn configuration_replacements_name_the_differing_layers_for_renames_and_additions() {
     let aliases = |value: &str| {
         format!("plugins {{\n first location=\"yinz:strider\"\n second location=\"{value}\"\n}}\n")
