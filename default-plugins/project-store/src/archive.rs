@@ -1,4 +1,4 @@
-use crate::ProjectStore;
+use crate::{ProjectStore, Registry};
 use agent_proto::agents::{rows, AgentRun, AgentRunHeader, RunEntry};
 use agent_proto::run_history::{self, EntryPage, Filter, Found, RootScope};
 use project_data::store::Backend;
@@ -34,21 +34,38 @@ pub struct Predecessors {
 }
 
 impl ProjectStore<'_, '_> {
-    fn archive_filter(&self, mut filter: Filter, project: Option<&str>) -> Result<Filter, String> {
-        if let Some(name) = project {
-            if filter.root.is_some() {
-                return Err("choose either a named project or an explicit root filter".into());
-            }
-            if self.host_id.is_empty() {
-                return Err("project history requires the current host identity".into());
-            }
-            let registry = self.list()?;
-            let project = registry
-                .get(name)
-                .ok_or_else(|| format!("unknown project {name}; call project_list"))?;
-            filter.root = Some(RootScope::new(&project.root, self.host_id.clone()));
+    fn archive_filter(&self, filter: Filter, project: Option<&str>) -> Result<Filter, String> {
+        let Some(name) = project else {
+            return Ok(filter);
+        };
+        if filter.root.is_some() {
+            return Err("choose either a named project or an explicit root filter".into());
         }
-        Ok(filter)
+        self.require_host()?;
+        Ok(Filter {
+            root: Some(self.project_scope(&self.list()?, name)?),
+            ..filter
+        })
+    }
+
+    fn require_host(&self) -> Result<(), String> {
+        if self.host_id.is_empty() {
+            return Err("project history requires the current host identity".into());
+        }
+        Ok(())
+    }
+
+    /// The folder and machine whose runs belong to a registered project.
+    pub(crate) fn project_scope(
+        &self,
+        registry: &Registry,
+        name: &str,
+    ) -> Result<RootScope, String> {
+        let project = registry
+            .get(name)
+            .ok_or_else(|| format!("unknown project {name}; use project-list"))?;
+        self.require_host()?;
+        Ok(RootScope::new(&project.root, self.host_id.clone()))
     }
 
     /// List runs with an optional named project or an explicit root filter.

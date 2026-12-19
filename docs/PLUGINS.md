@@ -116,8 +116,9 @@ Yinz ships both Steel plugins and Rust SDK builtins. The shared
 `yinz:quit-confirmation` pane, the `yinz:agent-exit` view over an exited agent,
 the `yinz:multiple-select` pane-group overlay, the `yinz:new-agent` launcher, the
 background `yinz:layout-palette` and `yinz:plugin-palette` providers and the
-headless `yinz:agent-policy`, `yinz:link` and `yinz:file-finder` plugins run in
-the bundled Rust runner. Their Scheme files only drive integration tests. See
+headless `yinz:agent-policy`, `yinz:link`, `yinz:file-finder` and
+`yinz:project-store` plugins run in the bundled Rust runner. Their Scheme files
+only drive integration tests. See
 [plugin testing](PLUGIN_TESTING.md) for Rust Harness unit tests and the
 installed drivers.
 

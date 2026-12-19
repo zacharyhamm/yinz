@@ -83,7 +83,11 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin::steel("agent-service", PanePolicy::None),
-    Builtin::steel("project-store", PanePolicy::None),
+    Builtin {
+        tag: "project-store",
+        destination: Destination::Sdk,
+        pane: PanePolicy::None,
+    },
     Builtin {
         tag: "multiple-select",
         destination: Destination::Sdk,

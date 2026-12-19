@@ -1244,3 +1244,184 @@ fn source_update_project_requires_named_canonical_git_repository() {
     project.provider_identity = Some("provider:repo".into());
     assert!(!source_update_project(&project));
 }
+
+/// Discovery for an agent in `/work/agent`, whose folder `src` already is a project.
+fn absorbing(backend: &impl Backend) -> (DataRows, Vec<Mutation>) {
+    let rows = project_rows(backend);
+    let (after, mutations) = plan_discovery(&rows, &checkouts(&["/work/agent"])).unwrap();
+    assert_eq!(after.keys().collect::<Vec<_>>(), ["agent", "other"]);
+    (rows, mutations)
+}
+
+fn absorbing_backend() -> store::Local {
+    let backend = backend();
+    let mut src = checkout("src", "/work/agent/src");
+    src.discovered = true;
+    backend
+        .apply(vec![
+            to_mutation(&src),
+            to_mutation(&validated("other", "/other")),
+        ])
+        .unwrap();
+    backend
+}
+
+#[test]
+fn discovery_asserts_every_row_it_read_before_writing() {
+    let backend = absorbing_backend();
+    let (rows, mutations) = absorbing(&backend);
+    let [Mutation::AssertRows {
+        entity,
+        filter,
+        rows: asserted,
+    }, Mutation::Put {
+        uid, expect_rev, ..
+    }, Mutation::Delete { .. }] = mutations.as_slice()
+    else {
+        panic!("{mutations:?}");
+    };
+    assert_eq!(entity, "project");
+    assert_eq!(*filter, Pred::not_null("root"));
+    assert_eq!(asserted.len(), rows.len());
+    assert_eq!(
+        (uid.as_deref(), *expect_rev),
+        (Some("agent"), Some(REV_ABSENT))
+    );
+
+    backend.apply(mutations).unwrap();
+    let stored = read_back(&backend);
+    assert_eq!(stored.keys().collect::<Vec<_>>(), ["agent", "other"]);
+    assert_eq!(stored["agent"].root, "/work/agent");
+
+    // Nothing is left to discover, so nothing is written.
+    let (_, mutations) =
+        plan_discovery(&project_rows(&backend), &checkouts(&["/work/agent"])).unwrap();
+    assert!(mutations.is_empty(), "{mutations:?}");
+}
+
+#[test]
+fn discovery_guards_an_updated_row_with_the_revision_it_read() {
+    let backend = backend();
+    for _ in 0..2 {
+        backend
+            .apply(vec![to_mutation(&validated("work", "/work"))])
+            .unwrap();
+    }
+    let rows = project_rows(&backend);
+    let (after, mutations) = plan_discovery(&rows, &checkouts(&["/work"])).unwrap();
+    assert!(after["work"].is_checkout());
+    assert!(
+        matches!(&mutations[1], Mutation::Put { expect_rev: Some(rev), .. } if rev.get() == 2),
+        "{mutations:?}"
+    );
+}
+
+#[test]
+fn discovery_refuses_rows_that_cannot_guard_a_write() {
+    let backend = absorbing_backend();
+    let mut rows = project_rows(&backend);
+    rows.truncated = true;
+    assert!(plan_discovery(&rows, &[])
+        .unwrap_err()
+        .contains("incomplete"));
+    let unguarded = to_rows(&read_back(&backend));
+    assert!(plan_discovery(&unguarded, &[])
+        .unwrap_err()
+        .contains("missing revisions"));
+}
+
+/// Each edit lands after discovery read the registry and before it writes.
+#[test]
+fn a_concurrent_edit_makes_discovery_conflict_and_survives_it() {
+    let user = |name: &str, root: &str| to_mutation(&validated(name, root));
+    for (what, edit, expected) in [
+        (
+            "the absorbed project was remembered",
+            user("src", "/work/agent/src"),
+            &[
+                ("agent", "/work/agent"),
+                ("other", "/other"),
+                ("src", "/work/agent/src"),
+            ][..],
+        ),
+        (
+            "the new root was registered under another name",
+            user("mine", "/work/agent"),
+            &[
+                ("mine", "/work/agent"),
+                ("other", "/other"),
+                ("src", "/work/agent/src"),
+            ],
+        ),
+        (
+            "a parent folder was registered",
+            user("parent", "/work"),
+            &[
+                ("other", "/other"),
+                ("parent", "/work"),
+                ("src", "/work/agent/src"),
+            ],
+        ),
+        (
+            "the new name was taken",
+            user("agent", "/elsewhere"),
+            &[
+                ("agent", "/elsewhere"),
+                ("agent-2", "/work/agent"),
+                ("other", "/other"),
+            ],
+        ),
+    ] {
+        let backend = absorbing_backend();
+        let (_, mutations) = absorbing(&backend);
+        backend.apply(vec![edit]).unwrap();
+        let edited = project_rows(&backend);
+        let error = backend.apply(mutations).unwrap_err();
+        assert!(error.is_conflict(), "{what}: {error}");
+        assert_eq!(project_rows(&backend), edited, "{what}");
+
+        let (_, retried) =
+            plan_discovery(&project_rows(&backend), &checkouts(&["/work/agent"])).unwrap();
+        if !retried.is_empty() {
+            backend.apply(retried).unwrap();
+        }
+        let stored = read_back(&backend);
+        let roots: Vec<_> = stored
+            .values()
+            .map(|project| (project.name.as_str(), project.root.as_str()))
+            .collect();
+        assert_eq!(roots, expected, "{what}");
+    }
+}
+
+#[test]
+fn discovery_neither_overwrites_nor_recreates_the_row_it_updates() {
+    for deleted in [false, true] {
+        let backend = backend();
+        backend
+            .apply(vec![to_mutation(&validated("work", "/work"))])
+            .unwrap();
+        let (_, mutations) =
+            plan_discovery(&project_rows(&backend), &checkouts(&["/work"])).unwrap();
+        let mut edited = validated("work", "/work");
+        edited.worktree_dir = Some("/trees".into());
+        backend
+            .apply(vec![if deleted {
+                delete_mutation("work")
+            } else {
+                to_mutation(&edited)
+            }])
+            .unwrap();
+        let before = project_rows(&backend);
+        assert!(backend.apply(mutations).unwrap_err().is_conflict());
+        assert_eq!(project_rows(&backend), before);
+
+        let (after, _) = plan_discovery(&before, &checkouts(&["/work"])).unwrap();
+        assert!(after["work"].is_checkout());
+        assert_eq!(after["work"].discovered, deleted);
+        assert_eq!(
+            after["work"].worktree_dir.as_deref(),
+            (!deleted).then_some("/trees")
+        );
+    }
+}

@@ -8,8 +8,9 @@
 //! made it onto the bar. Only a real session with a real grid says that.
 
 use yinz_cli::args::CliAction;
-use yinz_integration_tests::test_env::{write_git_repository, write_git_worktree};
+use yinz_integration_tests::test_env::{self, write_git_repository, write_git_worktree};
 use yinz_integration_tests::{keys, LayoutInfo, TestRunner, TestSession, TERMINAL_SIZE};
+use yinz_test_support::write_warm_script;
 use yinz_types::internal_ids::TerminalId;
 
 /// agent, the daemon that finds the agents, and the store that turns the
@@ -24,6 +25,89 @@ load_plugins clear-defaults=true {
   "project-store"
 }
 "#;
+
+/// Programs that panes run. Each is the system shell under another name, so the server sees that
+/// name in the foreground, and the test decides what the program prints and when it exits.
+const PROGRAMS: [&str; 4] = ["zsh", "vim", "codex", "claude"];
+
+/// Reads commands from the test, as [`PROGRAMS`] do without arguments.
+const COMMAND_LOOP: &str = "while read -r line; do eval \"$line\"; done";
+
+/// A shell with job control that prints one prompt and then only what it is told to print.
+fn shell_script() -> String {
+    format!("export PS1= PS2=\nset -m\nstty -echo\nprintf '$ '\n{COMMAND_LOOP}")
+}
+
+/// Start a session whose default shell is [`shell_script`]. A command sent before the panes
+/// exist is lost.
+fn start(runner: TestRunner) -> TestSession {
+    // The harness puts this folder first in PATH, with a failing Codex stub.
+    let bin = test_env::init().join("provider-bin");
+    for program in PROGRAMS {
+        let path = bin.join(program);
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink("/bin/sh", path).unwrap();
+    }
+    let yinz = runner.start_with_plugin_server(&shell_script());
+    yinz.wait_until("the focused shell's prompt", |screen| screen.contains("$ "));
+    yinz
+}
+
+/// The same shell for a pane with a command of its own, which titles show by name.
+fn zsh() -> std::path::PathBuf {
+    let path = test_env::init().join("home/zsh");
+    let script = path.with_extension("rc");
+    std::fs::write(&script, shell_script()).unwrap();
+    write_warm_script(&path, &format!("exec zsh '{}'", script.display()));
+    path
+}
+
+/// A pane whose foreground program reads commands from the test.
+struct Program<'a> {
+    yinz: &'a TestSession,
+    id: TerminalId,
+}
+
+impl<'a> Program<'a> {
+    fn new(yinz: &'a TestSession, id: u32) -> Self {
+        let id = TerminalId::new(id);
+        Self { yinz, id }
+    }
+
+    fn run(&self, command: &str) {
+        let code = self.yinz.run_cli_action(CliAction::WriteChars {
+            chars: format!("{command}\n"),
+            pane_id: Some(self.id.to_string()),
+        });
+        assert_eq!(code, 0, "{command}");
+    }
+
+    /// The server looks at the foreground again only after output. This output draws nothing.
+    fn run_foreground(&self, command: &str) {
+        self.run(command);
+        self.output("\\033[0m");
+    }
+
+    fn return_to_shell(&self) {
+        self.run_foreground("exit");
+    }
+
+    fn output(&self, text: &str) {
+        self.run(&format!("printf '{text}'"));
+    }
+
+    fn title(&self, title: &str) {
+        self.output(&format!("\\033]2;{title}\\007"));
+    }
+
+    /// Move, and report it as shells with integration do.
+    fn change_directory(&self, path: &std::path::Path) {
+        let path = path.display();
+        self.run(&format!(
+            "cd '{path}' && printf '\\033]7;file://localhost%s\\007' '{path}'"
+        ));
+    }
+}
 
 fn mutate_store(yinz: &TestSession, op: &str, args: serde_json::Value) {
     let (code, output) = yinz.run_cli_action_reporting(CliAction::Pipe {
@@ -62,18 +146,22 @@ fn ordinary_checkout_panes_follow_program_osc_and_manual_titles() {
     let layout = format!(
         r#"layout {{
         pane size=1 borderless=true {{ plugin location="yinz:tab-bar"; }}
-        pane command="/bin/zsh" cwd="{}"
+        pane command="{}" cwd="{}"
         pane
     }}"#,
+        zsh().display(),
         repository.display()
     );
-    let yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(AGENT_PROJECT_CONFIG)
-        .with_layout(LayoutInfo::Stringified(layout))
-        .start();
-    let shell = yinz.expect_pty_spawn_for(TerminalId::new(0));
-    let second = yinz.expect_pty_spawn_for(TerminalId::new(1));
-    shell.output(b"$ ");
+    // `vim FILE` runs the file.
+    for file in ["main.rs", "other.rs"] {
+        std::fs::write(repository.join(file), COMMAND_LOOP).unwrap();
+    }
+    let yinz = start(
+        TestRunner::new(TERMINAL_SIZE)
+            .with_config(AGENT_PROJECT_CONFIG)
+            .with_layout(LayoutInfo::Stringified(layout)),
+    );
+    let shell = Program::new(&yinz, 0);
     yinz.wait_until("shell checkout and program reach its frame", |screen| {
         screen
             .lines()
@@ -81,7 +169,7 @@ fn ordinary_checkout_panes_follow_program_osc_and_manual_titles() {
             .skip(1)
             .any(|line| line.contains("titles:topic: zsh"))
     });
-    shell.run_foreground(&["/usr/bin/vim", "main.rs"]);
+    shell.run_foreground("vim main.rs");
     yinz.wait_until(
         "foreground executable reaches the frame without arguments",
         |screen| {
@@ -100,7 +188,7 @@ fn ordinary_checkout_panes_follow_program_osc_and_manual_titles() {
             .skip(1)
             .any(|line| line.contains("titles:topic: zsh"))
     });
-    shell.output(b"\x1b]2;editing main.rs\x07");
+    shell.title("editing main.rs");
     yinz.wait_until("OSC title reaches the frame", |screen| {
         screen
             .lines()
@@ -111,7 +199,7 @@ fn ordinary_checkout_panes_follow_program_osc_and_manual_titles() {
     assert_eq!(
         yinz.run_cli_action(CliAction::RenamePane {
             name: "manual".into(),
-            pane_id: Some(shell.terminal_id().to_string()),
+            pane_id: Some(shell.id.to_string()),
         }),
         0
     );
@@ -125,16 +213,16 @@ fn ordinary_checkout_panes_follow_program_osc_and_manual_titles() {
     assert_eq!(
         yinz.run_cli_action(CliAction::ClosePane {
             pane_ref: None,
-            pane_id: Some(second.terminal_id().to_string()),
+            pane_id: Some("1".into()),
         }),
         0
     );
     wait_for_tab(&yinz, "titles:topic: manual", &[]);
-    shell.run_foreground(&["/usr/bin/vim", "other.rs"]);
+    shell.run_foreground("vim other.rs");
     assert_eq!(
         yinz.run_cli_action(CliAction::RenamePane {
             name: String::new(),
-            pane_id: Some(shell.terminal_id().to_string()),
+            pane_id: Some(shell.id.to_string()),
         }),
         0
     );
@@ -146,7 +234,7 @@ fn ordinary_checkout_panes_follow_program_osc_and_manual_titles() {
         }),
         0
     );
-    shell.output(b"\x1b]2;changed OSC\x07");
+    shell.title("changed OSC");
     wait_for_tab(&yinz, "my tab", &["changed OSC"]);
 }
 
@@ -166,31 +254,31 @@ fn agent_names_follow_moves_to_existing_and_new_tabs() {
             children
         }}
         tab focus=true {{
-            pane command="/bin/zsh" cwd="{root}"
-            pane command="/bin/zsh" cwd="{root}" focus=true
+            pane command="{zsh}" cwd="{root}"
+            pane command="{zsh}" cwd="{root}" focus=true
         }}
-        tab {{ pane command="/bin/zsh" cwd="{other}"; }}
+        tab {{ pane command="{zsh}" cwd="{other}"; }}
     }}"#,
+        zsh = zsh().display(),
         root = repository.display(),
         other = other.display(),
     );
-    let yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(AGENT_PROJECT_CONFIG)
-        .with_layout(LayoutInfo::Stringified(layout))
-        .start();
-    let source = yinz.expect_pty_spawn_for(TerminalId::new(0));
-    let agent = yinz.expect_pty_spawn_for(TerminalId::new(1));
-    let destination = yinz.expect_pty_spawn_for(TerminalId::new(2));
-    source.output(b"SOURCE");
-    agent.run_foreground(&["codex"]);
-    agent.output(b"MOVING_AGENT");
-    destination.output(b"DESTINATION");
+    let yinz = start(
+        TestRunner::new(TERMINAL_SIZE)
+            .with_config(AGENT_PROJECT_CONFIG)
+            .with_layout(LayoutInfo::Stringified(layout)),
+    );
+    let [source, agent, destination] = [0, 1, 2].map(|id| Program::new(&yinz, id));
+    source.output("SOURCE");
+    agent.run_foreground("codex");
+    agent.output("MOVING_AGENT");
+    destination.output("DESTINATION");
     mutate_store(
         &yinz,
         "project_remember",
         serde_json::json!({"name": "moves", "root": repository}),
     );
-    let pane_id = yinz_types::data::PaneId::Terminal(agent.terminal_id());
+    let pane_id = yinz_types::data::PaneId::Terminal(agent.id);
     let report = |prompt: &str| {
         // The agent's worktree differs from its shell CWD, as it does after a checkout change.
         let raw = serde_json::json!({
@@ -260,13 +348,12 @@ fn a_tab_is_named_after_the_project_its_agent_is_in() {
 "#,
         repository.display()
     );
-    let yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(AGENT_PROJECT_CONFIG)
-        .with_layout(LayoutInfo::Stringified(layout))
-        .start();
-    let agent = yinz.expect_pty_spawn();
-    agent.run_foreground(&["claude"]);
-    agent.output(b"$ ");
+    let yinz = start(
+        TestRunner::new(TERMINAL_SIZE)
+            .with_config(AGENT_PROJECT_CONFIG)
+            .with_layout(LayoutInfo::Stringified(layout)),
+    );
+    Program::new(&yinz, 0).run_foreground("claude");
 
     // The whole chain: the daemon probes the pane's folder, the store makes a
     // project of it, agent labels the tab, and the server puts the label on the
@@ -296,12 +383,12 @@ fn a_lone_pane_title_takes_priority_over_its_project() {
 "#,
         folder.path().display()
     );
-    let yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(AGENT_PROJECT_CONFIG)
-        .with_layout(LayoutInfo::Stringified(layout))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(b"$ ");
+    let yinz = start(
+        TestRunner::new(TERMINAL_SIZE)
+            .with_config(AGENT_PROJECT_CONFIG)
+            .with_layout(LayoutInfo::Stringified(layout)),
+    );
+    let shell = Program::new(&yinz, 0);
     yinz.wait_until("the shell tab has its default name", |screen| {
         screen
             .tab_bar_line()
@@ -327,7 +414,7 @@ fn a_lone_pane_title_takes_priority_over_its_project() {
     assert_eq!(
         yinz.run_cli_action(CliAction::RenamePane {
             name: "quiet-command".into(),
-            pane_id: Some(shell.terminal_id().to_string()),
+            pane_id: Some(shell.id.to_string()),
         }),
         0
     );
@@ -380,7 +467,7 @@ fn a_lone_pane_title_takes_priority_over_its_project() {
     assert_eq!(
         yinz.run_cli_action(CliAction::RenamePane {
             name: String::new(),
-            pane_id: Some(shell.terminal_id().to_string()),
+            pane_id: Some(shell.id.to_string()),
         }),
         0
     );
@@ -407,12 +494,12 @@ fn tab_projects_follow_cwd_changes_and_pane_closure_without_agent() {
         a.display(),
         unknown.path().display()
     );
-    let yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(AGENT_PROJECT_CONFIG)
-        .with_layout(LayoutInfo::Stringified(layout))
-        .start();
-    let first = yinz.expect_pty_spawn_for(TerminalId::new(0));
-    let second = yinz.expect_pty_spawn_for(TerminalId::new(1));
+    let yinz = start(
+        TestRunner::new(TERMINAL_SIZE)
+            .with_config(AGENT_PROJECT_CONFIG)
+            .with_layout(LayoutInfo::Stringified(layout)),
+    );
+    let [first, second] = [0, 1].map(|id| Program::new(&yinz, id));
     wait_for_tab(&yinz, "project-alpha", &["project-beta"]);
 
     let worktree = a.join("topic-tree");
@@ -423,7 +510,7 @@ fn tab_projects_follow_cwd_changes_and_pane_closure_without_agent() {
         .status()
         .expect("create worktree");
     assert!(status.success());
-    second.output(format!("\x1b]7;file://localhost{}\x07", worktree.display()).as_bytes());
+    second.change_directory(&worktree);
     wait_for_tab(&yinz, "project-alpha:main + topic", &[]);
     let status = std::process::Command::new("git")
         .current_dir(&worktree)
@@ -453,17 +540,17 @@ fn tab_projects_follow_cwd_changes_and_pane_closure_without_agent() {
     wait_for_tab(&yinz, "project-alpha:main + updated", &["topic"]);
 
     // Only the CWD notification, with no prompt output or focus change to trigger a redraw.
-    second.output(format!("\x1b]7;file://localhost{}\x07", b.display()).as_bytes());
+    second.change_directory(&b);
     wait_for_tab(&yinz, "project-alpha:main + project-beta:main", &[]);
     assert_eq!(
         yinz.run_cli_action(CliAction::ClosePane {
             pane_ref: None,
-            pane_id: Some(first.terminal_id().to_string()),
+            pane_id: Some(first.id.to_string()),
         }),
         0
     );
     wait_for_tab(&yinz, "project-beta", &["project-alpha"]);
-    second.output(format!("\x1b]7;file://localhost{}\x07", unknown.path().display()).as_bytes());
+    second.change_directory(unknown.path());
     wait_for_tab(&yinz, "Tab #1", &["project-beta"]);
 }
 
@@ -479,26 +566,29 @@ fn hidden_panes_keep_naming_the_tab_and_follow_cwd_changes() {
     }}"#,
         a.display()
     );
-    let yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(&format!(
-            "{AGENT_PROJECT_CONFIG}\nscrollback_editor \"/usr/bin/true\""
-        ))
-        .with_layout(LayoutInfo::Stringified(layout))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(b"SCROLLBACK_SOURCE");
+    let editor = test_env::init().join("home/editor");
+    write_warm_script(&editor, COMMAND_LOOP);
+    let yinz = start(
+        TestRunner::new(TERMINAL_SIZE)
+            .with_config(&format!(
+                "{AGENT_PROJECT_CONFIG}\nscrollback_editor {editor:?}"
+            ))
+            .with_layout(LayoutInfo::Stringified(layout)),
+    );
+    let shell = Program::new(&yinz, 0);
+    shell.output("SCROLLBACK_SOURCE");
     yinz.wait_until("scrollback source is available", |screen| {
         screen.contains("SCROLLBACK_SOURCE")
     });
     wait_for_tab(&yinz, "hidden-alpha", &[]);
     assert_eq!(
         yinz.run_cli_action(CliAction::EditScrollback {
-            pane_id: Some(shell.terminal_id().to_string()),
+            pane_id: Some(shell.id.to_string()),
             ansi: false,
         }),
         0
     );
-    let editor = yinz.expect_pty_spawn();
+    let editor = Program::new(&yinz, 1);
     // The tab bar truncates long labels; the pane frame retains the full title.
     wait_for_tab(&yinz, "hidden-alpha:main: EDITING", &[]);
     yinz.wait_until(
@@ -508,20 +598,16 @@ fn hidden_panes_keep_naming_the_tab_and_follow_cwd_changes() {
     assert_eq!(
         yinz.run_cli_action(CliAction::RenamePane {
             name: String::new(),
-            pane_id: Some(editor.terminal_id().to_string()),
+            pane_id: Some(editor.id.to_string()),
         }),
         0
     );
-    wait_for_tab(
-        &yinz,
-        &format!("[{}] hidden-alpha", editor.terminal_id()),
-        &[],
-    );
-    editor.output(format!("\x1b]7;file://localhost{}\x07", b.display()).as_bytes());
+    wait_for_tab(&yinz, &format!("[{}] hidden-alpha", editor.id), &[]);
+    editor.change_directory(&b);
     wait_for_tab(&yinz, "editor-beta:main", &["hidden-alpha"]);
-    shell.output(format!("\x1b]7;file://localhost{}\x07", unknown.path().display()).as_bytes());
+    shell.change_directory(unknown.path());
     wait_for_tab(&yinz, "editor-beta", &["hidden-alpha"]);
-    editor.exit(Some(0));
+    editor.run("exit");
     wait_for_tab(&yinz, "Tab #1", &["editor-beta", "hidden-alpha"]);
 }
 
@@ -539,9 +625,7 @@ fn registry_updates_palette_and_switching_project_preserves_focus() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(&config)
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
-        .start();
-    let shell = yinz.expect_pty_spawn();
-    shell.output(b"$ ");
+        .start_with_plugin_server("printf '$ '; exec cat");
     yinz.wait_until("shell ready", |screen| screen.contains("$"));
     yinz.send_stdin(b"\x1b[112;7u");
     yinz.wait_until("empty project context", |screen| {
@@ -591,8 +675,8 @@ fn registry_updates_palette_and_switching_project_preserves_focus() {
     yinz.send_stdin(&keys::ESC);
     yinz.wait_until("palette closed", |screen| !screen.contains("Do · Project:"));
     yinz.send_stdin(b"still focused");
-    shell.wait_for_stdin("input reaches original pane", |bytes| {
-        bytes.ends_with(b"still focused")
+    yinz.wait_until("input reaches original pane", |screen| {
+        screen.contains("$ still focused")
     });
     yinz.send_stdin(b"\x1b[112;7u");
     yinz.wait_until("selection survives palette lifetime", |screen| {
@@ -652,15 +736,15 @@ fn non_git_provider_labels_discovers_and_filters_agents() {
         first_root.display(),
         second_root.display()
     );
-    let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config_dir(directory.path().to_owned())
-        .with_config(&config)
-        .with_layout(LayoutInfo::Stringified(layout))
-        .start();
-    let first = yinz.expect_pty_spawn_for(TerminalId::new(0));
-    let second = yinz.expect_pty_spawn_for(TerminalId::new(1));
-    first.output(b"MARKER_FIRST");
-    second.output(b"MARKER_SECOND");
+    let mut yinz = start(
+        TestRunner::new(TERMINAL_SIZE)
+            .with_config_dir(directory.path().to_owned())
+            .with_config(&config)
+            .with_layout(LayoutInfo::Stringified(layout)),
+    );
+    let [first, second] = [0, 1].map(|id| Program::new(&yinz, id));
+    first.output("MARKER_FIRST");
+    second.output("MARKER_SECOND");
     yinz.wait_until("project provider permission prompt", |screen| {
         screen.contains("Plugin permissions")
     });
@@ -671,8 +755,8 @@ fn non_git_provider_labels_discovers_and_filters_agents() {
                 .tab_bar_line()
                 .is_some_and(|bar| bar.matches("MarkerWork").count() == 2)
     });
-    first.run_foreground(&["codex"]);
-    second.run_foreground(&["codex"]);
+    first.run_foreground("codex");
+    second.run_foreground("codex");
     yinz.send_stdin(b"\x05a");
     yinz.wait_until(
         "both non-Git agents are discovered in the picker",
@@ -720,10 +804,7 @@ fn non_git_provider_labels_discovers_and_filters_agents() {
     agents.sort();
     assert_eq!(
         agents,
-        [
-            PaneId::Terminal(first.terminal_id()),
-            PaneId::Terminal(second.terminal_id()),
-        ],
+        [PaneId::Terminal(first.id), PaneId::Terminal(second.id),],
         "{response:?}"
     );
     assert_ne!(response.agents[0].tab_id, response.agents[1].tab_id);

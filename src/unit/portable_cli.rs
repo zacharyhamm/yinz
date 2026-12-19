@@ -605,6 +605,10 @@ impl Session {
         std::fs::write(dir.join("config.kdl"), "plugins { project-store location=\"yinz:project-store\" { shared true; }; agent-service location=\"yinz:agent-service\" { shared true; }; }\nload_plugins clear-defaults=true { \"project-store\"; \"agent-service\"; }\ndetachable_panes false\n").unwrap();
         std::fs::write(dir.join("layout.kdl"), "layout { pane command=\"/bin/sh\" { args \"-c\" \"printf 'PORTABLE READY\\n'; exec /bin/sh\"; }; }\n").unwrap();
         let mut start = command(dir);
+        // SDK builtins run from the server's own verified image.
+        start
+            .env_remove("YINZ_COMPILATION_WORKER")
+            .env_remove("YINZ_TEST_WORKER_GENERATION");
         setup(dir, &mut start);
         let out = start
             .args([
@@ -3898,10 +3902,7 @@ fn builtin_sdk_inspection_lifecycle() {
     const ALIAS: &str = "sdk-pane";
     const RUNNER: &str = "yinz-plugin-sdk";
     let session = Session::start_with_command(
-        |dir, start| {
-            start
-                .env_remove("YINZ_COMPILATION_WORKER")
-                .env_remove("YINZ_TEST_WORKER_GENERATION");
+        |dir, _| {
             let control = dir.canonicalize().unwrap().join("control");
             fs::write(&control, "first").unwrap();
             fs::write(dir.join("config.kdl"), format!(
@@ -4112,10 +4113,7 @@ fn builtin_sdk_resolution_live() {
     const URL: &str = "yinz:test-fixture";
     const SDK: &str = "yinz-plugin-sdk";
     let session = Session::start_with_command(
-        |dir, start| {
-            start
-                .env_remove("YINZ_COMPILATION_WORKER")
-                .env_remove("YINZ_TEST_WORKER_GENERATION");
+        |dir, _| {
             let control = dir.canonicalize().unwrap().join("sdk-control");
             fs::write(&control, "initial").unwrap();
             let peer = std::env::var("YINZ_TEST_V1_RUNNER").unwrap();
@@ -4530,10 +4528,7 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
 ))]
 fn sdk_host_session(permission_race: bool) -> Session {
     Session::start_with_command(
-        |dir, start| {
-            start
-                .env_remove("YINZ_COMPILATION_WORKER")
-                .env_remove("YINZ_TEST_WORKER_GENERATION");
+        |dir, _| {
             let gate = dir.canonicalize().unwrap().join("sdk-permission-gate");
             std::fs::write(&gate, "").unwrap();
             let config = r#"
@@ -4858,11 +4853,7 @@ fn shared_test_client(dir: &Path) -> (AttachedClient, std::fs::File) {
 
 fn shared_test_session(stale: bool) -> Session {
     let session = Session::start_with_command(
-        |dir, start| {
-            // SDK supervision verifies the running server executable.
-            start
-                .env_remove("YINZ_COMPILATION_WORKER")
-                .env_remove("YINZ_TEST_WORKER_GENERATION");
+        |dir, _| {
             let old = dir.join("yinz/plugins/builtins/shared-test.scm");
             assert!(!old.exists());
             if stale {

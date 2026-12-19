@@ -383,6 +383,8 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-codex",
             // The web action fixture drives the unregistered Rust builtin through the SDK.
             "yinz-builtins",
+            // Replays its recordings against the Rust builtin.
+            "project-store",
             "yinz-plugin-sdk",
             "yinz-panes",
             "yinz-terminal",
@@ -482,7 +484,12 @@ const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-steel-builtins", &["yinz-plugin-sdk"]),
     (
         "yinz-plugin-host",
-        &["yinz-builtins", "yinz-panes", "yinz-plugin-sdk"],
+        &[
+            "project-store",
+            "yinz-builtins",
+            "yinz-panes",
+            "yinz-plugin-sdk",
+        ],
     ),
     ("yinz-routing", &["yinz-runtime"]),
     ("yinz-muse", &["yinz-test-support"]),
@@ -553,12 +560,12 @@ const TEST_ONLY_FEATURES: &[&str] = &["test-support"];
 /// `yinz-config` provides the manifest validator to consumers without pulling in an engine.
 /// `yinz-plugin-protocol` provides command decoding and byte positions to runners and SDKs.
 const ENGINE_FREE: &[&str] = &[
-    "project-store",
     "yinz-plugin-authoring",
     "yinz-config",
     "yinz-plugin-protocol",
     "yinz-plugin-sdk",
     "yinz-builtins",
+    "project-store",
 ];
 const ENGINES: &[&str] = &[
     "yinz-steel",

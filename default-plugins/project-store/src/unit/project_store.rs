@@ -5,6 +5,7 @@ use project_data::store::Local;
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::testing::{self, Harness};
 use yinz_plugin_sdk::types::{
+    data::FsEntry,
     internal_ids::DataRowId,
     plugin_data::{AttrDef, Pred, SortDir, REV_ABSENT},
 };
@@ -25,31 +26,33 @@ where
     }
 }
 
-struct Script(Vec<(PluginCommand, Result<TypedReply, String>)>);
+/// Commands that a turn must send, in order. Data commands run against `db` while they are
+/// scripted, so an edit made between two of them is a concurrent one.
+pub(crate) struct Script(Vec<(PluginCommand, Result<TypedReply, String>)>);
 
 impl Script {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Vec::new())
     }
 
-    fn fetch(&mut self, request: FetchRequest, rows: DataRows) {
+    pub(crate) fn fetch(&mut self, request: FetchRequest, rows: DataRows) {
         self.0
             .push((fetch(request), Ok(TypedReply::DataFetch(rows))));
     }
 
-    fn read(&mut self, db: &impl Backend, request: FetchRequest) -> DataRows {
+    pub(crate) fn read(&mut self, db: &impl Backend, request: FetchRequest) -> DataRows {
         let result = db.fetch(&request).unwrap();
         self.fetch(request, result.clone());
         result
     }
 
-    fn count(&mut self, db: &impl Backend, request: FetchRequest) {
+    pub(crate) fn count(&mut self, db: &impl Backend, request: FetchRequest) {
         let result = db.count(&request).unwrap();
         self.0
             .push((count(request), Ok(TypedReply::Unsigned(result))));
     }
 
-    fn apply(&mut self, db: &impl Backend, mutations: Vec<Mutation>) {
+    pub(crate) fn apply(&mut self, db: &impl Backend, mutations: Vec<Mutation>) {
         let reply = db
             .apply(mutations.clone())
             .map(TypedReply::DataApply)
@@ -60,12 +63,45 @@ impl Script {
         self.0.push((apply(mutations), reply));
     }
 
+    pub(crate) fn send(&mut self, command: PluginCommand, reply: TypedReply) {
+        self.0.push((command, Ok(reply)));
+    }
+
+    pub(crate) fn append(&mut self, later: Self) {
+        self.0.extend(later.0);
+    }
+
+    /// The plugin looks for the legacy file before it reads the first chunk.
+    pub(crate) fn cached(&mut self, files: &[&str]) {
+        let entries = files
+            .iter()
+            .map(|file| FsEntry {
+                path: format!("/cache/{file}"),
+                metadata: None,
+            })
+            .collect();
+        self.send(cache(), TypedReply::FsList(entries));
+    }
+
     fn file(&mut self, offset: u64, bytes: Vec<u8>) {
+        if offset == 0 {
+            self.cached(&["other.json", "projects.json"]);
+        }
         self.0.push((file(offset), Ok(TypedReply::FsRead(bytes))));
     }
 
-    fn deny(&mut self, command: PluginCommand, reason: &str) {
+    pub(crate) fn deny(&mut self, command: PluginCommand, reason: &str) {
         self.0.push((command, Err(reason.into())));
+    }
+
+    pub(crate) fn queue<P: Plugin>(self, harness: &mut Harness<P>) {
+        for (command, reply) in self.0 {
+            match reply {
+                Ok(reply) => harness.expect(command, reply),
+                Err(error) => harness.expect_refused(command, &error),
+            }
+            .unwrap();
+        }
     }
 
     fn run<F, R>(self, host_id: &str, operation: F) -> R
@@ -85,14 +121,7 @@ impl Script {
             testing::parent(),
         )
         .unwrap();
-        for (command, reply) in self.0 {
-            match reply {
-                Ok(reply) => harness.expect(command, reply).unwrap(),
-                Err(error) => {
-                    harness.expect_raw(protocol::encode_command(command).unwrap(), Err(error))
-                },
-            }
-        }
+        self.queue(&mut harness);
         let actor = Actor {
             id: 9,
             generation: Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into()),
@@ -109,7 +138,13 @@ impl Script {
     }
 }
 
-fn fetch(request: FetchRequest) -> PluginCommand {
+pub(crate) fn cache() -> PluginCommand {
+    PluginCommand::FsList {
+        path: "/cache".into(),
+    }
+}
+
+pub(crate) fn fetch(request: FetchRequest) -> PluginCommand {
     PluginCommand::DataFetch {
         request: request.in_namespace("shared:yinz"),
     }
@@ -121,14 +156,14 @@ fn count(request: FetchRequest) -> PluginCommand {
     }
 }
 
-fn apply(mutations: Vec<Mutation>) -> PluginCommand {
+pub(crate) fn apply(mutations: Vec<Mutation>) -> PluginCommand {
     PluginCommand::DataApply {
         namespace: Some("shared:yinz".into()),
         mutations,
     }
 }
 
-fn declaration(def: EntityDef) -> PluginCommand {
+pub(crate) fn declaration(def: EntityDef) -> PluginCommand {
     PluginCommand::DataDefineEntity {
         namespace: Some("shared:yinz".into()),
         def,
@@ -144,13 +179,13 @@ fn file(offset: u64) -> PluginCommand {
     }
 }
 
-fn database() -> Local {
+pub(crate) fn database() -> Local {
     let db = Local::shared("project-store");
     db.define_all(&store::shared_defs()).unwrap();
     db
 }
 
-fn registry() -> FetchRequest {
+pub(crate) fn registry() -> FetchRequest {
     FetchRequest::entity("project").limit(1000).select([
         "id",
         "rev",
@@ -166,7 +201,7 @@ fn registry() -> FetchRequest {
     ])
 }
 
-fn put(name: &str, root: &str) -> Mutation {
+pub(crate) fn put(name: &str, root: &str) -> Mutation {
     projects::to_mutation(&projects::validate(name, root).unwrap())
 }
 
@@ -300,7 +335,8 @@ fn registry_pages_keep_layout_and_original_row_identity_across_schema_addition()
     script.apply(&db, mutations);
     let project = script
         .run("local", |s| s.remember("second", None, Some("/trees")))
-        .unwrap();
+        .unwrap()
+        .project;
     assert_eq!(project.root, "/second");
     let after = joined
         .fetch(&registry().filter(Pred::eq("name", "second")))
@@ -335,7 +371,8 @@ fn registry_edits_commit_original_guards_as_one_batch() {
     let work = script
         .run("local", |s| s.remember("work", Some("/work"), None))
         .unwrap();
-    assert_eq!(work.replaced_ids.len(), 1);
+    assert_eq!(work.replaced.as_deref(), Some("found"));
+    assert_eq!(work.project.replaced_ids.len(), 1);
     assert_eq!(
         projects::from_rows(&joined.fetch(&registry()).unwrap()).len(),
         1
@@ -433,7 +470,7 @@ fn only_an_apply_host_conflict_is_typed_as_a_conflict() {
         .is_conflict());
 }
 
-fn archived(id: &str, host: &str, session: &str, started_at_ms: i64) -> AgentRun {
+pub(crate) fn archived(id: &str, host: &str, session: &str, started_at_ms: i64) -> AgentRun {
     AgentRun {
         id: id.into(),
         pane_id: 1,
@@ -457,7 +494,7 @@ fn archived(id: &str, host: &str, session: &str, started_at_ms: i64) -> AgentRun
     }
 }
 
-fn prompt(revision: u64, text: &str) -> RunEntry {
+pub(crate) fn prompt(revision: u64, text: &str) -> RunEntry {
     RunEntry {
         revision,
         event_id: None,
@@ -470,7 +507,7 @@ fn prompt(revision: u64, text: &str) -> RunEntry {
     }
 }
 
-fn payload_only(db: &impl Backend, run: &AgentRun) {
+pub(crate) fn payload_only(db: &impl Backend, run: &AgentRun) {
     db.apply(vec![Mutation::put(rows::RUN_ENTITY)
         .uid(&run.id)
         .set("pane_id", run.pane_id)
@@ -485,11 +522,11 @@ fn payload_only(db: &impl Backend, run: &AgentRun) {
         .unwrap();
 }
 
-fn timeline(id: &str) -> FetchRequest {
+pub(crate) fn timeline(id: &str) -> FetchRequest {
     FetchRequest::entity("agent_run_entry").filter(Pred::eq("run_id", id))
 }
 
-fn detail(
+pub(crate) fn detail(
     script: &mut Script,
     db: &impl Backend,
     id: &str,
@@ -929,11 +966,14 @@ fn explicit_run_search_honors_scope_and_reports_truncation() {
 
 const LEGACY_JSON: &[u8] = br#"{"work":{"name":"work","root":"/imported"}}"#;
 
-fn markers(host: &str) -> FetchRequest {
+pub(crate) fn markers(host: &str) -> FetchRequest {
     store::import_marker_request(&HostId::new(host), "projects")
 }
 
-fn import_writes(host: &str, projects: impl IntoIterator<Item = Mutation>) -> Vec<Mutation> {
+pub(crate) fn import_writes(
+    host: &str,
+    projects: impl IntoIterator<Item = Mutation>,
+) -> Vec<Mutation> {
     let guard = Mutation::AssertRows {
         entity: "import_marker".into(),
         filter: Pred::eq("host_id", host)
@@ -1159,4 +1199,101 @@ fn late_apply_failure_rolls_back_import_before_retry() {
     assert_eq!(after.rows[0][1], DataValue::Int(2));
     assert_eq!(projects::from_rows(&after)["work"].root, "/imported");
     assert_eq!(joined.count(&markers("local")).unwrap(), 1);
+}
+
+#[test]
+fn a_missing_legacy_file_imports_nothing_and_records_the_marker() {
+    let db = database();
+    let mut script = Script::new();
+    script.read(&db, markers("host"));
+    script.cached(&["other.json"]);
+    script.apply(&db, import_writes("host", []));
+    script.read(&db, markers("host"));
+    script.run("host", |s| {
+        assert_eq!(s.import_legacy().unwrap(), Import::Imported { projects: 0 });
+        assert_eq!(s.import_legacy().unwrap(), Import::Skipped);
+    });
+    assert!(db.fetch(&registry()).unwrap().is_empty());
+}
+
+#[test]
+fn an_unreadable_cache_records_no_marker() {
+    let db = database();
+    let mut script = Script::new();
+    script.read(&db, markers("host"));
+    script.deny(cache(), "cache denied");
+    let error = script.run("host", |s| s.import_legacy()).unwrap_err();
+    assert!(error.message().contains("cache denied"), "{error}");
+    assert!(db.fetch(&markers("host")).unwrap().is_empty());
+}
+
+fn checkout(root: &str) -> Repository {
+    Repository {
+        common_dir: Some(format!("{root}/.git")),
+        ..Repository::folder(root)
+    }
+}
+
+#[test]
+fn discovery_writes_once_and_reports_why_a_write_was_lost() {
+    let db = database();
+    let found = [checkout("/work")];
+    let discovery = |db: &Local, script: &mut Script| {
+        let rows = script.read(db, registry());
+        projects::plan_discovery(&rows, &found).unwrap().1
+    };
+
+    let mut script = Script::new();
+    let writes = discovery(&db, &mut script);
+    script.deny(apply(writes), "disk full");
+    let lost = script.run("local", |s| s.discover(&found)).unwrap();
+    assert_eq!(lost.unsaved.as_deref(), Some("disk full"));
+    assert_eq!(lost.registry["work"].root, "/work");
+    assert!(db.fetch(&registry()).unwrap().is_empty());
+
+    let mut script = Script::new();
+    let writes = discovery(&db, &mut script);
+    db.apply(vec![put("mine", "/work")]).unwrap();
+    let edited = db.fetch(&registry()).unwrap();
+    script.apply(&db, writes);
+    let error = script.run("local", |s| s.discover(&found)).unwrap_err();
+    assert!(error.is_conflict(), "{error}");
+    assert_eq!(db.fetch(&registry()).unwrap(), edited);
+
+    let mut script = Script::new();
+    let writes = discovery(&db, &mut script);
+    script.apply(&db, writes);
+    assert!(discovery(&db, &mut script).is_empty());
+    script.run("local", |s| {
+        for _ in 0..2 {
+            let saved = s.discover(&found).unwrap();
+            assert_eq!(saved.unsaved, None);
+            assert_eq!(saved.registry.keys().collect::<Vec<_>>(), ["mine"]);
+        }
+    });
+    let stored = projects::from_rows(&db.fetch(&registry()).unwrap());
+    assert_eq!(stored["mine"].common_dir.as_deref(), Some("/work/.git"));
+}
+
+#[test]
+fn errors_keep_the_hosts_words_and_name_the_command_that_helps() {
+    let mut script = Script::new();
+    for _ in 0..2 {
+        script.deny(fetch(registry()), "read denied");
+    }
+    script.read(&database(), registry());
+    script.read(&database(), registry());
+    script.run("local", |s| {
+        assert_eq!(s.list().unwrap_err(), "read denied");
+        assert_eq!(s.discover(&[]).unwrap_err().message(), "read denied");
+        assert_eq!(
+            s.forget("absent").unwrap_err().message(),
+            "unknown project absent; call project_list"
+        );
+        assert_eq!(
+            s.runs(Filter::default(), Some("absent"), 0, None)
+                .unwrap_err(),
+            "unknown project absent; use project-list"
+        );
+    });
 }

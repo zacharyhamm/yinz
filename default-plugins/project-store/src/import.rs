@@ -3,7 +3,10 @@ use project_data::{
     projects,
     store::{self, Backend},
 };
-use yinz_plugin_sdk::types::plugin_data::{DataValue, Mutation};
+use yinz_plugin_sdk::{
+    types::plugin_data::{DataValue, Mutation},
+    PluginCommand, TypedReply,
+};
 
 const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const PROJECTS: &str = "projects";
@@ -39,8 +42,11 @@ impl ProjectStore<'_, '_> {
             return Ok(Import::Skipped);
         }
 
+        // Most installations never had the file. Any other failure to read it must not write the
+        // marker, so the next start tries again.
         let mut bytes = Vec::new();
-        loop {
+        let mut more = self.has_legacy_projects()?;
+        while more {
             let chunk = self
                 .backend
                 .host
@@ -50,9 +56,7 @@ impl ProjectStore<'_, '_> {
                     WriteError::Failed(format!("reading {}: {error}", projects::FILE))
                 })?;
             bytes.extend_from_slice(&chunk);
-            if chunk.len() < CHUNK_BYTES {
-                break;
-            }
+            more = chunk.len() == CHUNK_BYTES;
         }
         let projects = std::str::from_utf8(&bytes)
             .map(|text| projects::parse_legacy(text.as_bytes()))
@@ -70,5 +74,24 @@ impl ProjectStore<'_, '_> {
         Ok(Import::Imported {
             projects: projects.len(),
         })
+    }
+
+    fn has_legacy_projects(&self) -> Result<bool, WriteError> {
+        const FOLDER: &str = "/cache";
+        self.backend
+            .host
+            .borrow_mut()
+            .call(
+                PluginCommand::FsList {
+                    path: FOLDER.into(),
+                },
+                |reply| match reply {
+                    TypedReply::FsList(entries) => {
+                        Some(entries.iter().any(|entry| entry.path == projects::FILE))
+                    },
+                    _ => None,
+                },
+            )
+            .map_err(|error| WriteError::Failed(format!("listing {FOLDER}: {error}")))
     }
 }

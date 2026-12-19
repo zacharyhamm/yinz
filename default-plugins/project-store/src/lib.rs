@@ -1,16 +1,19 @@
-//! Typed project registry and agent archive operations for a single SDK turn.
+//! The `yinz:project-store` service: typed project registry and agent archive operations for a
+//! single SDK turn, and the headless plugin that answers the CLI with them.
 
 mod archive;
 mod import;
+mod plugin;
 
 pub use agent_proto::run_history::{EntryPage, Filter, Found};
 pub use archive::{Predecessors, RunDetail, RunListing, Timeline};
 pub use import::Import;
+pub use plugin::ProjectStorePlugin;
 pub use project_data::projects::{Project, Registry};
 pub use yinz_plugin_sdk::types::plugin_data::WriteError;
 
 use project_data::{
-    projects,
+    projects::{self, Repository},
     store::{self, Backend},
 };
 use std::cell::{Cell, RefCell};
@@ -43,6 +46,7 @@ impl<'turn, 'host> ProjectStore<'turn, 'host> {
         self.backend.define_all(&store::shared_defs())
     }
 
+    /// Every project row, with the identity and revision that guard an edit of it.
     fn project_rows(&self) -> Result<DataRows, String> {
         let request = store::project_list_request().select(
             ["id", "rev"]
@@ -56,33 +60,70 @@ impl<'turn, 'host> ProjectStore<'turn, 'host> {
         Ok(projects::from_rows(&self.project_rows()?))
     }
 
+    /// Watch the registry's first page. A result with more rows than that is marked truncated.
+    pub fn watch(&self) -> Result<DataWatchHandle, String> {
+        self.backend
+            .watch(&store::project_list_request(), WatchMode::Rows)
+    }
+
+    /// Make projects for these checkouts. A conflict, or a registry that could not be read,
+    /// writes nothing: call again to decide from fresh rows.
+    pub fn discover(&self, repositories: &[Repository]) -> Result<Discovered, WriteError> {
+        let rows = self.project_rows().map_err(WriteError::Failed)?;
+        let (registry, mutations) =
+            projects::plan_discovery(&rows, repositories).map_err(WriteError::Failed)?;
+        let unsaved = match mutations.is_empty() {
+            true => None,
+            false => match self.backend.apply(mutations) {
+                Ok(_) => None,
+                Err(WriteError::Failed(reason)) => Some(reason),
+                Err(conflict) => return Err(conflict),
+            },
+        };
+        Ok(Discovered { registry, unsaved })
+    }
+
     pub fn remember(
         &self,
         name: &str,
         root: Option<&str>,
         worktree_dir: Option<&str>,
-    ) -> Result<Project, WriteError> {
-        let (project, mutations) = projects::plan_remember(
-            &self.project_rows().map_err(WriteError::Failed)?,
-            name,
-            root,
-            worktree_dir,
-        )
-        .map_err(WriteError::Failed)?;
+    ) -> Result<Remembered, WriteError> {
+        let rows = self.project_rows().map_err(WriteError::Failed)?;
+        self.remember_in(&rows, name, root, worktree_dir)
+    }
+
+    fn remember_in(
+        &self,
+        rows: &DataRows,
+        name: &str,
+        root: Option<&str>,
+        worktree_dir: Option<&str>,
+    ) -> Result<Remembered, WriteError> {
+        let (project, mutations) =
+            projects::plan_remember(rows, name, root, worktree_dir).map_err(WriteError::Failed)?;
         if !mutations.is_empty() {
             self.backend.apply(mutations)?;
         }
-        Ok(project)
+        let replaced = projects::from_rows(rows)
+            .into_values()
+            .find(|old| old.discovered && old.name != project.name && old.root == project.root)
+            .map(|old| old.name);
+        Ok(Remembered { project, replaced })
     }
 
     pub fn forget(&self, name: &str) -> Result<Project, WriteError> {
-        let name = name.trim();
         let rows = self.project_rows().map_err(WriteError::Failed)?;
-        let project = projects::from_rows(&rows).remove(name).ok_or_else(|| {
+        self.forget_in(&rows, name)
+    }
+
+    fn forget_in(&self, rows: &DataRows, name: &str) -> Result<Project, WriteError> {
+        let name = name.trim();
+        let project = projects::from_rows(rows).remove(name).ok_or_else(|| {
             WriteError::Failed(format!("unknown project {name}; call project_list"))
         })?;
         self.backend.apply(vec![
-            projects::assert_projects(&rows, "name", &[name]).map_err(WriteError::Failed)?,
+            projects::assert_projects(rows, "name", &[name]).map_err(WriteError::Failed)?,
             projects::delete_mutation(name),
         ])?;
         Ok(project)
@@ -90,27 +131,40 @@ impl<'turn, 'host> ProjectStore<'turn, 'host> {
 
     /// Return the replaced name and its renamed project after the edit commits.
     pub fn rename(&self, name: &str, new_name: &str) -> Result<(String, Project), WriteError> {
-        let change = projects::plan_rename(
-            &self.project_rows().map_err(WriteError::Failed)?,
-            name,
-            new_name,
-        )
-        .map_err(WriteError::Failed)?;
-        self.backend.apply(change.mutations)?;
-        Ok((change.replaced, change.project))
+        let rows = self.project_rows().map_err(WriteError::Failed)?;
+        self.commit(projects::plan_rename(&rows, name, new_name))
     }
 
     /// Return the replaced name and the surviving project after the edit commits.
     pub fn merge(&self, source: &str, target: &str) -> Result<(String, Project), WriteError> {
-        let change = projects::plan_merge(
-            &self.project_rows().map_err(WriteError::Failed)?,
-            source,
-            target,
-        )
-        .map_err(WriteError::Failed)?;
+        let rows = self.project_rows().map_err(WriteError::Failed)?;
+        self.commit(projects::plan_merge(&rows, source, target))
+    }
+
+    fn commit(
+        &self,
+        change: Result<projects::Change, String>,
+    ) -> Result<(String, Project), WriteError> {
+        let change = change.map_err(WriteError::Failed)?;
         self.backend.apply(change.mutations)?;
         Ok((change.replaced, change.project))
     }
+}
+
+/// The registry after a discovery pass.
+#[derive(Debug)]
+pub struct Discovered {
+    pub registry: Registry,
+    /// Why the store refused the changes, when it was not because another writer came first.
+    /// The registry then holds projects that no row records.
+    pub unsaved: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Remembered {
+    pub project: Project,
+    /// The discovered project that had this root under another name.
+    pub replaced: Option<String>,
 }
 
 struct SdkBackend<'turn, 'host> {
@@ -149,7 +203,7 @@ impl Backend for SdkBackend<'_, '_> {
                     _ => None,
                 },
             )
-            .map_err(|error| format!("fetching {}: {error}", request.entity))?;
+            .map_err(user_text)?;
         if !request.select.is_empty() && rows.columns != request.select {
             return Err(format!(
                 "fetching {}: reply columns differ from the requested projection",
@@ -183,7 +237,7 @@ impl Backend for SdkBackend<'_, '_> {
                     _ => None,
                 },
             )
-            .map_err(|error| format!("counting {}: {error}", request.entity))
+            .map_err(user_text)
     }
 
     fn apply(&self, mutations: Vec<Mutation>) -> Result<ApplyReport, WriteError> {
@@ -201,17 +255,37 @@ impl Backend for SdkBackend<'_, '_> {
             )
             .map_err(|error| {
                 if let Error::Host(message) = &error
-                    && let Some(conflict) = message.strip_prefix("data conflict: ")
+                    && let Some(conflict) = message.strip_prefix(CONFLICT_PREFIX)
                 {
                     return WriteError::Conflict(conflict.into());
                 }
-                WriteError::Failed(format!("applying shared data: {error}"))
+                WriteError::Failed(user_text(error))
             })
     }
 
-    fn watch(&self, _request: &FetchRequest, _mode: WatchMode) -> Result<DataWatchHandle, String> {
-        Err("project-store does not support watches".into())
+    fn watch(&self, request: &FetchRequest, mode: WatchMode) -> Result<DataWatchHandle, String> {
+        self.host
+            .borrow_mut()
+            .call(
+                PluginCommand::DataWatch {
+                    request: request.clone().in_namespace(store::SHARED),
+                    mode,
+                },
+                |reply| match reply {
+                    TypedReply::DataWatch(handle) => Some(handle),
+                    _ => None,
+                },
+            )
+            .map_err(user_text)
     }
+}
+
+/// How the host starts a refusal of a guarded write.
+const CONFLICT_PREFIX: &str = "data conflict: ";
+
+/// CLI callers read these errors, so a host error keeps only the host's own words.
+fn user_text(error: Error) -> String {
+    error.into_user().to_string()
 }
 
 #[cfg(test)]

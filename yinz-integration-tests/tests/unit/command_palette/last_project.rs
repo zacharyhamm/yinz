@@ -25,8 +25,7 @@ fn last_project_survives_restart_and_yields_to_a_known_folder() {
                 "layout {{ pane cwd=\"{}\"; }}",
                 cwd.display()
             )))
-            .start();
-        yinz.expect_pty_spawn().output(PROMPT);
+            .start_with_plugin_server("printf '$ '; exec cat");
         yinz.wait_until("shell ready", |grid| grid.contains("$"));
         yinz
     };

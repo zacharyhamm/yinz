@@ -1,6 +1,6 @@
 [package]
 name = "project-store"
-description = "Typed SDK operations for the project registry and agent archive"
+description = "The yinz:project-store service: the project registry and agent archive for the CLI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 agent-proto = { path = "../agent-proto" }
 project-data = { path = "../project-data" }
+serde_json = { workspace = true }
 yinz-plugin-sdk = { path = "../../yinz-plugin-sdk" }
 
 [dev-dependencies]

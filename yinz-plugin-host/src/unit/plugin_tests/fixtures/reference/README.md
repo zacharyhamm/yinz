@@ -113,6 +113,16 @@ compare commands, update decisions and cells. These are the only intended differ
 
 The fixture files are not edited.
 
+The project-store recordings also replay against the Rust plugin that replaced its Scheme port.
+Replies, published context and stored rows must match exactly. The test names every expected
+difference in a constant and checks how often each one occurs in each scenario. They are the
+columns of registry, run and provider reads; version 7 of `agent_run_entry`; the project sources
+in `SetProjectContext`; the agent service lookup and the sender and sequence of its snapshots; the
+guards on the import and on discovery; the listing of `/cache` that replaced WASI file access; one
+identity read instead of two; the run check before a search of one run and the skipped entry reads
+of an absent run; the provider agent of live panes; and the ignored requests from plugins. Any
+other difference, or another count, fails. The fixture files are not edited.
+
 ## Run the comparisons
 
 The tests always replay the checked reference fixtures.

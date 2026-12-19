@@ -53,6 +53,9 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("shared-test", || {
         yinz_plugin_sdk::run(yinz_builtins::shared_test::SharedTest::default())
     }),
+    ("project-store", || {
+        yinz_plugin_sdk::run(project_store::ProjectStorePlugin::default())
+    }),
     ("quit-confirmation", || {
         yinz_plugin_sdk::run(yinz_builtins::quit_confirmation::QuitConfirmation::default())
     }),

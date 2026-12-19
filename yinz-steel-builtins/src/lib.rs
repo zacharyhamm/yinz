@@ -115,10 +115,6 @@ mod configuration_preset_tests;
 mod agent_service_tests;
 
 #[cfg(test)]
-#[path = "unit/project_store.rs"]
-mod project_store_tests;
-
-#[cfg(test)]
 #[path = "unit/install.rs"]
 mod install_tests;
 

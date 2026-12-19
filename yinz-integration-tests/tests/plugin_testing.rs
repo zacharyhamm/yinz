@@ -82,6 +82,11 @@ fn installed_builtin_new_agent_stale() {
     run_builtin_with_stale_source("new-agent");
 }
 
+#[test]
+fn installed_builtin_project_store_stale() {
+    run_builtin_with_stale_source("project-store");
+}
+
 macro_rules! builtin_cases {
     ($($case:ident => $tag:literal),+ $(,)?) => {
         const CASE_TAGS: &[&str] = &[$($tag),+];
@@ -104,6 +109,7 @@ builtin_cases! {
     installed_builtin_multiple_select => "multiple-select",
     installed_builtin_file_finder => "file-finder",
     installed_builtin_new_agent => "new-agent",
+    installed_builtin_project_store => "project-store",
     installed_builtin_agent_policy => "agent-policy",
     installed_builtin_agent_opencode => "agent-opencode",
     installed_builtin_agent_exit => "agent-exit",
@@ -126,6 +132,7 @@ fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
         "multiple-select",
         "file-finder",
         "new-agent",
+        "project-store",
         "agent-policy",
         "agent-opencode",
         "agent-exit",

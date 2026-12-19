@@ -4,7 +4,9 @@ use crate::location::Location;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use yinz_tile::prelude::{DataRevision, DataRowId, DataRows, DataValue, Mutation, Pred};
+use yinz_tile::prelude::{
+    DataRevision, DataRowId, DataRows, DataValue, Mutation, Pred, REV_ABSENT,
+};
 
 /// A comparison key only: stored origins and Git configuration keep their spelling.
 /// Unknown forms live in a separate key space and compare exactly.
@@ -520,25 +522,82 @@ pub struct Change {
     pub mutations: Vec<Mutation>,
 }
 
-/// Guard the matching rows, including their absence. Never plan from a partial registry.
-pub fn assert_projects(rows: &DataRows, column: &str, values: &[&str]) -> Result<Mutation, String> {
+fn complete(rows: &DataRows) -> Result<(), String> {
     if rows.truncated {
         return Err("project list is incomplete; cannot change projects".into());
     }
-    let revisions = rows.rows.iter().filter(|row| {
-        matches!(rows.get(row, column), Some(DataValue::Text(value)) if values.contains(&value.as_str()))
-    }).map(|row| {
-        match (rows.get(row, "id"), rows.get(row, "rev")) {
-            (Some(DataValue::Int(id)), Some(DataValue::Int(rev))) if *id > 0 && *rev > 0 =>
-                Ok((DataRowId::new(*id), DataRevision::new(*rev))),
-            _ => Err("project rows are missing revisions; reload and retry".to_owned()),
-        }
-    }).collect::<Result<Vec<_>, _>>()?;
+    Ok(())
+}
+
+fn revision_of(rows: &DataRows, row: &[DataValue]) -> Result<(DataRowId, DataRevision), String> {
+    match (rows.get(row, "id"), rows.get(row, "rev")) {
+        (Some(DataValue::Int(id)), Some(DataValue::Int(rev))) if *id > 0 && *rev > 0 => {
+            Ok((DataRowId::new(*id), DataRevision::new(*rev)))
+        },
+        _ => Err("project rows are missing revisions; reload and retry".to_owned()),
+    }
+}
+
+/// Guard the matching rows, including their absence. Never plan from a partial registry.
+pub fn assert_projects(rows: &DataRows, column: &str, values: &[&str]) -> Result<Mutation, String> {
+    complete(rows)?;
+    let revisions = rows
+        .rows
+        .iter()
+        .filter(|row| {
+            matches!(rows.get(row, column), Some(DataValue::Text(value)) if values.contains(&value.as_str()))
+        })
+        .map(|row| revision_of(rows, row))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Mutation::AssertRows {
         entity: "project".into(),
         filter: Pred::is_in(column, values.iter().copied()),
         rows: revisions,
     })
+}
+
+/// Discover projects for these checkouts, with the writes that store what changed.
+///
+/// Every decision [`discover`] makes depends on the whole registry: which project owns a
+/// folder, which name is free, which discovered projects a shallower root absorbs. A delete
+/// also carries no revision of its own. So the batch first asserts every row that was read,
+/// and any other writer's edit in between makes it conflict. An unchanged registry needs no
+/// write at all.
+pub fn plan_discovery(
+    rows: &DataRows,
+    repositories: &[Repository],
+) -> Result<(Registry, Vec<Mutation>), String> {
+    complete(rows)?;
+    let registry = rows
+        .rows
+        .iter()
+        .map(|row| Ok((text_at(rows, row, "name"), revision_of(rows, row)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let before = from_rows(rows);
+    let mut after = before.clone();
+    discover(&mut after, repositories);
+    let mut mutations = diff_mutations(&before, &after);
+    if mutations.is_empty() {
+        return Ok((after, mutations));
+    }
+    for mutation in &mut mutations {
+        if let Mutation::Put {
+            uid, expect_rev, ..
+        } = mutation
+        {
+            let read = registry.iter().find(|(name, _)| name == uid);
+            *expect_rev = Some(read.map_or(REV_ABSENT, |(_, (_, rev))| *rev));
+        }
+    }
+    mutations.insert(
+        0,
+        Mutation::AssertRows {
+            entity: "project".into(),
+            filter: Pred::not_null("root"),
+            rows: registry.into_iter().map(|(_, revision)| revision).collect(),
+        },
+    );
+    Ok((after, mutations))
 }
 
 pub fn plan_rename(rows: &DataRows, name: &str, new_name: &str) -> Result<Change, String> {

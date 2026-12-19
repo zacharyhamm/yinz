@@ -58,6 +58,7 @@ nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "sign
 
 [dev-dependencies]
 yinz-builtins = { path = "../yinz-builtins" }
+project-store = { path = "../default-plugins/project-store" }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["test-support"] }
 yinz-panes = { path = "../yinz-panes" }
 yinz-steel = { path = "../yinz-steel", features = ["test-support"] }
