@@ -28,6 +28,7 @@ fn reconfigure_sends_a_plugin_pane_the_updated_client_mode_info_once() {
     config.default_mode = Some(InputMode::Locked);
     config.copy_on_select = false;
     config.hide_session_name = true;
+    config.rounded_corners = true;
     screen
         .reconfigure(config, Keybinds::default(), crate::ClientId::new(1))
         .unwrap();
@@ -46,6 +47,7 @@ fn reconfigure_sends_a_plugin_pane_the_updated_client_mode_info_once() {
     assert_eq!(mode_infos[0].base_mode, Some(InputMode::Locked));
     assert!(mode_infos[0].capabilities.arrow_fonts);
     assert!(mode_infos[0].style.hide_session_name);
+    assert!(mode_infos[0].style.rounded_corners);
 }
 
 #[test]

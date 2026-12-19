@@ -318,6 +318,7 @@ impl Screen {
             mode_info.update_keybinds(keybinds);
             mode_info.update_default_mode(new_default_mode);
             mode_info.update_theme(theme);
+            mode_info.update_rounded_corners(rounded_corners);
             mode_info.update_arrow_fonts(!client_simplified_ui_override.unwrap_or(simplified_ui));
             mode_info.update_hide_session_name(hide_session_name);
             for tab in self.core.tabs.values_mut() {
