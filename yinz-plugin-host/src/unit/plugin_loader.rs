@@ -182,6 +182,7 @@ fn builtin_resolution_loader() {
         "context-menu",
         "agent-exit",
         "agent-policy",
+        "configuration",
         "layout-palette",
         "plugin-palette",
         "link",

@@ -894,9 +894,9 @@ mod steel_sources;
 mod tab_commands;
 
 mod agent_exit_parity;
+mod configuration_parity;
 pub(crate) mod data_parity;
 mod file_finder_parity;
-mod legacy_parity;
 mod link_parity;
 mod multiple_select_parity;
 pub(crate) mod runtime_parity;

@@ -1,7 +1,6 @@
-use crate::tests::plugin_with_replies;
-use serde_json::json;
 use std::collections::BTreeSet;
 use yinz_builtins::{
+    configuration::Configuration,
     configuration_ownership::{generated_slots, Excluded, Exclusion, PendingPreset, Record},
     configuration_presets::{generate, Preset},
     configuration_rebind::{
@@ -11,43 +10,24 @@ use yinz_builtins::{
     },
 };
 use yinz_config::config::Config;
-use yinz_steel::Runtime;
+use yinz_plugin_sdk::{
+    testing::{parent, Harness},
+    Actor, Event, PluginCommand, TypedReply,
+};
 use yinz_types::{
     data::{
         BareKey, InputMode, InputMode::*, KeyModifier, KeyWithModifier, ModeInfo,
-        PluginCapabilities,
+        PluginCapabilities, RebindOutcome,
     },
+    geometry::{Direction, Resize},
     input::{actions::Action, keybinds::Keybinds},
 };
 use KeyModifier::{Alt, Ctrl, Super};
 
-fn configuration() -> Runtime {
-    plugin_with_replies(
-        "configuration",
-        json!({"is_setup_wizard": "false"}),
-        Default::default(),
-    )
-    .0
-}
-
-fn steel_preset(runtime: &mut Runtime, preset: Preset, primary: &str, secondary: &str) -> String {
-    let function = match preset {
-        Preset::Default => "configuration-default-keybinds",
-        Preset::UnlockFirst => "configuration-unlock-first-keybinds",
-    };
-    runtime
-        .invoke(function, vec![json!(primary), json!(secondary)])
-        .unwrap_or_else(|error| panic!("{function} ({primary:?}, {secondary:?}): {error}"))
-        .as_str()
-        .expect("preset KDL string")
-        .to_owned()
-}
-
 #[test]
-fn preset_goldens_match_steel_and_rust() {
+fn preset_goldens_match() {
     use Preset::{Default, UnlockFirst};
 
-    let mut runtime = configuration();
     for (preset, primary, secondary, expected) in [
         (
             Default,
@@ -105,24 +85,377 @@ fn preset_goldens_match_steel_and_rust() {
         ),
     ] {
         let case = format!("{preset:?} ({primary:?}, {secondary:?})");
-        assert_eq!(
-            steel_preset(&mut runtime, preset, primary, secondary),
-            expected,
-            "Steel {case}"
-        );
-        let modifiers = |text: &str| -> BTreeSet<KeyModifier> {
-            text.split_whitespace()
-                .map(|key| key.parse().unwrap())
-                .collect()
-        };
-        let primary = modifiers(primary);
-        let secondary = modifiers(secondary);
         for _ in 0..2 {
             assert_eq!(
-                generate(preset, &primary, &secondary),
+                generate(preset, &named(primary), &named(secondary)),
                 expected,
-                "Rust {case}"
+                "{case}"
             );
+        }
+    }
+}
+
+fn named(modifiers: &str) -> Modifiers {
+    modifiers
+        .split_whitespace()
+        .map(|key| key.parse().unwrap())
+        .collect()
+}
+
+fn preset(locked: bool) -> Preset {
+    if locked {
+        Preset::UnlockFirst
+    } else {
+        Preset::Default
+    }
+}
+
+#[test]
+fn every_preset_parses_with_palette_agent_selection_and_notifications() {
+    for (primary, secondary, locked) in [
+        ("Ctrl", "Alt", false),
+        ("Ctrl", "Alt", true),
+        ("Alt", "Ctrl", true),
+        ("", "Alt", false),
+        ("Ctrl", "", false),
+        ("", "", false),
+        ("Ctrl", "Ctrl", false),
+        ("Ctrl Shift", "Alt Super", false),
+        ("Ctrl", "Alt Shift", false),
+    ] {
+        let source = generate(preset(locked), &named(primary), &named(secondary));
+        for plugin in ["session-manager", "layout-manager", "plugin-manager"] {
+            assert!(!source.contains(plugin));
+        }
+        let config = Config::from_kdl(&source, None).unwrap();
+        let saved = Config::from_kdl(&config.to_string(false).unwrap(), None).unwrap();
+        let key = |s: &str| -> KeyWithModifier { s.parse().unwrap() };
+        let return_key = key(&format!("{secondary} u"));
+        for config in [&config, &saved] {
+            if locked {
+                assert_eq!(config.options.default_mode, Some(InputMode::Locked));
+                assert_eq!(
+                    config.keybinds.0[&InputMode::Notifications][&key("Esc")],
+                    vec![Action::SwitchToMode {
+                        input_mode: InputMode::Locked
+                    }]
+                );
+                assert_eq!(
+                    config.keybinds.0[&InputMode::Locked][&key(&format!("{primary} g"))],
+                    vec![Action::SwitchToMode {
+                        input_mode: InputMode::Normal
+                    }]
+                );
+                assert!(config
+                    .keybinds
+                    .get_actions_for_key_in_mode(&InputMode::Locked, &return_key)
+                    .is_none());
+                assert_eq!(
+                    config.keybinds.0[&InputMode::Normal][&return_key],
+                    vec![Action::ReturnFromNotification]
+                );
+            }
+            for binding in ["w", "p", "l"] {
+                assert_eq!(
+                    config.keybinds.0[&InputMode::Session][&key(binding)],
+                    vec![
+                        Action::SwitchToMode {
+                            input_mode: if locked {
+                                InputMode::Locked
+                            } else {
+                                InputMode::Normal
+                            }
+                        },
+                        Action::ToggleCommandPalette
+                    ],
+                    "primary={primary:?}, secondary={secondary:?}, locked={locked}"
+                );
+            }
+            for (binding, action) in [
+                ("{", Action::MovePaneToPreviousTabGroup),
+                ("}", Action::MovePaneToNextTabGroup),
+            ] {
+                assert_eq!(
+                    config.keybinds.0[&InputMode::Tab][&key(binding)],
+                    vec![
+                        action,
+                        Action::SwitchToMode {
+                            input_mode: InputMode::Normal
+                        }
+                    ]
+                );
+            }
+            for mode in config.keybinds.0.keys().copied() {
+                let actions = config
+                    .keybinds
+                    .get_actions_for_key_in_mode(&mode, &key(&format!("{secondary} a")));
+                if secondary.is_empty() || matches!(mode, InputMode::Locked | InputMode::Select) {
+                    assert!(
+                        !actions.is_some_and(
+                            |actions| actions.contains(&Action::ActivateLastNotification)
+                        )
+                    );
+                } else {
+                    assert_eq!(
+                        actions,
+                        Some(&vec![Action::ActivateLastNotification]),
+                        "{mode:?}"
+                    );
+                }
+                let return_actions = config
+                    .keybinds
+                    .get_actions_for_key_in_mode(&mode, &return_key);
+                if secondary.is_empty()
+                    || matches!(
+                        mode,
+                        InputMode::Locked | InputMode::Select | InputMode::Notifications
+                    )
+                {
+                    assert!(
+                        config.keybinds.0[&mode]
+                            .values()
+                            .all(|actions| !actions.contains(&Action::ReturnFromNotification)),
+                        "{mode:?}"
+                    );
+                } else if matches!(mode, InputMode::RenameTab | InputMode::RenamePane) {
+                    assert_eq!(return_actions, Some(&vec![Action::NoOp]), "{mode:?}");
+                } else {
+                    assert_eq!(
+                        return_actions,
+                        Some(&vec![Action::ReturnFromNotification]),
+                        "{mode:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                config.keybinds.0[&InputMode::Tab][&key("g")][0],
+                Action::NewTabGroup
+            );
+            assert!(matches!(
+                config.keybinds.0[&InputMode::Tab][&key("1")][0],
+                Action::GoToTabInGroup { .. }
+            ));
+            assert_eq!(
+                config.keybinds.0[&InputMode::Session][&key("n")],
+                vec![Action::SwitchToMode {
+                    input_mode: InputMode::Notifications
+                }]
+            );
+            assert_eq!(
+                config.keybinds.0[&InputMode::Notifications][&key("Enter")],
+                vec![Action::ActivateNotification]
+            );
+            assert!(config.keybinds.0[&InputMode::Agent].contains_key(&key("n")));
+            assert_eq!(
+                config.keybinds.0[&InputMode::Agent][&key("a")],
+                vec![
+                    Action::SwitchToMode {
+                        input_mode: config.options.default_mode.unwrap_or_default()
+                    },
+                    Action::OpenAgents
+                ]
+            );
+            assert!(config.keybinds.0[&InputMode::Select].contains_key(&key("Enter")));
+        }
+    }
+}
+
+#[test]
+fn group_shortcuts_follow_secondary_navigation_and_round_trip() {
+    for (primary, secondary) in [
+        ("Ctrl", "Alt"),
+        ("", "Alt"),
+        ("Ctrl", "Ctrl"),
+        ("Ctrl Shift", "Alt Super"),
+        ("Ctrl", "Alt Shift"),
+        ("Ctrl", "Shift"),
+        ("", "Alt Shift"),
+        ("Alt Shift", "Alt Shift"),
+        ("Ctrl", ""),
+        ("", ""),
+    ] {
+        for locked in [false, true] {
+            let source = generate(preset(locked), &named(primary), &named(secondary));
+            let config = Config::from_kdl(&source, None).unwrap();
+            let saved = Config::from_kdl(&config.to_string(false).unwrap(), None).unwrap();
+            for config in [&config, &saved] {
+                for (letter, direction, action) in [
+                    ("h", Direction::Left, Action::GoToPreviousTabGroup),
+                    ("l", Direction::Right, Action::GoToNextTabGroup),
+                ] {
+                    let shortcut: KeyWithModifier =
+                        format!("{secondary} Shift {letter}").parse().unwrap();
+                    for (mode, bindings) in &config.keybinds.0 {
+                        let navigation_available = if locked {
+                            matches!(mode, InputMode::Normal | InputMode::Locked)
+                        } else {
+                            !matches!(mode, InputMode::Locked | InputMode::Select)
+                        };
+                        let available = if secondary.is_empty() {
+                            *mode == InputMode::Tab
+                        } else {
+                            navigation_available
+                                && !secondary.split_whitespace().any(|m| m == "Shift")
+                        };
+                        if !secondary.is_empty() && navigation_available {
+                            let navigation: KeyWithModifier =
+                                format!("{secondary} {letter}").parse().unwrap();
+                            let expected = if secondary == "Shift" && *mode == InputMode::Resize {
+                                Action::Resize {
+                                    resize: Resize::Decrease,
+                                    direction: Some(direction),
+                                }
+                            } else {
+                                Action::MoveFocusOrTab { direction }
+                            };
+                            assert_eq!(
+                                bindings.get(&navigation).and_then(|actions| actions.first()),
+                                Some(&expected),
+                                "primary={primary:?}, secondary={secondary:?}, locked={locked}, mode={mode:?}",
+                            );
+                        }
+                        let group_bindings: Vec<_> = bindings
+                            .iter()
+                            .filter(|(_, actions)| actions.contains(&action))
+                            .collect();
+                        let expected = vec![action.clone()];
+                        assert_eq!(
+                            group_bindings,
+                            if available { vec![(&shortcut, &expected)] } else { vec![] },
+                            "primary={primary:?}, secondary={secondary:?}, locked={locked}, mode={mode:?}",
+                        );
+                    }
+                    if !secondary.is_empty() && secondary != "Shift" {
+                        let old: KeyWithModifier = letter.to_uppercase().parse().unwrap();
+                        assert!(!config.keybinds.0[&InputMode::Tab].contains_key(&old));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Through the pane itself. Its other tests cannot parse a generated preset.
+#[test]
+fn secondary_modifier_changes_move_notification_shortcut_and_preserve_exclusions() {
+    for locked in [false, true] {
+        for secondary in [&[Super][..], &[KeyModifier::Shift, Super][..], &[][..]] {
+            let case = format!("secondary={secondary:?}, locked={locked}");
+            let source = generate(preset(locked), &modifiers(&[Ctrl]), &modifiers(&[Alt]));
+            let config = Config::from_kdl(&source, None).unwrap();
+            let base = if locked { Locked } else { Normal };
+            let info = mode_info(&config, base, Some(true));
+
+            let mut draft = RebindDraft::default();
+            draft.refresh(&info, None);
+            draft.recognize(&[]);
+            draft.toggle_modifier(ModifierField::Secondary, Alt);
+            for modifier in secondary {
+                draft.toggle_modifier(ModifierField::Secondary, *modifier);
+            }
+
+            let mut pane = Harness::start(Configuration::default(), parent()).unwrap();
+            let actor = Actor {
+                id: 1,
+                generation: None,
+            };
+            let unit = |pane: &mut Harness<Configuration>, command| {
+                pane.expect(command, TypedReply::Unit(())).unwrap();
+            };
+            use yinz_types::data::EventType;
+            unit(
+                &mut pane,
+                PluginCommand::Subscribe(
+                    [
+                        EventType::Key,
+                        EventType::FailedToWriteConfigToDisk,
+                        EventType::ModeUpdate,
+                    ]
+                    .into(),
+                ),
+            );
+            let ids = serde_json::json!({
+                "plugin_id": 1, "yinz_pid": 5, "initial_cwd": "/work",
+                "client_id": 1, "hostname": "test", "host_id": "",
+            });
+            pane.expect_raw(serde_json::json!("GetPluginIds"), Ok(ids));
+            unit(
+                &mut pane,
+                PluginCommand::RenamePluginPane(
+                    yinz_types::internal_ids::PluginId::new(parent().plugin.id),
+                    "Configuration".into(),
+                ),
+            );
+            pane.load(actor.clone(), Default::default(), false).unwrap();
+            pane.update(actor.clone(), Event::ModeUpdate(info)).unwrap();
+            let mut press = |pane: &mut Harness<Configuration>, keys: &[&str]| {
+                for chord in keys {
+                    let event = Event::Key(key(chord));
+                    pane.update(actor.clone(), event).unwrap();
+                }
+            };
+            press(&mut pane, &["Down", "Right", "Down", "SPACE"]); // Remove Alt.
+            if !secondary.is_empty() {
+                press(&mut pane, &["Down", "SPACE"]); // Add Super.
+                if secondary.contains(&KeyModifier::Shift) {
+                    press(&mut pane, &["Down", "SPACE"]);
+                }
+            }
+            let plan = draft.plan_live();
+            if locked && secondary.is_empty() {
+                // Without a modifier, "o" would run two actions in Normal mode.
+                assert!(
+                    matches!(
+                        &plan,
+                        Err(Conflict::Binding { mode: Normal, key: bound, reason: BindingConflict::Occupied { .. } })
+                            if *bound == key("o")
+                    ),
+                    "{case}: {plan:?}"
+                );
+                press(&mut pane, &["Enter"]);
+                pane.verify().unwrap();
+                continue;
+            }
+            let edits = plan.unwrap().edits;
+            pane.expect(
+                PluginCommand::RebindKeysGuarded {
+                    keys_to_rebind: edits.keys_to_rebind.clone(),
+                    keys_to_unbind: edits.keys_to_unbind.clone(),
+                    write_config_to_disk: false,
+                    expected: Box::new(draft.expected().unwrap()),
+                },
+                TypedReply::Rebind(RebindOutcome::Applied),
+            )
+            .unwrap();
+            press(&mut pane, &["Enter"]);
+            pane.verify().unwrap();
+
+            let notifications: Vec<_> = edits
+                .keys_to_rebind
+                .iter()
+                .filter(|(_, _, actions)| *actions == [Action::ActivateLastNotification])
+                .map(|(mode, key, _)| (*mode, key.clone()))
+                .collect();
+            assert_eq!(
+                notifications.len(),
+                if secondary.is_empty() { 0 } else { 15 },
+                "{case}"
+            );
+            let mut moved = key("a");
+            moved.key_modifiers = modifiers(secondary);
+            for mode in config.keybinds.0.keys() {
+                let excluded = matches!(mode, Locked | Select);
+                assert_eq!(
+                    edits.keys_to_unbind.contains(&(*mode, key("Alt a"))),
+                    !excluded,
+                    "mode={mode:?}, {case}"
+                );
+                assert_eq!(
+                    notifications.contains(&(*mode, moved.clone())),
+                    !excluded && !secondary.is_empty(),
+                    "mode={mode:?}, {case}"
+                );
+            }
         }
     }
 }
@@ -157,18 +490,6 @@ fn preset_matrix(mut check: impl FnMut(Preset, &str, &str, String)) {
             }
         }
     }
-}
-
-#[test]
-fn preset_matrix_matches_steel() {
-    let mut runtime = configuration();
-    preset_matrix(|preset, primary, secondary, source| {
-        assert_eq!(
-            source,
-            steel_preset(&mut runtime, preset, primary, secondary),
-            "{preset:?} ({primary:?}, {secondary:?})"
-        );
-    });
 }
 
 #[test]

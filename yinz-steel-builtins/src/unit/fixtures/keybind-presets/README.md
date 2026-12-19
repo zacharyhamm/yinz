@@ -1,9 +1,11 @@
 # Configuration preset goldens
 
 These files contain the verbatim KDL strings returned by the Configuration
-plugin at `9928a744990e38921a98ebe58c26e379a065319b`. The builtin mock host
-loaded `configuration.scm` with `is_setup_wizard` set to `false` and called
-the exported Steel functions via `Runtime::invoke`.
+plugin at `9928a744990e38921a98ebe58c26e379a065319b`, when it was written in
+Steel. The builtin mock host loaded `configuration.scm` with `is_setup_wizard`
+set to `false` and called the exported Steel functions via `Runtime::invoke`.
+The tests now compare them with `yinz_builtins::configuration_presets::generate`,
+which replaced those functions.
 
 | Fixture | Steel function | Primary | Secondary |
 |---|---|---|---|

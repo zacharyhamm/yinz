@@ -143,6 +143,25 @@ compare commands, update decisions and cells, with six differences:
 - The original did not redraw when Ctrl+C cleared a search. The pointer can only select rows that
   are on screen, so the plugin redraws to show the full list again. The replay expects that redraw.
 
+The configuration recordings also replay against the Rust plugin that replaced its Scheme port.
+They compare the load and preset commands, update decisions and cells. The recorded keymap
+predates the notification shortcuts, so it matches no preset and the replay first confirms the
+leaders that the pane found. The recordings have no session name, so the pane reads and stores no
+ownership. These are the only intended differences:
+
+- The pane sends `RebindKeysGuarded` instead of `RebindKeys`. It moves the shortcuts that are live,
+  where the original bound every generated shortcut again. The test compares each shared binding
+  and accounts for every other one.
+- The pane refuses a leader that the keyboard cannot send, so the replay says that it can send
+  exact chords.
+- With Alt Esc as the toggle of a keymap that has none in Select mode, the pane changes nothing.
+- It shows an applied leader at once and no leader for an empty keymap. The original showed the
+  former leader in both cases.
+- A line that does not fit is clipped, has a shorter form, or wraps within the pane. The original
+  wrapped it at the edge and scrolled. The test lists every row that differs, by size.
+- The first run has three steps instead of one. Its unit tests cover them, and the recording of
+  the single step is kept without a replay.
+
 The fixture files are not edited.
 
 ## Run the comparisons

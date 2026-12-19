@@ -10,17 +10,13 @@ fn fresh_install_omits_retired_notes_and_todos() {
 }
 
 #[test]
-fn fresh_install_keeps_only_the_project_module_that_configuration_uses() {
+fn fresh_install_omits_retired_project_store_sources() {
     let data = tempfile::tempdir().unwrap();
     install(&asset_dir(), data.path()).unwrap();
     let root = data.path().join("plugins/builtins");
     assert!(!root.join("project-store.scm").exists());
     assert!(!root.join("shared/archive.scm").exists());
-    let modules: Vec<_> = std::fs::read_dir(root.join("project-store"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(modules, ["common.scm"]);
+    assert!(!root.join("project-store").exists());
     assert!(root.join("project-store.integration.test.scm").is_file());
     let error = builtin_path(data.path(), "project-store").unwrap_err();
     assert!(

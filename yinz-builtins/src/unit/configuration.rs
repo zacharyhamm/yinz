@@ -1017,6 +1017,7 @@ fn applying_leaders_rebinds_all_modes_preserves_escape_enter_and_unrelated_actio
         InputMode::Scroll,
         InputMode::Session,
         InputMode::Agent,
+        InputMode::Select,
         InputMode::Notifications,
     ] {
         let agent = if mode == InputMode::Agent {
@@ -1024,10 +1025,15 @@ fn applying_leaders_rebinds_all_modes_preserves_escape_enter_and_unrelated_actio
         } else {
             InputMode::Agent
         };
-        for (chord, action) in [("Super q", KeyAction::Quit), ("Super e", switch(agent))] {
-            let bound = (mode, key(chord), vec![action]);
-            assert!(edits.keys_to_rebind.contains(&bound), "{bound:?}");
-        }
+        let quit = (mode, key("Super q"), vec![KeyAction::Quit]);
+        // No preset binds Quit in Select mode, so there is nothing to move.
+        assert_eq!(
+            edits.keys_to_rebind.contains(&quit),
+            mode != InputMode::Select,
+            "{mode:?}"
+        );
+        let agent = (mode, key("Super e"), vec![switch(agent)]);
+        assert!(edits.keys_to_rebind.contains(&agent), "{mode:?}");
     }
     let unlock = (
         InputMode::Locked,

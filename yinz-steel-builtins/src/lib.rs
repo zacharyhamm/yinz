@@ -99,10 +99,6 @@ mod bar_tips_tests;
 mod fixture_tests;
 
 #[cfg(test)]
-#[path = "unit/configuration_ui.rs"]
-mod configuration_ui_tests;
-
-#[cfg(test)]
 #[path = "unit/configuration_presets.rs"]
 mod configuration_preset_tests;
 

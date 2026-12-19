@@ -119,7 +119,9 @@ impl Canvas {
                 .find(|help| width(help) <= self.columns)
                 .or(help.last());
             if let Some(help) = help {
-                self.text(keys(help), 0, last);
+                // Blanks hide a list that reaches this row.
+                let blanks = " ".repeat(self.columns.saturating_sub(width(help)));
+                self.text(keys(&format!("{help}{blanks}")), 0, last);
             }
         }
         for (offset, line) in lines.iter().flat_map(|(lines, ..)| lines).enumerate() {
@@ -399,6 +401,7 @@ pub(crate) fn rebind(view: &Rebind<'_>, rows: usize, columns: usize) -> String {
             "Help: <←↓↑→>/<SPACE>/<ENTER> select/<Ctrl a> save/<Ctrl c> reset/<ESC>",
             "<←↓↑→>/<SPACE>/<ENTER>/<Ctrl a>/<Ctrl c>/<ESC>",
             "<←↓↑→/SPACE/ENTER/^a/^c/ESC>",
+            "<↓↑/SPACE/ENTER/ESC>",
         ],
         message,
         x,
@@ -537,7 +540,7 @@ pub(crate) fn presets(
     canvas.text(
         Text::new(leaders)
             .color_range(2, ..label)
-            .color_substring(3, &primary)
+            .color_substring(3, if wide { &primary } else { "Ctrl," })
             .color_substring(0, &secondary),
         x,
         y + if tall { 13 } else { 10 },
@@ -546,6 +549,8 @@ pub(crate) fn presets(
         &[
             "Help: <↓↑> - navigate, <ENTER> - apply, <Ctrl a> - apply & save, <ESC> - close",
             "Help: <↓↑> / <ENTER> / <Ctrl a> / <ESC>",
+            "<↓↑>/<ENTER>/<Ctrl a>/<ESC>",
+            "<↓↑/ENTER/^a/ESC>",
         ],
         message,
         x,

@@ -1002,9 +1002,12 @@ fn conflict_text(conflict: &Conflict, unlock_first: bool) -> String {
         BindingConflict::ProtectedExit => {
             format!("{key} always leaves {mode:?} mode, so it cannot be changed here.")
         },
-        BindingConflict::AmbiguousToggle | BindingConflict::ModifiedExitNeedsCompleteToggle => {
-            format!("{key} also leaves a mode, so it cannot be told apart from the toggle in {mode:?} mode.")
-        },
+        BindingConflict::AmbiguousToggle => format!(
+            "{key} also leaves a mode without being its toggle. Change it in the configuration file."
+        ),
+        BindingConflict::ModifiedExitNeedsCompleteToggle => format!(
+            "{key} is not the toggle in {mode:?} mode, so a key with Enter or Esc cannot replace it. Choose another key."
+        ),
         BindingConflict::MissingPrimaryAnchor | BindingConflict::MissingToggleAnchor => {
             format!("{key} no longer leaves {mode:?} mode. Confirm this leader first.")
         },

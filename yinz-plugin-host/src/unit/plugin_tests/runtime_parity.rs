@@ -552,64 +552,36 @@ impl Pair {
             &format!("{rows}x{cols}"),
         );
     }
-    /// Runs `compare` with the Steel guest's `variable` holding the recorded `legacy` text in
-    /// place of the `current` text it now holds on purpose. The guest must hold exactly
-    /// `current`, and every cell and command is still compared against the recording, including
-    /// the layout around the text. The guest holds `current` again afterwards.
-    pub(crate) fn with_legacy_text(
-        &mut self,
-        variable: &str,
-        legacy: &str,
-        current: &str,
-        compare: impl FnOnce(&mut Self),
-    ) {
-        self.replace_steel_text(variable, current, legacy);
-        compare(self);
-        self.replace_steel_text(variable, legacy, current);
-    }
-    fn replace_steel_text(&mut self, variable: &str, from: &str, to: &str) {
-        let [from, to] = [from, to].map(|text| serde_json::to_string(text).unwrap());
-        let replaced = self
-            .steel
-            .runtime
-            .eval(&format!(
-                "(if (equal? {variable} {from}) (begin (set! {variable} {to}) 1) 0)"
-            ))
-            .unwrap();
-        assert_eq!(
-            replaced.values,
-            ["1"],
-            "the Steel guest's {variable} holds {from}"
-        );
-    }
     pub(crate) fn viewports(&mut self) {
         for (rows, cols) in [(30, 120), (30, 100), (20, 60), (12, 34), (6, 20)] {
             self.render(rows, cols);
         }
     }
-    pub(crate) fn mode(&mut self, locked: bool) {
-        let mut mode = ModeInfo {
-            base_mode: Some(if locked {
-                InputMode::Locked
-            } else {
-                InputMode::Normal
-            }),
-            ..Default::default()
-        };
-        mode.keybinds = super::reference_trace::legacy_keybinds();
-        // The source is a map. Fix its iteration order before either guest sees
-        // the event so captures replay the identical input in another process.
-        mode.keybinds
-            .sort_by_key(|(mode, _)| serde_json::to_string(mode).unwrap());
-        for (_, bindings) in &mut mode.keybinds {
-            // Replay the defaults captured before the latest-notification shortcut existed.
-            bindings.retain(|(_, actions)| {
-                !actions.contains(&yinz_types::input::actions::Action::ActivateLastNotification)
-            });
-            bindings.sort_by_key(|(key, _)| serde_json::to_string(key).unwrap());
-        }
-        self.event(Event::ModeUpdate(mode));
+}
+
+/// The default keymap as it was when the recordings were made.
+pub(crate) fn recorded_mode(locked: bool) -> ModeInfo {
+    let mut mode = ModeInfo {
+        base_mode: Some(if locked {
+            InputMode::Locked
+        } else {
+            InputMode::Normal
+        }),
+        ..Default::default()
+    };
+    mode.keybinds = super::reference_trace::legacy_keybinds();
+    // The source is a map. Fix its iteration order before either guest sees
+    // the event so captures replay the identical input in another process.
+    mode.keybinds
+        .sort_by_key(|(mode, _)| serde_json::to_string(mode).unwrap());
+    for (_, bindings) in &mut mode.keybinds {
+        // Replay the defaults captured before the latest-notification shortcut existed.
+        bindings.retain(|(_, actions)| {
+            !actions.contains(&yinz_types::input::actions::Action::ActivateLastNotification)
+        });
+        bindings.sort_by_key(|(key, _)| serde_json::to_string(key).unwrap());
     }
+    mode
 }
 
 // Compare the original ordered mutations while checking the new revision contract separately.
