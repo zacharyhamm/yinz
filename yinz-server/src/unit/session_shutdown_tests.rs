@@ -411,3 +411,25 @@ fn panic_reporting_releases_poisoned_locks_even_when_the_server_queue_is_full() 
         matches!(panic_receiver.try_recv().unwrap().0, ServerInstruction::Error(message) if message.contains("injected panic"))
     );
 }
+
+#[test]
+fn a_kill_confirms_to_every_requester_already_queued_behind_it() {
+    let completion = |id, report_progress| ServerInstruction::KillSessionWithCompletion {
+        client_id: ClientId::new(id),
+        report_progress,
+    };
+    for (first, expected) in [
+        // An update retires its source without waiting for confirmation.
+        (ServerInstruction::KillSession, vec![]),
+        (completion(1, false), vec![(ClientId::new(1), false)]),
+    ] {
+        let (to_server, server_receiver) = channels::unbounded();
+        let to_server = SenderWithContext::new(to_server);
+        to_server.send(completion(2, true)).unwrap();
+        to_server.send(ServerInstruction::KillSession).unwrap();
+        to_server.send(completion(3, false)).unwrap();
+        let mut expected = expected;
+        expected.extend([(ClientId::new(2), true), (ClientId::new(3), false)]);
+        assert_eq!(confirmed_kill_requests(first, &server_receiver), expected);
+    }
+}

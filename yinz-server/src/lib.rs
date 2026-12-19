@@ -1651,8 +1651,8 @@ fn run_server(
     let mut starting_session = None;
     let mut kill_session = false;
     let mut update_requests = update::PendingRequests::default();
-    let mut kill_completion_client = None;
-    let mut kill_progress_client = None;
+    let mut kill_completion_clients = Vec::new();
+    let mut kill_progress_clients = Vec::new();
     // Until a first client has initialised the session, the wait is bounded by
     // this one deadline. The client that spawned this server gives up on it
     // after `CONNECT_TO_SERVER_TIMEOUT` (30s) and exits with no way to kill
@@ -2569,14 +2569,12 @@ fn run_server(
                             .non_fatal();
                     }
                     log::info!("shutdown: KillSession received");
-                    if let ServerInstruction::KillSessionWithCompletion {
-                        client_id,
-                        report_progress,
-                    } = instruction
+                    for (client_id, report_progress) in
+                        confirmed_kill_requests(instruction, &server_receiver)
                     {
-                        kill_completion_client = Some(client_id);
+                        kill_completion_clients.push(client_id);
                         if report_progress {
-                            kill_progress_client = Some(client_id);
+                            kill_progress_clients.push(client_id);
                             os_input
                                 .send_to_client(client_id, ServerToClientMsg::KillSessionProgress)
                                 .non_fatal();
@@ -2589,7 +2587,7 @@ fn run_server(
                         .context("access server session state")?
                         .client_ids();
                     for client_id in client_ids {
-                        if Some(client_id) == kill_completion_client {
+                        if kill_completion_clients.contains(&client_id) {
                             continue;
                         }
                         let _ = os_input.send_to_client(
@@ -3436,9 +3434,9 @@ fn run_server(
 
     let shutdown_started = std::time::Instant::now();
     let mut progress = || {
-        if let Some(client_id) = kill_progress_client {
+        for client_id in &kill_progress_clients {
             os_input
-                .send_to_client(client_id, ServerToClientMsg::KillSessionProgress)
+                .send_to_client(*client_id, ServerToClientMsg::KillSessionProgress)
                 .non_fatal();
         }
     };
@@ -3468,7 +3466,7 @@ fn run_server(
     // Taken out under the lock and dropped outside it: those joins must not run with the write
     // lock held, or route threads still blocked on `session_data.read()` stay
     // blocked for the whole shutdown instead of seeing the socket close.
-    let tracking = if kill_completion_client.is_some() {
+    let tracking = if !kill_completion_clients.is_empty() {
         os_input.begin_confirmed_pty_host_shutdown()
     } else {
         Ok(())
@@ -3518,16 +3516,23 @@ fn run_server(
         "shutdown: orphan cleanup returned at {:?}",
         shutdown_started.elapsed()
     );
-    if let Some(client_id) = kill_completion_client {
-        let error = owned_teardown
-            .and(cleanup)
+    let teardown = owned_teardown.and(cleanup);
+    if kill_completion_clients.is_empty() {
+        teardown.non_fatal();
+    } else {
+        let error = teardown
             .err()
             .map(|e| format!("shutdown incomplete: {e:#}"));
-        os_input
-            .send_to_client(client_id, ServerToClientMsg::KillSessionComplete { error })
-            .non_fatal();
-    } else {
-        owned_teardown.and(cleanup).non_fatal();
+        for client_id in kill_completion_clients {
+            os_input
+                .send_to_client(
+                    client_id,
+                    ServerToClientMsg::KillSessionComplete {
+                        error: error.clone(),
+                    },
+                )
+                .non_fatal();
+        }
     }
 
     // Every break above sends the clients an `Exit` first, but sending only
@@ -3539,6 +3544,27 @@ fn run_server(
         "shutdown: client writers flushed at {:?}",
         shutdown_started.elapsed()
     );
+}
+
+/// The clients waiting for this shutdown's outcome, and whether each wants progress replies.
+///
+/// Kill requests can race, such as an update retiring its source server while someone kills the
+/// session. One queued behind `first` waits for the same teardown, and the `Exit` other clients
+/// get would tell it that the teardown was unconfirmed.
+fn confirmed_kill_requests(
+    first: ServerInstruction,
+    queued: &channels::Receiver<(ServerInstruction, yinz_types::diagnostics::ErrorContext)>,
+) -> Vec<(ClientId, bool)> {
+    std::iter::once(first)
+        .chain(queued.try_iter().map(|(instruction, _)| instruction))
+        .filter_map(|instruction| match instruction {
+            ServerInstruction::KillSessionWithCompletion {
+                client_id,
+                report_progress,
+            } => Some((client_id, report_progress)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The directory a new session's first panes open in, when one was asked for: the client's

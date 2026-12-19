@@ -1409,7 +1409,8 @@ pub async fn async_kill_session_with_completion(path: &std::path::Path) -> io::R
                 return Err(io::Error::other(error))
             },
             ServerToClientMsg::Exit { .. } => {
-                return Err(io::Error::other(
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
                     "server exited without confirming shutdown completion",
                 ))
             },

@@ -416,10 +416,15 @@ fn cleanup(root: &Path, sockets: &Path, storage: Option<&Path>) -> Result<()> {
                 .map_err(|_| anyhow!("fixture shutdown thread panicked"))?;
             if let Err(error) = result {
                 // Missing/refused endpoints are retried while ownership remains held; they
-                // never authorize deletion. Preserve other errors even if ownership drains.
+                // never authorize deletion. So is a server that was already exiting when the
+                // request reached it: an update retires its source server by itself, and
+                // ownership and the supervisor sweep below still prove that it is gone.
+                // Preserve other errors even if ownership drains.
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionAborted
                 ) {
                     attempted.remove(&identity);
                 } else {
