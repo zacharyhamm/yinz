@@ -737,6 +737,14 @@ fn run_service() -> yinz_steel::Runtime {
           (as-call "adopt-arrived-runs"))
         (define (relocate pane host) (as-map-set! "hosts" pane host) (as-call "relocate-run" pane))
         (define (release pane) (as-call "finish-run" pane "Released" 30))
+        (define (record-hook pane raw)
+          (as-call "record-event" pane "claude" (hash-ref (as-model "HookEvent" (yinz-json-string raw)) "Ok") 25))
+        ;; Archive a summary the way summaries.scm does, whoever owns the run.
+        (define (summarize text)
+          (define run (as-model "PushSummaryEntry" (as-call "load-run" "claude:handoff") text 20))
+          (set! run (hash-insert run "summarized_revision" (hash-ref run "revision")))
+          (set! run (hash-insert run "summary" (hash "text" text "awaiting" #f "title" "" "hash" 0 "created_at_ms" 20)))
+          (as-map-set! "dirty-runs" "claude:handoff" run))
         (define (persist-now) (as-call "persist"))
         (define (repair args) (as-call "repair-history" args))
         (define (repair-preview) (as-call "repair-snapshot" (hash "run_id" "claude:handoff")))
@@ -980,6 +988,179 @@ fn release_after_a_failed_rename_closes_the_row_under_the_new_name() {
         assert_eq!(closed["rev"], 11, "stored host: {stored_host:?}");
         assert_eq!(closed["dirty"], json!({}));
         assert_eq!(closed["released"], json!({}));
+    }
+}
+
+/// Another server's agent took the run while this server's pane stayed on it.
+#[test]
+fn nothing_this_server_does_changes_the_header_of_a_run_that_was_taken() {
+    for (host, session) in [("other-host", "session"), ("host", "other-session")] {
+        for step in ["event", "relocate", "rename", "release", "end"] {
+            for is_known in [true, false] {
+                let case = format!("{step} on {host}/{session}, takeover known: {is_known}");
+                let mut runtime = run_service();
+                let mut invoke = |name: &str, args| runtime.invoke(name, args).unwrap();
+                invoke("own", vec![json!("host"), json!("session")]);
+                let original = result_entry(1, "original");
+                let run = handoff_run("host", "session", std::slice::from_ref(&original));
+                invoke("set-store", vec![run, json!(10)]);
+                invoke("restore", vec![]);
+                invoke("append-local", vec![json!(7), json!("unsaved")]);
+                let mut taken = handoff_run(host, session, &[original]);
+                taken["pane_id"] = json!(3);
+                taken["cwd"] = json!("/there");
+                taken["host"] = json!("there-box");
+                invoke("set-store", vec![taken.clone(), json!(11)]);
+                if is_known {
+                    invoke("persist-now", vec![]);
+                    let merged = invoke("snapshot", vec![]);
+                    assert_eq!(merged["rev"], 12, "{case}");
+                    assert_eq!(merged["runs"]["7"], merged["stored"], "{case}");
+                }
+                let hook = |name: &str| {
+                    json!({"hook_event_name":name, "session_id":"handoff", "cwd":"/here",
+                        "prompt_id":"turn", "prompt":"from here"})
+                };
+                match step {
+                    "event" => invoke("record-hook", vec![json!(7), hook("UserPromptSubmit")]),
+                    "relocate" => invoke("relocate", vec![json!(7), json!("build-box")]),
+                    "rename" => invoke("rename", vec![json!("new-name")]),
+                    "release" => invoke("release", vec![json!(7)]),
+                    _ => invoke("record-hook", vec![json!(7), hook("SessionEnd")]),
+                };
+                let before = invoke("snapshot", vec![]);
+                invoke("persist-now", vec![]);
+                let after = invoke("snapshot", vec![]);
+                if is_known && step != "event" {
+                    assert_eq!(after["attempts"], before["attempts"], "{case}");
+                }
+                let mut header = after["stored"].clone();
+                let entries = header["entries"].take();
+                let texts: Vec<_> = entries
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["text"].as_str().unwrap())
+                    .collect();
+                let mut expected = vec!["original", "unsaved"];
+                expected.extend((step == "event").then_some("from here"));
+                assert_eq!(texts, expected, "{case}");
+                for (field, value) in taken.as_object().unwrap() {
+                    if field == "revision" {
+                        assert_eq!(header[field], expected.len(), "{case}");
+                    } else if field != "entries" {
+                        assert_eq!(header[field], *value, "{case}: {field}");
+                    }
+                }
+                for field in ["origin_run_id", "previous_run_id", "bubblewrap"] {
+                    assert_eq!(header[field], json!(null), "{case}: {field}");
+                }
+                for pending in ["dirty", "released", "adoptions"] {
+                    assert_eq!(after[pending], json!({}), "{case}: {pending}");
+                }
+                invoke("persist-now", vec![]);
+                assert_eq!(invoke("snapshot", vec![]), after, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn release_after_an_unsaved_rename_survives_another_write_to_the_row() {
+    for stored_host in ["host", ""] {
+        let mut runtime = run_service();
+        let mut invoke = |name: &str, args| runtime.invoke(name, args).unwrap();
+        invoke("own", vec![json!("host"), json!("old-name")]);
+        let mut run = handoff_run(stored_host, "old-name", &[result_entry(1, "original")]);
+        invoke("set-store", vec![run.clone(), json!(10)]);
+        invoke("restore", vec![]);
+        invoke("rename", vec![json!("new-name")]);
+        invoke("release", vec![json!(7)]);
+        // An archived summary is written under the old name before the rename is.
+        run["summary"] =
+            json!({"text":"archive", "awaiting":false, "title":"", "hash":0, "created_at_ms":20});
+        invoke("set-store", vec![run.clone(), json!(11)]);
+        invoke("persist-now", vec![]);
+        let closed = invoke("snapshot", vec![]);
+        let stored = &closed["stored"];
+        assert_eq!(stored["host_id"], "host", "stored host: {stored_host:?}");
+        assert_eq!(stored["yinz_session_name"], "new-name");
+        assert_eq!(stored["outcome"], "closed");
+        assert_eq!(stored["ended_at_ms"], 30);
+        assert_eq!(stored["summary"]["text"], "archive");
+        for pending in ["dirty", "released", "adoptions"] {
+            assert_eq!(closed[pending], json!({}), "{pending}");
+        }
+    }
+}
+
+#[test]
+fn rename_before_a_takeover_does_not_mix_two_owners() {
+    let mut runtime = run_service();
+    let mut invoke = |name: &str, args| runtime.invoke(name, args).unwrap();
+    invoke("own", vec![json!("host"), json!("old-name")]);
+    let entries = [result_entry(1, "original")];
+    let run = handoff_run("host", "old-name", &entries);
+    invoke("set-store", vec![run, json!(10)]);
+    invoke("restore", vec![]);
+    invoke("rename", vec![json!("new-name")]);
+    let taken = handoff_run("other-host", "old-name", &entries);
+    invoke("set-store", vec![taken.clone(), json!(11)]);
+    invoke("persist-now", vec![]);
+    let after = invoke("snapshot", vec![]);
+    assert_eq!(after["stored"], taken);
+    assert_eq!(after["rev"], 11);
+    assert_eq!(after["dirty"], json!({}));
+}
+
+/// An archive can be under a name this session no longer has, so its summary is still wanted.
+#[test]
+fn summary_of_another_servers_run_is_written_only_after_it_ended() {
+    for has_ended in [false, true] {
+        for is_racing in [false, true] {
+            for renames in [false, true] {
+                let case = format!("ended: {has_ended}, racing: {is_racing}, renames: {renames}");
+                let mut runtime = run_service();
+                let mut invoke = |name: &str, args| runtime.invoke(name, args).unwrap();
+                invoke("own", vec![json!("host"), json!("session")]);
+                let entries = [result_entry(1, "original")];
+                let mut run = handoff_run("other-host", "session", &entries);
+                run["summary"] = json!({"text":"theirs", "awaiting":false, "title":"", "hash":0, "created_at_ms":20});
+                if has_ended {
+                    run["outcome"] = json!("closed");
+                    run["ended_at_ms"] = json!(10);
+                }
+                invoke("set-store", vec![run.clone(), json!(10)]);
+                invoke("summarize", vec![json!("ours")]);
+                if renames {
+                    invoke("rename", vec![json!("new-name")]);
+                }
+                if is_racing {
+                    invoke("set-store", vec![run.clone(), json!(11)]);
+                }
+                invoke("persist-now", vec![]);
+                let after = invoke("snapshot", vec![]);
+                let stored = &after["stored"];
+                let texts: Vec<_> = stored["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["text"].as_str().unwrap())
+                    .collect();
+                assert_eq!(texts, ["original", "ours"], "{case}");
+                for field in ["host_id", "yinz_session_name", "outcome", "ended_at_ms"] {
+                    assert_eq!(stored[field], run[field], "{case}: {field}");
+                }
+                let (text, revision) = if has_ended {
+                    ("ours", 2)
+                } else {
+                    ("theirs", 0)
+                };
+                assert_eq!(stored["summary"]["text"], text, "{case}");
+                assert_eq!(stored["summarized_revision"], revision, "{case}");
+                assert_eq!(after["dirty"], json!({}), "{case}");
+            }
+        }
     }
 }
 
@@ -1476,8 +1657,9 @@ fn run_conflicts_merge_history_and_retry_without_losing_revision_guards() {
             assert_eq!(finished[0]["host_id"], "other-host");
             assert_eq!(finished[0]["yinz_session_name"], "other-session");
             assert_eq!(finished[0]["pane_id"], 9);
-            assert_eq!(finished[0]["outcome"], "completed");
-            assert_eq!(finished[0]["ended_at_ms"], 30);
+            // The run is another server's now, so the end of this server's pane does not end it.
+            assert_eq!(finished[0]["outcome"], "active");
+            assert_eq!(finished[0]["ended_at_ms"], json!(null));
             assert_eq!(finished[0]["entries"], moved[0]["entries"]);
             assert_eq!(finished[3], json!({}));
             assert_eq!(finished[6], json!({}));

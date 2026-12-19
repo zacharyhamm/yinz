@@ -3,9 +3,7 @@
 
 (define (dirty run) (as-map-set! "dirty-runs" (hash-ref run "id") run) run)
 (define (publish-id pane-id id) (as-send (hash "SetPaneAgentRun" (hash "pane_id" (hash "Terminal" pane-id) "run_id" id))))
-(define (owned-here? run)
-  (and (equal? (hash-ref run "yinz_session_name") (as-get "session"))
-    (member (hash-ref run "host_id") (list "" (as-get "host")))))
+(define (owned-here? run) (as-owned-by? run (as-get "session")))
 ;; Tool payloads are nearly all of a long run's bytes, and every hook event walks, compares
 ;; and serializes the in-memory run. Once a tool entry is stored, memory keeps only its
 ;; event id and revision for duplicate checks; prose stays because titles, summaries and
@@ -179,6 +177,16 @@
     (if released (as-map-set! "released-runs" (hash-ref run "id") #t)
       (as-set! "finished-runs" (append (as-get "finished-runs") (list (hash-ref run "id")))))
     (dirty run) (publish-id id json-null)))
+;; The summary of a run that has ended may come from any server: its archive can be under a name
+;; this session no longer has.
+(define (summary-open? stored) (as-present? (as-field stored "ended_at_ms" json-null)))
+;; Another server's run takes our entries and keeps its own header, whatever changed in memory.
+(define (with-stored-header run base)
+  (foldl (lambda (key result) (hash-insert result key (as-field run key json-null))) base
+    (append '("entries" "revision") (if (summary-open? base) '("summary" "summarized_revision") '()))))
+(define (same-header? left right) (equal? (hash-remove left "entries") (hash-remove right "entries")))
+(define (forget-changes! id)
+  (as-map-remove! "dirty-runs" id) (as-map-remove! "released-runs" id) (as-map-remove! "adoptions" id))
 (define (reconcile-run run)
   (define id (hash-ref run "id"))
   (define adoption (as-map-get "adoptions" id #f))
@@ -188,11 +196,14 @@
         (and snapshots (pair? snapshots)
           (let* ((snapshot (car snapshots))
               (stored (car snapshot))
-              (obsolete-release (and (as-map-get "released-runs" id #f) (not (owned-here? stored))))
+              ;; After an unsaved rename the stored row still has our old name.
+              (ours (or (owned-here? stored)
+                  (and (not adoption) (owned-here? run) (as-owned-by? stored (hash-ref base "yinz_session_name")))))
+              (foreign (and (not ours) (or (not adoption) (as-map-get "released-runs" id #f))))
               (merged stored))
-            (unless obsolete-release
+            (unless (and foreign (not (summary-open? stored)))
               (for-each (lambda (key)
-                  (when (and (not (member key '("entries" "revision" "summarized_revision")))
+                  (when (and (not (member key '("entries" "revision" "summarized_revision"))) (or (not foreign) (equal? key "summary"))
                       (or (and adoption (member key '("host_id" "yinz_session_name" "pane_id" "outcome" "ended_at_ms")))
                         (not (equal? (hash-ref run key) (as-field base key json-null)))))
                     (set! merged (hash-insert merged key (hash-ref run key))))) (as-keys run)))
@@ -204,27 +215,29 @@
                     (define revision (+ 1 (hash-ref merged "revision")))
                     (set! merged (hash-insert (hash-insert merged "revision" revision) "entries"
                         (append (hash-ref merged "entries") (list (hash-insert entry "revision" revision))))))
-                  (when (and (not obsolete-release) (= (hash-ref entry "revision") (hash-ref run "summarized_revision")))
+                  (when (and (or (not foreign) (summary-open? stored)) (= (hash-ref entry "revision") (hash-ref run "summarized_revision")))
                     (set! merged (hash-insert merged "summarized_revision"
                         (if duplicate duplicate (hash-ref merged "revision"))))))) (hash-ref run "entries"))
             (remember-run snapshot)
             ;; The pending delta now belongs to the destination; a stale close must not follow it.
-            (when obsolete-release
-              (as-map-remove! "released-runs" id) (as-map-remove! "adoptions" id))
+            (when foreign (forget-changes! id))
             (define pane-id (as-find (lambda (pane)
                   (equal? (hash-ref (as-map-get "runs" pane #f) "id") id)) (as-sorted-ids (as-get "runs"))))
             (when pane-id
               (as-map-set! "runs" pane-id merged)
               (when (as-present? (hash-ref merged "summary")) (as-map-set! "summaries" pane-id (hash-ref merged "summary"))))
-            (if (and obsolete-release (equal? merged stored))
-              (begin (as-map-remove! "dirty-runs" id) #f)
-              (dirty merged))))) #f)))
-(define (persist-run run retry?)
+            (if (and foreign (equal? merged stored)) #f (dirty merged))))) #f)))
+(define (persist-run changed retry?)
+  (define id (hash-ref changed "id"))
+  (define base (as-map-get "run-bases" id #f))
+  (define foreign (and base (not (owned-here? changed))))
+  (define run (if foreign (with-stored-header changed base) changed))
+  (if (and foreign (same-header? run base)) (forget-changes! id) (write-run run base retry?)))
+(define (write-run run base retry?)
   (define id (hash-ref run "id"))
   (define expected (as-map-get "run-revisions" id 0))
   (define released (as-map-get "released-runs" id #f))
   ;; The base names the owner in the stored row. After an unsaved rename that is not our name.
-  (define base (as-map-get "run-bases" id #f))
   (define stored-owner (if base
       (hash "host_id" (hash-ref base "host_id") "yinz_session_name" (hash-ref base "yinz_session_name")) (as-owner)))
   (define mutations (list (if (and released (> expected 0))
@@ -241,7 +254,7 @@
         (as-map-set! "persisted" id (max previous (hash-ref (car (reverse (hash-ref run "entries"))) "revision"))))
       (as-map-set! "run-bases" id (compact run (as-map-get "persisted" id 0)))
       (compact-held! id)
-      (as-map-remove! "dirty-runs" id) (as-map-remove! "released-runs" id) (as-map-remove! "adoptions" id))
+      (forget-changes! id))
     (when retry?
       (define merged (reconcile-run run))
       (when merged (persist-run merged #f)))))

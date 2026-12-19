@@ -1,7 +1,7 @@
 (require "../shared/agent-status.scm")
 (provide as-get as-set! as-field as-present? as-find as-model as-register! as-call
   as-map-get as-map-set! as-map-remove! as-map-prune! as-map-values as-keys as-unique
-  as-all-panes as-panes as-pane as-owner as-entity-request as-owned-request as-fetch
+  as-all-panes as-panes as-pane as-owner as-owned-by? as-entity-request as-owned-request as-fetch
   as-safe as-log-safe as-send as-message as-result as-record-cwd! as-rejoin! as-update-pane!
   as-settle-latches! as-forget! as-reset! as-row-value as-restore-metadata!
   as-set-session! as-bootstrap! as-rebuild! as-publish-counts! as-publish! as-classify as-kind
@@ -42,6 +42,10 @@
 (define (as-classify pane) (as-model "Classify" pane (as-get "manual")))
 (define (as-kind command) (if (as-present? command) (as-model "KindFromCommand" command) json-null))
 (define (as-owner) (hash "host_id" (as-get "host") "yinz_session_name" (as-get "session")))
+;; A run from before rows named a host is this host's, if it has the session's name.
+(define (as-owned-by? run session)
+  (and (equal? (hash-ref run "yinz_session_name") session)
+    (member (hash-ref run "host_id") (list "" (as-get "host")))))
 (define (as-entity-request entity)
   (hash-insert (yinz-agent-model "store" "EntityRequest" entity) "limit" (yinz-agent-model "store" "FetchLimit" json-null)))
 (define (as-owned-request entity)
@@ -118,12 +122,18 @@
       (as-set! "manual" (as-model "LatchesFromRows" latches))
       (as-set! "assignments" tabs)) #f))
 (define (as-set-session! session)
-  (unless (equal? session (as-get "session"))
+  (define previous (as-get "session"))
+  (unless (equal? session previous)
+    (define (renamed run) (hash-insert (hash-insert run "host_id" (as-get "host")) "yinz_session_name" session))
     (as-set! "session" session)
+    ;; Another server's run keeps its owner, also while it waits here to be written.
     (for-each (lambda (id)
-        (define run (hash-insert (hash-insert (as-map-get "runs" id #f) "host_id" (as-get "host")) "yinz_session_name" session))
-        (as-map-set! "runs" id run) (as-map-set! "dirty-runs" (hash-ref run "id") run)) (as-sorted-ids (as-get "runs")))
-    (for-each (lambda (id) (as-map-set! "dirty-runs" id (hash-insert (hash-insert (as-map-get "dirty-runs" id #f) "host_id" (as-get "host")) "yinz_session_name" session))) (as-keys (as-get "dirty-runs")))))
+        (define run (as-map-get "runs" id #f))
+        (when (as-owned-by? run previous)
+          (as-map-set! "runs" id (renamed run)) (as-map-set! "dirty-runs" (hash-ref run "id") (renamed run)))) (as-sorted-ids (as-get "runs")))
+    (for-each (lambda (id)
+        (define run (as-map-get "dirty-runs" id #f))
+        (when (as-owned-by? run previous) (as-map-set! "dirty-runs" id (renamed run)))) (as-keys (as-get "dirty-runs")))))
 (define (as-bootstrap!)
   (define snapshot (as-safe (lambda () (as-send "GetSessionList")) #f))
   (define session (and snapshot (as-find (lambda (session) (hash-ref session "is_current_session")) (hash-ref snapshot "live_sessions"))))
