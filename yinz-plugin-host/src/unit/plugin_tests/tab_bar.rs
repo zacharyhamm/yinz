@@ -13,14 +13,18 @@ use yinz_plugin_sdk::{
     v1, Actor, TypedReply,
 };
 use yinz_types::{
-    data::{ClientId, Event, InputMode, ModeInfo, Mouse, PluginCommand, StyledText, TabInfo},
+    data::{
+        ClientId, Event, EventType, InputMode, ModeInfo, Mouse, PluginCommand, StyledText, TabInfo,
+    },
     input::{actions::Action, options::PaneFrameStyle},
     internal_ids::TabPosition,
     keys::{BareKey, KeyWithModifier},
+    tab_bar::TabGroupInfo,
     units::FractionalSeconds,
 };
 
 const RECORDED_NAME_CAP: usize = 40;
+const JOINED_EMOJI: &str = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
 const CLIENT: Actor = Actor {
     id: 1,
     generation: None,
@@ -31,6 +35,11 @@ struct Replay {
     plugin: Harness<TabBar>,
     hostname: String,
     mode: ModeInfo,
+    /// The active tab, while the tabs include a joined emoji. See [`refitted`].
+    emoji_active: Option<usize>,
+    refitted_frames: usize,
+    /// The refitted frames whose recorded row fills the column that the bar keeps free, or wraps.
+    overrun_frames: usize,
     _root: tempfile::TempDir,
 }
 
@@ -53,6 +62,9 @@ impl Replay {
             plugin: Harness::start(plugin, parent()).unwrap(),
             hostname: hostname.into(),
             mode: ModeInfo::default(),
+            emoji_active: None,
+            refitted_frames: 0,
+            overrun_frames: 0,
             _root: root,
         };
         replay.recorded(json!(["load"]));
@@ -111,6 +123,20 @@ impl Replay {
         let Ok(v1::Value::Frame(frame)) = done.value else {
             panic!("missing frame: {done:?}")
         };
+        if self
+            .emoji_active
+            .is_some_and(|active| refitted(&self.mode, active, cols))
+        {
+            let recorded = recorded.as_str().unwrap();
+            let drawn = |frame: &str| cells(frame, rows, cols, &self.mode);
+            let what = format!("{:?} {rows}x{cols}", self.mode.mode);
+            assert!(recorded.contains(JOINED_EMOJI), "{what}: {recorded}");
+            assert!(fits(&frame, rows, cols, &self.mode), "{what}: {frame}");
+            assert!(drawn(recorded) != drawn(&frame), "{what}: {frame}");
+            self.refitted_frames += 1;
+            self.overrun_frames += usize::from(!fits(recorded, rows, cols - 1, &self.mode));
+            return;
+        }
         let cells = |frame: &str| cells(frame, rows.max(1), cols.max(1), &self.mode);
         assert_same_cells(
             &cells(recorded.as_str().unwrap()),
@@ -118,6 +144,18 @@ impl Replay {
             &format!("{:?} {rows}x{cols}", self.mode.mode),
         );
     }
+}
+
+/// Whether a terminal this wide draws every row in place. A row that wraps moves the ones after it,
+/// or scrolls the pane.
+fn fits(frame: &str, rows: usize, cols: usize, mode: &ModeInfo) -> bool {
+    let drawn = cells(frame, rows, cols, mode);
+    let unbounded = cells(frame, rows, 1000, mode);
+    drawn.len() == unbounded.len()
+        && drawn
+            .iter()
+            .zip(&unbounded)
+            .all(|(drawn, unbounded)| unbounded.starts_with(drawn))
 }
 
 fn tabs(names: &[&str], active: usize) -> Vec<TabInfo> {
@@ -139,6 +177,24 @@ fn widths(replay: &mut Replay) {
     }
     for rows in [0, 2] {
         replay.render(rows, 240);
+    }
+}
+
+/// The recorded plugin fitted names by their text width. The terminal places each code point of a
+/// joined emoji by itself, so the family emoji fills six more columns than that and nearly all of
+/// these recorded rows overran the pane. The Rust plugin leaves room for both widths.
+fn refitted(mode: &ModeInfo, active: usize, cols: usize) -> bool {
+    // The active first tab has no name, so renaming it draws a longer placeholder.
+    let placeholder = mode.mode == InputMode::RenameTab;
+    match (mode.capabilities.arrow_fonts, active) {
+        (false, 0) => !placeholder && matches!(cols, 173..=180),
+        (false, 3) => matches!(cols, 169..=180),
+        (false, 6) => matches!(cols, 40..=50 | 82..=92 | 125..=135 | 169..=180),
+        (true, 0) if placeholder => matches!(cols, 172..=180),
+        (true, 0) => matches!(cols, 159..=167),
+        (true, 3) => matches!(cols, 157..=168),
+        (true, 6) => matches!(cols, 34..=42 | 74..=82 | 115..=123 | 157..=168),
+        _ => unreachable!("not recorded"),
     }
 }
 
@@ -166,12 +222,95 @@ fn tab_bar_rust_plugin_matches_recorded_titles_overflow_and_modes() {
             replay.event(Event::ModeUpdate(info));
             for active in [0, 3, 6] {
                 replay.event(Event::TabUpdate(tabs(&names, active)));
+                replay.emoji_active = Some(active);
                 if matches!(mode, InputMode::Normal | InputMode::RenameTab) {
                     widths(&mut replay);
                 } else {
                     for cols in [0, 1, 15, 30, 60, 80, 120, 180, 240] {
                         replay.render(1, cols);
                     }
+                }
+            }
+        }
+    }
+    // In the other four, at 168 columns, the finished recorded row fits. The emoji still leaves no
+    // room for the next tab beside the overflow marker, so the bar stops there.
+    assert_eq!((replay.refitted_frames, replay.overrun_frames), (317, 313));
+}
+
+/// Draws names with joined emoji, which fill more columns than their text width, in panes that are
+/// only just wide enough for the active tab.
+#[test]
+fn tab_bar_rows_with_joined_emoji_never_wrap_in_a_narrow_pane() {
+    let emoji = "👩\u{200d}💻";
+    for simple in [false, true] {
+        for rows in [1, 2] {
+            let mut bar = Harness::start(TabBar::default(), parent()).unwrap();
+            bar.expect_raw(
+                json!("GetPluginIds"),
+                Ok(
+                    json!({"plugin_id": 0, "yinz_pid": 1, "initial_cwd": "/", "client_id": 0,
+                    "hostname": emoji, "host_id": "test"}),
+                ),
+            );
+            for command in [
+                PluginCommand::SetSelectable(false),
+                PluginCommand::Subscribe(
+                    [
+                        EventType::TabUpdate,
+                        EventType::ModeUpdate,
+                        EventType::Mouse,
+                        EventType::InitialKeybinds,
+                        EventType::ActivePaneScroll,
+                        EventType::HintText,
+                        EventType::Timer,
+                        EventType::InputReceived,
+                    ]
+                    .into(),
+                ),
+            ] {
+                bar.expect(command, TypedReply::Unit(())).unwrap();
+            }
+            assert!(bar.load(CLIENT, BTreeMap::new(), false).unwrap().loaded);
+            let mut mode = shipped(InputMode::Normal);
+            mode.capabilities.arrow_fonts = simple;
+            mode.session_name = Some(emoji.into());
+            bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
+            let names = ["one", &emoji.repeat(8), JOINED_EMOJI, "e\u{301}界", "last"];
+            // The host and session names take 13 columns. The shortest tab name takes eight, and a
+            // group name one. Each has two spaces and two arrows, and the last column stays free.
+            let arrows = if simple { 0 } else { 2 };
+            let shortest = if rows == 1 { 8 } else { 1 };
+            let narrowest = 13 + shortest + 2 + arrows + 1;
+            for active in 0..names.len() {
+                let mut tabs = tabs(&names, active);
+                for tab in &mut tabs {
+                    tab.active_swap_layout_name = Some(emoji.into());
+                    // Two rows need several groups.
+                    tab.group = Some(TabGroupInfo {
+                        id: if rows == 1 {
+                            0
+                        } else {
+                            tab.position.get() as u32 / 2
+                        },
+                        name: emoji.repeat(1 + tab.position.get()),
+                    });
+                }
+                bar.update(CLIENT, Event::TabUpdate(tabs)).unwrap();
+                for cols in narrowest..=120 {
+                    let done = bar.render(CLIENT, rows, cols).unwrap();
+                    let Ok(v1::Value::Frame(frame)) = done.value else {
+                        panic!("missing frame: {done:?}")
+                    };
+                    assert_eq!(frame.contains("\r\n"), rows == 2);
+                    assert!(
+                        fits(&frame, rows, cols, &mode),
+                        "tab {active} of a {rows}x{cols} pane: {:?}",
+                        cells(&frame, rows, cols, &mode)
+                            .iter()
+                            .map(|row| row.iter().map(|cell| cell.character).collect())
+                            .collect::<Vec<String>>()
+                    );
                 }
             }
         }

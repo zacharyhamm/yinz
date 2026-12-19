@@ -157,6 +157,11 @@ impl Line {
         self.cols += other.cols;
     }
 
+    /// The columns to leave for this, so that it fits by both widths.
+    pub(super) fn room(&self) -> usize {
+        self.len.max(self.cols)
+    }
+
     fn fits(&self, legacy: usize, cols: usize) -> bool {
         self.len <= legacy && self.cols <= cols
     }

@@ -171,9 +171,15 @@ SDK numbers a form's actions before its submission, and escapes recorded labels 
 the Rust plugin sends them as Markdown. The fixture file is not edited.
 
 The tab-bar recordings compare every cell with the Rust plugin, along with commands and update
-decisions. They predate tab groups, so they cover a single row, and they used a 40-column name cap
-where the shipped one is 45. Replay sets that cap. The group row and the shipped cap have unit tests
-in `yinz-builtins/src/unit/tab_bar.rs`. The fixture files are not edited.
+decisions, except in 317 frames of `tab_bar_wasm_deno_titles_overflow_and_modes`. One of its tab
+names has a joined family emoji, and the terminal gives each code point of it its own columns. The
+original fitted names by their text width, so 313 of these rows overran the pane. The Rust plugin
+leaves room for both widths, which also hides a tab in the other four. The test lists the pane
+widths, checks both counts and requires each of the Rust rows to fit.
+
+The tab-bar recordings predate tab groups, so they cover a single row, and they used a 40-column
+name cap where the shipped one is 45. Replay sets that cap. The group row and the shipped cap have
+unit tests in `yinz-builtins/src/unit/tab_bar.rs`. The fixture files are not edited.
 
 ## Run the comparisons
 

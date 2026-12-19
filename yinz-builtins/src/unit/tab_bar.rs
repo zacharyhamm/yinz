@@ -514,6 +514,51 @@ fn tab_bar_pointer_targets_end_exactly_where_wide_and_combining_text_does() {
     bar.event(Event::Mouse(Mouse::LeftClick(-1, 4)));
 }
 
+/// A joined emoji fills more columns than its text width. What fits has to leave room for them, or
+/// the row wraps.
+#[test]
+fn tab_bar_fits_joined_emoji_by_the_columns_the_terminal_fills() {
+    let emoji = "👩\u{200d}💻";
+    let mut bar = Bar::new();
+    bar.mode(&mode(true));
+    bar.tabs(&[tab(0, emoji, false), tab(1, "main", true)]);
+    // " host " and both tabs fill 6 + 6 + 6 columns, the button fills 3 and one stays free.
+    for (columns, row) in [
+        (22, " host  👩 💻   main  + "),
+        (21, " host  👩 💻   main "),
+        (19, " host  👩 💻   main "),
+        (18, " host  main  + "),
+    ] {
+        let drawn = bar.render(1, columns).remove(0);
+        assert_eq!(drawn.replace('\u{200d}', ""), row, "{columns}");
+        assert_eq!(bar.drawn(Target::NewTab), row.contains('+'), "{columns}");
+    }
+    // Both rows, the session name and the group and tab name budgets.
+    let mut session = mode(true);
+    session.session_name = Some(SessionName::from(emoji));
+    bar.mode(&session);
+    let long = emoji.repeat(6);
+    // The host and session names take 13 columns, and the shortest tab name takes ten.
+    for groups in [1, 2] {
+        bar.tabs(&[
+            grouped(tab(0, &long, true), 0, &long),
+            grouped(tab(1, emoji, false), groups - 1, &long),
+        ]);
+        for columns in 24..80 {
+            for row in bar.render(2, columns) {
+                let filled = row.chars().count();
+                assert!(filled < columns, "{filled} of {columns}: {row}");
+            }
+            let regions = &bar.0.plugin().regions;
+            assert!(regions.iter().all(|region| region.columns.end < columns));
+        }
+    }
+    assert_eq!(ellipsize(emoji, 4), emoji);
+    assert_eq!(ellipsize(emoji, 3), "👩…");
+    // Some emoji fill fewer columns than their text width, which then decides.
+    assert_eq!(ellipsize("❤\u{fe0f}", 1), "…");
+}
+
 #[test]
 fn tab_bar_displays_names_up_to_45_columns() {
     let mut bar = Bar::new();

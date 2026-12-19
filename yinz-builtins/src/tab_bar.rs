@@ -58,7 +58,7 @@ struct Frame {
     regions: Vec<Region>,
 }
 
-/// One row while it is drawn. `line.len` decides what fits and `line.cols` places the regions.
+/// One row while it is drawn. `line.room()` decides what fits and `line.cols` places the regions.
 struct Row {
     index: usize,
     line: Line,
@@ -390,7 +390,7 @@ impl TabBar {
         let mut row = Row::new(0);
         self.prefix(&mut row, cols);
         let budget = cols
-            .saturating_sub(row.line.len + 2 * self.edge_width() + 3)
+            .saturating_sub(row.line.room() + 2 * self.edge_width() + 3)
             .clamp(1, GROUP_NAME_CAP);
         let tiles = self
             .groups
@@ -413,7 +413,7 @@ impl TabBar {
             self.prefix(&mut row, cols);
         }
         let budget = cols
-            .saturating_sub(row.line.len + 4 * self.edge_width() + 5)
+            .saturating_sub(row.line.room() + 4 * self.edge_width() + 5)
             .clamp(MIN_NAME_BUDGET, self.name_cap);
         let tiles = self
             .tabs
@@ -434,13 +434,13 @@ impl TabBar {
         cols: usize,
     ) -> Row {
         let count = tiles.len();
-        let room = cols.saturating_sub(row.line.len + tiles[active].len);
+        let room = cols.saturating_sub(row.line.room() + tiles[active].room());
         let status = (row.index == 0)
             .then(|| self.hint(room).or_else(|| self.indicator()))
             .flatten()
-            .filter(|status| status.len <= room);
-        let status_width = status.as_ref().map_or(0, |status| status.len);
-        let available = cols.saturating_sub(row.line.len + status_width);
+            .filter(|status| status.room() <= room);
+        let status_width = status.as_ref().map_or(0, Line::room);
+        let available = cols.saturating_sub(row.line.room() + status_width);
         let (visible, markers) = self.visible(&tiles, active, available);
         if markers && visible.start > 0 {
             row.target(self.marker(visible.start, true), target(visible.start - 1));
@@ -474,11 +474,11 @@ impl TabBar {
             background,
             false,
         );
-        if cols.saturating_sub(row.line.len + status_width) >= button.len {
+        if cols.saturating_sub(row.line.room() + status_width) >= button.room() {
             row.target(button, plus);
         }
         if let Some(status) = status {
-            let padding = cols.saturating_sub(row.line.len + status.len);
+            let padding = cols.saturating_sub(row.line.room() + status_width);
             let background = self.background();
             row.line.add(paint(
                 &" ".repeat(padding),
@@ -507,20 +507,20 @@ impl TabBar {
         loop {
             let before = marker(start, true);
             let after = marker(tiles.len() - end, false);
-            let used = left + tiles[active].len + right + before + after;
+            let used = left + tiles[active].room() + right + before + after;
             if used > cols {
                 return (active..active + 1, false);
             }
             // A side's marker goes away with its last hidden tile.
-            let fits = |index: usize, marker| used - marker + tiles[index].len <= cols;
+            let fits = |index: usize, marker| used - marker + tiles[index].room() <= cols;
             let left_fits = start > 0 && fits(start - 1, if start == 1 { before } else { 0 });
             let right_fits =
                 end < tiles.len() && fits(end, if end + 1 == tiles.len() { after } else { 0 });
             if left_fits && (left <= right || !right_fits) {
                 start -= 1;
-                left += tiles[start].len;
+                left += tiles[start].room();
             } else if right_fits {
-                right += tiles[end].len;
+                right += tiles[end].room();
                 end += 1;
             } else {
                 return (start..end, true);
@@ -555,10 +555,10 @@ impl TabBar {
             return;
         };
         let name = strip_control_characters(name.as_str());
-        let room = cols.saturating_sub(row.line.len);
+        let room = cols.saturating_sub(row.line.room());
         if self.mode.host_fullscreen != Some(true) || self.mode.session_ancestry.is_empty() {
             let name = paint(&format!("({name}) "), colors.base, "1");
-            if name.len <= room {
+            if name.room() <= room {
                 row.line.add(name);
             }
             return;
@@ -573,7 +573,7 @@ impl TabBar {
         let ancestors = paint(&format!("({ancestors} ▸ "), colors.base, "3");
         let name = paint(&name, colors.emphasis_0, "1");
         let end = paint(") ", colors.base, "1");
-        if ancestors.len + name.len + end.len <= room {
+        if ancestors.room() + name.room() + end.room() <= room {
             row.target(ancestors, Target::HostSession);
             row.line.add(name);
             row.line.add(end);
@@ -784,7 +784,7 @@ fn paint(
 
 /// Shortens by character, counting at least one column for each.
 fn ellipsize(text: &str, budget: usize) -> String {
-    if width(text) <= budget {
+    if width(text).max(grid_width(text)) <= budget {
         return text.to_owned();
     }
     let Some(mut room) = budget.checked_sub(1) else {
