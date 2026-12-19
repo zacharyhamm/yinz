@@ -425,14 +425,14 @@ const RUN_STORE_PRELUDE: &str = r#"
       (define expected (hash-ref put "expect_rev"))
       (set! attempts (append attempts (list expected)))
       (when fail-writes (error "injected write failure"))
-      (when (and owned (not (matches-owner (hash-ref put "filter")))) (error "owner conflict"))
+      (when (and owned (not (matches-owner (hash-ref put "filter")))) (error "data conflict: owner"))
       (when (and race-retry (= expected store-rev))
         (set! race-retry #f) (set! store-rev (+ store-rev 1))
         (define revision (+ 1 (hash-ref stored "revision")))
         (set! stored (hash-insert (hash-insert stored "revision" revision) "entries"
             (append (hash-ref stored "entries") (list (hash "revision" revision "event_id" json-null
                 "kind" "result" "text" "racing source" "created_at_ms" 20))))))
-      (unless (= expected store-rev) (error "conflict"))
+      (unless (= expected store-rev) (error "data conflict: revision"))
       (define payload (cadr (car (filter (lambda (pair) (equal? (car pair) "payload")) (hash-ref put "values")))))
       (define before (if inline-history '() (hash-ref stored "entries")))
       (define entries before)
@@ -751,7 +751,7 @@ fn run_service() -> yinz_steel::Runtime {
         (define (load-now) (as-call "load-run" "claude:handoff"))
         (define (snapshot) (hash "stored" stored "rev" store-rev "attempts" attempts "entry-writes" entry-writes
           "runs" (as-get "runs") "dirty" (as-get "dirty-runs") "released" (as-get "released-runs")
-          "adoptions" (as-get "adoptions")))
+          "adoptions" (as-get "adoptions") "unconfirmed" (as-get "unconfirmed")))
         "#,
         json!({}),
         BTreeMap::new(),
@@ -1148,6 +1148,132 @@ fn release_after_an_unsaved_adoption_and_rename_closes_only_our_own_run() {
                 assert_eq!(after[pending], json!({}), "{case}: {pending}");
             }
         }
+    }
+}
+
+/// The store has the first new name, but this server learns that only after the second rename. The
+/// same row written by a session that took the run is not ours.
+#[test]
+fn rename_stored_without_a_reply_is_ours_unless_another_session_took_the_run() {
+    for stored_host in ["host", ""] {
+        for newest in ["newest-name", "old-name"] {
+            for closes_before_merge in [true, false] {
+                for taken in [false, true] {
+                    let case = format!(
+                        "{stored_host:?} to {newest}, closes first: {closes_before_merge}, taken: {taken}"
+                    );
+                    let mut runtime = run_service();
+                    let mut invoke = |name: &str, args| runtime.invoke(name, args).unwrap();
+                    invoke("own", vec![json!("host"), json!("old-name")]);
+                    let entries = [result_entry(1, "original")];
+                    let run = handoff_run(stored_host, "old-name", &entries);
+                    invoke("set-store", vec![run, json!(10)]);
+                    invoke("restore", vec![]);
+                    invoke("rename", vec![json!("new-name")]);
+                    invoke("write-failures", vec![json!(true)]);
+                    invoke("persist-now", vec![]);
+                    invoke("persist-now", vec![]);
+                    invoke("write-failures", vec![json!(false)]);
+                    let failed = invoke("snapshot", vec![]);
+                    let kept = failed["unconfirmed"]["claude:handoff"].as_array().unwrap();
+                    assert_eq!(kept.len(), 1, "{case}");
+                    assert_eq!(kept[0]["yinz_session_name"], "new-name", "{case}");
+
+                    let mut row = handoff_run("host", "new-name", &entries);
+                    if taken {
+                        row["pane_id"] = json!(3);
+                    } else {
+                        row["summary"] = json!({"text":"archive", "awaiting":false, "title":"", "hash":0, "created_at_ms":20});
+                    }
+                    invoke("set-store", vec![row.clone(), json!(11)]);
+                    invoke("rename", vec![json!(newest)]);
+                    if !closes_before_merge {
+                        invoke("persist-now", vec![]);
+                    }
+                    invoke("release", vec![json!(7)]);
+                    invoke("persist-now", vec![]);
+                    let after = invoke("snapshot", vec![]);
+                    let stored = &after["stored"];
+                    if taken {
+                        assert_eq!(*stored, row, "{case}");
+                        assert_eq!(after["rev"], 11, "{case}");
+                    } else {
+                        assert_eq!(stored["host_id"], "host", "{case}");
+                        assert_eq!(stored["yinz_session_name"], newest, "{case}");
+                        assert_eq!(stored["outcome"], "closed", "{case}");
+                        assert_eq!(stored["ended_at_ms"], 30, "{case}");
+                        assert_eq!(stored["summary"]["text"], "archive", "{case}");
+                        assert_eq!(stored["entries"], json!(entries), "{case}");
+                    }
+                    for pending in ["runs", "dirty", "released", "adoptions", "unconfirmed"] {
+                        assert_eq!(after[pending], json!({}), "{case}: {pending}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The owner was killed, so the run is still active under its name.
+#[test]
+fn resuming_an_active_run_of_a_killed_session_takes_it_over_and_ends_it() {
+    let mut runtime = run_service();
+    let mut invoke = |name: &str, args| runtime.invoke(name, args).unwrap();
+    invoke("own", vec![json!("host"), json!("session")]);
+    let entries = [result_entry(1, "original")];
+    let run = handoff_run("host", "killed", &entries);
+    invoke("set-store", vec![run, json!(10)]);
+    let hook = |name: &str| json!({"hook_event_name":name, "session_id":"handoff", "source":"resume", "cwd":"/here"});
+    invoke("record-hook", vec![json!(8), hook("SessionStart")]);
+    invoke("persist-now", vec![]);
+    let resumed = invoke("snapshot", vec![])["stored"].clone();
+    assert_eq!(resumed["yinz_session_name"], "session");
+    assert_eq!(resumed["pane_id"], 8);
+    assert_eq!(resumed["outcome"], "active");
+    invoke("record-hook", vec![json!(8), hook("SessionEnd")]);
+    invoke("persist-now", vec![]);
+    let ended = invoke("snapshot", vec![])["stored"].clone();
+    assert_eq!(ended["yinz_session_name"], "session");
+    assert_eq!(ended["outcome"], "completed");
+    assert_eq!(ended["ended_at_ms"], 25);
+    assert_eq!(ended["entries"], json!(entries));
+}
+
+#[test]
+fn headers_of_failed_writes_are_bounded_and_never_name_another_server() {
+    let entries = [result_entry(1, "original")];
+    for (session, kept) in [("session", 16), ("other-session", 0)] {
+        let mut runtime = run_service();
+        let mut invoke = |name: &str, args| runtime.invoke(name, args).unwrap();
+        invoke("own", vec![json!("host"), json!("session")]);
+        let run = handoff_run("host", "session", &entries);
+        invoke("set-store", vec![run, json!(10)]);
+        invoke("restore", vec![]);
+        if session != "session" {
+            // The merge keeps the header of the session that took the run.
+            invoke("append-local", vec![json!(7), json!("unsaved")]);
+            let mut taken = handoff_run("host", session, &entries);
+            taken["pane_id"] = json!(3);
+            invoke("set-store", vec![taken, json!(11)]);
+            invoke("persist-now", vec![]);
+            invoke("append-local", vec![json!(7), json!("more")]);
+        }
+        invoke("write-failures", vec![json!(true)]);
+        // An unreadable row leaves each attempt unsettled.
+        invoke("faults", vec![json!("metadata"), json!(false)]);
+        for step in 0..19 {
+            invoke("relocate", vec![json!(7), json!(format!("box-{step}"))]);
+            invoke("persist-now", vec![]);
+        }
+        let failed = invoke("snapshot", vec![]);
+        let headers = failed["unconfirmed"]["claude:handoff"].as_array();
+        assert_eq!(headers.map_or(0, Vec::len), kept, "{session}");
+        invoke("write-failures", vec![json!(false)]);
+        invoke("faults", vec![json!(false), json!(false)]);
+        invoke("persist-now", vec![]);
+        let saved = invoke("snapshot", vec![]);
+        assert_eq!(saved["unconfirmed"], json!({}), "{session}");
+        assert_eq!(saved["stored"]["yinz_session_name"], session);
     }
 }
 

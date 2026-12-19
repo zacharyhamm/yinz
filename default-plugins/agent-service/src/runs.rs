@@ -41,6 +41,10 @@ struct Held {
     /// until a write is acknowledged. For a run adopted from another server it is the name this
     /// server had then, so the row of a source that still has the run does not match.
     stored_as: Owner,
+    /// The headers this server tried to write since it last knew the stored one, where the write
+    /// failed without a conflict. Any of them can be the stored header: a reply can be lost after the
+    /// commit. A successful write or a merge settles which one it is and empties this.
+    unconfirmed: Vec<AgentRun>,
     /// The last revision that has an entry row. Entries above it are unsaved.
     stored_through: u64,
     /// The run's revision when it was loaded or last written. Entries above it were added here.
@@ -58,6 +62,7 @@ impl Held {
         Self {
             base: run.clone(),
             stored_as: run.owner(),
+            unconfirmed: Vec::new(),
             run,
             revision: REV_ABSENT,
             stored_through: 0,
@@ -828,6 +833,7 @@ fn hydrate(
     Ok(Held {
         run,
         stored_as: header.owner(),
+        unconfirmed: Vec::new(),
         base: header,
         revision,
         stored_through,

@@ -192,8 +192,29 @@
   (foldl (lambda (key result) (hash-insert result key (as-field run key json-null))) base
     (append '("entries" "revision") (if (summary-open? base) '("summary" "summarized_revision") '()))))
 (define (same-header? left right) (equal? (hash-remove left "entries") (hash-remove right "entries")))
+;; The headers we tried to write since we last knew the stored one, where the write failed without a
+;; conflict. Any of them can be the stored header: a reply can be lost after the commit. A saved run
+;; or a merge settles which one it is and empties the list. The oldest header goes first.
+(define unconfirmed-limit 16)
+;; Everything in a header that only a server that owns the run, or takes it, changes.
+(define claim-fields '("host_id" "yinz_session_name" "pane_id" "outcome" "ended_at_ms" "session_id" "cwd"
+    "host" "bubblewrap" "origin_run_id" "previous_run_id"))
+(define (same-claim? left right)
+  (not (as-find (lambda (key) (not (equal? (as-field left key json-null) (as-field right key json-null)))) claim-fields)))
+(define (keep-unconfirmed! run)
+  (define id (hash-ref run "id"))
+  (define kept (as-map-get "unconfirmed" id '()))
+  ;; The header of another server's run names that server, so it is never kept.
+  (when (and (owned-here? run) (not (as-find (lambda (header) (same-claim? header run)) kept)))
+    (as-map-set! "unconfirmed" id
+      (append (if (= (length kept) unconfirmed-limit) (cdr kept) kept) (list (hash-remove run "entries"))))))
+;; Another session can have the name in a failed write by now, so the name alone does not show that
+;; the stored header is ours.
+(define (wrote? stored)
+  (as-find (lambda (header) (and (>= (hash-ref stored "revision") (hash-ref header "revision")) (same-claim? header stored)))
+    (as-map-get "unconfirmed" (hash-ref stored "id") '())))
 (define (forget-changes! id)
-  (as-map-remove! "dirty-runs" id) (as-map-remove! "released-runs" id) (as-map-remove! "adoptions" id))
+  (for-each (lambda (name) (as-map-remove! name id)) '("dirty-runs" "released-runs" "adoptions" "unconfirmed")))
 (define (reconcile-run run)
   (define id (hash-ref run "id"))
   (define adoption (as-map-get "adoptions" id #f))
@@ -203,8 +224,10 @@
         (and snapshots (pair? snapshots)
           (let* ((snapshot (car snapshots))
               (stored (car snapshot))
+              ;; The row can have a name from a write whose reply was lost.
+              (unconfirmed (and (owned-here? run) (not (owned-here? stored)) (wrote? stored)))
               ;; After an unsaved rename the stored row still has our old name.
-              (ours (or (owned-here? stored)
+              (ours (or (owned-here? stored) unconfirmed
                   (and (owned-here? run) (as-owned-by? stored (or adoption (hash-ref base "yinz_session_name"))))))
               (foreign (and (not ours) (or (not adoption) (as-map-get "released-runs" id #f))))
               (merged stored))
@@ -214,6 +237,9 @@
                       (or (and adoption (member key '("host_id" "yinz_session_name" "pane_id" "outcome" "ended_at_ms")))
                         (not (equal? (hash-ref run key) (as-field base key json-null)))))
                     (set! merged (hash-insert merged key (hash-ref run key))))) (as-keys run)))
+            ;; The base does not have that name, so a rename back to the base's name is no change to it.
+            (when unconfirmed
+              (for-each (lambda (key) (set! merged (hash-insert merged key (hash-ref run key)))) '("host_id" "yinz_session_name")))
             (for-each (lambda (entry)
                 (when (> (hash-ref entry "revision") (hash-ref base "revision"))
                   (define event-id (as-field entry "event_id" json-null))
@@ -226,6 +252,7 @@
                     (set! merged (hash-insert merged "summarized_revision"
                         (if duplicate duplicate (hash-ref merged "revision"))))))) (hash-ref run "entries"))
             (remember-run snapshot)
+            (as-map-remove! "unconfirmed" id)
             (when (and adoption ours) (as-map-set! "adoptions" id (hash-ref stored "yinz_session_name")))
             ;; The pending delta now belongs to the destination; a stale close must not follow it.
             (when foreign (forget-changes! id))
@@ -241,6 +268,14 @@
   (define foreign (and base (not (owned-here? changed))))
   (define run (if foreign (with-stored-header changed base) changed))
   (if (and foreign (same-header? run base)) (forget-changes! id) (write-run run base retry?)))
+;; Whether the writes were saved, or failed because the row had changed, or failed in a way that
+;; does not show whether they were stored.
+(define (apply-writes id mutations)
+  (with-handler (lambda (failure)
+      (define message (trim (error-object-message failure)))
+      (yinz-log (string-append "agent-service: could not persist run " id ": " message))
+      (if (string-contains? message "data conflict: ") "conflict" "failed"))
+    (yinz-data-apply "shared:yinz" mutations) "saved"))
 (define (write-run run base retry?)
   (define id (hash-ref run "id"))
   (define expected (as-map-get "run-revisions" id 0))
@@ -254,8 +289,9 @@
   (for-each (lambda (entry)
       (when (> (hash-ref entry "revision") previous)
         (set! mutations (append mutations (list (as-model "EntryMutation" id (hash-ref run "host_id") entry)))))) (hash-ref run "entries"))
-  (if (as-log-safe (string-append "persist run " id)
-      (lambda () (yinz-data-apply "shared:yinz" mutations) #t) #f)
+  (define result (apply-writes id mutations))
+  (when (equal? result "failed") (keep-unconfirmed! run))
+  (if (equal? result "saved")
     (begin
       (as-map-set! "run-revisions" id (+ expected 1))
       (when (pair? (hash-ref run "entries"))

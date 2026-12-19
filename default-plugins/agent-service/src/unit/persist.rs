@@ -582,6 +582,171 @@ fn release_after_a_rename_closes_a_run_whose_adoption_was_stored_without_a_reply
     assert_eq!(stored.outcome, RunOutcome::Closed);
 }
 
+fn lose_replies(db: &Db) {
+    db.on_write(|db, mutations| {
+        db.local.apply(mutations)?;
+        Err(WriteError::Failed("the reply was lost".to_owned()))
+    });
+}
+
+fn fail_writes(db: &Db) {
+    db.on_write(|_, _| Err(WriteError::Failed("injected".to_owned())));
+}
+
+fn rename(server: &mut Server, name: &'static str, pane: PaneInfo) {
+    server.name = name;
+    server.update(vec![pane, shell(9)]);
+}
+
+/// The store has the first new name, but this server learns that only after the second rename.
+#[test]
+fn run_whose_rename_was_stored_without_a_reply_follows_the_next_rename() {
+    for (stored_host, newest) in [
+        ("h1", "renamed again"),
+        ("", "renamed again"),
+        ("h1", "main"),
+    ] {
+        for closes_before_merge in [true, false] {
+            for fails_again in [false, true] {
+                for archived in [false, true] {
+                    let case = format!(
+                        "{stored_host:?} to {newest}, closes first: {closes_before_merge}, \
+                         fails again: {fails_again}, archived: {archived}"
+                    );
+                    let db = Db::new();
+                    let bystanders = Bystanders::add(&db);
+                    db.save(&owned_by(stored_run("x", 7), stored_host, "main"));
+                    let (mut server, _) = Server::started(&db, vec![agent(7, "x"), shell(9)]);
+                    rename(&mut server, "renamed", agent(7, "x"));
+                    lose_replies(&db);
+                    assert!(server.persist().is_err(), "{case}");
+                    if fails_again {
+                        // A later write that does fail does not hide the one that did not.
+                        server.hook(7, prompt("x", "go"));
+                        fail_writes(&db);
+                        assert!(server.persist().is_err(), "{case}");
+                    }
+                    db.heal();
+                    if archived {
+                        let mut run = db.header(X);
+                        run.summary = summary("archive");
+                        db.write(vec![rows::run_mutation(&run, db.revision(X))]);
+                    }
+
+                    rename(&mut server, newest, agent(7, "x"));
+                    if !closes_before_merge {
+                        server.persist().unwrap();
+                        assert_eq!(db.header(X).owner(), *server.state.owner(), "{case}");
+                    }
+                    server.update(vec![shell(9)]);
+                    server.persist().unwrap();
+
+                    let stored = db.header(X);
+                    assert_eq!(stored.owner(), *server.state.owner(), "{case}");
+                    assert_eq!(stored.outcome, RunOutcome::Closed, "{case}");
+                    assert_eq!(stored.ended_at_ms, Some(99), "{case}");
+                    assert_eq!(stored.summary.is_some(), archived, "{case}");
+                    let mut texts = vec!["original"];
+                    texts.extend(fails_again.then_some("go"));
+                    assert_eq!(stored_texts(&db), texts, "{case}");
+                    assert!(server.runs.held.is_empty(), "{case}");
+                    bystanders.assert_unchanged(&db);
+                }
+            }
+        }
+    }
+}
+
+/// The write under the first new name really failed, and a new session with that name has the run.
+#[test]
+fn name_of_a_failed_write_is_not_ours_once_another_session_has_the_run() {
+    for closes_before_merge in [true, false] {
+        for (pane, has_entry) in [(3, false), (7, true)] {
+            let case = format!("closes first: {closes_before_merge}, taken by pane {pane}");
+            let db = Db::new();
+            db.save(&stored_run("x", 7));
+            let (mut server, _) = Server::started(&db, vec![agent(7, "x"), shell(9)]);
+            rename(&mut server, "renamed", agent(7, "x"));
+            if has_entry {
+                server.append(X, "unsaved");
+            }
+            fail_writes(&db);
+            assert!(server.persist().is_err(), "{case}");
+            db.heal();
+            rename(&mut server, "renamed again", agent(7, "x"));
+
+            let mut taker = Server::new(&db, "h1", "renamed");
+            taker.update(vec![agent(pane, "x")]);
+            taker.persist().unwrap();
+            let taken = db.header(X);
+            assert_eq!(taken.owner().yinz_session_name.as_str(), "renamed");
+
+            if !closes_before_merge {
+                server.persist().unwrap();
+            }
+            server.update(vec![shell(9)]);
+            server.persist().unwrap();
+            let stored = AgentRun {
+                revision: taken.revision,
+                ..db.header(X)
+            };
+            assert_eq!(stored, taken, "{case}");
+            let mut texts = vec!["original"];
+            texts.extend(has_entry.then_some("unsaved"));
+            assert_eq!(stored_texts(&db), texts, "{case}");
+        }
+    }
+}
+
+/// A failed write of entries for another server's run names that server, not this one.
+#[test]
+fn failed_write_to_another_servers_run_does_not_make_it_ours() {
+    let db = Db::new();
+    let mut foreign = owned_by(stored_run("x", 3), "h1", "other");
+    db.save(&foreign);
+    let (mut server, _) = Server::started(&db, vec![shell(7)]);
+    server.hook(7, end("x", &["recovered"]));
+    lose_replies(&db);
+    assert!(server.persist().is_err());
+    db.heal();
+    assert!(server.held(X).unconfirmed.is_empty());
+    rename(&mut server, "renamed", shell(7));
+    server.persist().unwrap();
+    foreign.entries.clear();
+    foreign.revision = 2;
+    assert_eq!(db.header(X), foreign);
+    assert_eq!(stored_texts(&db), ["original", "recovered"]);
+}
+
+#[test]
+fn headers_of_failed_writes_are_bounded_and_kept_until_the_owner_is_known() {
+    for settles_by_merge in [false, true] {
+        let db = Db::new();
+        db.save(&stored_run("x", 7));
+        let (mut server, _) = Server::started(&db, vec![agent(7, "x"), shell(9)]);
+        fail_writes(&db);
+        for step in 0..MAX_UNCONFIRMED + 3 {
+            let mut moved = prompt("x", &format!("prompt {step}"));
+            moved["cwd"] = json!(format!("/{step}"));
+            server.hook(7, moved);
+            assert!(server.persist().is_err());
+            // A repeated attempt adds nothing.
+            assert!(server.persist().is_err());
+            let kept = server.held(X).unconfirmed.len();
+            assert_eq!(kept, (step + 1).min(MAX_UNCONFIRMED));
+        }
+        db.heal();
+        if settles_by_merge {
+            let mut archived = stored_run("x", 7);
+            archived.summary = summary("archive");
+            db.save(&archived);
+        }
+        server.persist().unwrap();
+        assert!(server.held(X).unconfirmed.is_empty());
+        assert_eq!(db.header(X).summary.is_some(), settles_by_merge);
+    }
+}
+
 #[test]
 fn rename_does_not_give_a_taken_run_half_of_our_name() {
     let db = Db::new();
@@ -717,32 +882,65 @@ fn entries_above_the_stored_header_are_not_taken_for_local_ones() {
     assert_eq!(stored_texts(&db), ["original", "above", "theirs", "local"]);
 }
 
+/// Store a run the way it was stored before entries had rows, with its history in the payload.
+fn save_inline(db: &Db, run: &AgentRun) {
+    let mut write = rows::run_mutation(run, db.revision(&run.id));
+    let Mutation::Put { values, .. } = &mut write else {
+        panic!("a whole run is a put");
+    };
+    for (column, value) in values {
+        if column == "payload" {
+            *value = DataValue::Text(serde_json::to_string(run).unwrap());
+        }
+    }
+    db.write(vec![write]);
+}
+
+fn inline_run() -> AgentRun {
+    with_entries(
+        stored_run("x", 7),
+        vec![entry(1, "original"), tool(2), entry(3, "third"), tool(4)],
+    )
+}
+
 #[test]
 fn inline_history_is_stored_with_rows_after_a_conflict() {
     let db = Db::new();
-    let run = with_entries(
-        stored_run("x", 7),
-        vec![entry(1, "original"), entry(2, "second")],
-    );
-    let save_inline = |db: &Db| {
-        let mut write = rows::run_mutation(&run, db.revision(X));
-        let Mutation::Put { values, .. } = &mut write else {
-            panic!("a whole run is a put");
-        };
-        for (column, value) in values {
-            if column == "payload" {
-                *value = DataValue::Text(serde_json::to_string(&run).unwrap());
-            }
-        }
-        db.write(vec![write]);
-    };
-    save_inline(&db);
+    save_inline(&db, &inline_run());
     let (mut server, _) = Server::started(&db, vec![agent(7, "x")]);
     server.hook(7, prompt("x", "local"));
-    save_inline(&db);
+    save_inline(&db, &inline_run());
     server.persist().unwrap();
     assert!(db.header(X).entries.is_empty());
-    assert_eq!(stored_texts(&db), ["original", "second", "local"]);
+    let entries = rows::entries_from_rows(&db.rows(X).1).remove(X).unwrap();
+    assert_eq!(entries[..4], inline_run().entries);
+    assert_eq!((entries.len(), entries[4].text.as_str()), (5, "local"));
+}
+
+/// The merge finds nothing to write, so the payload still has the only copy of the history.
+#[test]
+fn inline_history_survives_a_merge_that_writes_nothing() {
+    let db = Db::new();
+    save_inline(&db, &inline_run());
+    let mut server = Server::new(&db, "h1", "main");
+    db.unreadable(X);
+    let effects = server.observe(vec![agent(7, "x")]);
+    assert!(server.settle(&effects).is_err());
+    let (_, result) = server.event(7, start("x", "resume"));
+    assert!(result.is_err());
+    db.heal();
+    let before = db.rows(X);
+    server.persist().unwrap();
+    assert_eq!(db.rows(X), before);
+    let held = server.held(X);
+    assert_eq!((held.pending, held.stored_through), (None, 0));
+
+    server.hook(7, prompt("x", "local"));
+    server.persist().unwrap();
+    assert!(db.header(X).entries.is_empty());
+    let entries = rows::entries_from_rows(&db.rows(X).1).remove(X).unwrap();
+    assert_eq!(entries[..4], inline_run().entries);
+    assert_eq!((entries.len(), entries[4].text.as_str()), (5, "local"));
 }
 
 #[test]

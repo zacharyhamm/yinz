@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The most headers kept in [`Held::unconfirmed`]. The oldest one goes first.
+const MAX_UNCONFIRMED: usize = 16;
+
 impl Runs {
     /// Write every run with an unsaved change. Each run is written on its own: a failure is
     /// reported, keeps that run's change for the next call, and does not stop the others.
@@ -79,8 +82,7 @@ impl Runs {
             return Ok(());
         };
         let failed = |err: WriteError| anyhow!("writing run {run_id}: {err}");
-        match backend.apply(writes) {
-            Ok(_) => {},
+        match self.write(run_id, writes, backend) {
             Err(err) if err.is_conflict() => {
                 let Some(held) = self.held.get(run_id) else {
                     return Ok(());
@@ -92,14 +94,28 @@ impl Runs {
                 let Some(writes) = writes else {
                     return Ok(());
                 };
-                backend.apply(writes).map_err(failed)?;
+                self.write(run_id, writes, backend).map_err(failed)
             },
-            Err(err) => return Err(failed(err)),
+            written => written.map_err(failed),
         }
+    }
+
+    /// Send the writes of a held run and note what their reply says about the stored row.
+    fn write(
+        &mut self,
+        run_id: &str,
+        writes: Vec<Mutation>,
+        backend: &impl Backend,
+    ) -> std::result::Result<(), WriteError> {
+        let written = backend.apply(writes);
         if let Some(held) = self.held.get_mut(run_id) {
-            held.saved();
+            match &written {
+                Ok(_) => held.saved(),
+                Err(err) if err.is_conflict() => {},
+                Err(_) => held.keep_unconfirmed(&self.owner),
+            }
         }
-        Ok(())
+        written.map(drop)
     }
 }
 
@@ -123,23 +139,59 @@ impl Held {
             .map(|entry| rows::entry_mutation(&self.run.id, &self.run.host_id, entry))
     }
 
-    /// The store has accepted this run as it is held.
+    /// The store has accepted this run as it is held. Every held entry has a row now, so the tool
+    /// payloads that nothing reads again are dropped.
     pub(super) fn saved(&mut self) {
         self.base = header_of(&mut self.run);
         self.stored_as = self.base.owner();
+        self.unconfirmed.clear();
         self.revision = DataRevision::new(self.revision.get() + 1);
-        self.settle_at_stored();
-        self.pending = None;
-        self.is_unread = false;
-    }
-
-    /// Every held entry has a row, so drop the tool payloads that nothing reads again.
-    fn settle_at_stored(&mut self) {
         let last = self.run.entries.last().map_or(0, |entry| entry.revision);
         self.stored_through = self.stored_through.max(last);
         self.known_through = self.run.revision;
         compact(&mut self.run.entries, &mut self.tool_ids, &BTreeSet::new());
+        self.pending = None;
+        self.is_unread = false;
     }
+
+    /// The write of this run failed, but may have been stored. The header of another server's run
+    /// is never kept: it names that server.
+    fn keep_unconfirmed(&mut self, owner: &Owner) {
+        if self.run.owner() != *owner {
+            return;
+        }
+        let header = header_of(&mut self.run);
+        if self
+            .unconfirmed
+            .iter()
+            .any(|kept| is_same_claim(kept, &header))
+        {
+            return;
+        }
+        if self.unconfirmed.len() == MAX_UNCONFIRMED {
+            self.unconfirmed.remove(0);
+        }
+        self.unconfirmed.push(header);
+    }
+
+    /// Whether the stored header is one that this server wrote without a reply. Another session can
+    /// have the name in it by now, so the name alone does not show that.
+    fn wrote(&self, stored: &AgentRun) -> bool {
+        self.unconfirmed
+            .iter()
+            .any(|kept| stored.revision >= kept.revision && is_same_claim(kept, stored))
+    }
+}
+
+/// Whether two headers differ only in what a server that does not own the run may write.
+fn is_same_claim(left: &AgentRun, right: &AgentRun) -> bool {
+    let right = AgentRun {
+        revision: left.revision,
+        summarized_revision: left.summarized_revision,
+        summary: left.summary.clone(),
+        ..right.clone()
+    };
+    *left == right
 }
 
 /// Put the changes of `held` on the run that is stored now. Nothing is held until this returns, so
@@ -182,8 +234,10 @@ fn merge(held: &Held, owner: &Owner, backend: &impl Backend) -> Result<Held> {
     let is_ours = *owner == stored_owner
         || stored_owner.host_id.is_empty()
             && stored_owner.yinz_session_name == owner.yinz_session_name
-        // After an unsaved rename the stored row still has our old name.
-        || run.owner() == *owner && stored_owner == held.stored_as;
+        // After an unsaved rename the stored row still has our old name, or one from a write whose
+        // reply was lost.
+        || run.owner() == *owner
+            && (stored_owner == held.stored_as || held.wrote(&merged.base));
     let may_claim = match held.pending {
         // The pane's agent is on the run, unless the run left again before this was written.
         Some(Pending::Adopt) => {
@@ -242,10 +296,9 @@ fn merge(held: &Held, owner: &Owner, backend: &impl Backend) -> Result<Held> {
 
     let mut before = merged.base.clone();
     before.revision = merged.known_through;
-    if header_of(&mut merged.run) == before {
-        // Everything was stored already, or belongs to another server now.
-        merged.settle_at_stored();
-    } else {
+    // Otherwise everything was stored already, or belongs to another server now. Entries that only
+    // the payload has still need rows, so `stored_through` stays as it was read.
+    if header_of(&mut merged.run) != before {
         merged.mark(if may_claim {
             held.pending.unwrap_or(Pending::Edit)
         } else {
