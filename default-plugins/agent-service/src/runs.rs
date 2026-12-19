@@ -8,7 +8,7 @@ use agent_proto::{
     agents::{self, rows, AgentPane, AgentRun, AgentStatus, RunEntry, RunEntryKind, RunOutcome},
     store::{self, Backend, Owner},
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use yinz_tile::prelude::*;
 
 /// Why a held run has an unsaved change. A later reason replaces an earlier one, never the
@@ -51,62 +51,53 @@ impl Held {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Origin {
-    Adopted,
-    /// Taken from the stored row. Terminal ids restart after a resurrection, so the row alone
-    /// does not prove that this pane runs the conversation; its provider record does.
-    Restored {
-        confirmed: bool,
-    },
-}
-
-const UNCONFIRMED: Origin = Origin::Restored { confirmed: false };
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Binding {
     run: String,
-    origin: Origin,
+    /// Whether the pane's own record has shown its agent on this run, and the run id was
+    /// published to it. Terminal ids restart after a resurrection, so a stored row alone does not
+    /// prove that its pane runs the conversation.
+    confirmed: bool,
 }
 
-#[derive(Debug, Default)]
+/// The run that a pane's agent was last seen on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LastRun {
+    run: String,
+    /// The agent has gone, but its record can keep naming the run. Only an event, or a record
+    /// that names another run, shows that the pane has a new agent.
+    ended: bool,
+}
+
+/// At most one pane holds a run. It keeps the run while its agent is on it, and every other live
+/// pane on the run, visible or suppressed, waits. Who waits is read from each view, not stored.
+#[derive(Clone, Debug, Default)]
 pub struct Runs {
     owner: Owner,
     held: BTreeMap<String, Held>,
     bindings: BTreeMap<u32, Binding>,
-    /// Runs a pane has already had, except one it waits for in `yielded`. Its record can keep
-    /// naming a run after its agent has ended, so only an event can give it back.
-    lookups: BTreeSet<(u32, String)>,
-    /// Panes that are on a run another pane holds. They were on it when it was bound, or held it
-    /// until it moved. One of them takes the run when its holder closes.
-    yielded: BTreeSet<(u32, String)>,
+    last_runs: BTreeMap<u32, LastRun>,
 }
 
 /// The panes of one settled view, with the run each agent is on.
 struct View<'a> {
     panes: BTreeMap<u32, &'a AgentPane>,
-    runs: BTreeMap<u32, String>,
+    /// The run each pane's record names, even if its agent has gone.
+    named: BTreeMap<u32, String>,
+    /// The live panes on a run, in the order they take one: visible panes first, then by id.
+    live: Vec<(u32, String)>,
     /// Panes whose run could not be determined because a read failed.
     unresolved: BTreeSet<u32>,
 }
 
 impl View<'_> {
     fn is_on(&self, pane: u32, run: &str) -> bool {
-        self.panes.get(&pane).is_some_and(|pane| is_active(pane)) && self.agent_names(pane, run)
+        self.live.iter().any(|(id, on)| *id == pane && on == run)
     }
 
-    /// Like `is_on`, but also true for an agent that has exited.
-    fn agent_names(&self, pane: u32, run: &str) -> bool {
-        self.runs.get(&pane).is_some_and(|id| id == run)
-    }
-
-    /// Whether the host's record for this pane still carries the run id.
-    fn record_has(&self, pane: u32, run: &str) -> bool {
-        self.panes
-            .get(&pane)
-            .and_then(|pane| pane.provider_agent.as_ref())
-            .and_then(|agent| agent.run_id.as_deref())
-            .is_some_and(|id| id.trim() == run)
+    /// Like `is_on`, but also true for an agent that has gone.
+    fn names(&self, pane: u32, run: &str) -> bool {
+        self.named.get(&pane).is_some_and(|id| id == run)
     }
 }
 
@@ -115,8 +106,6 @@ struct Settling<'a> {
     view: View<'a>,
     now_ms: i64,
     commands: Vec<PluginCommand>,
-    /// Panes bound during this settle.
-    bound: BTreeSet<u32>,
 }
 
 impl Settling<'_> {
@@ -125,6 +114,21 @@ impl Settling<'_> {
             pane_id: PaneId::Terminal(TerminalId::new(pane)),
             run_id: run.map(str::to_owned),
         });
+    }
+
+    /// Clear the run id this binding gave its pane, or one the record kept from an earlier
+    /// server, but not the id of another run.
+    fn unpublish(&mut self, pane: u32, binding: &Binding) {
+        let Some(info) = self.view.panes.get(&pane) else {
+            return;
+        };
+        let recorded = info
+            .provider_agent
+            .as_ref()
+            .and_then(|agent| agent.run_id.as_deref());
+        if recorded.map_or(binding.confirmed, |id| id.trim() == binding.run) {
+            self.publish(pane, None);
+        }
     }
 }
 
@@ -210,7 +214,7 @@ impl Runs {
                         held.run.pane_id,
                         Binding {
                             run: held.run.id.clone(),
-                            origin: UNCONFIRMED,
+                            confirmed: false,
                         },
                     );
                     self.held.insert(held.run.id.clone(), held);
@@ -254,29 +258,32 @@ impl Runs {
             .collect();
         let mut errors = Vec::new();
         let mut settling = Settling {
-            view: self.view(state, visible, backend, &mut errors),
+            view: self.view(state, visible, &ended, backend, &mut errors),
             now_ms,
             commands: Vec::new(),
-            bound: BTreeSet::new(),
         };
-        let live = state.live_terminals();
-        self.lookups.retain(|(pane, _)| live.contains(pane));
-
-        // First, so that a close meant for the pane in the row cannot end a run that is
-        // running in another pane.
-        self.claim_restored(&ended, &mut settling);
-        self.close_ended(&live, &ended, &mut settling);
-        self.confirm_restored(&mut settling);
-        self.yielded.retain(|(pane, run)| {
-            // The agent that waited has ended, but its record can still name the run.
-            if ended.contains_key(pane) {
-                self.lookups.insert((*pane, run.clone()));
-                return false;
+        let (mut settled, closing) = self.keep_held(&ended, &mut settling);
+        // A waiting pane that takes one of these runs opens it again before this returns.
+        for (pane, outcome, pending) in closing {
+            self.finish(pane, outcome, pending, &mut settling);
+        }
+        let takers = self.takers(&settling.view, &mut settled, backend, &mut errors);
+        // Unbind every run that moves before binding any: two panes can have each other's runs.
+        for (_, run) in &takers {
+            let holder = self
+                .bindings
+                .iter()
+                .find(|(_, binding)| binding.run == *run);
+            if let Some(holder) = holder.map(|(pane, _)| *pane)
+                && let Some(binding) = self.bindings.remove(&holder)
+            {
+                settling.unpublish(holder, &binding);
             }
-            (settling.view.is_on(*pane, run) || settling.view.unresolved.contains(pane))
-                && self.bindings.values().any(|binding| binding.run == *run)
-        });
-        self.adopt_arrived(visible, backend, &mut settling, &mut errors);
+        }
+        for (pane, run) in takers {
+            self.finish(pane, RunOutcome::Replaced, Pending::Edit, &mut settling);
+            self.adopt(pane, &run, &mut settling);
+        }
         (settling.commands, combined(errors))
     }
 
@@ -293,45 +300,58 @@ impl Runs {
         }
     }
 
+    /// Read which run each pane's agent is on, and note the agents that have gone.
     fn view<'a>(
-        &self,
+        &mut self,
         state: &'a State,
         visible: &[AgentPane],
+        ended: &BTreeMap<u32, RunOutcome>,
         backend: &impl Backend,
         errors: &mut Vec<String>,
     ) -> View<'a> {
         let mut view = View {
             panes: state.all_panes().map(|pane| (pane.pane_id, pane)).collect(),
-            runs: BTreeMap::new(),
+            named: BTreeMap::new(),
+            live: Vec::new(),
             unresolved: BTreeSet::new(),
         };
-        let restored = |binding: &Binding| binding.origin != Origin::Adopted;
-        let any_restored = self.bindings.values().any(restored);
-        let yielded: BTreeSet<u32> = self.yielded.iter().map(|(pane, _)| *pane).collect();
-        let visible: BTreeSet<u32> = visible.iter().map(|pane| pane.pane_id).collect();
+        self.last_runs.retain(|id, _| view.panes.contains_key(id));
         for (&id, pane) in &view.panes {
-            let binding = self.bindings.get(&id);
-            // Only these panes can take, keep or wait for a run in this settle. A visible pane
-            // that has a run can lose it in this settle, and then takes the one its agent is on.
-            let needed = if is_active(pane) {
-                any_restored || yielded.contains(&id) || visible.contains(&id)
-            } else {
-                binding.is_some_and(restored)
-            };
-            let Some(agent) = pane.provider_agent.as_ref().filter(|_| needed) else {
-                continue;
-            };
-            match self.agent_run(agent, backend) {
-                Ok(Some(run)) => {
-                    view.runs.insert(id, run);
+            let needed = is_active(pane) || self.bindings.contains_key(&id);
+            if let Some(agent) = pane.provider_agent.as_ref().filter(|_| needed) {
+                match self.agent_run(agent, backend) {
+                    Ok(Some(run)) => {
+                        view.named.insert(id, run);
+                    },
+                    Ok(None) => {},
+                    Err(err) => {
+                        view.unresolved.insert(id);
+                        errors.push(format!("{err:#}"));
+                    },
+                }
+            }
+            let named = view.named.get(&id);
+            match self.last_runs.get_mut(&id) {
+                Some(last) if named.is_none_or(|run| *run == last.run) => {
+                    last.ended |= ended.contains_key(&id) || has_exited(pane);
                 },
-                Ok(None) => {},
-                Err(err) => {
-                    view.unresolved.insert(id);
-                    errors.push(format!("{err:#}"));
+                _ => {
+                    if let Some(run) = named.cloned() {
+                        let ended = has_exited(pane);
+                        self.last_runs.insert(id, LastRun { run, ended });
+                    }
                 },
             }
+            if let Some(run) = named
+                && is_active(pane)
+                && self.last_runs.get(&id).is_some_and(|last| !last.ended)
+            {
+                view.live.push((id, run.clone()));
+            }
         }
+        let visible: BTreeSet<u32> = visible.iter().map(|pane| pane.pane_id).collect();
+        view.live
+            .sort_by_key(|(id, _)| (!visible.contains(id), *id));
         view
     }
 
@@ -359,163 +379,63 @@ impl Runs {
         Ok(if accepted { Some(named) } else { derived })
     }
 
-    /// Move each restored run whose pane is not on it to a live pane that is.
-    fn claim_restored(&mut self, ended: &BTreeMap<u32, RunOutcome>, settling: &mut Settling) {
-        let mut claims = Vec::new();
-        for (&pane, binding) in &mut self.bindings {
-            if binding.origin == Origin::Adopted || settling.view.unresolved.contains(&pane) {
-                continue;
-            }
-            if !settling.view.is_on(pane, &binding.run) {
-                binding.origin = UNCONFIRMED;
-            } else if !ended.contains_key(&pane) {
-                continue;
-            }
-            let mut on_run = settling
-                .view
-                .panes
-                .keys()
-                .copied()
-                .filter(|other| *other != pane && settling.view.is_on(*other, &binding.run));
-            if let Some(claimant) = on_run.next() {
-                let published =
-                    binding.origin != UNCONFIRMED || settling.view.record_has(pane, &binding.run);
-                claims.push((pane, published, binding.run.clone(), claimant));
-                self.yielded
-                    .extend(on_run.map(|other| (other, binding.run.clone())));
-            }
-        }
-        // Unbind every claimed run before binding any: two rows can name each other's panes.
-        for (pane, published, ..) in &claims {
-            self.bindings.remove(pane);
-            if *published {
-                settling.publish(*pane, None);
-            }
-        }
-        for (_, _, run, claimant) in claims {
-            self.finish(claimant, RunOutcome::Replaced, Pending::Edit, settling);
-            self.adopt(claimant, &run, settling);
-        }
-    }
-
-    /// Relocate runs with their panes, then close those whose pane or agent has gone.
-    fn close_ended(
+    /// Confirm and relocate the runs whose holder is on them. Returns the runs whose holder is
+    /// decided, and the bindings whose pane or agent has gone.
+    fn keep_held(
         &mut self,
-        live: &BTreeSet<u32>,
         ended: &BTreeMap<u32, RunOutcome>,
         settling: &mut Settling,
-    ) {
-        let bound: Vec<u32> = self
-            .bindings
-            .keys()
-            .copied()
-            .filter(|pane| !settling.bound.contains(pane))
-            .collect();
-        for id in bound {
-            if !live.contains(&id) {
-                self.finish(id, RunOutcome::Closed, Pending::Release, settling);
-                continue;
-            }
-            let Some(binding) = self.bindings.get(&id) else {
+    ) -> (BTreeSet<String>, Vec<(u32, RunOutcome, Pending)>) {
+        let mut settled = BTreeSet::new();
+        let mut closing = Vec::new();
+        for (&id, binding) in &mut self.bindings {
+            let Some(pane) = settling.view.panes.get(&id).copied() else {
+                closing.push((id, RunOutcome::Closed, Pending::Release));
                 continue;
             };
-            let unconfirmed = binding.origin == UNCONFIRMED;
-            let pane = settling.view.panes.get(&id).copied();
-            if !unconfirmed
-                && let Some(pane) = pane
-                && let Some(held) = self.held.get_mut(&binding.run)
-            {
-                held.relocate(pane);
+            if settling.view.is_on(id, &binding.run) {
+                if let Some(held) = self.held.get_mut(&binding.run) {
+                    held.relocate(pane);
+                }
+                if !binding.confirmed {
+                    binding.confirmed = true;
+                    settling.publish(id, Some(&binding.run));
+                }
+                settled.insert(binding.run.clone());
+                continue;
             }
             // An exited agent ends an unconfirmed run only if it was on that run.
-            let exited = pane.is_some_and(has_exited)
-                && (!unconfirmed || settling.view.agent_names(id, &binding.run));
-            if let Some(outcome) = ended
+            let exited =
+                has_exited(pane) && (binding.confirmed || settling.view.names(id, &binding.run));
+            let outcome = ended
                 .get(&id)
                 .copied()
-                .or_else(|| exited.then_some(RunOutcome::Closed))
-            {
-                self.finish(id, outcome, Pending::Edit, settling);
+                .or_else(|| exited.then_some(RunOutcome::Closed));
+            if let Some(outcome) = outcome {
+                closing.push((id, outcome, Pending::Edit));
+            } else if settling.view.unresolved.contains(&id) {
+                settled.insert(binding.run.clone());
             }
         }
+        (settled, closing)
     }
 
-    /// Accept restored bindings that the pane's own record supports, and publish them.
-    fn confirm_restored(&mut self, settling: &mut Settling) {
-        for (&id, binding) in &mut self.bindings {
-            if binding.origin != UNCONFIRMED || !settling.view.is_on(id, &binding.run) {
-                continue;
-            }
-            binding.origin = Origin::Restored { confirmed: true };
-            self.lookups.insert((id, binding.run.clone()));
-            if let Some(pane) = settling.view.panes.get(&id)
-                && let Some(held) = self.held.get_mut(&binding.run)
-            {
-                held.relocate(pane);
-            }
-            // Panes already on the run leave it here. One that reports it later takes it.
-            self.yielded.extend(
-                settling
-                    .view
-                    .panes
-                    .keys()
-                    .filter(|other| **other != id && settling.view.is_on(**other, &binding.run))
-                    .map(|other| (*other, binding.run.clone())),
-            );
-            settling.publish(id, Some(&binding.run));
-        }
-    }
-
-    /// Give each visible agent without a run the stored or held run it is on. A pane that loses
-    /// its run to another one here is an agent without a run too.
-    fn adopt_arrived(
+    /// The pane that takes each run without a holder that is on it. Such a run is loaded if it is
+    /// not held yet.
+    fn takers(
         &mut self,
-        visible: &[AgentPane],
+        view: &View,
+        settled: &mut BTreeSet<String>,
         backend: &impl Backend,
-        settling: &mut Settling,
         errors: &mut Vec<String>,
-    ) {
-        let mut arriving: VecDeque<u32> = visible.iter().map(|pane| pane.pane_id).collect();
-        while let Some(id) = arriving.pop_front() {
-            let Some(run) = settling.view.runs.get(&id).cloned() else {
-                continue;
-            };
-            let key = (id, run.clone());
-            if !settling.view.is_on(id, &run)
-                || self
-                    .bindings
-                    .get(&id)
-                    .is_some_and(|binding| binding.origin != UNCONFIRMED)
-                || self.lookups.contains(&key)
-                || self.yielded.contains(&key)
-            {
+    ) -> Vec<(u32, String)> {
+        let mut takers = Vec::new();
+        for (pane, run) in &view.live {
+            if !settled.insert(run.clone()) {
                 continue;
             }
-            let holder = self
-                .bindings
-                .iter()
-                .find(|(_, binding)| binding.run == run)
-                .map(|(pane, binding)| (*pane, binding.origin));
-            match holder {
-                // The holder's own record could not be read, so its claim is undecided.
-                Some((_, UNCONFIRMED)) => continue,
-                // A run moves at most once in a settle, so each pane is bound at most once.
-                Some((holder, _)) if settling.bound.contains(&holder) => continue,
-                Some((holder, _)) => {
-                    self.bindings.remove(&holder);
-                    // If its agent is still on the run, it takes over when the new holder closes.
-                    let former = (holder, run.clone());
-                    self.lookups.remove(&former);
-                    self.yielded.insert(former);
-                    settling.publish(holder, None);
-                    if visible.iter().any(|pane| pane.pane_id == holder)
-                        && !arriving.contains(&holder)
-                    {
-                        arriving.push_back(holder);
-                    }
-                },
-                None if self.held.contains_key(&run) => {},
-                None => match load(&run, backend) {
+            if !self.held.contains_key(run) {
+                match load(run, backend) {
                     Ok(Some(held)) => {
                         self.held.insert(run.clone(), held);
                     },
@@ -524,28 +444,11 @@ impl Runs {
                         errors.push(format!("{err:#}"));
                         continue;
                     },
-                },
-            }
-            self.finish(id, RunOutcome::Replaced, Pending::Edit, settling);
-            self.adopt(id, &run, settling);
-        }
-
-        // Panes already on a run that was bound in this settle wait for it, including those that
-        // still have another run. Otherwise they would count as later arrivals and take it.
-        for (&holder, binding) in &self.bindings {
-            if !settling.bound.contains(&holder) {
-                continue;
-            }
-            for id in visible.iter().map(|pane| pane.pane_id) {
-                let key = (id, binding.run.clone());
-                if id != holder
-                    && settling.view.is_on(id, &binding.run)
-                    && !self.lookups.contains(&key)
-                {
-                    self.yielded.insert(key);
                 }
             }
+            takers.push((*pane, run.clone()));
         }
+        takers
     }
 
     /// Bind a held run to a pane whose agent is on it.
@@ -558,17 +461,13 @@ impl Runs {
         if let Some(pane) = settling.view.panes.get(&pane) {
             held.relocate(pane);
         }
-        let key = (pane, run.to_owned());
-        self.yielded.remove(&key);
-        self.lookups.insert(key);
         self.bindings.insert(
             pane,
             Binding {
                 run: run.to_owned(),
-                origin: Origin::Adopted,
+                confirmed: true,
             },
         );
-        settling.bound.insert(pane);
         settling.publish(pane, Some(run));
     }
 
@@ -580,23 +479,15 @@ impl Runs {
         pending: Pending,
         settling: &mut Settling,
     ) {
-        let Some(Binding { run, origin }) = self.bindings.remove(&pane) else {
+        let Some(binding) = self.bindings.remove(&pane) else {
             return;
         };
-        if let Some(held) = self.held.get_mut(&run) {
+        if let Some(held) = self.held.get_mut(&binding.run) {
             held.run.outcome = outcome;
             held.run.ended_at_ms = Some(settling.now_ms);
             held.mark(pending);
         }
-        let unconfirmed = origin == UNCONFIRMED;
-        if settling.view.panes.contains_key(&pane)
-            && (!unconfirmed || settling.view.record_has(pane, &run))
-        {
-            settling.publish(pane, None);
-        }
-        if !unconfirmed && settling.view.panes.contains_key(&pane) {
-            self.lookups.insert((pane, run));
-        }
+        settling.unpublish(pane, &binding);
     }
 }
 
