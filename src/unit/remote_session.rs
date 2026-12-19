@@ -32,6 +32,31 @@ fn remote_server_term_uses_config_before_inheritance_and_falls_back_only_when_em
 }
 
 #[test]
+fn remote_server_colorterm_accompanies_a_configured_term_without_a_login_terminal() {
+    for (configured, inherited, expected) in [
+        (Some("xterm-256color"), None, Some("truecolor")),
+        (Some("xterm-256color"), Some("dumb"), Some("truecolor")),
+        (None, None, Some("truecolor")),
+        (Some("xterm-256color"), Some("screen"), None),
+        (None, Some("screen"), None),
+    ] {
+        let vars = configured
+            .map(|term| ("TERM".into(), term.into()))
+            .into_iter()
+            .collect();
+        let env = remote_server_env(
+            &yinz_types::envs::EnvironmentVariables::from_data(vars),
+            inherited.map(Into::into),
+        );
+        assert_eq!(
+            env.inner().get("COLORTERM").map(String::as_str),
+            expected,
+            "configured={configured:?}, inherited={inherited:?}"
+        );
+    }
+}
+
+#[test]
 fn startup_cancellation_unregisters_handlers_on_scope_exit() {
     if yinz_test_support::reexec_test() {
         return;
