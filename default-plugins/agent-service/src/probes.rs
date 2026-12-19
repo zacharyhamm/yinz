@@ -282,10 +282,15 @@ impl Probes {
         };
         // The entry is out of the table and this call holds the only reference to it, so the
         // probe cannot be replaced while the host validates. Only the time can run out.
-        if clock() < pending.deadline
-            && let Some(provider) = self.providers.get(attempt)
-        {
-            match identified(host, provider, &at, result) {
+        if let Some(provider) = self.providers.get(attempt) {
+            let answer = match result {
+                // A provider that hangs uses up the chain's time, so its error arrives at the
+                // deadline. It is the only report of which provider that was.
+                Err(error) => Err(anyhow!(error)),
+                Ok(value) if clock() < pending.deadline => identified(host, provider, &at, value),
+                Ok(_) => Ok(None),
+            };
+            match answer.with_context(|| format!("project provider {}", provider.id)) {
                 Ok(Some(repository)) if clock() < pending.deadline => {
                     self.repositories.insert(at, repository);
                     return Vec::new();
@@ -447,25 +452,19 @@ fn identified(
     host: &mut impl Host,
     provider: &ProjectProvider,
     at: &Location,
-    result: std::result::Result<Value, String>,
+    value: Value,
 ) -> Result<Option<Repository>> {
-    let context = || format!("project provider {}", provider.id);
-    let value = result
-        .map_err(|error| anyhow!(error))
-        .with_context(context)?;
     if matches!(value, Value::Null | Value::Bool(false)) {
         return Ok(None);
     }
-    let reply = host
-        .command(PluginCommand::ValidateProjectMatch(json!({
-            "provider": provider.id,
-            "generation": provider.generation,
-            "cwd": at.path,
-            "result": value,
-        })))
-        .with_context(context)?;
+    let reply = host.command(PluginCommand::ValidateProjectMatch(json!({
+        "provider": provider.id,
+        "generation": provider.generation,
+        "cwd": at.path,
+        "result": value,
+    })))?;
     let TypedReply::ValidatedProjectMatch(matched) = reply else {
-        return Err(anyhow!("unexpected reply to a project match")).with_context(context);
+        return Err(anyhow!("unexpected reply to a project match"));
     };
     Ok(Some(Repository {
         root: matched.root,

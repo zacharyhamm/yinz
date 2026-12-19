@@ -471,6 +471,27 @@ fn another_conversation_drops_the_prompt_summary_and_request() {
 }
 
 #[test]
+fn a_reply_between_conversations_stays_with_the_one_that_ended() {
+    for (next, kept) in [("two", false), ("one", true)] {
+        let mut world = hooked();
+        let mut run = worked();
+        let (context, _) = sent(&world.pane(Some(&mut run)));
+
+        // The conversation ends while the agent command stays, so the pane has no feed.
+        world.settle(vec![pane(TERM, "shell", Some("claude"))]);
+        world.observe(session_end("one"));
+        assert!(world.state.snapshot().hooks.is_empty());
+        world.finish(200, &reply(REPLY, "", false), &context, Some(&mut run));
+        assert_eq!(world.accepted().unwrap().text, REPLY);
+        assert_eq!(run.summary.as_ref().unwrap().text, REPLY);
+
+        world.settle(vec![reported(next)]);
+        assert_eq!(world.state.snapshot().hooks[&TERM.get()].session_id, next);
+        assert_eq!(world.accepted().is_some(), kept, "{next}");
+    }
+}
+
+#[test]
 fn rejected_replies_change_neither_the_pane_nor_the_run() {
     let good = reply(REPLY, "Parser", false);
     let empty = reply("", "Parser", false);

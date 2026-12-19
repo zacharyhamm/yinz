@@ -97,6 +97,7 @@ name = "agent-service"
 version = "0.1.2-alpha.42"
 dependencies = [
  "agent-proto",
+ "log",
  "project-data",
  "serde_json",
  "yinz-plugin-protocol",

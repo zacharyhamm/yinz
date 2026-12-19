@@ -36,6 +36,7 @@ pub enum SummaryTarget {
 }
 
 struct Accepted {
+    /// `None` until the pane reports its first conversation.
     conversation: Option<String>,
     summary: Summary,
 }
@@ -208,12 +209,16 @@ impl Summaries {
         let feed = state.snapshot().hooks.get(&id);
         let branch = branch(input.repositories, pane);
         let (body, hash) = match (feed, &endpoint) {
-            (Some(_), None) => {
+            (Some(feed), None) => {
                 let summary = run
                     .as_deref()
                     .and_then(latest_message)
                     .and_then(|message| agents::local_summary(message, baseline.unwrap_or(0)));
                 return summary.map_or_else(Vec::new, |summary| {
+                    let summary = Accepted {
+                        conversation: Some(feed.session_id.clone()),
+                        summary,
+                    };
                     self.accept(state, pane, summary, run, true, input.now_ms)
                 });
             },
@@ -409,6 +414,12 @@ impl Summaries {
                     && let Some((pane, _)) = state.visible_agent(id)
                     && let Some(summary) = agents::parse_summary(body, request.hash)
                 {
+                    // The conversation can have ended since the request. Keeping its name stops
+                    // the summary from passing to the next one in the pane.
+                    let summary = Accepted {
+                        conversation: request.conversation,
+                        summary,
+                    };
                     self.accept(state, pane, summary, run, false, now_ms)
                 } else {
                     Vec::new()
@@ -422,7 +433,10 @@ impl Summaries {
         &mut self,
         state: &State,
         pane: &AgentPane,
-        mut summary: Summary,
+        Accepted {
+            conversation,
+            mut summary,
+        }: Accepted,
         run: Option<&mut AgentRun>,
         local: bool,
         now_ms: i64,
@@ -467,7 +481,7 @@ impl Summaries {
         self.accepted.insert(
             id,
             Accepted {
-                conversation: feed.map(|feed| feed.session_id.clone()),
+                conversation: conversation.or_else(|| feed.map(|feed| feed.session_id.clone())),
                 summary,
             },
         );

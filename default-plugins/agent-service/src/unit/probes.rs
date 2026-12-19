@@ -1,7 +1,7 @@
 use super::*;
 use crate::state::tests::{pane, report, session, settle, state, tab, Script, FIRST, TERM};
 use crate::Observation;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use yinz_plugin_protocol::ValidatedProjectMatch;
 
 const FIVE: ElapsedMillis = ElapsedMillis::new(5000);
@@ -256,6 +256,82 @@ fn the_shared_deadline_ends_the_chain_before_or_during_validation() {
         assert_eq!(host.commands.len(), validations);
         assert_eq!(git(&steps).len(), 2);
         assert!(known(&probes, "/work").is_none());
+    }
+}
+
+/// Error log lines emitted on the calling thread while `run` runs.
+fn errors_logged_during(run: impl FnOnce()) -> Vec<String> {
+    thread_local! {
+        static CAPTURED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Error
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                CAPTURED.with_borrow_mut(|captured| {
+                    if let Some(captured) = captured {
+                        captured.push(record.args().to_string());
+                    }
+                });
+            }
+        }
+        fn flush(&self) {}
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| log::set_logger(&Capture).expect("no other logger in this test binary"));
+    CAPTURED.set(Some(Vec::new()));
+    run();
+    CAPTURED.take().unwrap()
+}
+
+#[test]
+fn a_provider_error_is_logged_by_name_before_and_after_the_deadline() {
+    let mut state = state();
+    settle(&mut state, vec![at(7, "/work")]);
+    // The only provider, the first of two and the last of two.
+    for (chain, failing) in [
+        (&["only"][..], 0),
+        (&["first", "second"][..], 0),
+        (&["first", "second"][..], 1),
+    ] {
+        for arrival in [4999, 5000, 6000] {
+            let start = Instant::now();
+            let mut probes = Probes::new(providers(chain));
+            let id = asked(&probes.resolve(&state, start)).probe;
+            let mut host = no_host();
+            for declined in 0..failing {
+                let next = Ok(Value::Null);
+                let steps = probes.finish_identify(&state, &mut host, || start, id, declined, next);
+                assert_eq!(asked(&steps).attempt, declined + 1);
+            }
+
+            let now = start + Duration::from_millis(arrival);
+            let error = Err("RPC timed out".to_owned());
+            let mut steps = Vec::new();
+            let logged = errors_logged_during(|| {
+                steps = probes.finish_identify(&state, &mut host, || now, id, failing, error);
+            });
+            let has_next = failing + 1 < chain.len();
+            let expired = arrival >= 5000;
+            let case = format!("{chain:?} {failing} {arrival}: {logged:?}");
+            let name = format!("project provider {}\n", chain[failing]);
+            assert!(logged[0].contains(&name), "{case}");
+            assert!(logged[0].contains("RPC timed out"), "{case}");
+            // Providers that were never asked are covered by one more line.
+            assert_eq!(logged.len(), 1 + usize::from(has_next && expired), "{case}");
+            if has_next && expired {
+                assert!(logged[1].contains("chain timed out"), "{case}");
+            }
+            if has_next && !expired {
+                assert_eq!(asked(&steps).attempt, failing + 1);
+            } else {
+                assert_eq!(git(&steps).len(), 2, "{case}");
+            }
+            assert!(host.commands.is_empty());
+        }
     }
 }
 

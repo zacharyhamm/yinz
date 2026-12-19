@@ -16,4 +16,5 @@ yinz-tile = { path = "../../yinz-tile" }
 yinz-types = { workspace = true }
 
 [dev-dependencies]
+log = { workspace = true }
 project-data = { path = "../project-data", features = ["test-support"] }
