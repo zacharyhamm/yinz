@@ -825,6 +825,7 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
         .unwrap();
     let deps = builtins["dependencies"].as_array().unwrap();
     let expected = [
+        ("serde", None, Value::Null, false, json!(["derive", "std"])),
         (
             "serde_json",
             None,
