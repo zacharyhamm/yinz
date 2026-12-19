@@ -1100,7 +1100,8 @@ fn prepare_selected(
         launch,
         name,
         new,
-        env: config.env,
+        // This window is the panes' terminal, whatever terminal it was launched from.
+        env: yinz_runtime::pane_term::with_pane_term(&config.env),
         opening,
     })
 }

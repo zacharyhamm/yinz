@@ -1086,6 +1086,29 @@ configuration too.
 Ctrl+Shift+plus/minus/0 or Command+plus/minus/0 changes or resets font zoom.
 Host queries do not receive clipboard contents.
 
+### Pane `TERM`
+
+A session created by `yinz terminal` sets `TERM` for its panes and ignores the value
+of the terminal or launcher that started the window. It uses the first of these whose
+terminfo entry is installed: `xterm-kitty`, `xterm-ghostty`, `xterm-256color`. It also
+sets `COLORTERM=truecolor`. Sessions created with `--remote HOST --create` make the same
+choice from the entries installed on the host, unless the SSH login supplies a `TERM`
+other than `dumb`.
+
+To choose another value, set it in the configuration of the machine that runs the
+session:
+
+```kdl
+env {
+    TERM "xterm-256color"
+}
+```
+
+`ssh` passes `TERM` to the host it connects to. If programs there report an unknown
+terminal, install the entry on that host or use the setting above. Some programs treat
+`xterm-kitty` as Kitty itself and may try features Yinz does not have. A running session
+keeps the environment it started with, so recreate it to pick up a change.
+
 ### Clipboard publisher
 
 On Linux, a window's copies normally go through arboard, whose selection

@@ -4,11 +4,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn remote_server_term_uses_config_before_inheritance_and_falls_back_only_when_empty() {
+    let chosen = yinz_runtime::pane_term::pane_term(|name| std::env::var_os(name));
     for (configured, inherited, expected_override) in [
-        (None, None, Some("xterm-256color")),
-        (None, Some(""), Some("xterm-256color")),
+        (None, None, Some(chosen)),
+        (None, Some(""), Some(chosen)),
+        (None, Some("dumb"), Some(chosen)),
         (None, Some("screen"), None),
-        (Some(""), Some("screen"), Some("xterm-256color")),
+        (Some(""), Some("screen"), Some(chosen)),
+        (Some("dumb"), None, Some("dumb")),
         (Some("xterm-kitty"), None, Some("xterm-kitty")),
         (Some("xterm-kitty"), Some("screen"), Some("xterm-kitty")),
     ] {

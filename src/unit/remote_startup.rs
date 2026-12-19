@@ -324,13 +324,18 @@ fn remote_attach_offers_a_new_session_when_the_host_has_none() {
 #[test]
 fn remote_creation_and_resurrection_preserve_or_default_term() {
     for (inherited, configured, expected) in [
-        (None, None, "xterm-256color"),
-        (Some(""), None, "xterm-256color"),
+        (None, None, "xterm-kitty"),
+        (Some(""), None, "xterm-kitty"),
+        (Some("dumb"), None, "xterm-kitty"),
         (Some("vt100"), None, "vt100"),
         (Some("vt100"), Some("xterm"), "xterm"),
-        (Some("vt100"), Some(""), "xterm-256color"),
+        (Some("vt100"), Some(""), "xterm-kitty"),
     ] {
         let session = Session::new();
+        // Only the entry's presence matters, and it makes the choice independent of this machine.
+        let terminfo = session.0.path().join("home/.terminfo/x");
+        fs::create_dir_all(&terminfo).unwrap();
+        fs::write(terminfo.join("xterm-kitty"), b"").unwrap();
         session.remote_layout();
         if let Some(term) = configured {
             use std::io::Write;
