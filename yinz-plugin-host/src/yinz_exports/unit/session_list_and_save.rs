@@ -1,10 +1,13 @@
 use super::*;
-use yinz_types::data::CommandType;
+use yinz_types::data::{CommandType, SessionInfo, SessionListSnapshot};
 use yinz_types::internal_ids::TabPosition;
+
+#[path = "session_save.rs"]
+mod session_save_tests;
+
 fn project(kind: CommandType, reply: Result<TypedReply>) -> crate::response::DecodedResponse {
     crate::response::granted(&kind, reply.unwrap()).unwrap()
 }
-use yinz_types::data::{SessionInfo, SessionListSnapshot};
 
 #[test]
 fn pane_tab_cwd_must_be_utf8_in_pane_and_session_replies() {

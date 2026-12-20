@@ -753,9 +753,5 @@ fn session_list_reply(mut snapshot: yinz_types::data::SessionListSnapshot) -> Re
 }
 
 #[cfg(test)]
-#[path = "unit/session_list.rs"]
-mod session_list_tests;
-
-#[cfg(test)]
-#[path = "unit/session_save.rs"]
-mod session_save_tests;
+#[path = "unit/session_list_and_save.rs"]
+mod session_list_and_save_tests;
