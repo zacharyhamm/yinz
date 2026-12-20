@@ -54,9 +54,9 @@ the same for background palette providers. Their unit tests are in
 `yinz-builtins/src/unit/layout_palette.rs` and `plugin_palette.rs` beside it. The
 new-agent driver launches stub agents, and its unit tests are in `new_agent.rs`
 there. The strider driver exercises the file browser pane, whose unit tests are
-in `strider.rs` in the same directory. A stale case repeats the driver with a Scheme file left by an older
-installation. The last command builds the feature-only Rust fixture and stages
-its driver in a temporary installation.
+in `strider.rs` in the same directory. A stale case repeats the driver with a
+Scheme file left by an older installation. The last command builds the
+feature-only Rust fixture and stages its driver in a temporary installation.
 
 ```sh
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_compact_bar$/)' --no-tests fail
