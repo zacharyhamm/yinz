@@ -311,7 +311,12 @@ fn tab_bar_flows_its_parts_around_a_top_row_cutout() {
             assert!(cells.len() < width);
             assert!(cells.iter().take(end).skip(start).all(|c| c.0 == ' '));
             if start == 0 && width <= end {
-                assert!(bar.0.plugin().regions.is_empty());
+                assert!(bar
+                    .0
+                    .plugin()
+                    .regions
+                    .iter()
+                    .all(|region| region.columns.is_empty()));
             }
         }
     }

@@ -503,6 +503,9 @@ impl TabBar {
 
     fn fit_row(cols: usize, gap: CutoutColumns, layout: impl Fn(usize) -> Row) -> Row {
         let mut budget = cols - (gap.end - gap.start);
+        if budget == 0 {
+            return Row::new(0);
+        }
         for _ in 0..4 {
             let mut row = layout(budget);
             let overflow = row.flow(0, cols, gap);
@@ -533,7 +536,7 @@ impl TabBar {
             }
             frame.output.push_str(&part.line.ansi);
             cursor = part.start + part.line.cols;
-            if let Some(target) = part.target.filter(|_| cursor > part.start) {
+            if let Some(target) = part.target {
                 frame.regions.push(Region {
                     row: row.index,
                     columns: part.start..cursor,
