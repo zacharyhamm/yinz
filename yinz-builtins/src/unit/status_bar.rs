@@ -628,37 +628,18 @@ fn status_counts_reject_invalid_messages_and_clear_on_service_changes() {
 fn weekly_usage_renders_between_counts_and_clock_and_clears() {
     let mut status = Status::new(false);
     status.tab();
-    let panes = |focused| {
-        json!({"PaneUpdate":{"panes":{"0":[
-                    yinz_types::data::PaneInfo {
-        id: yinz_types::pane_id::PaneId::from_legacy(1, false),
-        focus: yinz_types::data::PaneInfoFocus {
-        is_focused: focused == 1,
-        ..Default::default()
-        },
-        ..Default::default()
-        },
-                    yinz_types::data::PaneInfo {
-        id: yinz_types::pane_id::PaneId::from_legacy(2, false),
-        focus: yinz_types::data::PaneInfoFocus {
-        is_focused: focused == 2,
-        ..Default::default()
-        },
-        ..Default::default()
-        },
-                    yinz_types::data::PaneInfo {
-        id: yinz_types::pane_id::PaneId::from_legacy(3, false),
-        focus: yinz_types::data::PaneInfoFocus {
-        is_focused: focused == 3,
-        ..Default::default()
-        },
-        ..Default::default()
-        }
-                ]}}})
+    let panes = |focused: &[u32]| {
+        let entries = [1, 2, 3].map(|id| yinz_types::data::PaneInfo {
+            id: yinz_types::pane_id::PaneId::from_legacy(id, false),
+            focus: yinz_types::data::PaneInfoFocus {
+                is_focused: focused.contains(&id),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        json!({"PaneUpdate":{"panes":{"0":entries}}})
     };
-    status.event(panes(1));
-    let payload = json!({"total":1,"busy":1,"waiting":0,"idle":0,"held":0,"exited":0,"unknown":0,"weekly_remaining_by_pane":{"1":72,"2":41}});
-    assert!(status.count_message(42, 1, payload.clone()));
+    let payload = json!({"total":1,"busy":1,"waiting":0,"idle":0,"held":0,"exited":0,"unknown":0,"weekly_remaining_by_pane":{"1":72,"2":41},"weekly_stale_by_pane":{"2":true}});
     let peer = Actor {
         id: 2,
         generation: None,
@@ -675,11 +656,47 @@ fn weekly_usage_renders_between_counts_and_clock_and_clears() {
             }]),
         )
         .unwrap();
+    let shared: Event = serde_json::from_value(panes(&[1, 2])).unwrap();
+    let focus = |status: &mut Status, actor, id| {
+        status
+            .bar
+            .expect(
+                PluginCommand::GetFocusedPaneInfo,
+                TypedReply::FocusedPaneInfo(yinz_plugin_sdk::protocol::FocusedPaneInfo {
+                    tab_id: 0,
+                    pane_id: yinz_types::pane_id::PaneId::from_legacy(id, false),
+                }),
+            )
+            .unwrap();
+        status
+            .bar
+            .update(actor, shared.clone())
+            .unwrap()
+            .render_requested
+    };
+    focus(&mut status, A, 1);
+    focus(&mut status, peer.clone(), 2);
+    assert!(status.count_message(42, 1, payload.clone()));
+    assert!(sanitize(&status.frame(peer.clone(), 1, 200)).contains("◔ 41% stale"));
+    assert!(!status.render(1, 200).contains("stale"));
+    assert!(focus(&mut status, peer.clone(), 1));
+    assert!(focus(&mut status, A, 2));
+    assert!(sanitize(&status.frame(peer, 1, 200)).contains("◔ 72%"));
+    assert!(status.render(1, 200).contains("◔ 41% stale"));
     status
         .bar
-        .update(peer.clone(), serde_json::from_value(panes(2)).unwrap())
+        .expect_refused(PluginCommand::GetFocusedPaneInfo, "timeout")
         .unwrap();
-    assert!(sanitize(&status.frame(peer, 1, 200)).contains("◔ 41%"));
+    assert!(
+        status
+            .bar
+            .update(A, shared.clone())
+            .unwrap()
+            .render_requested
+    );
+    assert!(!status.render(1, 200).contains("◔"));
+    assert!(focus(&mut status, A, 1));
+    status.bar.verify().unwrap();
     let mut inactive = payload.clone();
     inactive["weekly_remaining_by_pane"]["3"] = json!(0);
     assert!(!status.count_message(42, 2, inactive));
@@ -691,11 +708,11 @@ fn weekly_usage_renders_between_counts_and_clock_and_clears() {
         status.render(1, cols);
     }
     // Focus switches use the cached quotas immediately, without another service message.
-    assert!(status.event(panes(2)));
+    assert!(status.event(panes(&[2])));
     assert!(status.render(1, 200).contains("◔ 41%"));
-    assert!(status.event(panes(3)));
+    assert!(status.event(panes(&[3])));
     assert!(status.render(1, 200).contains("◔ 0%"));
-    assert!(status.event(panes(1)));
+    assert!(status.event(panes(&[1])));
     assert!(status.render(1, 200).contains("◔ 72%"));
     status.event(json!({"TabUpdate":[TabInfo {active:false,..Default::default()}]}));
     assert!(!status.render(1, 200).contains("◔"));

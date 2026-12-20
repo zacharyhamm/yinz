@@ -24,8 +24,7 @@ struct View {
     mode: ModeInfo,
     tabs: Vec<TabInfo>,
     panes: PaneManifest,
-    copied: Option<CopyDestination>,
-    failure: bool,
+    quota_key: Option<String>,
     frame: StatusFrame,
     cols: usize,
     hover: (bool, bool),
@@ -49,6 +48,8 @@ struct Stream {
 pub struct StatusBar {
     views: BTreeMap<(u32, Option<String>), View>,
     stream: Stream,
+    copied: Option<CopyDestination>,
+    failure: bool,
     classic: bool,
     tip: String,
     now: Box<dyn Fn() -> (i64, u64)>,
@@ -72,6 +73,8 @@ impl StatusBar {
         Self {
             views: BTreeMap::new(),
             stream: Stream::default(),
+            copied: None,
+            failure: false,
             classic: false,
             tip: String::new(),
             now: Box::new(now),
@@ -149,16 +152,39 @@ fn send(host: &mut Host<'_>, command: PluginCommand) {
 }
 
 impl View {
-    fn usage(&self, stream: &Stream) -> Option<(WeeklyUsage, bool)> {
+    fn focused_terminal(&self, host: &mut Host<'_>) -> Option<String> {
         let tab = self.tabs.iter().find(|tab| tab.active)?;
-        let pane = self.panes.panes.get(&tab.position)?.iter().find(|p| {
+        let mut candidates = self.panes.panes.get(&tab.position)?.iter().filter(|p| {
             p.focus.is_focused
-                && !p.is_plugin()
                 && p.focus.is_floating == tab.are_floating_panes_visible
                 && (!p.focus.is_suppressed || p.focus.is_stack_list_member)
-        })?;
-        let key = pane.id.legacy_parts().0.to_string();
-        let raw = stream.body["weekly_remaining_by_pane"].get(&key)?;
+        });
+        // The manifest marks the union of all clients' focused panes.
+        let first = candidates.next()?;
+        let pane = if let Some(second) = candidates.next() {
+            let focused = host
+                .call(PluginCommand::GetFocusedPaneInfo, |reply| match reply {
+                    TypedReply::FocusedPaneInfo(info)
+                        if info.tab_id as usize == tab.tab_id.get() =>
+                    {
+                        Some(info.pane_id)
+                    },
+                    _ => None,
+                })
+                .ok()?;
+            [first, second]
+                .into_iter()
+                .chain(candidates)
+                .find(|p| p.id == focused)?
+        } else {
+            first
+        };
+        (!pane.is_plugin()).then(|| pane.id.legacy_parts().0.to_string())
+    }
+
+    fn usage(&self, stream: &Stream) -> Option<(WeeklyUsage, bool)> {
+        let key = self.quota_key.as_deref()?;
+        let raw = stream.body["weekly_remaining_by_pane"].get(key)?;
         if raw.is_null() {
             return Some((WeeklyUsage::Unknown, false));
         }
@@ -166,7 +192,7 @@ impl View {
         (percent.fract() == 0. && (0. ..=100.).contains(&percent)).then(|| {
             (
                 WeeklyUsage::Percent(percent as u8),
-                stream.body["weekly_stale_by_pane"][&key] == true,
+                stream.body["weekly_stale_by_pane"][key] == true,
             )
         })
     }
@@ -259,20 +285,16 @@ impl View {
             },
             Event::TabUpdate(tabs) => {
                 let changed = self.tabs != tabs;
+                let old = self.usage(stream);
                 self.tabs = tabs;
-                changed
+                self.quota_key = self.focused_terminal(host);
+                changed || old != self.usage(stream)
             },
             Event::PaneUpdate(panes) => {
                 let old = self.usage(stream);
                 self.panes = panes;
+                self.quota_key = self.focused_terminal(host);
                 old != self.usage(stream)
-            },
-            Event::CopyToClipboard(dest) => self.copied.replace(dest) != Some(dest),
-            Event::SystemClipboardFailure => {
-                !std::mem::replace(&mut self.failure, true) && self.copied.is_none()
-            },
-            Event::InputReceived => {
-                self.copied.take().is_some() | std::mem::take(&mut self.failure)
             },
             Event::ModifiersHeld { modifiers, is_live } => {
                 if modifiers.contains(&KeyModifier::Alt) {
@@ -400,7 +422,17 @@ impl Plugin for StatusBar {
         } else {
             self.views.entry(actor).or_default()
         };
-        view.update(event, &self.stream, wall, now, host)
+        let clipboard_changed = match event {
+            Event::CopyToClipboard(dest) => self.copied.replace(dest) != Some(dest),
+            Event::SystemClipboardFailure => {
+                !std::mem::replace(&mut self.failure, true) && self.copied.is_none()
+            },
+            Event::InputReceived => {
+                self.copied.take().is_some() | std::mem::take(&mut self.failure)
+            },
+            _ => false,
+        };
+        view.update(event, &self.stream, wall, now, host) || clipboard_changed
     }
 
     fn render(&mut self, rows: usize, cols: usize, host: &mut Host<'_>) -> String {
@@ -430,8 +462,8 @@ impl Plugin for StatusBar {
                 date: &v.date,
                 usage: usage.map(|u| u.0),
                 usage_stale: usage.is_some_and(|u| u.1),
-                copied: v.copied,
-                clipboard_failure: v.failure,
+                copied: self.copied,
+                clipboard_failure: self.failure,
                 new_pane_hovered: v.hover.0,
                 floating_hovered: v.hover.1,
             },
@@ -449,6 +481,8 @@ impl Plugin for StatusBar {
 
     fn unload(&mut self, _: &mut Host<'_>) {
         self.views.clear();
+        self.copied = None;
+        self.failure = false;
         self.stream = Stream::default();
     }
 }

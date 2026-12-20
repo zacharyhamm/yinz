@@ -424,3 +424,49 @@ fn status_bar_classic_owner_keeps_pane_binding_after_peer_leaves() {
     owner.wait_until("owner Ctrl p restored", owner_keys);
     owner.quit();
 }
+
+#[test]
+fn status_bar_peer_copy_feedback_clears_for_both_clients_on_peer_input() {
+    let layout = r#"layout {
+        pane
+        pane size=1 borderless=true {
+            plugin location="yinz:status-bar" { shared true; }
+        }
+    }"#;
+    for (clipboard, message) in [
+        (
+            r#"copy_clipboard "system""#,
+            "Text copied to system clipboard",
+        ),
+        (
+            r#"copy_command "/missing/yinz-copy-command""#,
+            "Error using the system clipboard",
+        ),
+    ] {
+        let mut owner = TestRunner::new(TERMINAL_SIZE)
+            .with_config(&format!(
+                "mirror_session false\nload_plugins clear-defaults=true {{}}\n{clipboard}"
+            ))
+            .with_layout(LayoutInfo::Stringified(layout.into()))
+            .start();
+        let terminal = owner.expect_pty_spawn();
+        terminal.output(b"select");
+        let ready = |g: &GridSnapshot| g.contains("select") && g.status_bar_appears();
+        owner.wait_until("owner ready", ready);
+        let peer = owner.attach_client(TERMINAL_SIZE);
+        peer.wait_until("peer ready", ready);
+        peer.send_stdin(&keys::ctrl('p'));
+        peer.send_stdin(&keys::key('v'));
+        for _ in 0..6 {
+            peer.send_stdin(&keys::key('h'));
+        }
+        peer.send_stdin(&keys::ENTER);
+        peer.wait_until(message, |g| g.contains(message));
+        owner.wait_until(message, |g| g.contains(message));
+        peer.send_stdin(b"x");
+        peer.wait_until("peer shortcuts restored", ready);
+        owner.wait_until("owner shortcuts restored", ready);
+        peer.quit();
+        owner.quit();
+    }
+}
