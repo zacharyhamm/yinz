@@ -9718,9 +9718,6 @@ fn custom_web_plugin(test: &TestBridge, source: &str) -> RunPluginOrAlias {
     })
 }
 
-const CUSTOM_WEB_APP: &str =
-    "(define (load configuration) (request-grants) (yinz-web-agent-app configuration))";
-
 #[test]
 fn web_startup_restored_background_publishes_before_listener_activation() {
     web_restoration(false);
@@ -9864,7 +9861,7 @@ fn web_startup_peer_failure_keeps_primary_on_load_reload_and_attach() {
     test.connect(&[client, ClientId::new(2)]);
     let site = yinz_types::web::SiteHandle::default();
     test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
-    let declaration = custom_web_plugin(&test, CUSTOM_WEB_APP);
+    let declaration = web_publisher(&test);
     let mut requests = crate::web_requests::WebRequests::new(
         Some(yinz_bus::web::WebPluginParams {
             plugin: declaration.clone(),
