@@ -1,8 +1,20 @@
 # Native terminal windows
 
-`yinz terminal` opens a GPU-rendered window on Linux or macOS. Without a name
-or an index, it attaches to the only running local session or creates one
-when none are running. When several sessions exist, specify a name or index.
+`yinz terminal` opens a GPU-rendered window on Linux or macOS.
+When several sessions are running, choose one in the window. Type to filter,
+use Tab to complete a name or the arrow keys to move, and press Enter to attach.
+Esc closes the window. No controlling terminal is required.
+
+With no remembered SSH hosts, `yinz terminal` attaches to the only running local
+session or creates one if none are running. With remembered hosts, the picker
+shows local sessions immediately and adds remote results as they arrive. If no
+local session is running, choose **Local / Start a new session** to create one.
+Browsing remembered hosts never creates a remote session.
+
+Use `yinz terminal --remote HOST` to limit selection to one host. It creates a
+session there if the host reports no sessions. A name or local index bypasses
+the picker. Local session overrides keep selection local. Headless and
+duration-limited runs report ambiguous choices instead of waiting for input.
 
 ```sh
 yinz terminal my-session
@@ -124,7 +136,7 @@ Each cause has its own message and suggested action:
 
 | Cause | Message and action |
 |---|---|
-| Several sessions, none named | Choose a listed name. If you supplied session options, add `--session=NAME` before `terminal` in your original command. Otherwise, run `yinz terminal <session>`. |
+| Several sessions in a headless or duration-limited run | Choose a listed name. If you supplied session options, add `--session=NAME` before `terminal` in your original command. Otherwise, run `yinz terminal <session>`. |
 | Named session missing | To create it with your session options, add `--create` immediately after `terminal` in your original command. Otherwise, run `yinz terminal --create <session>`. |
 | Named session starting or unresponsive | The server can accept connections while it initializes. Retry `yinz terminal -- NAME` in the same socket directory. |
 | Connection refused | Check the original socket path and retry the same name. On macOS a full listener can refuse connections. Yinz leaves it in place. On Linux the server can reclaim a stale socket under its ownership lock when restoring or explicitly creating that session. |

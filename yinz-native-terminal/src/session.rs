@@ -185,6 +185,35 @@ pub(crate) fn connect_to(
             yinz_cli::sessions::session_listing_error_message(paths, kind)
         )
     })?;
+    connect_listed(
+        paths,
+        args,
+        original_opts,
+        size,
+        target,
+        deadline,
+        participation,
+        &sessions,
+    )
+}
+
+// An unnamed picker passes only the selected live session, or an empty slice for a new one.
+// This avoids reselecting by index or restoring a checkpoint if the selection disappears.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connection inputs and the resolved session listing"
+)]
+pub(crate) fn connect_listed(
+    paths: &yinz_runtime::RuntimePaths,
+    args: &TerminalArgs,
+    original_opts: &CliArgs,
+    size: Size,
+    target: Option<&yinz_types::data::SessionConnection>,
+    deadline: Option<Instant>,
+    participation: Participation,
+    sessions: &[(SessionName, Duration)],
+) -> Result<Connection> {
+    let indexed = startup_index(args, target).is_some();
     let PreparedConnection {
         name,
         new,
@@ -197,7 +226,7 @@ pub(crate) fn connect_to(
         original_opts,
         size,
         target,
-        &sessions,
+        sessions,
         None,
         participation,
     )?;

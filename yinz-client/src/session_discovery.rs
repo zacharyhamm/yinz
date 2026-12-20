@@ -29,8 +29,11 @@ pub fn remembered_hosts(paths: &RuntimePaths, machine: &Destination) -> Vec<Stri
 
 pub fn local_rows(paths: &RuntimePaths) -> Result<Vec<PickerRow>> {
     Ok(yinz_cli::sessions::collect_sessions(paths, false)
-        .map_err(std::io::Error::from)
-        .context("scan client-local sessions")?
+        .map_err(|kind| {
+            anyhow::Error::from(std::io::Error::from(kind)).context(
+                yinz_cli::sessions::session_listing_error_message(paths, kind),
+            )
+        })?
         .into_iter()
         .map(|(name, age, listing)| PickerRow {
             label: format!("Local / {name}"),
@@ -76,8 +79,17 @@ impl Discovery {
             + Sync
             + 'static,
     ) -> Self {
+        Self::start_notifying(hosts, query, || {})
+    }
+
+    /// Wake a graphical picker after each host publishes its result.
+    pub fn start_notifying(
+        hosts: Vec<String>,
+        query: impl Fn(&str, &AtomicBool) -> Result<Vec<PickerRow>> + Send + Sync + 'static,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let mut discovery = Self::empty(&hosts, Default::default());
-        if let Err(error) = discovery.spawn(hosts, query, |_| Ok(())) {
+        if let Err(error) = discovery.spawn(hosts, query, |_| Ok(()), notify) {
             log::error!("start session discovery: {error:#}");
             discovery.stop();
             discovery.replies = mpsc::channel().1;
@@ -152,6 +164,7 @@ impl Discovery {
                 }
             },
             before_spawn,
+            || {},
         )?;
         Ok(discovery)
     }
@@ -161,7 +174,9 @@ impl Discovery {
         hosts: Vec<String>,
         query: impl Fn(&str, &AtomicBool) -> Result<Vec<PickerRow>> + Send + Sync + 'static,
         before_spawn: impl Fn(usize) -> std::io::Result<()>,
+        notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<()> {
+        let notify = Arc::new(notify);
         let query = Arc::new(query);
         let (send, replies) = mpsc::channel();
         self.replies = replies;
@@ -170,6 +185,7 @@ impl Discovery {
         for index in 0..count {
             before_spawn(index).context("start discovery worker")?;
             let query = query.clone();
+            let notify = notify.clone();
             let pending = pending.clone();
             let cancelled = self.cancelled.clone();
             let send = send.clone();
@@ -217,6 +233,7 @@ impl Discovery {
                     if send.send((index, rows)).is_err() {
                         break;
                     }
+                    notify();
                 })
                 .context("spawn session discovery worker")?;
             self.workers.push(worker);

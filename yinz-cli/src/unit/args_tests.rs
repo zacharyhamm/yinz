@@ -590,7 +590,7 @@ fn native_terminal_help_shows_remote_attach_and_create() {
             "{help}"
         );
         assert!(
-            words.contains("without a name attach to the host's only running session"),
+            words.contains("choose among several, or create one if empty"),
             "{help}"
         );
         for global in ["Without a subcommand", "--session", "start a new session"] {

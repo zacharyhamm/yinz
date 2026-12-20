@@ -195,3 +195,17 @@ fn permanent_line(line: &str) -> bool {
 #[cfg(test)]
 #[path = "unit/remote_failure.rs"]
 mod tests;
+
+/// The one-line hint a host-key failure gains; other failures keep their text unchanged.
+pub fn with_host_key_hint(error: anyhow::Error, host: &str) -> anyhow::Error {
+    if error.is::<BootstrapError>() || !host_key_diagnostic(&error.root_cause().to_string()) {
+        return error;
+    }
+    BootstrapError {
+        category: BootstrapCategory::Permission,
+        diagnostic: anyhow::anyhow!(
+            "{error:#}\nVerify {host}'s host key by connecting once with `ssh {host}` in a terminal, then retry."
+        ),
+    }
+    .into()
+}

@@ -152,10 +152,6 @@ fn discovery_and_bootstrap_share_one_budget_within_a_bounded_run() {
 
 #[test]
 fn discovery_messages_name_the_native_command() {
-    assert_eq!(
-        no_sessions("box").to_string(),
-        "No yinz sessions found on box. Create one with `yinz terminal --remote box --create NAME`."
-    );
     let row = |name: &str| yinz_cli::session_picker::PickerRow {
         label: format!("box / {name}"),
         destination: Some(yinz_cli::session_picker::Destination::Remote {
@@ -392,9 +388,37 @@ fn native_inventory_cli_signal_route_uses_the_graphical_launcher_only_for_window
             if headless {
                 Launch::LocalHeadless
             } else {
-                Launch::LocalWindow
+                Launch::Picker
             }
         );
+        let opts = CliArgs {
+            remote: Some("managed".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            route(&args, &opts),
+            if headless {
+                Launch::Managed("managed")
+            } else {
+                Launch::Picker
+            }
+        );
+    }
+    for args in [
+        TerminalArgs {
+            session_name: Some("work".into()),
+            ..Default::default()
+        },
+        TerminalArgs {
+            duration_secs: Some(5),
+            ..Default::default()
+        },
+        TerminalArgs {
+            index: Some(0),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(route(&args, &Default::default()), Launch::LocalWindow);
         let opts = CliArgs {
             remote: Some("managed".into()),
             ..Default::default()

@@ -124,8 +124,10 @@ pub fn run_desktop_source(
         None,
         Host::YinzCli,
         Ok(()),
+        None,
         |app| app.exec = exec,
     )
+    .map(|_| ())
 }
 
 /// The content area every surface-free window measures.

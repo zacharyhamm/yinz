@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use yinz_cli::args::{CliArgs, TerminalArgs};
-use yinz_client::remote_failure::{host_key_diagnostic, BootstrapCategory, BootstrapError};
+use yinz_client::remote_failure::{with_host_key_hint, BootstrapCategory, BootstrapError};
 use yinz_client::remote_sessions::{self, Discovered, PreparedRemote, RemoteTarget};
 use yinz_native_terminal::{Ended, Reattach, RemoteExit, RemoteHooks, RemoteUpdates};
 use yinz_process::ssh;
@@ -23,21 +23,7 @@ fn validate(args: &TerminalArgs, opts: &CliArgs, host: &str) -> Result<()> {
         args.index.is_none(),
         "yinz terminal --index selects local sessions and cannot be used with --remote"
     );
-    anyhow::ensure!(
-        args.session_options()
-            .is_none_or(|options| options == &Default::default())
-            && args.working_directory.is_none()
-            && opts.session.is_none()
-            && opts.server.is_none()
-            && opts.pty_host.is_none()
-            && opts.server_termios.is_none()
-            && opts.max_panes.is_none()
-            && opts.layout.is_none()
-            && opts.layout_string.is_none()
-            && opts.new_session_with_layout.is_none()
-            && opts.data_dir.is_none(),
-        "{LOCAL_OVERRIDES}"
-    );
+    anyhow::ensure!(allows_remote(args, opts), "{LOCAL_OVERRIDES}");
     anyhow::ensure!(
         args.session_name.is_some() || !args.create,
         "yinz terminal --remote with --create requires a session name"
@@ -47,6 +33,21 @@ fn validate(args: &TerminalArgs, opts: &CliArgs, host: &str) -> Result<()> {
         remote_sessions::validate_name(name).context("validate remote session name")?;
     }
     Ok(())
+}
+
+fn allows_remote(args: &TerminalArgs, opts: &CliArgs) -> bool {
+    args.session_options()
+        .is_none_or(|options| options == &Default::default())
+        && args.working_directory.is_none()
+        && opts.session.is_none()
+        && opts.server.is_none()
+        && opts.pty_host.is_none()
+        && opts.server_termios.is_none()
+        && opts.max_panes.is_none()
+        && opts.layout.is_none()
+        && opts.layout_string.is_none()
+        && opts.new_session_with_layout.is_none()
+        && opts.data_dir.is_none()
 }
 
 /// Discovery's and the whole preparation's deadlines, taken once: discovery keeps
@@ -59,12 +60,6 @@ pub(crate) fn connect_deadlines(now: Instant, limit: Option<Instant>) -> (Instan
     (
         bootstrap.min(now + remote_sessions::DISCOVERY_BUDGET),
         bootstrap,
-    )
-}
-
-fn no_sessions(host: &str) -> anyhow::Error {
-    anyhow!(
-        "No yinz sessions found on {host}. Create one with `yinz terminal --remote {host} --create NAME`."
     )
 }
 
@@ -82,21 +77,7 @@ fn choose_session(host: &str, rows: &[yinz_cli::session_picker::PickerRow]) -> a
     )
 }
 
-/// The one-line hint a host-key failure gains; other failures keep their text unchanged.
-pub(crate) fn with_host_key_hint(error: anyhow::Error, host: &str) -> anyhow::Error {
-    if error.is::<BootstrapError>() || !host_key_diagnostic(&error.root_cause().to_string()) {
-        return error;
-    }
-    BootstrapError {
-        category: BootstrapCategory::Permission,
-        diagnostic: anyhow!(
-            "{error:#}\nVerify {host}'s host key by connecting once with `ssh {host}` in a terminal, then retry."
-        ),
-    }
-    .into()
-}
-
-/// The session the arguments name, or the host's only running one.
+/// Noninteractive selection, including a fresh session on a confirmed empty host.
 fn target(
     host: &str,
     session: Option<&str>,
@@ -113,7 +94,7 @@ fn target(
             ssh::check_cancelled(Some(cancelled))?;
             match remote_sessions::select_discovered(rows) {
                 Discovered::Only(name) => Ok(RemoteTarget::Attach(name.into_string())),
-                Discovered::Empty => Err(no_sessions(host)),
+                Discovered::Empty => Ok(RemoteTarget::New(None)),
                 Discovered::Choose(rows) => Err(choose_session(host, &rows)),
             }
         },
@@ -226,12 +207,21 @@ pub(crate) fn successor_hooks() -> RemoteHooks {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Launch<'a> {
+    Picker,
     Managed(&'a str),
     LocalWindow,
     LocalHeadless,
 }
 
 pub(crate) fn route<'a>(args: &TerminalArgs, opts: &'a CliArgs) -> Launch<'a> {
+    if !args.headless
+        && args.duration_secs.is_none()
+        && args.session_name.is_none()
+        && opts.session.is_none()
+        && args.index.is_none()
+    {
+        return Launch::Picker;
+    }
     match opts.remote.as_deref() {
         Some(host) => Launch::Managed(host),
         None if args.headless => Launch::LocalHeadless,
@@ -246,6 +236,26 @@ pub(crate) fn run_cli(
     finish: impl FnOnce(Result<Ended>) -> Result<()>,
 ) -> Result<()> {
     match route(args, opts) {
+        Launch::Picker => {
+            let hosts = if let Some(host) = &opts.remote {
+                validate(args, opts, host)?;
+                Vec::new()
+            } else if !args.create && allows_remote(args, opts) {
+                yinz_client::session_discovery::remembered_hosts(
+                    paths,
+                    &yinz_types::session_destination::Destination::Local,
+                )
+            } else {
+                Vec::new()
+            };
+            finish(yinz_native_terminal::run_session_picker(
+                Arc::new(paths.clone()),
+                args.clone(),
+                opts.clone(),
+                hosts,
+                successor_hooks(),
+            ))
+        },
         Launch::Managed(host) => finish(run(paths, args.clone(), opts.clone(), host.into())),
         Launch::LocalWindow => finish(
             yinz_native_terminal::run_graphical_cli_with_updates(

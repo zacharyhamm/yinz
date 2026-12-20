@@ -145,16 +145,53 @@ fn the_initial_cursor_skips_the_current_and_unresponsive_sessions() {
 
 #[test]
 fn enter_on_an_unresponsive_session_explains_and_stays_open() {
-    let mut state = PickerState::new(vec![row("wedged", SessionListing::Unresponsive)], "attach");
+    let mut local = row("wedged", SessionListing::Unresponsive);
+    local.label = "Local / wedged".into();
+    let mut state = PickerState::new(vec![local], "attach");
     assert_eq!(state.handle(PickerKey::Enter), Outcome::Continue);
-    let footer = strip(state.render(200, 10).last().unwrap());
-    assert!(footer.contains("yinz kill-session wedged"), "{footer}");
+    let lines = state.render(200, 10);
+    for line in &lines[1..] {
+        assert!(strip(line).contains("Local / wedged"), "{line}");
+        assert!(strip(line).contains("yinz kill-session wedged"), "{line}");
+    }
     state.handle(PickerKey::Down);
     let footer = strip(state.render(200, 10).last().unwrap());
     assert!(
         footer.contains("Tab complete"),
         "any key clears the message"
     );
+}
+
+#[test]
+fn picker_escapes_line_breaks_before_truncating_without_changing_the_destination() {
+    let name = "work\r\ntools";
+    let mut state = PickerState::new(running(&[name]), "attach");
+    state.handle(PickerKey::Tab);
+    let lines = state.render(80, 3);
+    assert_eq!(lines.join("\n").lines().count(), 3);
+    assert!(strip(&lines[0]).contains(r"work\r\ntools"));
+    assert!(strip(&lines[1]).starts_with(r"> work\r\ntools"));
+    assert!(strip(&lines[2]).contains("Enter attach"));
+    assert_eq!(strip(&state.render(10, 3)[1]), r"> work\r\n");
+    assert_eq!(
+        state.handle(PickerKey::Enter),
+        Outcome::Picked(Destination::Local(name.into()))
+    );
+}
+
+#[test]
+fn multiline_recovery_command_keeps_one_shell_argument() {
+    let mut local = row("-it's\nwork", SessionListing::Unresponsive);
+    local.label = format!("Local / {}", local.label);
+    let mut state = PickerState::new(vec![local], "attach");
+    assert_eq!(state.handle(PickerKey::Enter), Outcome::Continue);
+    for line in &state.render(200, 3)[1..] {
+        assert!(!line.contains('\n'));
+        assert!(
+            line.contains(r"yinz kill-session -- $'-it\'s\nwork'"),
+            "{line}"
+        );
+    }
 }
 
 #[test]
@@ -429,6 +466,28 @@ fn first_remote_result_replaces_an_initially_disabled_selection() {
         state.handle(PickerKey::Enter),
         Outcome::Picked(remote.destination.unwrap())
     );
+}
+
+#[test]
+fn discovery_keeps_the_highlight_on_disabled_sessions_and_host_status_rows() {
+    let mut fresh = row("Local / Start a new session", SessionListing::Running);
+    fresh.destination = Some(Destination::StartFresh);
+    let mut loading = row("box", SessionListing::Denied);
+    loading.destination = None;
+    loading.status = Some("loading…".into());
+    let mut unavailable = remote_row("box", "work");
+    unavailable.listing = SessionListing::Unresponsive;
+    for disabled in [loading, unavailable] {
+        let mut state = PickerState::new(vec![fresh.clone(), disabled.clone()], "attach");
+        state.handle(PickerKey::Down);
+        state.replace_rows(vec![
+            fresh.clone(),
+            remote_row("another", "work"),
+            disabled.clone(),
+        ]);
+        assert_eq!(state.selected(), Some(&disabled));
+        assert_eq!(state.handle(PickerKey::Enter), Outcome::Continue);
+    }
 }
 
 #[test]

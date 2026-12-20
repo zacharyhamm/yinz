@@ -2,7 +2,7 @@
 //! sessions are running, as plain state: keys go in, lines come out. Reading
 //! the keyboard and drawing is the binary's job (`src/session_menu.rs`), which
 //! keeps everything here testable without a terminal.
-use crate::sessions::{format_session_line, SessionListing};
+use crate::sessions::{format_listed_session_line, kill_session_command, SessionListing};
 use std::time::Duration;
 use unicode_width::UnicodeWidthChar;
 use yinz_types::internal_ids::SessionName;
@@ -69,6 +69,7 @@ pub struct PickerState {
     input: String,
     /// Index into `visible`.
     cursor: usize,
+    interacted: bool,
     message: Option<String>,
     /// What Enter does, for the footer: "attach" or "switch".
     verb: &'static str,
@@ -84,6 +85,7 @@ impl PickerState {
             visible,
             input: String::new(),
             cursor,
+            interacted: false,
             message: None,
             verb,
             page: 10,
@@ -91,20 +93,21 @@ impl PickerState {
     }
 
     pub fn replace_rows(&mut self, rows: Vec<PickerRow>) {
+        // Until the first keystroke, let the first available result take the default cursor.
         let held = self
             .selected()
-            .filter(|row| row.selectable())
-            .and_then(|row| row.destination.clone());
+            .filter(|row| self.interacted || row.selectable())
+            .and_then(|row| {
+                rows.iter().position(|next| {
+                    row.destination == next.destination
+                        && (row.destination.is_some() || row.label == next.label)
+                })
+            });
         self.rows = rows;
         self.visible.clear();
         self.refilter();
-        if let Some(destination) = held
-            && let Some(index) = self
-                .visible
-                .iter()
-                .position(|&i| self.rows[i].destination.as_ref() == Some(&destination))
-        {
-            self.cursor = index;
+        if let Some(row) = held {
+            self.cursor_to_row(row);
         }
     }
 
@@ -132,6 +135,7 @@ impl PickerState {
     }
 
     pub fn handle(&mut self, key: PickerKey) -> Outcome {
+        self.interacted = true;
         self.message = None;
         let last = self.visible.len().saturating_sub(1);
         match key {
@@ -170,13 +174,12 @@ impl PickerState {
         } else if row.current {
             Outcome::Cancelled(Some(format!("Already in session {name:?}.")))
         } else if row.listing == SessionListing::Unresponsive {
-            self.message = Some(
-                if matches!(row.destination, Some(Destination::Remote { .. })) {
-                    format!("{name} is not responding on its SSH host")
-                } else {
-                    format!("{name} is not responding; stop it with `yinz kill-session {name}`")
-                },
-            );
+            self.message = Some(if let Some(Destination::Local(target)) = &row.destination {
+                let command = kill_session_command(target.as_str());
+                format!("{name} is not responding; stop it with `{command}`")
+            } else {
+                format!("{name} is not responding on its SSH host")
+            });
             Outcome::Continue
         } else if row.listing == SessionListing::Denied {
             self.message = Some(format!("{name} cannot be reached from here"));
@@ -310,27 +313,21 @@ impl PickerState {
                 };
                 let line = match &row.status {
                     Some(status) => format!("{} ({status})", row.label),
-                    None if matches!(row.destination, Some(Destination::Remote { .. }))
-                        && row.listing == SessionListing::Unresponsive =>
-                    {
-                        format!(
-                            "{} (UNRESPONSIVE)",
-                            format_session_line(
-                                &row.label,
-                                row.age,
-                                SessionListing::Running,
-                                false,
-                                true
-                            )
-                        )
-                    },
                     None if row.destination == Some(Destination::StartFresh) => row.label.clone(),
-                    None => format_session_line(
-                        row.label.as_str(),
+                    None => format_listed_session_line(
+                        &row.label,
                         row.age,
-                        row.listing,
+                        if row.current {
+                            SessionListing::Running
+                        } else {
+                            row.listing
+                        },
                         row.current,
                         true,
+                        match &row.destination {
+                            Some(Destination::Local(name)) => Some(name.as_str()),
+                            _ => None,
+                        },
                     ),
                 };
                 lines.push(format!("{marker}{line}"));
@@ -349,7 +346,14 @@ impl PickerState {
         }
         lines
             .into_iter()
-            .map(|line| truncate_to_width(&line, width))
+            .map(|line| {
+                let line = if line.contains(['\r', '\n']) {
+                    line.replace('\r', "\\r").replace('\n', "\\n")
+                } else {
+                    line
+                };
+                truncate_to_width(&line, width)
+            })
             .collect()
     }
 }

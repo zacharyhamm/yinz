@@ -1,0 +1,260 @@
+use super::*;
+use crate::window::picker::Picker;
+use yinz_cli::session_picker::{Destination, PickerRow, PickerState};
+use yinz_cli::sessions::SessionListing;
+use yinz_client::remote_sessions::Discovered;
+use yinz_client::session_discovery::Discovery;
+
+const HOOKS: crate::RemoteHooks = crate::RemoteHooks {
+    reattach: |_, _, _| panic!("unexpected SSH connection"),
+    exit: crate::RemoteExit {
+        publish: |_| panic!("unexpected signal"),
+        terminate: |_| panic!("unexpected exit"),
+    },
+};
+
+fn row(host: &str, name: &str) -> PickerRow {
+    PickerRow {
+        label: format!("{host} / {name}"),
+        destination: Some(if host == "Local" {
+            Destination::Local(name.into())
+        } else {
+            Destination::Remote {
+                host: host.into(),
+                name: name.into(),
+            }
+        }),
+        listing: SessionListing::Running,
+        age: Duration::ZERO,
+        current: false,
+        status: None,
+    }
+}
+
+fn picker_app() -> App {
+    let mut app = switch_app(CliArgs::default());
+    app.args.session_name = None;
+    app.connection_geometry.received_frame = false;
+    app.attachment = Some(Arc::new(crate::remote::Attachment::default()));
+    app
+}
+
+#[test]
+fn remote_choices_filter_resize_and_cancel_without_connecting() {
+    let mut app = picker_app();
+    let (tx, results) = mpsc::channel();
+    let mut blocked = row("box", "stuck");
+    blocked.listing = SessionListing::Unresponsive;
+    tx.send(Ok(Discovered::Choose(vec![
+        row("box", "one"),
+        row("box", "two"),
+        blocked,
+    ])))
+    .unwrap();
+    app.picker = Some(Picker::Loading {
+        host: "box".into(),
+        notice: String::new(),
+        results,
+        deadline: Instant::now(),
+        hooks: HOOKS,
+    });
+    app.remote_wake(|| panic!("expected a picker"));
+    assert!(!app.first_frame_overdue(Instant::now() + Duration::from_secs(120)));
+    for size in [(768, 384), (240, 90)] {
+        assert!(!app.switch_overlay(size, (0, 0)).unwrap().rects.is_empty());
+    }
+    for key in [Key::Character("w".into()), Key::Named(NamedKey::Tab)] {
+        app.picker_key(&key, || panic!("unexpected exit")).unwrap();
+    }
+    let Some(Picker::Choosing { state, .. }) = &app.picker else {
+        panic!("missing picker")
+    };
+    assert_eq!(state.input(), "box / two");
+    for _ in 0..state.input().len() {
+        app.picker_key(&Key::Named(NamedKey::Backspace), || {
+            panic!("unexpected exit")
+        })
+        .unwrap();
+    }
+    for key in [NamedKey::End, NamedKey::Enter] {
+        app.picker_key(&Key::Named(key), || panic!("unexpected exit"))
+            .unwrap();
+    }
+    assert!(app.picker.is_some() && app.sender.is_none());
+    let mut exited = false;
+    app.picker_key(&Key::Named(NamedKey::Escape), || exited = true)
+        .unwrap();
+    assert!(exited && app.connecting.is_none());
+}
+
+#[test]
+fn pending_local_connection_can_redraw_and_close_before_a_late_wake() {
+    let mut app = picker_app();
+    let (tx, results) = mpsc::channel();
+    app.picker = Some(Picker::ConnectingLocal(results));
+    app.remote_wake(|| panic!("stale discovery wake"));
+    assert!(!app.first_frame_overdue(Instant::now() + Duration::from_secs(120)));
+    assert!(!app
+        .switch_overlay((768, 384), (0, 0))
+        .unwrap()
+        .rects
+        .is_empty());
+    let mut exited = false;
+    app.event(WindowEvent::CloseRequested, || exited = true)
+        .unwrap();
+    assert!(exited);
+    tx.send(Err(anyhow!("late local error"))).unwrap();
+    app.remote_wake(|| {});
+    assert_eq!(app.cancelled, Some(yinz_client::INTERRUPTED_EXIT_STATUS));
+    assert!(app.sender.is_none() && app.error.is_none() && app.startup_error.is_none());
+}
+
+#[test]
+fn mixed_discovery_keeps_the_selected_local_session_and_enter_attaches() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    use winit::keyboard::KeyCode;
+    use yinz_types::data::BareKey;
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let mut app = picker_app();
+    app.paths = Arc::new(
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap(),
+    );
+    std::fs::create_dir_all(app.paths.socket_dir()).unwrap();
+    let listener =
+        std::os::unix::net::UnixListener::bind(app.paths.socket_dir().join("work")).unwrap();
+    let local = vec![row("Local", "one"), row("Local", "work")];
+    let (tx, rx) = mpsc::channel();
+    let discovery = Discovery::start_notifying(
+        vec!["box".into()],
+        |host, _| Ok(vec![row(host, "work")]),
+        move || tx.send(()).unwrap(),
+    );
+    app.picker = Some(Picker::Choosing {
+        state: PickerState::new(discovery.rows(&local), "attach"),
+        mixed: Some((discovery, local)),
+        hooks: HOOKS,
+    });
+    app.picker_key(&Key::Named(NamedKey::ArrowDown), || {
+        panic!("unexpected exit")
+    })
+    .unwrap();
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    app.remote_wake(|| panic!("unexpected exit"));
+    let Some(Picker::Choosing { state, .. }) = &app.picker else {
+        panic!("missing picker")
+    };
+    assert_eq!(
+        state.visible_names(),
+        ["Local / one", "Local / work", "box / work"]
+    );
+    let (wake, wakes) = mpsc::channel();
+    app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
+    let physical = PhysicalKey::Code(KeyCode::Enter);
+    let press = keyboard::Press::new(Key::Named(NamedKey::Enter), ModifiersState::empty());
+    let enter = |app: &mut App, state, repeat| {
+        app.dispatch_key(physical, state, false, repeat, &press, Instant::now())
+            .unwrap();
+    };
+    enter(&mut app, ElementState::Pressed, false);
+    assert!(matches!(app.picker, Some(Picker::ConnectingLocal(_))));
+    assert!(app.sender.is_none());
+    assert_eq!(
+        wakes.recv_timeout(yinz_test_support::default_timeout()),
+        Ok(REMOTE_WAKE)
+    );
+    let installed = Instant::now();
+    app.remote_wake(|| panic!("unexpected exit"));
+    assert!(app.picker.is_none() && app.sender.is_some() && app.updates.is_some());
+    assert!(app.connection_geometry.first_frame_deadline >= installed + FIRST_FRAME_TIMEOUT);
+    assert_eq!(app.args.session_name.as_deref(), Some("work"));
+    let (socket, _) = listener.accept().unwrap();
+    let mut peer = yinz_ipc::ipc::IpcReceiverWithContext::<ClientToServerMsg>::new(
+        Stream::from(socket).into(),
+    );
+    peer.set_recv_timeout(Some(yinz_test_support::default_timeout()))
+        .unwrap();
+    assert!(peer.recv_client_msg().msg().is_some(), "opening handshake");
+    app.connection_geometry.received_frame = true;
+    assert!(app.pane_ready());
+    enter(&mut app, ElementState::Pressed, true);
+    assert!(app.overlay_consumed_keys.contains(&physical));
+    enter(&mut app, ElementState::Released, false);
+    assert!(!app.overlay_consumed_keys.contains(&physical));
+    enter(&mut app, ElementState::Pressed, false);
+    drop(app);
+    assert!(matches!(
+        peer.recv_client_msg().msg(),
+        Some((ClientToServerMsg::Key { key, .. }, _)) if key.bare_key == BareKey::Enter
+    ));
+    assert!(matches!(
+        peer.recv_client_msg().msg(),
+        Some((ClientToServerMsg::ClientExited, _))
+    ));
+}
+
+#[test]
+fn explicit_host_discovers_once_and_bootstraps_only_the_chosen_target() {
+    use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
+    use yinz_test_support::{default_timeout, write_warm_script};
+
+    for (names, expected) in [
+        (vec![], "'--new'"),
+        (vec!["one"], "'--' 'one'"),
+        (vec!["one", "two"], "'--' 'two'"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let sessions: Vec<_> = names
+            .iter()
+            .map(|name| (name, Duration::ZERO, SessionListing::Running))
+            .collect();
+        let response = serde_json::json!({
+            "yinz_version": VERSION,
+            "contract_version": CLIENT_SERVER_CONTRACT_VERSION,
+            "bootstrap_version": REMOTE_BOOTSTRAP_VERSION,
+            "sessions": sessions,
+        });
+        write_warm_script(
+            &root.path().join("ssh"),
+            &format!(
+                r#"
+echo "$*" >> "$PATH/calls"
+case "$*" in
+  *"'remote-sessions'"*) echo '{response}' ;;
+  *) exit 1 ;;
+esac"#
+            ),
+        );
+        let mut app = picker_app();
+        app.opts.remote = Some("box".into());
+        app.inventory_env = Arc::new(yinz_types::envs::EnvironmentVariables::from_data(
+            [("PATH".into(), root.path().to_str().unwrap().into())].into(),
+        ));
+        let (tx, rx) = mpsc::channel();
+        app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
+        let hooks = crate::RemoteHooks {
+            reattach: |_, host, _| {
+                assert_eq!(host, "box");
+                Arc::new(|_, _, _| panic!("unexpected retry"))
+            },
+            ..HOOKS
+        };
+        app.start_picker(vec![], hooks).unwrap();
+        assert_eq!(rx.recv_timeout(default_timeout()), Ok(REMOTE_WAKE));
+        app.remote_wake(|| panic!("discovery failed"));
+        if names.len() > 1 {
+            assert!(app.connecting.is_none());
+            for key in [NamedKey::ArrowDown, NamedKey::Enter] {
+                app.picker_key(&Key::Named(key), || panic!("unexpected exit"))
+                    .unwrap();
+            }
+        }
+        assert!(app.connecting.is_some() && app.remote_participation().participant());
+        assert_eq!(rx.recv_timeout(default_timeout()), Ok(REMOTE_WAKE));
+        let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 2, "{calls}");
+        assert!(calls.trim_end().ends_with(expected), "{calls}");
+        let worker = app.picker_worker.take();
+        app.finish_remote(&app.attachment.clone().unwrap(), worker);
+    }
+}

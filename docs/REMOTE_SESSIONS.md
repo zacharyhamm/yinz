@@ -16,12 +16,18 @@ on an SSH host. HOST is an `ssh_config` alias or `user@host`:
 ```sh
 yinz terminal --remote build-box work            # attach to the session named work
 yinz terminal --remote build-box work --create   # create work if it does not exist
-yinz terminal --remote user@host                 # attach to the host's only running session
+yinz terminal --remote user@host                 # choose, attach or create on this host
 ```
 
-`--remote` works before or after `terminal`. Without a session name, the window attaches to
-the only running session on the host. It never creates one: with no sessions, or several, it
-reports the host's sessions and the command to run. `--create` requires a session name.
+`--remote` works before or after `terminal`. Without a name, the window attaches to
+the only running session or opens a picker when there are several. If the host
+reports no sessions, Yinz creates one with a name chosen by the remote host.
+Discovery errors and unavailable sessions do not trigger creation. A missing
+named session still needs `--create`. Headless and duration-limited launches
+report ambiguous choices and exit.
+
+Bare `yinz terminal` includes remembered hosts in its [session picker](native-terminal.md).
+It only lists their sessions until you select one.
 
 - **Authentication.** SSH runs without prompts (`BatchMode=yes`), so the host needs key or
   agent authentication. Accept a new host key once with `ssh HOST` in a terminal; a host-key

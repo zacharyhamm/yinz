@@ -1,5 +1,7 @@
 mod capture;
 mod paste;
+mod picker;
+pub use picker::run_session_picker;
 pub(crate) mod restart;
 mod splash;
 pub(crate) mod successor;
@@ -266,6 +268,9 @@ struct App {
     /// The window's blur support, applied value and last diagnostic, see
     /// `sync_blur`.
     blur: BlurState,
+    picker: Option<picker::Picker>,
+    /// Discovery followed by forward preparation for a remote selection.
+    picker_worker: Option<std::thread::JoinHandle<()>>,
     /// A remote forward still being prepared off the window loop, see [`run_remote`].
     connecting: Option<Connecting>,
     /// The remote run's state, shared with its preparation worker and signal handler.
@@ -865,8 +870,10 @@ pub fn run(
         cli_exit,
         host,
         validation,
+        None,
         |_| {},
     )
+    .map(|_| ())
 }
 
 /// [`run`], with `prepare` adjusting the window before its session starts. Only the
@@ -883,14 +890,15 @@ fn run_with(
     cli_exit: Option<crate::remote::RemoteExit>,
     host: Host,
     validation: Result<()>,
+    selection: Option<(Vec<String>, crate::RemoteHooks)>,
     prepare: impl FnOnce(&mut App),
-) -> Result<()> {
+) -> Result<crate::Ended> {
     #[cfg(any(test, feature = "attachment-test-support"))]
     if let Some(observer) = crate::local_entry_test::OBSERVER.take() {
         observer
             .send(host)
             .map_err(|_| anyhow!("local window observer dropped"))?;
-        return Ok(());
+        return Ok(crate::Ended::Normally);
     }
     use std::io::IsTerminal;
     let show_errors = shows_startup_errors(&args, std::io::stderr().is_terminal());
@@ -929,7 +937,9 @@ fn run_with(
     }
     let _signals = if let Some(exit) = cli_exit {
         let attachment = Arc::new(crate::remote::Attachment::default());
-        attachment.attach();
+        if selection.is_none() {
+            attachment.attach();
+        }
         app.requests.shutdown = attachment.shutdown.clone();
         app.attachment = Some(attachment.clone());
         Some(crate::remote::graphical_signals(
@@ -949,14 +959,28 @@ fn run_with(
     prepare(&mut app);
     // A bounded queue holds at most two messages between IPC and the window thread.
     // The event proxy only wakes the loop; frames remain in this bounded queue.
-    app.start_session(forwarded, host)?;
-    event_loop
-        .run_app(&mut app)
-        .context("run native event loop")?;
-    match app.error {
-        Some(error) => Err(error),
-        None => Ok(()),
+    if let Some((hosts, hooks)) = selection {
+        if app.startup_error.is_none()
+            && let Err(error) = app.start_picker(hosts, hooks)
+        {
+            if !show_errors {
+                return Err(error);
+            }
+            app.enter_startup_error(error);
+        }
+    } else {
+        app.start_session(forwarded, host)?;
     }
+    let ran = event_loop
+        .run_app(&mut app)
+        .context("run native event loop");
+    if let Some(worker) = app.picker_worker.take()
+        && let Some(attachment) = app.attachment.clone()
+    {
+        app.finish_remote(&attachment, Some(worker));
+    }
+    ran?;
+    app.outcome()
 }
 
 /// Open a native window that prepares its remote forward off the window loop, showing that it
@@ -1033,15 +1057,21 @@ pub(crate) fn run_remote(
         .context("run native event loop");
     app.finish_remote(&attachment, worker);
     ran?;
-    match (app.cancelled, app.error.take()) {
-        (Some(status), error) => {
-            if let Some(error) = error {
-                log::info!("yinz terminal ended by cancellation: {error:#}");
-            }
-            Ok(crate::remote::Ended::Cancelled(status))
-        },
-        (None, Some(error)) => Err(error),
-        (None, None) => Ok(crate::remote::Ended::Normally),
+    app.outcome()
+}
+
+impl App {
+    fn outcome(&mut self) -> Result<crate::Ended> {
+        match (self.cancelled, self.error.take()) {
+            (Some(status), error) => {
+                if let Some(error) = error {
+                    log::info!("yinz terminal ended by cancellation: {error:#}");
+                }
+                Ok(crate::remote::Ended::Cancelled(status))
+            },
+            (None, Some(error)) => Err(error),
+            (None, None) => Ok(crate::remote::Ended::Normally),
+        }
     }
 }
 
@@ -2280,6 +2310,8 @@ impl App {
             compositing: None,
             warned_opaque: false,
             blur: BlurState::default(),
+            picker: None,
+            picker_worker: None,
             connecting: None,
             attachment: None,
             prepared: None,
@@ -2415,6 +2447,14 @@ impl App {
         {
             self.cancelled = Some(status);
             exit();
+            return;
+        }
+        if self.picker.is_some() {
+            if let Err(error) = self.update_picker() {
+                self.fail_with(error, exit);
+            } else if self.exit_requested {
+                exit();
+            }
             return;
         }
         let (Some(connecting), Some(attachment)) = (&self.connecting, self.attachment.clone())
@@ -2554,6 +2594,7 @@ impl App {
         // The forward lives exactly as long as the attachment.
         self.prepared = None;
         self.connecting = None;
+        self.picker = None;
         self.switch_notice = None;
         self.opening = None;
     }
@@ -4119,6 +4160,8 @@ impl App {
         } else if let Some(recovery) = recovery {
             // A staged recovery attempt never reads as a switch.
             Notice::Recovery(recovery)
+        } else if let Some(picker) = &mut self.picker {
+            picker.notice()
         } else if let Some(connecting) = &self.connecting {
             Notice::Text(&connecting.notice)
         } else if let Some(text) = self.switch_notice.as_deref() {
@@ -4324,25 +4367,11 @@ impl App {
         if self.startup_error.is_some() {
             return self.startup_error_event(event, exit);
         }
-        if self.connecting.is_some() {
-            match &event {
-                WindowEvent::CloseRequested => {
-                    self.cancel_connecting(exit);
-                    return Ok(());
-                },
-                WindowEvent::KeyboardInput {
-                    event,
-                    is_synthetic: false,
-                    ..
-                } if event.state == ElementState::Pressed => {
-                    self.connecting_key(&event.logical_key, exit);
-                    return Ok(());
-                },
-                _ => {},
-            }
-        }
         let pane_ready = self.pane_ready();
         match event {
+            WindowEvent::CloseRequested if self.picker.is_some() || self.connecting.is_some() => {
+                self.cancel_connecting(exit);
+            },
             WindowEvent::CloseRequested => {
                 if !self.cancel_reopen() {
                     self.close_window(self.surfaces.as_ref().map(Surfaces::size))?;
@@ -4621,6 +4650,13 @@ impl App {
             self.overlay_consumed_keys.remove(&physical);
         }
         if state == ElementState::Released {
+            return Ok(());
+        }
+        if self.picker.is_some() || self.connecting.is_some() {
+            self.overlay_consumed_keys.insert(physical);
+            let mut exit = false;
+            self.picker_key(&press.logical, || exit = true)?;
+            self.exit_requested |= exit;
             return Ok(());
         }
         // A held key whose press or repeat was discarded stays local across the swap.
@@ -4947,6 +4983,7 @@ impl App {
     /// Whether the session missed its first repaint; the error window has no such deadline.
     fn first_frame_overdue(&self, now: Instant) -> bool {
         self.startup_error.is_none()
+            && self.picker.is_none()
             && self.connecting.is_none()
             && !self.connection_geometry.received_frame
             && now >= self.connection_geometry.first_frame_deadline
@@ -5018,7 +5055,9 @@ impl App {
     /// for `now`, made after [`Self::schedule_due_redraws`].
     fn next_wake(&self, now: Instant, redraw: Decision) -> Option<Instant> {
         let future = |at: Option<Instant>| at.filter(|at| *at > now);
-        let first_frame = (self.connecting.is_none() && !self.connection_geometry.received_frame)
+        let first_frame = (self.picker.is_none()
+            && self.connecting.is_none()
+            && !self.connection_geometry.received_frame)
             .then_some(self.connection_geometry.first_frame_deadline);
         let redraw = match redraw {
             Decision::At(deadline) => Some(deadline),

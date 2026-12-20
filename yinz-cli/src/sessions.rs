@@ -71,23 +71,49 @@ pub fn format_session_line(
     } else {
         kind
     };
-    format_listed_session_line(session_name, age, kind, current, formatted)
+    format_listed_session_line(
+        session_name,
+        age,
+        kind,
+        current,
+        formatted,
+        Some(session_name),
+    )
 }
 
-fn format_listed_session_line(
+pub(crate) fn kill_session_command(name: &str) -> String {
+    let separator = if name.starts_with('-') { "-- " } else { "" };
+    let argument = if name.contains(['\r', '\n', '\t']) {
+        // The picker must keep the command on one line without changing its shell argument.
+        let escaped = name
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'")
+            .replace('\r', "\\r")
+            .replace('\n', "\\n")
+            .replace('\t', "\\t");
+        format!("$'{escaped}'")
+    } else {
+        yinz_runtime::session_checkpoint::shell_argument(name)
+    };
+    format!("yinz kill-session {separator}{argument}")
+}
+
+pub(crate) fn format_listed_session_line(
     session_name: &str,
     age: Duration,
     kind: SessionListing,
     current: bool,
     formatted: bool,
+    local_name: Option<&str>,
 ) -> String {
     let mut suffix = match kind {
         SessionListing::Exited => "(EXITED - attach to resurrect)".to_string(),
         SessionListing::Unresponsive if current => {
             "(UNRESPONSIVE - see `yinz kill-session --help`)".to_string()
         },
-        SessionListing::Unresponsive => {
-            format!("(UNRESPONSIVE - run `yinz kill-session {session_name}`)")
+        SessionListing::Unresponsive => match local_name {
+            Some(name) => format!("(UNRESPONSIVE - run `{}`)", kill_session_command(name)),
+            None => "(UNRESPONSIVE)".to_owned(),
         },
         SessionListing::Denied => DENIED_LISTING.to_string(),
         SessionListing::Running => String::new(),
@@ -161,6 +187,7 @@ fn listing_lines<'a>(
             *kind,
             current == Some(session_name),
             !no_formatting,
+            Some(session_name.as_str()),
         )
     })
 }

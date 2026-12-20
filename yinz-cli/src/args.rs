@@ -548,11 +548,10 @@ pub enum PtyHosts {
     },
 }
 
-/// `yinz terminal --help` text for the global --remote: a native window never creates a
-/// session unasked and refuses local session options such as --session.
+/// Native terminal help for the global --remote flag.
 const TERMINAL_REMOTE_HELP: &str = "Open the window on a session on this SSH host or ssh_config \
      alias through OpenSSH. Attach to SESSION_NAME, create it there with --create, or without a \
-     name attach to the host's only running session. Configure the session on the remote host.";
+     name attach to the host's only running session, choose among several, or create one if empty. Configure the session on the remote host.";
 
 const TERMINAL_USAGE: &str = "yinz terminal [OPTIONS] [SESSION_NAME] [options [SESSION_OPTIONS]...]\n       yinz terminal [OPTIONS] -- SESSION_NAME\n       yinz terminal --index <N> [OPTIONS] [options <SESSION_OPTION>...]";
 
@@ -581,7 +580,7 @@ pub enum Command {
     #[command(
         disable_help_subcommand = true,
         override_usage = TERMINAL_USAGE,
-        after_help = "Examples:\n  yinz terminal --create demo options --pane-frames false\n  yinz terminal demo options --help\n  yinz terminal --create -- options          Create the literal session named options\n  yinz --session=options terminal --create options --pane-frames false\n  yinz terminal --remote HOST NAME           Attach to session NAME on HOST over SSH\n  yinz terminal --remote HOST NAME --create  Create NAME on HOST if it does not exist\n  yinz terminal --remote HOST                Attach to HOST's only running session\n\nHOST is an ssh_config alias or user@host, reached with key or agent authentication.",
+        after_help = "Examples:\n  yinz terminal --create demo options --pane-frames false\n  yinz terminal demo options --help\n  yinz terminal --create -- options          Create the literal session named options\n  yinz --session=options terminal --create options --pane-frames false\n  yinz terminal --remote HOST NAME           Attach to session NAME on HOST over SSH\n  yinz terminal --remote HOST NAME --create  Create NAME on HOST if it does not exist\n  yinz terminal --remote HOST                Choose, attach or create on HOST\n\nHOST is an ssh_config alias or user@host, reached with key or agent authentication.",
         // The global --remote help describes `yinz --remote`; describe this command's use.
         defer = |cmd| cmd.mut_args(|arg| if arg.get_id() == "remote" {
             arg.help(TERMINAL_REMOTE_HELP).long_help(None)
@@ -2926,7 +2925,8 @@ pub(crate) mod tests;
 #[derive(Debug, Parser, Clone, Default, Serialize, Deserialize)]
 pub struct TerminalArgs {
     /// Session name, local or on the --remote host. With neither a name nor --index, attach to the
-    /// only running session (locally, create one when none is running).
+    /// only running session, choose among several, or create one if none exist. Bare terminal
+    /// also offers sessions on remembered SSH hosts.
     pub session_name: Option<String>,
     /// Override session configuration for this local invocation.
     #[clap(subcommand)]

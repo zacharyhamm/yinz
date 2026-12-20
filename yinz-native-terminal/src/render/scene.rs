@@ -103,6 +103,7 @@ pub(crate) enum Notice<'a> {
     Recovery(RecoveryNotice),
     /// A startup failure, which may use every row the window has.
     Startup(&'a str),
+    Picker(&'a mut yinz_cli::session_picker::PickerState),
     Stopped(&'a str, &'a mut NoticeScroll),
     Pending {
         destination: &'a str,
@@ -303,7 +304,10 @@ pub(crate) fn notice_scene(
         )
     };
     let columns = (available(target.0, origin.0, margins.right) / metrics.width.max(1)).min(100);
-    let row_limit = if matches!(notice, Notice::Startup(_) | Notice::Stopped(..)) {
+    let row_limit = if matches!(
+        notice,
+        Notice::Startup(_) | Notice::Stopped(..) | Notice::Picker(_)
+    ) {
         u32::MAX
     } else {
         12
@@ -317,6 +321,12 @@ pub(crate) fn notice_scene(
     let mut first_row = 0;
     let text = match notice {
         Notice::Text(text) | Notice::Startup(text) => Cow::Borrowed(text),
+        Notice::Picker(state) => {
+            state.set_page_size((rows as usize).saturating_sub(2));
+            Cow::Owned(yinz_types::text::sanitize(
+                &state.render(columns as usize, rows as usize).join("\n"),
+            ))
+        },
         Notice::Stopped(text, scroll) => {
             scroll.max = notice_rows(text, columns)
                 .count()

@@ -11645,6 +11645,8 @@ mod remote_restart;
 #[cfg(all(unix, feature = "attachment-test-support"))]
 #[path = "session_inventory.rs"]
 mod session_inventory;
+#[path = "window_tests/session_picker.rs"]
+mod session_picker;
 #[path = "window_tests/updates.rs"]
 mod updates;
 

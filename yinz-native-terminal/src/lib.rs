@@ -53,6 +53,7 @@ mod resume;
 mod session;
 mod window;
 pub use remote::{run_remote, Ended, Prepare, Reattach, RemoteExit, RemoteHooks, RemoteUpdates};
+pub use window::run_session_picker;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Host {

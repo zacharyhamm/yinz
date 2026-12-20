@@ -229,6 +229,46 @@ fn bounded_failure(fixture: &RemoteFixture, args: &[&str], label: &str, expected
 }
 
 #[test]
+fn unnamed_remote_creates_once_then_attaches() {
+    let fixture = RemoteFixture::new();
+    let mut previous = None;
+    for label in ["new", "attach"] {
+        let path = fixture
+            .native
+            .fixture
+            .path()
+            .join(format!("{label}.frames"));
+        let (mut command, stderr) =
+            fixture.terminal(&["--headless", "--record", path.to_str().unwrap()], label);
+        let mut child = command.spawn().unwrap();
+        let mut recording = Recording::default();
+        while_running(
+            &mut child,
+            "remote session repaint",
+            yinz_test_support::default_timeout(),
+            || {
+                recording.read(&path);
+                recording.state.as_ref().map(|state| state.size())
+            },
+        );
+        let sessions = super::index::inventory(&fixture.native);
+        assert_eq!(sessions.len(), 1);
+        fixture.native.action(&sessions[0], &["detach"]);
+        let status = wait_exit(&mut child, label);
+        assert!(
+            status.success(),
+            "{status}: {}",
+            fs::read_to_string(stderr).unwrap()
+        );
+        fixture.assert_released("forward.pid");
+        if let Some(expected) = previous {
+            assert_eq!(sessions, expected);
+        }
+        previous = Some(sessions);
+    }
+}
+
+#[test]
 fn headless_failures_keep_their_messages() {
     let fixture = RemoteFixture::new();
     // With a SESSION the bootstrap fails; without one, discovery does. Both keep OpenSSH's text.
@@ -264,12 +304,6 @@ fn headless_failures_keep_their_messages() {
         &["loopback reported: Yinz compatibility mismatch: incompatible wire contracts"],
     );
     fixture.set(Stub::Loopback);
-    bounded_failure(
-        &fixture,
-        &[],
-        "empty",
-        &["No yinz sessions found on loopback. Create one with `yinz terminal --remote loopback --create NAME`."],
-    );
     bounded_failure(
         &fixture,
         &["absent"],

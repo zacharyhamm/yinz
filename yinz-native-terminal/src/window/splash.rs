@@ -158,7 +158,7 @@ impl App {
             self.splash = None;
             return None;
         }
-        if self.connecting.is_some() {
+        if self.picker.is_some() || self.connecting.is_some() {
             return None;
         }
         let scene = grid.and_then(|grid| {

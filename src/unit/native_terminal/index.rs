@@ -17,7 +17,7 @@ fn socket_directory(fixture: &NativeFixture) -> PathBuf {
         .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR)
 }
 
-fn inventory(fixture: &NativeFixture) -> Vec<String> {
+pub(super) fn inventory(fixture: &NativeFixture) -> Vec<String> {
     let output = fixture
         .command()
         .args(["list-sessions", "--short"])
