@@ -1541,6 +1541,22 @@ pub fn plugin_thread_main(
                 }
                 plugin_bridge.pipe_messages(pipe_messages, shutdown_send.clone(), None)?;
             },
+            PluginInstruction::CompactToggle {
+                actor,
+                parent,
+                notification_end,
+            } => {
+                plugin_bridge.pipe_with_origin(
+                    vec![(
+                        Some(parent),
+                        Some(actor),
+                        PipeMessage::new(PipeSource::Keybind, "toggle_tooltip", &None, &None, true),
+                    )],
+                    shutdown_send.clone(),
+                    notification_end,
+                    Some(actor),
+                )?;
+            },
             PluginInstruction::KeybindPipe {
                 key_origin,
                 name,
@@ -1619,15 +1635,34 @@ pub fn plugin_thread_main(
                         },
                     }
                 }
-                plugin_bridge.pipe_with_origin(
-                    pipe_messages,
-                    shutdown_send.clone(),
-                    notification_end,
-                    key_origin.filter(|actor| {
-                        *actor == cli_client_id
-                            && plugin_and_client_id.is_none_or(|(_, id)| id == *actor)
-                    }),
-                )?;
+                let origin = key_origin.filter(|actor| {
+                    *actor == cli_client_id
+                        && plugin_and_client_id.is_none_or(|(_, id)| id == *actor)
+                });
+                // Inactive bars retain their last active TabUpdate. Only Screen knows membership now.
+                if let Some(actor) = origin
+                    && let Some((Some(id), _, message)) = pipe_messages.first()
+                    && message.name == "toggle_tooltip"
+                    && plugin_bridge.compact_parents.contains_key(id)
+                {
+                    bus.senders
+                        .send_to_screen(ScreenInstruction::CompactToggle {
+                            actor,
+                            candidates: pipe_messages
+                                .into_iter()
+                                .filter_map(|(id, _, _)| id)
+                                .collect(),
+                            notification_end,
+                        })
+                        .context("resolve active compact bar")?;
+                } else {
+                    plugin_bridge.pipe_with_origin(
+                        pipe_messages,
+                        shutdown_send.clone(),
+                        notification_end,
+                        origin,
+                    )?;
+                }
             },
             PluginInstruction::CachePluginEvents { plugin_id } => {
                 plugin_bridge.cache_plugin_events(plugin_id);

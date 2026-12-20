@@ -2642,6 +2642,12 @@ fn compact_tooltip_rejects_recycled_attachment_before_placement() {
     let mut harness = Harness::new();
     let stale =
         ClientId::for_attachment(1, yinz_types::internal_ids::AttachmentGeneration([7; 16]));
+    let peer = ClientId::new(2);
+    harness.screen.add_client(peer).unwrap();
+    harness.screen.remove_client(CLIENT).unwrap();
+    harness.screen.add_client(stale).unwrap();
+    harness.screen.remove_client(stale).unwrap();
+    harness.screen.add_client(CLIENT).unwrap();
     assert!(!add_compact_tooltip(&mut harness, stale));
     assert!(!harness.has_pane(PLUGIN));
     assert!(harness.pending.waiting_for_client.is_empty());

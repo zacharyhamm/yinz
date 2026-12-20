@@ -195,6 +195,7 @@ impl ScreenInstruction {
             | I::ListPanes { .. }
             | I::ListTabs { .. }
             | I::ListNotifications { .. }
+            | I::CompactToggle { .. }
             | I::GetCurrentTabInfo { .. }
             | I::ListClientsToPlugin(..)
             | I::ReportCellPixelSize(..) => Profile::new(THROUGHOUT),

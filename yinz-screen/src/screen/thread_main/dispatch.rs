@@ -722,6 +722,34 @@ pub(super) fn dispatch(
                 .with_context(err_context)?;
             let _ = response_channel.send(tab_infos);
         },
+        ScreenInstruction::CompactToggle {
+            actor,
+            candidates,
+            notification_end,
+        } => {
+            if let Some(tab) = screen
+                .core
+                .active_tab_ids
+                .get(&actor)
+                .and_then(|id| screen.core.tabs.get(id))
+                && let Some(parent) = tab
+                    .get_plugin_ids_including_suppressed()
+                    .into_iter()
+                    .filter(|id| candidates.contains(id))
+                    .min()
+            {
+                screen
+                    .core
+                    .bus
+                    .senders
+                    .send_to_plugin(PluginInstruction::CompactToggle {
+                        actor,
+                        parent,
+                        notification_end,
+                    })
+                    .context("route compact toggle to active bar")?;
+            }
+        },
         ScreenInstruction::GetCurrentTabInfo {
             client_id,
             response_channel,

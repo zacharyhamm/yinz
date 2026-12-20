@@ -884,8 +884,8 @@ The Rust renderer in #798 must use `MessageToPlugin` with the original
 `is_tooltip=true`, and either `launch_tooltip_if_not_launched` or
 `toggle_persisted_tooltip`. The host binds the child to the live attachment.
 Consume the opening persisted pipe's `compact_open` argument immediately
-so a second toggle closes the child even before an update. The argument
-has no routing authority. Keep the pinned frame, mode title, and indexed
+and close on `compact_dismiss` even if automatic help has received no
+updates yet. Neither argument grants routing authority. Keep the pinned frame, mode title, and indexed
 tab move without focus. Pane reports and explicit pane operations remain
 shared. Private tooltips disappear on detach or migration preparation and
 occupy no saved layout or transferred tab slot.

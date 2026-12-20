@@ -857,6 +857,11 @@ pub enum ScreenInstruction {
         client_id: ClientId,
         response_channel: crossbeam::channel::Sender<ListTabsResponse>,
     },
+    CompactToggle {
+        actor: ClientId,
+        candidates: Vec<PluginId>,
+        notification_end: Option<NotificationEnd>,
+    },
     GetCurrentTabInfo {
         client_id: ClientId,
         response_channel: crossbeam::channel::Sender<Option<TabInfo>>,

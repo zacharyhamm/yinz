@@ -263,6 +263,21 @@ fn compact_tooltip_consumes_private_open_before_any_update() {
 }
 
 #[test]
+fn compact_tooltip_queued_dismissal_never_pins_automatic_help() {
+    let mut bar = Compact::new(json!({"is_tooltip":"true"}));
+    bar.pipe("launch_tooltip_if_not_launched", None, true);
+    bar.runtime
+        .pipe(json!({
+            "source":"Keybind", "name":"toggle_persisted_tooltip", "payload":null,
+            "args":{"compact_dismiss":""}, "is_private":true
+        }))
+        .unwrap();
+    assert_eq!(bar.named("CloseSelf"), vec![json!("CloseSelf")]);
+    bar.mode("Normal");
+    assert_eq!(bar.runtime.value("persist").unwrap(), json!(false));
+}
+
+#[test]
 fn compact_persisted_tooltip_survives_modes_then_closes_on_second_toggle() {
     let mut bar = Compact::new(json!({"is_tooltip":"true"}));
     bar.pipe("toggle_persisted_tooltip", None, false);

@@ -12810,6 +12810,20 @@ fn shared_reload_reselects_detached_owner_before_load() {
 
 #[test]
 fn compact_tooltip_queued_pair_retires_only_its_own_id() {
+    queued_compact_tooltip("toggle_persisted_tooltip", false);
+}
+
+#[test]
+fn compact_tooltip_queued_automatic_then_dismiss() {
+    queued_compact_tooltip("launch_tooltip_if_not_launched", false);
+}
+
+#[test]
+fn compact_tooltip_disconnect_before_placement() {
+    queued_compact_tooltip("toggle_persisted_tooltip", true);
+}
+
+fn queued_compact_tooltip(first: &str, disconnect: bool) {
     let mut test = TestBridge::new();
     let (loader, actor) = (ClientId::new(1), ClientId::new(2));
     test.connect(&[loader, actor]);
@@ -12841,7 +12855,7 @@ fn compact_tooltip_queued_pair_retires_only_its_own_id() {
         .instance_generation(parent, instance)
         .unwrap();
     let (shutdown, _rx) = tokio::sync::mpsc::channel(1);
-    let toggle = |bridge: &mut PluginBridge| {
+    let launch = |bridge: &mut PluginBridge, name: &str| {
         let mut config = run.configuration.inner().clone();
         config.insert("is_tooltip".into(), "true".into());
         bridge
@@ -12849,7 +12863,7 @@ fn compact_tooltip_queued_pair_retires_only_its_own_id() {
                 parent,
                 (actor, instance, Some(generation)),
                 yinz_types::data::MessageToPlugin {
-                    message_name: "toggle_persisted_tooltip".into(),
+                    message_name: name.into(),
                     plugin_config: config,
                     ..Default::default()
                 },
@@ -12857,10 +12871,56 @@ fn compact_tooltip_queued_pair_retires_only_its_own_id() {
             )
             .unwrap();
     };
+    let toggle = |bridge: &mut PluginBridge| launch(bridge, "toggle_persisted_tooltip");
     let child = PluginId::new(test.bridge.next_plugin_id);
     test.bridge.plugin_executor.register_plugin(child);
     let release = test.hold_executor(child);
-    toggle(&mut test.bridge);
+    launch(&mut test.bridge, first);
+    if disconnect {
+        let done = yinz_test_support::Watched::new(false);
+        let barrier = done.clone();
+        test.bridge
+            .plugin_executor
+            .execute_for_plugin(child, move |_, _, _| *barrier.lock() = true);
+        assert!(test
+            .bridge
+            .cached_events_for_pending_plugins
+            .contains_key(&child));
+        // Placement is queued before the executor runs. Hold it across disconnect.
+        let queued = test
+            .receiver::<ScreenInstruction>()
+            .try_iter()
+            .find_map(|(event, _)| match event {
+                ScreenInstruction::AddPlugin(request) if request.plugin_id == child => {
+                    Some(request)
+                },
+                _ => None,
+            })
+            .unwrap();
+        test.bridge.remove_client(actor);
+        assert!(queued.owned_tooltip);
+        assert_eq!(queued.client_id, Some(actor));
+        release.send(()).unwrap();
+        done.wait_until(
+            "cancelled tooltip load drained",
+            rv::default_timeout(),
+            |ready| ready.then_some(()),
+        );
+        assert!(!test
+            .bridge
+            .cached_events_for_pending_plugins
+            .contains_key(&child));
+        assert!(!test.bridge.tooltips.contains_key(&child));
+        assert!(test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .owner_client_ids_of_plugin_id(child)
+            .is_empty());
+        assert!(!test.receiver::<ScreenInstruction>().try_iter().any(|(event,_)| matches!(event, ScreenInstruction::AddPlugin(request) if request.plugin_id == child)));
+        return;
+    }
     let before = test.bridge.cached_events_for_pending_plugins[&child].len();
     for destination in [Some(child), None] {
         test.bridge

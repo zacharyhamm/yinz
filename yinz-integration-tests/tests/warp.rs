@@ -2534,3 +2534,91 @@ fn semantic_warp_preserves_fullscreen_prompt_redraws_for_panes_tabs_companions_a
 
 #[path = "unit/hook_fixtures.rs"]
 mod hook_fixtures;
+
+#[test]
+fn compact_tooltip_is_absent_after_resurrection_and_whole_tab_warp() {
+    let size = yinz_integration_tests::Size {
+        cols: 240,
+        rows: 40,
+    };
+    let runner = || {
+        TestRunner::new(size)
+            .with_config(NO_BACKGROUND_PLUGINS)
+            .skip_concurrency_slot()
+    };
+    let receiver = runner()
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    receiver.expect_pty_spawn().output(PROMPT);
+    receiver.wait_until("receiver ready", |g| g.contains("$ "));
+    let mut sender = runner()
+        .with_config("session_serialization true")
+        .with_layout(LayoutInfo::Stringified(
+            r#"layout {
+        tab name="travel" focus=true {
+            pane
+            pane size=1 borderless=true {
+                plugin location="yinz:compact-bar" { tooltip "Ctrl y"; }
+            }
+        }
+        tab name="stay" { pane; }
+    }"#
+            .into(),
+        ))
+        .start();
+    let panes = |session: &TestSession| {
+        let (code, json) = session.run_cli_action_reporting(CliAction::ListPanes {
+            tab: false,
+            command: false,
+            state: true,
+            geometry: true,
+            all: true,
+            json: true,
+        });
+        assert_eq!(code, 0, "{json}");
+        serde_json::from_str::<yinz_types::data::ListPanesResponse>(&json).unwrap()
+    };
+    let toggle = |session: &TestSession, open: bool| {
+        session.send_stdin(&keys::ctrl('y'));
+        session.wait_until("toggle help", |grid| grid.contains("Quit") == open);
+        let floats: Vec<_> = panes(session)
+            .into_iter()
+            .filter(|p| p.pane_info.focus.is_floating)
+            .collect();
+        assert_eq!(floats.len(), usize::from(open));
+        floats.first().map(|p| p.pane_info.id)
+    };
+    sender.wait_until("configured bar", |g| g.contains("Tooltip"));
+    toggle(&sender, true);
+    sender.save_session();
+    sender.wait_for_serialized_layout("bar saved", |s| s.contains("compact-bar"));
+    sender.quit();
+    sender.resurrect(size);
+    sender.wait_until("restored bar", |g| {
+        g.contains("Tooltip") && !g.contains("Quit")
+    });
+    let restored = panes(&sender);
+    assert_eq!(restored.len(), 3);
+    assert!(restored.iter().all(|p| !p.pane_info.focus.is_floating));
+    let first = toggle(&sender, true);
+    toggle(&sender, false);
+    assert_ne!(first, toggle(&sender, true));
+    let (code, reported) = sender.run_cli_action_reporting(CliAction::WarpTab {
+        to_session: Some(receiver.session_name().to_owned()),
+        from_session: None,
+        tab_id: None,
+    });
+    assert_eq!(code, 0, "{reported}");
+    receiver.wait_until("transferred bar without help", |g| {
+        g.contains("Tooltip") && !g.contains("Quit")
+    });
+    let arrived = panes(&receiver);
+    assert_eq!(arrived.len(), 3);
+    assert!(arrived.iter().all(|p| !p.pane_info.focus.is_floating));
+    assert_eq!(panes(&sender).len(), 1);
+    let adopted = receiver.expect_adopted_pty();
+    type_and_confirm(&receiver, &adopted, b"after-warp");
+    let first = toggle(&receiver, true);
+    toggle(&receiver, false);
+    assert_ne!(first, toggle(&receiver, true));
+}

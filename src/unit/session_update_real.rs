@@ -1625,6 +1625,18 @@ fn compact_tooltip_migration(rollback: bool) {
         let identity = peer.request(&operation, UpdateCommand::Identity).unwrap();
         (peer, identity["requesting_client"].as_u64().unwrap())
     };
+    let floats = || {
+        let out = session
+            .command()
+            .args(["--session", NAME, "action", "list-panes", "--all", "--json"])
+            .output()
+            .unwrap();
+        let panes: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        panes
+            .into_iter()
+            .filter(|p| p["is_floating"] == true)
+            .collect::<Vec<_>>()
+    };
     let toggle = |peer: &mut Peer, open: bool| {
         peer.sender
             .send_client_msg(ClientToServerMsg::Key {
@@ -1635,21 +1647,28 @@ fn compact_tooltip_migration(rollback: bool) {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            let out = session
-                .command()
-                .args(["--session", NAME, "action", "list-panes", "--all", "--json"])
-                .output()
-                .unwrap();
-            let panes: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
-            let floats: Vec<_> = panes.iter().filter(|p| p["is_floating"] == true).collect();
+            let floats = floats();
             if floats.len() == usize::from(open)
                 && floats.iter().all(|p| p["is_selectable"] == false)
             {
+                if open {
+                    loop {
+                        match peer.receiver.recv_server_msg_until(deadline) {
+                            IpcRecv::Msg(ServerToClientMsg::Render { content }, _)
+                                if content.contains("Quit") =>
+                            {
+                                break
+                            },
+                            IpcRecv::Msg(_, _) => {},
+                            _ => panic!("owner did not receive tooltip content"),
+                        }
+                    }
+                }
                 return floats.first().map(|p| p["id"].clone());
             }
             assert!(
                 Instant::now() < deadline,
-                "expected open={open}, saw {panes:?}"
+                "expected open={open}, saw {floats:?}"
             );
             std::thread::park_timeout(Duration::from_millis(30));
         }
@@ -1725,6 +1744,7 @@ fn compact_tooltip_migration(rollback: bool) {
     }
     let (mut fresh, new_id) = attach(false);
     assert_ne!(old_id, new_id);
+    assert!(floats().is_empty(), "stale tooltip before first key");
     let first = toggle(&mut fresh, true);
     toggle(&mut fresh, false);
     assert_ne!(first, toggle(&mut fresh, true));

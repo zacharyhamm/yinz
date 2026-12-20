@@ -259,6 +259,7 @@ impl ScreenInstruction {
             | Self::ListPanes { .. }
             | Self::ListNotifications { .. }
             | Self::ListTabs { .. }
+            | Self::CompactToggle { .. }
             | Self::GetCurrentTabInfo { .. }
             | Self::UpdateKeybinds(..)
             | Self::Reconfigure { .. }

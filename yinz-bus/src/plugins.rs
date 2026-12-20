@@ -336,6 +336,11 @@ pub enum PluginInstruction {
         /// The pane the pipe was run in, if the CLI client knew it.
         source_pane_id: Option<PaneId>,
     },
+    CompactToggle {
+        actor: ClientId,
+        parent: PluginId,
+        notification_end: Option<NotificationEnd>,
+    },
     KeybindPipe {
         key_origin: Option<ClientId>,
         name: String,

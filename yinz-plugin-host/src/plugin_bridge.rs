@@ -225,7 +225,7 @@ pub struct PluginBridge {
     load_ids: HashMap<PluginId, u64>,
     // Preparation can select a different manifest without publishing a replacement.
     manifest_attempts: HashMap<PluginId, Arc<crate::plugin_loader::ManifestAttempt>>,
-    compact_parents: HashMap<PluginId, RunPlugin>,
+    pub(super) compact_parents: HashMap<PluginId, RunPlugin>,
     tooltips: HashMap<PluginId, (ClientId, RunPlugin)>,
     closing_tooltips: HashSet<PluginId>,
     // plugins that run as a single instance for the whole session rather than one per client
@@ -1455,6 +1455,9 @@ impl PluginBridge {
         let id = if let Some(id) = existing {
             if toggle {
                 self.closing_tooltips.insert(id);
+                message
+                    .message_args
+                    .insert("compact_dismiss".into(), String::new());
             }
             id
         } else {

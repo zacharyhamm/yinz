@@ -1861,6 +1861,15 @@ mod admission {
                 EVERY_STAGE,
             ),
             (
+                I::CompactToggle {
+                    actor: CLIENT,
+                    candidates: vec![PLUGIN],
+                    notification_end: None,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
                 I::GetCurrentTabInfo {
                     client_id: CLIENT,
                     response_channel: crossbeam::channel::unbounded().0,

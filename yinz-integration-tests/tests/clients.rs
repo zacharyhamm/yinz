@@ -479,7 +479,7 @@ fn compact_tooltip_shared_bar_uses_the_acting_attachment() {
         pane size=1 borderless=true {
             plugin location="yinz:compact-bar" {
                 tooltip "Ctrl y"
-                shared true
+                shared " true "
             }
         }
     }"#;
@@ -610,7 +610,7 @@ fn compact_tooltip_follows_its_owner_across_real_tab_switches() {
         .with_config("mirror_session false\nload_plugins clear-defaults=true {}")
         .with_layout(LayoutInfo::Stringified(layout.into()))
         .start_with_plugin_server("cat\n");
-    let tooltip = |tab: usize, title: &str| {
+    let tooltip = |tab: usize, title: Option<&str>| {
         let (status, json) = session.run_cli_action_reporting(CliAction::ListPanes {
             tab: false,
             command: false,
@@ -625,12 +625,16 @@ fn compact_tooltip_follows_its_owner_across_real_tab_switches() {
             .iter()
             .filter(|p| p.pane_info.focus.is_floating)
             .collect();
+        let Some(title) = title else {
+            assert!(floats.is_empty(), "{json}");
+            return None;
+        };
         assert_eq!(floats.len(), 1, "{json}");
         let pane = &floats[0].pane_info;
         assert_eq!(floats[0].tab_position.get(), tab);
         assert_eq!(pane.title, title);
         assert!(!pane.focus.is_selectable && !pane.focus.is_focused);
-        pane.id
+        Some(pane.id)
     };
     session.wait_until("home bar ready", |g| {
         g.contains("HOME-PTY") && g.contains("Tooltip")
@@ -641,29 +645,46 @@ fn compact_tooltip_follows_its_owner_across_real_tab_switches() {
     });
     peer.send_stdin(&keys::ctrl('y'));
     peer.wait_until("persisted tooltip", |g| g.contains("Quit"));
-    let id = tooltip(0, "Normal");
+    let id = tooltip(0, Some("Normal"));
     peer.send_stdin(&keys::ctrl('t'));
     peer.send_stdin(&keys::key('2'));
     peer.wait_until("tooltip moves with peer", |g| {
         g.contains("AWAY-PTY") && g.contains("Quit")
     });
-    assert_eq!(tooltip(1, "Normal"), id);
+    assert_eq!(tooltip(1, Some("Normal")), id);
     session.wait_until("first client stayed home", |g| {
         g.contains("HOME-PTY") && !g.contains("Normal")
     });
     peer.send_stdin(&keys::ctrl('p'));
     peer.wait_until("mode follows peer", |g| g.contains("New pane"));
-    assert_eq!(tooltip(1, "Pane"), id);
+    assert_eq!(tooltip(1, Some("Pane")), id);
     peer.send_stdin(&keys::ctrl('t'));
     peer.send_stdin(&keys::key('1'));
     peer.wait_until("tooltip returns", |g| {
         g.contains("HOME-PTY") && g.contains("Quit")
     });
-    assert_eq!(tooltip(0, "Normal"), id);
-    peer.send_stdin(&keys::ctrl('y'));
-    peer.wait_until("dismiss on home", |g| {
-        !g.contains("Quit") && !g.contains("Normal")
-    });
+    assert_eq!(tooltip(0, Some("Normal")), id);
+    let mut previous = id;
+    for tab in [0, 1] {
+        if tab == 1 {
+            peer.send_stdin(&keys::ctrl('t'));
+            peer.send_stdin(&keys::key('2'));
+            peer.wait_until("reopened help follows to away", |g| {
+                g.contains("AWAY-PTY") && g.contains("Quit")
+            });
+            assert_eq!(tooltip(tab, Some("Normal")), previous);
+        }
+        peer.send_stdin(&keys::ctrl('y'));
+        peer.wait_until("dismiss on current tab", |g| {
+            !g.contains("Quit") && !g.contains("Normal")
+        });
+        assert_eq!(tooltip(tab, None), None);
+        peer.send_stdin(&keys::ctrl('y'));
+        peer.wait_until("one fresh tooltip", |g| g.contains("Quit"));
+        let fresh = tooltip(tab, Some("Normal"));
+        assert_ne!(fresh, previous);
+        previous = fresh;
+    }
     peer.quit();
     session.quit();
 }
