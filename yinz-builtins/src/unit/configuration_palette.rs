@@ -1332,6 +1332,34 @@ fn back_to_argument_corrects_the_same_action() {
 }
 
 #[test]
+fn back_to_argument_can_correct_a_replaced_template_byte_twice() {
+    let mut state = snapshot(section("context_menu", vec![section("First", vec![])]));
+    state.templates.insert(
+        "context_menu/*".into(),
+        vec![node("Write", vec![json!(65)], vec![])],
+    );
+    let mut editor = Editor::open(state, "context_menu");
+    editor.choose_all(&["entry:0", "children", "add", "template:0"]);
+    editor.act("remove-value", json!({}));
+    editor.choose("arg:0");
+    editor.act("add-argument", json!({}));
+    let argument = editor.view.clone();
+    editor.submit(json!({"type": "Number", "value": "66"}));
+    editor.submit(json!({}));
+    for byte in ["67", "68"] {
+        editor.back(&argument);
+        editor.submit(json!({"type": "Number", "value": byte}));
+        editor.submit(json!({}));
+    }
+    editor.choose("save");
+    editor.apply(SESSION);
+    assert_eq!(
+        editor.state.clients["1"][0].children[0].children,
+        [node("Write", vec![json!(68)], vec![])]
+    );
+}
+
+#[test]
 fn back_to_argument_rejects_removed_or_shifted_bytes() {
     for (before_keep, first, second) in [(false, 65, 66), (true, 66, 67), (false, 65, 65)] {
         let mut state = snapshot(section("context_menu", vec![section("First", vec![])]));

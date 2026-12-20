@@ -1262,6 +1262,7 @@ fn add_argument(draft: &Shared, local: Local) -> Response {
             let kept = draft.model.borrow().entry(id).map_err(message)?.node();
             local.opened = kept.clone();
             local.node = kept;
+            local.removed_from = None;
             let argument = local
                 .node
                 .arguments
