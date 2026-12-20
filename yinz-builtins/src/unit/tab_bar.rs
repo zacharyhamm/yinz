@@ -327,6 +327,25 @@ fn tab_bar_flows_its_parts_around_a_top_row_cutout() {
 }
 
 #[test]
+fn cutout_retry_keeps_the_active_name_and_flag_on_the_wider_side() {
+    let mut bar = Bar::on("host");
+    for (cols, expected) in [(21, " A (SYNC)"), (27, " A (FULLSCREEN)")] {
+        let mut active = tab(0, "A", true);
+        active.is_sync_panes_active = cols == 21;
+        active.is_fullscreen_active = cols == 27;
+        bar.tabs(&[active]);
+        let start = expected.len();
+        let end = cols - 2;
+        bar.mode(&cutout(start, end));
+        assert_eq!(bar.render(1, cols)[0], expected);
+        assert_eq!(bar.at(Target::Tab(0)), (0, 0..start));
+        for col in start..end {
+            bar.click_does_nothing((0, col));
+        }
+    }
+}
+
+#[test]
 fn top_row_cutout_applies_to_groups_only() {
     let mut bar = Bar::new();
     let mut plain = cutout(12, 30);

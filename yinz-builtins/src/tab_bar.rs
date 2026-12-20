@@ -525,6 +525,10 @@ impl TabBar {
                 return row;
             }
             budget = budget.saturating_sub(overflow);
+            // The larger side alone can fit more than the next retry.
+            if budget < gap.start.max(cols - gap.end) {
+                break;
+            }
         }
         // A whole tile can waste most of one side. Fit everything on the larger side.
         let (left, right) = if gap.start >= cols - gap.end {
