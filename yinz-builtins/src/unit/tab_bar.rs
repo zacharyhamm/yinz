@@ -3,7 +3,7 @@ use yinz_plugin_sdk::{
     testing::{parent, Harness},
     types::{
         data::{ClientId, KeyWithModifier, StyledText},
-        internal_ids::{SessionName, TabPosition},
+        internal_ids::SessionName,
         multiplayer::ColorSlot,
     },
     v1::Value,
@@ -1235,6 +1235,45 @@ fn tab_bar_discards_stale_hits_before_a_batched_repaint() {
         bar.start(Target::Group(1)),
         run(Action::SwitchTabGroup { id: 3 }),
     );
+}
+
+#[test]
+fn tab_bar_discards_stale_hits_when_inactive_tabs_swap_or_reuse_an_id() {
+    for (filtered, has_incarnation) in [(false, true), (true, true), (false, false)] {
+        let mut bar = Bar::new();
+        bar.mode(&mode(false));
+        let mut tabs = vec![tab(0, "A", true)];
+        if filtered {
+            tabs.push(grouped(tab(1, "D", false), 2, "Other"));
+        }
+        let b = tabs.len();
+        let c = b + 1;
+        tabs.extend([tab(b, "B", false), tab(c, "C", false)]);
+        for (id, tab) in tabs.iter_mut().enumerate() {
+            tab.tab_id = TabId::new(id);
+            tab.incarnation = has_incarnation.then(|| tab.name.clone());
+        }
+        bar.tabs(&tabs);
+        bar.render(1, 100);
+        let old_b = bar.start(Target::Tab(1));
+        assert!(bar.hover(old_b));
+
+        tabs.swap(b, c);
+        tabs[b].position = TabPosition::new(b);
+        tabs[c].position = TabPosition::new(c);
+        assert!(bar.tabs(&tabs));
+        bar.click_does_nothing(old_b);
+        assert_eq!(bar.0.plugin().hovered, None);
+        let second = if filtered { 3 } else { 2 };
+        bar.sends(Mouse::ScrollUp(1), switch(second));
+
+        bar.render(1, 100);
+        let new_b = bar.start(Target::Tab(2));
+        bar.click(new_b, switch(second + 1));
+        tabs[c].incarnation = Some("replacement".into());
+        assert!(bar.tabs(&tabs));
+        bar.click_does_nothing(new_b);
+    }
 }
 
 #[test]

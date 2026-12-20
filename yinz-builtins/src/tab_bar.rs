@@ -10,7 +10,7 @@ use yinz_plugin_sdk::{
         },
         graphemes::strip_control_characters,
         input::actions::Action,
-        internal_ids::TabNumber,
+        internal_ids::{TabId, TabNumber, TabPosition},
         tab_bar::TabGroupInfo,
         units::FractionalSeconds,
     },
@@ -372,6 +372,15 @@ impl TabBar {
 
     /// Derives the groups and the tabs to show. Returns whether any of them changed.
     fn show_tabs(&mut self) -> bool {
+        fn destination(tab: &TabInfo) -> (TabPosition, bool, TabId, Option<&str>) {
+            (
+                tab.position,
+                tab.active,
+                tab.tab_id,
+                tab.incarnation.as_deref(),
+            )
+        }
+
         let Some(active) = self.all_tabs.iter().find(|tab| tab.active) else {
             return false;
         };
@@ -390,8 +399,7 @@ impl TabBar {
             .collect();
         let changed =
             self.focused_group != focused_group || self.groups != groups || self.tabs != tabs;
-        // The host can deliver pointer events before repainting the new index mapping.
-        let destination = |tab: &TabInfo| (tab.position, tab.active);
+        // Before repaint, a position can already belong to another tab, even with a reused ID.
         if self.groups != groups
             || self
                 .tabs
