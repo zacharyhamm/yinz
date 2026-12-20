@@ -110,6 +110,9 @@ impl Configuration {
         if !self.check_preset(host) {
             self.refresh_leaders(host);
         }
+        if self.leaders.unconfirmed(ModifierField::Primary) {
+            self.leaders.cancel_capture();
+        }
         self.refresh_confirmation();
     }
 

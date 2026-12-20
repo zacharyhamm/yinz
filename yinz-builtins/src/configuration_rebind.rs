@@ -524,6 +524,10 @@ impl RebindDraft {
         self.capturing = self.unlock_first();
     }
 
+    pub fn cancel_capture(&mut self) {
+        self.capturing = false;
+    }
+
     pub fn is_capturing(&self) -> bool {
         self.capturing
     }
@@ -534,7 +538,7 @@ impl RebindDraft {
         if self.capturing {
             if plain_exit(&key) {
                 return Some(if key.bare_key == BareKey::Esc {
-                    self.capturing = false;
+                    self.cancel_capture();
                     Intent::CaptureCancelled
                 } else {
                     Intent::ReservedExit

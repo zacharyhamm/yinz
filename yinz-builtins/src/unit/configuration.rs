@@ -1132,6 +1132,25 @@ fn moving_the_default_primary_to_ctrl_alt_works_on_a_legacy_keyboard() {
 }
 
 #[test]
+fn unlock_capture_ends_when_a_second_toggle_requires_confirmation() {
+    use InputMode::{Locked, Normal};
+
+    let mut info = unlock_first();
+    let mut pane = Pane::edit(info.clone());
+    pane.presses(&["Down", "SPACE"]);
+    pane.shows("[Enter new key]");
+
+    for (mode, target) in [(Locked, Normal), (Normal, Locked)] {
+        bind(&mut info, mode, key("F12"), Some(vec![switch(target)]));
+    }
+    pane.mode(info);
+    pane.shows("<SPACE> - review");
+    pane.press("SPACE");
+    pane.shows("Confirm the unlock toggle");
+    assert!(!pane.test.plugin().leaders.is_dirty());
+}
+
+#[test]
 fn unlock_navigation_and_capture_escape_return_without_closing() {
     let mut pane = Pane::edit(unlock_first());
     let focus = |pane: &Pane| pane.test.plugin().focus;
