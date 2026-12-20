@@ -3327,9 +3327,9 @@ fn plugin_status_session_discovery() {
             .output()
             .unwrap()
     };
-    let declared = output_text(status("tab-bar"));
+    let declared = output_text(status("status-bar"));
     for text in [
-        "yinz:tab-bar declared runner: steel (runtime status unknown:",
+        "yinz:status-bar declared runner: steel (runtime status unknown:",
         socket_file.to_str().unwrap(),
         "check YINZ_SOCKET_DIR",
     ] {
@@ -3383,7 +3383,7 @@ fn plugin_status_session_discovery() {
             .output()
             .unwrap()
     };
-    let statuses = ready.then(|| (status("tab-bar"), status("plugin_42")));
+    let statuses = ready.then(|| (status("status-bar"), status("plugin_42")));
     output_text(
         command(session.0.path())
             .args(["kill-session", "another-session"])
@@ -3394,7 +3394,7 @@ fn plugin_status_session_discovery() {
     let reason = "multiple sessions available; pass --session NAME";
     assert_eq!(
         output_text(builtin).trim(),
-        format!("yinz:tab-bar declared runner: steel (runtime status unknown: {reason})")
+        format!("yinz:status-bar declared runner: steel (runtime status unknown: {reason})")
     );
     failure(id, reason);
 }
@@ -3416,9 +3416,9 @@ fn plugin_status_pins_session_and_transport_failure() {
         .args([
             "plugins",
             "status",
-            "tab-bar",
+            "status-bar",
             "link",
-            "tab-bar",
+            "status-bar",
             "plugin_42",
         ])
         .spawn()
@@ -3473,7 +3473,7 @@ fn plugin_status_pins_session_and_transport_failure() {
         };
         anyhow::ensure!(
             request.operation == PluginOperation::Inspect
-                && request.target.as_deref() == Some("tab-bar"),
+                && request.target.as_deref() == Some("status-bar"),
             "unexpected first request: {request:?}"
         );
         sender.send_server_msg(ServerToClientMsg::PluginResponse {
@@ -3518,7 +3518,10 @@ fn plugin_status_pins_session_and_transport_failure() {
     let rows = String::from_utf8(output.stdout).unwrap();
     let rows: Vec<_> = rows.lines().collect();
     assert_eq!(rows.len(), 3, "{rows:?}");
-    assert_eq!(rows[0], "yinz:tab-bar declared runner: steel (not loaded)");
+    assert_eq!(
+        rows[0],
+        "yinz:status-bar declared runner: steel (not loaded)"
+    );
     assert!(
         rows[1].starts_with(
             "yinz:link declared runner: sdk (runtime status unknown: session disconnected"
@@ -3527,7 +3530,7 @@ fn plugin_status_pins_session_and_transport_failure() {
     );
     assert_eq!(
         rows[2],
-        "yinz:tab-bar declared runner: steel (runtime status unknown)"
+        "yinz:status-bar declared runner: steel (runtime status unknown)"
     );
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(
@@ -3566,7 +3569,7 @@ fn plugin_status_interrupts_inspect() {
                 "blocked",
                 "plugins",
                 "status",
-                "tab-bar",
+                "status-bar",
                 "link",
             ])
             .spawn()
@@ -3713,7 +3716,7 @@ fn builtin_sdk_inspection_offline() {
         &nested,
         &stale,
         &install.join("test-fixture-unknown.scm"),
-        &install.join("tab-bar.scm"),
+        &install.join("status-bar.scm"),
         &install.join("repl.scm"),
     ] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3726,7 +3729,7 @@ fn builtin_sdk_inspection_offline() {
     for (tag, runner_kind) in [
         ("test-fixture", "sdk"),
         ("test-fixture-unknown", "sdk"),
-        ("tab-bar", "steel"),
+        ("status-bar", "steel"),
     ] {
         assert!(list["builtins"].as_array().unwrap().contains(&json!({
             "location": format!("yinz:{tag}"),
@@ -3765,7 +3768,7 @@ fn builtin_sdk_inspection_offline() {
         ),
         (&["check", "plugin_42"], "session instance ID"),
         (
-            &["check", "tab-bar"],
+            &["check", "status-bar"],
             "check the installed source with --file",
         ),
         (&["check", "yinz:repl"], "unknown builtin plugin"),
@@ -3781,7 +3784,7 @@ fn builtin_sdk_inspection_offline() {
             "{report}"
         );
     }
-    let installed = install.join("tab-bar.scm");
+    let installed = install.join("status-bar.scm");
     success(run(&[
         "check",
         "--file",
@@ -3968,9 +3971,9 @@ fn builtin_sdk_inspection_lifecycle() {
     let cold = log(TAG, None);
     assert_eq!(cold["runtime"], "not loaded");
     assert_eq!(cold["plugins"], json!([]));
-    let steel = status("tab-bar");
+    let steel = status("status-bar");
     assert!(
-        steel.contains("yinz:tab-bar declared runner: steel (not loaded)"),
+        steel.contains("yinz:status-bar declared runner: steel (not loaded)"),
         "{steel}"
     );
 

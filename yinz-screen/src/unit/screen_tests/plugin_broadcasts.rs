@@ -176,6 +176,7 @@ fn plugin_cursor_show_move_and_hide_render_without_session_reports() {
             plugin_id: PLUGIN_2,
             client_id,
             bytes: b"workflow".to_vec(),
+            ribbon_arrows: None,
         }]))
         .unwrap();
 
@@ -806,4 +807,39 @@ fn restored_pane_metadata_is_published_before_pane_tabs_mount() {
         assert_eq!(strip.tabs[0].descriptor.metadata["issue"], 1);
         assert!(strip.tabs[1].descriptor.metadata.is_empty());
     }
+}
+
+#[test]
+fn tab_bar_ribbon_keeps_its_measured_edges_through_pending_output() {
+    let mut screen = create_fixed_size_screen();
+    let client = ClientId::new(1);
+    let id = TabId::new(0);
+    new_tab(&mut screen, 1, id);
+    let mut asset = PluginRenderAsset::new(
+        PLUGIN_2,
+        client,
+        b"|\x1bPyribbon;x66,65,83,69\x1b\\|".to_vec(),
+    );
+    asset.ribbon_arrows = Some(true);
+    let pending = screen.handle_plugin_render_assets(vec![asset]).unwrap();
+    assert_eq!(pending.len(), 1);
+    let plugin = PaneId::Plugin(PLUGIN_2);
+    add_pane_to_tab(&mut screen, id, plugin, false);
+    screen
+        .core
+        .tabs
+        .get_mut(&id)
+        .unwrap()
+        .update_arrow_fonts(false);
+    super::super::replay_pending_plugin_events(
+        &mut screen,
+        vec![ScreenInstruction::PluginBytes(pending)],
+    )
+    .unwrap();
+    let pane = screen.core.tabs[&id].get_pane_with_id(plugin).unwrap();
+    let frame = pane
+        .pane_contents(Some(client), false, None)
+        .viewport
+        .concat();
+    assert!(frame.contains("| BASE |"), "{frame:?}");
 }

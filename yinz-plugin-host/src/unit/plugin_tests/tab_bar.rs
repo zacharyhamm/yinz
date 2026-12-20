@@ -763,9 +763,44 @@ fn cutout_and_plain_swap_ribbons_fit_when_client_and_grid_arrows_differ() {
             let Ok(v1::Value::Frame(frame)) = done.value else {
                 panic!("missing frame: {done:?}")
             };
-            mode.update_arrow_fonts(!arrows);
-            assert!(fits(&frame, 1, 100, &mode));
-            let drawn = cells(&frame, 1, 100, &mode);
+            use yinz_panes::{
+                pane::{Pane, PluginPaneControl},
+                panes::{PaneEnvironment, PluginPane},
+            };
+            use yinz_runtime::channels::{unbounded, SenderWithContext};
+            use yinz_types::pane_size::{Dimension, PaneGeom};
+
+            let client = ClientId::new(1);
+            let draw = |cols| {
+                let mut pane = PluginPane::new(
+                    yinz_types::internal_ids::PluginId::new(1),
+                    PaneGeom {
+                        rows: Dimension::fixed(1),
+                        cols: Dimension::fixed(cols),
+                        ..Default::default()
+                    },
+                    SenderWithContext::new(unbounded().0),
+                    String::new(),
+                    String::new(),
+                    vec![],
+                    mode.style,
+                    None,
+                    &PaneEnvironment {
+                        arrow_fonts: !arrows,
+                        ..Default::default()
+                    },
+                );
+                pane.handle_plugin_frame(client, frame.as_bytes().to_vec(), Some(arrows));
+                let chunks = pane.render(Some(client)).unwrap().unwrap().0;
+                chunks
+                    .into_iter()
+                    .flat_map(|chunk| chunk.terminal_characters)
+                    .collect::<Vec<_>>()
+            };
+            let drawn = [draw(100)];
+            let wide = draw(1000);
+            assert_eq!(drawn[0].len(), 100);
+            assert_same_cells(&[wide[..100].to_vec()], &drawn, "swap layout must not wrap");
             let row: String = drawn[0].iter().map(|cell| cell.character).collect();
             let ribbon = if arrows { " BASE " } else { " BASE " };
             assert!(

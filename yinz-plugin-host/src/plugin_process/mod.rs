@@ -133,6 +133,8 @@ pub struct PluginProcess {
     disposed: bool,
     render_owners: std::collections::HashSet<crate::ClientId>,
     first_render_started: Option<Instant>,
+    // The tab bar measures ribbon edges using its last delivered mode, even for shared renders.
+    pub(crate) ribbon_arrows: Option<bool>,
 }
 
 fn log_tag(identity: &str, label: &str, path: &Path) -> String {
@@ -485,6 +487,14 @@ impl PluginProcess {
             (Recipe::BuiltinSdk { tag, .. }, yinz_types::input::layout::RunPluginLocation::Yinz(location))
                 if location.as_str() == *tag && yinz_runtime::builtins::lookup(tag)
                     .is_some_and(|builtin| builtin.destination == yinz_runtime::builtins::Destination::Sdk));
+        let ribbon_arrows = (env.builtin_sdk
+            && worker.is_none()
+            && matches!(&recipe, Recipe::BuiltinSdk { tag: "tab-bar", .. }))
+        .then(|| {
+            !yinz_types::data::ModeInfo::default()
+                .capabilities
+                .arrow_fonts
+        });
         let (module, launch, role) = recipe.prepare(&path, &env, worker)?;
         env.generation = Some(generation);
         env.workers
@@ -650,6 +660,7 @@ impl PluginProcess {
             disposed: false,
             render_owners: Default::default(),
             first_render_started: Some(started),
+            ribbon_arrows,
         };
         if plugin.env().require_capability("web").is_ok()
             && plugin
@@ -904,8 +915,9 @@ impl PluginProcess {
             || (matches!(event, Event::InputReceived) && admission != EventAdmission::LayoutImport)
             || matches!(event, Event::ModeUpdate(_))
             || (self.env().builtin_sdk && matches!(event, Event::Key(_) | Event::Mouse(_)));
-        let event = crate::event::event_to_json(event)?;
-        self.call_for_redraw(|runtime| {
+        let encoded = crate::event::event_to_json(event)?;
+        let mut delivered = false;
+        let redraw = self.call_for_redraw(|runtime| {
             if initial_keybinds || requires_attachment {
                 let env = runtime
                     .env
@@ -930,7 +942,8 @@ impl PluginProcess {
                     return Ok(LifecycleResult::default());
                 }
             }
-            let mut result = runtime.update(event)?;
+            let mut result = runtime.update(encoded)?;
+            delivered = true;
             let mut changed = result.render_requested;
             for completion in completions {
                 if let Some(delivered) = deliver_permission(runtime, completion)? {
@@ -940,7 +953,13 @@ impl PluginProcess {
             }
             result.render_requested = changed;
             Ok(result)
-        })
+        })?;
+        if delivered
+            && let (Some(arrows), Event::ModeUpdate(mode)) = (&mut self.ribbon_arrows, event)
+        {
+            *arrows = !mode.capabilities.arrow_fonts;
+        }
+        Ok(redraw)
     }
 
     fn permission_completions(&mut self) -> Result<Vec<crate::permissions::Completion>> {

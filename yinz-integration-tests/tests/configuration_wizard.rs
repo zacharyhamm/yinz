@@ -6,7 +6,7 @@
 //! only the whole app has: the server's guard and its managed file, the bindings each client
 //! really gets, the stored ownership, terminal input as bytes, and launches that fail.
 //!
-//! The pane is an SDK builtin, so it runs only under the real plugin server, with real shells.
+//! These tests run the SDK pane under the real plugin server with real shells.
 
 use std::path::{Path, PathBuf};
 use yinz_cli::args::CliAction;

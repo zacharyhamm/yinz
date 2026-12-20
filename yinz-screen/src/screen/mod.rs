@@ -4452,8 +4452,13 @@ impl Screen {
             {
                 for tab in self.core.tabs.values_mut() {
                     if tab.has_plugin(plugin_id) {
-                        tab.handle_plugin_bytes(plugin_id, client_id, vte_bytes.take().unwrap())
-                            .context("failed to process plugin bytes")?;
+                        tab.handle_plugin_frame(
+                            plugin_id,
+                            client_id,
+                            vte_bytes.take().unwrap(),
+                            plugin_render_asset.ribbon_arrows,
+                        )
+                        .context("failed to process plugin bytes")?;
                         found_plugin = true;
                         break;
                     }

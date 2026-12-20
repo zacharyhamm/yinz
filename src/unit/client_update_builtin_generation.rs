@@ -18,7 +18,7 @@ fn install_scheme(data: &Path, release: &str) {
         format!(r#"(provide generation-value) (define generation-value "import-{release}")"#),
     )
     .unwrap();
-    for tag in ["status-bar", "configuration"] {
+    for tag in ["status-bar", "compact-bar"] {
         fs::write(
             tree.join(format!("{tag}.scm")),
             format!(
@@ -510,9 +510,9 @@ fn exchange(rollback: bool) {
 
     sdk(&a, "generation-a", true, "cleaned");
     attached.wait_for("cleaned:");
-    load_scheme(&a, "generation-a", "configuration", "A");
+    load_scheme(&a, "generation-a", "compact-bar", "A");
     let before: BTreeSet<_> = steel_children(b_inventory.server_pid).into_keys().collect();
-    load_scheme(&b, "generation-b", "configuration", "B");
+    load_scheme(&b, "generation-b", "compact-bar", "B");
     if rollback {
         let (pid, path) = wait_for("fresh replacement Steel worker", || {
             let mut fresh = steel_children(b_inventory.server_pid);

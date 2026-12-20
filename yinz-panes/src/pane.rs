@@ -146,7 +146,15 @@ pub trait PluginPaneControl {
     /// `client_id`'s instance rendered: its own loading indication, if any, is over.
     fn end_client_loading_indication(&mut self, client_id: ClientId);
     fn progress_animation_offset(&mut self);
-    fn handle_plugin_bytes(&mut self, client_id: ClientId, bytes: VteBytes);
+    fn handle_plugin_bytes(&mut self, client_id: ClientId, bytes: VteBytes) {
+        self.handle_plugin_frame(client_id, bytes, None);
+    }
+    fn handle_plugin_frame(
+        &mut self,
+        client_id: ClientId,
+        bytes: VteBytes,
+        ribbon_arrows: Option<bool>,
+    );
     fn show_cursor(&mut self, client_id: ClientId, cursor_position: Option<(usize, usize)>);
     fn set_should_be_suppressed(&mut self, should_be_suppressed: bool);
     fn query_should_be_suppressed(&self) -> bool;

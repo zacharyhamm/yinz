@@ -249,3 +249,40 @@ fn plugin_frames_keep_the_calculated_fade_color() {
                 == Some(color.map(Into::into).unwrap_or(AnsiCode::Reset))));
     }
 }
+
+#[test]
+fn tab_bar_ribbon_arrows_apply_only_to_the_selected_frame() {
+    let mut pane = test_plugin_pane(1, 10, Offset::default());
+    let a = ClientId::new(1);
+    let b = ClientId::new(2);
+    let frame = || b"|\x1bPyribbon;x66,65,83,69\x1b\\|".to_vec();
+    let expected = |arrows| if arrows { "| BASE |" } else { "| BASE |" };
+    for default in [true, false] {
+        pane.update_arrow_fonts(default);
+        pane.handle_plugin_frame(a, frame(), Some(!default));
+        pane.handle_plugin_frame(b, frame(), Some(default));
+        assert_eq!(
+            pane.dump_screen(false, Some(a)).trim_end(),
+            expected(!default)
+        );
+        assert_eq!(
+            pane.dump_screen(false, Some(b)).trim_end(),
+            expected(default)
+        );
+        pane.handle_plugin_bytes(a, frame());
+        assert_eq!(
+            pane.dump_screen(false, Some(a)).trim_end(),
+            expected(default)
+        );
+        pane.remove_client(b);
+        pane.handle_plugin_frame(b, frame(), Some(!default));
+        assert_eq!(
+            pane.dump_screen(false, Some(b)).trim_end(),
+            expected(!default)
+        );
+        assert_eq!(
+            pane.dump_screen(false, Some(a)).trim_end(),
+            expected(default)
+        );
+    }
+}

@@ -268,7 +268,12 @@ impl PluginPaneControl for PluginPane {
         Ok(())
     }
 
-    fn handle_plugin_bytes(&mut self, client_id: ClientId, bytes: VteBytes) {
+    fn handle_plugin_frame(
+        &mut self,
+        client_id: ClientId,
+        bytes: VteBytes,
+        ribbon_arrows: Option<bool>,
+    ) {
         self.set_client_should_render(client_id, true);
 
         let vte_bytes = bytes;
@@ -293,6 +298,9 @@ impl PluginPaneControl for PluginPane {
         // pause/forward machinery from that method applies here: a plugin pane has no pty, so
         // there is nothing to forward a query to and nothing to replay afterwards.
         let mut forwarded: Cow<'_, [u8]> = Cow::Borrowed(&[]);
+        if let Some(arrows) = ribbon_arrows {
+            grid.update_arrow_fonts(arrows);
+        }
         for piece in interceptor.split(&vte_bytes) {
             match piece {
                 Piece::Run(run) if forwarded.is_empty() => forwarded = Cow::Borrowed(run),
@@ -326,6 +334,10 @@ impl PluginPaneControl for PluginPane {
         }
         if !forwarded.is_empty() {
             vte_parser.advance(grid, &forwarded);
+        }
+
+        if ribbon_arrows.is_some() {
+            grid.update_arrow_fonts(self.arrow_fonts);
         }
 
         // Plugin frames have no clipboard-write consumer. Unlike terminal output, these

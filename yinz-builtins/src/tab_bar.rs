@@ -14,14 +14,14 @@ use yinz_plugin_sdk::{
         tab_bar::TabGroupInfo,
         units::FractionalSeconds,
     },
-    ui::{serialize_text, text::width, Text},
+    ui::{serialize_ribbon, serialize_text, text::width, Text},
     Capabilities, Event, Host, Plugin, PluginCommand,
 };
 
 use crate::{
     bar_hints::{action_keys, mode_bindings},
     bar_tips::paint_ansi,
-    common_ui::{color_sgr_params, ColorTarget},
+    common_ui::fill_line,
     compact_bar::{client_slots, dimmed, edge, marker_label},
     status_render::{component_keys, grid_width, Line},
 };
@@ -297,10 +297,17 @@ impl Plugin for TabBar {
 
     fn render(&mut self, rows: usize, columns: usize, _: &mut Host<'_>) -> String {
         let group_row = self.group_row_visible(rows);
-        if !group_row && matches!(self.hovered, Some(Target::Group(_) | Target::NewGroup)) {
+        let mut frame = self.frame(group_row, columns);
+        if let Some(target) = self.hovered
+            && (self.mode.capabilities.arrow_fonts
+                || !frame
+                    .regions
+                    .iter()
+                    .any(|region| region.target == target && self.regions.contains(region)))
+        {
             self.hovered = None;
+            frame = self.frame(group_row, columns);
         }
-        let frame = self.frame(group_row, columns);
         self.regions = frame.regions;
         frame.output
     }
@@ -311,7 +318,7 @@ impl TabBar {
     #[doc(hidden)]
     pub fn with_name_cap(name_cap: usize) -> Self {
         Self {
-            name_cap,
+            name_cap: name_cap.max(MIN_NAME_BUDGET),
             hostname: String::new(),
             hide_swap_layout: false,
             mode: ModeInfo::default(),
@@ -672,7 +679,6 @@ impl TabBar {
             self.label(" + ", colors.base, background),
             background,
             false,
-            "",
         );
         let free = cols.saturating_sub(row.room() + status_width);
         if spare.is_some() && free >= button.room() {
@@ -838,7 +844,6 @@ impl TabBar {
             self.label(&format!(" {name} "), palette.base, background),
             background,
             false,
-            "",
         )
     }
 
@@ -893,13 +898,13 @@ impl TabBar {
             }
             body.add(label("]"));
         }
-        self.tile(body, background, below_groups && index == 0, "")
+        self.tile(body, background, below_groups && index == 0)
     }
 
     fn marker(&self, hidden: usize, left: bool) -> Line {
         let colors = &self.mode.style.colors.ribbon_unselected;
         let label = self.label(&marker_label(hidden, left), colors.base, colors.background);
-        self.tile(label, colors.background, false, "")
+        self.tile(label, colors.background, false)
     }
 
     fn label(&self, text: &str, foreground: PaletteColor, background: PaletteColor) -> Line {
@@ -908,19 +913,13 @@ impl TabBar {
     }
 
     /// Adds the arrows on both sides. A flat left edge hides the first one.
-    fn tile(
-        &self,
-        body: Line,
-        background: PaletteColor,
-        flat_left: bool,
-        edge_attrs: &str,
-    ) -> Line {
+    fn tile(&self, body: Line, background: PaletteColor, flat_left: bool) -> Line {
         let outer = self.background();
         let arrow = edge(&self.mode);
         let left = if flat_left { background } else { outer };
-        let mut tile = paint(arrow, Some(left), background, edge_attrs);
+        let mut tile = paint(arrow, Some(left), background, "");
         tile.add(body);
-        tile.add(paint(arrow, Some(background), outer, edge_attrs));
+        tile.add(paint(arrow, Some(background), outer, ""));
         tile
     }
 
@@ -966,15 +965,18 @@ impl TabBar {
             } else {
                 component_keys(&keys, 0, dim)
             };
-            let colors = &self.mode.style.colors;
-            let palette = if dim || tab.is_swap_layout_dirty {
-                &colors.ribbon_unselected
-            } else {
-                &colors.ribbon_selected
-            };
-            let body = self.label(&format!(" {name} "), palette.base, palette.background);
-            line.ansi.push_str("\x1b[0m"); // Clear any styling left by the shortcut component.
-            line.add(self.tile(body, palette.background, false, "1"));
+            let mut text = Text::new(&name);
+            if dim {
+                text = text.disabled();
+            } else if !tab.is_swap_layout_dirty {
+                text = text.selected();
+            }
+            let padding = 2 + 2 * self.edge_width();
+            line.add(Line::encoded(
+                serialize_ribbon(&text),
+                width(&name) + padding,
+                grid_width(&name) + padding,
+            ));
             return Some(line);
         }
         let (position, length) = self.scroll?;
@@ -995,9 +997,7 @@ impl TabBar {
 
     /// Clears the rest of the row in the bar's color.
     fn fill(&self) -> Line {
-        let codes = color_sgr_params(self.background(), ColorTarget::Background);
-        let codes: Vec<_> = codes.iter().map(u8::to_string).collect();
-        Line::encoded(format!("\x1b[{}m\x1b[0K", codes.join(";")), 0, 0)
+        Line::encoded(fill_line(self.background()), 0, 0)
     }
 }
 

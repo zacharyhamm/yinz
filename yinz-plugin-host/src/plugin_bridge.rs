@@ -3412,7 +3412,12 @@ pub fn render_plugin_for_clients(
         let Some(rendered_bytes) = rendered.with_context(err_context)? else {
             continue;
         };
-        plugin_render_assets.push(PluginRenderAsset::new(plugin_id, client_id, rendered_bytes));
+        plugin_render_assets.push(PluginRenderAsset {
+            plugin_id,
+            client_id,
+            bytes: rendered_bytes,
+            ribbon_arrows: running_plugin.ribbon_arrows(),
+        });
     }
     Ok(plugin_render_assets)
 }

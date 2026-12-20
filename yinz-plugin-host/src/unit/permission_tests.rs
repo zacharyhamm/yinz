@@ -614,7 +614,7 @@ fn plugins_cannot_change_the_session_config_layout_or_data_folders() {
             FsPathResolution::FollowSymlink,
         ),
         (
-            "/host/data/plugins/builtins/tab-bar.scm",
+            "/host/data/plugins/builtins/status-bar.scm",
             FsPathResolution::FollowSymlink,
         ),
         ("/host/data", FsPathResolution::PreserveEntry),

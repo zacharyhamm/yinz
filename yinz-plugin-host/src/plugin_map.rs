@@ -1637,6 +1637,10 @@ impl RunningPlugin {
         self.runtime.render(rows, columns)
     }
 
+    pub(crate) fn ribbon_arrows(&self) -> Option<bool> {
+        self.runtime.ribbon_arrows
+    }
+
     pub fn render_optional(&mut self, rows: usize, columns: usize) -> Result<Option<Vec<u8>>> {
         self.runtime.render_optional(rows, columns)
     }

@@ -542,6 +542,8 @@ pub struct PluginRenderAsset {
     pub client_id: ClientId,
     pub plugin_id: PluginId,
     pub bytes: Vec<u8>,
+    /// Arrow support used to measure this frame's ribbons. None uses the pane default.
+    pub ribbon_arrows: Option<bool>,
 }
 
 impl Default for PluginRenderAsset {
@@ -550,6 +552,7 @@ impl Default for PluginRenderAsset {
             client_id: ClientId::NONE,
             plugin_id: PluginId::new(0),
             bytes: Vec::new(),
+            ribbon_arrows: None,
         }
     }
 }
@@ -560,6 +563,7 @@ impl PluginRenderAsset {
             client_id,
             plugin_id,
             bytes,
+            ribbon_arrows: None,
         }
     }
 }

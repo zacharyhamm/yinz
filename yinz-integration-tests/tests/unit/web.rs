@@ -2534,7 +2534,7 @@ fn web_builtin_answers_a_launch_after_the_only_client_detaches() {
 }
 
 /// The in-process server's fake PTYs record the target of a launch without contacting its host.
-/// A custom app serves the routes there, because the builtin needs the server executable.
+/// A custom app serves the routes used to exercise remote launches.
 #[test]
 fn web_custom_app_dupes_a_remote_agent_on_its_host() {
     use serde_json::json;

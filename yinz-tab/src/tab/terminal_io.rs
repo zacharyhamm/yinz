@@ -77,6 +77,16 @@ impl Tab {
         client_id: ClientId,
         bytes: VteBytes,
     ) -> Result<()> {
+        self.handle_plugin_frame(pid, client_id, bytes, None)
+    }
+
+    pub fn handle_plugin_frame(
+        &mut self,
+        pid: PluginId,
+        client_id: ClientId,
+        bytes: VteBytes,
+        ribbon_arrows: Option<bool>,
+    ) -> Result<()> {
         if let Some(control) = self
             .get_pane_with_id_mut(PaneId::Plugin(pid))
             .and_then(|pane| pane.plugin_control_mut())
@@ -85,7 +95,7 @@ impl Tab {
             loading.ended = true;
             control.update_loading_indication(loading);
             control.end_client_loading_indication(client_id);
-            control.handle_plugin_bytes(client_id, bytes);
+            control.handle_plugin_frame(client_id, bytes, ribbon_arrows);
         }
         Ok(())
     }

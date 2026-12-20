@@ -210,3 +210,99 @@ fn a_notification_click_names_the_raiser_only_when_that_is_what_reaches_it() {
         crate::client_for_notification_click(false, clicker, clicker),
     );
 }
+
+#[test]
+fn tab_bar_ribbon_assets_follow_the_rendering_generation() {
+    use crate::plugin_process::{PluginProcess, Recipe, RunnerSpec};
+    use yinz_types::data::{ModeInfo, TabInfo};
+
+    let _owner = crate::reply_verifier::direct();
+    let root = tempfile::tempdir().unwrap();
+    let a = ClientId::new(1);
+    let b = ClientId::new(2);
+    let watched = ClientId::new(3);
+    let start = |tag: &'static str, client, shared| {
+        let mut env = crate::test_env::test_env();
+        env.client_id = client;
+        env.owner_client_id = client;
+        env.senders.session.register_attachment(client);
+        env.plugin_own_data_dir = root.path().canonicalize().unwrap();
+        env.worker_image = Some(
+            crate::plugin_authoring::worker::pin_server_executable()
+                .unwrap()
+                .into_test_companion(),
+        );
+        env.plugin_config = plugin_config(if shared { &[("shared", "true")] } else { &[] });
+        env.plugin_config.location = RunPluginLocation::Yinz(yinz_types::data::PluginTag::new(tag));
+        let spec = RunnerSpec {
+            path: tag.into(),
+            label: tag.into(),
+            required: &[],
+            recipe: Recipe::BuiltinSdk {
+                tag,
+                server_environment: std::env::vars_os,
+            },
+        };
+        let mut running = RunningPlugin::new(
+            PluginProcess::start(spec, env, Arc::default()).unwrap(),
+            1,
+            100,
+        );
+        running.load(&PluginUserConfiguration::default()).unwrap();
+        running
+    };
+    let mode = |arrows| {
+        let mut mode = ModeInfo::default();
+        mode.update_arrow_fonts(arrows);
+        Event::ModeUpdate(mode)
+    };
+    let tabs = Event::TabUpdate(vec![TabInfo {
+        active: true,
+        name: "A".into(),
+        active_swap_layout_name: Some("base".into()),
+        ..Default::default()
+    }]);
+    let draw = |plugin: &mut RunningPlugin, clients: &[ClientId]| {
+        render_plugin_for_clients(plugin.env().plugin_id, plugin, clients).unwrap()
+    };
+    let default = Some(!ModeInfo::default().capabilities.arrow_fonts);
+    let mut first = start("tab-bar", a, false);
+    assert_eq!(draw(&mut first, &[])[0].ribbon_arrows, default);
+    // With no tabs yet, a delivered update changes the layout without requesting a redraw.
+    assert!(!first.update(&mode(false)).unwrap());
+    first.update(&tabs).unwrap();
+    let sent = draw(&mut first, &[]);
+    assert_eq!(sent[0].ribbon_arrows, Some(false));
+    assert!(String::from_utf8_lossy(&sent[0].bytes).contains("Pyribbon;"));
+    let mut second = start("tab-bar", b, false);
+    second.update(&tabs).unwrap();
+    second.update(&mode(false)).unwrap();
+    second.update(&mode(true)).unwrap();
+    assert_eq!(draw(&mut second, &[])[0].ribbon_arrows, Some(true));
+    first.resize.request(1, 80);
+    assert_eq!(draw(&mut first, &[])[0].ribbon_arrows, Some(false));
+    drop(first);
+    let mut shared = start("tab-bar", a, true);
+    assert_eq!(draw(&mut shared, &[])[0].ribbon_arrows, default);
+    let session = shared.env().senders.session.clone();
+    session.register_attachment(b);
+    session.set_watched_source(Some(watched));
+    shared.update(&tabs).unwrap();
+    shared.update(&mode(true)).unwrap();
+    shared.env_mut().client_id = b;
+    shared.update(&mode(false)).unwrap();
+    shared.env_mut().client_id = watched;
+    assert!(!shared.update(&mode(true)).unwrap());
+    let assets = draw(&mut shared, &[a, b]);
+    assert_eq!(
+        assets.iter().map(|f| f.client_id).collect::<Vec<_>>(),
+        [a, b, watched]
+    );
+    for frame in assets {
+        assert_eq!(frame.ribbon_arrows, Some(false));
+        assert!(!String::from_utf8_lossy(&frame.bytes).contains(''));
+    }
+    let mut other = start("quit-confirmation", a, false);
+    other.update(&mode(false)).unwrap();
+    assert_eq!(draw(&mut other, &[])[0].ribbon_arrows, None);
+}

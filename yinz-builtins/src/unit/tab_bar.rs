@@ -128,7 +128,8 @@ impl Bar {
         if frame.is_empty() {
             return vec![];
         }
-        frame.split("\r\n").map(cells).collect()
+        let arrow = edge(&self.0.plugin().mode);
+        frame.split("\r\n").map(|row| cells(row, arrow)).collect()
     }
 
     fn render(&mut self, rows: usize, columns: usize) -> Vec<String> {
@@ -157,7 +158,7 @@ impl Bar {
 }
 
 /// Places characters the way the terminal does: one at a time, each at its own width.
-fn cells(row: &str) -> Vec<Cell> {
+fn cells(row: &str, arrow: &str) -> Vec<Cell> {
     let mut cells = vec![];
     let mut rest = row;
     let mut style = String::new();
@@ -182,7 +183,12 @@ fn cells(row: &str) -> Vec<Cell> {
                 let bytes = bytes.trim_start_matches(['x', 'z', 'd', '|']).split(',');
                 let bytes = bytes.filter(|byte| !byte.is_empty());
                 let text = bytes.map(|byte| byte.parse().unwrap()).collect();
-                place(&String::from_utf8(text).unwrap(), marks);
+                let text = String::from_utf8(text).unwrap();
+                if component.starts_with("ribbon;") {
+                    place(&format!("{arrow} {text} {arrow}"), marks);
+                } else {
+                    place(&text, marks);
+                }
             }
             rest = after;
         } else {
@@ -1454,4 +1460,148 @@ fn cutout_moves_breadcrumb_markers_and_controls_with_their_targets() {
     tabs[5].active_swap_layout_name = Some("vertical".into());
     bar.tabs(&tabs);
     assert!(bar.render(2, 180)[0].contains("VERTICAL"));
+}
+
+// Complete SDK frames captured at 5fb379467, before cutout layout and host newline conversion.
+#[test]
+fn plain_swap_frame_bytes() {
+    let fill = "\x1b[48;5;238m\x1b[0K";
+    let edge = "\x1b[38;5;238;48;5;238m\x1b[0m";
+    let host = "\x1b[1;38;5;245;48;5;238m host \x1b[0m";
+    let pad = "\x1b[38;5;238;48;5;238m";
+    let plus = format!("{edge}\x1b[1;38;5;16;48;5;238m + \x1b[0m{edge}");
+    let faded = |c| format!("{edge}\x1b[3;38;5;16;48;5;238m {c} \x1b[0m{edge}");
+    let selected = format!(
+        "{host}\x1b[38;5;238;48;5;154m\x1b[0m\x1b[1;38;5;16;48;5;154m A \x1b[0m\
+         \x1b[38;5;154;48;5;238m\x1b[0m{fill}{plus}{pad}{:75}\x1b[0m\
+         \x1bPyribbon;x66,65,83,69\x1b\\{fill}",
+        ""
+    );
+    let dirty = format!(
+        "{host}\x1b[1;38;5;16;48;5;154m A \x1b[0m{fill}\x1b[1;38;5;16;48;5;255m + \x1b[0m\
+         {pad}{:71}\x1b[0m\x1bPytext;z0,1,2,3,6,7$32,65,108,116,32,60,91,93,62,32\x1b\\\
+         \x1bPyribbon;66,65,83,69\x1b\\{fill}",
+        ""
+    );
+    let dimmed = format!(
+        "\x1b[2;48;5;238m host \x1b[0m{}{}{fill}{}{pad}{:60}\x1b[0m\
+         \x1bPytext;zd32,65,108,116,32,60,91,93,62,32\x1b\\\x1bPyribbon;d66,65,83,69\x1b\\\
+         {fill}\r\n{}{fill}{}{fill}",
+        faded('G'),
+        faded('H'),
+        faded('+'),
+        "",
+        faded('A'),
+        faded('+')
+    );
+    for (rows, no_arrows, dirty, dim, keys, expected) in [
+        (1, false, false, false, false, selected),
+        (1, true, true, false, true, dirty),
+        (2, false, false, true, true, dimmed),
+    ] {
+        let mut bar = Bar::new();
+        let mut active = grouped(tab(0, "A", true), 0, "G");
+        active.active_swap_layout_name = Some("base".into());
+        active.is_swap_layout_dirty = dirty;
+        bar.tabs(&[active, grouped(tab(1, "B", false), 1, "H")]);
+        let mut m = mode(no_arrows);
+        m.session_dimmed = Some(dim);
+        if keys {
+            m.keybinds = swap_keybinds();
+        }
+        bar.mode(&m);
+        assert_eq!(bar.raw(rows, 100), expected);
+        m.top_cutout = Some(CutoutColumns {
+            start: 99,
+            end: 110,
+        });
+        bar.mode(&m);
+        assert_eq!(bar.raw(rows, 100), expected);
+        m.top_cutout = Some(CutoutColumns { start: 30, end: 50 });
+        bar.mode(&m);
+        assert!(bar.raw(rows, 100).contains("\x1bPyribbon;"));
+        m.top_cutout = None;
+        bar.mode(&m);
+        assert_eq!(bar.raw(rows, 100), expected);
+    }
+}
+
+#[test]
+fn tab_bar_replay_cap_keeps_an_ordered_name_budget() {
+    for cap in [0, 7, 8] {
+        let mut bar = TabBar::with_name_cap(cap);
+        bar.tabs_changed(vec![tab(0, "123456789", true)]);
+        assert!(bar.frame(false, 100).output.contains("1234567…"));
+    }
+}
+
+#[test]
+fn cutout_plus_hover_tracks_final_regions_after_expiry_and_resize() {
+    for (rows, target, command) in [
+        (1, Target::NewTab, NEW_TAB),
+        (2, Target::NewGroup, run(Action::NewTabGroup)),
+    ] {
+        let mut bar = Bar::new();
+        let mut m = mode(false);
+        m.top_cutout = Some(CutoutColumns { start: 30, end: 50 });
+        bar.mode(&m);
+        bar.tabs(&[
+            grouped(tab(0, "A", true), 0, "G"),
+            grouped(tab(1, "B", false), 1, "H"),
+        ]);
+        bar.hint(10, "0123456789");
+        let plain = bar.cells(rows, 100)[0][86].clone();
+        assert_eq!(bar.at(target), (0, 84..89));
+        assert!(bar.hover((0, 86)));
+        let highlighted = bar.cells(rows, 100)[0][86].clone();
+        assert_ne!(plain, highlighted);
+        assert_eq!(bar.cells(rows, 100)[0][86], highlighted);
+        assert!(bar.timer());
+        assert_eq!(bar.cells(rows, 100)[0][96], plain);
+        assert_eq!(bar.at(target), (0, 94..99));
+        bar.click_does_nothing((0, 86));
+        bar.click((0, 96), command);
+        assert!(bar.hover((0, 96)));
+        assert_eq!(bar.cells(rows, 100)[0][96], highlighted);
+        assert_eq!(bar.cells(rows, 90)[0][86], plain);
+        assert!(bar.hover((0, 86)));
+        bar.raw(rows, 3);
+        assert!(!bar.drawn(target));
+        assert_eq!(bar.0.plugin().hovered, None);
+    }
+}
+
+#[test]
+fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() {
+    let mut bar = Bar::new();
+    let mut m = mode(false);
+    m.top_cutout = Some(CutoutColumns { start: 30, end: 50 });
+    bar.mode(&m);
+    let mut tabs = [tab(0, "A", true), tab(1, "B", false), tab(2, "C", false)];
+    bar.tabs(&tabs);
+    let plain = bar.cells(1, 100)[0][18].clone();
+    assert!(bar.hover((0, 18)));
+    assert_ne!(bar.cells(1, 100)[0][18], plain);
+    tabs[0].name = "Alpha".into();
+    bar.tabs(&tabs);
+    assert_eq!(bar.cells(1, 100)[0][22], plain);
+    bar.click((0, 18), switch(2));
+
+    bar.tabs(&[
+        grouped(tab(0, "A", true), 0, "G"),
+        grouped(tab(1, "B", false), 1, "H"),
+    ]);
+    let plain = bar.cells(2, 100)[0][13].clone();
+    assert!(bar.hover((0, 13)));
+    assert_ne!(bar.cells(2, 100)[0][13], plain);
+    m.top_cutout = Some(CutoutColumns { start: 12, end: 30 });
+    bar.mode(&m);
+    assert_eq!(bar.cells(2, 100)[0][32], plain);
+    bar.click_does_nothing((0, 13));
+    bar.click((0, 32), run(Action::SwitchTabGroup { id: 1 }));
+    bar.hover((0, 32));
+    m.capabilities.arrow_fonts = true;
+    bar.mode(&m);
+    bar.raw(2, 100);
+    assert_eq!(bar.0.plugin().hovered, None);
 }

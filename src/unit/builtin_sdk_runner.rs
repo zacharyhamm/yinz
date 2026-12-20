@@ -82,7 +82,7 @@ fn builtin_sdk_runner_default_cli() -> Result<()> {
         OsStr::new("unknown"),
         OsStr::new("./test-fixture"),
         OsStr::new("test-fixture-conditional"),
-        OsStr::new("tab-bar"),
+        OsStr::new("status-bar"),
         OsStr::new("repl"),
         OsStr::new(FIXTURE),
         invalid_utf8,
