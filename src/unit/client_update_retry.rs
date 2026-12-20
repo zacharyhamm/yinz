@@ -272,7 +272,7 @@ fn coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery(
     receipt(&fixture.data, &fixture.binary, &operation, &release);
     let candidate = client_install.root.path().join("candidate");
     fs::create_dir(&candidate).unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &candidate).unwrap();
+    yinz_runtime::builtin_generation::install(&candidate).unwrap();
     // A client-only fixture executable serves every installation helper request
     // through the production binary, but its actual resumed process cannot start.
     // This models a failure after exec that no old process can acknowledge away.

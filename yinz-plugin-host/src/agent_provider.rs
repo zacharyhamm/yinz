@@ -22,19 +22,15 @@ fn manifest_provider(path: &Path) -> Result<AgentProvider> {
 }
 
 /// Inspect manifest JSON, or Scheme in a supervised worker.
-pub fn inspect_agent_provider(location: &str, data_dir: &Path) -> Result<AgentProvider> {
-    let _source_generation = if let Some(tag) = location.strip_prefix("yinz:") {
-        let path = yinz_steel_builtins::builtin_path(data_dir, tag)?;
-        yinz_steel_builtins::source_read_guard(&path)?
-    } else {
-        yinz_steel_builtins::source_read_guard(Path::new(location))?
-    };
-    let (path, source) = if let Some(tag) = location.strip_prefix("yinz:") {
-        let path = yinz_steel_builtins::builtin_path(data_dir, tag)?;
-        let source =
-            crate::steel::preparation::read_entry(&crate::steel::source_root(&path, None)?)?;
-        (path, source)
-    } else {
+pub fn inspect_agent_provider(location: &str, _data_dir: &Path) -> Result<AgentProvider> {
+    if let Some(tag) = location.strip_prefix("yinz:") {
+        yinz_runtime::builtins::lookup(tag)
+            .with_context(|| format!("unknown builtin plugin '{tag}'"))?;
+        bail!("builtin plugin '{tag}' has no Scheme source");
+    }
+    let _source_generation =
+        yinz_runtime::builtin_generation::source_read_guard(Path::new(location))?;
+    let (path, source) = {
         use yinz_types::input::plugins::{plugin_entry, PluginEntry, MANIFEST_NAME};
         let path = Path::new(location);
         // Preserve the literal manifest leaf for the no-follow open, even

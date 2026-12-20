@@ -56,7 +56,7 @@ def package(target, cross=False):
         stage = root / "stage"
         stage.mkdir()
         shutil.copy2(binary, stage / "yinz")
-        shutil.copytree("yinz-steel-builtins/assets/plugins", stage / "plugins/builtins")
+        shutil.copytree("yinz-builtins/assets/plugins/web/static", stage / "plugins/builtins/web/static")
         shutil.copy2("scripts/release/install.sh", stage / "install.sh")
         shutil.copy2("LICENSE", stage / "LICENSE")
         shutil.copy2("README.md", stage / "README.md")

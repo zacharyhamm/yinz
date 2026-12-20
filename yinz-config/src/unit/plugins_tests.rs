@@ -354,7 +354,7 @@ fn a_script_plugin_resolves_with_no_user_plugin_dir_at_all() {
 #[test]
 fn builtin_resolution_config() {
     use crate::config::Config;
-    use yinz_runtime::builtins::{lookup, Destination};
+    use yinz_runtime::builtins::lookup;
     use yinz_runtime::plugin_location::run_plugin_or_alias_from_url;
 
     let dir = tempdir().unwrap();
@@ -433,7 +433,7 @@ fn builtin_resolution_config() {
         match lookup(tag) {
             Some(entry) => {
                 let plugin = select(alias).unwrap();
-                assert_eq!(entry.destination, Destination::Sdk);
+                assert_eq!(entry.tag, tag);
                 assert_eq!(
                     plugin.location,
                     RunPluginLocation::Yinz(PluginTag::new(tag))

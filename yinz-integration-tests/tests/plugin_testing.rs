@@ -3,7 +3,7 @@ use yinz_types::authoring::{PluginTestKind, PluginTestOptions};
 
 fn installed_builtins() -> tempfile::TempDir {
     let data = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     data
 }
 
@@ -21,7 +21,7 @@ fn stale_install(tag: &str) -> tempfile::TempDir {
         assert!(!file.try_exists().unwrap());
         std::fs::write(file, "(invalid").unwrap();
     }
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     for file in files {
         assert_eq!(std::fs::read_to_string(file).unwrap(), "(invalid");
     }
@@ -474,11 +474,7 @@ fn installed_cli_rejects_builtin_despite_a_manifest_alias() {
 
 fn assert_installed_cli_reports_no_builtin_tests(with_manifest_alias: bool) {
     let root = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(
-        &yinz_steel_builtins::asset_dir(),
-        &root.path().join("data/yinz"),
-    )
-    .unwrap();
+    yinz_runtime::builtin_generation::install(&root.path().join("data/yinz")).unwrap();
     let binary = root.path().join("yinz");
     std::fs::copy(yinz_server::plugin_testing::binary().unwrap(), &binary).unwrap();
     let config = root.path().join("config.kdl");
@@ -1321,7 +1317,9 @@ fn installed_external_agent_provider() {
     let data = installed_builtins();
     let report = yinz_server::plugin_testing::run(
         data.path(),
-        &yinz_steel_builtins::fixture_dir().join("external-agent.integration.test.scm"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../yinz-steel/fixtures")
+            .join("external-agent.integration.test.scm"),
         &PluginTestOptions {
             kind: PluginTestKind::Integration,
             ..Default::default()

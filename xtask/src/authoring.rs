@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use xshell::{cmd, Shell};
 
-const PLUGIN_FOLDERS: [&str; 2] = ["yinz-steel-builtins/assets/plugins", "example-plugins"];
+const PLUGIN_FOLDERS: [&str; 1] = ["example-plugins"];
 
 fn is_plugin_source(path: &Path) -> bool {
     matches!(

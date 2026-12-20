@@ -304,7 +304,7 @@ fn steel_deferred_permission_grant_resumes_the_load_hook() {
 fn steel_fixture_roundtrip_uses_real_data_filesystem_worker_and_event_services() {
     let harness = Harness::new(
         "scm",
-        include_str!("../../../../yinz-steel-builtins/fixtures/fixture-plugin-for-tests.scm"),
+        include_str!("../../../../yinz-steel/fixtures/fixture-plugin-for-tests.scm"),
         PermissionStatus::Granted,
     );
     harness.load();

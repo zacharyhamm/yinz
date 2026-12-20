@@ -118,7 +118,7 @@ impl PinnedGeneration {
 pub fn pin_generation(data_dir: &std::path::Path) -> Result<PinnedGeneration> {
     std::fs::create_dir_all(data_dir.join("plugins"))
         .context("create builtin generation parent")?;
-    let startup_generation = yinz_steel_builtins::read_guard(data_dir)
+    let startup_generation = yinz_runtime::builtin_generation::read_guard(data_dir)
         .context("pin installation while this server starts")?;
     yinz_runtime::install_transaction::verify_startup(data_dir, || {
         yinz_runtime::own_binary::server_binary()
@@ -127,7 +127,7 @@ pub fn pin_generation(data_dir: &std::path::Path) -> Result<PinnedGeneration> {
     })?;
     plugin_authoring::worker::verify_server_generation()
         .context("validate matching server and builtin generation")?;
-    let builtin_generation = yinz_steel_builtins::pin_session_generation(data_dir)
+    let builtin_generation = yinz_runtime::builtin_generation::pin_session_generation(data_dir)
         .context("retain this server's builtin generation")?;
     let worker_generation = plugin_authoring::worker::pin_server_executable()
         .context("retain this server's worker executable")?;

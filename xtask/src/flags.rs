@@ -60,7 +60,7 @@ xflags::xflags! {
             optional -c, --clean
         }
 
-        /// Install a runnable `yinz` executable and builtin Scheme files
+        /// Install a runnable `yinz` executable and web assets
         cmd install {
             /// Install builtin files into this Yinz data directory (replaces shipped files).
             optional --data-dir path: PathBuf
@@ -86,13 +86,13 @@ xflags::xflags! {
             repeated args: OsString
         }
 
-        /// Format Rust crates and shipped Scheme plugins
+        /// Format Rust crates and Scheme examples
         cmd format {
             /// Run `cargo fmt` in check mode
             optional --check
         }
 
-        /// Check Rust crates and shipped Scheme plugins, denying warnings
+        /// Check Rust crates and Scheme examples, denying warnings
         cmd lint {
             /// Apply clippy's automatic suggestions instead of only reporting them
             optional --fix
@@ -137,7 +137,7 @@ xflags::xflags! {
             repeated args: OsString
         }
 
-        /// Build the application without installing builtin Scheme files
+        /// Build the application without installing web assets
         cmd build {
             /// Build in release mode without debug symbols
             optional -r, --release

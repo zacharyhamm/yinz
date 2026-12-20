@@ -1029,9 +1029,9 @@ are recorded in the implementation evidence, not here.
 | Public Steel app: routes, hooks, sections and pages | `cargo x test -p yinz-plugin-host -E 'test(scheme_web_agent_app_unit)'` | `yinz-web-agent-app` and the custom fixtures in a plugin worker | Every host command, as above |
 | Builtin loading | `cargo x test -p yinz-plugin-host -E 'test(migrated_builtins_load_through_the_real_host_dispatcher)'` | Host dispatcher publishing the installed `web` tree | No listener |
 | SDK installation and JSON checks | `cargo x test -p yinz-steel -E 'test(/web/)'` | Steel runtime | Host command sink |
-| Static tree | `cargo x test -p yinz-steel-builtins -E 'test(/web_tests::/)'` | Shipped `web/static` files: installation, served-file allowlist and limits, page and manifest references, import graph, vendor provenance and digests, the single HTML sink, CSP-safe templates | — |
+| Static tree | `cargo x test -p yinz --bin yinz -E 'test(/web_tests::/)'` | Shipped `web/static` files: installation, served-file allowlist and limits, page and manifest references, import graph, vendor provenance and digests, the single HTML sink, CSP-safe templates | — |
 | Retained builtin assets | `cargo x test -p yinz-runtime -E 'test(nested_static_assets_survive_exchange_without_unserved_records)'` | Nested `web/static` files across installation exchange | Temporary data directory |
-| Frontend logic | `node --test yinz-steel-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs` | `api.js`, `app-route.js`, `section-host.js`, `timeline.js`, `submission.js`, `push.js` | Injected fetch, storage, clocks, timers and section modules |
+| Frontend logic | `node --test yinz-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs` | `api.js`, `app-route.js`, `section-host.js`, `timeline.js`, `submission.js`, `push.js` | Injected fetch, storage, clocks, timers and section modules |
 | Plugin sections | `cargo x integration-test -E 'test(web_sections_)' -j 16` | Listener, auth, plugin host and the SDK sections peer: sections bootstrap, nested `/static/plugins/` assets, authenticated section route, unchanged CSP | Fake PTY |
 | Production HTTP | `cargo x integration-test -E 'test(web_builtin_production_http)' -j 16` | Listener, password and bearer auth, plugin host, the default builtin from this checkout in its own process, real terminals | Scripted shell |
 | Clean and stale installations | `cargo x integration-test -E 'test(/web_builtin_(clean_install_without_scheme\|ignores_stale_scheme)/)' -j 16` | Default app without Scheme files, and beside a stale `web.scm` | Scripted shell |
@@ -1058,9 +1058,9 @@ The test is ignored by default, so `cargo x ci check` does not run it; select it
 with `--run-ignored only`:
 
 ```sh
-npm ci --prefix yinz-steel-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund
+npm ci --prefix yinz-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund
 env PLAYWRIGHT_BROWSERS_PATH="$PWD/target/web-browser" \
-  node yinz-steel-builtins/src/unit/web/browser/node_modules/playwright/cli.js install firefox
+  node yinz-builtins/src/unit/web/browser/node_modules/playwright/cli.js install firefox
 env PLAYWRIGHT_BROWSERS_PATH="$PWD/target/web-browser" \
   cargo x integration-test --run-ignored only -E 'test(web_builtin_browser_phone_flows)' -j 16
 ```

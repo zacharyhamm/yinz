@@ -844,7 +844,7 @@ fn themes_cannot_carry_name_only_inspection_nodes() {
 const BOTH: [Destination; 2] = [Destination::Session, Destination::Permanent];
 
 /// What the layers hold when every written layer takes the patches as they are. The real
-/// host is covered by the round trips in `yinz-steel-builtins`.
+/// host is covered by the round trips in `src/unit/builtin_packaging`.
 pub(crate) fn written(state: &ConfigurationSnapshot, edit: &Edit) -> ConfigurationSnapshot {
     fn set(nodes: &mut Vec<Node>, parent: &[String], path: &[String], node: Option<&Node>) {
         let (part, tail) = path.split_first().unwrap();

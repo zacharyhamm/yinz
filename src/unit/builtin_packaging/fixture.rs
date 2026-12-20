@@ -1,5 +1,5 @@
 //! The integration fixture lives outside the production embedded source tree.
-use crate::tests::{plugin_with_source, Host};
+use super::tests::{plugin_with_source, Host};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -7,7 +7,7 @@ use std::{
 };
 use yinz_steel::Runtime;
 
-const SOURCE: &str = include_str!("../../fixtures/fixture-plugin-for-tests.scm");
+const SOURCE: &str = include_str!("../../../yinz-steel/fixtures/fixture-plugin-for-tests.scm");
 
 fn fixture() -> (Runtime, Arc<Mutex<Host>>) {
     plugin_with_source(
@@ -36,7 +36,7 @@ fn pipe(runtime: &mut Runtime, source: Value, name: &str, payload: Option<&str>)
 
 #[test]
 fn fixture_is_excluded_from_production_and_requests_filesystem_authority() {
-    assert!(crate::fixture_source("fixture-plugin-for-tests").is_none());
+    assert!(yinz_builtins::lookup("fixture-plugin-for-tests").is_none());
     let (_, host) = fixture();
     let host = host.lock().unwrap();
     assert!(host.commands[0]["RequestPluginPermissions"]

@@ -1361,7 +1361,7 @@ fn steel_forms_and_markdown_render_beside_builtins() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(
         directory.path().join("forms.scm"),
-        include_str!("../../yinz-steel-builtins/fixtures/forms.scm"),
+        include_str!("../../yinz-steel/fixtures/forms.scm"),
     )
     .unwrap();
     fs::write(

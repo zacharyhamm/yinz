@@ -1384,7 +1384,8 @@ fn ordinary_fallback_through_symlinked_plugins_directory_loads_and_attaches() {
 
     let mut test = TestBridge::new();
     let _generation =
-        yinz_steel_builtins::pin_session_generation(&test.bridge.yinz_data_dir).unwrap();
+        yinz_runtime::builtin_generation::pin_session_generation(&test.bridge.yinz_data_dir)
+            .unwrap();
     let dir = tempdir().unwrap();
     let config_dir = dir.path().canonicalize().unwrap();
     let scripts = config_dir.join("local-scripts");
@@ -1489,7 +1490,7 @@ fn retained_alias_keeps_cached_permissions_and_absolute_reload_identity() {
         .unwrap();
     };
     install("old");
-    let _generation = yinz_steel_builtins::pin_session_generation(&cwd).unwrap();
+    let _generation = yinz_runtime::builtin_generation::pin_session_generation(&cwd).unwrap();
     let alias = cwd.join("scripts");
     std::os::unix::fs::symlink(&tree, &alias).unwrap();
     let mut test = TestBridge::new();

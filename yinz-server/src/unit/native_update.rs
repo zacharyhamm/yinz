@@ -518,7 +518,7 @@ fn verify_native_admission(scenario: Scenario) {
     ] {
         yinz_runtime::shared::ensure_secure_dir(path).unwrap();
     }
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), paths.data_dir()).unwrap();
+    yinz_runtime::builtin_generation::install(paths.data_dir()).unwrap();
     let operation = uuid::Uuid::new_v4().to_string();
     let dir = paths.data_dir().join("updates").join(&operation);
     yinz_runtime::shared::ensure_secure_dir(&dir).unwrap();

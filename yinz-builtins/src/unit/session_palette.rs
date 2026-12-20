@@ -2036,8 +2036,4 @@ fn oversized_initial_query_cannot_open_a_page() {
         .navigate(&test.actor, &test.scope, &link)
         .unwrap_err()
         .contains("exceeds 256 KiB"));
-    assert_eq!(
-        crate::lookup("session-palette").unwrap().destination,
-        crate::Destination::Sdk
-    );
 }

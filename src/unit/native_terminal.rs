@@ -44,8 +44,7 @@ impl NativeFixture {
         ] {
             fs::create_dir(dir).unwrap();
         }
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &path.join("data"))
-            .unwrap();
+        yinz_runtime::builtin_generation::install(&path.join("data")).unwrap();
         fs::write(&config, native_config(NATIVE_PADDING)).unwrap();
         fs::write(&layout, r#"layout { pane command="/bin/sh" { args "-c" "stty -echo; printf native-frame-marker; exec /bin/sh"; }; }"#).unwrap();
         Self {

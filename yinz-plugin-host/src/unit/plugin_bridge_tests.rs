@@ -407,7 +407,7 @@ impl TestBridge {
             agent_reports_sealed: Default::default(),
         };
         let data_dir = tempdir().unwrap();
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data_dir.path()).unwrap();
+        yinz_runtime::builtin_generation::install(data_dir.path()).unwrap();
         let data_access = Arc::new(DataAccess::sqlite(data_dir.path()));
         let scope = owner.scope();
         let bridge = PluginBridge::new(

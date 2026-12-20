@@ -8,8 +8,7 @@ discovery, authoring and provider inspection. The source loader resolves Steel t
 Ordinary registry inputs use public v1 and have no Steel image. See [plugin_process](../plugin_process/mod.rs) for
 process lifetime, actor scopes and delivery and [the worker loop](../plugin_process/workers.rs)
 for named jobs. The engine and guest SDK
-live in `yinz-steel/src`; builtin source assets live in
-`yinz-steel-builtins/assets/plugins`.
+live in `yinz-steel/src`. Test-only sources live in `yinz-steel/fixtures`.
 
 `PluginProcess` uses `yinz_steel::runner_client::Client` for the selected
 `RunnerSpec`, including external executables. The client lives in
@@ -76,8 +75,8 @@ callbacks remain on the plugin's pinned executor thread.
 
 A `SourceRoot` resolves explicit relative Scheme imports inside the canonical
 entrypoint directory or pinned repository root. Symlink escapes, special files,
-and unbounded dependency graphs are refused. Builtin imports resolve inside the installed `plugins/builtins/` directory, with
-no fallback to another data directory. Loading, checking, and
+and unbounded dependency graphs are refused. Builtin tags resolve through the SDK registry before Steel preparation.
+Loading, checking, and
 provider inspection must use the same source resolver. Preserve source filenames
 and line numbers through deferred failures.
 

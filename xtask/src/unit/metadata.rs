@@ -72,8 +72,6 @@ fn boundaries_cover_all_dependency_kinds_targets_and_aliases() {
         ("yinz-tile-markdown", "yinz-types"),
         ("yinz-key-codec", "yinz-types"),
         ("yinz-terminal-graphics", "yinz-types"),
-        ("yinz-steel", "yinz-steel-builtins"),
-        ("yinz-plugin-authoring", "yinz-steel-builtins"),
         ("yinz-terminal", "yinz-ipc"),
         ("yinz-bus", "yinz-routing"),
         ("yinz-bus", "yinz-terminal"),
@@ -805,7 +803,6 @@ const SDK_FORBIDDEN_PACKAGES: &[&str] = &[
     "yinz",
     "yinz-server",
     "yinz-server-os",
-    "yinz-steel-builtins",
     "yinz-test-support",
     "yinz-integration-tests",
 ];

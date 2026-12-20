@@ -112,7 +112,7 @@ Starting B separately can leave both installations running.
 ## Steel Scheme
 
 Scheme sources use `.scm`, `.ss`, or `.sld`.
-Yinz ships both Steel plugins and Rust SDK builtins. The `yinz:tab-bar` row, the shared
+Yinz runs external Steel plugins and ships Rust SDK builtins. The `yinz:tab-bar` row, the shared
 `yinz:quit-confirmation` pane, the `yinz:agent-exit` view over an exited agent,
 the `yinz:multiple-select` pane-group overlay, the `yinz:new-agent` launcher, the
 `yinz:strider` file browser, the `yinz:configuration` pane, the background
@@ -159,7 +159,7 @@ PNG input accepts 8 MiB and render output accepts 16 MiB, including printed and 
 Raw filesystem, process, and network APIs are unavailable. Access host resources through permission-checked commands.
 Use `require` and `provide` for modules. Imports must name a relative `.scm`, `.ss`, or `.sld`
 file inside the entrypoint directory. Repository plugins can import from their repository root.
-Symlinks cannot escape that root. Steel builtins import only from the installed `plugins/builtins/` tree in the selected Yinz data directory.
+Symlinks cannot escape that root.
 `only-in` and `prefix-in` select and rename imports.
 
 Named workers have separate state and process messages in order:
@@ -319,13 +319,12 @@ Use `--session NAME` before `plugins` to select a session. These commands work w
 Plain `plugins list` includes Scheme files and `plugin.kdl` in sorted `files`.
 Each item in `manifests` has a path and either its declared runner or a parse diagnostic.
 The `builtins` array lists the executable's registered `location` and `runner_kind`
-(`steel` or `sdk`). Without a configured managed directory, `directory`
+(`sdk`). Without a configured managed directory, `directory`
 is null and both source arrays are empty.
 
 Use `plugins check TAG` to verify an SDK builtin's factory registration and see
 its declared pane. JSON includes a `builtin` object with the same fields as the
 catalog. This check works offline. `--handshake` requires a manifest.
-To check a Steel builtin's source, pass its installed Scheme path with `--file`.
 SDK builtins have no Scheme source for `edit`, `write`, `format`, or unit tests.
 Bare SDK tags report no installed tests. Run the
 [per-plugin Rust checks](PLUGIN_TESTING.md#installed-builtin-coverage) from a source checkout.

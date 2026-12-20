@@ -67,9 +67,6 @@ fn builtin_sdk_runner_default_cli() -> Result<()> {
             && row["location"] != "yinz:repl"
     }));
     for builtin in yinz_builtins::BUILTINS {
-        if builtin.destination != yinz_builtins::Destination::Sdk {
-            continue;
-        }
         // The check fails when this executable has no factory for a registered SDK builtin.
         let check = command(root)
             .args(["plugins", "check", &format!("yinz:{}", builtin.tag)])

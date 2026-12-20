@@ -25,7 +25,7 @@ cat "$dir/signed.shortcut"
     if not signed.startswith(b"AEA1"):
         raise ValueError("The signer did not return an Apple Encrypted Archive")
     root = Path(__file__).resolve().parents[2]
-    out = root / "yinz-steel-builtins/assets/plugins/web/static/talk-to-yinz.shortcut"
+    out = root / "yinz-builtins/assets/plugins/web/static/talk-to-yinz.shortcut"
     with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as f:
         tmp = Path(f.name)
         try:

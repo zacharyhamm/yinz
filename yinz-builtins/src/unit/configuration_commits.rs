@@ -3,7 +3,7 @@
 //!
 //! It compares the layers value by value and shares no code with the comparison that it checks.
 //! The host is a model that stores every node as it is, which allows many drafts.
-//! `configuration_commits.rs` in `yinz-steel-builtins` checks fewer drafts with the real one.
+//! `configuration_commits.rs` in `src/unit/builtin_packaging` checks fewer drafts with the real one.
 
 use super::super::tests::{layers, settled, written};
 use super::*;

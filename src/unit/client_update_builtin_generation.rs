@@ -464,7 +464,7 @@ fn exchange(rollback: bool) {
     let binary = root.storage().unwrap().join("yinz");
     let data = root.path().join("data");
     let a = Fixture::with_installed(root, binary, data);
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &a.data).unwrap();
+    yinz_runtime::builtin_generation::install(&a.data).unwrap();
     let b = peer_fixture(&a);
     let release = a.release();
     fs::create_dir(&release).unwrap();
@@ -475,7 +475,9 @@ fn exchange(rollback: bool) {
     install_scheme(&a.data, "A");
     install_scheme(&release, "B");
     install_web(&a.data, "A");
-    assert!(!a.data.join("plugins/builtins/web.scm").exists());
+    let stale = a.data.join("plugins/builtins/web.scm");
+    assert!(!stale.exists());
+    fs::write(&stale, "invalid stale source").unwrap();
     install_web(&release, "B");
     configure_web(&a);
     configure_web(&b);
@@ -590,6 +592,7 @@ fn exchange(rollback: bool) {
         );
         assert_web(fixture, session, release, Some(generation));
     }
+    assert_eq!(fs::read(&stale).unwrap(), b"invalid stale source");
     assert_eq!(fs::read(&custom).unwrap(), b"; custom");
     assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
     drop(attached_b);

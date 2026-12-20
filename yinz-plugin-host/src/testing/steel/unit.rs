@@ -611,7 +611,7 @@ fn test_resolution_does_not_anchor_to_a_colliding_fixture_filename() {
 #[test]
 fn builtin_without_installed_tests_is_not_a_broken_installation() {
     let data = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     for dir in [data.path().join("plugins/builtins"), data.path().to_owned()] {
         std::fs::write(dir.join("file-finder.integration.test.scm"), "(invalid").unwrap();
         std::fs::write(dir.join("file-finder.scm"), "(invalid").unwrap();
@@ -652,10 +652,12 @@ fn builtin_without_installed_tests_is_not_a_broken_installation() {
 #[test]
 fn scheme_web_agent_app_unit() {
     let data = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     let report = super::super::run(
         data.path(),
-        &yinz_steel_builtins::fixture_dir().join("web-app.test.scm"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../yinz-steel/fixtures")
+            .join("web-app.test.scm"),
         &PluginTestOptions {
             kind: PluginTestKind::Unit,
             timeout_ms: 30000,

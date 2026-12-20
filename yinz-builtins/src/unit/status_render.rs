@@ -85,11 +85,6 @@ fn snapshot_is_bounded_and_recomputes_hit_regions() {
     assert_eq!(prefix(text, 5), "a\u{301}👩‍💻");
     assert_eq!(prefix(text, 6), "a\u{301}👩‍💻");
     assert_eq!(prefix(text, 7), text);
-
-    assert_eq!(
-        crate::lookup("status-bar").unwrap().destination,
-        crate::Destination::Sdk
-    );
 }
 
 #[test]

@@ -19,9 +19,12 @@ export function useNativeCharacterWidths(term) {
   term.unicode.register({
     version,
     wcwidth,
-    charProperties(codepoint) {
-      // xterm packs width into bits 1–2. The native grid never joins codepoints.
-      return wcwidth(codepoint) << 1;
+    charProperties(codepoint, preceding) {
+      const width = wcwidth(codepoint);
+      if (width || (codepoint < 0x300 && codepoint !== 0xad)) return width << 1;
+      // Bit 0 joins without advancing. Preserve width bits 1–2, or leave the
+      // existing cell width intact when cursor movement cleared the join state.
+      return term.buffer.active.cursorX ? (preceding & 6) | 1 : 0;
     },
   });
   term.unicode.activeVersion = version;

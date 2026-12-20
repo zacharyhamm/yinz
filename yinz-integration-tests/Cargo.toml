@@ -13,7 +13,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-yinz-steel-builtins = { workspace = true }
 yinz-cli = { workspace = true }
 yinz-config = { workspace = true }
 yinz-ipc = { workspace = true }

@@ -26,7 +26,6 @@ sha2 = { workspace = true }
 semver = "1"
 flate2 = "1.1.9"
 tar = "0.4"
-yinz-steel-builtins = { workspace = true }
 yinz-builtins = { workspace = true, features = ["web-render"] }
 yinz-plugin-sdk = { path = "yinz-plugin-sdk" }
 signal-hook = { workspace = true }
@@ -90,6 +89,7 @@ name = "agent_report"
 path = "src/tests/agent_report.rs"
 
 [dev-dependencies]
+yinz-plugin-sdk = { path = "yinz-plugin-sdk", default-features = false, features = ["test-support"] }
 kdl = { workspace = true }
 yinz-native-terminal = { path = "yinz-native-terminal", features = ["attachment-test-support"] }
 # The native coordinator tests drive participant helpers through the production client.
@@ -148,7 +148,6 @@ members = [
     "yinz-config",
     "yinz-project-config",
     "yinz-steel",
-    "yinz-steel-builtins",
     "yinz-ipc",
     "yinz-session",
     "yinz-cli",
@@ -216,7 +215,6 @@ yinz-builtins = { path = "yinz-builtins", version = "0.1.2-alpha.44" }
 yinz-config = { path = "yinz-config", version = "0.1.2-alpha.44" }
 yinz-project-config = { path = "yinz-project-config", version = "0.1.2-alpha.44" }
 yinz-steel = { path = "yinz-steel", version = "0.1.2-alpha.44" }
-yinz-steel-builtins = { path = "yinz-steel-builtins", version = "0.1.2-alpha.44" }
 yinz-storage = { path = "yinz-storage", version = "0.1.2-alpha.44" }
 yinz-types = { path = "yinz-types", version = "0.1.2-alpha.44" }
 yinz-core = { path = "yinz-core", version = "0.1.2-alpha.44" }

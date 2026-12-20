@@ -65,7 +65,7 @@ fn restart(fault: Option<rv::Fault>) {
     use yinz_types::input::layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias};
     let owner = rv::Owner::new();
     let data = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     let source = data.path().join("fixture.scm");
     std::fs::write(
         &source,

@@ -144,20 +144,14 @@ thread_local! {
 pub(crate) fn script_source<'a>(
     plugin_config: &'a PluginConfig,
     directories: impl IntoIterator<Item = &'a Path>,
-    data_dir: &Path,
+    _data_dir: &Path,
 ) -> Result<ScriptSource> {
-    use yinz_steel_builtins::{builtin_path, source_read_guard};
-
-    // Initial lock and missing-builtin diagnostics precede the loader's
-    // startup context. Only the subsequent lookup and read get that context.
+    use yinz_runtime::builtin_generation::source_read_guard;
     let initial = match &plugin_config.location {
-        RunPluginLocation::Yinz(tag) if plugin_config.is_builtin() => {
-            let tag = tag.to_string();
-            let path = builtin_path(data_dir, &tag)?;
-            let guard = source_read_guard(&path)?.map(Arc::new);
-            return builtin_path(data_dir, &tag)
-                .and_then(|path| ScriptSource::installed(path, guard))
-                .with_context(|| script_start_error(plugin_config));
+        RunPluginLocation::Yinz(tag) => {
+            yinz_runtime::builtins::lookup(tag.as_str())
+                .with_context(|| format!("unknown builtin plugin '{tag}'"))?;
+            anyhow::bail!("builtin plugin '{tag}' has no Scheme source");
         },
         RunPluginLocation::File(path) => source_read_guard(path)?.map(Arc::new),
         _ => None,
@@ -171,7 +165,7 @@ fn resolve_script_source<'a>(
     directories: impl IntoIterator<Item = &'a Path>,
     direct_guard: Option<Arc<fs::File>>,
 ) -> Result<ScriptSource> {
-    use yinz_steel_builtins::{source_path, source_read_guard};
+    use yinz_runtime::builtin_generation::{source_path, source_read_guard};
 
     // A direct installed URL may only exist in the session's retained tree.
     if let RunPluginLocation::File(path) = &plugin_config.location {

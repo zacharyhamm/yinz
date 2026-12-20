@@ -204,7 +204,7 @@ plugins {
 }
 
 load_plugins clear-defaults=true {
-  "file:/usr/src/yinz/yinz-steel-builtins/fixtures/fixture-plugin-for-tests.scm" {
+  "file:/usr/src/yinz/yinz-steel/fixtures/fixture-plugin-for-tests.scm" {
       config_key "config_value"
       config_key2 "config_value2"
   }

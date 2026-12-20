@@ -303,7 +303,7 @@ impl ShimInstall {
         let executable = directory.join("yinz");
         yinz_test_support::copy_executable(&shim_binary(), &executable);
         let xdg = fixture.root.path().join("window-xdg");
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &xdg.join("yinz")).unwrap();
+        yinz_runtime::builtin_generation::install(&xdg.join("yinz")).unwrap();
         Self {
             executable: executable.canonicalize().unwrap(),
             xdg,
@@ -327,7 +327,7 @@ impl ShimInstall {
         let prepared = fixture.executables().join("window-release");
         fs::create_dir(&prepared).unwrap();
         yinz_test_support::copy_executable(release_image, &prepared.join("yinz"));
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &prepared).unwrap();
+        yinz_runtime::builtin_generation::install(&prepared).unwrap();
         // Drop process locks while retaining the durable prepared installation.
         drop(Transaction::prepare(&prepared, &install.executable, &data, operation).unwrap());
         write_receipt(&data, &install.executable, operation, release);

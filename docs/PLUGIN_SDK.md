@@ -514,7 +514,7 @@ The historical filename remains unchanged for compatibility.
 `(yinz-plugin-resolve relative-path)` resolves an existing Scheme target relative to the entrypoint without executing it.
 Both are available before `load`, including in named workers and mocked plugins.
 File locations are canonical file URLs. Git locations retain their repository and resolved revision.
-Steel builtin locations resolve only to installed sources in `<data-dir>/plugins/builtins/`.
+Registered `yinz:` locations run SDK factories and have no Scheme entrypoint.
 Root escapes, symlinks, special files,
 and unsupported extensions are rejected. These functions do not grant filesystem access.
 
@@ -1776,7 +1776,7 @@ peer without a run has no destination.
     (lambda (_) (install configuration) #f)))
 ```
 
-The [tested wrapper](../yinz-steel-builtins/fixtures/testing-fixtures/web-annotations.scm)
+The [tested wrapper](../yinz-steel/fixtures/testing-fixtures/web-annotations.scm)
 also composes a second list wrapper that keeps nested copies of the source row.
 
 #### Routes

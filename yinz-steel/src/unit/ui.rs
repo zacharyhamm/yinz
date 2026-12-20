@@ -385,9 +385,7 @@ fn forms_example_renders_at_240_by_80() {
     })
     .unwrap();
     runtime
-        .eval(include_str!(
-            "../../../yinz-steel-builtins/fixtures/forms.scm"
-        ))
+        .eval(include_str!("../../../yinz-steel/fixtures/forms.scm"))
         .unwrap();
     let output = runtime.render(80, 240).unwrap();
     for label in ["Pane frames", "Shared widgets"] {

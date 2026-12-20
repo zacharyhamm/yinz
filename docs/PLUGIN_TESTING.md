@@ -81,7 +81,7 @@ cargo x integration-test -- --test configuration_wizard -j 16 --no-tests fail
 
 Register each new Rust function in `builtin_cases!` in
 `yinz-integration-tests/tests/plugin_testing.rs`. Keep external suites and
-their relative dependencies under `yinz-steel-builtins/fixtures/`. The synthetic
+their relative dependencies under `yinz-steel/fixtures/`. The synthetic
 SDK driver is available only with the test feature.
 
 ```sh
@@ -114,7 +114,7 @@ yinz plugins test demo
 yinz plugins test --file ./plugins/demo/plugin.kdl --kind integration
 ```
 
-Steel builtin names take precedence, followed by existing Scheme entries such as
+Registered builtin names take precedence, followed by existing Scheme entries such as
 `demo.scm`, then `demo/plugin.kdl`. Explicit Scheme filenames keep their usual
 selection rules. For a manifest, `all` runs integration tests only. Unit tests
 are Steel-only. Use your runner's native test tools for units. Rust plugins
@@ -517,7 +517,7 @@ builtin through the real host dispatcher and publishes its tree to a site handle
 `cargo x test -p yinz-steel -E 'test(/web/)'` covers the SDK side: definition-only
 evaluation, once-per-runtime installation with retry after failure, section
 registration and its rollback after a failed publication, and duplicate JSON
-key detection. `cargo x test -p yinz-steel-builtins -E 'test(/web_tests::/)'`
+key detection. `cargo x test -p yinz --bin yinz -E 'test(/web_tests::/)'`
 checks the shipped static tree: whole-tree installation, the served-file
 allowlist and limits, page and manifest references, the import graph, vendor
 provenance and digests, the single audited section `import()`, the single
@@ -529,7 +529,7 @@ The frontend's DOM-free modules have Node tests with injected fetch, storage,
 clocks and timers. They need no installed packages:
 
 ```sh
-node --test yinz-steel-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs
+node --test yinz-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs
 ```
 
 To inspect reconstructed terminal cells and the next PTY update with the vendored xterm, run the Node-backed pane test:
@@ -543,7 +543,7 @@ authentication, plugin host, plugin process and default builtin installed from t
 checkout, with a scripted shell in a real terminal. `web_builtin_browser_phone_flows`
 drives headless Firefox through Playwright against the real frozen pages and
 native login, intercepting the agent-data API with fixed fixtures. Playwright is
-a pinned, test-only package under `yinz-steel-builtins/src/unit/web/browser`;
+a pinned, test-only package under `yinz-builtins/src/unit/web/browser`;
 its `node_modules/` is ignored, and neither it nor the browser is installed with
 Yinz. The test is `#[ignore]`d, so the unfiltered integration suite and
 `cargo x ci check` skip it; select it with `--run-ignored only`. Selected without
@@ -711,9 +711,9 @@ selects no scenario also fails.
 Provision both inside this worktree before running it:
 
 ```sh
-npm ci --prefix yinz-steel-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund
+npm ci --prefix yinz-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund
 env PLAYWRIGHT_BROWSERS_PATH="$PWD/target/web-browser" \
-  node yinz-steel-builtins/src/unit/web/browser/node_modules/playwright/cli.js install firefox
+  node yinz-builtins/src/unit/web/browser/node_modules/playwright/cli.js install firefox
 env PLAYWRIGHT_BROWSERS_PATH="$PWD/target/web-browser" \
   cargo x integration-test --run-ignored only -E 'test(web_builtin_browser_phone_flows)' -j 16
 cargo x integration-test -E 'test(web_builtin_production_http)' -j 16
@@ -951,7 +951,7 @@ receive YINZ_TEST_EXAMPLES. Neither variable is required by installed plugins.
 | a_scheme_harness_spawns_an_agent_waits_on_it_prompts_it_and_sees_it_exit | external_fixture_agent_harness checks the reported terminal, exact paste, exit and reload. Its denied case omits RunCommands. The original covers Scheme helpers and interactive grants. |
 | `agent-provider.scm` and `secondary-agent.scm` | `external_fixture_real_session_provider_events` stages two shared SDK plugins and checks both `AgentProvidersChanged` snapshots and the final `GetAgentProviders` reply. `installed_external_agent_provider` separately exercises the Scheme helpers and terminal control. |
 | observe.scm, timezone pane/provider, image and one-shot panes | agent_service tests same-host and other-host replacement. client_timezone checks attached and disconnected clients and palette execution. kitty_graphics checks terminal bytes. |
-| clock, capabilities, forms, notification-policy, marker-project, palette-table and agent-waiting | rust-clock and rust-plugin-examples use Harness. Whole-app tests stage the programs for keyboard, hook, policy and provider behavior. The old forms input stays in yinz-steel-builtins/fixtures for evaluator parity. |
+| clock, capabilities, forms, notification-policy, marker-project, palette-table and agent-waiting | rust-clock and rust-plugin-examples use Harness. Whole-app tests stage the programs for keyboard, hook, policy and provider behavior. The old forms input stays in yinz-steel/fixtures for evaluator parity. |
 | Transport, web-app, web-custom, web-sections, web-annotations | Host transport and restored publication tests stage manifest peers. HTTP tests use custom-web, native AgentView replies, remote duplication, authenticated sections and annotation redaction. SDK site tests cover filtering, order, escaping and duplicate replies. Browser sections use the same staged frontend. |
 
 Keep Scheme inputs used for compiler and static declaration checks, modal

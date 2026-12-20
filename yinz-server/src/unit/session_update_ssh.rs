@@ -376,7 +376,7 @@ fn ssh_client_remote_session_update_keeps_terminal_and_reconnects() {
     let old_inode = std::fs::metadata(&binary).unwrap().ino();
     let old_forwards = client.forward_paths();
     assert!(!old_forwards.is_empty());
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &client.data_dir()).unwrap();
+    yinz_runtime::builtin_generation::install(&client.data_dir()).unwrap();
     let operation = uuid::Uuid::new_v4().to_string();
     let mut source = Peer::connect(&session.socket, true, session.root.path());
     let inventory: Inventory =
@@ -396,7 +396,7 @@ fn ssh_client_remote_session_update_keeps_terminal_and_reconnects() {
     let candidate = session.root.path().join("client-release");
     std::fs::create_dir(&candidate).unwrap();
     std::fs::copy(&binary, candidate.join("yinz")).unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &candidate).unwrap();
+    yinz_runtime::builtin_generation::install(&candidate).unwrap();
     drop(
         update_transaction::Transaction::prepare(
             &candidate,

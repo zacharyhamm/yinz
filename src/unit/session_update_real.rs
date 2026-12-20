@@ -140,7 +140,7 @@ fn setup_with_options(
         .0
         .path()
         .join(custom_data_dir.unwrap_or("data/yinz"));
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data).unwrap();
+    yinz_runtime::builtin_generation::install(&data).unwrap();
     let configuration = if web {
         yinz_web::auth::password::write(&data, &"migration password".to_owned().into()).unwrap();
         format!("{configuration}\nweb {{ enabled true; port 0; }}\n")
@@ -988,11 +988,7 @@ fn wait_for_rectangles(
 #[test]
 fn live_update_lays_out_adopted_tabs_for_the_replacement_screen() {
     let session = Session::new();
-    yinz_steel_builtins::install(
-        &yinz_steel_builtins::asset_dir(),
-        &session.0.path().join("data/yinz"),
-    )
-    .unwrap();
+    yinz_runtime::builtin_generation::install(&session.0.path().join("data/yinz")).unwrap();
     fs::write(
         session.0.path().join("config.kdl"),
         "detachable_panes true\nload_plugins clear-defaults=true\n",
@@ -1131,11 +1127,7 @@ fn live_update_lays_out_adopted_tabs_for_the_replacement_screen() {
 #[test]
 fn live_update_preserves_layout_defaults_for_new_tabs() {
     let session = Session::new();
-    yinz_steel_builtins::install(
-        &yinz_steel_builtins::asset_dir(),
-        &session.0.path().join("data/yinz"),
-    )
-    .unwrap();
+    yinz_runtime::builtin_generation::install(&session.0.path().join("data/yinz")).unwrap();
     fs::write(
         session.0.path().join("config.kdl"),
         "detachable_panes true\nload_plugins clear-defaults=true\n",
@@ -1247,11 +1239,7 @@ fn live_update_preserves_layout_defaults_for_new_tabs() {
 #[test]
 fn live_update_carries_theme_directory_themes_to_the_replacement() {
     let session = Session::new();
-    yinz_steel_builtins::install(
-        &yinz_steel_builtins::asset_dir(),
-        &session.0.path().join("data/yinz"),
-    )
-    .unwrap();
+    yinz_runtime::builtin_generation::install(&session.0.path().join("data/yinz")).unwrap();
     fs::write(
         session.0.path().join("config.kdl"),
         "detachable_panes true\nload_plugins clear-defaults=true\n",
@@ -1571,11 +1559,7 @@ fn compact_tooltip_reopens_after_source_readoption() {
 
 fn compact_tooltip_migration(rollback: bool) {
     let session = Session::new();
-    yinz_steel_builtins::install(
-        &yinz_steel_builtins::asset_dir(),
-        &session.0.path().join("data/yinz"),
-    )
-    .unwrap();
+    yinz_runtime::builtin_generation::install(&session.0.path().join("data/yinz")).unwrap();
     fs::write(
         session.0.path().join("config.kdl"),
         "detachable_panes true\nload_plugins clear-defaults=true\n",

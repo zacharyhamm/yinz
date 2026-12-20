@@ -181,7 +181,7 @@ impl Sessions {
         let fixtures = UpdateFixtures::load();
         let newer = fixtures.local_binary;
         fs::copy(&newer, candidate.join("yinz")).unwrap();
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &candidate).unwrap();
+        yinz_runtime::builtin_generation::install(&candidate).unwrap();
         fs::write(local.data.join("plugins/builtins/web.scm"), OLD_PLUGIN).unwrap();
         fs::write(candidate.join("plugins/builtins/web.scm"), NEW_PLUGIN).unwrap();
         let version = installed_version(&newer);

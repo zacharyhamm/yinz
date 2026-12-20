@@ -69,7 +69,7 @@ impl Session {
     fn installed() -> Self {
         let session = Self(tempfile::tempdir().unwrap());
         let data = session.0.path().join("yinz");
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data).unwrap();
+        yinz_runtime::builtin_generation::install(&data).unwrap();
         assert!(!session.entrypoint().try_exists().unwrap());
         session
     }

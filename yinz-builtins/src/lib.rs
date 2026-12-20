@@ -1,4 +1,4 @@
-//! Supported builtin tags, their migration destinations and shared UI helpers.
+//! Supported builtin tags, pane policies and shared UI helpers.
 
 pub mod agent_exit;
 pub mod agent_policy;
@@ -37,13 +37,6 @@ pub mod web_render;
 /// Private first argument for running a registered SDK builtin in a child.
 pub const BUILTIN_SDK_RUNNER_ARG: &str = "--builtin-sdk-runner";
 
-/// Execution destination for a builtin tag.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Destination {
-    Steel,
-    Sdk,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PanePolicy {
     None,
@@ -57,44 +50,36 @@ pub enum PanePolicy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Builtin {
     pub tag: &'static str,
-    pub destination: Destination,
     pub pane: PanePolicy,
 }
 
 pub const BUILTINS: &[Builtin] = &[
     Builtin {
         tag: "compact-bar",
-        destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
     Builtin {
         tag: "tab-bar",
-        destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
     Builtin {
         tag: "status-bar",
-        destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
     Builtin {
         tag: "strider",
-        destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
     Builtin {
         tag: "configuration",
-        destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
     Builtin {
         tag: "file-finder",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
     Builtin {
         tag: "new-agent",
-        destination: Destination::Sdk,
         pane: PanePolicy::Unless {
             key: "duplicate_focused",
             value: "true",
@@ -102,72 +87,58 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         tag: "agent-service",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
     Builtin {
         tag: "project-store",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
     Builtin {
         tag: "multiple-select",
-        destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
     Builtin {
         tag: "link",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
     Builtin {
         tag: "context-menu",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
     Builtin {
         tag: "agent-policy",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
     Builtin {
         tag: "agent-exit",
-        destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
     Builtin {
         tag: "quit-confirmation",
-        destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
     Builtin {
         tag: "session-palette",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
     Builtin {
         tag: "layout-palette",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
     Builtin {
         tag: "plugin-palette",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
     Builtin {
         tag: "configuration-palette",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
     Builtin {
         tag: "shared-test",
-        destination: Destination::Sdk,
         pane: PanePolicy::Always,
     },
     Builtin {
         tag: "web",
-        destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
 ];
@@ -189,17 +160,14 @@ pub fn registrations() -> impl Iterator<Item = &'static Builtin> {
     const FIXTURES: &[Builtin] = &[
         Builtin {
             tag: "test-fixture",
-            destination: Destination::Sdk,
             pane: PanePolicy::Always,
         },
         Builtin {
             tag: "test-fixture-unknown",
-            destination: Destination::Sdk,
             pane: PanePolicy::Always,
         },
         Builtin {
             tag: "test-fixture-conditional",
-            destination: Destination::Sdk,
             pane: PanePolicy::Unless {
                 key: "duplicate_focused",
                 value: "true",

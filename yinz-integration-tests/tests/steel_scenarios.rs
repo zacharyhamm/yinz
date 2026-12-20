@@ -1175,7 +1175,7 @@ fn background_startup_rejections_leave_lifecycle_commands_usable() {
     fs::write(&plugin, "(void)").unwrap();
     // A retired builtin's source can outlive the upgrade. It must never be evaluated.
     let data = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     let stale = data.path().join("plugins/builtins/repl.scm");
     assert!(!stale.exists());
     fs::write(&stale, "(void)").unwrap();

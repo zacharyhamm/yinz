@@ -8,7 +8,7 @@ use yinz_steel::Runtime;
 use yinz_types::{internal_ids::PluginId, own_pane::own_pane_command};
 
 #[test]
-fn registered_builtins_are_disk_entrypoints() {
+fn registered_builtins_have_sdk_factories() {
     let names = yinz_runtime::consts::BUILTIN_PLUGIN_NAMES;
     let registered: BTreeSet<_> = names.iter().copied().collect();
     assert_eq!(
@@ -16,22 +16,13 @@ fn registered_builtins_are_disk_entrypoints() {
         names.len(),
         "builtin names must be unique"
     );
-    let registered: BTreeSet<_> = yinz_builtins::BUILTINS
-        .iter()
-        .filter(|builtin| builtin.destination != yinz_builtins::Destination::Sdk)
-        .map(|builtin| builtin.tag)
-        .collect();
-    let entrypoints: BTreeSet<_> = std::fs::read_dir(crate::asset_dir())
-        .unwrap()
-        .map(|entry| entry.unwrap())
-        .filter(|entry| entry.file_type().unwrap().is_file())
-        .filter_map(|entry| {
-            let filename = entry.file_name().into_string().unwrap();
-            let tag = filename.strip_suffix(".scm")?;
-            (!tag.contains('.')).then(|| tag.to_owned())
-        })
-        .collect();
-    assert_eq!(registered, entrypoints.iter().map(String::as_str).collect());
+    assert_eq!(registered.len(), 21);
+    for tag in names {
+        assert!(
+            crate::builtin_sdk_runner::factory(tag.as_ref()).is_some(),
+            "{tag}"
+        );
+    }
 }
 
 #[derive(Default)]
@@ -134,7 +125,9 @@ fn plugin_with_command_observer(
     .unwrap();
     runtime.eval(prelude).unwrap();
     let mut root = yinz_steel::modules::SourceRoot::file(
-        &crate::fixture_dir().join(format!("{tag}.scm")),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("yinz-steel/fixtures")
+            .join(format!("{tag}.scm")),
         None,
     )
     .unwrap();

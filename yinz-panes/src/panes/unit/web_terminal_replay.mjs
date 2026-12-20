@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { json } from 'node:stream/consumers';
-import { Terminal } from '../../../../yinz-steel-builtins/assets/plugins/web/static/vendor/xterm.mjs';
-import { useNativeCharacterWidths } from '../../../../yinz-steel-builtins/assets/plugins/web/static/views/character-width.mjs';
+import { Terminal } from '../../../../yinz-builtins/assets/plugins/web/static/vendor/xterm.mjs';
+import { useNativeCharacterWidths } from '../../../../yinz-builtins/assets/plugins/web/static/views/character-width.mjs';
 
 async function applyFrame(term, frame) {
   if (frame.snapshot) {
@@ -95,7 +95,8 @@ for (const [name, value] of Object.entries(await json(process.stdin))) {
     assert.equal(term.buffer.active.cursorX, 6);
     assert.equal(term.buffer.active.cursorY, 0);
   } else if (name === 'emoji') {
-    assert.equal(line(0).translateToString(true), '🙂B');
+    assert.equal(line(0).translateToString(true), '🙂\u0301B');
+    assert.equal(line(0).getCell(0).getWidth(), 2);
     assert.equal(line(0).getCell(2).getChars(), 'B');
   } else if (name === 'charsets') {
     assert.equal(line(0).translateToString(true), '──£');

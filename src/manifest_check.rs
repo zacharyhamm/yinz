@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc},
 };
-use yinz_builtins::{Builtin, Destination, PanePolicy};
+use yinz_builtins::{Builtin, PanePolicy};
 use yinz_config::{
     config::Config,
     plugins::{FileSelection, ManifestSelection, NonManifestFile, PluginConfig},
@@ -233,8 +233,7 @@ impl Targets<'_> {
 
     pub fn guard_sdk_source(&self, name: &str, operation: &str) -> Result<()> {
         if let Some(tag) = super::builtin_target(name, self.config)?
-            && yinz_builtins::lookup(&tag)
-                .is_some_and(|builtin| matches!(builtin.destination, Destination::Sdk))
+            && yinz_builtins::lookup(&tag).is_some()
         {
             anyhow::bail!("cannot {operation} yinz:{tag}: SDK builtin has no Scheme source");
         }
@@ -343,36 +342,20 @@ impl Targets<'_> {
             );
         };
         let mut report = PluginCheckReport::default();
-        match builtin.destination {
-            Destination::Sdk => {
-                report.pane = Some(
-                    match builtin.pane {
-                        PanePolicy::None => super::plugin_pane_column(Some(false)),
-                        PanePolicy::Always => super::plugin_pane_column(Some(true)),
-                        PanePolicy::Unless { .. } => "conditional",
-                    }
-                    .to_owned(),
-                );
-                if handshake {
-                    report.diagnostics.push("--handshake requires a plugin.kdl manifest; SDK builtins support registration checks".into());
-                } else if crate::builtin_sdk_runner::factory(tag.as_ref()).is_none() {
-                    report.diagnostics.push(format!(
-                        "no SDK runner factory is registered for yinz:{tag} in this executable"
-                    ));
-                }
-            },
-            Destination::Steel => {
-                let detail = match yinz_steel_builtins::builtin_path(self.data, tag) {
-                    Ok(path) => format!(
-                        "check the installed source with --file {:?} or its file: URL",
-                        path
-                    ),
-                    Err(error) => format!("{error:#}"),
-                };
-                report.diagnostics.push(format!(
-                    "source checks are unsupported for Steel builtin yinz:{tag}; {detail}"
-                ));
-            },
+        report.pane = Some(
+            match builtin.pane {
+                PanePolicy::None => super::plugin_pane_column(Some(false)),
+                PanePolicy::Always => super::plugin_pane_column(Some(true)),
+                PanePolicy::Unless { .. } => "conditional",
+            }
+            .to_owned(),
+        );
+        if handshake {
+            report.diagnostics.push("--handshake requires a plugin.kdl manifest; SDK builtins support registration checks".into());
+        } else if crate::builtin_sdk_runner::factory(tag.as_ref()).is_none() {
+            report.diagnostics.push(format!(
+                "no SDK runner factory is registered for yinz:{tag} in this executable"
+            ));
         }
         print_report(&report, json, None, Some(builtin))
     }
@@ -400,19 +383,13 @@ fn print_report(
         }
         println!("{report}");
     } else {
-        if let Some(builtin) = builtin
-            && matches!(builtin.destination, Destination::Sdk)
-        {
+        if let Some(builtin) = builtin {
             let verdict = if report.diagnostics.is_empty() {
                 " registration verified"
             } else {
                 ""
             };
-            println!(
-                "yinz:{} declared runner: {}{verdict}",
-                builtin.tag,
-                super::builtin_runner_kind(builtin)
-            );
+            println!("yinz:{} declared runner: sdk{verdict}", builtin.tag);
         }
         for entry in &report.outline {
             println!("{}: {}", entry.line, entry.text)

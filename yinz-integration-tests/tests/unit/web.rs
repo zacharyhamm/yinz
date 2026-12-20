@@ -74,7 +74,7 @@ impl Drop for Records {
 }
 fn private_data() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), temp.path()).unwrap();
+    yinz_runtime::builtin_generation::install(temp.path()).unwrap();
     temp
 }
 fn set(dir: &Path) {
@@ -2496,13 +2496,13 @@ fn browser_tooling() -> (PathBuf, PathBuf, std::ffi::OsString) {
     const RERUN: &str = "env PLAYWRIGHT_BROWSERS_PATH=$PWD/target/web-browser cargo x \
                          integration-test --run-ignored only -E \
                          'test(web_builtin_browser_phone_flows)' -j 16";
-    let package = root.join("yinz-steel-builtins/src/unit/web/browser");
+    let package = root.join("yinz-builtins/src/unit/web/browser");
     assert!(
         package
             .join("node_modules/playwright/package.json")
             .is_file(),
         "the test-only Playwright package is missing; from {} run:\n  npm ci --prefix \
-         yinz-steel-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund\nthen \
+         yinz-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund\nthen \
          rerun with:\n  {RERUN}",
         root.display()
     );
@@ -2510,7 +2510,7 @@ fn browser_tooling() -> (PathBuf, PathBuf, std::ffi::OsString) {
         panic!(
             "PLAYWRIGHT_BROWSERS_PATH must name the provisioned browsers; from {} run:\n  env \
              PLAYWRIGHT_BROWSERS_PATH=$PWD/target/web-browser node \
-             yinz-steel-builtins/src/unit/web/browser/node_modules/playwright/cli.js install \
+             yinz-builtins/src/unit/web/browser/node_modules/playwright/cli.js install \
              firefox\nthen rerun with the same PLAYWRIGHT_BROWSERS_PATH:\n  {RERUN}",
             root.display()
         )
@@ -2675,20 +2675,15 @@ fn stage_site(dir: &Path, mode: &str) -> (PathBuf, String) {
         r#"permissions "RunCommands""#
     };
     let root = yinz_test_support::stage_sdk_peer(dir, mode, grants);
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../yinz-steel-builtins");
-    for (src, dst) in [
-        ("assets/plugins/web/static", "static"),
-        ("fixtures/testing-fixtures/static/web-sections", "sections"),
-    ] {
-        if dst == "static" || mode == "sections" {
-            assert!(std::process::Command::new("cp")
-                .arg("-R")
-                .arg(assets.join(src))
-                .arg(root.join(dst))
-                .status()
-                .unwrap()
-                .success());
-        }
+    use yinz_runtime::builtin_generation::{asset_dir, copy_tree};
+    copy_tree(&asset_dir().join("web/static"), &root.join("static")).unwrap();
+    if mode == "sections" {
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../yinz-steel/fixtures/testing-fixtures/static/web-sections"),
+            &root.join("sections"),
+        )
+        .unwrap();
     }
     (
         root.join("plugin.kdl"),

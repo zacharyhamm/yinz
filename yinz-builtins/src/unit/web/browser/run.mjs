@@ -27,8 +27,8 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../../../../..');
-const NPM_CI = 'npm ci --prefix yinz-steel-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund';
-const INSTALL = 'env PLAYWRIGHT_BROWSERS_PATH=<worktree>/target/web-browser node yinz-steel-builtins/src/unit/web/browser/node_modules/playwright/cli.js install firefox';
+const NPM_CI = 'npm ci --prefix yinz-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund';
+const INSTALL = 'env PLAYWRIGHT_BROWSERS_PATH=<worktree>/target/web-browser node yinz-builtins/src/unit/web/browser/node_modules/playwright/cli.js install firefox';
 
 function setupFailure(message) {
   console.log(`FAIL setup: ${message}`);
@@ -314,8 +314,8 @@ function history(fx, q) {
  * box-drawn agent panel and permission prompt, then the question at the bottom.
  */
 const SCREEN_LAST = '  2. No';
-const WIDE_PATH = '/home/dev/projects/yinz/yinz-steel-builtins/assets/plugins/web/static/views/detail-screen-panel.js';
-const WIDE_OPTION = "2. Yes, and don't ask again this session for edits under /home/dev/projects/yinz/yinz-steel-builtins (shift+tab)";
+const WIDE_PATH = '/home/dev/projects/yinz/yinz-builtins/assets/plugins/web/static/views/detail-screen-panel.js';
+const WIDE_OPTION = "2. Yes, and don't ask again this session for edits under /home/dev/projects/yinz/yinz-builtins (shift+tab)";
 const SCREEN_COLUMNS = 124;
 const boxed = (lines) => [`╭${'─'.repeat(SCREEN_COLUMNS - 2)}╮`,
   ...lines.map((l) => `│ ${l.padEnd(SCREEN_COLUMNS - 4)} │`), `╰${'─'.repeat(SCREEN_COLUMNS - 2)}╯`];

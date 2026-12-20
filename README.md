@@ -116,7 +116,7 @@ Override destinations with
 `./install.sh --bin-dir /path/to/bin --data-dir /path/to/data`. When using a
 custom data directory, launch with `yinz --data-dir /path/to/data`. Install the
 entire archive: copying only the binary, including via cargo-binstall, does not
-install the required builtin plugins.
+install the web frontend.
 
 To build from this checkout, run:
 
@@ -124,8 +124,8 @@ To build from this checkout, run:
 cargo x install "$HOME/.local/bin/yinz"
 ```
 
-This builds a release binary and installs builtin Scheme files into the default
-Yinz data directory, under `plugins/builtins/`. Choose another binary
+This builds a release binary with 21 Rust SDK builtins and installs web assets into the default
+Yinz data directory, under `plugins/builtins/web/static/`. Choose another binary
 destination by changing the path. To select a data directory, use:
 
 ```sh
@@ -140,14 +140,14 @@ use `--low-memory` to increase the count to 16:
 cargo x install "$HOME/.local/bin/yinz" --low-memory
 ```
 
-Reinstalling replaces shipped builtin files, including local edits. It preserves
+Reinstalling replaces shipped web assets, including local edits. It preserves
 unrelated files and user plugins. The sources are installed before the binary.
 Copying only the binary does not produce a complete installation. There is no
 embedded fallback or automatic runtime installation.
 
-For development, `cargo x run` installs builtin files into its selected data
+For development, `cargo x run` installs web assets into its selected data
 directory. Use `cargo x run --quick-run` for `target/dev-data`. `cargo x build`
-does not install builtin files.
+does not install web assets.
 
 The shared HTTP dependency bundles OpenSSL, including in individual-crate builds,
 so host OpenSSL upgrades do not break compilation. Building bundled OpenSSL needs
@@ -181,7 +181,7 @@ finish publishing. Already published releases are never overwritten. Release
 builds do not run the full workspace or integration test suites.
 
 Update an existing installation to the latest stable release with `yinz update`.
-This verifies the release checksum, updates bundled builtin plugins, and replaces
+This verifies the release checksum, updates bundled web assets, and replaces
 the executable you invoked (resolving symlinks). Equal or newer versions are left
 unchanged. For a custom data directory, use `yinz --data-dir /path/to/data update`.
 The installation directories must be writable by your account. Existing sessions

@@ -4,11 +4,7 @@ use serde_json::{json, Value};
 
 fn session(limit: Option<usize>) -> Session {
     let session = Session::new();
-    yinz_steel_builtins::install(
-        &yinz_steel_builtins::asset_dir(),
-        &session.0.path().join("data/yinz"),
-    )
-    .unwrap();
+    yinz_runtime::builtin_generation::install(&session.0.path().join("data/yinz")).unwrap();
     let mut args = vec![
         "--layout-string",
         "layout { pane command=\"/bin/cat\"; }",

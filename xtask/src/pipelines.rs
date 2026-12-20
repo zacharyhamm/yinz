@@ -38,7 +38,7 @@ pub fn make(sh: &Shell, flags: flags::Make) -> anyhow::Result<()> {
         .with_context(err_context)
 }
 
-/// Install the native executable, and its builtin Scheme files.
+/// Install the native executable, and its web assets.
 pub fn install(sh: &Shell, flags: flags::Install) -> anyhow::Result<()> {
     let profile = install_profile(&flags)?.to_owned();
     build::build(
@@ -65,7 +65,7 @@ pub fn install(sh: &Shell, flags: flags::Install) -> anyhow::Result<()> {
         Some(data_dir) => data_dir,
         None => default_data_dir()?,
     };
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir)?;
+    yinz_runtime::builtin_generation::install(&data_dir)?;
     let binary = crate::target_dir()
         .join(build::profile_dir(&profile))
         .join("yinz");
@@ -119,7 +119,7 @@ pub fn run(sh: &Shell, flags: flags::Run) -> anyhow::Result<()> {
         Some(data_dir) => data_dir,
         None => default_data_dir()?,
     };
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir)?;
+    yinz_runtime::builtin_generation::install(&data_dir)?;
     build::run_proto_codegen(sh, false);
 
     let cargo = crate::cargo().with_context(|| err_context(&flags))?;

@@ -813,7 +813,7 @@ fn local_bootstrap_preserves_selected_paths_options_and_checkpoint_layout() {
     let config = session.0.path().join("selected config.kdl");
     let config_dir = session.0.path().join("selected config directory");
     let data_dir = session.0.path().join("selected data directory");
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
+    yinz_runtime::builtin_generation::install(&data_dir).unwrap();
     fs::create_dir_all(config_dir.join("layouts")).unwrap();
     fs::write(
         &config,

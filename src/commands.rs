@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use yinz_builtins::{Builtin, Destination};
+use yinz_builtins::Builtin;
 use yinz_runtime::logging::startup_stage;
 use yinz_server::plugin_authoring::manifest;
 use yinz_types::internal_ids::SessionName;
@@ -1620,8 +1620,7 @@ fn run_plugins(
             timeout_ms,
         };
         if let Some(name) = name.as_deref() {
-            let sdk_builtin = yinz_builtins::lookup(name)
-                .is_some_and(|builtin| builtin.destination == Destination::Sdk);
+            let sdk_builtin = yinz_builtins::lookup(name).is_some();
             if !sdk_builtin
                 || (options.kind == yinz_types::authoring::PluginTestKind::Unit
                     && !yinz_builtins::BUILTIN_PLUGIN_NAMES.contains(&name))
@@ -2215,17 +2214,10 @@ fn builtin_target(target: &str, config: Option<&Config>) -> anyhow::Result<Optio
     Ok(yinz_builtins::lookup(target).map(|builtin| builtin.tag.to_owned()))
 }
 
-fn builtin_runner_kind(builtin: &Builtin) -> &'static str {
-    match builtin.destination {
-        Destination::Steel => "steel",
-        Destination::Sdk => "sdk",
-    }
-}
-
 fn builtin_declaration(builtin: &Builtin) -> serde_json::Value {
     serde_json::json!({
         "location": format!("yinz:{}", builtin.tag),
-        "runner_kind": builtin_runner_kind(builtin),
+        "runner_kind": "sdk",
     })
 }
 
@@ -2364,12 +2356,9 @@ fn print_plugin_status(
                 anyhow::bail!("{name}: {runtime}");
             }
             let tag = tag.context("missing builtin tag")?;
-            let builtin = yinz_builtins::lookup(&tag)
+            yinz_builtins::lookup(&tag)
                 .with_context(|| format!("unknown local builtin yinz:{tag}; {runtime}"))?;
-            println!(
-                "yinz:{tag} declared runner: {} ({runtime})",
-                builtin_runner_kind(builtin)
-            );
+            println!("yinz:{tag} declared runner: sdk ({runtime})");
         },
     }
     Ok(())

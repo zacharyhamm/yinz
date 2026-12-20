@@ -28,7 +28,7 @@ struct Location {
 }
 
 /// Live servers hold the builtin lock shared while they read installed plugin
-/// sources (`yinz_steel_builtins::read_guard`). Those readers finish, so wait
+/// sources (`yinz_runtime::builtin_generation::read_guard`). Those readers finish, so wait
 /// briefly for them instead of reporting a concurrent update.
 const SHARED_READER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -677,7 +677,8 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
         "builtin source is not a regular directory: {}",
         source.display()
     );
-    yinz_steel_builtins::copy_tree(source, destination).context("stage complete builtin generation")
+    yinz_runtime::builtin_generation::copy_tree(source, destination)
+        .context("stage complete builtin generation")
 }
 
 fn collect_directory_modes(

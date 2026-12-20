@@ -17,8 +17,9 @@ class InstallTests(unittest.TestCase):
         self.bundle = self.root / "release with spaces"
         self.plugins = self.bundle / "plugins/builtins"
         self.plugins.mkdir(parents=True)
-        (self.plugins / "nested").mkdir()
-        (self.plugins / "nested/plugin.scm").write_text("new plugin")
+        (self.plugins / "web/static/vendor").mkdir(parents=True)
+        (self.plugins / "web/static/vendor/LICENSE-htm.txt").write_text("license")
+        (self.plugins / "web/static/app.js").write_text("new plugin")
         shutil.copy2(INSTALLER, self.bundle / "install.sh")
         self.binary = self.bundle / "yinz"
         self.binary.write_text("#!/bin/sh\necho 'yinz fixture'\n")
@@ -42,11 +43,14 @@ class InstallTests(unittest.TestCase):
 
     def test_reinstall_preserves_unrelated_files(self):
         self.explicit()
-        plugin = self.data_dir / "plugins/builtins/nested/plugin.scm"
+        plugin = self.data_dir / "plugins/builtins/web/static/app.js"
+        (self.plugins / "agent-opencode.scm").write_text("stale")
         plugin.write_text("old plugin")
+        self.assertEqual((plugin.parent / "vendor/LICENSE-htm.txt").read_text(), "license")
         unrelated = plugin.parent / "user.scm"
         unrelated.write_text("keep me")
         self.explicit()
+        self.assertFalse((self.data_dir / "plugins/builtins/agent-opencode.scm").exists())
         self.assertEqual(plugin.read_text(), "new plugin")
         self.assertEqual(unrelated.read_text(), "keep me")
         self.assertEqual((self.bin_dir / "yinz").read_bytes(), self.binary.read_bytes())
@@ -55,7 +59,7 @@ class InstallTests(unittest.TestCase):
     def test_missing_plugins_does_not_replace_binary(self):
         self.explicit()
         self.binary.write_text("replacement")
-        shutil.rmtree(self.plugins)
+        shutil.rmtree(self.plugins / "web/static")
         self.explicit(success=False)
         self.assertNotEqual((self.bin_dir / "yinz").read_bytes(), self.binary.read_bytes())
 
@@ -81,11 +85,11 @@ class InstallTests(unittest.TestCase):
                 uname.write_text(f"#!/bin/sh\necho {system}\n")
                 uname.chmod(0o755)
                 self.install()
-                self.assertTrue((self.home / suffix / "plugins/builtins/nested/plugin.scm").exists())
+                self.assertTrue((self.home / suffix / "plugins/builtins/web/static/app.js").exists())
         uname.write_text("#!/bin/sh\necho Linux\n")
         self.env["XDG_DATA_HOME"] = str(self.root / "xdg")
         self.install()
-        self.assertTrue((self.root / "xdg/yinz/plugins/builtins/nested/plugin.scm").exists())
+        self.assertTrue((self.root / "xdg/yinz/plugins/builtins/web/static/app.js").exists())
 
     def test_argument_errors(self):
         self.install("--bin-dir", success=False)

@@ -53,7 +53,7 @@ keybinds {
 }
 "#;
 const NO_SECONDARY: &str = include_str!(
-    "../../yinz-steel-builtins/src/unit/fixtures/keybind-presets/default-no-secondary.kdl"
+    "../../src/unit/builtin_packaging/fixtures/keybind-presets/default-no-secondary.kdl"
 );
 
 const DOWN: &[u8] = b"\x1b[B";

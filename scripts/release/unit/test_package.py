@@ -29,8 +29,11 @@ class CrossPackageTests(unittest.TestCase):
         # Not executable by the host: packaging must never try running it.
         binary.write_bytes(b"target executable fixture")
         binary.chmod(0o755)
-        plugins = self.root / "yinz-steel-builtins/assets/plugins"
-        plugins.mkdir(parents=True)
+        plugins = self.root / "yinz-builtins/assets/plugins"
+        (plugins / "web/static/vendor").mkdir(parents=True)
+        (plugins / "web/static/app.js").write_bytes(b"app")
+        (plugins / "web/static/vendor/LICENSE-htm.txt").write_bytes(b"license")
+        (plugins / "agent-opencode.scm").write_text("stale")
         (plugins / "fixture.scm").write_text("(define source-commit 'fixture)")
         scripts = self.root / "scripts/release"
         scripts.mkdir(parents=True)
@@ -44,8 +47,9 @@ class CrossPackageTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in run.call_args_list], ["file", "readelf"])
         with tarfile.open(f"dist/yinz-{self.target}.tar.gz") as archive:
             self.assertEqual(archive.extractfile("yinz").read(), b"target executable fixture")
-            self.assertEqual(archive.extractfile("plugins/builtins/fixture.scm").read(),
-                             b"(define source-commit 'fixture)")
+            self.assertEqual(archive.extractfile("plugins/builtins/web/static/app.js").read(), b"app")
+            self.assertEqual(archive.extractfile("plugins/builtins/web/static/vendor/LICENSE-htm.txt").read(), b"license")
+            self.assertFalse(any(name.endswith(".scm") or "opencode" in name for name in archive.getnames()))
 
     def test_rejects_wrong_architecture_before_packaging(self):
         with patch.object(package, "run", return_value="ELF 64-bit x86-64"):

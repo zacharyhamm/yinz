@@ -2,6 +2,9 @@ use yinz_runtime::errors::prelude::*;
 mod agent;
 mod agent_hooks;
 mod agent_report;
+#[cfg(test)]
+#[path = "unit/builtin_packaging/mod.rs"]
+mod builtin_packaging;
 mod builtin_sdk_runner;
 mod commands;
 mod live_update;

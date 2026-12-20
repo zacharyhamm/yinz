@@ -20,11 +20,7 @@ pub fn init() -> &'static Path {
     TEST_ROOT
         .get_or_init(|| {
             let test_root = create_test_root();
-            yinz_steel_builtins::install(
-                &yinz_steel_builtins::asset_dir(),
-                &test_root.join("data"),
-            )
-            .unwrap();
+            yinz_runtime::builtin_generation::install(&test_root.join("data")).unwrap();
             isolate_process_environment(&test_root);
             record_background_thread_panics();
             yinz_runtime::logging::configure_logger(&paths_from_environment());
@@ -209,7 +205,7 @@ fn isolate_process_environment(test_root: &Path) {
 /// The checked-in Scheme fixture stays outside the production builtin source tree.
 pub fn fixture_plugin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../yinz-steel-builtins/fixtures/fixture-plugin-for-tests.scm")
+        .join("../yinz-steel/fixtures/fixture-plugin-for-tests.scm")
 }
 
 pub fn unique_session_name() -> String {

@@ -1094,11 +1094,7 @@ while True:
 fn remote_cli_uses_forwarded_sessions_and_local_inputs() {
     let remote = Session::new();
     remote.remote_layout();
-    yinz_steel_builtins::install(
-        &yinz_steel_builtins::asset_dir(),
-        &remote.0.path().join("data/yinz"),
-    )
-    .unwrap();
+    yinz_runtime::builtin_generation::install(&remote.0.path().join("data/yinz")).unwrap();
     let config_dir = remote.0.path().join("config/yinz");
     fs::create_dir_all(&config_dir).unwrap();
     fs::copy(

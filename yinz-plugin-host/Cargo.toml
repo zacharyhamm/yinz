@@ -25,7 +25,6 @@ yinz-key-codec = { workspace = true }
 yinz-plugin-authoring = { workspace = true, features = ["worker"] }
 yinz-session = { workspace = true }
 yinz-steel = { path = "../yinz-steel" }
-yinz-steel-builtins = { path = "../yinz-steel-builtins" }
 yinz-storage = { workspace = true }
 yinz-runtime = { workspace = true }
 yinz-agent-runtime = { workspace = true }

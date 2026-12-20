@@ -1,7 +1,7 @@
 # Configuration assets
 
-Default configuration, layouts, and themes are loaded by `yinz-config`. The builtin Scheme
-plugins live in `yinz-steel-builtins/assets/plugins/`.
+Default configuration, layouts, and themes are loaded by `yinz-config`. Rust SDK builtin
+plugins live in `yinz-builtins/`.
 
 ## Pane surround color
 

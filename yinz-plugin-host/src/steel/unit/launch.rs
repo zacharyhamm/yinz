@@ -64,8 +64,8 @@ fn process_launch_provenance() {
         exact_child(NAME);
     } else {
         let dir = tempfile::tempdir().unwrap();
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), dir.path()).unwrap();
-        let _guard = yinz_steel_builtins::read_guard(dir.path()).unwrap();
+        yinz_runtime::builtin_generation::install(dir.path()).unwrap();
+        let _guard = yinz_runtime::builtin_generation::read_guard(dir.path()).unwrap();
         let pin = worker::pin_server_executable().unwrap();
         assert!(pin.verified_image().unwrap());
         env.worker_image = Some(pin.clone());

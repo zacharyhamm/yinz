@@ -21,7 +21,7 @@ fn builtin_plugin(name: &str) -> PluginConfig {
 #[test]
 fn builtin_prefetch_guard_blocks_publication_until_initializers_release_the_generation() {
     let data = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     let entry = data.path().join("plugins/builtins/probe.scm");
     std::fs::write(&entry, "; probe").unwrap();
     let guard = script_source(&file_plugin(&entry), None, data.path())
@@ -57,16 +57,14 @@ fn builtins_use_only_selected_data_directory_and_reload_disk_edits() {
     plugin.location = RunPluginLocation::Yinz(PluginTag::new("agent-opencode"));
     let error = script_source(&plugin, Some(user.path()), data.path()).unwrap_err();
     assert!(error.to_string().contains("unknown builtin"));
-    let missing = yinz_steel_builtins::builtin_path(data.path(), "agent-opencode").unwrap_err();
-    assert_eq!(format!("{error:#}"), format!("{missing:#}"));
     let mut direct = plugin.clone();
     let entry = data.path().join("plugins/builtins/agent-opencode.scm");
     direct.location = RunPluginLocation::File(entry.clone());
     direct.path = entry.clone();
-    let lock = yinz_steel_builtins::source_read_guard(&entry).unwrap_err();
+    let lock = yinz_runtime::builtin_generation::source_read_guard(&entry).unwrap_err();
     let error = script_source(&direct, None, data.path()).unwrap_err();
     assert_eq!(format!("{error:#}"), format!("{lock:#}"));
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     let path = data.path().join("plugins/builtins/agent-opencode.scm");
     for source in ["; first", "; second"] {
         std::fs::write(&path, source).unwrap();
@@ -75,7 +73,6 @@ fn builtins_use_only_selected_data_directory_and_reload_disk_edits() {
         assert_eq!(selected.path, path);
         assert_eq!(&*selected.source, source);
     }
-    assert!(yinz_steel_builtins::builtin_path(data.path(), "../agent-opencode").is_err());
     assert!(script_source(&plugin, None, user.path()).is_err());
 }
 
@@ -145,7 +142,7 @@ fn builtin_resolution_loader() {
     )
     .unwrap();
     let registry = RunnerRegistry(config.plugin_runners, std::env::vars_os);
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     let root = data.path().join("plugins/builtins");
     let source = root.join("test-fixture.scm");
     let read = |config: &PluginConfig, runner: &dyn Runner| {
@@ -183,7 +180,7 @@ fn builtin_resolution_loader() {
                 }
             ));
             for error in [
-                yinz_steel_builtins::builtin_path(data.path(), "test-fixture").unwrap_err(),
+                script_source(&config, None, data.path()).unwrap_err(),
                 crate::agent_provider::inspect_agent_provider("yinz:test-fixture", data.path())
                     .unwrap_err(),
             ] {
@@ -195,27 +192,7 @@ fn builtin_resolution_loader() {
         }
     }
 
-    for tag in [
-        "context-menu",
-        "agent-exit",
-        "agent-policy",
-        "configuration",
-        "session-palette",
-        "layout-palette",
-        "plugin-palette",
-        "link",
-        "multiple-select",
-        "file-finder",
-        "new-agent",
-        "agent-service",
-        "project-store",
-        "strider",
-        "configuration-palette",
-        "web",
-        "compact-bar",
-        "tab-bar",
-        "status-bar",
-    ] {
+    for &tag in yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES {
         let retired = root.join(format!("{tag}.scm"));
         assert!(!retired.exists());
         for exists in [false, true] {

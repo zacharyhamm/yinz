@@ -124,9 +124,9 @@ impl OwnedSession {
                 .context("test socket directory")?,
         )
         .context("create test socket directory")?;
-        yinz_steel_builtins::install(
+        yinz_runtime::builtin_generation::copy_tree(
             &data_dir.join("plugins/builtins"),
-            &root.path().join("data/yinz"),
+            &root.path().join("data/yinz/plugins/builtins"),
         )?;
         let mut command = Command::new(binary()?);
         environment(&mut command, root.path());

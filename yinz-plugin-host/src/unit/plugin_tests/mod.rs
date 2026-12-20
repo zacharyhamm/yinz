@@ -421,7 +421,7 @@ fn owned_services(
         None => (initial, initiating_client_id, None),
     };
     let data_dir = repository_data_dir.unwrap_or_else(|| PathBuf::from(tempdir().unwrap().path()));
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
+    yinz_runtime::builtin_generation::install(&data_dir).unwrap();
     let data_access = Arc::new(data_access.unwrap_or_else(|| DataAccess::sqlite(&data_dir)));
     let layout_dir = PathBuf::from(tempdir().unwrap().path());
     let user_plugin_dir =
@@ -545,7 +545,7 @@ fn owned_server(
     .or_sink();
     plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = PathBuf::from(tempdir().unwrap().path());
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
+    yinz_runtime::builtin_generation::install(&data_dir).unwrap();
     let data_access = Arc::new(DataAccess::sqlite(&data_dir));
     let default_shell = PathBuf::from(".");
     let default_shell_action = None;
@@ -660,7 +660,7 @@ fn owned_pty_and_layout(
     .or_sink();
     plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = PathBuf::from(tempdir().unwrap().path());
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
+    yinz_runtime::builtin_generation::install(&data_dir).unwrap();
     let data_access = Arc::new(DataAccess::sqlite(&data_dir));
     let layout_dir = layout_dir.unwrap_or_else(|| PathBuf::from(tempdir().unwrap().path()));
     let user_plugin_dir = PathBuf::from(tempdir().unwrap().path());
@@ -765,7 +765,7 @@ fn owned_jobs(
     .or_sink();
     plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = PathBuf::from(tempdir().unwrap().path());
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
+    yinz_runtime::builtin_generation::install(&data_dir).unwrap();
     let data_access = Arc::new(DataAccess::sqlite(&data_dir));
     let default_shell = PathBuf::from(".");
     let default_shell_action = None;
@@ -840,7 +840,7 @@ fn external_fixture(dir: &std::path::Path, permissions: &[PermissionType]) -> Pa
 /// The checked-in Scheme fixture stays outside the production builtin source tree.
 fn plugin_fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../yinz-steel-builtins/fixtures/fixture-plugin-for-tests.scm")
+        .join("../yinz-steel/fixtures/fixture-plugin-for-tests.scm")
 }
 
 fn probe(dir: &std::path::Path, grant: &str) -> PathBuf {

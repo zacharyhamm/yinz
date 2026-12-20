@@ -8,7 +8,7 @@ fn gate_runs_integration_and_aggregates_failures() {
         .unwrap();
     fs::create_dir_all(root.path().join("target/debug")).unwrap();
     fs::create_dir_all(root.path().join("example-plugins")).unwrap();
-    fs::create_dir_all(root.path().join("yinz-steel-builtins/assets/plugins")).unwrap();
+    fs::create_dir_all(root.path().join("yinz-builtins/assets/plugins/web/static")).unwrap();
     fs::write(
         root.path().join("example-plugins/main.scm"),
         "(define value 1)\n",

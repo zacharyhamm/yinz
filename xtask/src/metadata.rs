@@ -181,19 +181,6 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "yinz-steel-builtins",
-        &[
-            "yinz-builtins",
-            "yinz-plugin-sdk",
-            "yinz-runtime",
-            "yinz-types",
-            "yinz-config",
-            "yinz-steel",
-            "yinz-test-support",
-            "yinz-tile-markdown",
-        ],
-    ),
-    (
         "yinz-steel",
         &[
             "yinz-runtime",
@@ -396,7 +383,6 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-key-codec",
             "yinz-storage",
             "yinz-config",
-            "yinz-steel-builtins",
             "yinz-steel",
             "yinz-plugin-authoring",
             "yinz-plugin-protocol",
@@ -483,7 +469,6 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// Plugin host tests wrap failure toasts with the screen’s notification renderer.
 const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-builtins", &["yinz-test-support"]),
-    ("yinz-steel-builtins", &["yinz-plugin-sdk"]),
     (
         "yinz-plugin-host",
         &[
@@ -520,17 +505,6 @@ const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &["yinz-config", "yinz-ipc", "yinz-test-support"],
     ),
     ("yinz-panes", &["yinz-config", "yinz-tile"]),
-    (
-        "yinz-steel-builtins",
-        &[
-            "yinz-builtins",
-            "yinz-types",
-            "yinz-config",
-            "yinz-steel",
-            "yinz-test-support",
-            "yinz-tile-markdown",
-        ],
-    ),
 ];
 
 /// The package that composes the concrete backends into the running program.

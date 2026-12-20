@@ -106,35 +106,28 @@ impl TestRunners<'_> {
         allowed: Option<&[PermissionType]>,
         cancel: &AtomicBool,
     ) -> Result<PluginTestReport> {
-        use yinz_runtime::builtins::{lookup, Destination};
+        use yinz_runtime::builtins::lookup;
         let name = name.trim();
-        if let Some(builtin) = lookup(name) {
+        if lookup(name).is_some() {
             anyhow::ensure!(
-                builtin.destination != Destination::Sdk
-                    || !yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES.contains(&name),
+                !yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES.contains(&name),
                 "yinz:{name} has no installed tests, so there is nothing to run. \
                  docs/PLUGIN_TESTING.md describes the source tree tests that cover it"
             );
-            let path = match builtin.destination {
-                Destination::Steel => yinz_steel_builtins::builtin_path(data_dir, name)?,
-                Destination::Sdk => {
-                    anyhow::ensure!(
-                        options.kind != PluginTestKind::Unit,
-                        "cannot test yinz:{name}: SDK builtin has no Scheme source for unit tests"
-                    );
-                    let driver = data_dir
-                        .join("plugins/builtins")
-                        .join(format!("{name}.integration.test.scm"));
-                    let driver = yinz_steel_builtins::source_path(&driver)?;
-                    anyhow::ensure!(
-                        driver.is_file() && !driver.is_symlink(),
-                        "expected a regular SDK integration driver without symlinks at {}",
-                        driver.display()
-                    );
-                    driver
-                },
-            };
-            return self.run(data_dir, &path, options, allowed, cancel);
+            anyhow::ensure!(
+                options.kind != PluginTestKind::Unit,
+                "cannot test yinz:{name}: SDK builtin has no Scheme source for unit tests"
+            );
+            let driver = data_dir
+                .join("plugins/builtins")
+                .join(format!("{name}.integration.test.scm"));
+            let driver = yinz_runtime::builtin_generation::source_path(&driver)?;
+            anyhow::ensure!(
+                driver.is_file() && !driver.is_symlink(),
+                "expected a regular SDK integration driver without symlinks at {}",
+                driver.display()
+            );
+            return self.run(data_dir, &driver, options, allowed, cancel);
         }
         let path = named_target(dir, name).map_err(|error| match self.config_error {
             Some(cause) => error.context(format!(
@@ -674,7 +667,7 @@ fn start_run(
 #[cfg(test)]
 fn fixture_data() -> tempfile::TempDir {
     let data = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     data
 }
 

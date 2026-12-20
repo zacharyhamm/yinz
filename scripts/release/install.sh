@@ -28,14 +28,15 @@ case $bin_dir in /*) ;; *) bin_dir=$PWD/$bin_dir ;; esac
 case $data_dir in /*) ;; *) data_dir=$PWD/$data_dir ;; esac
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 [ -x "$source_dir/yinz" ] || fail 'missing release executable'
-[ -d "$source_dir/plugins/builtins" ] || fail 'missing builtin plugins'
+[ -f "$source_dir/plugins/builtins/web/static/app.js" ] || fail 'missing builtin web assets'
 # Reject symlinked installation trees rather than following them during copies.
 for path in "$data_dir" "$data_dir/plugins" "$data_dir/plugins/builtins"; do
     [ ! -L "$path" ] || fail "symlinked directory: $path"
 done
 mkdir -p "$bin_dir" "$data_dir/plugins/builtins"
 [ -z "$(find "$data_dir/plugins/builtins" -type l -print)" ] || fail 'builtin destination contains symlinks'
-cp -R "$source_dir/plugins/builtins/." "$data_dir/plugins/builtins/"
+mkdir -p "$data_dir/plugins/builtins/web/static"
+cp -R "$source_dir/plugins/builtins/web/static/." "$data_dir/plugins/builtins/web/static/"
 staged=$(mktemp "$bin_dir/.yinz.XXXXXX")
 trap 'rm -f "$staged"' EXIT HUP INT TERM
 cp "$source_dir/yinz" "$staged"

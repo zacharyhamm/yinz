@@ -1441,7 +1441,7 @@ For real-session checks:
 
 Agent controls and executable fixtures require the test's `RunCommands` grant.
 Fixtures do not need an installed agent, credentials, a model service, or network access.
-The [provider integration tests](../yinz-steel-builtins/fixtures/external-agent.integration.test.scm)
+The [provider integration tests](../yinz-steel/fixtures/external-agent.integration.test.scm)
 exercise registration, aliases, launch arguments, input bytes, custom Enter timing,
 and turn correlation. Host unit tests also cover
 validation, conflicting registrations, unload, restart refusal, input interruption,

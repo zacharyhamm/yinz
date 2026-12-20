@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use yinz_builtins::web_render as rust;
 use yinz_steel::Runtime;
 
-use crate::{asset_dir, builtin_path, install};
+use yinz_runtime::builtin_generation::{asset_dir, install};
 
 /// Extensions the asset loader serves and the builtin generation retains.
 const SERVED_EXTENSIONS: &[&str] = &[
@@ -52,7 +52,7 @@ fn static_dir() -> PathBuf {
 }
 
 fn web_app_source() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../yinz-steel/src/web_app.scm");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("yinz-steel/src/web_app.scm");
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path:?}: {error}"))
 }
 
@@ -119,22 +119,16 @@ fn count(haystack: &str, needle: &str) -> usize {
 
 #[test]
 fn web_is_a_registered_builtin_that_installs_its_whole_tree() {
-    let builtin = yinz_runtime::builtins::lookup("web").unwrap();
-    assert_eq!(builtin.destination, yinz_builtins::Destination::Sdk);
+    assert!(yinz_builtins::lookup("web").is_some());
     let source = asset_dir();
     let data = tempfile::tempdir().unwrap();
-    install(&source, data.path()).unwrap();
+    install(data.path()).unwrap();
     let installed = data.path().join("plugins/builtins");
     for root in [&source, &installed] {
         for retired in ["web.scm", "web.test.scm"] {
             assert!(!root.join(retired).exists(), "{retired} in {root:?}");
         }
     }
-    let error = builtin_path(data.path(), "web").unwrap_err();
-    assert!(
-        error.to_string().contains("has no Scheme source"),
-        "{error:#}"
-    );
     let shipped = tree_files(&source.join("web"));
     assert!(shipped.contains(&"static/app.js".to_owned()));
     assert_eq!(tree_files(&installed.join("web")), shipped);
@@ -777,9 +771,9 @@ const CONFIG_TAG: &str = r#"<script type="application/json" id="yinz-config">"#;
 
 fn renderer_oracle() -> Runtime {
     // The public Steel app is the reference for the Rust renderer.
-    let (mut runtime, _) = crate::tests::plugin_with_source(
+    let (mut runtime, _) = super::tests::plugin_with_source(
         "web-app",
-        include_str!("../../fixtures/testing-fixtures/web-app.scm"),
+        include_str!("../../../yinz-steel/fixtures/testing-fixtures/web-app.scm"),
         json!({}),
         BTreeMap::new(),
         "",

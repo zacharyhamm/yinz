@@ -485,8 +485,7 @@ impl PluginProcess {
         let stamp = preparation_observation::stamp(&recipe);
         env.builtin_sdk = matches!((&recipe, &env.plugin_config.location),
             (Recipe::BuiltinSdk { tag, .. }, yinz_types::input::layout::RunPluginLocation::Yinz(location))
-                if location.as_str() == *tag && yinz_runtime::builtins::lookup(tag)
-                    .is_some_and(|builtin| builtin.destination == yinz_runtime::builtins::Destination::Sdk));
+                if location.as_str() == *tag && yinz_runtime::builtins::lookup(tag).is_some());
         let ribbon_arrows = (env.builtin_sdk
             && worker.is_none()
             && matches!(&recipe, Recipe::BuiltinSdk { tag: "tab-bar", .. }))

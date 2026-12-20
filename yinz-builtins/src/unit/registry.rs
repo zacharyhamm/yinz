@@ -3,13 +3,13 @@ use super::*;
 #[test]
 fn registry_lookup_is_exact() {
     assert!(lookup("agent-opencode").is_none());
+    assert_eq!(BUILTINS.len(), 21);
     for builtin in BUILTINS {
         assert_eq!(lookup(builtin.tag), Some(builtin));
-        let expected = match builtin.tag {
+        match builtin.tag {
             "agent-exit" | "configuration" | "multiple-select" | "quit-confirmation"
             | "shared-test" | "strider" | "compact-bar" | "tab-bar" | "status-bar" => {
                 assert_eq!(builtin.pane, PanePolicy::Always);
-                Destination::Sdk
             },
             "context-menu"
             | "agent-policy"
@@ -23,7 +23,6 @@ fn registry_lookup_is_exact() {
             | "configuration-palette"
             | "web" => {
                 assert_eq!(builtin.pane, PanePolicy::None);
-                Destination::Sdk
             },
             "new-agent" => {
                 let pane = PanePolicy::Unless {
@@ -31,11 +30,9 @@ fn registry_lookup_is_exact() {
                     value: "true",
                 };
                 assert_eq!(builtin.pane, pane);
-                Destination::Sdk
             },
-            _ => Destination::Steel,
+            other => panic!("unexpected builtin {other}"),
         };
-        assert_eq!(builtin.destination, expected);
     }
     for invalid in [
         "",

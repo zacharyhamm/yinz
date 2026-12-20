@@ -99,7 +99,7 @@ impl Fixture {
             .map(|directory| directory.join("data/yinz"))
             .unwrap_or_else(|| root.path().join("data"));
         let fixture = Self::with_installed(root, binary, data);
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &fixture.data).unwrap();
+        yinz_runtime::builtin_generation::install(&fixture.data).unwrap();
         fixture
     }
     fn with_installed(root: real_fixture::RealFixture, binary: PathBuf, data: PathBuf) -> Self {
@@ -183,7 +183,7 @@ impl Fixture {
         let release = self.release();
         fs::create_dir(&release).unwrap();
         fs::copy(&self.binary, release.join("yinz")).unwrap();
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &release).unwrap();
+        yinz_runtime::builtin_generation::install(&release).unwrap();
         // Drop process locks while retaining the durable prepared installation.
         drop(Transaction::prepare(&release, &self.binary, &self.data, operation).unwrap());
     }
@@ -1622,7 +1622,7 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
     };
     let second_data = if from_source || stale_clients {
         let data = fixture.root.path().join("second-client-data");
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data).unwrap();
+        yinz_runtime::builtin_generation::install(&data).unwrap();
         data
     } else {
         fixture.data.clone()

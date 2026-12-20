@@ -68,8 +68,8 @@ Build the worktree's own binary before testing.
 
 `cargo x install <destination>` defaults to `release`. `--profile dev` leaves
 the host unoptimized. Both release profiles use ThinLTO. `release` uses 8 codegen
-units and `--low-memory` selects `release-low-mem` with 16. Builtin Scheme files from
-`yinz-steel-builtins/assets/plugins/` must be installed in `<data-dir>/plugins/builtins/`.
+units and `--low-memory` selects `release-low-mem` with 16. Web assets from
+`yinz-builtins/assets/plugins/web/static/` must be installed in `<data-dir>/plugins/builtins/web/static/`.
 `cargo x install <destination> --data-dir <directory>` installs them before the binary.
 Without `--data-dir`, installation uses Yinz's default data directory. Reinstalling
 replaces shipped files, including local edits, and preserves unrelated files.
@@ -190,7 +190,7 @@ first attempt.
 | `yinz-host-protocol/` | Host-query and desktop-notification (OSC 9/99/777) types shared by terminal, bus and screen |
 | `yinz-config/`, `yinz-ipc/` | Config and client/server transport |
 | `yinz-project-config/` | Agent-exit settings in `.yinz/agent-exit.kdl` |
-| `yinz-steel-builtins/` | Installed Scheme builtin plugin sources |
+| `yinz-builtins/` | Rust SDK builtin registry, plugins and web assets |
 | `yinz-session/`, `yinz-cli/` | Session lifecycle, serialization, CLI |
 | `yinz-tile/`, `yinz-tile-utils/` | Plugin-facing API |
 | `yinz-tile-markdown/` | CommonMark to styled terminal lines for plugins |

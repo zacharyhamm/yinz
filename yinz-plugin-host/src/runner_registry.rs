@@ -62,17 +62,14 @@ impl RunnerRegistry {
         config: &mut yinz_config::plugins::PluginConfig,
         attempt: Option<&std::sync::OnceLock<String>>,
     ) -> Result<Option<Arc<dyn crate::runner::Runner>>> {
-        use yinz_runtime::builtins::{lookup, Destination};
+        use yinz_runtime::builtins::lookup;
         use yinz_types::input::layout::RunPluginLocation;
         if let RunPluginLocation::Yinz(tag) = &config.location {
             let builtin = lookup(tag.as_str()).with_context(|| format!("unknown builtin {tag}"))?;
-            return Ok(match builtin.destination {
-                Destination::Sdk => Some(Arc::new(crate::builtin_sdk::Sdk {
-                    tag: builtin.tag,
-                    pane: crate::builtin_sdk::pane_declaration(builtin.pane),
-                })),
-                Destination::Steel => None,
-            });
+            return Ok(Some(Arc::new(crate::builtin_sdk::Sdk {
+                tag: builtin.tag,
+                pane: crate::builtin_sdk::pane_declaration(builtin.pane),
+            })));
         }
         self.manifest(config, attempt)
     }

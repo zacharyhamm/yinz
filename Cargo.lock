@@ -7150,7 +7150,6 @@ dependencies = [
  "xflags",
  "xshell",
  "yinz-runtime",
- "yinz-steel-builtins",
  "yinz-test-support",
 ]
 
@@ -7219,7 +7218,6 @@ dependencies = [
  "yinz-server-os",
  "yinz-session",
  "yinz-steel",
- "yinz-steel-builtins",
  "yinz-storage",
  "yinz-test-support",
  "yinz-types",
@@ -7528,7 +7526,6 @@ dependencies = [
  "yinz-runtime",
  "yinz-server",
  "yinz-session",
- "yinz-steel-builtins",
  "yinz-storage",
  "yinz-terminal-graphics",
  "yinz-test-support",
@@ -7753,7 +7750,6 @@ dependencies = [
  "yinz-runtime",
  "yinz-session",
  "yinz-steel",
- "yinz-steel-builtins",
  "yinz-storage",
  "yinz-terminal",
  "yinz-test-support",
@@ -8026,7 +8022,6 @@ dependencies = [
  "yinz-runtime",
  "yinz-screen",
  "yinz-server-os",
- "yinz-steel-builtins",
  "yinz-storage",
  "yinz-terminal",
  "yinz-test-support",
@@ -8108,24 +8103,6 @@ dependencies = [
  "yinz-test-support",
  "yinz-tile",
  "yinz-tile-markdown",
- "yinz-types",
-]
-
-[[package]]
-name = "yinz-steel-builtins"
-version = "0.1.2-alpha.44"
-dependencies = [
- "anyhow",
- "kdl",
- "regex",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
- "yinz-builtins",
- "yinz-config",
- "yinz-plugin-sdk",
- "yinz-runtime",
- "yinz-steel",
  "yinz-types",
 ]
 

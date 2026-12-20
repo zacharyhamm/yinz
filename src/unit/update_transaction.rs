@@ -11,11 +11,15 @@ impl Installation {
     fn new(existing_builtins: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("release");
-        fs::create_dir_all(source.join("plugins/builtins/nested")).unwrap();
+        fs::create_dir_all(source.join("plugins/builtins/web/static/vendor")).unwrap();
         fs::write(source.join("yinz"), b"new binary").unwrap();
-        fs::write(source.join("plugins/builtins/main.scm"), b"new plugin").unwrap();
         fs::write(
-            source.join("plugins/builtins/nested/library.scm"),
+            source.join("plugins/builtins/web/static/app.js"),
+            b"new plugin",
+        )
+        .unwrap();
+        fs::write(
+            source.join("plugins/builtins/web/static/vendor/LICENSE-htm.txt"),
             b"new library",
         )
         .unwrap();
@@ -23,8 +27,12 @@ impl Installation {
         fs::write(&binary, b"old binary").unwrap();
         let data = directory.path().join("data");
         if existing_builtins {
-            fs::create_dir_all(data.join("plugins/builtins")).unwrap();
-            fs::write(data.join("plugins/builtins/main.scm"), b"old plugin").unwrap();
+            fs::create_dir_all(data.join("plugins/builtins/web/static")).unwrap();
+            fs::write(
+                data.join("plugins/builtins/web/static/app.js"),
+                b"old plugin",
+            )
+            .unwrap();
             fs::write(data.join("plugins/builtins/custom.scm"), b"custom plugin").unwrap();
         }
         Self {
@@ -51,7 +59,7 @@ impl Installation {
     fn assert_old(&self) {
         assert_eq!(fs::read(&self.binary).unwrap(), b"old binary");
         assert_eq!(
-            fs::read(self.data.join("plugins/builtins/main.scm")).unwrap(),
+            fs::read(self.data.join("plugins/builtins/web/static/app.js")).unwrap(),
             b"old plugin"
         );
         assert_eq!(
@@ -63,11 +71,15 @@ impl Installation {
     fn assert_new(&self) {
         assert_eq!(fs::read(&self.binary).unwrap(), b"new binary");
         assert_eq!(
-            fs::read(self.data.join("plugins/builtins/main.scm")).unwrap(),
+            fs::read(self.data.join("plugins/builtins/web/static/app.js")).unwrap(),
             b"new plugin"
         );
         assert_eq!(
-            fs::read(self.data.join("plugins/builtins/nested/library.scm")).unwrap(),
+            fs::read(
+                self.data
+                    .join("plugins/builtins/web/static/vendor/LICENSE-htm.txt")
+            )
+            .unwrap(),
             b"new library"
         );
     }
@@ -86,7 +98,7 @@ fn update_transaction_prepare_does_not_publish_and_survives_helper_exit() {
     installation.assert_new();
     assert_eq!(fs::read(resumed.binary()).unwrap(), b"old binary");
     assert_eq!(
-        fs::read(resumed.generation().join("main.scm")).unwrap(),
+        fs::read(resumed.generation().join("web/static/app.js")).unwrap(),
         b"old plugin"
     );
     assert_eq!(
@@ -244,7 +256,7 @@ fn update_transaction_refuses_changed_ownership_without_destroying_backups() {
     );
     assert_eq!(fs::read(transaction.binary()).unwrap(), b"old binary");
     assert_eq!(
-        fs::read(transaction.generation().join("main.scm")).unwrap(),
+        fs::read(transaction.generation().join("web/static/app.js")).unwrap(),
         b"old plugin"
     );
 }
@@ -253,7 +265,7 @@ fn update_transaction_refuses_changed_ownership_without_destroying_backups() {
 fn update_transaction_rejects_symlinks_before_touching_active_files() {
     let installation = Installation::new(true);
     std::os::unix::fs::symlink(
-        "main.scm",
+        "web/static/app.js",
         installation.source.join("plugins/builtins/link.scm"),
     )
     .unwrap();
@@ -605,7 +617,7 @@ fn update_transaction_finished_binary_can_update_another_data_directory() {
     next.publish().unwrap();
     next.commit().unwrap();
     assert_eq!(
-        fs::read(other_data.join("plugins/builtins/main.scm")).unwrap(),
+        fs::read(other_data.join("plugins/builtins/web/static/app.js")).unwrap(),
         b"new plugin"
     );
     assert_eq!(

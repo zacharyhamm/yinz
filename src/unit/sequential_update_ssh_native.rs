@@ -46,7 +46,7 @@ impl RemoteWindow {
             executable.canonicalize().unwrap()
         };
         let xdg = sessions.local.root.path().join("window-xdg");
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &xdg.join("yinz")).unwrap();
+        yinz_runtime::builtin_generation::install(&xdg.join("yinz")).unwrap();
         let operation = uuid::Uuid::new_v4().to_string();
         let release = crate::update::Release {
             channel,
@@ -104,7 +104,7 @@ impl RemoteWindow {
             .join(format!("window-release-{}", self.staged));
         fs::create_dir(&prepared).unwrap();
         yinz_test_support::copy_executable(&shim_binary(), &prepared.join("yinz"));
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &prepared).unwrap();
+        yinz_runtime::builtin_generation::install(&prepared).unwrap();
         let data = self.xdg.join("yinz");
         drop(Transaction::prepare(&prepared, &self.executable, &data, &self.operation).unwrap());
         write_receipt(&data, &self.executable, &self.operation, &self.release);

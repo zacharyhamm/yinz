@@ -594,7 +594,7 @@ impl Session {
     fn start_with_command(setup: impl FnOnce(&Path, &mut Command), attach: bool) -> Self {
         let mut session = Self(tempfile::tempdir().unwrap(), String::new(), None);
         let dir = session.0.path();
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &dir.join("yinz")).unwrap();
+        yinz_runtime::builtin_generation::install(&dir.join("yinz")).unwrap();
         assert!(Command::new("git")
             .arg("init")
             .arg("--quiet")
@@ -2850,8 +2850,7 @@ plugins {{
     fn manifest_cli_unit_prefers_managed_targets_over_aliases() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &root.join("yinz"))
-            .unwrap();
+        yinz_runtime::builtin_generation::install(&root.join("yinz")).unwrap();
         let plugins = root.join("plugins");
         fs::create_dir_all(plugins.join("demo")).unwrap();
         fs::write(
@@ -3666,11 +3665,13 @@ fn builtin_sdk_integration_driver() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let data = root.join("yinz");
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data).unwrap();
+    yinz_runtime::builtin_generation::install(&data).unwrap();
     let installed = data.join("plugins/builtins");
     for dir in ["testing", "bar"] {
-        yinz_steel_builtins::copy_tree(
-            &yinz_steel_builtins::fixture_dir().join(dir),
+        yinz_runtime::builtin_generation::copy_tree(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("yinz-steel/fixtures")
+                .join(dir),
             &installed.join(dir),
         )
         .unwrap();
@@ -3702,8 +3703,7 @@ fn builtin_sdk_integration_driver() {
             .output()
             .unwrap()
     };
-    let fixture =
-        include_str!("../../yinz-steel-builtins/fixtures/test-fixture.integration.test.scm");
+    let fixture = include_str!("../../yinz-steel/fixtures/test-fixture.integration.test.scm");
     fs::write(&driver, fixture).unwrap();
     for kind in ["integration", "all"] {
         let report = success(run("test-fixture", kind));

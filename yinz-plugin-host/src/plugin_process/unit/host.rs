@@ -420,10 +420,8 @@ fn expected_builtin_pane(name: &str) -> PaneDeclaration {
 
 #[test]
 fn migrated_builtins_load_through_the_real_host_dispatcher() {
-    let plain = BTreeMap::new();
-    let duplicate = BTreeMap::from([("duplicate_focused".to_owned(), "true".to_owned())]);
     let data = tempfile::tempdir().unwrap();
-    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    yinz_runtime::builtin_generation::install(data.path()).unwrap();
     let installed = data.path().join("plugins/builtins");
     for &name in yinz_runtime::consts::BUILTIN_PLUGIN_NAMES {
         let builtin = yinz_runtime::builtins::lookup(name).unwrap();
@@ -432,54 +430,15 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
             expected_builtin_pane(name),
             "{name}"
         );
-        if builtin.destination == yinz_runtime::builtins::Destination::Sdk {
-            for suffix in ["scm", "test.scm", "integration.test.scm"] {
-                assert!(!installed.join(format!("{name}.{suffix}")).exists());
-            }
-            if name == "web" {
-                for file in ["app.js", "login.js", "app.css", "manifest.webmanifest"] {
-                    let file = installed.join("web/static").join(file);
-                    assert!(file.is_file(), "missing {}", file.display());
-                }
-            }
-            continue;
+        for suffix in ["scm", "test.scm", "integration.test.scm"] {
+            assert!(!installed.join(format!("{name}.{suffix}")).exists());
         }
-        let source = yinz_steel_builtins::fixture_source(name).unwrap();
-        let declaration = pane_declaration(&source)
-            .unwrap_or_else(|error| panic!("{name} pane declaration: {error:#}"));
-        assert_eq!(declaration, expected_builtin_pane(name), "{name}");
-        let mut env = env();
-        env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(
-            &yinz_types::input::layout::RunPlugin {
-                location: RunPluginLocation::Yinz(yinz_types::data::PluginTag::new(name)),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        env.data_owner = yinz_runtime::plugin_location::location_url(&env.plugin_config.location);
-        let mut plugin = PluginProcess::new(
-            &source,
-            &yinz_steel_builtins::asset_dir().join(format!("{name}.scm")),
-            env,
-            Arc::default(),
-        )
-        .unwrap_or_else(|error| panic!("{name} initialization: {error:#}"));
-        for configuration in [&plain, &duplicate] {
-            assert_eq!(
-                plugin
-                    .pane_declared(configuration)
-                    .unwrap_or_else(|error| panic!("{name} evaluated declaration: {error:#}")),
-                declaration.applies(configuration),
-                "{name} with {configuration:?}"
-            );
+        if name == "web" {
+            for file in ["app.js", "login.js", "app.css", "manifest.webmanifest"] {
+                let file = installed.join("web/static").join(file);
+                assert!(file.is_file(), "missing {}", file.display());
+            }
         }
-        plugin
-            .load(&BTreeMap::new(), true)
-            .unwrap_or_else(|error| panic!("{name} load: {error:#}"));
-        plugin
-            .render(20, 80)
-            .unwrap_or_else(|error| panic!("{name} render: {error:#}"));
-        plugin.dispose_with_cleanup(true);
     }
 }
 
@@ -490,8 +449,8 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let folders = [
         "yinz-plugin-host/src/unit/plugin_tests/fixtures",
-        "yinz-steel-builtins/fixtures",
-        "yinz-steel-builtins/fixtures/testing-fixtures",
+        "yinz-steel/fixtures",
+        "yinz-steel/fixtures/testing-fixtures",
         "example-plugins",
     ];
     let mut checked = 0;
