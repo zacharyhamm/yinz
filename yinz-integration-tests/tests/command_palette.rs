@@ -820,7 +820,7 @@ fn highlight_destination(
     });
     yinz.send_stdin(query.as_bytes());
     yinz.wait_until("destination highlighted", |s| {
-        highlighted(s, row) && !s.contains("Loading")
+        s.contains(&format!("> {query}")) && highlighted(s, row) && !s.contains("Loading")
     });
 }
 
@@ -891,7 +891,8 @@ fn command_palette_switches_to_a_live_session() {
     });
     source.send_stdin(destination.session_name().as_bytes());
     source.wait_until("live session is offered", |snapshot| {
-        snapshot.contains(&format!("› Local / {}", destination.session_name()))
+        snapshot.contains(&format!("> {}", destination.session_name()))
+            && snapshot.contains(&format!("› Local / {}", destination.session_name()))
             && snapshot.contains("Running")
             && !snapshot.contains("Loading")
     });
@@ -1004,7 +1005,8 @@ fn command_palette_offers_saved_sessions_and_keeps_source_when_resurrection_fail
     });
     source.send_stdin(name.as_bytes());
     source.wait_until("exited session is offered", |snapshot| {
-        snapshot.contains(&format!("› Local / {name}"))
+        snapshot.contains(&format!("> {name}"))
+            && snapshot.contains(&format!("› Local / {name}"))
             && snapshot.contains("Saved")
             && !snapshot.contains("Loading")
     });

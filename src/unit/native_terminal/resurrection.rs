@@ -1406,10 +1406,12 @@ keybinds { normal { bind "Ctrl Alt p" { ToggleCommandPalette; }; }; }
                         ) => {},
                     Err(e) => panic!("reading palette: {e}"),
                 }
-                if markers.iter().all(|m| text.0.contains(m)) {
-                    return Some(());
+                // A previous frame can still highlight the destination before the query appears.
+                let mut remaining = text.0.as_str();
+                for marker in markers {
+                    remaining = remaining.split_once(marker)?.1;
                 }
-                None
+                Some(())
             },
         );
     };

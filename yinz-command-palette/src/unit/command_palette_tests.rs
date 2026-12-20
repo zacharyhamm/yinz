@@ -4615,10 +4615,11 @@ fn provider_refresh_highlights_the_best_match_of_a_new_query() {
     key(&mut view.palette, BareKey::Down);
     view.palette.insert_text("q");
     // The rows still answer the old query, so painting them does not hold one.
-    view.paint();
+    assert!(!view.paint().contains('›'));
     assert_eq!(view.palette.held_id(), None);
     assert_eq!(view.enter(), None);
     view.reply(&["c", "b"]);
+    assert!(view.paint().contains("› Row c"));
     assert_eq!(view.highlighted(), Some("c"));
     assert_eq!(view.enter().as_deref(), Some("c"));
 

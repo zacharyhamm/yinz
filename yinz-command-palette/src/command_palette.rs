@@ -1092,6 +1092,15 @@ impl CommandPalette {
         self.frame.picker == Some(EntryKind::Agent)
     }
 
+    fn awaiting_source_selection(&self) -> bool {
+        !self.frame.selection_explicit
+            && self
+                .frame
+                .source
+                .as_ref()
+                .is_some_and(|source| source.answered.as_deref() != Some(self.query()))
+    }
+
     pub fn selected_entry(&self) -> Option<&Entry> {
         if self.frame.selected_status.is_some() || self.selection_required() {
             return None;
@@ -1861,11 +1870,13 @@ impl CommandPalette {
             },
             BareKey::Enter if key.has_no_modifiers() => {
                 if let Some(entry) = self.selected_entry() {
-                    if self.frame.source.as_ref().is_some_and(|source| {
-                        source.await_draw
-                            || (!self.frame.selection_explicit
-                                && source.answered.as_deref() != Some(self.query()))
-                    }) {
+                    if self.awaiting_source_selection()
+                        || self
+                            .frame
+                            .source
+                            .as_ref()
+                            .is_some_and(|source| source.await_draw)
+                    {
                         return Outcome::None;
                     }
                     if self.is_status(&entry.id) {
@@ -2936,7 +2947,8 @@ impl CommandPalette {
     /// One row of the result list at terminal row `y`.
     fn list_row(&self, layout: &CommandPaletteLayout, y: usize, width: usize) -> RowContent {
         let row = layout.result_rows.get(y - layout.options_y);
-        let is_selected = row.is_some_and(|row| self.row_selected(row));
+        let is_selected =
+            row.is_some_and(|row| self.row_selected(row)) && !self.awaiting_source_selection();
         let mut content = RowContent {
             style: if is_selected {
                 RowStyle::Selected

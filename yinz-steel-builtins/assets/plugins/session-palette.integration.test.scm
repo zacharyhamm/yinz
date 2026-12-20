@@ -23,7 +23,8 @@
     (open-command "Find pane…") (test-wait-for-text "[terminal_0]")
     (s-text "terminal_0")
     (test-wait-for "the other pane is highlighted" (lambda ()
-        (t-any (lambda (line) (string-contains? line "› [terminal_0]")) (split-many (s-screen) "\n"))))
+        (let ([screen (s-screen)])
+          (and (string-contains? screen "> terminal_0") (string-contains? screen "› [terminal_0]")))))
     (s-key "Enter")
     (test-wait-for "the chosen pane is focused" (lambda () (let ([pane (focused)]) (and pane (= 0 (hash-ref pane "id"))))))
     ;; The pane is focused before the palette closes, and the shortcut would close an open palette.
