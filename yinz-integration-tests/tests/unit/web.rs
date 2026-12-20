@@ -720,6 +720,7 @@ fn web_agents_configured_external_fixture_native_list_history_guarded_screen_and
 
 #[test]
 fn web_sdk_authenticated_routes_pages_assets_and_failures() {
+    use serde_json::json;
     yinz_integration_tests::test_env::init();
     let dir = private_data();
     set(dir.path());
@@ -773,8 +774,19 @@ fn web_sdk_authenticated_routes_pages_assets_and_failures() {
         assert!(response.starts_with("HTTP/1.1 500"));
         assert!(!response.contains("hidden"));
     }
-    assert!(api(addr, "POST", "/api/json", Some(&token), "{").starts_with("HTTP/1.1 400"));
-    assert!(api(addr, "POST", "/api/json", Some(&token), "null").ends_with("null"));
+    for (body, status, expected) in [
+        ("null", 200, json!(null)),
+        (r#"{"items":[1,true]}"#, 200, json!({"items":[1,true]})),
+        ("{", 400, json!({"error":{"code":"bad_json"}})),
+    ] {
+        let reply = call(addr, "POST", "/api/json", Some(&token), body);
+        assert_eq!(reply.status, status, "{reply}");
+        assert_eq!(
+            reply.header("content-type"),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(reply.json(), expected);
+    }
     assert!(api(addr, "POST", "/api/republish", Some(&token), "{}").starts_with("HTTP/1.1 200"));
     wait_public(addr, "/", "updated");
     if let Some(script) = std::env::var_os("YINZ_WEB_BROWSER_SMOKE") {

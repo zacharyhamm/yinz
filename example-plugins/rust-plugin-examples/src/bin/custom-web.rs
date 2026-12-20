@@ -21,8 +21,16 @@ fn page(title: &str) -> String {
     )
 }
 fn respond(h: &mut Host<'_>, id: u64, status: u16, body: &str) -> Result<(), Error> {
-    let response =
-        json!({"status":status,"headers":{"content-type":"text/plain; charset=utf-8"},"body":body});
+    respond_with_type(h, id, status, "text/plain; charset=utf-8", body)
+}
+fn respond_with_type(
+    h: &mut Host<'_>,
+    id: u64,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) -> Result<(), Error> {
+    let response = json!({"status":status,"headers":{"content-type":content_type},"body":body});
     h.raw_json(json!({"HttpRespond":{"request_id":id,"response":response.to_string()}}))?;
     Ok(())
 }
@@ -48,12 +56,21 @@ fn route(h: &mut Host<'_>, request: Json, id: u64) -> Result<(), Error> {
                 respond(h, id, 500, "request failed")
             })
             .map(drop),
-        ("/api/json", "POST") => match request["body"]
-            .as_str()
-            .and_then(|s| s.parse::<Json>().ok())
-        {
-            Some(value) => respond(h, id, 200, &value.to_string()),
-            None => respond(h, id, 400, "invalid JSON"),
+        ("/api/json", "POST") => {
+            let (status, body) = match request["body"]
+                .as_str()
+                .and_then(|s| s.parse::<Json>().ok())
+            {
+                Some(value) => (200, value),
+                None => (400, json!({"error":{"code":"bad_json"}})),
+            };
+            respond_with_type(
+                h,
+                id,
+                status,
+                "application/json; charset=utf-8",
+                &body.to_string(),
+            )
         },
         ("/api/republish", "POST") => {
             publish(h, "/", &page("updated"))?;
