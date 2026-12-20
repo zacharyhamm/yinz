@@ -1571,6 +1571,13 @@ impl Screen {
         }
         if let Some(local) = local_tooltips {
             for (id, _) in local {
+                // A remaining mounted tooltip leaves with its container. Detaching just
+                // the child would start a sibling load in the departing tab.
+                let pane = PaneId::Plugin(id);
+                if self.core.tabs[&tab_index].pane_tabs_of(pane).is_some() {
+                    self.close_pane_explicitly(pane, None);
+                    continue;
+                }
                 self.remove_plugin_pane_quietly(id);
                 self.unload_paneless_plugin(id);
             }

@@ -140,7 +140,12 @@ impl Screen {
                 return Ok(None);
             },
         };
-        let info = self.pane_tabs_tab_mut(id)?.pane_tabs_info(id);
+        // Retry and CloseChild can retire the last slot after validating the target.
+        let info = self
+            .core
+            .tabs
+            .values()
+            .find_map(|tab| tab.pane_tabs_info(id));
         self.log_and_report_session_state()
             .context("failed to report pane tabs state")?;
         Ok(info)

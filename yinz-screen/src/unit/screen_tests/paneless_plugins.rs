@@ -2826,6 +2826,7 @@ fn compact_tooltip_hidden_companion_rejects_group_warp_and_keeps_terminal() {
 fn mount_compact_tooltip(
     harness: &mut Harness,
     active: usize,
+    slots: usize,
 ) -> yinz_types::pane_tabs::PaneTabsId {
     harness.screen.add_client(ClientId::new(2)).unwrap();
     assert!(add_compact_tooltip(harness, CLIENT));
@@ -2836,19 +2837,18 @@ fn mount_compact_tooltip(
         initial_cwd: None,
         configuration: BTreeMap::new(),
     };
+    let mut tabs = vec![
+        descriptor("Help", "yinz:compact-bar"),
+        descriptor("Files", "yinz:strider"),
+        descriptor("Other", "yinz:status-bar"),
+    ];
+    tabs.truncate(slots);
     harness
         .screen
         .pane_tabs_command(
             PaneTabsCommand::Mount {
                 pane_id: PaneId::Plugin(PLUGIN),
-                layout: PaneTabsLayout {
-                    active,
-                    tabs: vec![
-                        descriptor("Help", "yinz:compact-bar"),
-                        descriptor("Files", "yinz:strider"),
-                        descriptor("Other", "yinz:status-bar"),
-                    ],
-                },
+                layout: PaneTabsLayout { active, tabs },
                 existing: 0,
             },
             CLIENT,
@@ -2862,7 +2862,7 @@ fn mount_compact_tooltip(
 fn compact_tooltip_mounted_retirement_promotes_an_unloaded_or_pending_sibling() {
     for migrate in [false, true] {
         let mut harness = Harness::new();
-        let id = mount_compact_tooltip(&mut harness, usize::from(!migrate));
+        let id = mount_compact_tooltip(&mut harness, usize::from(!migrate), 3);
         if migrate {
             let (reply, _result) = crossbeam::channel::bounded(1);
             harness
@@ -2912,10 +2912,79 @@ fn compact_tooltip_mounted_retirement_promotes_an_unloaded_or_pending_sibling() 
 }
 
 #[test]
-fn compact_tooltip_parked_member_blocks_direct_transfer_and_is_omitted_on_save_and_warp() {
+fn compact_tooltip_last_slot_retirement_returns_absence_once() {
+    for retry in [false, true] {
+        let mut harness = Harness::new();
+        let id = mount_compact_tooltip(&mut harness, 0, 1);
+        let command = if retry {
+            PaneTabsCommand::Retry { id, index: 0 }
+        } else {
+            PaneTabsCommand::CloseChild { id, index: 0 }
+        };
+        assert!(harness
+            .screen
+            .pane_tabs_command(command.clone(), CLIENT)
+            .unwrap()
+            .is_none());
+        assert!(!harness.has_pane(PLUGIN));
+        assert!(harness
+            .plugin
+            .try_iter()
+            .any(|(op, _)| matches!(op, PluginInstruction::Unload(PLUGIN))));
+        assert!(harness
+            .screen
+            .pane_tabs_command(command, CLIENT)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown pane tabs"));
+    }
+}
+
+fn release_tooltip_tab_terminals(
+    terminals: Vec<TerminalId>,
+) -> Vec<(
+    TerminalId,
+    Result<yinz_bus::warp::ReleasedPaneForWarp, String>,
+)> {
     use yinz_types::internal_ids::SupervisorId;
+    terminals
+        .into_iter()
+        .map(|id| {
+            (
+                id,
+                Ok(released_for_warp(ReleasedPane::Local(ReleasedPtyHost {
+                    host_id: SupervisorId::new("terminal"),
+                    host_pid: ProcessId::new(1),
+                    control_socket: Some("/tmp/terminal.sock".into()),
+                }))),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn compact_tooltip_whole_tab_departure_does_not_load_a_dormant_sibling() {
     let mut harness = Harness::new();
-    let id = mount_compact_tooltip(&mut harness, 2);
+    mount_compact_tooltip(&mut harness, 0, 3);
+    let screen = &mut harness.screen;
+    let (tab, terminals, prepared) = screen.check_tab_can_be_warped(None, CLIENT).unwrap();
+    assert_eq!(terminals, [TerminalId::new(1)]);
+    let released = release_tooltip_tab_terminals(terminals);
+    screen
+        .take_released_tab_for_warp(None, tab, released, prepared)
+        .unwrap();
+    assert!(!harness.has_pane(PLUGIN));
+    assert!(closes_pty_pane(&harness.pty_instructions(), PLUGIN));
+    assert!(!harness
+        .plugin
+        .try_iter()
+        .any(|(op, _)| matches!(op, PluginInstruction::LoadPaneTab { .. })));
+}
+
+#[test]
+fn compact_tooltip_parked_member_blocks_direct_transfer_and_is_omitted_on_save_and_warp() {
+    let mut harness = Harness::new();
+    let id = mount_compact_tooltip(&mut harness, 2, 3);
     let other = PluginId::new(8);
     let screen = &mut harness.screen;
     screen
@@ -2946,19 +3015,7 @@ fn compact_tooltip_parked_member_blocks_direct_transfer_and_is_omitted_on_save_a
         .unwrap();
     prepared.capture_pane_metadata(&screen.core.tabs[&tab_id]);
     check(prepared.floating_layout[0].pane_tabs.as_ref().unwrap());
-    let released = terminals
-        .into_iter()
-        .map(|id| {
-            (
-                id,
-                Ok(released_for_warp(ReleasedPane::Local(ReleasedPtyHost {
-                    host_id: SupervisorId::new("terminal"),
-                    host_pid: ProcessId::new(1),
-                    control_socket: Some("/tmp/terminal.sock".into()),
-                }))),
-            )
-        })
-        .collect();
+    let released = release_tooltip_tab_terminals(terminals);
     let moved = screen
         .take_released_tab_for_warp(None, tab_id, released, prepared)
         .unwrap();
@@ -2970,7 +3027,7 @@ fn compact_tooltip_parked_member_blocks_direct_transfer_and_is_omitted_on_save_a
 fn compact_tooltip_retirement_preserves_a_loaded_sibling_and_its_selection() {
     for displayed in [false, true] {
         let mut harness = Harness::new();
-        let id = mount_compact_tooltip(&mut harness, 2);
+        let id = mount_compact_tooltip(&mut harness, 2, 3);
         let other = PluginId::new(8);
         let screen = &mut harness.screen;
         screen
