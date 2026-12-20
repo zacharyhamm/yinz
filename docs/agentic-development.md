@@ -55,7 +55,8 @@ On an archived run, `Enter` moves into the run's history, and a second `Enter` r
 Use `/` to search history and `r` to resume a selected archived run. A resume that starts puts the panel away.
 A run that was active when its session on this host was killed is listed as `Session stopped` and can be resumed too.
 Such a run stays out of the archive while an agent can still be on it: while any session on this host has the conversation open, or a running session does not say which agents it has.
-A server that crashes leaves its panes running. Find them with `yinz pty-host list`. Take one over with `yinz pty-host adopt <id>`, or end them all with `yinz kill-session <name>`, after which the run can be resumed.
+A server that crashes leaves its panes running. Find them with `yinz pty-host list`. Take one over with `yinz pty-host adopt <id>`, or end them all with `yinz kill-session <name>`, if they are still orphaned.
+An adopted pane keeps active runs from its former session out of the archive until its command ends, even before the agent reports again. Older supervisors cannot report former sessions, so their running panes can also hide stopped sessions’ runs.
 A run on a remote machine is not listed, because that machine keeps its panes for a while after the session is gone.
 `D` and `F` open **New agent** to duplicate or fork the selected agent.
 The panel stays up under the launcher, so `Esc` in the launcher returns the keyboard to the Agents list; an agent it starts is focused, which puts the panel away.

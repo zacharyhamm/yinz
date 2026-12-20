@@ -95,22 +95,36 @@ pub fn statuses(sockets: &Path) -> Result<Vec<HostStatus>> {
         .collect())
 }
 
-/// The sessions with a pane under `sockets` whose command is still running, whether or not the
-/// session itself is.
-///
+/// Current and former sessions of commands still running under `sockets`.
+#[derive(Default)]
+pub struct ProcessSessions {
+    pub current: BTreeSet<SessionName>,
+    pub previous: BTreeSet<SessionName>,
+}
+
 /// Fails when a supervisor does not answer, unlike [`statuses`]: the caller asks in order to
 /// learn that nothing is left, and a missing answer does not show that.
-pub fn sessions_with_processes(sockets: &Path) -> Result<BTreeSet<SessionName>> {
+pub fn sessions_with_processes(sockets: &Path) -> Result<ProcessSessions> {
     sessions_with_processes_in(&protocol::socket_dir(sockets))
 }
 
-pub(crate) fn sessions_with_processes_in(dir: &Path) -> Result<BTreeSet<SessionName>> {
-    Ok(collect_from_checked(dir, true)?
-        .into_iter()
-        .filter(|entry| entry.status.child_exit_status.is_none())
+pub(crate) fn sessions_with_processes_in(dir: &Path) -> Result<ProcessSessions> {
+    let mut sessions = ProcessSessions::default();
+    for entry in collect_from_checked(dir, true)? {
+        let status = entry.status;
         // A broker's panes name no session: they belong to one on another machine.
-        .filter_map(|entry| entry.status.session_name)
-        .collect())
+        if let Some(name) = status.session_name
+            && status.child_exit_status.is_none()
+        {
+            sessions.current.insert(name);
+            sessions.previous.extend(
+                status
+                    .previous_sessions
+                    .context("unknown previous pane owners")?,
+            );
+        }
+    }
+    Ok(sessions)
 }
 
 pub fn list(sockets: &Path, as_json: bool) -> Result<()> {

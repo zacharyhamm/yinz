@@ -1049,6 +1049,7 @@ fn commands_in_an_adopted_pane_reach_the_adopting_session() {
                 started_at_unix: yinz_types::units::UnixSeconds::new(0),
                 attached: true,
                 supports_relabel: true,
+                previous_sessions: Some(vec![]),
                 child_exit_status: None,
                 child_group_terminated: false,
                 buffered_bytes: 0,

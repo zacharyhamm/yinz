@@ -3,6 +3,7 @@ use super::*;
 fn status() -> protocol::HostStatus {
     protocol::HostStatus {
         supports_relabel: true,
+        previous_sessions: Some(vec![]),
         child_group_terminated: false,
         host_id: SupervisorId::new("abcdef012345"),
         session_name: Some("after-warp".into()),

@@ -378,6 +378,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     };
 
     let mut ctx = HostContext {
+        previous_sessions: Some(vec![]),
         host_id,
         host_pid,
         label,
@@ -454,6 +455,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
 }
 
 struct HostContext {
+    previous_sessions: Option<Vec<SessionName>>,
     host_id: SupervisorId,
     host_pid: ProcessId,
     label: String,
@@ -498,6 +500,7 @@ impl HostContext {
             started_at_unix: self.started_at_unix,
             attached: self.state == State::Attached,
             supports_relabel: true,
+            previous_sessions: self.previous_sessions.clone(),
             child_exit_status: self.session.as_ref().and_then(|s| s.exit_status),
             child_group_terminated: self
                 .session
@@ -1064,6 +1067,19 @@ fn attach(
     // Publish the proposed owner in the reply, but commit only after both sends succeed.
     let mut status = ctx.status();
     status.terminal_id = terminal_id.get();
+    // Adoption loses the pane's agent record. Keep the old owner visible to history
+    // even across repeated transfers, falling back to unknown to bound the wire size.
+    if ctx.session_name != session_name
+        && let (Some(old), Some(previous)) = (&ctx.session_name, &mut status.previous_sessions)
+        && !previous.contains(old)
+    {
+        if previous.len() < 64 {
+            previous.push(old.clone());
+        } else {
+            status.previous_sessions = None;
+        }
+    }
+    let previous_sessions = status.previous_sessions.clone();
     status.session_name = session_name.clone();
     status.attached = true;
     status.buffered_bytes = 0;
@@ -1101,6 +1117,7 @@ fn attach(
     }
 
     ctx.terminal_id = terminal_id;
+    ctx.previous_sessions = previous_sessions;
     ctx.session_name = session_name;
     ctx.label = match ctx.session_name.as_ref() {
         Some(name) => format!("{name}/{terminal_id}"),

@@ -245,6 +245,9 @@ pub struct HostStatus {
     pub attached: bool,
     #[serde(default)]
     pub supports_relabel: bool,
+    /// Sessions this process left on attach. Older supervisors cannot rule out an adoption.
+    #[serde(default)]
+    pub previous_sessions: Option<Vec<SessionName>>,
     /// `Some(status)` once the child has exited; `None` while it is running.
     pub child_exit_status: Option<Option<i32>>,
     /// The whole owned process group is gone, including children of an exited wrapper.

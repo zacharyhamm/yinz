@@ -88,7 +88,7 @@ impl Remaining {
         if info.name.is_empty() {
             bail!("this session's agents are not known yet");
         }
-        let sessions = crate::pty_host::cli::sessions_with_processes(paths.socket_dir())
+        let mut sessions = crate::pty_host::cli::sessions_with_processes(paths.socket_dir())
             .context("cannot tell which panes are still running")?;
         let running = get_sessions_with_status(paths)
             .map_err(std::io::Error::from)
@@ -97,7 +97,7 @@ impl Remaining {
             .into_iter()
             .filter(|(_, _, status)| *status != SessionProbe::Absent)
             .map(|(name, _, _)| name)
-            .chain(sessions.iter().cloned())
+            .chain(sessions.current.iter().cloned())
             .collect();
         let current = info.name.clone();
         others.remove(&current);
@@ -107,7 +107,11 @@ impl Remaining {
                 .with_context(|| format!("cannot tell which agents session {name} has"))?;
             agents.extend(live_agents(info));
         }
-        Ok(Self { sessions, agents })
+        sessions.current.append(&mut sessions.previous);
+        Ok(Self {
+            sessions: sessions.current,
+            agents,
+        })
     }
 
     fn may_have_agent_on(&self, run: &AgentRunHeader) -> bool {

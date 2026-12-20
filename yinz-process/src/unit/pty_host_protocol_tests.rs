@@ -299,6 +299,7 @@ fn wire_winsizes(tc: &hegel::TestCase) -> WireWinsize {
 fn host_statuses(tc: &hegel::TestCase) -> HostStatus {
     HostStatus {
         supports_relabel: true,
+        previous_sessions: Some(vec![]),
         child_group_terminated: false,
         host_id: SupervisorId::new(tc.draw(generators::text())),
         session_name: tc
@@ -750,6 +751,7 @@ fn a_full_ring_fits_in_one_frame() {
         },
         status: HostStatus {
             supports_relabel: true,
+            previous_sessions: Some(vec![]),
             child_group_terminated: false,
             host_id: SupervisorId::new("a3f1c2d4e5b6".to_owned()),
             session_name: Some("a-session-with-a-name".to_owned().into()),

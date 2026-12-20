@@ -143,6 +143,7 @@ fn an_age_from_the_future_is_reported_as_zero_rather_than_underflowing() {
 fn host_statuses(tc: &hegel::TestCase) -> HostStatus {
     HostStatus {
         supports_relabel: true,
+        previous_sessions: Some(vec![]),
         child_group_terminated: false,
         host_id: SupervisorId::new(tc.draw(generators::text())),
         session_name: tc
@@ -705,7 +706,7 @@ fn sessions_with_processes_counts_every_running_pane_and_needs_every_answer() {
             "host_id": "id", "session_name": session, "terminal_id": 0,
             "command": "sleep", "cwd": null, "child_pid": 2, "host_pid": 1,
             "started_at_unix": 0, "attached": attached, "buffered_bytes": 0,
-            "child_exit_status": exited.then_some(0)
+            "previous_sessions": [], "child_exit_status": exited.then_some(0)
         })
     };
 
@@ -717,16 +718,23 @@ fn sessions_with_processes_counts_every_running_pane_and_needs_every_answer() {
     ]
     .map(|(name, status)| supervisor(name, Some(status)));
     let sessions = sessions_with_processes_in(dir.path()).expect("TEST");
-    let sessions: Vec<_> = sessions.iter().map(SessionName::as_str).collect();
+    let sessions: Vec<_> = sessions.current.iter().map(SessionName::as_str).collect();
     assert_eq!(sessions, ["attached", "orphaned"]);
     for supervisor in supervisors {
         supervisor.join().expect("TEST");
     }
+
+    let mut legacy = status(Some("legacy"), true, false);
+    legacy.as_object_mut().unwrap().remove("previous_sessions");
+    let legacy = supervisor("legacy", Some(legacy));
+    assert!(sessions_with_processes_in(dir.path()).is_err());
+    legacy.join().expect("TEST");
 
     let mute = supervisor("mute", None);
     assert!(sessions_with_processes_in(dir.path()).is_err());
     mute.join().expect("TEST");
     assert!(sessions_with_processes_in(&dir.path().join("absent"))
         .expect("TEST")
+        .current
         .is_empty());
 }

@@ -626,6 +626,7 @@ fn fake_supervisor_socket(
 fn a_status() -> HostStatus {
     HostStatus {
         supports_relabel: true,
+        previous_sessions: Some(vec![]),
         child_group_terminated: false,
         host_id: SupervisorId::new("abcdef012345".to_owned()),
         session_name: Some("client-tests".to_owned().into()),
@@ -1291,11 +1292,31 @@ fn an_orphan_counts_for_its_session_only_while_its_command_runs() {
         crate::pty_host::cli::sessions_with_processes_in(&socket_dir)
             .expect("the supervisor should answer")
     };
-    assert_eq!(sessions(), [SessionName::new("crashed")].into());
+    assert_eq!(sessions().current, [SessionName::new("crashed")].into());
+
+    let adopted = attach(AttachParams {
+        control_socket: &control_socket,
+        terminal_id: TerminalId::new(9),
+        session_name: Some("adopter".into()),
+    })
+    .unwrap()
+    .finish(recording_quit_cb(&reports), None);
+    let running = sessions();
+    assert_eq!(running.current, [SessionName::new("adopter")].into());
+    assert_eq!(running.previous, [SessionName::new("crashed")].into());
+    adopted.handle.release();
+    drop(adopted.master);
+    wait_until(
+        || query(&control_socket).is_ok_and(|status| !status.attached),
+        "the adopted pane to detach",
+    );
 
     std::fs::write(&exit, "").expect("failed to let the pane exit");
     wait_until(
-        || sessions().is_empty(),
+        || {
+            let running = sessions();
+            running.current.is_empty() && running.previous.is_empty()
+        },
         "the exited pane to stop counting for its session",
     );
     query(&control_socket).expect("the supervisor should outlive its pane's command");

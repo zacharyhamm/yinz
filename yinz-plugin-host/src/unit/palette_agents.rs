@@ -1502,7 +1502,7 @@ impl Supervisor {
             "host_id": session, "session_name": session, "terminal_id": 7,
             "command": "codex", "cwd": null, "child_pid": 2, "host_pid": 1,
             "started_at_unix": 0, "attached": false, "buffered_bytes": 0,
-            "child_exit_status": if has_process { None } else { Some(0) },
+            "previous_sessions": [], "child_exit_status": if has_process { None } else { Some(0) },
         });
         Self::start(session, Some(status))
     }
@@ -1716,6 +1716,19 @@ fn palette_history_resumes_a_stopped_sessions_run_only_when_no_agent_is_left_on_
     let supervisor = Supervisor::start("left-mute", None);
     check(false, "a supervisor does not say whose pane it runs");
     drop(supervisor);
+
+    // Adoption changes the label before the next hook restores the agent record.
+    here(vec![PaneInfo::default()]);
+    for (previous, can_resume) in [(owner, false), ("unrelated", true)] {
+        let status = serde_json::json!({
+            "host_id": "adopted", "session_name": "left-here", "terminal_id": 7,
+            "command": "sleep", "cwd": null, "child_pid": 2, "host_pid": 1,
+            "started_at_unix": 0, "attached": true, "buffered_bytes": 0,
+            "previous_sessions": [previous], "child_exit_status": null,
+        });
+        let _adopted = Supervisor::start("adopted", Some(status));
+        check(can_resume, previous);
+    }
 
     // This session.
     for (panes, can_resume, case) in [

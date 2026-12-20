@@ -572,6 +572,7 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
     );
     let (session, event_rx, wake_rx) = session_with_child(leader.child.take().unwrap());
     let mut ctx = HostContext {
+        previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
             .unwrap()
             .socket_dir()
@@ -1492,6 +1493,7 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
     let pty = openpty(None, None).unwrap();
     let (_reaped_tx, child_reaped) = mpsc::channel();
     let mut ctx = HostContext {
+        previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
             .unwrap()
             .socket_dir()

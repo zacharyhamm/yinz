@@ -56,6 +56,7 @@ impl Supervisor {
             started_at_unix: yinz_types::units::UnixSeconds::new(0),
             attached: true,
             supports_relabel: true,
+            previous_sessions: Some(vec![]),
             child_exit_status: None,
             child_group_terminated: false,
             buffered_bytes: 0,
