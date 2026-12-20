@@ -9055,8 +9055,7 @@ fn a_background_start_announces_its_id_before_the_guest_initializes() {
     let id = PluginId::new(test.bridge.next_plugin_id);
     test.bridge.plugin_executor.register_plugin(id);
     let release = test.hold_executor(id);
-    let path = test._dirs[0].path().join("web.scm");
-    std::fs::write(&path, "(void)").unwrap();
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "transport", "");
     let declaration = RunPluginOrAlias::RunPlugin(RunPlugin {
         location: RunPluginLocation::File(path),
         ..Default::default()
@@ -9083,7 +9082,7 @@ fn a_background_start_announces_its_id_before_the_guest_initializes() {
         "the load is queued behind the held executor"
     );
     release.send(()).unwrap();
-    test.settle(id);
+    finish_manifest(&mut test, id);
 
     let mut again = None;
     let (existing, _) = test
@@ -9095,28 +9094,42 @@ fn a_background_start_announces_its_id_before_the_guest_initializes() {
     test.bridge.unload_plugin(id).unwrap();
 }
 
-const WEB_TRANSPORT_HANDLER: &str = r#"
-(define pending '())
-(define count 0)
-(define (answer id body)
-  (yinz-command (hash "HttpRespond" (hash "request_id" id "response"
-    (yinz-json-string (hash "status" 200 "headers" (hash "content-type" "application/json") "body" body))))))
-(define (yinz-web-dispatch request)
-  (set! count (+ count 1))
-  (define id (hash-ref request "id"))
-  (cond
-    [(equal? (hash-ref request "path") "/api/pending") (set! pending (cons id pending))]
-    [(equal? (hash-ref request "path") "/api/flush")
-      (for-each (lambda (saved) (answer saved (number->string saved))) pending)
-      (set! pending '()) (answer id (number->string count))]
-    [(equal? (hash-ref request "path") "/api/crash") (error "fixture crash")]
-    [else (answer id (yinz-json-string (hash "count" count "request" request)))]) #f)
-"#;
+use loader_tests::manifest_runner::finish_manifest;
 
-fn web_transport_fixture(source: &str) -> (TestBridge, PluginId, u64) {
-    web_transport_fixture_with_site(source, Default::default())
+fn external_web(mode: &str, permissions: &str) -> (TestBridge, PluginId, u64) {
+    let mut test = TestBridge::new();
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), mode, permissions);
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    test.bridge.web = crate::web_host::WebHost::new(Some(Default::default()));
+    let plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
+        location: RunPluginLocation::File(path),
+        ..Default::default()
+    });
+    let web = test.bridge.web.clone();
+    let (id, _) = test
+        .bridge
+        .start_background_plugin_then(plugin, client, true, |id| web.set_target(Some(id)))
+        .unwrap();
+    finish_manifest(&mut test, id);
+    let generation = test.bridge.web.selected(id).unwrap();
+    (test, id, generation)
 }
-fn web_transport_fixture_with_site(
+
+#[test]
+fn external_fixture_web_publish_denial_is_recoverable() {
+    let (mut test, plugin, generation) = external_web("transport", "");
+    let witness = test.witness();
+    witness.watch(&[Cmd::Subscribe]);
+    let (_slot, _reply) = web_transport_request(&test, plugin, generation, 1, "/api/denied");
+    test.wait_for_executor(plugin);
+    assert_eq!(witness.snapshot().checked.len(), 1);
+    assert_eq!(test.bridge.web.selected(plugin), Some(generation));
+    test.bridge.unload_plugin(plugin).unwrap();
+}
+
+// Steel timer exception propagation is specific to the evaluator's deferred adapter.
+fn steel_timer_fixture(
     source: &str,
     site: yinz_types::web::SiteHandle,
 ) -> (TestBridge, PluginId, u64) {
@@ -9184,7 +9197,7 @@ fn web_transport_request(
 #[test]
 fn web_transport_real_host_reply_detached_actor_and_capacity_recovery() {
     use yinz_types::web::WebReply;
-    let (test, plugin, generation) = web_transport_fixture(WEB_TRANSPORT_HANDLER);
+    let (test, plugin, generation) = external_web("transport", r#"permissions "RunCommands""#);
     let w = test.witness();
     w.watch(&[Cmd::HttpRespond]);
     let (_, mut first) = web_transport_request(&test, plugin, generation, 1, "/api/echo");
@@ -9262,7 +9275,7 @@ fn web_transport_real_host_reply_detached_actor_and_capacity_recovery() {
     for c in &r.checked {
         r.verify(c);
     }
-    let (test, plugin, g) = web_transport_fixture(WEB_TRANSPORT_HANDLER);
+    let (test, plugin, g) = external_web("transport", r#"permissions "RunCommands""#);
     let w = test.witness();
     w.watch(&[Cmd::HttpRespond]);
     let actor = probe_client();
@@ -9313,7 +9326,7 @@ fn web_transport_real_host_reply_detached_actor_and_capacity_recovery() {
 #[test]
 fn web_transport_reload_fences_queued_delivery_and_closes_cloned_slots() {
     use yinz_types::web::WebReply;
-    let (mut test, plugin, generation) = web_transport_fixture(WEB_TRANSPORT_HANDLER);
+    let (mut test, plugin, generation) = external_web("transport", r#"permissions "RunCommands""#);
     let old_instance = test
         .bridge
         .plugin_map
@@ -9332,7 +9345,7 @@ fn web_transport_reload_fences_queued_delivery_and_closes_cloned_slots() {
     ));
     assert!(slot.is_closed());
     gate.send(()).unwrap();
-    test.finish_reload(plugin);
+    finish_manifest(&mut test, plugin);
     assert!(matches!(
         queued.try_recv().unwrap(),
         WebReply::Unavailable { .. }
@@ -9345,22 +9358,6 @@ fn web_transport_reload_fences_queued_delivery_and_closes_cloned_slots() {
         old.try_recv().unwrap(),
         WebReply::Unavailable { .. }
     ));
-    let new_instance = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(plugin, None)
-        .unwrap();
-    *new_instance
-        .lock()
-        .unwrap()
-        .env()
-        .permissions
-        .lock()
-        .unwrap() = Some(HashSet::from([
-        yinz_types::data::PermissionType::RunCommands,
-    ]));
     let (_, mut reused) = web_transport_request(&test, plugin, replacement, 1, "/api/pending");
     test.wait_for_executor(plugin);
     crate::yinz_exports::run_plugin_command(
@@ -9383,7 +9380,7 @@ fn web_transport_reload_fences_queued_delivery_and_closes_cloned_slots() {
 #[test]
 fn web_transport_crash_fails_request_and_releases_other_waiters() {
     use yinz_types::web::WebReply;
-    let (test, plugin, generation) = web_transport_fixture(WEB_TRANSPORT_HANDLER);
+    let (test, plugin, generation) = external_web("transport", r#"permissions "RunCommands""#);
     let (_, mut pending) = web_transport_request(&test, plugin, generation, 1, "/api/pending");
     let (_, mut crash) = web_transport_request(&test, plugin, generation, 2, "/api/crash");
     test.wait_for_executor(plugin);
@@ -9404,43 +9401,10 @@ fn web_transport_crash_fails_request_and_releases_other_waiters() {
 
 #[test]
 fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
-    const HANDLER: &str = r#"
-(define pending (hash))
-(define (load config) (yinz-command (hash "Subscribe" (list "CustomMessage"))))
-(define (yinz-web-dispatch request)
-  (define id (hash-ref request "id"))
-  (define correlation (string-append "native-" (number->string id)))
-  (set! pending (hash-insert pending correlation id))
-  (yinz-command (hash "AgentView" (hash "id" correlation "request" "{\"op\":\"list\",\"pane_annotation_keys\":[\"swamp.issue\"]}"))) #f)
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "CustomMessage"))
-    (define message (hash-ref event "CustomMessage"))
-    (when (equal? (list-ref message 0) "agent-view-response")
-      (define result (yinz-json-parse (list-ref message 1)))
-      (define correlation (hash-ref result "id"))
-      (when (hash-contains? pending correlation)
-        (yinz-command (hash "HttpRespond" (hash "request_id" (hash-ref pending correlation)
-          "response" (yinz-json-string (hash "status" 200 "headers" (hash "content-type" "application/json")
-            "body" (yinz-json-string (hash-ref result "reply")))))))))) #f)
-"#;
-    let (mut test, plugin, generation) = web_transport_fixture(HANDLER);
-    let instance = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(plugin, None)
-        .unwrap();
-    instance
-        .lock()
-        .unwrap()
-        .env()
-        .permissions
-        .lock()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .insert(PermissionType::ReadApplicationState);
+    let (mut test, plugin, generation) = external_web(
+        "agents",
+        r#"permissions "RunCommands" "ReadApplicationState""#,
+    );
     let mut tagged = crate::yinz_exports::web_agents::tests::live(
         "local",
         yinz_types::agent::AgentState::Idle,
@@ -9518,24 +9482,18 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
     )
     .unwrap();
     let release = next_snapshot(&test);
+    let path = test._dirs[0].path().join("agents/plugin.kdl");
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, manifest.replace(" \"ReadApplicationState\"", "")).unwrap();
     // Hold the actual native read across replacement, rather than fabricating its response.
     test.bridge.reload_plugin_with_id(plugin).unwrap();
-    test.finish_reload(plugin);
+    finish_manifest(&mut test, plugin);
     assert!(matches!(
         old.try_recv().unwrap(),
         yinz_types::web::WebReply::Unavailable { .. }
     ));
     let replacement = test.bridge.web.selected(plugin).unwrap();
     assert_ne!(replacement, generation);
-    let instance = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(plugin, None)
-        .unwrap();
-    *instance.lock().unwrap().env().permissions.lock().unwrap() =
-        Some(HashSet::from([PermissionType::RunCommands]));
     let (_, mut new) = web_transport_request(&test, plugin, replacement, 1, "/api/native");
     test.wait_for_executor(plugin);
     let call = next_call(&test);
@@ -9579,12 +9537,7 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
 #[test]
 fn web_sdk_real_host_sync_deferred_and_detached_actor() {
     use yinz_types::web::WebReply;
-    let source = r#"
-      (yinz-web-route "GET" "/api/sync" (lambda (request) (yinz-web-json request)))
-      (yinz-web-route "GET" "/api/deferred" (lambda (_) (yinz-then (yinz-sleep 0) (lambda (_) (yinz-web-text "deferred")))))
-      (yinz-web-route "GET" "/api/failure" (lambda (_) (error "private source diagnostic")))
-    "#;
-    let (mut test, plugin, generation) = web_transport_fixture(source);
+    let (mut test, plugin, generation) = external_web("transport", r#"permissions "RunCommands""#);
     let (_, mut first) = web_transport_request(&test, plugin, generation, 1, "/api/sync");
     test.wait_for_executor(plugin);
     let WebReply::Response(first) = first.try_recv().unwrap() else {
@@ -9608,7 +9561,7 @@ fn web_sdk_real_host_sync_deferred_and_detached_actor() {
     assert_eq!(failure.status, 500);
     assert!(!failure.body.contains("private"));
     // Explicit timer delivery keeps this fixture independent of host scheduling.
-    let (_, mut deferred) = web_transport_request(&test, plugin, generation, 4, "/api/deferred");
+    let (_, mut deferred) = web_transport_request(&test, plugin, generation, 4, "/api/timer");
     test.wait_for_executor(plugin);
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
     test.bridge
@@ -9633,7 +9586,7 @@ fn web_sdk_real_host_sync_deferred_and_detached_actor() {
 fn web_sdk_timer_failure_keeps_generation_publication_and_concurrent_requests_alive() {
     use yinz_types::web::{SiteHandle, WebReply};
     let site = SiteHandle::default();
-    let (mut test, plugin, generation) = web_transport_fixture_with_site(
+    let (mut test, plugin, generation) = steel_timer_fixture(
         r#"
       (define held (yinz-deferred))
       (yinz-web-route "GET" "/api/publish" (lambda (_)
@@ -9719,6 +9672,18 @@ fn web_sdk_timer_failure_keeps_generation_publication_and_concurrent_requests_al
     test.bridge.unload_plugin(plugin).unwrap();
 }
 
+fn web_publisher(test: &TestBridge) -> RunPluginOrAlias {
+    let dir = yinz_test_support::stage_sdk_peer(
+        test._dirs[0].path(),
+        "publisher",
+        r#"permissions "RunCommands""#,
+    );
+    RunPluginOrAlias::RunPlugin(RunPlugin {
+        location: RunPluginLocation::File(dir.join("plugin.kdl")),
+        ..Default::default()
+    })
+}
+
 /// A custom web plugin in the bridge's data directory. The builtin app needs a verified server
 /// executable, so these tests of the host drive a Scheme plugin with a cached grant.
 fn custom_web_plugin(test: &TestBridge, source: &str) -> RunPluginOrAlias {
@@ -9767,7 +9732,7 @@ fn web_restoration(paused: bool) {
     test.connect(&[client]);
     let site = SiteHandle::default();
     test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
-    let declaration = custom_web_plugin(&test, CUSTOM_WEB_APP);
+    let declaration = web_publisher(&test);
     let mut requests = crate::web_requests::WebRequests::new(
         Some(WebPluginParams {
             plugin: declaration.clone(),
@@ -9825,7 +9790,7 @@ fn web_restoration(paused: bool) {
     if let Some(release) = release {
         release.send(()).unwrap();
     }
-    test.wait_for_executor(id);
+    finish_manifest(&mut test, id);
     let publication = site.current();
     assert!(
         publication

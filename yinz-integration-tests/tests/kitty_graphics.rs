@@ -69,39 +69,13 @@ fn setup_kitty_host(yinz: &TestSession, terminal: &FakePtyHandle) {
 }
 
 #[test]
-fn steel_plugin_images_reach_the_terminal_through_the_shared_render_path() {
+fn external_fixture_plugin_images_reach_the_terminal_through_the_shared_render_path() {
     let directory = tempfile::tempdir().unwrap();
-    let plugin = directory.path().join("image.scm");
-    let png = include_bytes!("../../yinz-test-support/assets/graphics.png");
-    std::fs::write(
-        &plugin,
-        format!(
-            r#"
-(yinz-declare-pane)
-(define png (yinz-json-parse {:?}))
-(define transmitted '())
-(define supported #f)
-(define (load configuration)
-  (yinz-on-event "ModeUpdate" (lambda (info)
-    (set! supported (hash-ref (hash-ref info "capabilities") "kitty_graphics")) #t))
-  (yinz-command (hash "Subscribe" '("ModeUpdate")))
-  (yinz-wait-for-permissions '("ReadApplicationState")))
-(define (render rows columns)
-  (if (not supported) "waiting for graphics"
-      (let ([client (hash-ref (yinz-command "GetPluginIds") "client_id")])
-        (define frame "")
-        (unless (member client transmitted)
-          (set! frame (string-append (yinz-ui-image-png 45056 png) (yinz-ui-image-place 45056 10 6)))
-          (set! transmitted (cons client transmitted)))
-        (for-each (lambda (row)
-          (set! frame (string-append frame (string (integer->char 27)) "[" (number->string (+ row 1)) ";1H"
-                        (yinz-ui-image-row 45056 row 10)))) (range 6))
-        frame)))
-"#,
-            serde_json::to_string(png.as_slice()).unwrap()
-        ),
-    )
-    .unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(
+        directory.path(),
+        "image",
+        "pane\npermissions \"ReadApplicationState\"",
+    );
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config_dir(directory.path().to_owned())
         .with_config("load_plugins clear-defaults=true {}")
@@ -114,11 +88,7 @@ fn steel_plugin_images_reach_the_terminal_through_the_shared_render_path() {
         contains_bytes(bytes, b"\x1b_Ga=q,i=31,")
     });
     yinz.send_stdin(b"\x1b[6;21;8t\x1b_Gi=31;OK\x1b\\\x1b[?62;22c");
-    yinz.wait_until("Scheme image plugin asks for permissions", |screen| {
-        screen.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
-    yinz.wait_until_raw_output("Scheme image reaches the terminal", |bytes| {
+    yinz.wait_until_raw_output("SDK image reaches the terminal", |bytes| {
         contains_bytes(bytes, b"\x1b_Ga=t,q=2,")
             && contains_bytes(bytes, b"\x1b_Ga=p,q=2,")
             && contains_bytes(bytes, "\u{10eeee}".as_bytes())
@@ -127,32 +97,10 @@ fn steel_plugin_images_reach_the_terminal_through_the_shared_render_path() {
 }
 
 #[test]
-fn one_shot_steel_image_reaches_host_without_a_recovery_redraw() {
+fn one_shot_external_fixture_image_reaches_host_without_a_recovery_redraw() {
     for (width, height, hold_pty) in [(10, 20, false), (23, 43, true)] {
         let directory = tempfile::tempdir().unwrap();
-        let plugin = directory.path().join("one-shot.scm");
-        let png = include_bytes!("../../yinz-test-support/assets/graphics.png");
-        std::fs::write(
-            &plugin,
-            format!(
-                r#"
-(yinz-declare-pane)
-(define png (yinz-json-parse {:?}))
-(define transmitted #f)
-(define (render rows columns)
-  (define frame "")
-  (unless transmitted
-    (set! frame (string-append (yinz-ui-image-png 42 png) (yinz-ui-image-place 42 10 6)))
-    (set! transmitted #t))
-  (for-each (lambda (row)
-    (set! frame (string-append frame (string (integer->char 27)) "[" (number->string (+ row 1)) ";1H"
-                  (yinz-ui-image-row 42 row 10)))) (range 6))
-  frame)
-"#,
-                serde_json::to_string(png.as_slice()).unwrap()
-            ),
-        )
-        .unwrap();
+        let plugin = yinz_test_support::stage_sdk_peer(directory.path(), "once", "pane");
         let mut yinz = TestRunner::new(TERMINAL_SIZE)
             .with_config_dir(directory.path().to_owned())
             .with_config("load_plugins clear-defaults=true {}")

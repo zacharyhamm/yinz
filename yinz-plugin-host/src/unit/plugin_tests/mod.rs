@@ -826,34 +826,34 @@ fn owned_jobs(
     )
 }
 
+fn external_fixture(dir: &std::path::Path, permissions: &[PermissionType]) -> PathBuf {
+    let mut manifest = String::from("pane\nworkers \"test\"");
+    if !permissions.is_empty() {
+        manifest.push_str("\npermissions");
+        for permission in permissions {
+            manifest.push_str(&format!(" \"{permission:?}\""));
+        }
+    }
+    yinz_test_support::stage_sdk_peer(dir, "commands", &manifest)
+}
+
 /// The checked-in Scheme fixture stays outside the production builtin source tree.
 fn plugin_fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../yinz-steel-builtins/fixtures/fixture-plugin-for-tests.scm")
 }
 
-/// Locates the Scheme fixture plugin.
-///
-/// There is nothing to build: this source is checked in next to
-/// these tests - so this always resolves and needs no prior `cargo x build`.
-fn script_plugin_fixture_path() -> PathBuf {
-    PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo"),
-    )
-    .join("src/unit/plugin_tests/fixtures/fixture.scm")
+fn probe(dir: &std::path::Path, grant: &str) -> PathBuf {
+    let manifest = if grant.is_empty() {
+        "pane".into()
+    } else {
+        format!("pane\npermissions \"{grant}\"")
+    };
+    yinz_test_support::stage_sdk_peer(dir, "probe", &manifest)
 }
 
 lazy_static! {
     static ref PLUGIN_FIXTURE: String = plugin_fixture_path().display().to_string();
-    static ref SCRIPT_PLUGIN_FIXTURE: String = script_plugin_fixture_path().display().to_string();
-    static ref SCRIPT_PLUGIN_FIXTURE_WITH_PERMISSIONS: String = script_plugin_fixture_path()
-        .with_file_name("fixture_with_permissions.scm")
-        .display()
-        .to_string();
-    static ref SCRIPT_PLUGIN_FIXTURE_SPAWN_AGENT: String = script_plugin_fixture_path()
-        .with_file_name("fixture_spawn_agent.scm")
-        .display()
-        .to_string();
 }
 
 // =====================================================================

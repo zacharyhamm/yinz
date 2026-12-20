@@ -1,4 +1,12 @@
 //! Executable for manifest host and opt-in protocol conformance tests.
+mod clients;
+mod commands;
+mod external;
+mod finder;
+mod network;
+mod notifications;
+mod peers;
+mod site;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native {
     use std::{
@@ -310,6 +318,67 @@ mod native {
         Ok(())
     }
     pub fn main() -> Result<(), Box<dyn std::error::Error>> {
+        match env::args().nth(1).as_deref() {
+            Some("agent-harness") => return Ok(run(super::external::Agent::default())?),
+            Some(mode @ ("site" | "sections" | "annotations" | "publisher" | "custom")) => {
+                return Ok(run(super::site::Site {
+                    mode: mode.into(),
+                    pending: Default::default(),
+                })?)
+            },
+            Some("observer") => return Ok(run(super::notifications::Observer::default())?),
+            Some("policy") => return Ok(run(super::notifications::Policy::default())?),
+            #[cfg(feature = "ui")]
+            Some("image") => return Ok(run(super::clients::Image::<false>::default())?),
+            #[cfg(feature = "ui")]
+            Some("once") => return Ok(run(super::clients::Image::<true>::default())?),
+            Some("zone") => return Ok(run(super::clients::Zone::<true>::default())?),
+            Some("timezone") => return Ok(run(super::clients::Zone::<false>::default())?),
+            Some(host @ ("alpha" | "beta")) => {
+                return Ok(run(super::clients::Rerun {
+                    host: host.into(),
+                    ..Default::default()
+                })?)
+            },
+            Some("picker") => return Ok(run(super::finder::Picker::<false>::default())?),
+            Some("focused") => return Ok(run(super::finder::Picker::<true>::default())?),
+            Some("reader") => return Ok(run(super::finder::Reader::default())?),
+            Some("query") => return Ok(run(super::finder::Query::default())?),
+            Some("background") => return Ok(run(super::finder::Background::default())?),
+            Some(version @ ("original" | "replacement")) => {
+                return Ok(run(super::clients::Shared(version.into()))?)
+            },
+            Some("probe") => return Ok(run(super::peers::Probe::default())?),
+            Some("guard") => return Ok(run(super::peers::Guard(false))?),
+            Some("watch") => return Ok(run(super::peers::Watch("before departure".into()))?),
+            Some("pipe-pane") => return Ok(run(super::peers::PipePane::default())?),
+            Some("network") => return Ok(run(super::network::Network::default())?),
+            Some("redraw") => return Ok(run(super::clients::Redraw::default())?),
+            Some("failed") => return Err("notification policy failed to start".into()),
+            Some("unresponsive") => return Ok(run(super::notifications::Policy(0, true))?),
+            Some("owner") => return Ok(run(super::peers::Owner::default())?),
+            Some("recipient") => {
+                return Ok(run(super::peers::Recipient::<false>(
+                    env::args().nth(2).unwrap(),
+                ))?)
+            },
+            Some("declared") => {
+                return Ok(run(super::peers::Recipient::<true>(
+                    env::args().nth(2).unwrap(),
+                ))?)
+            },
+            Some("layout-writer") => return Ok(run(super::commands::LayoutWriter::default())?),
+            Some("commands") => return Ok(run(super::commands::Commands::default())?),
+            Some("caller") => return Ok(run(super::peers::Caller::default())?),
+            Some("service") => return Ok(run(super::peers::Service)?),
+            Some("agents") => return Ok(run(super::external::Agents::default())?),
+            Some("transport") => {
+                let mut peer = super::external::Transport::default();
+                peer.page = env::args().nth(2);
+                return Ok(run(peer)?);
+            },
+            _ => {},
+        }
         // SAFETY: this single-use test executable owns its lifetime timer.
         unsafe { alarm(45) };
         let mode = env::args().nth(1).unwrap();

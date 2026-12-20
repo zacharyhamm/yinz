@@ -708,27 +708,14 @@ fn non_git_provider_labels_discovers_and_filters_agents() {
     let second_root = directory.path().join("second");
     std::fs::create_dir(&first_root).unwrap();
     std::fs::create_dir(&second_root).unwrap();
-    let provider = directory.path().join("provider.scm");
+    let provider =
+        yinz_integration_tests::test_env::stage_example(directory.path(), "marker-project");
     for root in [&first_root, &second_root] {
         let marker = root.join(".yinz-project");
         std::fs::create_dir(&marker).unwrap();
         std::fs::write(marker.join("identity"), "shared-work").unwrap();
         std::fs::write(marker.join("name"), "MarkerWork").unwrap();
     }
-    // Resolve interpreter shims before the harness replaces HOME.
-    let python = std::process::Command::new("python3")
-        .args(["-c", "import sys; print(sys.executable)"])
-        .output()
-        .unwrap();
-    assert!(
-        python.status.success(),
-        "resolve Python 3: {}",
-        String::from_utf8_lossy(&python.stderr)
-    );
-    let python = String::from_utf8(python.stdout).unwrap();
-    let source = include_str!("../../docs/examples/marker-project.scm")
-        .replace("\"python3\"", &serde_json::json!(python.trim()).to_string());
-    std::fs::write(&provider, source).unwrap();
     let config = AGENT_PROJECT_CONFIG.replace(
         "  \"project-store\"\n",
         &format!(
@@ -759,10 +746,6 @@ fn non_git_provider_labels_discovers_and_filters_agents() {
     let [first, second] = [0, 1].map(|id| Program::new(&yinz, id));
     first.output("MARKER_FIRST");
     second.output("MARKER_SECOND");
-    yinz.wait_until("project provider permission prompt", |screen| {
-        screen.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("both ordinary tabs receive the provider label", |screen| {
         screen.contains("MARKER_SECOND")
             && screen

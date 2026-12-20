@@ -48,58 +48,16 @@ fn cli_pipe(plugin: Option<&str>, payload: Option<&str>) -> CliAction {
 }
 
 fn pipe_recipient_session() -> (yinz_integration_tests::TestSession, String) {
-    use yinz_types::data::PermissionType;
-
-    let root = yinz_integration_tests::test_env::init().join("pipe-recipient");
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("recipient.scm");
-    std::fs::write(
-        &path,
-        r#"
-(yinz-declare-pane)
-(define payload "") (define keys 0)
-(define (load configuration)
-  (yinz-command (hash "Subscribe" '("Key")))
-  (yinz-wait-for-permissions '("ReadCliPipes" "ChangeApplicationState")))
-(define (update event)
-  (if (and (hash? event) (hash-contains? event "Key"))
-      (begin (set! keys (+ keys 1)) #t) #f))
-(define (render rows columns)
-  (string-append "PIPE PAYLOAD: " payload " KEYS: " (number->string keys)))
-(define (pipe message)
-  (define id (hash-ref (hash-ref message "source") "Cli"))
-  (define body (hash-ref message "payload"))
-  (if (and (string? body) (equal? (trim body) "close"))
-      (begin
-        (yinz-command (hash "BlockCliPipeInput" id))
-        (yinz-command (hash "CliPipeOutput" (list id "response\n")))
-        (yinz-command (hash "UnblockCliPipeInput" id))
-        (yinz-command "CloseSelf"))
-      (begin
-        (define output (cond [(equal? body "identity") (number->string (hash-ref (yinz-command "GetPluginIds") "plugin_id"))]
-                             [(json-null? body) "eof\n"] [else "input\n"]))
-        (yinz-command (hash "CliPipeOutput" (list id output)))
-        (when (and (not (json-null? body)) (not (equal? body "identity"))) (set! payload body))))
-  #t)
-"#,
-    )
-    .unwrap();
-    let url = format!("file:{}", path.display());
-    let cache_path = yinz_integration_tests::test_env::paths()
-        .permissions_cache()
-        .to_path_buf();
-    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
-    cache.cache(
-        yinz_runtime::plugin_location::parse_plugin_location(&url, None)
-            .unwrap()
-            .to_string(),
-        vec![
-            PermissionType::ReadCliPipes,
-            PermissionType::ChangeApplicationState,
-        ],
+    let root = tempfile::tempdir_in(yinz_integration_tests::test_env::init())
+        .unwrap()
+        .into_path();
+    let path = yinz_test_support::stage_sdk_peer(
+        &root,
+        "pipe-pane",
+        r#"pane
+permissions "ReadCliPipes" "ChangeApplicationState""#,
     );
-    cache.write_to_file().unwrap();
+    let url = format!("file:{}", path.display());
     let yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(&format!(
             "plugins {{ recipient location=\"{url}\"; }}\nload_plugins clear-defaults=true {{}}"
@@ -1146,21 +1104,12 @@ fn reconfigure_ligatures_stdin_reports_refusal_before_applying_sibling_changes()
 #[test]
 fn watcher_sees_shared_plugin_repaint_after_last_interactive_client_detaches() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("watched.scm");
-    std::fs::write(
-        &path,
-        r#"
-(yinz-declare-pane)
-(define text "before departure")
-(define (load config) (yinz-wait-for-permissions '("ReadCliPipes")))
-(define (render rows cols) text)
-(define (pipe message)
-  (define payload (hash-ref message "payload"))
-  (when (string? payload) (set! text payload))
-  #t)
-"#,
-    )
-    .unwrap();
+    let path = yinz_test_support::stage_sdk_peer(
+        dir.path(),
+        "watch",
+        r#"pane
+permissions "ReadCliPipes""#,
+    );
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true {}\ndisable_splash_screen true")
         .with_layout(yinz_types::data::LayoutInfo::Stringified(format!(
@@ -1168,10 +1117,9 @@ fn watcher_sees_shared_plugin_repaint_after_last_interactive_client_detaches() {
             path.display()
         )))
         .start();
-    yinz.wait_until("plugin asks to receive CLI pipes", |grid| {
-        grid.contains("Plugin permissions")
+    yinz.wait_until("shared plugin ready", |grid| {
+        grid.contains("before departure")
     });
-    yinz.send_stdin(b"\t\r");
     let watcher = yinz.attach_watcher(TERMINAL_SIZE);
     watcher.wait_until("watcher sees the shared plugin", |grid| {
         grid.contains("before departure")

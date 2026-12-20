@@ -88,6 +88,46 @@ impl TestRun {
         Ok(clock)
     }
 
+    pub fn retain_examples(&self, sh: &xshell::Shell) -> anyhow::Result<PathBuf> {
+        use xshell::cmd;
+        let cargo = crate::cargo()?;
+        cmd!(
+            sh,
+            "{cargo} build --locked --offline -p rust-plugin-examples --bins"
+        )
+        .run()
+        .context("build standalone plugin examples")?;
+        let dir = self.path().join("worker/examples");
+        std::fs::create_dir(&dir).context("create retained examples directory")?;
+        for name in [
+            "marker-project",
+            "palette-table",
+            "notification-policy",
+            "agent-waiting",
+            "forms",
+            "custom-web",
+        ] {
+            std::fs::copy(
+                crate::project_root().join("target/debug").join(name),
+                dir.join(name),
+            )
+            .with_context(|| format!("retain {name}"))?;
+        }
+        Ok(dir)
+    }
+
+    pub fn retain_sdk_runner(&self, sh: &xshell::Shell) -> anyhow::Result<PathBuf> {
+        use xshell::cmd;
+        let cargo = crate::cargo()?;
+        cmd!(sh, "{cargo} build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support,ui")
+            .run()
+            .context("build SDK conformance runner")?;
+        let peer = self.path().join("worker/sdk_runner");
+        std::fs::copy(crate::project_root().join("target/debug/sdk_runner"), &peer)
+            .context("retain SDK conformance runner")?;
+        Ok(peer)
+    }
+
     pub fn retain_v1_runner(&self, sh: &xshell::Shell) -> anyhow::Result<PathBuf> {
         use xshell::cmd;
         let cargo = crate::cargo()?;

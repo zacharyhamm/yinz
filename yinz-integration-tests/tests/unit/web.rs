@@ -303,9 +303,7 @@ fn public_request(addr: SocketAddr, method: &str, path: &str, extra: &str) -> St
 }
 
 fn wait_public(addr: SocketAddr, path: &str, text: &str) {
-    wait_http("Steel public publication", || {
-        get(addr, path).contains(text)
-    });
+    wait_http("web publication", || get(addr, path).contains(text));
 }
 
 fn wait_http(what: &str, ready: impl Fn() -> bool + Send) {
@@ -362,51 +360,26 @@ fn web_plugin_operation(
 }
 
 #[test]
-fn web_transport_authenticated_steel_and_native_frozen_site() {
+fn web_transport_authenticated_external_fixture_and_native_frozen_site() {
     yinz_integration_tests::test_env::init();
     let dir = private_data();
     set(dir.path());
     let plugin_dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(plugin_dir.path().join("static")).unwrap();
-    std::fs::write(plugin_dir.path().join("static/app.js"), "frozen javascript").unwrap();
-    let source = plugin_dir.path().join("web-test.scm");
-    std::fs::write(&source, r#"
-(define count 0)
-(define ready #f)
-(define (load config)
-  (yinz-then (yinz-wait-for-permissions '("RunCommands")) (lambda (_)
-    (yinz-command (hash "HttpAssets" (hash "prefix" "/static/" "directory" "static")))
-    (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/html; charset=utf-8" "body" "<p>frozen page</p>")))
-    (set! ready #t) #f)))
-(define (yinz-web-dispatch request)
-  (set! count (+ count 1))
-  (define path (hash-ref request "path"))
-  (define result (hash "count" count "request" request "ready" ready))
-  (define (send-result)
-    (yinz-command (hash "HttpRespond" (hash "request_id" (hash-ref request "id")
-      "response" (yinz-json-string (hash "status" 200 "headers" (hash "content-type" "application/json" "x-yinz-test" "steel") "body" (yinz-json-string result)))))) #f)
-  (cond
-    [(equal? path "/api/deferred") (yinz-then (yinz-sleep 0.01) (lambda (_) (send-result)))]
-    [(equal? path "/api/timeout") #f]
-    [(equal? path "/api/hold")
-      (yinz-command (hash "HttpPublish" (hash "path" "/pending" "content_type" "text/plain; charset=utf-8" "body" "pending request admitted"))) #f]
-    [(equal? path "/api/invalid")
-      (yinz-command (hash "HttpRespond" (hash "request_id" (hash-ref request "id") "response" "{\"status\":200,\"headers\":{\"set-cookie\":\"forbidden\"},\"body\":\"\"}"))) #f]
-    [else (send-result)]))
-"#).unwrap();
-    let url = format!("file:{}", source.display());
-    let cache_path = yinz_integration_tests::test_env::paths()
-        .permissions_cache()
-        .to_path_buf();
-    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
-    cache.cache(
-        yinz_runtime::plugin_location::parse_plugin_location(&url, None)
-            .unwrap()
-            .to_string(),
-        vec![yinz_types::data::PermissionType::RunCommands],
+    let root = yinz_test_support::stage_sdk_peer(
+        plugin_dir.path(),
+        "transport",
+        r#"permissions "RunCommands""#,
     );
-    cache.write_to_file().unwrap();
+    let source = root.join("plugin.kdl");
+    let manifest = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(
+        &source,
+        manifest.replace(r#""transport""#, r#""transport" "frozen page""#),
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("static")).unwrap();
+    std::fs::write(root.join("static/app.js"), "frozen javascript").unwrap();
+    let url = format!("file:{}", source.display());
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
@@ -427,7 +400,7 @@ fn web_transport_authenticated_steel_and_native_frozen_site() {
         "Cookie: guest-secret-cookie\r\nTailscale-User-Login: guest-secret-proxy\r\n",
     );
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-    assert!(reply.contains("x-yinz-test: steel"));
+    assert!(reply.contains("x-yinz-test: sdk"));
     assert!(reply.contains("cache-control: no-store"));
     let value: serde_json::Value =
         serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -497,28 +470,6 @@ fn web_transport_authenticated_steel_and_native_frozen_site() {
 }
 
 // This handler answers HTTP only after the matching native AgentView response.
-const WEB_AGENTS_HANDLER: &str = r#"
-(define pending (hash))
-(define (load config)
-  (yinz-command (hash "Subscribe" (list "CustomMessage")))
-  (yinz-then (yinz-wait-for-permissions '("RunCommands")) (lambda (_)
-    (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/plain; charset=utf-8" "body" "native agent fixture ready"))) #f)))
-(define (yinz-web-dispatch request)
-  (define id (hash-ref request "id"))
-  (define correlation (string-append "native-" (number->string id)))
-  (set! pending (hash-insert pending correlation id))
-  (yinz-command (hash "AgentView" (hash "id" correlation "request" (hash-ref request "body")))) #f)
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "CustomMessage"))
-    (define message (hash-ref event "CustomMessage"))
-    (when (equal? (list-ref message 0) "agent-view-response")
-      (define result (yinz-json-parse (list-ref message 1)))
-      (define correlation (hash-ref result "id"))
-      (when (hash-contains? pending correlation)
-        (yinz-command (hash "HttpRespond" (hash "request_id" (hash-ref pending correlation)
-          "response" (yinz-json-string (hash "status" 200 "headers" (hash "content-type" "application/json")
-            "body" (yinz-json-string (hash-ref result "reply")))))))))) #f)
-"#;
 #[track_caller]
 fn web_agents_call(
     addr: SocketAddr,
@@ -535,12 +486,8 @@ fn web_agents_call(
     assert!(
         response.starts_with("HTTP/1.1 200"),
         "{operation}: {response}\n{}",
-        std::fs::read_to_string(
-            &yinz_integration_tests::test_env::paths()
-                .log_file()
-                .to_path_buf()
-        )
-        .unwrap_or_default()
+        std::fs::read_to_string(yinz_integration_tests::test_env::log_file_path())
+            .unwrap_or_default()
     );
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
@@ -685,28 +632,19 @@ fn report_session_start_in(
     ));
 }
 #[test]
-fn web_agents_configured_steel_native_list_history_guarded_screen_and_detached_focus() {
+fn web_agents_configured_external_fixture_native_list_history_guarded_screen_and_detached_focus() {
     use serde_json::json;
     yinz_integration_tests::test_env::init();
     let dir = private_data();
     set(dir.path());
     let run = seed_retained_run(dir.path(), "retained-session", 1);
     let plugin_dir = tempfile::tempdir().unwrap();
-    let source = plugin_dir.path().join("web-agents.scm");
-    std::fs::write(&source, WEB_AGENTS_HANDLER).unwrap();
-    let url = format!("file:{}", source.display());
-    let cache_path = yinz_integration_tests::test_env::paths()
-        .permissions_cache()
-        .to_path_buf();
-    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
-    cache.cache(
-        yinz_runtime::plugin_location::parse_plugin_location(&url, None)
-            .unwrap()
-            .to_string(),
-        vec![yinz_types::data::PermissionType::RunCommands],
+    let source = yinz_test_support::stage_sdk_peer(
+        plugin_dir.path(),
+        "agents",
+        r#"permissions "RunCommands""#,
     );
-    cache.write_to_file().unwrap();
+    let url = format!("file:{}", source.display());
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
@@ -786,66 +724,8 @@ fn web_sdk_authenticated_routes_pages_assets_and_failures() {
     let dir = private_data();
     set(dir.path());
     let plugin_dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(plugin_dir.path().join("static")).unwrap();
-    std::fs::write(plugin_dir.path().join("static/app.js"), "sdk asset").unwrap();
-    std::fs::write(plugin_dir.path().join("static/login.js"), r#"
-document.querySelector('form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const status = document.querySelector('#status');
-  try {
-    const reply = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({password:document.querySelector('input').value,label:'Browser smoke'})});
-    status.textContent = reply.ok ? 'Logged in' : 'Login failed';
-  } catch (_) { status.textContent = 'Login failed'; }
-});
-"#).unwrap();
-    let source = plugin_dir.path().join("sdk.scm");
-    std::fs::write(&source,r#"
-      (define (load config)
-        (yinz-then (yinz-wait-for-permissions '("RunCommands")) (lambda (_)
-          (yinz-web-assets "/static/" "static")
-          (yinz-web-page "/login" "text/html; charset=utf-8" (lambda () (yinz-html-document
-            (yinz-h "title" (hash) "<SDK login>")
-            (list (yinz-html-form (hash "action" "/api/login")
-                    (yinz-h "label" (hash "for" "password") "Password")
-                    (yinz-h "input" (hash "id" "password" "type" "password" "name" "password" "required" #t))
-                    (yinz-h "button" (hash "type" "submit") "Log in"))
-                  (yinz-h "p" (hash "id" "status" "role" "status" "aria-live" "polite") "JavaScript is required to log in.")
-                  (yinz-h "p" (hash) "JavaScript is required to log in.")
-                  (yinz-h "noscript" (hash) "JavaScript is required to log in.")
-                  (yinz-html-json-script "bootstrap" (hash "text" "</script>\u{2028}\u{2029}"))
-                  (yinz-h "script" (hash "src" "/static/login.js"))))))
-          (yinz-web-hook-define "title" (lambda () "<SDK>"))
-          (yinz-web-page "/" "text/html; charset=utf-8" (lambda () (yinz-html-document
-            (yinz-h "title" (hash) (yinz-web-hook "title"))
-            (list (yinz-h "p" (hash) "SDK ready") (yinz-html-json-script "data" (hash "text" "</script>"))))))
-          #f)))
-      (yinz-web-route "GET" "/api/echo/:id" (lambda (r) (yinz-web-text (string-append (hash-ref r "method") ":" (yinz-web-param r "id")))))
-      (yinz-web-route "*" "/api/override" (lambda (_) (yinz-web-text "wild")))
-      (yinz-web-route "GET" "/api/override" (lambda (_) (yinz-web-text "get")))
-      (yinz-web-route "HEAD" "/api/override" (lambda (_) (yinz-web-text "explicit-head" 202)))
-      (yinz-web-route "HEAD" "/api/echo/:x" (lambda (_) (yinz-web-text "param" 203)))
-      (yinz-web-route "GET" "/api/echo/literal" (lambda (r) (yinz-web-text (hash-ref r "method"))))
-      (yinz-web-route "HEAD" "/api/only-head" (lambda (_) (yinz-web-text "head")))
-      (yinz-web-route "GET" "/api/deferred" (lambda (_) (yinz-then (yinz-sleep 1) (lambda (_) (yinz-web-text "deferred")))))
-      (yinz-web-route "GET" "/api/raised" (lambda (_) (error "hidden exception")))
-      (yinz-web-route "GET" "/api/rejected" (lambda (_) (define d (yinz-deferred)) (yinz-reject! d "hidden rejection") d))
-      (yinz-web-route "POST" "/api/json" (lambda (r) (yinz-web-json (yinz-web-body-json r))))
-      (yinz-web-route "POST" "/api/republish" (lambda (_) (yinz-web-hook-wrap! "title" (lambda (next) "updated")) (yinz-web-text "ok")))
-    "#).unwrap();
+    let source = yinz_integration_tests::test_env::stage_example(plugin_dir.path(), "custom-web");
     let url = format!("file:{}", source.display());
-    let cache_path = yinz_integration_tests::test_env::paths()
-        .permissions_cache()
-        .to_path_buf();
-    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
-    cache.cache(
-        yinz_runtime::plugin_location::parse_plugin_location(&url, None)
-            .unwrap()
-            .to_string(),
-        vec![yinz_types::data::PermissionType::RunCommands],
-    );
-    cache.write_to_file().unwrap();
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
@@ -936,12 +816,8 @@ fn call_ok(
         reply.status,
         200,
         "{method} {path}: {reply}\n{}",
-        std::fs::read_to_string(
-            &yinz_integration_tests::test_env::paths()
-                .log_file()
-                .to_path_buf()
-        )
-        .unwrap_or_default()
+        std::fs::read_to_string(yinz_integration_tests::test_env::log_file_path())
+            .unwrap_or_default()
     );
     reply.json()
 }
@@ -2540,7 +2416,7 @@ fn web_custom_app_dupes_a_remote_agent_on_its_host() {
     use serde_json::json;
     let dir = private_data();
     set(dir.path());
-    let (_, url) = custom_app(dir.path());
+    let (_, url) = stage_site(dir.path(), "site");
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
@@ -2780,37 +2656,37 @@ fn web_builtin_browser_phone_flows() {
     run_browser_checks(tooling, addr, BrowserSuite::Default, session, records);
 }
 
-fn configured_fixture_url(name: &str, grants: Vec<yinz_types::data::PermissionType>) -> String {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("yinz-steel-builtins/fixtures/testing-fixtures")
-        .join(name);
-    granted_url(&source, grants)
-}
-
-fn granted_url(source: &Path, grants: Vec<yinz_types::data::PermissionType>) -> String {
-    let url = format!("file:{}", source.display());
-    let cache_path = yinz_integration_tests::test_env::paths()
-        .permissions_cache()
-        .to_path_buf();
-    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
-    cache.cache(
-        yinz_runtime::plugin_location::parse_plugin_location(&url, None)
-            .unwrap()
-            .to_string(),
-        grants,
-    );
-    cache.write_to_file().unwrap();
-    url
+fn stage_site(dir: &Path, mode: &str) -> (PathBuf, String) {
+    let grants = if mode == "annotations" {
+        r#"permissions "RunCommands" "ReadApplicationState""#
+    } else {
+        r#"permissions "RunCommands""#
+    };
+    let root = yinz_test_support::stage_sdk_peer(dir, mode, grants);
+    let assets =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../yinz-steel-builtins");
+    for (src, dst) in [
+        ("assets/plugins/web/static", "static"),
+        ("fixtures/testing-fixtures/static/web-sections", "sections"),
+    ] {
+        if dst == "static" || mode == "sections" {
+            assert!(std::process::Command::new("cp")
+                .arg("-R")
+                .arg(assets.join(src))
+                .arg(root.join(dst))
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
+    (
+        root.join("plugin.kdl"),
+        format!("file:{}", root.join("plugin.kdl").display()),
+    )
 }
 
 fn section_fixture_session(dir: &Path) -> (yinz_integration_tests::TestSession, Records) {
-    let url = configured_fixture_url(
-        "web-sections.scm",
-        vec![yinz_types::data::PermissionType::RunCommands],
-    );
+    let (_, url) = stage_site(dir, "sections");
     let records = Records::new(dir.to_owned());
     let session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.to_owned())
@@ -2895,6 +2771,23 @@ fn web_builtin_browser_phone_flows_plugin_sections() {
     let addr = records.serving(session.session_name());
     wait_sections_published(addr);
     run_browser_checks(tooling, addr, BrowserSuite::Sections, session, records);
+}
+
+fn granted_url(source: &Path, grants: Vec<yinz_types::data::PermissionType>) -> String {
+    let url = format!("file:{}", source.display());
+    let cache_path = yinz_integration_tests::test_env::paths()
+        .permissions_cache()
+        .to_path_buf();
+    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
+    cache.cache(
+        yinz_runtime::plugin_location::parse_plugin_location(&url, None)
+            .unwrap()
+            .to_string(),
+        grants,
+    );
+    cache.write_to_file().unwrap();
+    url
 }
 
 /// The public standard app as a custom plugin, whose source a test can break and repair. The
@@ -3597,18 +3490,12 @@ fn web_startup_permission_selected_modal_denial_remains_terminal_and_private() {
 
 #[test]
 fn web_agents_annotations_http() {
-    use yinz_types::data::{LayoutInfo, PermissionType};
+    use yinz_types::data::LayoutInfo;
     yinz_integration_tests::test_env::init();
     let dir = private_data();
     set(dir.path());
     let run = seed_retained_run(dir.path(), "retained-session", 1);
-    let url = configured_fixture_url(
-        "web-annotations.scm",
-        vec![
-            PermissionType::RunCommands,
-            PermissionType::ReadApplicationState,
-        ],
-    );
+    let (_, url) = stage_site(dir.path(), "annotations");
     let layout = r##"layout {
         pane metadata=r#"{"swamp.issue":{"id":"SW<&347","audit":"selected-private-1897"},"other.secret":{"audit":"unselected-private-4209"}}"#
     }"##;

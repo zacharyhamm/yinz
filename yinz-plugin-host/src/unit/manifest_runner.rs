@@ -66,6 +66,11 @@ fn start_clients(test: &mut TestBridge, run: RunPlugin, clients: &[ClientId]) ->
             PaneRequest::Show(show),
         )
         .unwrap();
+    finish_manifest(test, id);
+    id
+}
+
+pub(in super::super) fn finish_manifest(test: &mut TestBridge, id: PluginId) {
     let instructions = test.receiver::<PluginInstruction>();
     let deadline = Instant::now() + rv::default_timeout();
     loop {
@@ -90,7 +95,6 @@ fn start_clients(test: &mut TestBridge, run: RunPlugin, clients: &[ClientId]) ->
         }
     }
     test.finish_reload(id);
-    id
 }
 
 fn update(test: &mut TestBridge, id: PluginId) {

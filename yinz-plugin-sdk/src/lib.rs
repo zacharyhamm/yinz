@@ -383,3 +383,12 @@ mod lifecycle;
 #[cfg(test)]
 #[path = "unit/workers.rs"]
 mod worker_tests;
+
+#[cfg(test)]
+extern crate self as yinz_plugin_sdk;
+#[cfg(test)]
+#[path = "unit/external.rs"]
+mod external;
+#[cfg(test)]
+#[path = "unit/site.rs"]
+mod site;

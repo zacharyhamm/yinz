@@ -6,24 +6,21 @@ use yinz_types::internal_ids::TabId;
 #[serial(plugin_tests)]
 pub fn generate_random_name_permission_denied() {
     let temp_folder = tempdir().unwrap();
+    let fixture = external_fixture(temp_folder.path(), &[]);
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
 
     let client_id = ClientId::new(1);
 
     // The permission is denied, so the fixture must never get a name to print.
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Denied
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -54,7 +51,10 @@ pub fn generate_random_name_permission_denied() {
     })));
 
     // The key has to reach the plugin after the denial, or the test is about something else.
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     // Send Ctrl+Shift+A to trigger generate_random_name()
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -121,24 +121,21 @@ pub fn generate_random_name_permission_denied() {
 #[serial(plugin_tests)]
 pub fn save_layout_permission_denied() {
     let temp_folder = tempdir().unwrap();
+    let fixture = external_fixture(temp_folder.path(), &[]);
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
 
     let client_id = ClientId::new(1);
 
     // The permission is denied, so the save must fail rather than succeed.
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Denied
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -169,7 +166,10 @@ pub fn save_layout_permission_denied() {
     })));
 
     // The key has to reach the plugin after the denial, or the test is about something else.
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     // Send Ctrl+Alt+A to trigger save_layout()
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -225,8 +225,7 @@ pub fn save_layout_permission_denied() {
 #[serial(plugin_tests)]
 pub fn plugin_receives_config_change_event() {
     let temp_folder = tempdir().unwrap();
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
+    let fixture = external_fixture(temp_folder.path(), &[PermissionType::ReadApplicationState]);
     let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
 
     let mut initial_config = BTreeMap::new();
@@ -237,7 +236,7 @@ pub fn plugin_receives_config_change_event() {
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture.clone()),
         configuration: PluginUserConfiguration::new(initial_config.clone()),
         ..Default::default()
     });
@@ -249,10 +248,7 @@ pub fn plugin_receives_config_change_event() {
         rows: 20,
     };
 
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -274,7 +270,10 @@ pub fn plugin_receives_config_change_event() {
         overlay_placement: None,
     })));
 
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     let mut new_config = BTreeMap::new();
     new_config.insert("theme".to_owned(), "light".to_owned()); // Changed
@@ -285,7 +284,7 @@ pub fn plugin_receives_config_change_event() {
         "test_plugin".to_owned(),
         RunPlugin {
             _allow_exec_host_cmd: false,
-            location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+            location: RunPluginLocation::File(fixture.clone()),
             configuration: PluginUserConfiguration::new(new_config.clone()),
             ..Default::default()
         },
@@ -308,8 +307,7 @@ pub fn plugin_receives_config_change_event() {
 pub fn plugin_does_not_receive_event_when_config_unchanged() {
     // Test that plugin does NOT receive event when config hasn't changed
     let temp_folder = tempdir().unwrap();
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
+    let fixture = external_fixture(temp_folder.path(), &[PermissionType::ReadApplicationState]);
     let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
 
     // Initial plugin configuration
@@ -320,7 +318,7 @@ pub fn plugin_does_not_receive_event_when_config_unchanged() {
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture.clone()),
         configuration: PluginUserConfiguration::new(initial_config.clone()),
         ..Default::default()
     });
@@ -332,12 +330,7 @@ pub fn plugin_does_not_receive_event_when_config_unchanged() {
         rows: 20,
     };
 
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ReadApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     // Load plugin
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -360,7 +353,10 @@ pub fn plugin_does_not_receive_event_when_config_unchanged() {
         overlay_placement: None,
     })));
 
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     // Send SAME configuration (unchanged)
     let mut plugin_aliases = PluginAliases::default();
@@ -368,7 +364,7 @@ pub fn plugin_does_not_receive_event_when_config_unchanged() {
         "test_plugin".to_owned(),
         RunPlugin {
             _allow_exec_host_cmd: false,
-            location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+            location: RunPluginLocation::File(fixture.clone()),
             configuration: PluginUserConfiguration::new(initial_config.clone()), // SAME config
             ..Default::default()
         },
@@ -417,8 +413,11 @@ pub fn plugin_does_not_receive_event_when_config_unchanged() {
 #[serial(plugin_tests)]
 pub fn get_session_environment_variables_plugin_command() {
     let temp_folder = tempdir().unwrap();
+    let fixture = external_fixture(
+        temp_folder.path(),
+        &[PermissionType::ReadSessionEnvironmentVariables],
+    );
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
 
     let mut test_env_vars = std::collections::BTreeMap::new();
     test_env_vars.insert("TEST_ENV_VAR_1".to_string(), "test_value_123".to_string());
@@ -437,16 +436,13 @@ pub fn get_session_environment_variables_plugin_command() {
     // Logs until disconnect rather than for a fixed number of renders: the fixture watches its
     // host folder, where the permission cache is written, so filesystem-event renders race with
     // the key's and the frame this test is after need not be among the first few.
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -476,7 +472,10 @@ pub fn get_session_environment_variables_plugin_command() {
         overlay_placement: None,
     })));
 
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -606,18 +605,14 @@ pub fn a_second_clients_context_menu_request_loads_its_own_hook_instance() {
     use {yinz_types::input::hooks::HookPoint, yinz_types::input::hooks::Hooks};
 
     let temp_folder = tempdir().unwrap();
+    let fixture = external_fixture(temp_folder.path(), &[PermissionType::ReadApplicationState]);
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
 
-    let log = teardown.answers(
-        screen_receiver,
-        temp_folder.path().join("permissions.kdl"),
-        &plugin_thread_sender,
-        |_| PermissionStatus::Granted,
-    );
+    let log = teardown.screen_log(screen_receiver);
     let hook_plugin = RunPluginOrAlias::RunPlugin(
-        yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", *PLUGIN_FIXTURE))
+        yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", fixture.display()))
             .unwrap(),
     );
     let _ = plugin_thread_sender.send(PluginInstruction::Reconfigure {
@@ -715,13 +710,14 @@ pub fn a_shared_context_menu_hook_is_loaded_on_the_first_request() {
     use {yinz_types::input::hooks::HookPoint, yinz_types::input::hooks::Hooks};
 
     let temp_folder = tempdir().unwrap();
+    let fixture = external_fixture(temp_folder.path(), &[PermissionType::ReadApplicationState]);
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let log = teardown.screen_log(screen_receiver);
 
     let hook_plugin = RunPluginOrAlias::RunPlugin(
-        yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", *PLUGIN_FIXTURE))
+        yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", fixture.display()))
             .unwrap()
             .with_configuration(BTreeMap::from([("shared".to_owned(), "true".to_owned())])),
     );

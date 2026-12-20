@@ -1,5 +1,7 @@
 # Plugin runners and protocol v1
 
+For runnable exec programs see [Rust manifest examples](PLUGINS.md#rust-manifest-examples). They require no interpreter registration or builtin runner dependency.
+
 This document is the design contract for the plugin-runners program (#388).
 The [typed manifest validator](#manifest) and the
 [widget dependency boundary](#rust-widgets-in-a-runner) are in place. Issue #390

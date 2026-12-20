@@ -229,50 +229,15 @@ fn every_client_leaves_when_the_last_pane_closes() {
 }
 
 /// A background plugin that asks for the quit to be confirmed, the way agent does mid-reply.
-const GUARD_PLUGIN: &str = r#"
-(define announced #f)
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("ChangeApplicationState" "ReadApplicationState"))
-    (lambda (_)
-      (yinz-command (hash "SetQuitNotice"
-        (hash "notice" "the fixture is still working" "guard" #t)))
-      (yinz-command (hash "Subscribe" '("TabUpdate"))))))
-(define (update event)
-  ;; Background plugins can load before the first tab exists.
-  (when (and (not announced) (hash-contains? event "TabUpdate")
-             (not (null? (hash-ref event "TabUpdate"))))
-    (set! announced #t)
-    (yinz-command (hash "RenameTabWithId" (list 0 "Guard ready"))))
-  #f)
-(define (render rows columns) "")
-"#;
-
-/// Write the fixture to disk with its permissions already granted, so no prompt has to be
-/// answered: a background plugin asking would surface as a floating pane, which is exactly the
-/// kind of selectable thing these tests must not have around.
 fn write_guard_plugin(name: &str) -> String {
     let root = yinz_integration_tests::test_env::init().join(name);
     fs::create_dir_all(&root).unwrap();
-    let path = root.join("guard.scm");
-    fs::write(&path, GUARD_PLUGIN).unwrap();
-    let url = format!("file:{}", path.display());
-    let key = yinz_runtime::plugin_location::parse_plugin_location(&url, None)
-        .unwrap()
-        .to_string();
-    let cache_path = yinz_integration_tests::test_env::paths()
-        .permissions_cache()
-        .to_path_buf();
-    fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
-    cache.cache(
-        key,
-        vec![
-            yinz_types::data::PermissionType::ChangeApplicationState,
-            yinz_types::data::PermissionType::ReadApplicationState,
-        ],
+    let path = yinz_test_support::stage_sdk_peer(
+        &root,
+        "guard",
+        r#"permissions "ChangeApplicationState" "ReadApplicationState""#,
     );
-    cache.write_to_file().unwrap();
-    url
+    format!("file:{}", path.display())
 }
 
 fn expect_replacement_shell(yinz: &TestSession, what: &str) {

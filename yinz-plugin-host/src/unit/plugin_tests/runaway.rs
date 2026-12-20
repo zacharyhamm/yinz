@@ -60,7 +60,8 @@ fn observe_screen(
 }
 
 fn pure_runaway_plugin() -> RunPluginOrAlias {
-    let path = script_plugin_fixture_path().with_file_name("fixture_runaway.scm");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/unit/plugin_tests/fixtures/fixture_runaway.scm");
     RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
         location: RunPluginLocation::File(path),

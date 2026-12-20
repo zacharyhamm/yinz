@@ -728,48 +728,42 @@ fn sdk_guide_agent_waiting_hook_notifies_after_approval() {
 }
 
 #[test]
-fn installed_palette_table_wraps_and_opens_original_action() {
+fn external_fixture_palette_table_wraps_and_opens_original_action() {
+    use yinz_integration_tests::{keys, TestRunner, TERMINAL_SIZE};
     let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("table.scm"),
-        include_str!("../../docs/examples/palette-table.scm"),
-    )
-    .unwrap();
-    let path = root.path().join("table.integration.test.scm");
-    std::fs::write(
-        &path,
-        r#"
-(test "native selectable table" (hash "grants" '("ReadApplicationState")) (lambda ()
-  (test-session "start" (hash "backgroundPlugins" '("./table.scm")))
-  (test-session "resize" (hash "rows" 35 "columns" 100))
-  (test-session "key" "Ctrl Alt p") (test-session "text" "Table example")
-  (test-wait-for-text "Open table example")
-  (test-session "key" "Enter")
-  (test-wait-for "wrapped table" (lambda ()
-    (define screen (test-session "screen"))
-    (and (string-contains? screen "Subject")
-         (string-contains? screen "Submitter")
-         (string-contains? screen "Unicode 雪")
-         (string-contains? screen "…")
-         (string-contains? screen "Jump to number"))))
-  (test-session "key" "Enter")
-  (test-wait-for-text "Opened the original table action.")
-  (test-session "key" "Esc")
-  (test-wait-for-text "Jump to number")
-  (test-session "key" "Down") (test-session "key" "Enter")
-  (test-wait-for-text "An ordinary full-width action in a table view.")))
-"#,
-    )
-    .unwrap();
-    let report = yinz_server::plugin_testing::run(
-        &yinz_integration_tests::test_env::init().join("data"),
-        &path,
-        &Default::default(),
-        None,
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    assert!(report.passed(), "{report:#?}");
+    let table = yinz_integration_tests::test_env::stage_example(root.path(), "palette-table");
+    let mut size = TERMINAL_SIZE;
+    size.rows = 35;
+    size.cols = 100;
+    let mut session = TestRunner::new(size)
+        .with_config(&format!(
+            r#"load_plugins clear-defaults=true {{ "file:{}" {{ shared true; }}; }}
+keybinds {{ normal {{ bind "Ctrl Alt p" {{ ToggleCommandPalette; }}; }}; }}"#,
+            table.display()
+        ))
+        .start();
+    session.expect_pty_spawn().output(b"SHELL READY");
+    session.wait_until("shell ready", |grid| grid.contains("SHELL READY"));
+    session.send_stdin(b"\x1b[112;7u");
+    session.send_stdin(b"Table example");
+    session.wait_until("table provider", |grid| grid.contains("Open table example"));
+    session.send_stdin(&keys::ENTER);
+    session.wait_until("wrapped table", |grid| {
+        ["Subject", "Submitter", "Unicode 雪", "…", "Jump to number"]
+            .iter()
+            .all(|text| grid.contains(text))
+    });
+    session.send_stdin(&keys::ENTER);
+    session.wait_until("original action", |grid| {
+        grid.contains("Opened the original table action.")
+    });
+    session.send_stdin(&keys::ESC);
+    session.wait_until("back to table", |grid| grid.contains("Jump to number"));
+    session.send_stdin(b"\x1b[B\r");
+    session.wait_until("full width action", |grid| {
+        grid.contains("An ordinary full-width action in a table view.")
+    });
+    session.quit();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1334,4 +1328,275 @@ fn installed_external_agent_provider() {
     .unwrap();
     assert!(report.passed(), "{report:#?}");
     assert_eq!(report.tests.len(), 1);
+}
+
+#[cfg(unix)]
+mod external_sessions {
+    use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
+    use serde_json::Value;
+    use std::process::{Command, Stdio};
+    use std::{fs, path::Path, time::Instant};
+    struct Session(tempfile::TempDir);
+    impl Session {
+        fn command(&self) -> Command {
+            let mut cmd = Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap());
+            let dir = self.0.path();
+            cmd.arg("--data-dir")
+                .arg(dir.join("data"))
+                .arg("--config")
+                .arg(dir.join("config.kdl"))
+                .env("SHELL", "/bin/sh")
+                .stdin(Stdio::null());
+            for key in [
+                "HOME",
+                "TMPDIR",
+                "YINZ_SOCKET_DIR",
+                "XDG_CACHE_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+            ] {
+                cmd.env(key, dir);
+            }
+            for key in ["YINZ", "YINZ_SESSION_NAME", "YINZ_PANE_ID", "YINZ_PANE_REF"] {
+                cmd.env_remove(key);
+            }
+            cmd
+        }
+        fn run(&self, args: &[&str]) -> String {
+            let mut child = self
+                .command()
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+            while child.try_wait().unwrap().is_none() {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    panic!("{args:?} timeout {:?}", child.wait_with_output());
+                }
+                std::thread::yield_now();
+            }
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            String::from_utf8(result.stdout).unwrap()
+        }
+    }
+    impl Drop for Session {
+        fn drop(&mut self) {
+            let _ = self.command().args(["kill-session", "rpc"]).output();
+        }
+    }
+    impl Session {
+        fn start(&self) {
+            let dir = self.0.path();
+            std::fs::write(
+                dir.join("layout.kdl"),
+                "layout { pane command=\"/bin/sh\"; }\n",
+            )
+            .unwrap();
+            self.run(&[
+                "--layout",
+                dir.join("layout.kdl").to_str().unwrap(),
+                "attach",
+                "--create-background",
+                "rpc",
+            ]);
+        }
+        fn plugins(&self, op: &str, target: &str) -> Value {
+            let result = self.run(&["--session", "rpc", "plugins", op, target, "--json"]);
+            serde_json::from_str(&result).unwrap()
+        }
+        fn wait(&self, id: &Value, state: &str) {
+            let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+            loop {
+                let list = self.plugins("list", "--running");
+                let status = list["plugins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p["id"] == *id)
+                    .unwrap();
+                if status["state"] == state {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{status}");
+            }
+        }
+    }
+
+    fn retired_workers(dir: &Path) {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("worker-")
+            {
+                continue;
+            }
+            let log = fs::read_to_string(path).unwrap();
+            let (name, pid) = log
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("worker ")
+                .unwrap()
+                .split_once(' ')
+                .unwrap();
+            names.push(name.to_owned());
+            let pid = Pid::from_raw(pid.parse().unwrap());
+            assert!(pid.as_raw() > 1);
+            let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+            while killpg(pid, None) != Err(Errno::ESRCH) {
+                assert!(Instant::now() < deadline, "still running: {log}");
+                std::thread::yield_now();
+            }
+        }
+        names.sort();
+        assert_eq!(names, ["first", "first", "second", "second"]);
+    }
+
+    #[test]
+    fn external_fixture_real_session_worker_reload_crash_and_timeout() {
+        let session = Session(tempfile::tempdir().unwrap());
+        let dir = session.0.path();
+        fs::write(
+            dir.join("config.kdl"),
+            "load_plugins clear-defaults=true {}\ndetachable_panes false\n",
+        )
+        .unwrap();
+        session.start();
+        let site = dir.join("literal %2C #雪");
+        fs::create_dir(&site).unwrap();
+        let binary = std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap();
+        yinz_test_support::copy_executable(Path::new(&binary), &site.join("peer"));
+        let manifest = site.join("plugin.kdl");
+        let url = url::Url::from_file_path(&manifest).unwrap();
+        let write = |mode: &str, workers: &str| {
+            fs::write(
+                &manifest,
+                format!(
+                    "runner \"exec\"\ncommand \"./peer\" \"manifest-{mode}\" \"demo\"\n{workers}\n"
+                ),
+            )
+            .unwrap();
+        };
+        let roster = r#"workers "first" "second""#;
+        fs::write(site.join("names.json"), r#"["first","second"]"#).unwrap();
+        write("names-workers", roster);
+        let started = session.plugins("start", url.as_str());
+        let id = &started["plugins"][0]["id"];
+        let target = format!("plugin_{}", id.as_u64().unwrap());
+        session.wait(id, "running");
+        assert!(fs::read_to_string(site.join("calls"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "names"));
+        write("workers-load-crash", roster);
+        assert_eq!(session.plugins("reload", &target)["plugins"][0]["id"], *id);
+        session.wait(id, "failed");
+        retired_workers(&site);
+        write("providers", "");
+        session.plugins("reload", &target);
+        session.wait(id, "running");
+        let log = fs::read_to_string(site.join("calls")).unwrap();
+        assert!(
+            log.contains("project denied:") && log.contains("requires 'RunCommands'"),
+            "{log}"
+        );
+        write("hang", "");
+        session.plugins("reload", &target);
+        session.wait(id, "running");
+        assert_eq!(
+            session.plugins("stop", &target)["plugins"][0]["state"],
+            "stopped"
+        );
+        assert!(fs::read_to_string(site.join("calls"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "unload"));
+    }
+
+    #[test]
+    fn external_fixture_real_session_rpc() {
+        let session = Session(tempfile::tempdir().unwrap());
+        let dir = session.0.path();
+        let caller = yinz_test_support::stage_sdk_peer(
+            dir,
+            "caller",
+            r#"permissions "ReadCliPipes" "MessageAndLaunchOtherPlugins""#,
+        );
+        let service = yinz_test_support::stage_sdk_peer(
+            dir,
+            "service",
+            r#"permissions "PluginData" "MessageAndLaunchOtherPlugins""#,
+        );
+        std::fs::write(
+            dir.join("config.kdl"),
+            format!(
+                r#"plugins {{
+        caller location="file:{}" {{ shared true; }}
+        service location="file:{}" {{ shared true; }}
+    }}
+    load_plugins clear-defaults=true {{ "service"; "caller"; }}
+    detachable_panes false
+"#,
+                caller.display(),
+                service.display()
+            ),
+        )
+        .unwrap();
+        session.start();
+        let echo = |payload: &str| -> serde_json::Value {
+            let response = session.run(&[
+                "--session",
+                "rpc",
+                "action",
+                "pipe",
+                "--plugin",
+                "caller",
+                "--name",
+                "echo",
+                "--",
+                payload,
+            ]);
+            serde_json::from_str(&response).unwrap_or_else(|e| panic!("{e}: {response}"))
+        };
+        let result = echo("hello");
+        assert!(result["caller"].is_number(), "{result}");
+        let reply = &result["reply"]["Ok"];
+        assert_eq!(reply["source"], result["caller"]);
+        assert_eq!(reply["echo"], "hello");
+        assert_eq!(reply["rows"], serde_json::json!([[{"Text":"hello"}]]));
+        let service = &result["service"];
+        assert_ne!(service, &result["caller"]);
+        let target = format!("plugin_{}", service.as_u64().unwrap());
+        session.plugins("reload", &target);
+        session.wait(service, "running");
+        assert_eq!(echo("read")["reply"]["Ok"]["rows"], reply["rows"]);
+        assert_eq!(echo("fail")["reply"]["Err"], "fixture RPC failure");
+        assert_eq!(echo("large")["reply"]["Err"], "reply exceeds 32 KiB");
+    }
+}
+
+#[test]
+fn external_fixture_forms_markdown_and_keyboard() {
+    use yinz_integration_tests::{LayoutInfo, TestRunner, TERMINAL_SIZE};
+    let root = tempfile::tempdir().unwrap();
+    let plugin = yinz_integration_tests::test_env::stage_example(root.path(), "forms");
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified(format!(
+            "layout {{ pane {{ plugin location=\"file:{}\"; }}; }}",
+            plugin.display()
+        )))
+        .start();
+    session.wait_until("Markdown field label", |grid| grid.contains("Name"));
+    session.send_stdin(b"Zoe");
+    session.wait_until("form input", |grid| grid.contains("Zoe"));
+    session.quit();
 }

@@ -1,8 +1,4 @@
-//! End-to-end tests for Scheme plugins: a `.scm` file on disk, through the real plugin thread, to
-//! the bytes the screen would draw.
-//!
-//! These use the same harness as the wasm plugin tests, which is the point - a Scheme plugin is
-//! loaded, subscribed, updated and rendered by exactly the same code.
+//! Manifest host dispatch and Scheme-specific discovery, prompts and hooks.
 
 #[cfg(test)]
 const CLIENT_1: yinz_types::internal_ids::ClientId = yinz_types::internal_ids::ClientId::new(1);
@@ -19,7 +15,7 @@ use yinz_types::input::command::TerminalAction;
 use yinz_types::input::hooks::HookPoint;
 use yinz_types::internal_ids::TabId;
 
-/// Load the Scheme fixture and return everything the screen was told to draw for it.
+/// Collect nonempty frames sent to the screen.
 pub(super) fn rendered_output(instructions: &[ScreenInstruction]) -> Vec<String> {
     instructions
         .iter()
@@ -33,8 +29,12 @@ pub(super) fn rendered_output(instructions: &[ScreenInstruction]) -> Vec<String>
         .collect()
 }
 
-fn script_run_plugin(configuration: BTreeMap<String, String>) -> RunPluginOrAlias {
-    script_run_plugin_at(&SCRIPT_PLUGIN_FIXTURE, configuration)
+fn probe_plugin(
+    dir: &std::path::Path,
+    grant: &str,
+    configuration: BTreeMap<String, String>,
+) -> RunPluginOrAlias {
+    script_run_plugin_at(&probe(dir, grant).display().to_string(), configuration)
 }
 
 fn script_run_plugin_at(path: &str, configuration: BTreeMap<String, String>) -> RunPluginOrAlias {
@@ -66,7 +66,7 @@ pub fn script_plugin_loads_and_renders() {
         should_be_open_in_place: false,
         close_replaced_pane: false,
         pane_title: Some("script_test_plugin".to_owned()),
-        run_plugin_or_alias: script_run_plugin(BTreeMap::new()),
+        run_plugin_or_alias: probe_plugin(temp_folder.path(), "", BTreeMap::new()),
         tab_id: Some(TabId::new(1)),
         pane_id_to_replace: None,
         client_id,
@@ -107,7 +107,7 @@ pub fn script_plugin_loads_and_renders() {
 
     let rendered = rendered_output(&received_screen_instructions.lock());
     assert!(
-        rendered.iter().any(|r| r.contains("hello from scheme")),
+        rendered.iter().any(|r| r.contains("hello from SDK")),
         "expected the plugin's render output, got: {:?}",
         rendered
     );
@@ -312,7 +312,7 @@ fn a_missing_plugin_starts_in_the_requested_reload_tab() {
         .send(PluginInstruction::Reload(
             Some(false),
             Some("new from reload".into()),
-            script_run_plugin(BTreeMap::new()),
+            probe_plugin(temp_folder.path(), "", BTreeMap::new()),
             destination,
             Size { cols: 80, rows: 24 },
             None,
@@ -354,7 +354,7 @@ pub fn script_plugin_receives_its_configuration() {
         should_be_open_in_place: false,
         close_replaced_pane: false,
         pane_title: Some("script_test_plugin".to_owned()),
-        run_plugin_or_alias: script_run_plugin(configuration),
+        run_plugin_or_alias: probe_plugin(temp_folder.path(), "", configuration),
         tab_id: Some(TabId::new(1)),
         pane_id_to_replace: None,
         client_id,
@@ -378,9 +378,7 @@ pub fn script_plugin_receives_its_configuration() {
 
     let rendered = rendered_output(&received_screen_instructions.lock());
     assert!(
-        rendered
-            .iter()
-            .any(|r| r.contains("configured from scheme")),
+        rendered.iter().any(|r| r.contains("configured from SDK")),
         "expected the merged configuration to reach `load`, got: {:?}",
         rendered
     );
@@ -403,7 +401,7 @@ pub fn script_plugin_is_not_sent_events_it_did_not_subscribe_to() {
         should_be_open_in_place: false,
         close_replaced_pane: false,
         pane_title: Some("script_test_plugin".to_owned()),
-        run_plugin_or_alias: script_run_plugin(BTreeMap::new()),
+        run_plugin_or_alias: probe_plugin(temp_folder.path(), "", BTreeMap::new()),
         tab_id: Some(TabId::new(1)),
         pane_id_to_replace: None,
         client_id,
@@ -470,7 +468,6 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
     const TERMINAL: TerminalId = TerminalId::new(42);
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, pty_receiver, screen_receiver, teardown) =
         owned_pty(Some(plugin_host_folder.clone()), None, None);
     let client_id = ClientId::new(1);
@@ -498,21 +495,15 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
         |_| {},
     );
     let life = teardown.owner.life.clone();
-    let received_screen_instructions = teardown.answers_with(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        legacy_observers::grant_if_requested(PermissionType::RunCommands),
-        move |instruction| {
-            if let ScreenInstruction::ReleaseAgentLaunch { terminal_id, reply } = instruction {
-                assert_eq!(*terminal_id, TERMINAL);
-                // The PTY admitted a reservation, but this screen owns no layout
-                // and the fixture never started a process to clean up.
-                reply.send(false).expect("launch is waiting for release");
-                life.mark("agent release answered");
-            }
-        },
-    );
+    let received_screen_instructions = teardown.screen_with(screen_receiver, move |instruction| {
+        if let ScreenInstruction::ReleaseAgentLaunch { terminal_id, reply } = instruction {
+            assert_eq!(*terminal_id, TERMINAL);
+            // The PTY admitted a reservation, but this screen owns no layout
+            // and the fixture never started a process to clean up.
+            reply.send(false).expect("launch is waiting for release");
+            life.mark("agent release answered");
+        }
+    });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -520,10 +511,7 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
         should_be_open_in_place: false,
         close_replaced_pane: false,
         pane_title: Some("script_spawn_plugin".to_owned()),
-        run_plugin_or_alias: script_run_plugin_at(
-            &SCRIPT_PLUGIN_FIXTURE_SPAWN_AGENT,
-            BTreeMap::new(),
-        ),
+        run_plugin_or_alias: probe_plugin(temp_folder.path(), "RunCommands", BTreeMap::new()),
         tab_id: Some(TabId::new(1)),
         pane_id_to_replace: None,
         client_id,
@@ -536,10 +524,7 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(
-        teardown,
-        received_screen_instructions.render("spawn fixture ready")
-    );
+    observed!(teardown, received_screen_instructions.render("presses 0"));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
@@ -685,24 +670,15 @@ pub fn a_spawned_agent_is_handed_its_hooks_inline_unless_told_not_to() {
 #[test]
 #[serial(plugin_tests)]
 pub fn script_plugin_host_command_reaches_the_pty_thread() {
-    // The whole point of the design is that a Scheme plugin's commands go through the same handlers
-    // wasm plugins use, so this checks one all the way through: `yinz.open_terminal` in Scheme
-    // should arrive at the pty thread as a `SpawnTerminal`, permission-gated like any other.
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, pty_receiver, screen_receiver, mut teardown) =
         owned_pty(Some(plugin_host_folder), None, None);
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
 
     let received_pty_instructions = teardown.pty_log(pty_receiver);
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::OpenTerminalsOrPlugins,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -710,8 +686,9 @@ pub fn script_plugin_host_command_reaches_the_pty_thread() {
         should_be_open_in_place: false,
         close_replaced_pane: false,
         pane_title: Some("script_test_plugin".to_owned()),
-        run_plugin_or_alias: script_run_plugin_at(
-            &SCRIPT_PLUGIN_FIXTURE_WITH_PERMISSIONS,
+        run_plugin_or_alias: probe_plugin(
+            temp_folder.path(),
+            "OpenTerminalsOrPlugins",
             BTreeMap::new(),
         ),
         tab_id: Some(TabId::new(1)),
@@ -726,10 +703,7 @@ pub fn script_plugin_host_command_reaches_the_pty_thread() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(
-        teardown,
-        received_screen_instructions.render("scheme fixture with permissions")
-    );
+    observed!(teardown, received_screen_instructions.render("presses 0"));
     // 't' is what the fixture maps to `yinz.open_terminal`.
     teardown.watch_launch(Cmd::OpenTerminal);
     let checkpoint = received_pty_instructions.lock().len();
@@ -777,7 +751,7 @@ pub fn plugin_configuration_reaches_load_without_being_re_normalized() {
     configuration.insert("payload", "carried");
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*SCRIPT_PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(probe(temp_folder.path(), "")),
         configuration,
         ..Default::default()
     });
@@ -1795,7 +1769,7 @@ pub fn a_firing_during_the_headless_hooks_load_reaches_the_loading_instance() {
         should_be_open_in_place: false,
         close_replaced_pane: false,
         pane_title: Some("some_other_plugin".to_owned()),
-        run_plugin_or_alias: script_run_plugin(BTreeMap::new()),
+        run_plugin_or_alias: probe_plugin(temp_folder.path(), "", BTreeMap::new()),
         tab_id: Some(TabId::new(1)),
         pane_id_to_replace: None,
         client_id,

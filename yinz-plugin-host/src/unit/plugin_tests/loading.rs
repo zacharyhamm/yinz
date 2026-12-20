@@ -95,15 +95,16 @@ pub fn load_new_plugin_from_hd() {
     // message (this is what the fixture plugin does)
     // we then listen on our mock screen receiver to make sure we got a PluginBytes instruction
     // that contains said render, and assert against it
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
+    let temp_folder = tempdir().unwrap();
     let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ReadApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -113,10 +114,7 @@ pub fn load_new_plugin_from_hd() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -137,7 +135,10 @@ pub fn load_new_plugin_from_hd() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
@@ -172,14 +173,15 @@ pub fn shared_plugin_has_one_instance_serving_all_clients() {
     // not re-instantiated when a second client connects. an event directed at the second client
     // must reach that single instance, and its render must reach both clients.
     let temp_folder = tempdir().unwrap();
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
     let mut configuration = BTreeMap::new();
     configuration.insert("shared".to_owned(), "true".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ReadApplicationState],
+        )),
         configuration: PluginUserConfiguration::new(configuration),
         ..Default::default()
     });
@@ -189,10 +191,7 @@ pub fn shared_plugin_has_one_instance_serving_all_clients() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(first_client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -213,7 +212,10 @@ pub fn shared_plugin_has_one_instance_serving_all_clients() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(second_client_id));
     // directed at the second client, which has no instance of its own
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -269,7 +271,7 @@ pub fn load_new_plugin_with_plugin_alias() {
     // message (this is what the fixture plugin does)
     // we then listen on our mock screen receiver to make sure we got a PluginBytes instruction
     // that contains said render, and assert against it
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
+    let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
@@ -342,16 +344,16 @@ pub fn load_new_plugin_with_plugin_alias() {
 #[test]
 #[serial(plugin_tests)]
 pub fn plugin_workers() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
     let plugin_should_float = Some(false);
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ReadApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -361,10 +363,7 @@ pub fn plugin_workers() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -385,7 +384,10 @@ pub fn plugin_workers() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
     // we send a SystemClipboardFailure to trigger the custom handler in the fixture plugin that
     // will send a message to the worker and in turn back to the plugin to be rendered, so we know
     // that this cycle is working
@@ -419,16 +421,16 @@ pub fn plugin_workers() {
 #[test]
 #[serial(plugin_tests)]
 pub fn plugin_workers_persist_state() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
     let plugin_should_float = Some(false);
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ReadApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -438,10 +440,7 @@ pub fn plugin_workers_persist_state() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -462,7 +461,10 @@ pub fn plugin_workers_persist_state() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
     // we send a SystemClipboardFailure to trigger the custom handler in the fixture plugin that
     // will send a message to the worker and in turn back to the plugin to be rendered, so we know
     // that this cycle is working
@@ -508,19 +510,20 @@ pub fn plugin_workers_persist_state() {
 #[test]
 #[serial(plugin_tests)]
 pub fn can_subscribe_to_hd_events() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    // The permission cache belongs to the harness, outside the folder being observed.
+    // The executable belongs to the harness, outside the folder being observed.
     let cache_folder = tempdir().unwrap();
-    let cache_path = cache_folder.path().join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            cache_folder.path(),
+            &[PermissionType::ReadApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -530,10 +533,7 @@ pub fn can_subscribe_to_hd_events() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -555,7 +555,10 @@ pub fn can_subscribe_to_hd_events() {
         overlay_placement: None,
     })));
     // The watcher starts during load, before this post-load state request.
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
     observed!(
         teardown,
         received_screen_instructions.wait("post-load state request", |log| {
@@ -610,21 +613,17 @@ pub fn a_background_plugin_loaded_before_its_client_attached_is_not_instantiated
     // replace the first instance, dropping its state. the fixture renders every event it has
     // received, so state kept across the client's arrival is what this checks.
     let temp_folder = tempdir().unwrap();
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
+    let fixture = external_fixture(temp_folder.path(), &[PermissionType::ReadApplicationState]);
     let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture),
         configuration: Default::default(),
         ..Default::default()
     });
     let client_id = ClientId::new(1); // the harness's initiating client, not yet connected
     let plugin_id = PluginId::new(0); // the first plugin the thread loads
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
     // the index of the first render at or after `from` that contains `needle`, and the number of
     // times it contains it
     let render_containing = |log: &[ScreenInstruction], from: usize, needle: &str| {
@@ -726,14 +725,10 @@ fn pane_tabs_lazy_children_subscribe_as_foreground_plugins() {
     use yinz_types::pane_tabs::{PaneTabDescriptor, PaneTabsId};
 
     let temp_folder = tempdir().unwrap();
+    let fixture = external_fixture(temp_folder.path(), &[PermissionType::ReadApplicationState]);
     let (sender, screen_receiver, teardown) = owned_default(None, None);
     let client_id = ClientId::new(1);
-    let log = teardown.answers(
-        screen_receiver,
-        temp_folder.path().join("permissions.kdl"),
-        &sender,
-        |_| PermissionStatus::Granted,
-    );
+    let log = teardown.screen_log(screen_receiver);
     sender
         .send(PluginInstruction::AddClient(client_id))
         .unwrap();
@@ -746,7 +741,7 @@ fn pane_tabs_lazy_children_subscribe_as_foreground_plugins() {
             descriptor: PaneTabDescriptor {
                 metadata: Default::default(),
                 label: "Child".into(),
-                location: format!("file:{}", *PLUGIN_FIXTURE),
+                location: format!("file:{}", fixture.display()),
                 configuration: BTreeMap::from([("subscribe_mode_update".into(), "true".into())]),
                 initial_cwd: Some(temp_folder.path().to_path_buf()),
             },
@@ -758,7 +753,7 @@ fn pane_tabs_lazy_children_subscribe_as_foreground_plugins() {
             },
         })
         .unwrap();
-    observed!(teardown, log.permissions());
+    observed!(teardown, log.render("Received events:"));
     sender
         .send(PluginInstruction::Update(vec![(
             None,

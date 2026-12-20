@@ -57,12 +57,7 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
         None
     };
     let _sdk = if needs_sdk_runner(&selection, std::env::var_os("YINZ_TEST_BUILD_SDK_RUNNER")) {
-        cmd!(sh, "{cargo} build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support")
-            .run()
-            .context("build SDK conformance runner")?;
-        let peer = run.path().join("worker/sdk_runner");
-        std::fs::copy(crate::project_root().join("target/debug/sdk_runner"), &peer)
-            .context("retain SDK conformance runner")?;
+        let peer = run.retain_sdk_runner(sh)?;
         Some(sh.push_env("YINZ_TEST_SDK_RUNNER", peer))
     } else {
         None
@@ -377,7 +372,9 @@ fn selects(selection: &Selection, name: &str) -> bool {
 }
 
 fn needs_sdk_runner(selection: &Selection, flag: Option<OsString>) -> bool {
-    selects(selection, "yinz-plugin-host") || sdk_runner_opt_in(selection, flag)
+    selects(selection, "yinz-plugin-host")
+        || selects(selection, "yinz")
+        || sdk_runner_opt_in(selection, flag)
 }
 
 fn sdk_runner_opt_in(selection: &Selection, flag: Option<OsString>) -> bool {

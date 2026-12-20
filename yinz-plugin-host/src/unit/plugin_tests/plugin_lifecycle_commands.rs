@@ -4,17 +4,18 @@ use yinz_types::internal_ids::TabId;
 #[test]
 #[serial(plugin_tests)]
 pub fn reload_plugin_plugin_command() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ChangeApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -24,12 +25,7 @@ pub fn reload_plugin_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -50,7 +46,10 @@ pub fn reload_plugin_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
@@ -75,17 +74,19 @@ pub fn reload_plugin_plugin_command() {
 #[test]
 #[serial(plugin_tests)]
 pub fn load_new_plugin_plugin_command() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
+    let fixture = external_fixture(
+        temp_folder.path(),
+        &[PermissionType::OpenTerminalsOrPlugins],
+    );
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -95,10 +96,7 @@ pub fn load_new_plugin_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -119,7 +117,10 @@ pub fn load_new_plugin_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
@@ -141,17 +142,18 @@ pub fn load_new_plugin_plugin_command() {
 #[test]
 #[serial(plugin_tests)]
 pub fn rebind_keys_plugin_command() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
         owned_server(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::Reconfigure],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -161,10 +163,7 @@ pub fn rebind_keys_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
     let received_server_instruction = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -219,17 +218,18 @@ pub fn rebind_keys_plugin_command() {
 #[test]
 #[serial(plugin_tests)]
 pub fn list_clients_plugin_command() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ReadApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -239,12 +239,7 @@ pub fn list_clients_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -265,7 +260,10 @@ pub fn list_clients_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
     let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -299,17 +297,18 @@ pub fn list_clients_plugin_command() {
 #[test]
 #[serial(plugin_tests)]
 pub fn before_close_plugin_event() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ChangeApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -319,12 +318,7 @@ pub fn before_close_plugin_event() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -345,7 +339,10 @@ pub fn before_close_plugin_event() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
     observed!(
         teardown,
         received_screen_instructions.render("Received events:")
@@ -383,17 +380,18 @@ pub fn before_close_plugin_event() {
 #[test]
 #[serial(plugin_tests)]
 pub fn show_cursor_plugin_command() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ChangeApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -403,12 +401,7 @@ pub fn show_cursor_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -430,7 +423,10 @@ pub fn show_cursor_plugin_command() {
         overlay_placement: None,
     })));
 
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -462,17 +458,18 @@ pub fn show_cursor_plugin_command() {
 #[test]
 #[serial(plugin_tests)]
 pub fn hide_cursor_plugin_command() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ChangeApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -482,12 +479,7 @@ pub fn hide_cursor_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
 
@@ -510,7 +502,10 @@ pub fn hide_cursor_plugin_command() {
         overlay_placement: None,
     })));
 
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -542,17 +537,18 @@ pub fn hide_cursor_plugin_command() {
 #[test]
 #[serial(plugin_tests)]
 pub fn copy_to_clipboard_plugin_command() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::WriteToClipboard],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -562,12 +558,7 @@ pub fn copy_to_clipboard_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::WriteToClipboard,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -589,7 +580,10 @@ pub fn copy_to_clipboard_plugin_command() {
         overlay_placement: None,
     })));
 
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -623,17 +617,18 @@ pub fn copy_to_clipboard_plugin_command() {
 #[test]
 #[serial(plugin_tests)]
 pub fn run_action_plugin_command() {
-    let temp_folder = tempdir().unwrap(); // placed explicitly in the test scope because its
-                                          // destructor removes the directory
+    let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::RunActionsAsUser],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -643,12 +638,7 @@ pub fn run_action_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::RunActionsAsUser,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -670,7 +660,10 @@ pub fn run_action_plugin_command() {
         overlay_placement: None,
     })));
 
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -704,7 +697,6 @@ pub fn run_action_plugin_command() {
 pub fn send_sigint_to_pane_id_plugin_command() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, pty_receiver, screen_receiver, teardown) =
         owned_pty(Some(plugin_host_folder), None, None);
 
@@ -712,18 +704,16 @@ pub fn send_sigint_to_pane_id_plugin_command() {
 
     let received_pty_instructions = teardown.pty_log(pty_receiver);
 
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ChangeApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -753,7 +743,10 @@ pub fn send_sigint_to_pane_id_plugin_command() {
         overlay_placement: None,
     })));
 
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     let checkpoint = received_pty_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -787,7 +780,6 @@ pub fn send_sigint_to_pane_id_plugin_command() {
 pub fn send_sigkill_to_pane_id_plugin_command() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, pty_receiver, screen_receiver, teardown) =
         owned_pty(Some(plugin_host_folder), None, None);
 
@@ -795,18 +787,16 @@ pub fn send_sigkill_to_pane_id_plugin_command() {
 
     let received_pty_instructions = teardown.pty_log(pty_receiver);
 
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(
+            temp_folder.path(),
+            &[PermissionType::ChangeApplicationState],
+        )),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -836,7 +826,10 @@ pub fn send_sigkill_to_pane_id_plugin_command() {
         overlay_placement: None,
     })));
 
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     let checkpoint = received_pty_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -870,23 +863,19 @@ pub fn send_sigkill_to_pane_id_plugin_command() {
 pub fn copy_to_clipboard_without_permission() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
 
     let client_id = ClientId::new(1);
 
     // The permission is denied, so no CopyTextToClipboard may reach the screen.
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Denied
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(temp_folder.path(), &[])),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -917,7 +906,10 @@ pub fn copy_to_clipboard_without_permission() {
     })));
 
     // The key has to reach the plugin after the denial, or the test is about something else.
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -953,23 +945,19 @@ pub fn copy_to_clipboard_without_permission() {
 pub fn run_action_without_permission() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
 
     let client_id = ClientId::new(1);
 
     // The permission is denied, so the action may not be routed: no MoveFocusLeft.
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Denied
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(external_fixture(temp_folder.path(), &[])),
         configuration: Default::default(),
         ..Default::default()
     });
@@ -1000,7 +988,10 @@ pub fn run_action_without_permission() {
     })));
 
     // The key has to reach the plugin after the denial, or the test is about something else.
-    observed!(teardown, received_screen_instructions.permissions());
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events:")
+    );
 
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,

@@ -723,60 +723,26 @@ layout {{
 }
 
 #[test]
-fn steel_palette_network_discovery_is_async_and_obsolete_replies_are_ignored() {
+fn external_fixture_palette_network_discovery_is_async_and_obsolete_replies_are_ignored() {
     use yinz_integration_tests::keys;
     const TOGGLE: &[u8] = b"\x1b[112;7u";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let plugin = directory.path().join("palette.scm");
-    fs::write(&plugin, format!(r#"
-(yinz-declare-pane)
-(define state "starting") (define received 0)
-(define (result-view response)
-  (list (hash "id" "result" "label" (bytes->string/utf8 (hash-ref response "body"))
-    "run" (lambda (_ context)
-      (hash "type" "actions" "title" "Nested" "actions" (list
-        (hash "id" "form" "label" "Form" "run" (lambda (_ context)
-          (hash "type" "form" "title" "Input" "fields" (list (hash "type" "text" "id" "name" "label" "Name"))
-            "onSubmit" (lambda (values context)
-              (when (equal? (hash-ref values "name") "") (error "Name required"))
-              (hash "type" "text" "title" "Output" "text" (hash-ref values "name"))))))
-        (hash "id" "close" "label" "Close now" "run" (lambda (_ execution)
-          ((hash-ref execution "close"))
-          (yinz-then (yinz-sleep 10) (lambda (_) (set! state "closed operation finished") (yinz-request-render)))))))))))
-(define (discover query context)
-  (set! state (string-append "request:" query)) (yinz-request-render)
-  (cond [(equal? query "") '()]
-        [(not (starts-with? query "http")) (yinz-deferred)]
-        [else
-          (define request (yinz-web-request (hash "url" (string-append "http://{address}/?q=" (string-replace query " " "%20")))))
-          (define remove ((hash-ref context "onCancel") (lambda () (yinz-cancel! request))))
-          (yinz-catch (yinz-then request (lambda (response)
-            (remove)
-            (unless (= (hash-ref (yinz-command "GetPluginIds") "client_id") (hash-ref context "clientId")) (error "wrong client"))
-            (result-view response)))
-            (lambda (failure) (remove) (error failure)))]))
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState" "WebAccess"))
-    (lambda (_)
-      (yinz-on-event "WebRequestResult" (lambda (_) (set! received (+ received 1)) #t))
-      (yinz-palette-register "remote" "Remote" discover)
-      (set! state "palette ready") (yinz-request-render))))
-(define (render rows columns) (string-append state "\nreceived:" (number->string received)))
-"#)).unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(
+        directory.path(),
+        "network",
+        r#"pane
+permissions "ReadApplicationState" "WebAccess""#,
+    );
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true {}")
         .with_layout(LayoutInfo::Stringified(format!(
-            "layout {{ pane {{ plugin location=\"file:{}\"; }}; }}",
+            "layout {{ pane {{ plugin location=\"file:{}\" {{ address \"{address}\"; }}; }}; }}",
             plugin.display()
         )))
         .start();
-    yinz.wait_until("palette permission prompt", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("provider registered", |grid| grid.contains("palette ready"));
     yinz.send_stdin(TOGGLE);
     yinz.send_stdin(b"Rename pane");
@@ -852,7 +818,7 @@ fn steel_palette_network_discovery_is_async_and_obsolete_replies_are_ignored() {
 }
 
 #[test]
-fn steel_palette_shared_clients_reload_and_unload_keep_separate_views() {
+fn external_fixture_palette_shared_clients_reload_and_unload_keep_separate_views() {
     shared_palette_views(true);
 }
 
@@ -865,34 +831,20 @@ fn shared_palette_views(reload: bool) {
     use yinz_integration_tests::keys;
     const TOGGLE: &[u8] = b"\x1b[112;7u";
     let directory = tempfile::tempdir().unwrap();
-    let plugin = directory.path().join("shared-palette.scm");
-    let source = r#"
-(yinz-declare-pane)
-(define version "original") (define state "starting")
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState")) (lambda (_)
-    (yinz-palette-register "shared" "Shared" (lambda (query context)
-      (yinz-then json-null (lambda (_)
-        (unless (= (hash-ref (yinz-command "GetPluginIds") "client_id") (hash-ref context "clientId")) (error "client changed"))
-        (if (equal? query "") '()
-          (list (hash "id" "item" "label" (string-append version ":" query) "run" (lambda (_ execution)
-            (yinz-then json-null (lambda (_)
-              (unless (= (hash-ref (yinz-command "GetPluginIds") "client_id") (hash-ref execution "clientId")) (error "execution client changed"))
-              (hash "type" "text" "title" (string-append "Private " query) "text" (string-append "client " (number->string (hash-ref execution "clientId"))))))))))))))
-    (set! state (string-append version " ready")) (yinz-request-render))))
-(define (render rows columns) state)
-"#;
-    fs::write(&plugin, source).unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(
+        directory.path(),
+        "original",
+        r#"pane
+permissions "ReadApplicationState""#,
+    )
+    .join("plugin.kdl");
+    let source = fs::read_to_string(&plugin).unwrap();
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true {}\npane_frames false")
         .with_layout(LayoutInfo::Stringified(format!("layout {{ pane; pane focus=true {{ plugin location=\"file:{}\" {{ shared true; }}; }}; }}", plugin.display())))
         .start();
     let terminal = yinz.expect_pty_spawn();
     terminal.output(b"terminal ready\r\n");
-    yinz.wait_until("shared palette permission", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("shared provider ready", |grid| {
         grid.contains("original ready")
     });
@@ -1438,18 +1390,7 @@ fn steel_editor_new_tab_returns_created_terminal_and_tab() {
 #[test]
 fn actor_call_stationary_shared_redraw() {
     let directory = tempfile::tempdir().unwrap();
-    let plugin = directory.path().join("shared-redraw.scm");
-    fs::write(&plugin,r#"
-(yinz-declare-pane)
-(define changed #f)
-(define (load config) (yinz-command (hash "Subscribe" (list "Key"))))
-(define (update event)
-  (when (hash-contains? event "Key") (set! changed #t)) changed)
-(define (render rows columns)
-  (if changed
-    (string-append "GRID-R1-C" (number->string (hash-ref (yinz-command "GetPluginIds") "client_id")) "!")
-    "GRID-READY!"))
-"#).unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(directory.path(), "redraw", "pane");
     let mut yinz=TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true {}\npane_frames false")
         .with_layout(LayoutInfo::Stringified(format!("layout {{ pane; pane focus=true {{ plugin location=\"file:{}\" {{ shared true; }}; }}; }}",plugin.display())))

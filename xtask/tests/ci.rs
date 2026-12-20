@@ -80,7 +80,7 @@ case "$*" in
   'tree -q -p yinz-integration-tests '*) echo 'nix v0.30.1 []' ;;
   'build --locked --offline -p yinz-plugin-protocol --bin v1_runner --features test-support')
     cp /usr/bin/true target/debug/v1_runner || exit 1 ;;
-  'build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support')
+  'build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support,ui')
     cp /usr/bin/true target/debug/sdk_runner || exit 1 ;;
   'build --locked --offline -p yinz-steel --example steel_history --features test-support')
     mkdir -p target/debug/examples && cp /usr/bin/true target/debug/examples/steel_history || exit 1 ;;
@@ -98,12 +98,23 @@ case "$*" in
     esac
     [ "$YINZ_SOCKET_DIR" = "$YINZ_TEST_CACHE_ROOT/sockets" ] || exit 99
     exit "$GATE_FAILURE" ;;
+  'build --locked --offline -p rust-plugin-examples --bins')
+    for name in marker-project palette-table notification-policy agent-waiting forms custom-web; do
+      cp /usr/bin/true "target/debug/$name" || exit 1
+    done ;;
   'build --locked -p rust-clock --bin rust-clock')
     cp /usr/bin/true target/debug/rust-clock || exit 1 ;;
   'nextest run -p yinz-integration-tests'*|'test -p yinz-integration-tests'*)
     [ "$YINZ_TEST_RUST_CLOCK" = "$YINZ_TEST_CACHE_ROOT/worker/rust-clock" ] &&
       [ -f "$YINZ_TEST_RUST_CLOCK" ] && [ -x "$YINZ_TEST_RUST_CLOCK" ] || exit 95
     echo 'clock validated' >> "$GATE_LOG"
+    [ "$YINZ_TEST_SDK_RUNNER" = "$YINZ_TEST_CACHE_ROOT/worker/sdk_runner" ] &&
+      [ -f "$YINZ_TEST_SDK_RUNNER" ] && [ -x "$YINZ_TEST_SDK_RUNNER" ] || exit 94
+    [ "$YINZ_TEST_EXAMPLES" = "$YINZ_TEST_CACHE_ROOT/worker/examples" ] || exit 93
+    for name in marker-project palette-table notification-policy agent-waiting forms custom-web; do
+      [ -f "$YINZ_TEST_EXAMPLES/$name" ] && [ -x "$YINZ_TEST_EXAMPLES/$name" ] || exit 92
+    done
+    echo 'integration sdk validated' >> "$GATE_LOG"
     exit "$GATE_FAILURE" ;;
   'fmt '*|'clippy '*|'nextest run '*) exit "$GATE_FAILURE" ;;
   'nextest --version') exit "$GATE_NO_NEXTEST" ;;
@@ -139,6 +150,19 @@ exit 0
             "{stdout}\n{stderr}"
         );
         let calls = fs::read_to_string(log).unwrap();
+        let mut remaining = calls.as_str();
+        for marker in [
+            "build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support,ui",
+            "sdk runner validated",
+            "build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support,ui",
+            "build --locked --offline -p rust-plugin-examples --bins",
+            "integration sdk validated",
+        ] {
+            remaining = remaining
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("missing {marker} in {calls}"))
+                .1;
+        }
         let (_, after_build) = calls
             .split_once("16|build --locked -p rust-clock --bin rust-clock\n")
             .unwrap_or_else(|| panic!("missing clock build in {calls}"));

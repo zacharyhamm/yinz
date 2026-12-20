@@ -1088,77 +1088,21 @@ fn a_notification_does_not_steal_the_cursor() {
 }
 
 #[test]
-fn a_shared_scheme_notification_policy_and_independent_observer_survive_detach() {
+fn a_shared_external_fixture_notification_policy_and_independent_observer_survive_detach() {
     use yinz_integration_tests::LayoutInfo;
     let dir = tempfile::tempdir().unwrap();
-    let policy = dir.path().join("policy.scm");
-    let observer = dir.path().join("observer.scm");
-    std::fs::write(&policy, r#"
-(define count 0)
-(define (load configuration)
-  (yinz-command (hash "Subscribe" '("NotificationRequested"))))
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "NotificationRequested"))
-    (define notification (hash-ref event "NotificationRequested"))
-    (set! count (+ count 1))
-    (yinz-command (hash "ResolveNotification"
-      (hash "id" (hash-ref notification "id")
-        "decision" (if (equal? (hash-ref notification "body") "hide") "Suppress"
-          (hash "Replace" (hash "title" "policy"
-            "body" (string-append "decision-" (number->string count))
-            "delivery" (if (equal? (hash-ref notification "body") "desktop") "Desktop" "Both"))))))))
-  #f)
-"#).unwrap();
-    std::fs::write(&observer, r#"
-(yinz-declare-pane)
-(define state "starting observer")
-(define arrivals (hash))
-(define results '())
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState"))
-    (lambda (_)
-      (yinz-command (hash "Subscribe" '("NotificationReceived" "NotificationResolved" "ModeUpdate")))
-      (set! state "observer ready")
-      (yinz-request-render))))
-(define (update event)
-  (cond
-    ((and (hash? event) (hash-contains? event "ModeUpdate")) #t)
-    ((and (hash? event) (hash-contains? event "NotificationReceived"))
-      (define notification (hash-ref event "NotificationReceived"))
-      (set! arrivals (hash-insert arrivals (hash-ref notification "id") notification))
-      #f)
-    ((and (hash? event) (hash-contains? event "NotificationResolved"))
-      (define result (hash-ref event "NotificationResolved"))
-      (define original (hash-ref result "original"))
-      (unless (and (hash-contains? arrivals (hash-ref original "id"))
-                   (equal? (hash-ref (hash-ref arrivals (hash-ref original "id")) "body") (hash-ref original "body"))
-                   (equal? (hash-ref (hash-ref arrivals (hash-ref original "id")) "source") (hash-ref original "source")))
-        (error "arrival correlation"))
-      (unless (equal? (hash-ref result "fallback_reason") json-null)
-        (error (string-append "unexpected fallback: " (hash-ref result "fallback_reason"))))
-      (set! results (append results (list (string-append
-        (hash-ref original "body") ":"
-        (if (hash-ref result "suppressed") "suppressed" (hash-ref result "body"))
-        ":" (hash-ref result "delivery")))))
-      (define history (yinz-command "ListNotifications"))
-      (define latest (list-ref history (- (length history) 1)))
-      (unless (and (equal? (hash-ref latest "id") (hash-ref original "id"))
-                   (equal? (hash-ref (hash-ref latest "outcome") "suppressed") (hash-ref result "suppressed")))
-        (error "history metadata"))
-      (set! state (string-join results "\n"))
-      #t)
-    (else #f)))
-(define (render rows columns) state)
-"#).unwrap();
+    let policy = yinz_test_support::stage_sdk_peer(dir.path(), "policy", "");
+    let observer = yinz_test_support::stage_sdk_peer(
+        dir.path(),
+        "observer",
+        r#"pane
+permissions "ReadApplicationState""#,
+    );
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config_dir(dir.path().to_owned())
         .with_config(&format!("load_plugins clear-defaults=true {{}}\nhost_notification_protocol \"osc99\"\nhooks {{ notification \"file:{}\"; }}", policy.display()))
         .with_layout(LayoutInfo::Stringified(format!("layout {{ pane {{ plugin location=\"file:{}\" {{ shared true; }}; }}; }}", observer.display())))
         .start();
-    yinz.wait_until("observer's read-state permission", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("observer subscribed", |grid| {
         grid.contains("observer ready")
     });
@@ -1199,17 +1143,14 @@ fn a_shared_scheme_notification_policy_and_independent_observer_survive_detach()
 }
 
 #[test]
-fn missing_failed_and_unresponsive_scheme_policies_deliver_original_notifications() {
-    for source in [
-        None,
-        Some("(error \"policy failed to load\")"),
-        Some("(define (load configuration) (yinz-command (hash \"Subscribe\" '(\"NotificationRequested\"))))"),
-    ] {
+fn missing_failed_and_unresponsive_external_fixture_policies_deliver_original_notifications() {
+    for mode in ["missing", "failed", "unresponsive"] {
         let directory = tempfile::tempdir().unwrap();
-        let policy = directory.path().join("policy.scm");
-        if let Some(source) = source {
-            std::fs::write(&policy, source).unwrap();
-        }
+        let policy = if mode == "missing" {
+            directory.path().join("missing/plugin.kdl")
+        } else {
+            yinz_test_support::stage_sdk_peer(directory.path(), mode, "")
+        };
         let mut yinz = TestRunner::new(TERMINAL_SIZE)
             .with_config_dir(directory.path().to_owned())
             .with_config(&format!(
@@ -1227,4 +1168,39 @@ fn missing_failed_and_unresponsive_scheme_policies_deliver_original_notification
         );
         yinz.quit();
     }
+}
+
+#[test]
+fn external_fixture_examples_hook_and_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = |name| yinz_integration_tests::test_env::stage_example(dir.path(), name);
+    let policy = stage("notification-policy");
+    let hook = stage("agent-waiting");
+    let mut session=TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!("load_plugins clear-defaults=true {{}}\nhooks {{ notification \"file:{}\"; agent_waiting \"file:{}\"; }}",policy.display(),hook.display()))
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into())).start();
+    let pane = session.expect_pty_spawn();
+    pane.output(b"terminal ready\r\n");
+    session.wait_until("terminal ready", |grid| grid.contains("terminal ready"));
+    notify(&session, "build finished successfully");
+    session.wait_until("example policy rewrote build", |grid| {
+        grid.contains("Ready to review")
+    });
+    for state in ["busy", "waiting"] {
+        let (code, output) = session.run_cli_action_reporting(CliAction::AgentReport {
+            pane_id: Some(format!("terminal_{}", pane.terminal_id())),
+            kind: Some("claude".into()),
+            state: Some(state.into()),
+            detail: None,
+            cwd: None,
+            hook_json: false,
+            clear: false,
+            run_id: None,
+        });
+        assert_eq!(code, 0, "{output}");
+    }
+    session.wait_until("example hook fired", |grid| {
+        grid.contains("is waiting for you")
+    });
+    session.quit();
 }

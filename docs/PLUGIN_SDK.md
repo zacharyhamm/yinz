@@ -938,6 +938,8 @@ for a non-agent command removes the remembered id and disarms `agent_exit`.
 
 ### Headless hooks
 
+The [Rust waiting hook](../example-plugins/rust-plugin-examples/src/bin/agent-waiting.rs) subscribes in load and uses a fixed ChangeApplicationState grant. The Scheme example below exercises interactive approval.
+
 A plugin bound to `agent_start`, `agent_waiting`, `agent_idle`, `pane_exit` or
 `session_start` shows no pane and needs no pane declaration. It receives every
 firing, including the first, as a `Hook` event. Payload values are typed JSON:
@@ -1281,7 +1283,7 @@ the existing 256 KiB reply limit and terminal-control validation.
 The display wire API uses the same `columns`/`cells` keys and column object shape
 (`header`, optional `width`, `maxLines` defaulting to 1). The SDK replaces `run`
 with the private `handle` as usual. Absent cells and empty columns are omitted on
-wire serialization. See [the runnable generic table plugin](examples/palette-table.scm).
+wire serialization. See [the runnable generic table plugin](../example-plugins/rust-plugin-examples/src/bin/palette-table.rs).
 
 Search matches displayed labels and aliases. Editable values, choice values,
 queries, IDs, and callback handles remain literal. Escape Markdown punctuation
@@ -1362,21 +1364,20 @@ authority. The host commands are `RegisterProjectProvider`, `GetProjectProviders
 and the subscription event is `ProjectProvidersChanged`. Returned descriptors
 include host-owned `plugin_id` and `generation` fields.
 
-The runnable [marker provider](examples/marker-project.scm) requires Python 3.
+Stage the [Rust marker provider](../example-plugins/rust-plugin-examples/src/bin/marker-project.rs) as described in [Rust manifest examples](PLUGINS.md#rust-manifest-examples).
 Create `.yinz-project/identity` and `.yinz-project/name` text files in a project
 root, then load the example as a shared background plugin:
 
 ```kdl
 load_plugins {
-    "file:/absolute/path/to/marker-project.scm" { shared true; }
+    "file:/absolute/path/to/marker-project/plugin.kdl" { shared true; }
 }
 ```
 
 For example, put `my-workspace` in `identity` and `My workspace` in `name`.
 Copy those marker files to another checkout to group both roots together. The
 example searches upward for the nearest marker directory and has no Git dependency.
-It passes the host path as an argument and runs from `/`; command working directories
-otherwise apply the SDK’s special `/tmp`, `/host`, `/cache`, and `/data` mappings.
+The executable reads local marker files directly under the invoking user’s account.
 
 ## Session release updates
 

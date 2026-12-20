@@ -219,3 +219,89 @@ fn a_scheme_harness_spawns_an_agent_waits_on_it_prompts_it_and_sees_it_exit() {
     }
     yinz.quit();
 }
+
+fn start_agent_peer(
+    grants: &str,
+) -> (
+    tempfile::TempDir,
+    String,
+    yinz_integration_tests::TestSession,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = yinz_test_support::stage_sdk_peer(
+        root.path(),
+        "agent-harness",
+        &format!("pane\npermissions \"ReadApplicationState\" {grants}"),
+    );
+    let url = format!("file:{}", dir.display());
+    let session = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified(format!(
+            r#"layout {{ pane {{ plugin location="{url}"; }}; }}"#
+        )))
+        .start();
+    session.wait_until("fixed read grant at load", |grid| grid.contains("ready"));
+    (root, url, session)
+}
+
+#[test]
+fn external_fixture_agent_harness_denied() {
+    let (_root, _, mut session) = start_agent_peer("");
+    session.send_stdin(b"x");
+    session.wait_until("RunCommands denied", |grid| grid.contains("spawn denied"));
+    session.quit();
+}
+
+#[test]
+fn external_fixture_agent_harness() {
+    let (_root, url, mut session) = start_agent_peer("\"RunCommands\" \"WriteToStdin\"");
+    let events = session.stream_events(&["pane_update"]);
+    events.wait_for_event("PaneUpdate");
+    session.send_stdin(b"x");
+    let agent = session.expect_pty_spawn();
+    let id = agent.terminal_id();
+    let observed = |source: &str, state: &str| {
+        events
+            .streamed_events()
+            .iter()
+            .any(|(_, json)| agent_in(json, id) == Some((source.into(), state.into())))
+    };
+    session.wait_until("spawned busy agent", |grid| {
+        grid.contains(&format!("spawned {id}")) && observed("Spawned", "Busy")
+    });
+    assert!(agent.stdin_bytes().is_empty());
+    let (code, output) = session.run_cli_action_reporting(CliAction::AgentReport {
+        pane_id: Some(format!("terminal_{id}")),
+        kind: Some("claude".into()),
+        state: Some("waiting".into()),
+        detail: Some("y/n".into()),
+        cwd: None,
+        hook_json: false,
+        clear: false,
+        run_id: None,
+    });
+    assert_eq!(code, 0, "{output}");
+    let prompt = b"\x1b[200~go\x1b[201~\r";
+    assert_eq!(
+        agent.wait_for_stdin("paste and Enter", |bytes| bytes.ends_with(b"\r")),
+        prompt
+    );
+    session.wait_until("waiting report", |grid| {
+        grid.contains("waiting") && observed("Reported", "Waiting")
+    });
+    agent.exit(Some(0));
+    session.wait_until("ordered completion", |grid| {
+        grid.contains(&format!("spawned {id} waiting exited 0"))
+    });
+    assert_eq!(agent.stdin_bytes(), prompt);
+    let (code, output) = session.run_cli_action_reporting(CliAction::StartOrReloadPlugin {
+        url,
+        configuration: None,
+        configuration_json: None,
+    });
+    assert_eq!(code, 0, "{output}");
+    session.wait_until("fixed read grant on reload", |grid| {
+        grid.contains("ready") && !grid.contains("exited 0")
+    });
+    session.quit();
+}

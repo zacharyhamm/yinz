@@ -1032,13 +1032,13 @@ are recorded in the implementation evidence, not here.
 | Static tree | `cargo x test -p yinz-steel-builtins -E 'test(/web_tests::/)'` | Shipped `web/static` files: installation, served-file allowlist and limits, page and manifest references, import graph, vendor provenance and digests, the single HTML sink, CSP-safe templates | — |
 | Retained builtin assets | `cargo x test -p yinz-runtime -E 'test(nested_static_assets_survive_exchange_without_unserved_records)'` | Nested `web/static` files across installation exchange | Temporary data directory |
 | Frontend logic | `node --test yinz-steel-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs` | `api.js`, `app-route.js`, `section-host.js`, `timeline.js`, `submission.js`, `push.js` | Injected fetch, storage, clocks, timers and section modules |
-| Plugin sections | `cargo x integration-test -E 'test(web_sections_)' -j 16` | Listener, auth, plugin host and the [web sections fixture](../yinz-steel-builtins/fixtures/testing-fixtures/web-sections.scm) wrapper: sections bootstrap, nested `/static/plugins/` assets, authenticated section route, unchanged CSP | Fake PTY |
+| Plugin sections | `cargo x integration-test -E 'test(web_sections_)' -j 16` | Listener, auth, plugin host and the SDK sections peer: sections bootstrap, nested `/static/plugins/` assets, authenticated section route, unchanged CSP | Fake PTY |
 | Production HTTP | `cargo x integration-test -E 'test(web_builtin_production_http)' -j 16` | Listener, password and bearer auth, plugin host, the default builtin from this checkout in its own process, real terminals | Scripted shell |
 | Clean and stale installations | `cargo x integration-test -E 'test(/web_builtin_(clean_install_without_scheme\|ignores_stale_scheme)/)' -j 16` | Default app without Scheme files, and beside a stale `web.scm` | Scripted shell |
 | Rejected checkout and detached client | `cargo x integration-test -E 'test(/web_builtin_(rejected_checkout\|answers_a_launch)/)' -j 16` | Launches through Git in a real server: `launch_rejected`, its replay, one corrected agent, a worktree kept after a failed hook, and a reply after the only terminal detaches | Scripted provider executables |
 | Startup recovery | `cargo x integration-test -E 'test(web_startup_)' -j 16` | Production listener/pulse/host/publication, GET/login/HEAD recovery, finite budget, real 60-second unpublished deadline, native auth/subscriptions | Disposable fault in a custom app or in the builtin's static tree; fake PTY for the custom app |
 | Live update and rollback | `cargo x test -p yinz -E 'test(web_startup_live_update_)' -j 4` | Real source/destination binaries, headless inventory, paused restoration, pages/assets and existing browser identity | Disposable local installation |
-| Custom app compatibility | `cargo x integration-test -- -E 'test(enabled_health_starting_rename_clear_and_terminal_usable) \| test(missing_invalid_password_then_write_binds_and_config_waits_for_next_start) \| test(web_transport_authenticated_steel_and_native_frozen_site) \| test(web_sdk_authenticated_routes_pages_assets_and_failures)' -j 16` | Existing auth, permission, publication, reload/stop and startup-only configuration callers | Disposable sessions; fake PTY |
+| Custom app compatibility | `cargo x integration-test -- -E 'test(enabled_health_starting_rename_clear_and_terminal_usable) \| test(missing_invalid_password_then_write_binds_and_config_waits_for_next_start) \| test(web_transport_authenticated_external_fixture_and_native_frozen_site) \| test(web_sdk_authenticated_routes_pages_assets_and_failures)' -j 16` | Existing auth, permission, publication, reload/stop and startup-only configuration callers | Disposable sessions; fake PTY |
 | Deferred load readiness | `cargo x test -- -p yinz-steel -E 'test(web_startup_load_completion_waits_for_its_deferred_and_rejects_failure)'` | Successful and failed deferred load completion consumed by host readiness | Confined runtime |
 | Browser flows | `web_builtin_browser_phone_flows` and `web_builtin_browser_phone_flows_plugin_sections`, see below | Headless Firefox via Playwright, frozen pages, native login; the sections test also runs the fixture's modules and live section route | Agent-data API, intercepted with fixed fixtures |
 
@@ -1068,3 +1068,12 @@ env PLAYWRIGHT_BROWSERS_PATH="$PWD/target/web-browser" \
 None of these tests uses a phone, Tailscale Serve or a real agent. Real phone
 and Tailscale validation, and the cross-milestone takeover and revocation
 suite, are tracked separately.
+
+## Rust custom site
+
+[Stage custom-web](PLUGINS.md#rust-manifest-examples) and use its file URL as
+the web plugin in a new session. The [example](../example-plugins/rust-plugin-examples/src/bin/custom-web.rs)
+publishes relative assets and pages during load and answers authenticated
+requests by ID. It handles HEAD explicitly, parses JSON and keeps internal
+errors out of responses. The native listener owns authentication. See
+[the current recovery limitation](PLUGIN_TESTING.md#outstanding-migration-work).

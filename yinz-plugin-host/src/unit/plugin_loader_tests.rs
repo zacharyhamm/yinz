@@ -5284,7 +5284,7 @@ fn manifest_location_inspect_native_scheme_retarget_avoids_plain_link_cache() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "manifest_runner.rs"]
-mod manifest_runner;
+pub(super) mod manifest_runner;
 
 #[test]
 fn manifest_runner_test_callers_follow_only_their_own_session_registry() {

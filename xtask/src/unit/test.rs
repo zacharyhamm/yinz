@@ -850,3 +850,11 @@ fn sdk_runner_for_manifest_host() {
         None
     ));
 }
+
+#[test]
+fn external_fixture_root_and_combined_selection() {
+    for args in [&["-p", "yinz"][..], &["-p", "xtask", "-p", "yinz"]] {
+        assert!(super::needs_sdk_runner(&selection(args), None));
+    }
+    assert!(!super::needs_sdk_runner(&selection(&["-p", "xtask"]), None));
+}

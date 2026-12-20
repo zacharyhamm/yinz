@@ -200,45 +200,15 @@ fn projects_ignore_a_scheme_entrypoint_left_by_an_older_installation() {
     assert_eq!(session.names(), ["work"]);
 }
 
-/// Sends project-store requests as another plugin, and lists the messages that plugins sent it.
-const PLUGIN_CALLER: &str = r#"
-(define received "")
-(define (load configuration)
-  (yinz-wait-for-permissions '("ReadCliPipes" "MessageAndLaunchOtherPlugins")))
-(define (request name op args)
-  (yinz-command (hash "MessageToPlugin" (hash
-    "plugin_url" "yinz:project-store" "destination_plugin_id" json-null
-    "plugin_config" (hash "shared" "true")
-    "message_name" name
-    "message_payload" (yinz-json-string (hash "op" op "args" args "structured_reply" #t))
-    "message_args" (hash) "new_plugin_args" json-null "floating_pane_coordinates" json-null))))
-(define (pipe message)
-  (define source (hash-ref message "source"))
-  (if (and (hash? source) (hash-contains? source "Cli"))
-    (let ([id (hash-ref source "Cli")])
-      (when (equal? (hash-ref message "name") "send")
-        (request "store_mutate" "project_remember" (hash "name" "intruder" "root" "/intruder"))
-        (request "store_mutate" "project_forget" (hash "name" "work"))
-        (request "store_query" "project_list" (hash)))
-      (yinz-command (hash "CliPipeOutput" (list id received)))
-      (yinz-command (hash "UnblockCliPipeInput" id)))
-    (set! received (string-append received (hash-ref message "name") " ")))
-  #f)
-"#;
-
 #[test]
 fn projects_requests_from_plugins_get_no_reply_and_write_nothing() {
-    let session = Session::installed();
-    let caller = session.0.path().join("caller.scm");
-    std::fs::write(&caller, PLUGIN_CALLER).unwrap();
-    let location = format!("file:{}", caller.canonicalize().unwrap().display());
-    let cache = session.0.path().join("cache");
-    std::fs::create_dir_all(&cache).unwrap();
-    std::fs::write(
-        cache.join("permissions.kdl"),
-        format!("\"{location}\" {{\n    ReadCliPipes\n    MessageAndLaunchOtherPlugins\n}}\n"),
-    )
-    .unwrap();
+    let session = Session(tempfile::tempdir().unwrap());
+    let caller = yinz_test_support::stage_sdk_peer(
+        session.0.path(),
+        "caller",
+        r#"permissions "ReadCliPipes" "MessageAndLaunchOtherPlugins""#,
+    );
+    let location = format!("file:{}", caller.display());
     session.start(
         SESSION,
         &format!("{STORE}; caller location=\"{location}\" {{ shared true; }};"),

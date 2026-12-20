@@ -311,3 +311,17 @@ mod default_timeout_tests;
 
 #[cfg(any(feature = "remote-fixture", test))]
 pub mod remote_fixture;
+
+/// Stage a private exec plugin from this test run's retained public SDK peer.
+pub fn stage_sdk_peer(root: &Path, mode: &str, declarations: &str) -> std::path::PathBuf {
+    let dir = root.join(mode);
+    std::fs::create_dir(&dir).unwrap();
+    let binary = std::env::var_os("YINZ_TEST_SDK_RUNNER").expect("run via cargo x");
+    copy_executable(Path::new(&binary), &dir.join("peer"));
+    std::fs::write(
+        dir.join("plugin.kdl"),
+        format!("runner \"exec\"\ncommand \"./peer\" \"{mode}\"\n{declarations}\n"),
+    )
+    .unwrap();
+    dir.canonicalize().unwrap()
+}

@@ -1,33 +1,13 @@
 use super::*;
 
-const PANE: &str = r#"
-(yinz-declare-pane)
-(define state "timezone starting")
-(define zones (hash))
-(define listing "")
-(define (summary)
-  (string-join (map (lambda (id) (yinz-json-string (hash-ref zones id))) (hash-keys->list zones)) ","))
-(define (query)
-  (set! state (string-append "TZ actor " (yinz-json-string (yinz-client-timezone)) " "
-    (yinz-json-string (yinz-client-utc-offset 1767225600000)) " "
-    (yinz-json-string (yinz-client-utc-offset 1782864000000))))
-  (yinz-command "ListClients") #t)
-(define (load config)
-  (yinz-on-event "ClientTimezoneChanged" (lambda (change)
-    (set! zones (hash-insert zones (hash-ref change "client_id") (hash-ref change "timezone"))) #t))
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState")) (lambda (_)
-    (yinz-on-event "ListClients" (lambda (clients)
-      (set! listing (string-join (map (lambda (client) (yinz-json-string (hash-ref client "timezone"))) clients) ",")) #t))
-    (yinz-command (hash "Subscribe" '("Key"))) (query))))
-(define (update event) (when (hash-contains? event "Key") (query)) #t)
-(define (render rows cols) (string-append state "\nlisted " listing "\nzones " (summary)))
-"#;
-
 #[test]
 fn client_timezone_multiclient_queries_listing_disconnect_and_late_headless_palette() {
     let directory = tempfile::tempdir().unwrap();
-    let plugin = directory.path().join("timezone.scm");
-    fs::write(&plugin, PANE).unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(
+        directory.path(),
+        "zone",
+        "pane\npermissions \"ReadApplicationState\"",
+    );
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_timezone(Some("America/Chicago"))
         .with_config("load_plugins clear-defaults=true {}\nmirror_session false")
@@ -36,10 +16,6 @@ fn client_timezone_multiclient_queries_listing_disconnect_and_late_headless_pale
             plugin.display()
         )))
         .start();
-    session.wait_until("timezone listing permission prompt", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    session.send_stdin(b"\t\r");
     session.wait_until("Chicago query and listing", |grid| {
         grid.contains("TZ actor \"America/Chicago\" -21600 -18000")
             && grid.contains("listed \"America/Chicago\"")
@@ -58,23 +34,11 @@ fn client_timezone_multiclient_queries_listing_disconnect_and_late_headless_pale
             })
     });
     // Start the headless provider after both attachments to exercise subscription snapshots.
-    let provider = directory.path().join("provider.scm");
-    fs::write(
-        &provider,
-        r#"
-(define zones (hash))
-(define (load config)
-  (yinz-on-event "ClientTimezoneChanged" (lambda (change)
-    (set! zones (hash-insert zones (hash-ref change "client_id") (hash-ref change "timezone")))))
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState")) (lambda (_)
-    (yinz-palette-register "timezone" "Timezone" (lambda (query context)
-      (list (hash "id" "tz" "label" (string-append "tzprovider " (hash-ref context "timezone") " "
-        (yinz-client-timezone) " " (number->string (length (hash-keys->list zones))))
-        "run" (lambda (_ execution)
-          (hash "type" "text" "title" "TZ execution" "text" (hash-ref execution "timezone"))))))))))
-"#,
-    )
-    .unwrap();
+    let provider = yinz_test_support::stage_sdk_peer(
+        directory.path(),
+        "timezone",
+        "permissions \"ReadApplicationState\"",
+    );
     let response = lifecycle(
         &session,
         yinz_types::cli::PluginOperation::Start,
@@ -85,10 +49,6 @@ fn client_timezone_multiclient_queries_listing_disconnect_and_late_headless_pale
         )])),
     );
     assert!(!response.plugins.is_empty(), "{response:?}");
-    session.wait_until("headless listing permission prompt", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    session.send_stdin(b"\t\r");
     other.send_stdin(b"\x1b[112;7u");
     other.send_stdin(b"tzprovider");
     other.wait_until(

@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! A plugin gets a pane only when it declares one with `(yinz-declare-pane)`. One that does not
+//! A plugin gets a pane only when it declares one in `plugin.kdl`. One that does not
 //! runs headless for its whole life: no pane record in any tab, the floating layer, a layout
 //! slot or a multipane, however it was started.
 //!
@@ -13,50 +13,15 @@ use std::time::Instant;
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{LayoutInfo, TestRunner, TestSession, TERMINAL_SIZE};
 use yinz_types::cli::{PluginOperation, PluginState, PluginStatus};
-use yinz_types::data::{PaneListEntry, PermissionType};
+use yinz_types::data::PaneListEntry;
 
-/// Answers a CLI pipe with its plugin id, a version marker and the payload, and never renders:
-/// it has no `render`, and with no declaration it has nowhere to render to.
-fn recipient_source(version: &str, declared: bool) -> String {
-    let declaration = if declared {
-        "(yinz-declare-pane)\n"
+fn recipient_manifest(version: &str, declared: bool) -> String {
+    let (mode, pane) = if declared {
+        ("declared", "pane")
     } else {
-        ""
+        ("recipient", "")
     };
-    let render = if declared {
-        format!("(define (render rows columns) \"RECIPIENT PANE {version}\")\n")
-    } else {
-        String::new()
-    };
-    format!(
-        r#"{declaration}(define (load configuration)
-  (yinz-wait-for-permissions '("ReadCliPipes" "ChangeApplicationState")))
-(define (pipe message)
-  (define source (hash-ref message "source"))
-  (when (and (hash? source) (hash-contains? source "Cli"))
-    (yinz-command (hash "CliPipeOutput" (list (hash-ref source "Cli")
-      (string-append "ANSWER " (number->string (hash-ref (yinz-command "GetPluginIds") "plugin_id"))
-        " {version} " (hash-ref message "payload"))))))
-  #f)
-{render}"#
-    )
-}
-
-/// Pre-grant `permissions` to the plugin at `url`, so no permission modal stands between the
-/// test and the plugin's answer.
-fn grant(url: &str, permissions: Vec<PermissionType>) {
-    let cache_path = yinz_integration_tests::test_env::paths()
-        .permissions_cache()
-        .to_path_buf();
-    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
-    cache.cache(
-        yinz_runtime::plugin_location::parse_plugin_location(url, None)
-            .unwrap()
-            .to_string(),
-        permissions,
-    );
-    cache.write_to_file().unwrap();
+    format!("runner \"exec\"\ncommand \"./peer\" \"{mode}\" \"{version}\"\npermissions \"ReadCliPipes\"\n{pane}\n")
 }
 
 /// A short directory for plugin sources: the location is part of the toasts the tests read,
@@ -67,16 +32,9 @@ fn plugin_dir() -> tempfile::TempDir {
 }
 
 fn write_recipient(dir: &Path, version: &str, declared: bool) -> (PathBuf, String) {
-    let path = dir.join("r.scm");
-    std::fs::write(&path, recipient_source(version, declared)).unwrap();
+    let path = yinz_test_support::stage_sdk_peer(dir, "recipient", "").join("plugin.kdl");
+    std::fs::write(&path, recipient_manifest(version, declared)).unwrap();
     let url = format!("file:{}", path.display());
-    grant(
-        &url,
-        vec![
-            PermissionType::ReadCliPipes,
-            PermissionType::ChangeApplicationState,
-        ],
-    );
     (path, url)
 }
 
@@ -259,11 +217,11 @@ fn a_cold_pipe_to_an_undeclared_plugin_delivers_without_a_pane() {
         "layout { pane; }",
     );
     assert_no_plugin_pane(&yinz, "before the pipe");
-    assert!(instances_of(&yinz, "r.scm").is_empty());
+    assert!(instances_of(&yinz, "recipient/plugin.kdl").is_empty());
 
     let (id, _) = pipe(&yinz, "recipient", "cold");
     assert_no_plugin_pane(&yinz, "after the cold pipe started the plugin");
-    let instances = instances_of(&yinz, "r.scm");
+    let instances = instances_of(&yinz, "recipient/plugin.kdl");
     assert_eq!(instances.len(), 1, "{instances:#?}");
     assert_eq!(instances[0].id.get(), id);
     assert_eq!(instances[0].state, PluginState::Running);
@@ -274,7 +232,7 @@ fn a_cold_pipe_to_an_undeclared_plugin_delivers_without_a_pane() {
         assert_eq!(pipe(&yinz, &destination, "warm").0, id, "{destination}");
     }
     assert_no_plugin_pane(&yinz, "after the warm pipes");
-    assert_eq!(instances_of(&yinz, "r.scm").len(), 1);
+    assert_eq!(instances_of(&yinz, "recipient/plugin.kdl").len(), 1);
     // Exactly the layout's terminal: no floating pane was opened for the recipient either.
     let all = panes(&yinz);
     assert_eq!(all.len(), 1, "{all:#?}");
@@ -334,7 +292,7 @@ fn a_startup_layout_slot_of_an_undeclared_plugin_is_removed_with_a_toast() {
             .is_empty(),
         "the aborted plugin must not be running"
     );
-    assert!(instances_of(&yinz, "r.scm").is_empty());
+    assert!(instances_of(&yinz, "recipient/plugin.kdl").is_empty());
     yinz.wait_until("the toast explains the removed slot", |grid| {
         grid.contains("undeclared declares no pane") && grid.contains("was removed")
     });
@@ -396,7 +354,7 @@ fn new_tabs_drop_undeclared_slots_without_holding_back_their_first_render() {
             .is_empty(),
         "an aborted plugin must not be running"
     );
-    assert!(instances_of(&yinz, "r.scm").is_empty());
+    assert!(instances_of(&yinz, "recipient/plugin.kdl").is_empty());
     // The toast waits to be dismissed, so a second one for the same location would be on screen.
     let grid = yinz.snapshot();
     assert_eq!(
@@ -437,7 +395,7 @@ fn a_reload_flips_between_a_pane_and_headless_both_ways() {
     assert_eq!(pipe(&yinz, "recipient", "declared"), (id, "v1".into()));
 
     // Declared to undeclared: the pane closes and the plugin keeps running without it.
-    std::fs::write(&path, recipient_source("v2", false)).unwrap();
+    std::fs::write(&path, recipient_manifest("v2", false)).unwrap();
     let reloaded = plugin_request(&yinz, PluginOperation::Reload, &path);
     assert_eq!(reloaded.plugins[0].id.get(), id, "{reloaded:?}");
     wait_for_panes(&yinz, "the pane to close after the reload", |panes| {
@@ -457,7 +415,7 @@ fn a_reload_flips_between_a_pane_and_headless_both_ways() {
     });
 
     // Undeclared to declared: a pane comes back, floating and unfocused.
-    std::fs::write(&path, recipient_source("v3", true)).unwrap();
+    std::fs::write(&path, recipient_manifest("v3", true)).unwrap();
     plugin_request(&yinz, PluginOperation::Reload, &path);
     let panes = wait_for_panes(&yinz, "the pane to return after the reload", |panes| {
         panes
@@ -504,7 +462,7 @@ fn start_or_reload_headless_plugin_restores_its_requested_tab_without_a_client_i
     assert_eq!(version, "v1");
     assert_no_plugin_pane(&yinz, "after start-or-reload starts a headless plugin");
 
-    std::fs::write(&path, recipient_source("v2", true)).unwrap();
+    std::fs::write(&path, recipient_manifest("v2", true)).unwrap();
     assert_eq!(
         yinz.run_cli_action(CliAction::StartOrReloadPlugin {
             url: url.clone(),
@@ -545,7 +503,8 @@ fn plugins_list_reports_each_instances_pane_declaration() {
     let list = wait_for_plugins(&yinz, "both plugins to run", |list| {
         list.iter()
             .filter(|status| {
-                status.location.ends_with("r.scm") && status.state == PluginState::Running
+                status.location.ends_with("recipient/plugin.kdl")
+                    && status.state == PluginState::Running
             })
             .count()
             == 2
@@ -580,44 +539,14 @@ fn plugins_list_reports_each_instances_pane_declaration() {
 #[test]
 fn an_undeclared_multipane_child_closes_its_slot() {
     let dir = plugin_dir();
-    let child = dir.path().join("c.scm");
-    std::fs::write(&child, recipient_source("child", false)).unwrap();
-    let owner = dir.path().join("o.scm");
-    std::fs::write(
-        &owner,
-        r#"
-(yinz-declare-pane)
-(define state "requesting composition") (define container #f)
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("ChangeApplicationState" "RunCommands" "OpenTerminalsOrPlugins" "ReadApplicationState"))
-    (lambda (_)
-      (define own (hash "Plugin" (hash-ref (yinz-command "GetPluginIds") "plugin_id")))
-      (define placement (hash "kind" "Dismissible" "coordinates"
-        (hash "x" (hash "Fixed" 3) "y" (hash "Fixed" 3) "width" (hash "Fixed" 90) "height" (hash "Fixed" 18))))
-      (set! container (yinz-command (hash "CreateMultipane" (hash "children" (list (hash "Existing" own) (hash "Terminal" (hash "path" "multipane-command"))) "placement" placement "split" (hash "direction" "LeftRight" "ratio" 5000) "focus" 0))))
-      (yinz-command (hash "Subscribe" '("Key"))) (set! state "COMPOSITION OWNER"))))
-(define (update event)
-  (define key (and (hash? event) (hash-contains? event "Key") (let ([bare (hash-ref (hash-ref event "Key") "bare_key")]) (and (hash? bare) (and (hash-contains? bare "Char") (hash-ref bare "Char"))))))
-  (cond [(equal? key "u")
-         (yinz-command (hash "ReplaceMultipaneChild" (hash "id" (hash-ref container "id") "slot" 1 "child" (hash "Plugin" (hash "url" "CHILD_URL" "configuration" (hash))))))
-         (set! state "OWNER AFTER CHILD") #t]
-        [else #f]))
-(define (render rows columns) state)
-"#
-        // By alias: the toast names the location, and a short one keeps it on few rows.
-        .replace("CHILD_URL", "child"),
-    )
-    .unwrap();
-    let owner_url = format!("file:{}", owner.display());
-    grant(
-        &owner_url,
-        vec![
-            PermissionType::ChangeApplicationState,
-            PermissionType::RunCommands,
-            PermissionType::OpenTerminalsOrPlugins,
-            PermissionType::ReadApplicationState,
-        ],
+    let (child, _) = write_recipient(dir.path(), "child", false);
+    let owner = yinz_test_support::stage_sdk_peer(
+        dir.path(),
+        "owner",
+        r#"pane
+permissions "ChangeApplicationState" "RunCommands" "OpenTerminalsOrPlugins" "ReadApplicationState""#,
     );
+    let owner_url = format!("file:{}", owner.display());
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(&format!(
             "load_plugins clear-defaults=true {{}}\nplugins {{ child location=\"file:{}\"; }}",
@@ -688,9 +617,9 @@ fn an_undeclared_multipane_child_closes_its_slot() {
     );
     assert!(!panes.iter().any(|pane| pane["plugin_url"]
         .as_str()
-        .is_some_and(|url| url.ends_with("c.scm"))));
+        .is_some_and(|url| url.ends_with("recipient/plugin.kdl"))));
     assert!(
-        instances_of(&yinz, "c.scm").is_empty(),
+        instances_of(&yinz, "recipient/plugin.kdl").is_empty(),
         "the aborted child must not be running"
     );
     yinz.wait_until("the owner still renders", |grid| {
@@ -739,9 +668,9 @@ fn launching_an_undeclared_plugin_prints_the_headless_note_and_its_id() {
 fn headless_symlink_reload_keeps_launch_or_focus_on_the_existing_instance() {
     let dir = plugin_dir();
     let (first, _) = write_recipient(dir.path(), "v1", false);
-    let current = dir.path().join("current.scm");
-    std::os::unix::fs::symlink(&first, &current).unwrap();
-    let url = format!("file:{}", current.display());
+    let current = dir.path().join("current");
+    std::os::unix::fs::symlink(first.parent().unwrap(), &current).unwrap();
+    let url = format!("file:{}", current.join("plugin.kdl").display());
     let mut yinz = bare_session("", "layout { pane; }");
     let launch = || CliAction::LaunchOrFocusPlugin {
         floating: true,
@@ -761,18 +690,12 @@ fn headless_symlink_reload_keeps_launch_or_focus_on_the_existing_instance() {
     let target = format!("plugin_{id}");
     assert_eq!(output.lines().last(), Some(target.as_str()));
 
-    let second = dir.path().join("v2.scm");
-    std::fs::write(&second, recipient_source("v2", false)).unwrap();
+    let next = dir.path().join("v2");
+    std::fs::create_dir(&next).unwrap();
+    let (second, _) = write_recipient(&next, "v2", false);
     std::fs::remove_file(&current).unwrap();
-    std::os::unix::fs::symlink(&second, &current).unwrap();
-    grant(
-        &url,
-        vec![
-            PermissionType::ReadCliPipes,
-            PermissionType::ChangeApplicationState,
-        ],
-    );
-    let reloaded = plugin_request(&yinz, PluginOperation::Reload, &current);
+    std::os::unix::fs::symlink(second.parent().unwrap(), &current).unwrap();
+    let reloaded = plugin_request(&yinz, PluginOperation::Reload, Path::new(&target));
     assert_eq!(reloaded.plugins.len(), 1, "{reloaded:?}");
     assert_eq!(reloaded.plugins[0].id.get(), id, "{reloaded:?}");
     assert_eq!(pipe(&yinz, &target, "reloaded"), (id, "v2".into()));
@@ -780,7 +703,7 @@ fn headless_symlink_reload_keeps_launch_or_focus_on_the_existing_instance() {
     let (status, output) = yinz.run_cli_action_reporting(launch());
     assert_eq!(status, 0, "{output}");
     assert_eq!(output.lines().last(), Some(target.as_str()), "{output}");
-    let instances = instances_of(&yinz, "v2.scm");
+    let instances = instances_of(&yinz, "v2/recipient/plugin.kdl");
     assert_eq!(instances.len(), 1, "{instances:?}");
     assert_eq!(instances[0].id.get(), id);
     assert_no_plugin_pane(&yinz, "after the symlink reload and relaunch");

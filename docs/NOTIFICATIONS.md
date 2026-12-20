@@ -41,17 +41,17 @@ history with Esc takes you to Locked mode. Press your primary modifier plus
 **g** to enter Normal, then your secondary modifier plus **u** to return
 to the saved pane. With the default modifiers, that's **Ctrl+g**, then **Alt+u**.
 
-Bind one policy plugin in your session configuration:
+[Stage the example](PLUGINS.md#rust-manifest-examples) and bind one policy plugin in your session configuration:
 
 ```kdl
 hooks {
-    notification "file:/absolute/path/to/notification-policy.scm"
+    notification "file:/absolute/path/to/notification-policy/plugin.kdl"
 }
 ```
 
 The binding authorizes decisions. Yinz loads one shared headless instance on the
 first client attachment and retains it while all clients are detached. See
-[`notification-policy.scm`](../example-plugins/notification-policy.scm) for a policy
+[the Rust policy](../example-plugins/rust-plugin-examples/src/bin/notification-policy.rs) for a policy
 that rewrites build messages, sends them to both channels, suppresses debug
 messages, and redirects desktop notifications to toasts.
 

@@ -904,10 +904,11 @@ pub fn collapsed_reloads_of_an_unloaded_plugin_are_answered_by_the_add_plugin() 
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
 
+    let path = probe(temp_folder.path(), "");
     let run_plugin = || {
         RunPluginOrAlias::RunPlugin(RunPlugin {
             _allow_exec_host_cmd: false,
-            location: RunPluginLocation::File(PathBuf::from(&*SCRIPT_PLUGIN_FIXTURE)),
+            location: RunPluginLocation::File(path.clone()),
             configuration: PluginUserConfiguration::new(BTreeMap::new()),
             ..Default::default()
         })
@@ -1008,7 +1009,10 @@ pub fn failed_reloads_answer_every_waiter_with_their_error() {
 
     // No client is attached, so a plugin that is not running has nobody to start for.
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let _ = plugin_thread_sender.send(reload(&format!("file:{}", *SCRIPT_PLUGIN_FIXTURE), tx));
+    let _ = plugin_thread_sender.send(reload(
+        &format!("file:{}", probe(temp_folder.path(), "").display()),
+        tx,
+    ));
     let result = answer(rx);
     let error = result.error_message.expect("a failed start is an error");
     assert!(error.contains("failed to start"), "{error}");

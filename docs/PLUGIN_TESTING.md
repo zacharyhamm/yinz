@@ -481,7 +481,7 @@ in answer to authenticated HTTP requests that a driver cannot send. So
 with an error. The integration tests below drive the installed app through the
 real listener instead.
 
-Custom web plugins use the public Steel app, `yinz-web-agent-app`. Its suite,
+Legacy Scheme wrappers use the public Steel app, `yinz-web-agent-app`. Its suite,
 `web-app.test.scm`, loads `testing-fixtures/web-app.scm`, which only calls that
 function, or the `testing-fixtures/web-custom.scm` wrapper fixture, with
 `RunCommands` and explicit stubs for `HttpRespond`, `AgentView`, `HttpAssets` and
@@ -549,7 +549,7 @@ Yinz. The test is `#[ignore]`d, so the unfiltered integration suite and
 `cargo x ci check` skip it; select it with `--run-ignored only`. Selected without
 its tooling, it fails with the provisioning command instead of skipping.
 `web_builtin_browser_phone_flows_plugin_sections` runs the same tooling with
-`run.mjs --suite=sections` against the `web-sections.scm` fixture, and the same
+`run.mjs --suite=sections` against the staged SDK sections peer, and the same
 filter selects it. It always runs its whole short suite: the scenario
 selection variables below apply only to the default suite. `web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_routes`
 checks that fixture over HTTP without a browser.
@@ -924,3 +924,67 @@ Run a tag with `cargo x integration-test -- --test plugin_testing -j 16 -E 'test
 | `tab_bar` 1 | tab bar follows renames, tab switches and groups and remains unselectable | - | Rename and switch groups, hide other group tabs, bars unselectable |
 
 The 17 `_stale` selectors repeat every row except context_menu and shared_test after reinstall. The ten former host wrappers repeated agent-policy, context-menu, all three bars, session/layout/plugin/configuration palettes and agent-exit. The portable CLI covers shared clients and departures. Test web through the app listener. External provider and 24 web SDK cases use explicit source fixtures. Add new SDK cases to the registration and this map together.
+
+## External plugin coverage
+
+Follow [the build and staging steps](PLUGINS.md#rust-manifest-examples).
+A third-party project needs the SDK, its own executable and plugin.kdl.
+Enable test-support as a dev dependency for Harness. Drive load, events and
+render in Rust, script host responses and check the commands. For interactions
+between processes, launch an isolated session and drive its CLI. Scheme suite
+discovery, implicit rpc.scm, dynamic permission prompts and evaluator helpers
+are specific to the old driver. There is no automatic Rust equivalent. Use
+explicit subscriptions, match pipe sources and correlation IDs, and handle
+refused host calls. The marker provider shows how to reply to a plugin caller.
+
+Repository tests retain fresh executable copies for each run. Use cargo x
+so the host tests receive YINZ_TEST_SDK_RUNNER and integration tests also
+receive YINZ_TEST_EXAMPLES. Neither variable is required by installed plugins.
+
+| Previous input | Replacement and assertion layer |
+| --- | --- |
+| fixture-plugin-for-tests and shared command scripts | Host plugin_tests stage the SDK commands peer. The layout-writer peer checks refusal of ungranted saves and renames. The probe replaces fixture.scm, fixture_spawn_agent and fixture_with_permissions for configuration, load, batching and PTY dispatch. commands.json maps keys to v1 commands. Render, events, layout, watch, worker, pipe and grant assertions run across process boundaries. Protocol faults stay in v1_runner. |
+| Scheme RPC service and implicit caller | external_fixture_real_session_rpc starts a disposable binary with two manifest peers, checks CLI blocking, source ID, stored rows, errors and reply size. Reload checks persisted rows. Root projects tests send unauthorized writes from the caller. |
+| CLI recipient, watcher and last-pane guard | cli, headless_plugins and last_pane exercise EOF, foreground focus, shared repaint after detach, reload, multipane child loss and guarded shell replacement. |
+| a_scheme_harness_spawns_an_agent_waits_on_it_prompts_it_and_sees_it_exit | external_fixture_agent_harness checks the reported terminal, exact paste, exit and reload. Its denied case omits RunCommands. The original covers Scheme helpers and interactive grants. |
+| observe.scm, timezone pane/provider, image and one-shot panes | agent_service tests same-host and other-host replacement. client_timezone checks attached and disconnected clients and palette execution. kitty_graphics checks terminal bytes. |
+| clock, capabilities, forms, notification-policy, marker-project, palette-table and agent-waiting | rust-clock and rust-plugin-examples use Harness. Whole-app tests stage the programs for keyboard, hook, policy and provider behavior. The old forms input stays in yinz-steel-builtins/fixtures for evaluator parity. |
+| Transport, web-app, web-custom, web-sections, web-annotations | Host transport and restored publication tests stage manifest peers. HTTP tests use custom-web, native AgentView replies, remote duplication, authenticated sections and annotation redaction. SDK site tests cover filtering, order, escaping and duplicate replies. Browser sections use the same staged frontend. |
+
+Keep Scheme inputs used for compiler and static declaration checks, modal
+grants and cache behavior, interpreter hooks, test-session adapters and web
+wrapper parity. Shared web assets still serve the builtin scenarios.
+
+### Outstanding migration work
+
+The configured web listener can fail to reserve a newly allocated manifest
+ID before initialization. Replacing the startup tests' custom_app with a
+manifest at the same URL, failing its first load and repairing it leaves
+HttpAssets refused as reserved for the configured web plugin. The alias
+activation test also sees no target before preparation. Keep the startup
+recovery, peer and alias controls until the host can reserve that generation.
+The restored-background cases already exercise manifest publication.
+
+The file finder now uses Rust peers for consecutive picks, cancellation,
+background handoff, reader selection and URL queries. Shared palette and
+redraw cases check actor isolation. Network discovery cancels obsolete
+requests and checks nested forms and completion after close. Modal readers, Scheme picker setup
+errors and Scheme-specific palette registration helpers retain their original drivers.
+The disposable session also exercises named worker retirement across reload,
+a crashing initializer, grant denial and an unresponsive unload. Keyboard
+and palette tests use the whole-app test harness. The installed test-session
+adapter separately checks literal dollar signs and assertion cleanup.
+
+### Focused migration checks
+
+During the Linux migration the SDK, protocol, clock and example selection
+passed 417 tests and seven doctests. The selected host, CLI, client, HTTP,
+real-session and xtask checks passed, as did the configuration inventory,
+Steel fixture controls and formatting check. Run individual cases with
+
+    cargo x test -p rust-plugin-examples
+    cargo x test -p yinz-plugin-host -E 'test(/manifest_runner::|plugin_tests::|web_transport_|external_fixture_/)'
+    cargo x integration-test -j 16 -E 'test(/external_fixture_|web_sections_|web_agents_|web_sdk_|web_custom_/)'
+
+The ignored browser and remote SSH suites are separate. These results do
+not cover the manifest recovery limitation above.

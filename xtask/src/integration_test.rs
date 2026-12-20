@@ -24,6 +24,8 @@ pub fn integration_test(sh: &Shell, flags: flags::IntegrationTest) -> anyhow::Re
         .context(err_context)?;
     let worker = run.retain_worker(&crate::project_root().join("target/debug/yinz"))?;
     let _peer = sh.push_env("YINZ_TEST_V1_RUNNER", run.retain_v1_runner(sh)?);
+    let _sdk = sh.push_env("YINZ_TEST_SDK_RUNNER", run.retain_sdk_runner(sh)?);
+    let _examples = sh.push_env("YINZ_TEST_EXAMPLES", run.retain_examples(sh)?);
     let _clock = sh.push_env("YINZ_TEST_RUST_CLOCK", run.retain_rust_clock(sh)?);
     let _worker = sh.push_env("YINZ_COMPILATION_WORKER", &worker);
     let _generation = sh.push_env("YINZ_TEST_WORKER_GENERATION", &worker);

@@ -450,3 +450,23 @@ fn startup_and_tail(contents: &str, max_lines: usize) -> String {
 #[cfg(test)]
 #[path = "unit/test_env_tests.rs"]
 mod tests;
+
+/// Copy the published example manifest and assets beside the retained binary.
+pub fn stage_example(parent: &Path, name: &str) -> PathBuf {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../example-plugins/rust-plugin-examples")
+        .join(name);
+    let dir = parent.join(name);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::copy(src.join("plugin.kdl"), dir.join("plugin.kdl")).unwrap();
+    if src.join("static").is_dir() {
+        std::fs::create_dir(dir.join("static")).unwrap();
+        for file in std::fs::read_dir(src.join("static")).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), dir.join("static").join(file.file_name())).unwrap();
+        }
+    }
+    let bin = PathBuf::from(std::env::var_os("YINZ_TEST_EXAMPLES").unwrap()).join(name);
+    yinz_test_support::copy_executable(&bin, &dir.join(name));
+    dir.canonicalize().unwrap()
+}

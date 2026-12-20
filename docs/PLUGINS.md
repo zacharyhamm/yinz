@@ -857,3 +857,30 @@ cargo x integration-test -E 'test(rust_clock_manifest_session)' -j 16
 ```
 
 `yinz plugins docs guide` includes all four files after the Scheme examples.
+
+## Rust manifest examples
+
+The [examples package](../example-plugins/rust-plugin-examples) builds six
+independent programs on Linux and macOS. Each uses the public SDK and the
+ordinary v1 exec runner. To try the form from the repository root, run
+
+    cargo build --locked -p rust-plugin-examples --bins
+    name=forms
+    stage=$(mktemp -d)
+    cp -R "example-plugins/rust-plugin-examples/$name/." "$stage/"
+    cp "target/debug/$name" "$stage/"
+    yinz plugin --floating -- "file:$stage"
+
+Use a fresh stage for each name. Keep the binary beside its manifest and keep
+the custom web example's static directory intact. The clock demonstrates
+command grants. The form uses Markdown and keyboard input. Load
+`palette-table` and `marker-project` as shared background plugins. Bind
+`notification-policy` to the notification hook, `agent-waiting` to agent_waiting,
+or `custom-web` to the web plugin setting. Use the absolute staged file URL.
+
+Review the executable before running it. A native plugin can access your files
+as your user. Manifest permissions govern host calls only. Declare the pane and
+worker roster in the manifest and subscribe during load. Grants are fixed for
+that generation. To change them, edit the staged manifest and use
+`yinz plugins reload "file:$stage"` in the session. Keep the same URL.
+Run `cargo x test -p rust-plugin-examples` for the Harness examples.

@@ -493,7 +493,6 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
         "yinz-steel-builtins/fixtures",
         "yinz-steel-builtins/fixtures/testing-fixtures",
         "example-plugins",
-        "docs/examples",
     ];
     let mut checked = 0;
     for folder in folders {
@@ -504,22 +503,13 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
                 continue;
             }
             let expected = match name.as_str() {
-                "fixture.scm"
-                | "fixture_command.scm"
-                | "fixture_layout_files.scm"
+                "fixture_command.scm"
                 | "fixture_runaway.scm"
-                | "fixture_spawn_agent.scm"
-                | "fixture_with_permissions.scm"
                 | "fixture-plugin-for-tests.scm"
-                | "clock.scm"
-                | "capabilities.scm"
                 | "forms.scm" => PaneDeclaration::Always,
                 "data_helpers.scm"
                 | "agent-provider.scm"
                 | "secondary-agent.scm"
-                | "notification-policy.scm"
-                | "palette-table.scm"
-                | "marker-project.scm"
                 | "web-app.scm"
                 | "web-custom.scm"
                 | "web-annotations.scm"
@@ -534,7 +524,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
         }
     }
     assert_eq!(
-        checked, 20,
+        checked, 11,
         "every fixture and example entry file was classified"
     );
 }

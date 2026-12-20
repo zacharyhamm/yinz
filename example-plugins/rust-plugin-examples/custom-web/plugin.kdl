@@ -1,0 +1,3 @@
+runner "exec"
+command "./custom-web"
+permissions "RunCommands"

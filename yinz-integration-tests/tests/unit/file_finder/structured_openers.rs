@@ -12,6 +12,7 @@ fn is_reader(pane: &PaneListEntry, url: &str) -> bool {
             .display()
     );
     matches!(pane.pane_info.process.plugin_url.as_deref(), Some("reader"))
+        || pane.pane_info.process.plugin_url.as_deref() == Some(url)
         || pane.pane_info.process.plugin_url.as_deref() == Some(display.as_str())
 }
 
@@ -273,7 +274,17 @@ fn reader_permission_denial_and_missing_source_leave_no_finder() {
 
 fn warm_readers() -> (tempfile::TempDir, String, TestSession, Vec<PaneId>) {
     let root = tempfile::tempdir().unwrap();
-    let url = receiver(root.path());
+    let reader = yinz_test_support::stage_sdk_peer(
+        root.path(),
+        "reader",
+        r#"pane
+permissions "ChangeApplicationState""#,
+    );
+    let path = root.path().join("reader '雪,%2C");
+    std::fs::rename(reader, &path).unwrap();
+    let url = url::Url::from_file_path(path.canonicalize().unwrap().join("plugin.kdl"))
+        .unwrap()
+        .to_string();
     let json = serde_json::json!({"pdf":{"plugin":"reader"},"txt":{"plugin":url}}).to_string();
     let yinz = session(
         &json,
@@ -297,12 +308,6 @@ fn warm_readers() -> (tempfile::TempDir, String, TestSession, Vec<PaneId>) {
             }),
             0
         );
-        if ids.is_empty() {
-            yinz.wait_until("first reader permission prompt", |g| {
-                g.contains("Plugin permissions")
-            });
-            yinz.send_stdin(b"\t\r");
-        }
         yinz.wait_until("new reader ready", |g| {
             g.contains(&format!("RECEIVED 0 {fit}"))
                 && panes(&yinz).iter().filter(|p| is_reader(p, &url)).count() == ids.len() + 1
@@ -347,32 +352,12 @@ fn alias_settings_narrow_reuse_and_lowest_matching_id_wins() {
 #[test]
 fn background_handoff_never_renders_the_destination_and_keeps_palette_registration() {
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("background.scm");
-    std::fs::write(
-        &source,
-        r#"
-(define terminal 0)
-(define (background?) (hash-ref (yinz-command (hash "GetPluginInfo" json-null)) "background"))
-(define (load config)
-  (unless (background?) (error "background provenance missing during load"))
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState" "ChangeApplicationState"))
-    (lambda (ignored)
-      (unless (json-null? (yinz-command (hash "GetPluginInfo" 4294967295)))
-        (error "missing instance must return null"))
-      (define pane (hash-ref (yinz-command "GetFocusedPaneInfo") "pane_id"))
-      (when (hash-contains? pane "Terminal") (set! terminal (hash-ref pane "Terminal")))
-      (yinz-palette-register "handoff" "Handoff"
-        (list (hash "id" "alive" "label" "Background handoff still registered"
-          "run" (lambda (values context) (void)))))
-      (yinz-command (hash "RenameTerminalPane" (list terminal "BACKGROUND READY"))))))
-(define (pipe message)
-  (unless (background?) (error "background provenance changed"))
-  (yinz-command (hash "RenameTerminalPane"
-    (list terminal (string-append "BACKGROUND DELIVERED " (hash-ref message "payload"))))))
-(define (render rows columns) "BACKGROUND DESTINATION MUST NEVER APPEAR")
-"#,
+    let source = yinz_test_support::stage_sdk_peer(
+        root.path(),
+        "background",
+        r#"permissions "ReadApplicationState" "ChangeApplicationState""#,
     )
-    .unwrap();
+    .join("plugin.kdl");
     let url = url::Url::from_file_path(source).unwrap();
     let (mut yinz, _shell) = start_with(
         &format!(
@@ -386,10 +371,6 @@ load_plugins clear-defaults=true {{ "reader"; }}
         ),
         None,
     );
-    yinz.wait_until("background reader permissions", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("background reader initialized", |grid| {
         grid.contains("BACKGROUND READY")
     });
@@ -442,24 +423,13 @@ fn live_url_lookup(configured: bool) {
             id.get()
         })
         .collect();
-    let query = root.path().join("query.scm");
-    let missing = url::Url::from_file_path(root.path().join("absent.scm")).unwrap();
-    let queries = if configured {
-        r#"(list (configured url (hash "fit" "width")) (configured url (hash "fit" "other")) (configured url (hash)))"#
-    } else {
-        r#"(list (lookup url) (lookup absent))"#
-    };
-    std::fs::write(&query,format!(r#"
-(yinz-declare-pane)
-(define state "waiting")
-(define url {url:?})
-(define absent "{missing}")
-(define (lookup u) (yinz-command (hash "GetPluginIdsForUrl" u)))
-(define (configured u c) (yinz-command (hash "GetPluginIdsForUrlWithConfiguration" (hash "url" u "configuration" c))))
-(define (load config)
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState"))
-    (lambda (_) (set! state (string-append "IDS=" (yinz-json-string {queries}) "!")) (yinz-request-render))))
-(define (render rows cols) state)"#)).unwrap();
+    let query = yinz_test_support::stage_sdk_peer(
+        root.path(),
+        "query",
+        r#"pane
+permissions "ReadApplicationState""#,
+    );
+    let missing = url::Url::from_file_path(root.path().join("absent")).unwrap();
     assert_eq!(
         yinz.run_cli_action(CliAction::LaunchPlugin {
             floating: true,
@@ -467,15 +437,20 @@ fn live_url_lookup(configured: bool) {
             close_replaced_pane: false,
             url: url::Url::from_file_path(query).unwrap().to_string(),
             configuration: None,
-            configuration_json: None,
+            configuration_json: Some(yinz_types::input::layout::PluginUserConfiguration::new(
+                [
+                    ("url".into(), url),
+                    ("absent".into(), missing.to_string()),
+                    ("configured".into(), configured.to_string())
+                ]
+                .into()
+            )),
             skip_plugin_cache: false,
             no_focus: false,
             tab_id: None,
         }),
         0
     );
-    yinz.wait_until("query permission", |s| s.contains("Plugin permissions"));
-    yinz.send_stdin(b"\t\r");
     let screen = yinz.wait_until("raw URL matches", |s| s.contains("IDS=") && s.contains("!"));
     let wire = screen
         .text

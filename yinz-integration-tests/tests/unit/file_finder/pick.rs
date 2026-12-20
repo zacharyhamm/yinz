@@ -146,29 +146,13 @@ fn awaited_folder_then_pdf_restores_focus_before_second_picker() {
     let papers = root.path().join("Papers.pdf");
     std::fs::create_dir(&papers).unwrap();
     std::fs::write(papers.join("quote\n雪.PDF"), "").unwrap();
-    let source = root.path().join("picker.scm");
-    std::fs::write(&source, r#"
-(define (load config)
-  (unless (hash-ref (yinz-command (hash "GetPluginInfo" json-null)) "background") (error "load provenance was lost"))
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState"))
-    (lambda (ignored)
-      (define focused (hash-ref (yinz-command "GetFocusedPaneInfo") "pane_id"))
-      (define (rename text)
-        (when (hash-contains? focused "Terminal")
-          (yinz-command (hash "RenameTerminalPane" (list (hash-ref focused "Terminal") text)))))
-      (yinz-catch
-        (yinz-then (yinz-pick (hash "kind" "directory" "roots" (list (hash-ref config "root"))))
-          (lambda (folder)
-            (when (json-null? folder) (error "first pick cancelled"))
-            (yinz-then (yinz-pick (hash "kind" "file" "roots" (list folder) "extensions" '("pdf")))
-              (lambda (file)
-                (unless (equal? file (string-append (hash-ref config "root") "/Papers.pdf/quote\n雪.PDF")) (error "path changed"))
-                (rename "PICK COMPLETE")))))
-        (lambda (failure)
-          (yinz-log (string-append "PICK ERROR " failure))
-          (rename (string-append "PICK ERROR " failure)))))))
-(define (render rows columns) "PICKER BACKGROUND MUST NEVER SHOW")
-"#).unwrap();
+    let source = yinz_test_support::stage_sdk_peer(
+        root.path(),
+        "picker",
+        r#"
+permissions "ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState""#,
+    )
+    .join("plugin.kdl");
     let url = url::Url::from_file_path(source).unwrap();
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(&format!(
@@ -192,16 +176,12 @@ load_plugins clear-defaults=true {{ "picker"; }}
         ))
         .start_with_plugin_server(SHELL);
     yinz.wait_until("shell ready", |grid| grid.contains("$ "));
-    yinz.wait_until("picker permissions", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("first picker opens", |grid| {
         assert!(!grid.contains("PICK ERROR"), "{grid}");
         grid.contains("Papers.pdf/") && grid.contains("Ctrl+Enter")
     });
     assert_eq!(running_plugin(&yinz, "strider").pane, Some(true));
-    assert_eq!(running_plugin(&yinz, "picker.scm").pane, Some(false));
+    assert_eq!(running_plugin(&yinz, "picker/plugin.kdl").pane, Some(false));
     yinz.send_stdin(b"Papers\r");
     yinz.wait_until("folder opens", |grid| {
         grid.contains("Papers.pdf") && !grid.contains("Papers.pdf/") && grid.contains("Ctrl+Enter")
@@ -221,7 +201,7 @@ load_plugins clear-defaults=true {{ "picker"; }}
     );
     // The picks were made by a plugin with no pane at all; it is still running, headless.
     assert_no_plugin_panes(&yinz, "after the picks");
-    let picker = running_plugin(&yinz, "picker.scm");
+    let picker = running_plugin(&yinz, "picker/plugin.kdl");
     assert_eq!(picker.pane, Some(false), "{picker:#?}");
     yinz.quit();
 }
@@ -229,30 +209,13 @@ load_plugins clear-defaults=true {{ "picker"; }}
 #[test]
 fn focused_plugin_can_pick_then_query_plugin_ids_in_the_same_callback() {
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("focused-picker.scm");
-    std::fs::write(&source, r#"
-(yinz-declare-pane)
-(define state "starting")
-(define (load config)
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState"))
-    (lambda (ignored)
-      (yinz-command (hash "Subscribe" '("Key")))
-      (set! state "READY TO PICK") (yinz-request-render))))
-(define (update event)
-  (if (and (hash? event) (hash-contains? event "Key")
-           (equal? (hash-ref (hash-ref event "Key") "bare_key") (hash "Char" "p")))
-    (yinz-catch
-      (yinz-then #t (lambda (ignored)
-        (define pending (yinz-pick (hash "kind" "file")))
-        (unless (= (length (yinz-command (hash "GetPluginIdsForUrl" "yinz:strider"))) 1)
-          (error "picker driver missing"))
-        (yinz-then pending (lambda (file)
-          (unless (json-null? file) (error "expected cancellation"))
-          (set! state "PICK AND QUERY COMPLETE") #t))))
-      (lambda (failure) (set! state (string-append "PICK ERROR " failure)) #t))
-    #f))
-(define (render rows columns) state)
-"#).unwrap();
+    let source = yinz_test_support::stage_sdk_peer(
+        root.path(),
+        "focused",
+        r#"pane
+permissions "ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState""#,
+    )
+    .join("plugin.kdl");
     let url = url::Url::from_file_path(source).unwrap();
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(NO_BACKGROUND_PLUGINS)
@@ -261,10 +224,6 @@ fn focused_plugin_can_pick_then_query_plugin_ids_in_the_same_callback() {
             root.path().display()
         )))
         .start_with_plugin_server(SHELL);
-    yinz.wait_until("focused picker permissions", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("focused plugin ready", |grid| {
         grid.contains("READY TO PICK")
     });

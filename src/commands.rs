@@ -1881,8 +1881,6 @@ fn run_plugins(
                 "index" => "guide: manifests, permissions and complete Rust clock files\nrunners: plugin_runners registration and no-SDK walkthrough\nsdk: Rust SDK, session-free Harness and Steel Scheme reference\nprotocol: v1 frames, commands and events\ntesting: unit and session tests\nrepositories: Git repository plugins",
                 "guide" => concat!(
                     include_str!("../docs/PLUGINS.md"),
-                    "\n\nClock example:\n\n", include_str!("../example-plugins/clock.scm"),
-                    "\n\nPermission and command example:\n\n", include_str!("../example-plugins/capabilities.scm"),
                     "\n\n## Rust clock files\n",
                     "\n### plugin.kdl\n\n```kdl\n", include_str!("../example-plugins/rust-clock/plugin.kdl"), "```\n",
                     "\n### Cargo.toml\n\n```toml\n", include_str!("../example-plugins/rust-clock/Cargo.toml"), "```\n",

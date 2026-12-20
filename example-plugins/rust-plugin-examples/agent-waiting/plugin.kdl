@@ -1,0 +1,3 @@
+runner "exec"
+command "./agent-waiting"
+permissions "ChangeApplicationState"

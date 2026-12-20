@@ -53,8 +53,8 @@ pub fn mode_update_payload_is_lightweight_for_opted_in_plugins() {
     // Plugin A subscribes to ModeUpdate only (legacy behavior — receives full keybinds)
     // Plugin B subscribes to InitialKeybinds + ModeUpdate (receives stripped keybinds)
     let temp_folder = tempdir().unwrap();
+    let fixture = external_fixture(temp_folder.path(), &[PermissionType::ReadApplicationState]);
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
@@ -70,7 +70,7 @@ pub fn mode_update_payload_is_lightweight_for_opted_in_plugins() {
     config_a.insert("subscribe_mode_update".to_owned(), "true".to_owned());
     let run_plugin_a = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture.clone()),
         configuration: PluginUserConfiguration::new(config_a),
         ..Default::default()
     });
@@ -80,15 +80,12 @@ pub fn mode_update_payload_is_lightweight_for_opted_in_plugins() {
     config_b.insert("subscribe_initial_keybinds".to_owned(), "true".to_owned());
     let run_plugin_b = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture.clone()),
         configuration: PluginUserConfiguration::new(config_b),
         ..Default::default()
     });
 
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     // Load plugin A
@@ -256,8 +253,8 @@ fn actor_call_stationary_keybinds() {
 
 fn check_reconfiguration(include_hook: bool) {
     let temp_folder = tempdir().unwrap();
+    let fixture = external_fixture(temp_folder.path(), &[PermissionType::ReadApplicationState]);
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
@@ -274,15 +271,12 @@ fn check_reconfiguration(include_hook: bool) {
     config.insert("subscribe_agent_event".to_owned(), "true".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture),
         configuration: PluginUserConfiguration::new(config),
         ..Default::default()
     });
 
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {

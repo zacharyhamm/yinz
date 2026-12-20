@@ -1,5 +1,6 @@
 ---
 source: yinz-plugin-host/src/./unit/plugin_tests/loading.rs
+assertion_line: 161
 expression: "format!(\"{:#?}\", plugin_bytes_event)"
 ---
 Some(
@@ -10,6 +11,6 @@ Some(
         ClientId(
             1,
         ),
-        "Rows: 20, Cols: 121, Received events: [{\"PermissionRequestResult\":\"Granted\"},\"InputReceived\"]\n\r",
+        "Rows: 20, Cols: 121, Received events: [\"InputReceived\"]\n\r",
     ),
 )

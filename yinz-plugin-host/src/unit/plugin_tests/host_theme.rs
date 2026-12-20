@@ -22,8 +22,8 @@ fn renders(instructions: &[ScreenInstruction]) -> Vec<String> {
 #[serial(plugin_tests)]
 pub fn a_plugin_subscribing_after_the_broadcast_is_told_the_current_host_theme_mode() {
     let temp_folder = tempdir().unwrap();
+    let fixture = external_fixture(temp_folder.path(), &[PermissionType::ReadApplicationState]);
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
@@ -32,10 +32,7 @@ pub fn a_plugin_subscribing_after_the_broadcast_is_told_the_current_host_theme_m
         rows: 20,
     };
 
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     // The hue is broadcast before any plugin exists to hear it.
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -52,7 +49,7 @@ pub fn a_plugin_subscribing_after_the_broadcast_is_told_the_current_host_theme_m
     );
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
-        location: RunPluginLocation::File(PathBuf::from(&*PLUGIN_FIXTURE)),
+        location: RunPluginLocation::File(fixture),
         configuration: PluginUserConfiguration::new(config),
         ..Default::default()
     });
