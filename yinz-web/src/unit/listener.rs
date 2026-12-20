@@ -912,6 +912,28 @@ async fn native_bearer_lifecycle_cross_server_revocation_takeover_and_dispatch_s
     stop(&b).await;
     stop(&replacement).await;
 }
+async fn responding_listener(dir: &Path) -> crate::listener_file::ObservedListener {
+    // A busy runtime can miss the CLI's short probe deadline. Never retry a wrong identity.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            let dir = dir.to_owned();
+            let rows = tokio::task::spawn_blocking(move || crate::listener_file::inspect(&dir))
+                .await
+                .unwrap()
+                .unwrap();
+            let [row] = rows.try_into().expect("one published listener");
+            if row.responding_session.is_some() {
+                assert!(row.is_current(), "{row:?}");
+                return row;
+            }
+        }
+    })
+    .await
+    .expect("listener did not answer a status probe")
+}
+
 #[tokio::test]
 async fn actual_status_probe_identifies_listener_with_startup_allowlist_and_rename() {
     let (temp, backend) = fixture();
@@ -922,36 +944,17 @@ async fn actual_status_probe_identifies_listener_with_startup_allowlist_and_rena
     let addr = serving(&a).await;
     assert!(get(addr, "/").await.starts_with("HTTP/1.1 403"));
     assert!(get(addr, "/api/session").await.starts_with("HTTP/1.1 403"));
-    let dir = temp.path().to_owned();
-    let rows = tokio::task::spawn_blocking(move || crate::listener_file::inspect(&dir).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].is_current());
-    let instance = rows[0].responding_instance.clone().unwrap();
-    assert_eq!(rows[0].responding_session, Some(backend.session_name()));
-    assert_eq!(
-        rows[0]
-            .record
-            .startup_config
-            .as_ref()
-            .unwrap()
-            .tailscale_users,
-        vec!["allowed@example.com"]
-    );
-    assert_eq!(
-        rows[0].record.startup_config.as_ref().unwrap().port,
-        Some(0)
-    );
-    assert_eq!(rows[0].record.address, addr);
+    let row = responding_listener(temp.path()).await;
+    let instance = row.responding_instance.unwrap();
+    assert_eq!(row.responding_session, Some(backend.session_name()));
+    let startup = row.record.startup_config.unwrap();
+    assert_eq!(startup.tailscale_users, vec!["allowed@example.com"]);
+    assert_eq!(startup.port, Some(0));
+    assert_eq!(row.record.address, addr);
     *backend.name.write().unwrap() = "renamed".into();
     wait_for_record(temp.path(), addr, "renamed".into(), None).await;
-    let dir = temp.path().to_owned();
-    let renamed = tokio::task::spawn_blocking(move || crate::listener_file::inspect(&dir).unwrap())
-        .await
-        .unwrap();
-    assert!(renamed[0].is_current());
-    assert_eq!(renamed[0].responding_instance.as_ref(), Some(&instance));
+    let renamed = responding_listener(temp.path()).await;
+    assert_eq!(renamed.responding_instance.as_ref(), Some(&instance));
     let proxied=request(addr,"GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 100.64.0.1\r\nConnection: close\r\n\r\n").await;
     assert!(proxied.starts_with("HTTP/1.1 403"));
     stop(&a).await;
@@ -961,12 +964,8 @@ async fn actual_status_probe_identifies_listener_with_startup_allowlist_and_rena
         &tokio::runtime::Handle::current(),
     );
     serving(&b).await;
-    let dir = temp.path().to_owned();
-    let rebound = tokio::task::spawn_blocking(move || crate::listener_file::inspect(&dir).unwrap())
-        .await
-        .unwrap();
-    assert!(rebound[0].is_current());
-    assert_ne!(rebound[0].responding_instance.as_ref(), Some(&instance));
+    let rebound = responding_listener(temp.path()).await;
+    assert_ne!(rebound.responding_instance.as_ref(), Some(&instance));
     stop(&b).await;
 }
 #[tokio::test]
@@ -1063,13 +1062,8 @@ async fn status_probes_ipv4_ipv6_wildcard_binds_using_local_family() {
         config.retry_interval = Duration::from_millis(50);
         let server = WebServer::start(config, backend.clone(), &tokio::runtime::Handle::current());
         serving(&server).await;
-        let data = temp.path().to_owned();
-        let rows =
-            tokio::task::spawn_blocking(move || crate::listener_file::inspect(&data).unwrap())
-                .await
-                .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].responding_session, Some(backend.session_name()));
+        let row = responding_listener(temp.path()).await;
+        assert_eq!(row.responding_session, Some(backend.session_name()));
         stop(&server).await;
     }
 }
