@@ -378,6 +378,12 @@ mod native {
             },
             Some("layout-writer") => return Ok(run(super::commands::LayoutWriter::default())?),
             Some("commands") => return Ok(run(super::commands::Commands::default())?),
+            Some(kind @ ("fixture-agent" | "secondary-agent")) => {
+                return Ok(run(super::observers::Provider {
+                    kind: kind.to_owned(),
+                    saw_secondary: false,
+                })?)
+            },
             Some("caller") => return Ok(run(super::peers::Caller::default())?),
             Some("service") => return Ok(run(super::peers::Service)?),
             Some("agents") => return Ok(run(super::external::Agents::default())?),

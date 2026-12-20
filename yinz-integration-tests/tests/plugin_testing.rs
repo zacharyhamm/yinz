@@ -1701,6 +1701,49 @@ mod external_sessions {
     }
 
     #[test]
+    fn external_fixture_real_session_provider_events() {
+        let session = Session(tempfile::tempdir().unwrap());
+        let dir = session.0.path();
+        let stage =
+            |kind| yinz_test_support::stage_sdk_peer(dir, kind, r#"permissions "RunCommands""#);
+        let observer = stage("fixture-agent");
+        let secondary = stage("secondary-agent");
+        fs::write(
+            dir.join("config.kdl"),
+            format!(
+                r#"plugins {{
+    observer location="file:{}" {{ shared true; }}
+    secondary location="file:{}" {{ shared true; }}
+}}
+load_plugins clear-defaults=true {{ "observer"; }}
+detachable_panes false
+"#,
+                observer.display(),
+                secondary.display()
+            ),
+        )
+        .unwrap();
+        session.start();
+        let wait = |marker: &str| {
+            let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+            while !observer.join(marker).exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "missing {marker}: {}",
+                    session.plugins("list", "--running")
+                );
+                std::thread::yield_now();
+            }
+        };
+        wait("ready");
+        let started = session.plugins("start", "secondary");
+        let id = started["plugins"][0]["id"].as_u64().unwrap();
+        wait("added");
+        session.plugins("stop", &format!("plugin_{id}"));
+        wait("removed");
+    }
+
+    #[test]
     fn external_fixture_real_session_rpc() {
         let session = Session(tempfile::tempdir().unwrap());
         let dir = session.0.path();

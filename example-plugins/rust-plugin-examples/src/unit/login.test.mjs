@@ -31,4 +31,23 @@ test('login clears credentials and verifies the bearer before reporting success'
     ]);
     assert.equal(status.textContent, failure ? 'Login failed. Try again.' : 'Logged in');
   }
+
+  for (const latestOk of [true, false]) {
+    let finishFirst;
+    const first = new Promise(resolve => { finishFirst = resolve; });
+    globalThis.fetch = async (path, options) => {
+      if (path === '/api/echo/7') return {ok: true, text: async () => 'GET:7'};
+      if (JSON.parse(options.body).password === 'first') return first;
+      return {ok: latestOk, json: async () => ({token: 'latest'})};
+    };
+    input.value = 'first';
+    const pending = submit({preventDefault() {}});
+    input.value = 'second';
+    await submit({preventDefault() {}});
+    const expected = latestOk ? 'Logged in' : 'Login failed. Try again.';
+    assert.equal(status.textContent, expected);
+    finishFirst({ok: !latestOk, json: async () => ({token: 'old'})});
+    await pending;
+    assert.equal(status.textContent, expected);
+  }
 });

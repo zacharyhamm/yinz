@@ -4,7 +4,7 @@ use yinz_plugin_sdk::{
         agent::AgentState,
         data::{BareKey, EventType, HookPayload, Mouse, PipeSource},
     },
-    Capabilities, Event, Host, PipeMessage, Plugin, PluginCommand as C,
+    Capabilities, Event, Host, PipeMessage, Plugin, PluginCommand as C, TypedReply,
 };
 
 #[derive(Default)]
@@ -170,5 +170,46 @@ impl Plugin for Permission {
             self.notifications,
             self.statuses
         )
+    }
+}
+
+pub struct Provider {
+    pub kind: String,
+    pub saw_secondary: bool,
+}
+
+impl Plugin for Provider {
+    fn load(&mut self, _: BTreeMap<String, String>, h: &mut Host<'_>) {
+        if self.kind == "fixture-agent" {
+            h.command(C::Subscribe([EventType::AgentProvidersChanged].into()))
+                .unwrap();
+        }
+        h.command(C::RegisterAgentProvider(
+            yinz_plugin_sdk::types::agent::provider::AgentProvider {
+                kind: self.kind.clone(),
+                executable: self.kind.clone(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        std::fs::write("ready", "").unwrap();
+    }
+
+    fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+        if let Event::AgentProvidersChanged(providers) = event {
+            assert!(providers.iter().any(|p| p.kind == "fixture-agent"));
+            if providers.iter().any(|p| p.kind == "secondary-agent") {
+                self.saw_secondary = true;
+                std::fs::write("added", "").unwrap();
+            } else if self.saw_secondary {
+                let TypedReply::AgentProviders(current) = h.command(C::GetAgentProviders).unwrap()
+                else {
+                    panic!("expected provider list");
+                };
+                assert_eq!(current, providers);
+                std::fs::write("removed", "").unwrap();
+            }
+        }
+        false
     }
 }
