@@ -923,7 +923,7 @@ Run a tag with `cargo x integration-test -- --test plugin_testing -j 16 -E 'test
 | `strider` 1 | strider browses, searches, follows the pointer and opens a terminal | R | Unicode tree, search clear, double click after resize, open terminal in empty folder |
 | `tab_bar` 1 | tab bar follows renames, tab switches and groups and remains unselectable | - | Rename and switch groups, hide other group tabs, bars unselectable |
 
-The 17 `_stale` selectors repeat every row except context_menu and shared_test after reinstall. The ten former host wrappers repeated agent-policy, context-menu, all three bars, session/layout/plugin/configuration palettes and agent-exit. The portable CLI covers shared clients and departures. Test web through the app listener. External provider and 24 web SDK cases use explicit source fixtures. Add new SDK cases to the registration and this map together.
+The 17 `_stale` selectors repeat every row except context_menu and shared_test after reinstall. The ten former host wrappers repeated agent-policy, context-menu, all three bars, session/layout/plugin/configuration palettes and agent-exit. The portable CLI covers shared clients and departures. The legacy external provider and 24 Scheme web cases retain their source fixtures. The Rust session and HTTP tests below stage SDK peers for provider events and custom web routes. Add new SDK cases to the registration and this map together.
 
 ## External plugin coverage
 

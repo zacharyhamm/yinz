@@ -2675,8 +2675,7 @@ fn stage_site(dir: &Path, mode: &str) -> (PathBuf, String) {
         r#"permissions "RunCommands""#
     };
     let root = yinz_test_support::stage_sdk_peer(dir, mode, grants);
-    let assets =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../yinz-steel-builtins");
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../yinz-steel-builtins");
     for (src, dst) in [
         ("assets/plugins/web/static", "static"),
         ("fixtures/testing-fixtures/static/web-sections", "sections"),
