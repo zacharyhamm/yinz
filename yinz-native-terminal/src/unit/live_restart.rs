@@ -221,7 +221,8 @@ impl NativeParticipant {
         installation: std::path::PathBuf,
         failures: usize,
     ) -> Result<Self> {
-        Self::attach_with(
+        let selected = [(session.into(), Duration::ZERO)];
+        Self::spawn(
             paths,
             opts,
             session,
@@ -230,6 +231,20 @@ impl NativeParticipant {
                 failures,
                 ..Default::default()
             },
+            Box::new(move |app| {
+                // The fixture already saw READY-first. Avoid a second 500 ms discovery probe under load.
+                let connection = session::connect_listed(
+                    &app.paths,
+                    &app.args,
+                    &app.opts,
+                    app.connection_geometry.seed,
+                    None,
+                    None,
+                    app.local_participation(Host::YinzCli),
+                    &selected,
+                )?;
+                app.open_connection(Some(connection), Host::YinzCli)
+            }),
         )
     }
 

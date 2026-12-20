@@ -4696,6 +4696,7 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::KillSessionWithCompletion {
         report_progress: true
     });
+    test_client_roundtrip!(ClientToServerMsg::QuerySessionRun);
     test_client_roundtrip!(ClientToServerMsg::ConnStatus);
     test_client_roundtrip!(ClientToServerMsg::RequestSessionList);
     test_client_roundtrip!(ClientToServerMsg::HostTerminalFocusChanged { focused: true });
@@ -5255,6 +5256,7 @@ fn test_server_messages() {
             ..AgentResponse::default()
         }));
     }
+    test_server_roundtrip!(ServerToClientMsg::SessionRun("run-1".into()));
     test_server_roundtrip!(ServerToClientMsg::KillSessionProgress);
     test_server_roundtrip!(ServerToClientMsg::KillSessionComplete { error: None });
     test_server_roundtrip!(ServerToClientMsg::KillSessionComplete {
