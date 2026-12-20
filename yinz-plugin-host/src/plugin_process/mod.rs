@@ -1318,6 +1318,24 @@ fn dispatch_command(
     let command =
         yinz_plugin_protocol::decode_command(value).context("invalid yinz command or arguments")?;
     let command_type = CommandType::from(&command);
+    // Trace request kinds only so in-process tests can count work across a queued rerun.
+    if matches!(
+        command_type,
+        CommandType::RunCommandInPane
+            | CommandType::MessageToPlugin
+            | CommandType::RunCommand
+            | CommandType::WebRequest
+            | CommandType::Notify
+    ) && env
+        .worker_image
+        .as_ref()
+        .is_some_and(|pin| pin.is_test_companion())
+    {
+        log::info!(
+            "test plugin request {} {command_type:?}",
+            env.server_session.current()
+        );
+    }
     if let PluginCommand::RequestPluginPermissions(permissions) = command {
         let workers = env.workers.clone().context("missing Steel coordinator")?;
         let mut request = crate::permissions::Request::new(

@@ -50,7 +50,7 @@ fn queued_rerun(next: &str) {
   (when (equal? name "agent_counts")
     (define total (hash-ref (yinz-json-parse (hash-ref message "payload")) "total"))
     (cond
-      [(and (= total 1) (not cleared)) (set! counted #t)]
+      [(and (= total 1) (not cleared) (not fresh-command)) (set! counted #t)]
       [(= total 0) (when counted (set! cleared #t))]
       [else (set! state "unexpected agent count")]))
   (when (and pane (equal? name "agent_snapshot"))
@@ -98,5 +98,22 @@ fn queued_rerun(next: &str) {
         |grid| grid.contains("fresh checkout"),
     );
     assert_eq!(pane.run_command().target.display().as_deref(), Some(next));
+    let marker = format!("test plugin request {} ", yinz.session_name());
     yinz.quit();
+
+    // Initial discovery can probe /same before the remote host is known.
+    // From the queue request through shutdown neither remote rerun needs jobs or notices.
+    let log = std::fs::read_to_string(yinz_integration_tests::test_env::log_file_path()).unwrap();
+    let requests: Vec<_> = log
+        .lines()
+        .filter_map(|line| line.split_once(&marker).map(|(_, kind)| kind.trim()))
+        .skip_while(|kind| *kind != "RunCommandInPane")
+        .collect();
+    assert!(
+        requests.contains(&"MessageToPlugin"),
+        "missing rerun trace: {requests:?}"
+    );
+    for kind in ["RunCommand", "WebRequest", "Notify"] {
+        assert_eq!(requests.iter().filter(|&&k| k == kind).count(), 0, "{kind}");
+    }
 }
