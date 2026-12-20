@@ -31,7 +31,7 @@ fn fresh_install_omits_retired_project_store_sources() {
     assert!(!root.join("project-store.scm").exists());
     assert!(!root.join("shared/archive.scm").exists());
     assert!(!root.join("project-store").exists());
-    assert!(root.join("project-store.integration.test.scm").is_file());
+    assert!(!root.join("project-store.integration.test.scm").exists());
     let error = builtin_path(data.path(), "project-store").unwrap_err();
     assert!(
         error.to_string().contains("has no Scheme source"),
@@ -48,7 +48,7 @@ fn fresh_install_omits_retired_palette_sources() {
     for tag in ["layout-palette", "session-palette", "configuration-palette"] {
         assert!(!root.join(format!("{tag}.scm")).exists());
         assert!(!root.join(format!("{tag}.test.scm")).exists());
-        assert!(root.join(format!("{tag}.integration.test.scm")).is_file());
+        assert!(!root.join(format!("{tag}.integration.test.scm")).exists());
         let error = builtin_path(data.path(), tag).unwrap_err();
         assert!(
             error.to_string().contains("has no Scheme source"),
@@ -170,7 +170,7 @@ fn fresh_install_omits_retired_status_bar_sources() {
     ] {
         assert!(!root.join(file).exists(), "{file}");
     }
-    assert!(root.join("status-bar.integration.test.scm").is_file());
+    assert!(!root.join("status-bar.integration.test.scm").exists());
     assert!(builtin_path(data.path(), "status-bar").is_err());
 }
 
@@ -199,4 +199,28 @@ fn retired_provider_stale_install_has_no_builtin_authority() {
         .unwrap_err()
         .to_string()
         .contains("unknown builtin"));
+}
+
+#[test]
+fn fresh_install_only_ships_web_assets() {
+    fn check(dir: &Path) {
+        for file in std::fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_dir() {
+                check(&path)
+            } else {
+                assert_ne!(
+                    path.extension().and_then(|v| v.to_str()),
+                    Some("scm"),
+                    "{path:?}"
+                );
+            }
+        }
+    }
+    let data = tempfile::tempdir().unwrap();
+    install(&asset_dir(), data.path()).unwrap();
+    let root = data.path().join("plugins/builtins");
+    assert!(root.join("web/static/app.js").is_file());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    check(&root);
 }

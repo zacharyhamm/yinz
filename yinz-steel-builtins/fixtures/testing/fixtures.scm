@@ -1,0 +1,2 @@
+(provide terminal-agent)
+(define terminal-agent "\nstty raw -echo\nprintf 'agent-args:'\nprintf '<%s>' \"$@\"\nprintf '\\r\\n\\033[?2004hfixture-agent-ready\\r\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"$(printf '\\003')\"*) printf 'composer-cleared\\r\\n' ;;\n  esac\n  line=$(printf '%s' \"$line\" | tr '\\003' '\\n' | tail -n 1)\n  printf 'received:'\n  printf '%s' \"$line\" | od -An -tx1 | tr -d ' \\n'\n  printf '\\r\\n'\ndone\n")

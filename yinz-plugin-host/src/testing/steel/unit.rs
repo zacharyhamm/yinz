@@ -608,46 +608,18 @@ fn test_resolution_does_not_anchor_to_a_colliding_fixture_filename() {
     assert!(sources.resolve_test_path("./link.scm").is_err());
 }
 
-macro_rules! builtin_scheme_suites {
-    ($kind:ident; $($name:ident => $tag:literal),* $(,)?) => { $(
-        #[test]
-        fn $name() {
-            let data = tempfile::tempdir().unwrap();
-            yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
-            let report = super::super::run_named(
-                data.path(), Path::new(""), $tag,
-                &PluginTestOptions { kind: PluginTestKind::$kind, timeout_ms: 30000, ..Default::default() },
-                None, &AtomicBool::new(false),
-            ).unwrap();
-            assert!(report.passed(), "{report:#?}");
-            assert!(!report.tests.is_empty());
-        }
-    )* };
-}
-builtin_scheme_suites! {
-    Integration;
-    scheme_builtin_agent_policy_integration => "agent-policy",
-    scheme_builtin_context_menu_integration => "context-menu",
-    scheme_builtin_tab_bar_integration => "tab-bar",
-    scheme_builtin_compact_bar_integration => "compact-bar",
-    scheme_builtin_status_bar_integration => "status-bar",
-    scheme_builtin_session_palette_integration => "session-palette",
-    scheme_builtin_layout_palette_integration => "layout-palette",
-    scheme_builtin_plugin_palette_integration => "plugin-palette",
-    scheme_builtin_configuration_palette_integration => "configuration-palette",
-    scheme_builtin_agent_exit_integration => "agent-exit",
-}
-
-/// `web` ships no driver, which is not a fault in the installation. A missing driver of any other
-/// SDK builtin is.
 #[test]
 fn builtin_without_installed_tests_is_not_a_broken_installation() {
     let data = tempfile::tempdir().unwrap();
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
+    for dir in [data.path().join("plugins/builtins"), data.path().to_owned()] {
+        std::fs::write(dir.join("file-finder.integration.test.scm"), "(invalid").unwrap();
+        std::fs::write(dir.join("file-finder.scm"), "(invalid").unwrap();
+    }
     let run = |name: &str, kind| {
         let error = super::super::run_named(
             data.path(),
-            Path::new(""),
+            data.path(),
             name,
             &PluginTestOptions {
                 kind,
@@ -665,24 +637,14 @@ fn builtin_without_installed_tests_is_not_a_broken_installation() {
         PluginTestKind::Integration,
         PluginTestKind::Unit,
     ] {
-        let error = run("web", kind);
-        assert!(
-            error.starts_with("yinz:web has no installed tests")
-                && error.contains("docs/PLUGIN_TESTING.md"),
-            "{error}"
-        );
-    }
-    let driver = data
-        .path()
-        .join("plugins/builtins/file-finder.integration.test.scm");
-    std::fs::remove_file(&driver).unwrap();
-    for kind in [PluginTestKind::All, PluginTestKind::Integration] {
-        let error = run("file-finder", kind);
-        assert!(
-            error.contains("file-finder.integration.test.scm"),
-            "{error}"
-        );
-        assert!(!error.contains("no installed tests"), "{error}");
+        for &name in yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES {
+            let error = run(name, kind);
+            assert!(
+                error.starts_with(&format!("yinz:{name} has no installed tests"))
+                    && error.contains("docs/PLUGIN_TESTING.md"),
+                "{error}"
+            );
+        }
     }
 }
 
@@ -693,7 +655,7 @@ fn scheme_web_agent_app_unit() {
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
     let report = super::super::run(
         data.path(),
-        &data.path().join("plugins/builtins/web-app.test.scm"),
+        &yinz_steel_builtins::fixture_dir().join("web-app.test.scm"),
         &PluginTestOptions {
             kind: PluginTestKind::Unit,
             timeout_ms: 30000,

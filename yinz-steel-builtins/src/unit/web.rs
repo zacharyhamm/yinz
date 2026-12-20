@@ -779,7 +779,7 @@ fn renderer_oracle() -> Runtime {
     // The public Steel app is the reference for the Rust renderer.
     let (mut runtime, _) = crate::tests::plugin_with_source(
         "web-app",
-        &crate::fixture_source("testing-fixtures/web-app").unwrap(),
+        include_str!("../../fixtures/testing-fixtures/web-app.scm"),
         json!({}),
         BTreeMap::new(),
         "",

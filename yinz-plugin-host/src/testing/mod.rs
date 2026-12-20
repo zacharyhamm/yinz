@@ -1,4 +1,5 @@
 //! Explicitly invoked installed Scheme tests. Guest code never runs in the caller process.
+pub use session::BuiltinSession;
 mod session;
 mod steel;
 
@@ -28,6 +29,9 @@ use yinz_types::{
 const OUTPUT_LIMIT: usize = 32 * 1024;
 
 trait TestPaths {
+    fn native(&self) -> bool {
+        false
+    }
     fn entry_path(&self) -> Result<PathBuf>;
     fn resolve_test_path(&self, path: &str) -> Result<String>;
 }
@@ -103,9 +107,11 @@ impl TestRunners<'_> {
         cancel: &AtomicBool,
     ) -> Result<PluginTestReport> {
         use yinz_runtime::builtins::{lookup, Destination};
+        let name = name.trim();
         if let Some(builtin) = lookup(name) {
             anyhow::ensure!(
-                !yinz_runtime::builtins::WITHOUT_INSTALLED_TESTS.contains(&name),
+                builtin.destination != Destination::Sdk
+                    || !yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES.contains(&name),
                 "yinz:{name} has no installed tests, so there is nothing to run. \
                  docs/PLUGIN_TESTING.md describes the source tree tests that cover it"
             );

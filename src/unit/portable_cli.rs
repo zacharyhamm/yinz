@@ -3668,6 +3668,13 @@ fn builtin_sdk_integration_driver() {
     let data = root.join("yinz");
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data).unwrap();
     let installed = data.join("plugins/builtins");
+    for dir in ["testing", "bar"] {
+        yinz_steel_builtins::copy_tree(
+            &yinz_steel_builtins::fixture_dir().join(dir),
+            &installed.join(dir),
+        )
+        .unwrap();
+    }
     let driver = installed.join("test-fixture.integration.test.scm");
     let entry = installed.join("test-fixture.scm");
     assert!(!entry.exists() && !driver.exists());
@@ -4914,7 +4921,7 @@ fn shared_test_client(dir: &Path) -> (AttachedClient, std::fs::File) {
     })
 }
 
-fn shared_test_session(stale: bool) -> Session {
+fn shared_test_session(stale: bool, with_steel: bool) -> Session {
     let session = Session::start_with_command(
         |dir, _| {
             let old = dir.join("yinz/plugins/builtins/shared-test.scm");
@@ -4922,11 +4929,19 @@ fn shared_test_session(stale: bool) -> Session {
             if stale {
                 std::fs::write(old, "(error \"obsolete entrypoint\")").unwrap();
             }
-            std::fs::write(
-                dir.join("steel.scm"),
-                r#"(yinz-declare-pane) (define (render rows columns) "STEEL_ONE")"#,
-            )
-            .unwrap();
+            let steel = if with_steel {
+                std::fs::write(
+                    dir.join("steel.scm"),
+                    r#"(yinz-declare-pane) (define (render rows columns) "STEEL_ONE")"#,
+                )
+                .unwrap();
+                format!(
+                    "steel location=\"{}\"",
+                    url::Url::from_file_path(dir.join("steel.scm")).unwrap()
+                )
+            } else {
+                String::new()
+            };
             std::fs::write(
                 dir.join("config.kdl"),
                 format!(
@@ -4935,11 +4950,10 @@ load_plugins clear-defaults=true {{}}
 detachable_panes false
 plugins {{
     together location="yinz:shared-test" {{ shared true; }}
-    steel location="{}"
+    {steel}
 }}
 keybinds {{ locked {{ bind "z" {{ SwitchToMode "Normal"; }}; }}; }}
 "#,
-                    url::Url::from_file_path(dir.join("steel.scm")).unwrap()
                 ),
             )
             .unwrap();
@@ -4995,7 +5009,7 @@ fn shared_test_frame(client: &AttachedClient, parts: &[&str]) {
 #[test]
 fn shared_test_attachments_and_departures() {
     for remove_owner in [false, true] {
-        let session = shared_test_session(false);
+        let session = shared_test_session(false, false);
         let (owner, mut first) = shared_test_client(session.0.path());
         let a = shared_test_clients(&session, 1)[0];
         session.load_plugin("together");
@@ -5069,7 +5083,7 @@ fn shared_test_attachments_and_departures() {
 #[test]
 fn shared_test_private_reload_with_steel_and_stale_install() {
     for stale in [false, true] {
-        let session = shared_test_session(stale);
+        let session = shared_test_session(stale, true);
         let (owner, mut first) = shared_test_client(session.0.path());
         let a = shared_test_clients(&session, 1)[0];
         session.load_plugin("steel");

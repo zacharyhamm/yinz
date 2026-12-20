@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if mode != "manifest-no-render" {
             ready.capabilities.push("render".into());
         }
-        if mode == "manifest-pipe" {
+        if matches!(mode.as_str(), "manifest-pipe" | "manifest-history") {
             ready.capabilities.push("pipe".into());
         }
         if mode.starts_with("manifest-describe") {
@@ -1036,6 +1036,29 @@ fn manifest(
                 if mode == "manifest-register-load-crash" {
                     return Ok(());
                 }
+                if mode == "manifest-palette" {
+                    assert!(callback(json!("GetLayoutDir"), None)?
+                        .unwrap_err()
+                        .to_string()
+                        .contains("ReadApplicationState"));
+                    if let Some(name) = l.configuration["instance"].as_str() {
+                        label = format!("INSTANCE {name}");
+                    } else if label == "CURRENT" {
+                        let command = json!("GetPluginIds");
+                        let kind = (&decode_command(command.clone())?).into();
+                        let TypedReply::PluginIds(ids) =
+                            decode_typed_reply(&kind, callback(command, None)??)?
+                        else {
+                            panic!()
+                        };
+                        label = format!("CURRENT SOURCE cwd={}", ids.initial_cwd.display());
+                    }
+                }
+                if mode == "manifest-history" {
+                    callback(json!("ListNotifications"), None)??;
+                    assert!(callback(json!("CloseFocus"), None)?.is_err());
+                    std::fs::write("history-ready", "ready")?;
+                }
                 if session_test {
                     let read = callback(json!("GetLayoutDir"), None)?;
                     if mode == "manifest-test-custom" {
@@ -1144,6 +1167,21 @@ fn manifest(
             },
             Operation::Pipe(delivery) => {
                 writeln!(log, "pipe")?;
+                if mode == "manifest-history" {
+                    let pipe = &delivery.message["source"]["Cli"];
+                    let command = json!("ListNotifications");
+                    let kind = (&decode_command(command.clone())?).into();
+                    let TypedReply::Notifications(entries) =
+                        decode_typed_reply(&kind, callback(command, None)??)?
+                    else {
+                        panic!()
+                    };
+                    callback(
+                        json!({"CliPipeOutput":[pipe,serde_json::to_string(&entries)?]}),
+                        None,
+                    )??;
+                    callback(json!({"UnblockCliPipeInput":pipe}), None)??;
+                }
                 if delivery.message["name"] == "refresh"
                     && let Some(payload) = delivery.message["payload"].as_str()
                 {

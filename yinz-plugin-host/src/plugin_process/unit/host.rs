@@ -433,35 +433,15 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
             "{name}"
         );
         if builtin.destination == yinz_runtime::builtins::Destination::Sdk {
-            let driver = installed.join(format!("{name}.integration.test.scm"));
-            if yinz_runtime::builtins::WITHOUT_INSTALLED_TESTS.contains(&name) {
-                assert_eq!(name, "web", "check the files {name} installs here");
-                for retired in ["web.scm", "web.test.scm"] {
-                    assert!(!installed.join(retired).exists(), "installed {retired}");
-                }
-                assert!(!driver.exists(), "web has no plugin-test session to run in");
+            for suffix in ["scm", "test.scm", "integration.test.scm"] {
+                assert!(!installed.join(format!("{name}.{suffix}")).exists());
+            }
+            if name == "web" {
                 for file in ["app.js", "login.js", "app.css", "manifest.webmanifest"] {
                     let file = installed.join("web/static").join(file);
                     assert!(file.is_file(), "missing {}", file.display());
                 }
-                continue;
             }
-            if name == "agent-service" {
-                // Both installed consumers start the shared service in their session.
-                for consumer in ["new-agent", "context-menu"] {
-                    let source = std::fs::read_to_string(
-                        installed.join(format!("{consumer}.integration.test.scm")),
-                    )
-                    .unwrap();
-                    assert!(source.contains("yinz:agent-service"), "{consumer}");
-                }
-                continue;
-            }
-            // The per-tag installed integration test exercises the SDK process.
-            assert!(
-                driver.is_file() && !driver.is_symlink(),
-                "missing SDK integration driver for {name}"
-            );
             continue;
         }
         let source = yinz_steel_builtins::fixture_source(name).unwrap();
@@ -511,7 +491,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
     let folders = [
         "yinz-plugin-host/src/unit/plugin_tests/fixtures",
         "yinz-steel-builtins/fixtures",
-        "yinz-steel-builtins/assets/plugins/testing-fixtures",
+        "yinz-steel-builtins/fixtures/testing-fixtures",
         "example-plugins",
         "docs/examples",
     ];
@@ -538,7 +518,6 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
                 | "agent-provider.scm"
                 | "secondary-agent.scm"
                 | "notification-policy.scm"
-                | "notification-history.scm"
                 | "palette-table.scm"
                 | "marker-project.scm"
                 | "web-app.scm"
@@ -555,7 +534,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
         }
     }
     assert_eq!(
-        checked, 21,
+        checked, 20,
         "every fixture and example entry file was classified"
     );
 }

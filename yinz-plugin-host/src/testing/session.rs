@@ -230,13 +230,17 @@ impl OwnedSession {
         };
         // A cancellation that came first counts from here, not from after the delivery below.
         observe_cancel();
-        let delivery = ipc_connect(&session_socket(self.root.path()))
-            .context("connect to owned test session for shutdown")
-            .and_then(|stream| {
-                IpcSenderWithContext::<ClientMsg>::new(stream)
-                    .send_client_msg(ClientMsg::KillSession)
-                    .context("stop owned test session")
-            });
+        // A fixture error can precede listener startup. Retry connection within the same deadline.
+        let deliver = || {
+            ipc_connect(&session_socket(self.root.path()))
+                .context("connect to owned test session for shutdown")
+                .and_then(|stream| {
+                    IpcSenderWithContext::<ClientMsg>::new(stream)
+                        .send_client_msg(ClientMsg::KillSession)
+                        .context("stop owned test session")
+                })
+        };
+        let mut delivery = deliver();
         while Instant::now() < observe_cancel() {
             if let Some(status) = self.child.try_wait().context("reap test server")? {
                 self.stopped = true;
@@ -248,6 +252,9 @@ impl OwnedSession {
                 });
             }
             std::thread::sleep(Duration::from_millis(10));
+            if delivery.is_err() && Instant::now() < observe_cancel() {
+                delivery = deliver();
+            }
         }
         let _ = nix::sys::signal::killpg(
             nix::unistd::Pid::from_raw(self.child.id() as i32),
@@ -473,6 +480,9 @@ impl Controller {
                 return Ok(path.to_owned());
             }
             bail!("integration test requires a registered builtin: {path}");
+        }
+        if loader.native() {
+            bail!("expected registered builtin or prepared manifest: {path}");
         }
         if path.starts_with("git:") {
             let mut plugin = yinz_runtime::plugin_location::git_plugin_from_descriptor(path)
@@ -1296,4 +1306,58 @@ pub(super) fn render_text(text: &str, rows: usize, cols: usize) -> Result<String
     );
     vte::Parser::new().advance(&mut grid, text.as_bytes());
     Ok(grid.dump_screen(false))
+}
+
+/// Rust integration tests control the same disposable server as guest suites.
+pub struct BuiltinSession {
+    controller: Controller,
+    server: OwnedSession,
+}
+
+struct NativePaths(PathBuf);
+
+impl TestPaths for NativePaths {
+    fn native(&self) -> bool {
+        true
+    }
+    fn entry_path(&self) -> Result<PathBuf> {
+        Ok(self.0.join("plugin.kdl"))
+    }
+    fn resolve_test_path(&self, _: &str) -> Result<String> {
+        bail!("expected builtin or prepared manifest")
+    }
+}
+
+impl BuiltinSession {
+    pub fn new(data: &Path, grants: &[PermissionType]) -> Result<Self> {
+        let server = OwnedSession::new(data, Some(grants))?;
+        let root = server
+            .root()
+            .canonicalize()
+            .context("resolve session home")?;
+        Ok(Self {
+            controller: Controller::new(root, grants.to_vec()),
+            server,
+        })
+    }
+
+    pub fn call(&mut self, op: &str, arg: Value) -> Result<Value> {
+        let paths = NativePaths(self.controller.root.join("home"));
+        if op == "start" && paths.entry_path()?.exists() {
+            let info = read_manifest(paths.entry_path()?)?;
+            self.controller.manifest = Some(Ok(
+                TestRunners::default().prepare(info, Some(&self.controller.grants))?
+            ));
+        }
+        self.controller
+            .call(op, arg, &paths)
+            .with_context(|| self.server.diagnostics())
+    }
+
+    pub fn diagnostics(&self) -> String {
+        self.server.diagnostics()
+    }
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.server.shutdown(&AtomicBool::new(false))
+    }
 }

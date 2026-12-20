@@ -13,18 +13,13 @@ Run adjacent Scheme tests with the installed Yinz binary:
 yinz plugins test example
 yinz plugins test --file ./example.scm
 yinz plugins test --file ./plugins --kind unit
-yinz plugins test session-palette --kind integration
-yinz plugins test quit-confirmation --kind integration
+yinz plugins test example --kind integration
 yinz plugins test --file ./example.test.scm --filter "timer" --json
 ```
 
-Bare builtin tags take precedence over names in `user_plugin_dir`. Steel
-tags select the installed entry and its adjacent suites. For SDK tags,
-`--kind integration` and `--kind all` select only the installed regular file
-`plugins/builtins/TAG.integration.test.scm`. A missing driver or symlink fails
-selection. The Scheme driver loads the Rust plugin through `yinz:TAG`. It needs
-no `TAG.scm`. SDK tags reject `--kind unit`. Use the Rust Harness for unit tests
-and `--file ./TAG.scm` to test a managed Scheme namesake.
+Bare production SDK tags always report no installed tests, including in the plugin API.
+Configured aliases, managed namesakes and stale files from older installations cannot
+override this selection. Use `--file ./TAG.scm` for a managed Scheme namesake.
 
 An existing Scheme entry takes precedence over a same-named
 manifest directory. A Scheme file selects its adjacent suites. A directory
@@ -46,75 +41,53 @@ URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
 
 ## Installed builtin coverage
 
-Run any one case from the repository root. The inventory checks compare the
-case table with the required tags and installed drivers. Only source-backed
-builtins have Scheme entrypoints. The shared-test, compact-bar, status-bar and tab-bar drivers exercise
-bundled Rust SDK panes through their URLs. Compact-bar, status-bar and tab-bar unit tests are in
-`yinz-builtins/src/unit/compact_bar.rs`,
-`yinz-builtins/src/unit/status_bar.rs` and
-`yinz-builtins/src/unit/tab_bar.rs`. The session-palette, layout-palette, plugin-palette and
-configuration-palette drivers do the same for background palette providers.
-Their unit tests are in `yinz-builtins/src/unit/layout_palette.rs`, and in
-`session_palette.rs`, `session_palette_actions.rs`,
-`plugin_palette.rs` and `configuration_palette.rs` beside it. The edits that
-configuration-palette drafts are tested in `configuration_drafts.rs` there, with a
-seeded check in `configuration_commits.rs` that each commit lists every change the
-user did not draft, and against real configuration files in
-`yinz-steel-builtins/src/unit/configuration.rs`.
-The new-agent driver launches stub agents, and its unit tests are in `new_agent.rs`
-there. The strider driver exercises the file browser pane, whose unit tests are
-in `strider.rs` in the same directory. The configuration driver covers first-run setup, with unit tests in
-`configuration.rs` there. Its leader-key cases need exact key bytes, saved files
-and second clients, so they are in `yinz-integration-tests/tests/configuration_wizard.rs`. A stale case repeats the driver with a Scheme file left by an older
-installation. The last command builds the feature-only Rust fixture and stages
-its driver in a temporary installation.
+Run these commands from the repository root. The Rust tests in
+`yinz-integration-tests/tests/unit/builtin_sessions/` install the shipped assets
+and exercise SDK plugins through disposable servers. Stale cases reinstall over
+invalid Scheme entrypoints and drivers. The inventory compares the executed cases
+with the production registry. Agent-service runs through new-agent and context-menu.
+See [the scenario map](#installed-sdk-scenario-map) for individual cases.
+
+Run the native selection separately from external suites.
+
+```sh
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_/) + test(/^builtin_inventory_/)' --no-tests fail
+```
+
+For individual plugins and additional setup coverage use the following commands.
 
 ```sh
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_compact_bar(_stale)?$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_shared_test$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_strider$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_strider_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_tab_bar$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_tab_bar_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_status_bar$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_status_bar_stale$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_tab_bar(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_status_bar(_stale)?$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_context_menu$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_link$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_link_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_multiple_select$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_file_finder$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_file_finder_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_new_agent$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_new_agent_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_project_store$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_project_store_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_policy$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_policy_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_external_agent_provider$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_exit$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_exit_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_session_palette$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_session_palette_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_layout_palette$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_palette$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_palette_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_stale$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_link(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_multiple_select(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_file_finder(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_new_agent(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_project_store(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_policy(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_exit(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_quit_confirmation(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_session_palette(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_layout_palette(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_plugin_palette(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration_palette(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_configuration(_stale)?$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_shared_test$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_strider(_stale)?$/)' --no-tests fail
 cargo x integration-test -- --test configuration_wizard -j 16 --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^builtin_inventory_matches_installed_drivers$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^builtin_inventory_rejects_missing_case_and_driver$/)' --no-tests fail
-cargo x test -- -p yinz --features builtin-sdk-fixture --test portable_cli -E 'test(/^builtin_sdk_integration_driver$/)' --no-tests fail
 ```
 
-When migrating a shipped builtin to Rust, retain its integration driver under
-`yinz-steel-builtins/assets/plugins/` and assert behavior from the running SDK
-plugin. Keep its case and required tag in `yinz-integration-tests/tests/plugin_testing.rs`.
-Add both entries for new drivers. When removing the Scheme entry, update
-`registered_builtins_are_disk_entrypoints` in `yinz-steel-builtins/src/unit/plugins.rs`
-to count only source-backed tags. Keep test-only drivers in
-`yinz-steel-builtins/fixtures/` and stage them beside `testing/common.scm`.
+Register each new Rust function in `builtin_cases!` in
+`yinz-integration-tests/tests/plugin_testing.rs`. Keep external suites and
+their relative dependencies under `yinz-steel-builtins/fixtures/`. The synthetic
+SDK driver is available only with the test feature.
+
+```sh
+cargo x test -- -p yinz --features builtin-sdk-fixture --test portable_cli -E 'test(/^builtin_sdk_integration_driver$/) + test(/^shared_test_/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_external_agent_provider$/)' --no-tests fail
+```
 
 ## Testing non-Steel plugins
 
@@ -408,7 +381,7 @@ case fails.
 For repository development, run the builtin harness regression tests with:
 
 ```sh
-cargo x test -p yinz-plugin-host -E 'test(scheme_builtin_) | test(scheme_installed_)'
+cargo x test -p yinz-plugin-host -E 'test(scheme_web_agent_app_unit) | test(scheme_installed_)'
 ```
 
 Timezone operations must be explicitly stubbed in installed Scheme mock suites:
@@ -891,3 +864,63 @@ updates yet. Neither argument grants routing authority. Keep the pinned frame, m
 tab move without focus. Pane reports and explicit pane operations remain
 shared. Private tooltips disappear on detach or migration preparation and
 occupy no saved layout or transferred tab slot.
+
+## Installed SDK scenario map
+
+Run a tag with `cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_exit/)' --no-tests fail`, substituting its Rust function below. Each numbered row runs with a new server. R means RunCommands, F adds ReadFiles, L adds OpenFiles and OpenTerminalsOrPlugins, H adds ReadApplicationState and ReadCliPipes. A dash means no case grants.
+
+| Rust function and row | Original scenario | Grants | Fixture, action and expected result |
+|---|---|---|---|
+| `agent_exit` 1 | agent-exit visible fallback handles keys, resize and reload | - | Resize and reload fallback, Esc removes view |
+| `agent_exit` 2 | agent-exit does not offer deletion for a primary checkout | F | Git primary hides Delete |
+| `agent_exit` 3 | agent-exit does not offer deletion outside a Git checkout | F | Failing git hides Delete |
+| `agent_exit` 4 | agent-exit shows malformed project configuration while inspecting the checkout | F | Malformed KDL warns but offers Delete |
+| `agent_exit` 5 | agent-exit removes a clean secondary worktree merged into its base | F | Merged topic needs confirmation, narrow view blocks deletion, wide removes both |
+| `agent_exit` 6 | agent-exit fetch cleanup: remote ahead of local | F | Local origin, confirm twice, remove topic and branch |
+| `agent_exit` 7 | agent-exit fetch cleanup: local ahead of remote | F | Local origin, confirm twice, remove topic and branch |
+| `agent_exit` 8 | agent-exit fetch cleanup: neither merged | F | Local origin, confirm twice, show failure and retain both |
+| `agent_exit` 9 | agent-exit fetch cleanup: failed fetch with local proof | F | Local origin, confirm twice, remove topic and branch |
+| `agent_exit` 10 | agent-exit fetch cleanup: failed fetch with stale remote proof | F | Local origin, confirm twice, show failure and retain both |
+| `agent_exit` 11 | agent-exit fetch cleanup: missing local branch | F | Local origin, confirm twice, remove topic and branch |
+| `agent_exit` 12 | agent-exit fetch cleanup: configured trunk | F | Local origin, confirm twice, remove topic and branch |
+| `agent_exit` 13 | agent-exit fetch cleanup: changes during fetch | F | Local origin, confirm twice, show failure and retain both |
+| `agent_exit` 14 | agent-exit preserves worktree and branch with unmerged | F | Git topic, confirm twice, show reason and preserve both |
+| `agent_exit` 15 | agent-exit preserves worktree and branch with dirty-tracked | F | Git topic, confirm twice, show reason and preserve both |
+| `agent_exit` 16 | agent-exit preserves worktree and branch with dirty-untracked | F | Git topic, confirm twice, show reason and preserve both |
+| `agent_exit` 17 | agent-exit preserves worktree and branch with dirty-staged | F | Git topic, confirm twice, show reason and preserve both |
+| `agent_policy` 1 | agent-policy receives the real session-start hook headlessly | - | Headless hook logs startup |
+| `agent_policy` 2 | agent-policy notifies once for a waiting agent and activation focuses its pane | H | History peer, ordered hooks yield one unsuppressed alert, activation restores focus |
+| `compact_bar` 1 | SDK compact bar follows the active tab and closes private help | - | Rename, transient and pinned help follows mode and tab by ID, no selectable bars |
+| `configuration_palette` 1 | configuration palette submits a scalar value and destination together | - | Change pane frames for session |
+| `configuration_palette` 2 | configuration palette drops a cancelled nested edit and applies the next one | - | Cancel cwd draft, previous text absent on re-edit, apply |
+| `configuration` 1 | first-run default preset browses relative folders and opens the selected project | R | Marker project, cancel then reopen relative picker, focus new shell |
+| `configuration` 2 | first-run unlock-first preset browses relative folders and opens the selected project | R | Marker project, cancel then reopen relative picker, focus new shell |
+| `configuration` 3 | first-run creates a Git project and launches an agent in its main checkout | R | Codex stub receives input on unborn main in Unicode path |
+| `configuration` 4 | first-run creates nothing in a parent folder that was replaced after its check | R | stat swaps parent, reject then retry without residue |
+| `context_menu` 1 | context-menu Duplicate launches from a hook-reported agent in a detachable pane | R | Report Claude to agent-service, mouse menu launches correct stub and retains source |
+| `context_menu` 2 | context-menu Duplicate launches from a hook-reported agent in a in-process pane | R | Report Claude to agent-service, mouse menu launches correct stub and retains source |
+| `context_menu` 3 | context-menu Fork launches from a hook-reported agent in a detachable pane | R | Report Claude to agent-service, mouse menu launches correct stub and retains source |
+| `context_menu` 4 | context-menu Fork launches from a hook-reported agent in a in-process pane | R | Report Claude to agent-service, mouse menu launches correct stub and retains source |
+| `context_menu` 5 | context-menu opens through real mouse routing | - | Mouse menu splits then dismisses |
+| `file_finder` 1 | file-finder cancels, keeps one finder, opens a viewer in its place and reopens | R | fzf and vi, cancel and reopen, no duplicate floating finder or viewer, resume shell |
+| `file_finder` 2 | file-finder lists structured roots and passes the literal path to an argv opener | R | fzf and argv viewer, subfolder markdown path with spaces |
+| `layout_palette` 1 | layout palette saves edits applies and deletes a layout in a real session | L | vi stub receives input, apply restores one terminal, delete saved layout |
+| `layout_palette` 2 | layout palette imports valid layouts once and keeps a layout whose deletion is cancelled | R | Reject malformed and duplicate KDL, cancelled deletion retains layout |
+| `link` 1 | link opens clicked files and folders through real mouse routing | R | Hover then Alt click, vi gets resolved paths, missing file ignored, folder opens picker |
+| `multiple_select` 1 | multiple-select groups, moves, follows the mode, fits a narrow session and closes | - | Move twice, lock and clip controls, Esc clears selection, resume shell |
+| `new_agent` 1 | new-agent moves focus, chooses from a list and cancels | R | Provider list excludes Codex after selection, cancel resumes shell |
+| `new_agent` 2 | new-agent launches an agent on a new branch in its own worktree | R | Git and agent-service, topic Codex receives input |
+| `new_agent` 3 | new-agent duplicates the focused agent without a pane of its own | R | Reported Claude, service duplicate receives input without launcher pane |
+| `plugin_palette` 1 | plugin palette resolves relative files and plugin cwd after the shell changes directory | - | Decoy and current peer, relative load uses changed cwd |
+| `plugin_palette` 2 | plugin palette loads, inspects, reloads and closes a plugin in a real session | - | Inspect empty config, key changes frame, reload resets, close removes ID |
+| `plugin_palette` 3 | plugin palette closes only the chosen instance of one location | - | Two configured peers, inspect second only and close by ID, first remains |
+| `project_store` 1 | project-store edits the shared registry and searches the archive for the CLI | - | CLI pipes remember rename forget, reject unknown project/run/op, empty scoped archive |
+| `quit_confirmation` 1 | Enter cancels the shared last-pane confirmation and returns to the shell | - | Last pane notice and both buttons, Enter cancels and shell resumes |
+| `session_palette` 1 | session palette forms and acknowledged saving work in a real session | - | Esc preserves form name, save acknowledged |
+| `session_palette` 2 | session palette finds a pane of its own session and reports the current session | - | Find terminal 0 from 1, details show one client |
+| `shared_test` 1 | shared-test counts keys in the installed SDK pane | - | Key changes personal and total count from zero to one |
+| `status_bar` 1 | embedded status bar receives real mode updates and remains unselectable | - | Pane then normal removes Fullscreen, one terminal, bar unselectable |
+| `strider` 1 | strider browses, searches, follows the pointer and opens a terminal | R | Unicode tree, search clear, double click after resize, open terminal in empty folder |
+| `tab_bar` 1 | tab bar follows renames, tab switches and groups and remains unselectable | - | Rename and switch groups, hide other group tabs, bars unselectable |
+
+The 17 `_stale` selectors repeat every row except context_menu and shared_test after reinstall. The ten former host wrappers repeated agent-policy, context-menu, all three bars, session/layout/plugin/configuration palettes and agent-exit. The portable CLI covers shared clients and departures. Test web through the app listener. External provider and 24 web SDK cases use explicit source fixtures. Add new SDK cases to the registration and this map together.

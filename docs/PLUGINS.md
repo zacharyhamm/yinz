@@ -119,10 +119,8 @@ the `yinz:multiple-select` pane-group overlay, the `yinz:new-agent` launcher, th
 `yinz:session-palette`, `yinz:layout-palette`,
 `yinz:plugin-palette` and `yinz:configuration-palette` providers and the headless
 `yinz:agent-policy`, `yinz:link`, `yinz:file-finder`, `yinz:project-store` and
-`yinz:web` plugins run in the bundled Rust runner. Their Scheme files, where
-they have any, only drive integration tests. `yinz:web` has none. See
-[plugin testing](PLUGIN_TESTING.md) for Rust Harness unit tests and the
-installed drivers.
+`yinz:web` plugins run in the bundled Rust runner. See [plugin testing](PLUGIN_TESTING.md)
+for Rust Harness unit tests and real sessions with installed plugins.
 
 Read [the SDK reference](PLUGIN_SDK.md) for values, host commands, asynchronous
 work, workers, data, and terminal UI. Read [the test API](PLUGIN_TESTING.md) for
@@ -329,9 +327,9 @@ its declared pane. JSON includes a `builtin` object with the same fields as the
 catalog. This check works offline. `--handshake` requires a manifest.
 To check a Steel builtin's source, pass its installed Scheme path with `--file`.
 SDK builtins have no Scheme source for `edit`, `write`, `format`, or unit tests.
-Use `plugins test TAG --kind integration` or `--kind all` to run the
-[installed Scheme driver](PLUGIN_TESTING.md#installed-builtin-coverage) against
-the Rust plugin. `web` has no driver: `plugins test web` says that it has no installed tests. Use `--file ./TAG.scm` for a managed Scheme namesake.
+Bare SDK tags report no installed tests. Run the
+[per-plugin Rust checks](PLUGIN_TESTING.md#installed-builtin-coverage) from a source checkout.
+Use `--file ./TAG.scm` for a managed Scheme namesake.
 
 ### Check a manifest
 

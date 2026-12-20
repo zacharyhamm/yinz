@@ -7,252 +7,139 @@ fn installed_builtins() -> tempfile::TempDir {
     data
 }
 
-fn run_builtin(data: &Path, tag: &str) {
-    let report = yinz_server::plugin_testing::run_named(
-        data,
-        Path::new("/unused"),
-        tag,
-        &PluginTestOptions {
-            kind: PluginTestKind::Integration,
-            ..Default::default()
-        },
-        None,
-        &AtomicBool::new(false),
-    )
-    .unwrap_or_else(|error| panic!("{tag}: {error:#}"));
-    assert!(
-        !report.tests.is_empty() && report.passed(),
-        "{tag}: {report:#?}"
-    );
-}
-
-/// A Scheme entrypoint left by an older installation must not replace the SDK plugin.
-fn run_builtin_with_stale_source(tag: &str) {
+#[path = "unit/builtin_sessions/mod.rs"]
+mod native;
+fn stale_install(tag: &str) -> tempfile::TempDir {
     let data = installed_builtins();
-    let entry = data.path().join(format!("plugins/builtins/{tag}.scm"));
-    assert!(!entry.try_exists().unwrap());
-    std::fs::write(&entry, "(invalid").unwrap();
+    let dir = data.path().join("plugins/builtins");
+    let files = [
+        dir.join(format!("{tag}.scm")),
+        dir.join(format!("{tag}.integration.test.scm")),
+        dir.join("unrelated"),
+    ];
+    for file in &files {
+        assert!(!file.try_exists().unwrap());
+        std::fs::write(file, "(invalid").unwrap();
+    }
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
-    assert_eq!(std::fs::read_to_string(entry).unwrap(), "(invalid");
-    run_builtin(data.path(), tag);
-}
-
-#[test]
-fn installed_builtin_quit_confirmation_stale() {
-    run_builtin_with_stale_source("quit-confirmation");
-}
-
-#[test]
-fn installed_builtin_session_palette_stale() {
-    run_builtin_with_stale_source("session-palette");
-}
-
-#[test]
-fn installed_builtin_layout_palette_stale() {
-    run_builtin_with_stale_source("layout-palette");
-}
-
-#[test]
-fn installed_builtin_configuration_stale() {
-    run_builtin_with_stale_source("configuration");
-}
-
-#[test]
-fn installed_builtin_agent_exit_stale() {
-    run_builtin_with_stale_source("agent-exit");
-}
-
-#[test]
-fn installed_builtin_agent_policy_stale() {
-    run_builtin_with_stale_source("agent-policy");
-}
-
-#[test]
-fn installed_builtin_link_stale() {
-    run_builtin_with_stale_source("link");
-}
-
-#[test]
-fn installed_builtin_multiple_select_stale() {
-    run_builtin_with_stale_source("multiple-select");
-}
-
-#[test]
-fn installed_builtin_plugin_palette_stale() {
-    run_builtin_with_stale_source("plugin-palette");
-}
-
-#[test]
-fn installed_builtin_file_finder_stale() {
-    run_builtin_with_stale_source("file-finder");
-}
-
-#[test]
-fn installed_builtin_new_agent_stale() {
-    run_builtin_with_stale_source("new-agent");
-}
-
-#[test]
-fn installed_builtin_project_store_stale() {
-    run_builtin_with_stale_source("project-store");
-}
-
-#[test]
-fn installed_builtin_strider_stale() {
-    run_builtin_with_stale_source("strider");
-}
-
-#[test]
-fn installed_builtin_configuration_palette_stale() {
-    run_builtin_with_stale_source("configuration-palette");
-}
-
-#[test]
-fn installed_builtin_status_bar_stale() {
-    run_builtin_with_stale_source("status-bar");
-}
-
-#[test]
-fn installed_builtin_compact_bar_stale() {
-    run_builtin_with_stale_source("compact-bar");
-}
-
-#[test]
-fn installed_builtin_tab_bar_stale() {
-    run_builtin_with_stale_source("tab-bar");
+    for file in files {
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "(invalid");
+    }
+    data
 }
 
 macro_rules! builtin_cases {
-    ($($case:ident => $tag:literal),+ $(,)?) => {
+    ($($run:ident => $tag:literal, $clean:ident $(, $stale:ident)?;)+) => {
         const CASE_TAGS: &[&str] = &[$($tag),+];
         $(
             #[test]
-            fn $case() {
-                let data = installed_builtins();
-                run_builtin(data.path(), $tag);
+            fn $clean() {
+                native::$run(installed_builtins().path());
             }
+            $(
+                #[test]
+                fn $stale() {
+                    native::$run(stale_install($tag).path());
+                }
+            )?
         )+
     };
 }
 
 builtin_cases! {
-    installed_builtin_compact_bar => "compact-bar",
-    installed_builtin_tab_bar => "tab-bar",
-    installed_builtin_status_bar => "status-bar",
-    installed_builtin_context_menu => "context-menu",
-    installed_builtin_link => "link",
-    installed_builtin_multiple_select => "multiple-select",
-    installed_builtin_file_finder => "file-finder",
-    installed_builtin_new_agent => "new-agent",
-    installed_builtin_project_store => "project-store",
-    installed_builtin_agent_policy => "agent-policy",
-    installed_builtin_agent_exit => "agent-exit",
-    installed_builtin_quit_confirmation => "quit-confirmation",
-    installed_builtin_session_palette => "session-palette",
-    installed_builtin_layout_palette => "layout-palette",
-    installed_builtin_plugin_palette => "plugin-palette",
-    installed_builtin_configuration_palette => "configuration-palette",
-    installed_builtin_configuration => "configuration",
-    installed_builtin_shared_test => "shared-test",
-    installed_builtin_strider => "strider",
+    compact_bar => "compact-bar", installed_builtin_compact_bar, installed_builtin_compact_bar_stale;
+    tab_bar => "tab-bar", installed_builtin_tab_bar, installed_builtin_tab_bar_stale;
+    status_bar => "status-bar", installed_builtin_status_bar, installed_builtin_status_bar_stale;
+    context_menu => "context-menu", installed_builtin_context_menu;
+    link => "link", installed_builtin_link, installed_builtin_link_stale;
+    multiple_select => "multiple-select", installed_builtin_multiple_select, installed_builtin_multiple_select_stale;
+    file_finder => "file-finder", installed_builtin_file_finder, installed_builtin_file_finder_stale;
+    new_agent => "new-agent", installed_builtin_new_agent, installed_builtin_new_agent_stale;
+    project_store => "project-store", installed_builtin_project_store, installed_builtin_project_store_stale;
+    agent_policy => "agent-policy", installed_builtin_agent_policy, installed_builtin_agent_policy_stale;
+    agent_exit => "agent-exit", installed_builtin_agent_exit, installed_builtin_agent_exit_stale;
+    quit_confirmation => "quit-confirmation", installed_builtin_quit_confirmation, installed_builtin_quit_confirmation_stale;
+    session_palette => "session-palette", installed_builtin_session_palette, installed_builtin_session_palette_stale;
+    layout_palette => "layout-palette", installed_builtin_layout_palette, installed_builtin_layout_palette_stale;
+    plugin_palette => "plugin-palette", installed_builtin_plugin_palette, installed_builtin_plugin_palette_stale;
+    configuration_palette => "configuration-palette", installed_builtin_configuration_palette, installed_builtin_configuration_palette_stale;
+    configuration => "configuration", installed_builtin_configuration, installed_builtin_configuration_stale;
+    shared_test => "shared-test", installed_builtin_shared_test;
+    strider => "strider", installed_builtin_strider, installed_builtin_strider_stale;
 }
 
 fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
-    for file in [
-        "compact-bar.scm",
-        "compact-bar.test.scm",
-        "bar/keys.scm",
-        "bar/style.scm",
-        "bar/compact-render.scm",
-        "bar/compact-tooltip.scm",
-    ] {
-        assert!(
-            !data
-                .join("plugins/builtins")
-                .join(file)
-                .try_exists()
-                .unwrap(),
-            "{file}"
-        );
+    let required: BTreeSet<_> = yinz_runtime::builtins::BUILTIN_PLUGIN_NAMES
+        .iter()
+        .copied()
+        .filter(|name| !matches!(*name, "web" | "agent-service"))
+        .collect();
+    let registered: BTreeSet<_> = cases.iter().copied().collect();
+    if registered.len() != cases.len() || registered != required {
+        return Err(format!("expected {required:?}, got {cases:?}"));
     }
-    let required = BTreeSet::from([
-        "compact-bar",
-        "tab-bar",
-        "status-bar",
-        "context-menu",
-        "link",
-        "multiple-select",
-        "file-finder",
-        "new-agent",
-        "project-store",
-        "agent-policy",
-        "agent-exit",
-        "quit-confirmation",
-        "session-palette",
-        "layout-palette",
-        "plugin-palette",
-        "configuration-palette",
-        "configuration",
-        "shared-test",
-        "strider",
-    ]);
-    let mut registered = BTreeSet::new();
-    for &tag in cases {
-        if !registered.insert(tag) || yinz_runtime::builtins::lookup(tag).is_none() {
-            return Err(format!("duplicate or unknown builtin case {tag}"));
-        }
-    }
-    let mut drivers = BTreeSet::new();
-    for entry in std::fs::read_dir(data.join("plugins/builtins")).unwrap() {
-        let entry = entry.unwrap();
-        if let Some(tag) = entry
-            .file_name()
-            .to_str()
-            .unwrap()
-            .strip_suffix(".integration.test.scm")
-        {
-            if !entry.file_type().unwrap().is_file() {
-                return Err(format!("invalid driver for {tag}"));
-            }
-            if tag != "external-agent" {
-                drivers.insert(tag.to_owned());
+    fn check(dir: &Path) -> Result<(), String> {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                check(&path)?
+            } else if path.extension().is_some_and(|ext| ext == "scm") {
+                return Err(format!("unexpected source {path:?}"));
             }
         }
+        Ok(())
     }
-    for (what, actual) in [
-        ("cases", registered),
-        ("drivers", drivers.iter().map(String::as_str).collect()),
-    ] {
-        if actual != required {
-            return Err(format!(
-                "unexpected or missing {what}: {:?}",
-                actual.symmetric_difference(&required).collect::<Vec<_>>()
-            ));
-        }
-    }
-    Ok(())
+    check(&data.join("plugins/builtins"))
 }
 
 #[test]
-fn builtin_inventory_matches_installed_drivers() {
+fn builtin_inventory_matches_registry() {
     validate_inventory(installed_builtins().path(), CASE_TAGS).unwrap();
 }
 
 #[test]
-fn builtin_inventory_rejects_missing_case_and_driver() {
+fn builtin_inventory_rejects_invalid_cases_and_sources() {
     let data = installed_builtins();
-    let (first, rest) = CASE_TAGS.split_first().unwrap();
-    assert!(validate_inventory(data.path(), rest)
-        .unwrap_err()
-        .contains(first));
-    std::fs::remove_file(
+    assert!(validate_inventory(data.path(), &CASE_TAGS[1..]).is_err());
+    for extra in [CASE_TAGS[0], "unknown"] {
+        let mut cases = CASE_TAGS.to_vec();
+        cases.push(extra);
+        assert!(validate_inventory(data.path(), &cases).is_err());
+    }
+    std::fs::write(
         data.path()
-            .join(format!("plugins/builtins/{first}.integration.test.scm")),
+            .join("plugins/builtins/web/stale.integration.test.scm"),
+        "",
     )
     .unwrap();
-    assert!(validate_inventory(data.path(), CASE_TAGS)
-        .unwrap_err()
-        .contains(first));
+    assert!(validate_inventory(data.path(), CASE_TAGS).is_err());
+}
+
+#[test]
+fn installed_native_failure_reaps_server() {
+    let data = installed_builtins();
+    let mut session = yinz_server::plugin_testing::BuiltinSession::new(data.path(), &[]).unwrap();
+    let diagnostics = session.diagnostics();
+    let error = session
+        .call(
+            "fixture",
+            serde_json::json!({"files":{},"commands":{"bad":"exit 1"}}),
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("RunCommands"));
+    session.shutdown().unwrap();
+    assert_server_gone(&diagnostics);
+
+    let mut session = yinz_server::plugin_testing::BuiltinSession::new(data.path(), &[]).unwrap();
+    session.call("start", serde_json::json!({})).unwrap();
+    let diagnostics = session.diagnostics();
+    for path in ["./guest.scm", "yinz:unknown", "git:repo"] {
+        assert!(session
+            .call("load", serde_json::json!({"path":path}))
+            .is_err());
+    }
+    drop(session);
+    assert_server_gone(&diagnostics);
 }
 
 #[test]
@@ -441,6 +328,8 @@ fn installed_controller_routes_input_enforces_permissions_and_isolates_storage()
 #[test]
 fn installed_async_plugin_api_returns_results_and_cancels_while_input_continues() {
     let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("sample.scm"), "(void)").unwrap();
+    std::fs::write(root.path().join("sample.integration.test.scm"),r#"(test "counts keys" (lambda () (test-session "start") (test-wait-for-text "yinz-test>"))) (test "excluded" (lambda () (assert #f)))"#).unwrap();
     std::fs::write(
         root.path().join("hanging.test.scm"),
         r#"(test "loop" (lambda () (let loop () (loop))))"#,
@@ -454,15 +343,16 @@ fn installed_async_plugin_api_returns_results_and_cancels_while_input_continues(
 (define (load configuration)
   (yinz-then (yinz-wait-for-permissions '("AuthorPlugins" "RunActionsAsUser")) (lambda (_)
     (yinz-command (hash "Subscribe" '("Key")))
-    (yinz-then (yinz-test-plugin "shared-test" (hash "kind" "integration" "filter" "counts keys")) (lambda (report)
+    (yinz-then (yinz-catch (yinz-test-plugin "shared-test" (hash "kind" "integration")) (lambda (failure) (yinz-log (string-append "API_BUILTIN " failure)))) (lambda (_)
+    (yinz-then (yinz-test-plugin "sample" (hash "kind" "integration" "filter" "counts keys")) (lambda (report)
       (yinz-log (string-append "API_REPORT " (yinz-json-string report)))
-      (yinz-then (yinz-test-plugin "shared-test" (hash "kind" "integration" "filter" "NoSuchSharedCase")) (lambda (miss)
+      (yinz-then (yinz-test-plugin "sample" (hash "kind" "integration" "filter" "NoSuchSharedCase")) (lambda (miss)
       (yinz-log (string-append "API_MISS " (yinz-json-string miss)))
       (set! pending (yinz-test-plugin "hanging.test.scm" (hash "kind" "unit")))
       (set! status "test running; press c to cancel") (yinz-request-render)
       (yinz-then (yinz-catch (yinz-then pending (lambda (_) (set! status "unexpected completion")))
           (lambda (failure) (set! status (string-append "cancelled: " failure))))
-        (lambda (_) (yinz-request-render))))))))))
+        (lambda (_) (yinz-request-render))))))))))))
 (define (update event)
   (if (and (hash? event) (hash-contains? event "Key"))
       (begin (when pending (yinz-cancel! pending)) #t) #f))
@@ -477,12 +367,13 @@ fn installed_async_plugin_api_returns_results_and_cancels_while_input_continues(
 (test "async API agrees and stays responsive" (hash "grants" '("AuthorPlugins" "RunActionsAsUser")) (lambda ()
   (test-session "start") (test-session "load" (hash "path" "./caller.scm"))
   (test-wait-for-text "test running; press c")
+  (assert (string-contains? (test-session "logs") "yinz:shared-test has no installed tests"))
   (define line (trim (car (split-many (car (reverse (split-many (test-session "logs") "API_REPORT "))) "\n"))))
   (define report (yinz-json-parse line))
   (assert-equal (length (hash-ref report "tests")) 1)
   (define result (car (hash-ref report "tests")))
   (assert-equal (hash-ref result "kind") "integration") (assert-equal (hash-ref result "status") "passed")
-  (assert-equal (hash-ref result "name") "shared-test counts keys in the installed SDK pane")
+  (assert-equal (hash-ref result "name") "counts keys")
   (define miss (yinz-json-parse (trim (car (split-many (car (reverse (split-many (test-session "logs") "API_MISS "))) "\n")))))
   (assert-equal (length (hash-ref miss "tests")) 1)
   (define failed (car (hash-ref miss "tests")))
@@ -572,16 +463,16 @@ fn installed_integration_server_crash_is_a_failure_and_is_reaped() {
 }
 
 #[test]
-fn installed_cli_runs_builtin_tests_without_a_configured_plugin_directory() {
-    assert_installed_cli_runs_builtin_tests(false);
+fn installed_cli_reports_no_builtin_tests_without_a_configured_plugin_directory() {
+    assert_installed_cli_reports_no_builtin_tests(false);
 }
 
 #[test]
-fn installed_cli_prefers_builtin_tests_over_a_manifest_alias() {
-    assert_installed_cli_runs_builtin_tests(true);
+fn installed_cli_rejects_builtin_despite_a_manifest_alias() {
+    assert_installed_cli_reports_no_builtin_tests(true);
 }
 
-fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
+fn assert_installed_cli_reports_no_builtin_tests(with_manifest_alias: bool) {
     let root = tempfile::tempdir().unwrap();
     yinz_steel_builtins::install(
         &yinz_steel_builtins::asset_dir(),
@@ -626,16 +517,17 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
         .env("TMPDIR", root.path())
         .output()
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+    assert!(!result.status.success());
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stderr),
+        String::from_utf8_lossy(&result.stdout)
     );
-    let report: yinz_types::authoring::PluginTestReport =
-        serde_json::from_slice(&result.stdout).unwrap();
-    assert!(report.passed(), "{report:#?}");
-    let names: Vec<_> = report.tests.iter().map(|test| test.name.as_str()).collect();
-    assert_eq!(names, ["shared-test counts keys in the installed SDK pane"]);
+    assert!(
+        output.contains("yinz:shared-test has no installed tests")
+            && output.contains("docs/PLUGIN_TESTING.md"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -1427,9 +1319,7 @@ fn installed_external_agent_provider() {
     let data = installed_builtins();
     let report = yinz_server::plugin_testing::run(
         data.path(),
-        &data
-            .path()
-            .join("plugins/builtins/external-agent.integration.test.scm"),
+        &yinz_steel_builtins::fixture_dir().join("external-agent.integration.test.scm"),
         &PluginTestOptions {
             kind: PluginTestKind::Integration,
             ..Default::default()

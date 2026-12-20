@@ -2784,7 +2784,7 @@ fn configured_fixture_url(name: &str, grants: Vec<yinz_types::data::PermissionTy
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
-        .join("yinz-steel-builtins/assets/plugins/testing-fixtures")
+        .join("yinz-steel-builtins/fixtures/testing-fixtures")
         .join(name);
     granted_url(&source, grants)
 }

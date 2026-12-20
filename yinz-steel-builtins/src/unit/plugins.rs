@@ -133,9 +133,11 @@ fn plugin_with_command_observer(
     })
     .unwrap();
     runtime.eval(prelude).unwrap();
-    let mut root =
-        yinz_steel::modules::SourceRoot::file(&crate::asset_dir().join(format!("{tag}.scm")), None)
-            .unwrap();
+    let mut root = yinz_steel::modules::SourceRoot::file(
+        &crate::fixture_dir().join(format!("{tag}.scm")),
+        None,
+    )
+    .unwrap();
     runtime.eval_with_source_root(source, &mut root).unwrap();
     runtime.load(configuration).unwrap();
     (runtime, host)

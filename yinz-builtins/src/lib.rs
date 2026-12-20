@@ -172,11 +172,6 @@ pub const BUILTINS: &[Builtin] = &[
     },
 ];
 
-/// SDK builtins that ship no installed driver. The disposable plugin-test session has no web
-/// listener, so `web` has no publication target there and its load fails; the whole-app web
-/// suite covers it.
-pub const WITHOUT_INSTALLED_TESTS: &[&str] = &["web"];
-
 pub const BUILTIN_PLUGIN_NAMES: &[&str] = &builtin_names();
 
 const fn builtin_names() -> [&'static str; BUILTINS.len()] {

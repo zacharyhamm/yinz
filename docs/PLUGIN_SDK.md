@@ -1775,7 +1775,7 @@ peer without a run has no destination.
     (lambda (_) (install configuration) #f)))
 ```
 
-The [tested wrapper](../yinz-steel-builtins/assets/plugins/testing-fixtures/web-annotations.scm)
+The [tested wrapper](../yinz-steel-builtins/fixtures/testing-fixtures/web-annotations.scm)
 also composes a second list wrapper that keeps nested copies of the source row.
 
 #### Routes

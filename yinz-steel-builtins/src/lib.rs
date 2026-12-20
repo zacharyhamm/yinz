@@ -61,6 +61,11 @@ pub fn asset_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/plugins")
 }
 
+/// Source-only suites and their relative dependencies.
+pub fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
+}
+
 /// Read a source-package fixture, never used for runtime builtin lookup.
 pub fn fixture_source(tag: &str) -> Option<String> {
     std::fs::read_to_string(asset_dir().join(format!("{tag}.scm"))).ok()
