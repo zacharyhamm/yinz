@@ -9101,16 +9101,21 @@ fn external_web(mode: &str, permissions: &str) -> (TestBridge, PluginId, u64) {
     let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), mode, permissions);
     let client = ClientId::new(1);
     test.connect(&[client]);
-    test.bridge.web = crate::web_host::WebHost::new(Some(Default::default()));
-    let plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
-        location: RunPluginLocation::File(path),
-        ..Default::default()
-    });
-    let web = test.bridge.web.clone();
-    let (id, _) = test
-        .bridge
-        .start_background_plugin_then(plugin, client, true, |id| web.set_target(Some(id)))
-        .unwrap();
+    let site = yinz_types::web::SiteHandle::default();
+    test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
+    let mut requests = crate::web_requests::WebRequests::new(
+        Some(yinz_bus::web::WebPluginParams {
+            plugin: RunPluginOrAlias::RunPlugin(RunPlugin {
+                location: RunPluginLocation::File(path),
+                ..Default::default()
+            }),
+            site,
+            application: Default::default(),
+        }),
+        &test.bridge.web,
+    );
+    requests.activate(&mut test.bridge, client);
+    let id = test.bridge.web.target().unwrap();
     finish_manifest(&mut test, id);
     let generation = test.bridge.web.selected(id).unwrap();
     (test, id, generation)
@@ -9809,9 +9814,7 @@ fn web_startup_listener_pins_alias_and_keeps_independent_background_ownership() 
     let mut test = TestBridge::new();
     let client = ClientId::new(1);
     test.connect(&[client]);
-    let run = custom_web_plugin(&test, CUSTOM_WEB_APP)
-        .get_run_plugin()
-        .unwrap();
+    let run = web_publisher(&test).get_run_plugin().unwrap();
     test.bridge
         .plugin_aliases
         .lock()
@@ -9838,13 +9841,13 @@ fn web_startup_listener_pins_alias_and_keeps_independent_background_ownership() 
     test.bridge.plugin_aliases.lock().unwrap().aliases.insert(
         "web".into(),
         RunPlugin {
-            location: RunPluginLocation::File("/missing-reconfigured-web.scm".into()),
+            location: RunPluginLocation::File("/missing-reconfigured-web/plugin.kdl".into()),
             ..Default::default()
         },
     );
     requests.activate(&mut test.bridge, client);
     let id = test.bridge.web.target().unwrap();
-    test.finish_reload(id);
+    finish_manifest(&mut test, id);
     assert!(site.current().unwrap().lookup("/").is_some());
     assert!(test.bridge.web.status().unwrap().ready());
     test.bridge

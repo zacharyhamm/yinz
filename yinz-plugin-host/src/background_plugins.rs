@@ -269,11 +269,20 @@ impl PluginBridge {
         }
     }
 
-    pub(super) fn reserve_configured_web(&mut self, id: PluginId, run: &RunPlugin) {
+    pub(super) fn reserve_configured_web(
+        &mut self,
+        id: PluginId,
+        run: &RunPlugin,
+        selected: Option<&PluginConfig>,
+    ) {
         if let Some(target) = self.web.configured()
-            && self.matches_location(id, run, &target)
             && run.configuration.without_caller_context()
                 == target.configuration.without_caller_context()
+            // A fresh load has no cached metadata until preparation.
+            && match selected.and_then(PluginConfig::local_manifest_key) {
+                Some(key) => self.select_plugin(&target).ok().and_then(|config| config.local_manifest_key()) == Some(key),
+                None => self.matches_location(id, run, &target),
+            }
         {
             self.web.reserve(id);
             if self.web.is_target(id) {
@@ -331,7 +340,7 @@ impl PluginBridge {
                 }
         });
         let (id, owner) = if let Some((id, _)) = existing {
-            self.reserve_configured_web(id, &run);
+            self.reserve_configured_web(id, &run, None);
             before_load(id);
             (id, self.get_first_client_id().unwrap_or(client))
         } else {

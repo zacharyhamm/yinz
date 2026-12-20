@@ -1076,4 +1076,4 @@ the web plugin in a new session. The [example](../example-plugins/rust-plugin-ex
 publishes relative assets and pages during load and answers authenticated
 requests by ID. It handles HEAD explicitly, parses JSON and keeps internal
 errors out of responses. The native listener owns authentication. See
-[the current recovery limitation](PLUGIN_TESTING.md#outstanding-migration-work).
+[configured web recovery tests](PLUGIN_TESTING.md#configured-web-recovery).

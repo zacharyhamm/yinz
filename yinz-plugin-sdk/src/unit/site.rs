@@ -107,6 +107,12 @@ impl Plugin for Site {
         h.command(C::Subscribe([EventType::CustomMessage].into()))
             .unwrap();
         match self.mode.as_str() {
+            "unpublished" => {},
+            "unpublishable" => publish(
+                h,
+                "/api/private",
+                "private startup fixture /secret/path token",
+            ),
             "publisher" => {
                 publish(h, "/", "home");
                 publish(h, "/login", "login");

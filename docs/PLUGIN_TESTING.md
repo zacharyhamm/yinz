@@ -957,15 +957,16 @@ Keep Scheme inputs used for compiler and static declaration checks, modal
 grants and cache behavior, interpreter hooks, test-session adapters and web
 wrapper parity. Shared web assets still serve the builtin scenarios.
 
-### Outstanding migration work
+### Configured web recovery
 
-The configured web listener can fail to reserve a newly allocated manifest
-ID before initialization. Replacing the startup tests' custom_app with a
-manifest at the same URL, failing its first load and repairing it leaves
-HttpAssets refused as reserved for the configured web plugin. The alias
-activation test also sees no target before preparation. Keep the startup
-recovery, peer and alias controls until the host can reserve that generation.
-The restored-background cases already exercise manifest publication.
+The host tests activate a manifest through the configured listener and check
+that a pinned alias keeps independent ownership. The startup tests change
+the staged manifest command to reject publication on a reserved route or
+leave the site unpublished. They restore the file at the same URL and check
+public recovery, pages and static assets. The reload case checks the original
+bearer and push subscription after recovery.
+
+### Outstanding migration work
 
 The file finder now uses Rust peers for consecutive picks, cancellation,
 background handoff, reader selection and URL queries. Shared palette and
@@ -989,8 +990,7 @@ real-session and xtask checks passed, as did the configuration inventory,
 Steel fixture controls and formatting check. Run individual cases with
 
     cargo x test -p rust-plugin-examples
-    cargo x test -p yinz-plugin-host -E 'test(/manifest_runner::|plugin_tests::|web_transport_|external_fixture_/)'
-    cargo x integration-test -j 16 -E 'test(/external_fixture_|web_sections_|web_agents_|web_sdk_|web_custom_/)'
+    cargo x test -p yinz-plugin-host -E 'test(/manifest_runner::|plugin_tests::|web_transport_|web_startup_|external_fixture_/)'
+    cargo x integration-test -j 16 -E 'test(/external_fixture_|web_sections_|web_agents_|web_sdk_|web_custom_|web_startup_/)'
 
-The ignored browser and remote SSH suites are separate. These results do
-not cover the manifest recovery limitation above.
+The ignored browser and remote SSH suites are separate.

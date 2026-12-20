@@ -326,7 +326,10 @@ mod native {
                 return Ok(run(super::observers::Permission::default())?)
             },
             Some("agent-harness") => return Ok(run(super::external::Agent::default())?),
-            Some(mode @ ("site" | "sections" | "annotations" | "publisher" | "custom")) => {
+            Some(
+                mode @ ("site" | "sections" | "annotations" | "publisher" | "custom"
+                | "unpublished" | "unpublishable"),
+            ) => {
                 return Ok(run(super::site::Site {
                     mode: mode.into(),
                     pending: Default::default(),

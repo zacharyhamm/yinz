@@ -2773,57 +2773,26 @@ fn web_builtin_browser_phone_flows_plugin_sections() {
     run_browser_checks(tooling, addr, BrowserSuite::Sections, session, records);
 }
 
-fn granted_url(source: &Path, grants: Vec<yinz_types::data::PermissionType>) -> String {
-    let url = format!("file:{}", source.display());
-    let cache_path = yinz_integration_tests::test_env::paths()
-        .permissions_cache()
-        .to_path_buf();
-    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
-    cache.cache(
-        yinz_runtime::plugin_location::parse_plugin_location(&url, None)
-            .unwrap()
-            .to_string(),
-        grants,
-    );
-    cache.write_to_file().unwrap();
-    url
+fn break_site(entry: &Path, mode: &str) -> String {
+    let healthy = std::fs::read_to_string(entry).unwrap();
+    std::fs::write(entry, healthy.replace(r#""site""#, &format!("{mode:?}"))).unwrap();
+    healthy
 }
-
-/// The public standard app as a custom plugin, whose source a test can break and repair. The
-/// builtin app has no source: [`web_startup_builtin_recovers_with_its_static_tree`] covers it.
-fn custom_app(dir: &Path) -> (PathBuf, String) {
-    let entry = dir.join("custom-web.scm");
-    std::fs::write(
-        &entry,
-        r#"(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("RunCommands"))
-    (lambda (_) (yinz-web-agent-app configuration) #f)))"#,
-    )
-    .unwrap();
-    let url = granted_url(&entry, vec![yinz_types::data::PermissionType::RunCommands]);
-    (entry, url)
-}
-
-/// Native reserves /api/, so this app's only publication is refused.
-const UNPUBLISHABLE_APP: &str = r#"(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("RunCommands")) (lambda (_)
-    (yinz-command (hash "HttpPublish" (hash "path" "/api/private"
-      "content_type" "text/plain; charset=utf-8"
-      "body" "private startup fixture /secret/path token"))))))"#;
 
 fn startup_recovery(method: &str, path: &str, unpublished: bool) {
     use yinz_types::web::{ApplicationFailure, ApplicationPhase as Phase, ApplicationStatus};
     yinz_integration_tests::test_env::init();
     let dir = private_data();
     set(dir.path());
-    let (entry, url) = custom_app(dir.path());
-    let healthy = std::fs::read(&entry).unwrap();
-    if unpublished {
-        std::fs::write(&entry, "(define (load config) #f)").unwrap();
-    } else {
-        std::fs::write(&entry, UNPUBLISHABLE_APP).unwrap();
-    }
+    let (entry, url) = stage_site(dir.path(), "site");
+    let healthy = break_site(
+        &entry,
+        if unpublished {
+            "unpublished"
+        } else {
+            "unpublishable"
+        },
+    );
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
@@ -3027,12 +2996,8 @@ fn web_startup_exhaustion_stays_terminal_under_public_polling() {
     use yinz_types::web::ApplicationPhase as Phase;
     let dir = private_data();
     set(dir.path());
-    let (entry, url) = custom_app(dir.path());
-    std::fs::write(
-        &entry,
-        "(define (load config) (error \"permanent private fixture\"))",
-    )
-    .unwrap();
+    let (entry, url) = stage_site(dir.path(), "site");
+    break_site(&entry, "unpublishable");
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
@@ -3090,8 +3055,7 @@ fn web_startup_recovery_preserves_existing_bearer_and_push_subscription() {
     };
     let dir = private_data();
     set(dir.path());
-    let (entry, url) = custom_app(dir.path());
-    let healthy = std::fs::read(&entry).unwrap();
+    let (entry, url) = stage_site(dir.path(), "site");
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
@@ -3114,7 +3078,7 @@ fn web_startup_recovery_preserves_existing_bearer_and_push_subscription() {
         200
     );
     let before = std::fs::read(dir.path().join("web/push.json")).unwrap();
-    std::fs::write(&entry, UNPUBLISHABLE_APP).unwrap();
+    let healthy = break_site(&entry, "unpublishable");
     // Explicit reload induces the failure, after creating the sign-in. It does not repair it.
     yinz_client::store_client::plugin_request(
         &yinz_client::session_target::SessionTarget::local(

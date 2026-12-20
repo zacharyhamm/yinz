@@ -671,7 +671,7 @@ impl PluginBridge {
                 self.cancel_token(plugin_id);
 
                 let yinz_cwd = cwd.unwrap_or_else(|| self.yinz_cwd.clone());
-                self.reserve_configured_web(plugin_id, &run);
+                self.reserve_configured_web(plugin_id, &run, Some(&plugin_config));
                 let load_id = self.begin_plugin_load(plugin_id);
                 // Recorded before the load is prepared, which is where the ledger learns the
                 // declaration and answers it.
