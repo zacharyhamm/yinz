@@ -917,7 +917,7 @@ pub struct PromptObservation {
 
 impl PromptObservation {
     pub fn new(kind: &str, conversation_id: &str, prompt: &str) -> Self {
-        let provider = super::provider::provider(kind);
+        let provider = super::provider::registered_provider(kind);
         let input = provider
             .as_ref()
             .and_then(|provider| provider.input.as_ref());
@@ -1342,7 +1342,8 @@ pub fn is_conversation_reset(kind: &str, prompt: &str) -> bool {
 /// Whether the provider declares the input and hook correlation needed for safe prompting.
 pub fn supports_prompt(kind: &str) -> bool {
     builtin_prompt_supported(kind)
-        || super::provider::provider(kind).is_some_and(|provider| provider.input.is_some())
+        || super::provider::registered_provider(kind)
+            .is_some_and(|provider| provider.input.is_some())
 }
 
 fn builtin_prompt_supported(kind: &str) -> bool {
@@ -1351,6 +1352,15 @@ fn builtin_prompt_supported(kind: &str) -> bool {
 
 /// Commands do not produce the lifecycle acknowledgement required by prompt submission.
 pub fn is_command_prompt(kind: &str, prompt: &str) -> bool {
+    let provider = super::provider::registered_provider(kind);
+    is_command_with_input(
+        kind,
+        provider.as_ref().and_then(|p| p.input.as_ref()),
+        prompt,
+    )
+}
+
+pub fn is_command_with_input(kind: &str, input: Option<&AgentInput>, prompt: &str) -> bool {
     if is_conversation_reset(kind, prompt) {
         return false;
     }
@@ -1364,9 +1374,7 @@ pub fn is_command_prompt(kind: &str, prompt: &str) -> bool {
     } else {
         text.trim_start()
     };
-    if let Some(provider) = super::provider::provider(kind)
-        && let Some(input) = &provider.input
-    {
+    if let Some(input) = input {
         return input.is_command_prompt(text);
     }
     text.starts_with('/') || (matches!(kind, "claude" | "pi") && text.starts_with('!'))

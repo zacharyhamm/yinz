@@ -19,6 +19,39 @@ fn plugin_ownership_reload_detection_and_unload_preserve_snapshots() {
     descriptor.aliases = vec!["provider-test-alias".into()];
     register(owner, descriptor.clone()).unwrap();
     let old = provider("provider-test-alias").unwrap();
+    assert!(Arc::ptr_eq(
+        &old,
+        &registered_provider(&descriptor.kind).unwrap()
+    ));
+    with_snapshot(&[], || {
+        with_current_snapshot(|| {
+            assert!(registered_provider(&descriptor.kind).is_none());
+            assert!(provider(&descriptor.kind).is_none());
+        })
+    });
+    let mut model = descriptor.clone();
+    model.executable = "/opt/provider-test-bin".into();
+    with_snapshot(&[model], || {
+        with_current_snapshot(|| {
+            assert_eq!(
+                registered_provider(&descriptor.kind).unwrap().executable,
+                "/opt/provider-test-bin"
+            );
+            for name in [
+                "provider-test-alias",
+                "provider-test-bin",
+                "PROVIDER-TEST-OWNED",
+                "/opt/provider-test-owned",
+                "provider-test-owned.js",
+            ] {
+                assert!(registered_provider(name).is_none());
+                assert_eq!(
+                    super::super::kind_of(name).as_deref(),
+                    Some(descriptor.kind.as_str())
+                );
+            }
+        })
+    });
     assert_eq!(
         super::super::kind_of("/opt/bin/provider-test-alias.js").as_deref(),
         Some("provider-test-owned")

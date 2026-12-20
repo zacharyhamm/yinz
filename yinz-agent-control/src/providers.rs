@@ -10,9 +10,7 @@ pub struct Composer {
     pub before_cursor: String,
 }
 use yinz_types::agent::{
-    control::{
-        claude_prompt_text, is_command_prompt, needs_paste_lead_in, pi_prompt_text, PASTE_LEAD_IN,
-    },
+    control::{claude_prompt_text, needs_paste_lead_in, pi_prompt_text, PASTE_LEAD_IN},
     provider::AgentInput,
 };
 
@@ -101,13 +99,7 @@ impl Provider {
     }
 }
 
-pub fn is_command(kind: &str, input: Option<&AgentInput>, prompt: &str) -> bool {
-    input.map_or_else(
-        || is_command_prompt(kind, prompt),
-        |input| input.is_command_prompt(prompt),
-    )
-}
-
+pub use yinz_types::agent::control::is_command_with_input as is_command;
 pub fn encode_prompt(kind: &str, input: Option<&AgentInput>, prompt: String) -> (Vec<u8>, Vec<u8>) {
     if let Some(input) = input {
         (

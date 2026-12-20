@@ -415,16 +415,23 @@ pub(super) fn transfer_into(
     destination: &mut Screen,
 ) -> yinz_types::agent::tracking::AgentTrackingHandoff {
     let handoff = source.capture_agent_tracking(PANE).unwrap();
+    adopt_handoff(destination, &handoff);
+    handoff
+}
+
+fn adopt_handoff(
+    destination: &mut Screen,
+    handoff: &yinz_types::agent::tracking::AgentTrackingHandoff,
+) {
     // Exercise the wire representation, including the deliberate absence of process clocks.
-    let json = serde_json::to_string(&handoff).unwrap();
+    let json = serde_json::to_string(handoff).unwrap();
     assert!(!json.contains("last_report"));
     let decoded = serde_json::from_str(&json).unwrap();
-    assert_eq!(handoff, decoded);
+    assert_eq!(handoff, &decoded);
     destination
         .agents
         .stage_transfer_identity(PANE, (Some(handoff.agent.clone()), Some(decoded)));
     assert!(destination.restore_staged_transfer_state(PANE));
-    handoff
 }
 
 #[test]
@@ -2225,4 +2232,68 @@ fn live_update_resolves_a_submission_still_pending_at_capture() {
         result.try_recv().unwrap().outcome,
         AgentOutcome::TargetChanged
     );
+}
+
+#[test]
+fn recorded_kind_controls_warp_tracking_without_losing_terminal_state() {
+    use yinz_types::agent::provider::with_snapshot;
+    with_snapshot(&probe_registry("exact"), || {
+        let (mut source, _messages, _writes) = setup(PROBE_COMMAND);
+        report_kind(&mut source, PROBE, hook("SessionStart"));
+        check_probe(&source, "exact");
+        let handoff = source.capture_agent_tracking(PANE).unwrap();
+        assert!(handoff.lifecycle.is_some());
+        let state = source
+            .tab_containing_pane(PANE)
+            .unwrap()
+            .get_pane_with_id(PANE)
+            .unwrap()
+            .terminal()
+            .unwrap()
+            .terminal_state()
+            .unwrap();
+        for mode in ["missing", "alias", "basename", "status", "exact"] {
+            let (mut destination, messages, writes) = setup(PROBE_COMMAND);
+            destination
+                .tab_containing_pane_mut(PANE)
+                .unwrap()
+                .handle_pty_bytes(TerminalId::new(7), b"\x1b[?2004l".to_vec())
+                .unwrap();
+            destination.agents.stage_terminal_state(PANE, state.clone());
+            with_snapshot(&probe_registry(mode), || {
+                adopt_handoff(&mut destination, &handoff);
+                let status = destination.agent_status_for_test();
+                assert_eq!(status.agent, handoff.agent);
+                assert!(status.readiness.unwrap().bracketed_paste);
+                assert_eq!(status.status_available, matches!(mode, "exact" | "status"));
+                assert_eq!(status.ready, mode == "exact");
+            });
+            let accepted = matches!(mode, "exact" | "status");
+            assert_eq!(
+                reported_lifecycle(&destination, PROBE, "conversation"),
+                accepted
+            );
+            assert_eq!(destination.agent_status_for_test().ready, accepted);
+            destination.agent_control_with_clear(prompt(false), CLIENT, &writes);
+            if accepted {
+                finish_probe(&mut destination, &writes, "review");
+                report_kind(
+                    &mut destination,
+                    PROBE,
+                    submit_hook("Probe: review", "next"),
+                );
+                assert_eq!(
+                    replies(&messages, CLIENT)[0].outcome,
+                    AgentOutcome::Submitted
+                );
+            } else {
+                destination.refresh_agent_controls_at(Instant::now() + Duration::from_secs(2));
+                assert_eq!(
+                    replies(&messages, CLIENT)[0].outcome,
+                    AgentOutcome::StatusUnavailable
+                );
+                assert!(finish_paste(&writes).is_empty());
+            }
+        }
+    });
 }

@@ -144,6 +144,34 @@ impl super::AgentController {
         now: Instant,
     ) -> Option<Completion> {
         use AgentRequest::*;
+        let prompt = matches!(
+            request,
+            Prompt { .. }
+                | WebGuarded {
+                    action: WebAgentAction::Prompt { .. },
+                    ..
+                }
+                | WebPeerGuarded {
+                    action: WebAgentAction::Prompt { .. },
+                    ..
+                }
+        );
+        let handle = || self.handle_request(host, request, client, now);
+        if prompt {
+            yinz_types::agent::provider::with_current_snapshot(handle)
+        } else {
+            handle()
+        }
+    }
+
+    fn handle_request(
+        &mut self,
+        host: &mut impl AgentHost,
+        request: AgentRequest,
+        client: Reply,
+        now: Instant,
+    ) -> Option<Completion> {
+        use AgentRequest::*;
         // Check the complete identity in this instruction turn, before lowering to the
         // existing control state machine (which keeps its asynchronous identity fences).
         let mut web_command = false;
@@ -760,10 +788,12 @@ impl super::AgentController {
                 submission_id,
                 ..
             } => {
+                let provider = yinz_types::agent::provider::registered_provider(&status.agent.kind);
                 self.submit_prompt(
                     host,
                     pane,
                     status,
+                    provider.as_ref().and_then(|p| p.input.as_ref()),
                     PromptRequest {
                         client,
                         now,

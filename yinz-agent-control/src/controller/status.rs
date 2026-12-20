@@ -117,8 +117,7 @@ impl super::AgentController {
     ) -> Option<AgentReadiness> {
         let input = host.pane_input(pane_id)?;
         let lifecycle = self.agent_lifecycle.get(&pane_id);
-        let kind = yinz_types::agent::kind_of(&agent.kind);
-        let process_matches = kind.is_some() && input.command_kind == kind;
+        let process_matches = input.matches_agent(&agent.kind);
         Some(AgentReadiness {
             kind_supported: supports_prompt(&agent.kind),
             reported: agent.source == AgentSource::Reported,

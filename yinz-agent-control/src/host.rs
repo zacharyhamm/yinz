@@ -19,6 +19,14 @@ pub struct PaneInput {
     pub bracketed_paste: bool,
 }
 
+impl PaneInput {
+    pub(crate) fn matches_agent(&self, kind: &str) -> bool {
+        self.command_kind.as_deref() == Some(kind)
+            && (yinz_types::agent::KINDS.contains(&kind)
+                || yinz_types::agent::provider::registered_provider(kind).is_some())
+    }
+}
+
 pub struct PreparedRestart {
     pub command: RunCommand,
     pub previous: Option<AgentInfo>,
@@ -103,11 +111,8 @@ pub trait AgentHost {
     fn send_event(&self, client: yinz_types::internal_ids::ClientId, event: String) -> bool;
     fn subscription_error(&self, client: yinz_types::internal_ids::ClientId, message: String);
     fn agent_process_matches(&self, pane: PaneId, kind: &str) -> bool {
-        let kind = yinz_types::agent::kind_of(kind);
-        kind.is_some()
-            && self
-                .pane_input(pane)
-                .is_some_and(|input| input.command_kind == kind)
+        self.pane_input(pane)
+            .is_some_and(|input| input.matches_agent(kind))
     }
     fn agent_input_enabled(&self, pane: PaneId) -> bool {
         self.pane_input(pane).is_some_and(|input| {

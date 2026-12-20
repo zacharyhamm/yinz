@@ -23195,3 +23195,186 @@ fn a_prompt_behind_a_pending_reset_is_refused_at_once() {
         Some(NotReadyReason::PendingSubmission)
     );
 }
+
+const PROBE: &str = "screen-probe";
+const PROBE_COMMAND: &str = "screen-runner";
+
+fn probe_registry(mode: &str) -> Vec<yinz_types::agent::provider::AgentProvider> {
+    use yinz_types::agent::provider::{AgentInput, AgentProvider};
+    let mut provider = AgentProvider {
+        kind: PROBE.into(),
+        executable: "/opt/screen-executable".into(),
+        aliases: vec![PROBE_COMMAND.into()],
+        input: Some(AgentInput {
+            paste_prefix: "Probe: ".into(),
+            newline: "\r".into(),
+            clear_key: "Ctrl u".into(),
+            submit_key: "Ctrl j".into(),
+            submit_delay_ms: 375,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    match mode {
+        "missing" => return vec![],
+        "alias" | "basename" => {
+            provider.kind = "screen-foreign".into();
+            if mode == "alias" {
+                provider.aliases.push(PROBE.into());
+            } else {
+                provider.executable = format!("/opt/{PROBE}");
+            }
+        },
+        "status" => provider.input = None,
+        "exact" => {},
+        _ => unreachable!(),
+    }
+    provider.validate().unwrap();
+    vec![provider]
+}
+
+fn check_probe(screen: &Screen, mode: &str) {
+    let status = screen.agent_status_for_test();
+    assert_eq!(status.agent.kind, PROBE);
+    assert_eq!(status.agent.state, AgentState::Idle);
+    assert_eq!(status.agent.session_id.as_deref(), Some("conversation"));
+    assert!(status.status_available);
+    let readiness = status.readiness.unwrap();
+    assert!(readiness.lifecycle_matches && readiness.bracketed_paste);
+    let (command, failures) = match mode {
+        "missing" => (None, vec!["unsupported_kind", "command_mismatch"]),
+        "alias" | "basename" => (
+            Some("screen-foreign"),
+            vec!["unsupported_kind", "command_mismatch"],
+        ),
+        "status" => (Some(PROBE), vec!["unsupported_kind"]),
+        "exact" => (Some(PROBE), vec![]),
+        _ => unreachable!(),
+    };
+    assert_eq!(readiness.command_kind.as_deref(), command);
+    assert_eq!(readiness.failures(), failures);
+    assert_eq!(status.ready, mode == "exact");
+}
+
+fn finish_probe(
+    screen: &mut Screen,
+    writes: &Receiver<(PtyWriteInstruction, ErrorContext)>,
+    text: &str,
+) {
+    let now = Instant::now();
+    assert_eq!(
+        finish_paste(writes),
+        format!("Probe: \x1b[200~{text}\x1b[201~").as_bytes()
+    );
+    for offset in [0, 374, 375, 500] {
+        screen.refresh_agent_controls_at(now + Duration::from_millis(offset));
+        assert_eq!(
+            finish_paste(writes),
+            if offset == 375 { vec![10] } else { vec![] }
+        );
+    }
+}
+
+#[test]
+fn recorded_kind_controls_direct_and_parked_prompts() {
+    use yinz_types::agent::provider::with_snapshot;
+    for mode in ["missing", "alias", "basename", "status", "exact"] {
+        let providers = probe_registry(mode);
+        with_snapshot(&providers, || {
+            let (mut screen, messages, writes) = setup(PROBE_COMMAND);
+            report_kind(&mut screen, PROBE, hook("SessionStart"));
+            check_probe(&screen, mode);
+            screen.agent_control_with_clear(
+                text_prompt("direct", "review\ncode", false),
+                CLIENT,
+                &writes,
+            );
+            if mode == "exact" {
+                finish_probe(&mut screen, &writes, "review\rcode");
+                report_kind(
+                    &mut screen,
+                    PROBE,
+                    submit_hook("Probe: review\rcode", "direct"),
+                );
+                assert_eq!(
+                    replies(&messages, CLIENT)[0].outcome,
+                    AgentOutcome::Submitted
+                );
+            } else {
+                screen.refresh_agent_controls_at(Instant::now() + Duration::from_secs(2));
+                assert_eq!(
+                    replies(&messages, CLIENT)[0].outcome,
+                    AgentOutcome::StatusUnavailable
+                );
+                assert!(finish_paste(&writes).is_empty());
+                if mode == "status" {
+                    screen.agent_control(send_keys(vec![BareKey::Char('x')]), CLIENT);
+                    assert_eq!(finish_paste(&writes), b"x");
+                }
+            }
+        });
+        let (mut screen, messages, writes) = with_snapshot(&probe_registry("exact"), || {
+            let (mut screen, messages, writes) = setup(PROBE_COMMAND);
+            report_kind(&mut screen, PROBE, hook("SessionStart"));
+            check_probe(&screen, "exact");
+            screen.agent_control_with_clear(text_prompt("first", "first", false), CLIENT, &writes);
+
+            screen.agent_control(
+                text_prompt("second", "second\nline", false),
+                ClientId::new(2),
+            );
+            assert!(replies(&messages, ClientId::new(2)).is_empty());
+            // Keep the writer completion outstanding until both hooks have arrived.
+            report_kind(&mut screen, PROBE, submit_hook("Probe: first", "first"));
+            let stop = hook("Stop");
+            let HookOutcome::Reported(idle) = hook_outcome(PROBE, &stop) else {
+                unreachable!()
+            };
+            queue_report(
+                &mut screen,
+                TerminalId::new(7),
+                PROBE,
+                stop,
+                AgentReportState::Set(idle),
+            );
+            assert_eq!(finish_paste(&writes), b"Probe: \x1b[200~first\x1b[201~");
+            (screen, messages, writes)
+        });
+        with_snapshot(&providers, || {
+            screen.refresh_agent_controls();
+            assert_eq!(
+                replies(&messages, CLIENT)[0].outcome,
+                AgentOutcome::Submitted
+            );
+            let now = Instant::now();
+            if mode == "exact" {
+                assert_eq!(finish_paste(&writes), PROMPT_CLEAR_SPACE);
+                screen.refresh_agent_controls_at(now + Duration::from_millis(300));
+                assert_eq!(finish_paste(&writes), vec![21]);
+                for offset in [600, 900] {
+                    screen.refresh_agent_controls_at(now + Duration::from_millis(offset));
+                }
+                finish_probe(&mut screen, &writes, "second\rline");
+                report_kind(
+                    &mut screen,
+                    PROBE,
+                    submit_hook("Probe: second\rline", "second"),
+                );
+            } else {
+                check_probe(&screen, mode);
+                screen.refresh_agent_controls_at(now + Duration::from_secs(2));
+                assert!(finish_paste(&writes).is_empty());
+            }
+            let response = replies(&messages, ClientId::new(2)).pop().unwrap();
+            assert_eq!(response.submission_id.as_deref(), Some("second"));
+            assert_eq!(
+                response.outcome,
+                if mode == "exact" {
+                    AgentOutcome::Submitted
+                } else {
+                    AgentOutcome::StatusUnavailable
+                }
+            );
+        });
+    }
+}

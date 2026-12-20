@@ -1555,7 +1555,8 @@ fn plugin_prompt_observation_requires_the_acknowledged_turn_and_matches_input_qu
         owner,
         AgentProvider {
             kind: kind.into(),
-            executable: kind.into(),
+            executable: "/opt/observation-bin".into(),
+            aliases: vec!["observation-alias".into()],
             input: Some(AgentInput {
                 paste_prefix: "Instructions: ".into(),
                 newline: "\r".into(),
@@ -1566,6 +1567,18 @@ fn plugin_prompt_observation_requires_the_acknowledged_turn_and_matches_input_qu
         },
     )
     .unwrap();
+    for name in [
+        "observation-alias",
+        "observation-bin",
+        "missing-provider",
+        "CONTROL-OBSERVATION-TEST",
+        "/opt/control-observation-test",
+    ] {
+        assert!(!supports_prompt(name));
+        assert!(!is_command_prompt(name, " :reset"));
+        assert!(is_command_prompt(name, "/a/path"));
+        assert!(!PromptObservation::new(name, "conversation", "review").supported());
+    }
     assert!(supports_prompt(kind));
     assert!(is_command_prompt(kind, " :reset"));
     assert!(!is_command_prompt(kind, "/a/path"));

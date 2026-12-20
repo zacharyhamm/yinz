@@ -537,7 +537,11 @@ impl super::AgentController {
             .agent_parked_prompts
             .get(&pane)
             .map_or(0, |queue| queue.prompts.len());
-        while attempts > 0 && self.release_parked_head(host, pane, now) {
+        while attempts > 0
+            && yinz_types::agent::provider::with_current_snapshot(|| {
+                self.release_parked_head(host, pane, now)
+            })
+        {
             attempts -= 1;
         }
     }
@@ -622,14 +626,13 @@ impl super::AgentController {
         else {
             return false;
         };
-        let provider = yinz_types::agent::provider::provider(&status.agent.kind);
+        let provider = yinz_types::agent::provider::registered_provider(&status.agent.kind);
+        let input = provider.as_ref().and_then(|p| p.input.as_ref());
         let observation = PromptObservation::with_input(
             &status.agent.kind,
             status.agent.session_id.as_deref().unwrap_or_default(),
             &head.prompt,
-            provider
-                .as_ref()
-                .and_then(|provider| provider.input.as_ref()),
+            input,
         );
         let remaining = head.deadline.saturating_duration_since(now);
         if let PromptGate::Park { blocker } = self.prompt_gate(
@@ -666,6 +669,7 @@ impl super::AgentController {
             host,
             pane,
             status,
+            input,
             PromptRequest {
                 client: parked.client,
                 now,

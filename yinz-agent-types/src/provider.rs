@@ -310,12 +310,6 @@ thread_local! {
 /// Evaluate a pure model against an explicit provider snapshot, without changing the host registry.
 /// Nesting and unwinding restore the caller's context; other threads never observe it.
 pub fn with_snapshot<T>(providers: &[AgentProvider], evaluate: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Vec<Arc<AgentProvider>>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            MODEL_SNAPSHOT.with(|snapshot| *snapshot.borrow_mut() = self.0.take());
-        }
-    }
     let providers = if providers.is_empty() {
         Vec::new()
     } else {
@@ -332,9 +326,52 @@ pub fn with_snapshot<T>(providers: &[AgentProvider], evaluate: impl FnOnce() -> 
             cached.clone()
         })
     };
+    evaluate_snapshot(providers, evaluate)
+}
+
+/// Pin command detection and input grammar for one synchronous preparation.
+pub fn with_current_snapshot<T>(evaluate: impl FnOnce() -> T) -> T {
+    if MODEL_SNAPSHOT.with(|snapshot| snapshot.borrow().is_some()) {
+        return evaluate();
+    }
+    let providers = REGISTRY
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .map(|(_, provider)| Arc::clone(provider))
+        .collect();
+    evaluate_snapshot(providers, evaluate)
+}
+
+fn evaluate_snapshot<T>(providers: Vec<Arc<AgentProvider>>, evaluate: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Vec<Arc<AgentProvider>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MODEL_SNAPSHOT.with(|snapshot| *snapshot.borrow_mut() = self.0.take());
+        }
+    }
     let previous = MODEL_SNAPSHOT.with(|snapshot| snapshot.replace(Some(providers)));
     let _restore = Restore(previous);
     evaluate()
+}
+
+/// Recorded identities are canonical strings, never executable names.
+pub fn registered_provider(kind: &str) -> Option<Arc<AgentProvider>> {
+    if let Some(found) = MODEL_SNAPSHOT.with(|snapshot| {
+        snapshot.borrow().as_ref().map(|providers| {
+            providers
+                .iter()
+                .find(|provider| provider.kind == kind)
+                .cloned()
+        })
+    }) {
+        return found;
+    }
+    REGISTRY
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(kind)
+        .map(|(_, provider)| Arc::clone(provider))
 }
 
 /// Find canonical kinds, executable names, or declared aliases. Returned snapshots remain

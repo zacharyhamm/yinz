@@ -419,6 +419,7 @@ impl super::AgentController {
         host: &mut impl AgentHost,
         pane: PaneId,
         status: AgentStatus,
+        input: Option<&yinz_types::agent::provider::AgentInput>,
         request: PromptRequest,
     ) {
         let PromptRequest {
@@ -465,10 +466,6 @@ impl super::AgentController {
         } else {
             None
         };
-        let provider = yinz_types::agent::provider::provider(&status.agent.kind);
-        let input = provider
-            .as_ref()
-            .and_then(|provider| provider.input.as_ref());
         let observation = PromptObservation::with_input(
             &status.agent.kind,
             status.agent.session_id.as_deref().unwrap_or_default(),

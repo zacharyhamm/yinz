@@ -3,7 +3,10 @@ use super::{close_completed::AgentClose, host::*, request::Completion, Reply};
 use crate::hook_fixtures::{flat_hook, with_fields};
 use serde_json::json;
 use std::{cell::RefCell, time::Instant};
-use yinz_types::agent::AgentHook;
+use yinz_types::agent::{
+    provider::{self, AgentProvider},
+    AgentHook,
+};
 use yinz_types::{
     agent::{
         control::{AgentOutcome, AgentRequest, AgentResponse, AgentRestartSession, RestartedAgent},
@@ -19,6 +22,8 @@ struct RecordingHost {
     pane: PaneId,
     current: AgentInfo,
     live_input: bool,
+    replacement: RefCell<Option<(u64, AgentProvider)>>,
+    writes: Vec<Vec<u8>>,
     enter_revision: u64,
     input_revision: u64,
     reject_preparation: bool,
@@ -56,6 +61,8 @@ impl RecordingHost {
                 run_id: None,
             },
             live_input: false,
+            replacement: Default::default(),
+            writes: vec![],
             enter_revision: 0,
             input_revision: 4,
             reject_preparation: false,
@@ -151,7 +158,13 @@ impl AgentHost for RecordingHost {
             sync_active: false,
             excluded_from_sync: false,
             command_present: true,
-            command_kind: Some(self.current.kind.clone()),
+            command_kind: {
+                let kind = yinz_types::agent::kind_of(&self.current.kind);
+                if let Some((owner, replacement)) = self.replacement.borrow_mut().take() {
+                    provider::register(owner, replacement).unwrap();
+                }
+                kind
+            },
             bracketed_paste: true,
         })
     }
@@ -310,10 +323,11 @@ impl AgentHost for RecordingHost {
     fn write_bytes(
         &mut self,
         _pane: PaneId,
-        _bytes: Vec<u8>,
+        bytes: Vec<u8>,
         _completion: Option<yinz_bus::route::NotificationEnd>,
     ) -> yinz_runtime::errors::prelude::Result<()> {
         assert!(self.live_input);
+        self.writes.push(bytes);
         self.trace.borrow_mut().push("write_bytes");
         self.input_revision += 1;
         Ok(())
@@ -321,10 +335,11 @@ impl AgentHost for RecordingHost {
     fn paste(
         &mut self,
         _pane: PaneId,
-        _bytes: Vec<u8>,
+        bytes: Vec<u8>,
         _completion: Option<yinz_bus::route::NotificationEnd>,
     ) -> yinz_runtime::errors::prelude::Result<()> {
         assert!(self.live_input);
+        self.writes.push(bytes);
         self.trace.borrow_mut().push("paste");
         self.input_revision += 1;
         Ok(())
@@ -1392,4 +1407,86 @@ fn terminal_waits_hold_until_output_deadline_or_target_change() {
         .is_none());
     assert_eq!(replies(&host), 6);
     assert_eq!(last(&host).terminal.unwrap().data, "");
+}
+
+#[test]
+fn prompt_preparation_pins_the_provider_before_command_detection() {
+    use std::time::Duration;
+    let kind = "prepare-snapshot";
+    let owner = 70201;
+    let mut provider = AgentProvider {
+        kind: kind.into(),
+        executable: kind.into(),
+        input: Some(provider::AgentInput {
+            paste_prefix: "Original: ".into(),
+            newline: "\r".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    provider::register(owner, provider.clone()).unwrap();
+    let mut agents = AgentController::default();
+    let mut host = RecordingHost::new();
+    host.current.kind = kind.into();
+    host.live_input = true;
+    host.input_revision = 0;
+    let pane = host.pane;
+    observe(&mut agents, &host, &hook("SessionStart"));
+    let input = provider.input.as_mut().unwrap();
+    input.command_prefixes = vec!["review".into()];
+    input.paste_prefix = "Changed: ".into();
+    host.replacement.replace(Some((owner, provider)));
+    let now = Instant::now();
+    let request = |id: &str| AgentRequest::Prompt {
+        pane_id: pane,
+        expected_session_id: Some("old".into()),
+        prompt: "review\ncode".into(),
+        preserve_draft: false,
+        submission_id: Some(id.into()),
+        wait: false,
+        timeout_ms: 30000,
+    };
+    let client = Reply::Client(ClientId::new(1));
+    agents.handle(&mut host, request("first"), client.clone(), now);
+    assert!(host.replacement.borrow().is_none());
+    for offset in [0, 1, 251] {
+        agents.advance_draft_clear(&mut host, pane, now + Duration::from_millis(offset));
+    }
+    assert!(
+        host.writes
+            .ends_with(&[b"Original: ".to_vec(), b"review\rcode".to_vec()]),
+        "{:?}",
+        host.writes
+    );
+    for offset in [1, 2, 3] {
+        agents.advance_pending_controls(&mut host, now + Duration::from_secs(offset));
+    }
+    let submit = with_fields(
+        &hook("UserPromptSubmit"),
+        json!({"prompt_id":"p","turn_id":"t","prompt":"Original: review\rcode"}),
+    );
+    let event = super::AgentEvent::from_hook(
+        kind,
+        TerminalId::new(7),
+        &submit,
+        serde_json::to_string(&submit).unwrap(),
+    );
+    agents.correlate_agent_submissions(&host, &event, Some(&submit));
+    assert!(agents.submission(pane, "first").unwrap().acknowledged);
+    let mut agents = AgentController::default();
+    host.input_revision = 0;
+    observe(&mut agents, &host, &hook("SessionStart"));
+    host.writes.clear();
+    agents.handle(&mut host, request("next"), client, now);
+    assert!(host
+        .replies
+        .borrow()
+        .last()
+        .unwrap()
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("command input"));
+    assert!(host.writes.is_empty());
+    provider::unregister_owner(owner);
 }
