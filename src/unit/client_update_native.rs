@@ -578,6 +578,12 @@ impl Scenario {
     /// The replacement's native participant that is not a promoted successor.
     fn reconnected(&self) -> ClientId {
         let mut replacement = Peer::connect(&self.fixture.socket());
+        // Client IDs are allocated independently by each server and can coincide.
+        let expected = self.journal().replacement.expect("recorded replacement");
+        assert_eq!(
+            replacement.inventory(&self.operation).server_instance,
+            expected.server_instance
+        );
         wait_for_native(
             &mut replacement,
             &self.operation,
@@ -1161,7 +1167,6 @@ fn native_coordinator_production_window_failed_exec_then_retry() {
     );
     // The window reconnected to the replacement as a participant, a valid CURRENT.
     let current = scenario.reconnected();
-    assert_ne!(current, scenario.native);
     scenario.coordinate(Some((scenario.native, current)), false);
     let retried = production.launch();
     assert!(!retried.launch.failed);
@@ -1238,8 +1243,7 @@ fn native_coordinator_production_window_hold_expiry_after_failed_finish() {
         .native_record(scenario.native)
         .expect("the prepare phase recorded the window's record");
     // The hold limit ends the prepared state: the window reconnects to the replacement.
-    let current = scenario.reconnected();
-    assert_ne!(current, scenario.native);
+    scenario.reconnected();
     assert!(record.exists(), "the held record is kept for a recovery");
     assert!(
         production.launched.try_recv().is_err(),
