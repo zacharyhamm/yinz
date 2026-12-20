@@ -745,3 +745,34 @@ fn cutout_keeps_unicode_tiles_out_of_the_gap_without_wrapping() {
     }
     bar.verify().unwrap();
 }
+
+#[test]
+fn cutout_and_plain_swap_ribbons_fit_when_client_and_grid_arrows_differ() {
+    let mut bar = start("host");
+    let mut tabs = tabs(&["A"], 0);
+    tabs[0].active_swap_layout_name = Some("base".into());
+    bar.update(CLIENT, Event::TabUpdate(tabs)).unwrap();
+    for arrows in [true, false] {
+        for end in [90, 99] {
+            let mut mode = ModeInfo::default();
+            mode.update_arrow_fonts(arrows);
+            mode.top_cutout =
+                (end == 90).then_some(yinz_types::data::CutoutColumns { start: 90, end: 99 });
+            bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
+            let done = bar.render(CLIENT, 1, 100).unwrap();
+            let Ok(v1::Value::Frame(frame)) = done.value else {
+                panic!("missing frame: {done:?}")
+            };
+            mode.update_arrow_fonts(!arrows);
+            assert!(fits(&frame, 1, 100, &mode));
+            let drawn = cells(&frame, 1, 100, &mode);
+            let row: String = drawn[0].iter().map(|cell| cell.character).collect();
+            let ribbon = if arrows { " BASE " } else { " BASE " };
+            assert!(
+                row.ends_with(&format!("{ribbon}{}", " ".repeat(100 - end))),
+                "{row:?}"
+            );
+        }
+    }
+    bar.verify().unwrap();
+}

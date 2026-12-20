@@ -14,7 +14,7 @@ use yinz_plugin_sdk::{
         tab_bar::TabGroupInfo,
         units::FractionalSeconds,
     },
-    ui::{serialize_ribbon, serialize_text, text::width, Text},
+    ui::{serialize_text, text::width, Text},
     Capabilities, Event, Host, Plugin, PluginCommand,
 };
 
@@ -383,6 +383,18 @@ impl TabBar {
             .collect();
         let changed =
             self.focused_group != focused_group || self.groups != groups || self.tabs != tabs;
+        // The host can deliver pointer events before repainting the new index mapping.
+        let destination = |tab: &TabInfo| (tab.position, tab.active);
+        if self.groups != groups
+            || self
+                .tabs
+                .iter()
+                .map(destination)
+                .ne(tabs.iter().map(destination))
+        {
+            self.regions.clear();
+            self.hovered = None;
+        }
         self.active = tabs.iter().position(|tab| tab.active).unwrap_or(0);
         self.focused_group = focused_group;
         self.groups = groups;
@@ -656,6 +668,7 @@ impl TabBar {
             self.label(" + ", colors.base, background),
             background,
             false,
+            "",
         );
         let free = cols.saturating_sub(row.room() + status_width);
         if spare.is_some() && free >= button.room() {
@@ -821,6 +834,7 @@ impl TabBar {
             self.label(&format!(" {name} "), palette.base, background),
             background,
             false,
+            "",
         )
     }
 
@@ -875,13 +889,13 @@ impl TabBar {
             }
             body.add(label("]"));
         }
-        self.tile(body, background, below_groups && index == 0)
+        self.tile(body, background, below_groups && index == 0, "")
     }
 
     fn marker(&self, hidden: usize, left: bool) -> Line {
         let colors = &self.mode.style.colors.ribbon_unselected;
         let label = self.label(&marker_label(hidden, left), colors.base, colors.background);
-        self.tile(label, colors.background, false)
+        self.tile(label, colors.background, false, "")
     }
 
     fn label(&self, text: &str, foreground: PaletteColor, background: PaletteColor) -> Line {
@@ -890,13 +904,19 @@ impl TabBar {
     }
 
     /// Adds the arrows on both sides. A flat left edge hides the first one.
-    fn tile(&self, body: Line, background: PaletteColor, flat_left: bool) -> Line {
+    fn tile(
+        &self,
+        body: Line,
+        background: PaletteColor,
+        flat_left: bool,
+        edge_attrs: &str,
+    ) -> Line {
         let outer = self.background();
         let arrow = edge(&self.mode);
         let left = if flat_left { background } else { outer };
-        let mut tile = paint(arrow, Some(left), background, "");
+        let mut tile = paint(arrow, Some(left), background, edge_attrs);
         tile.add(body);
-        tile.add(paint(arrow, Some(background), outer, ""));
+        tile.add(paint(arrow, Some(background), outer, edge_attrs));
         tile
     }
 
@@ -942,18 +962,15 @@ impl TabBar {
             } else {
                 component_keys(&keys, 0, dim)
             };
-            let mut text = Text::new(&name);
-            if dim {
-                text = text.disabled();
-            } else if !tab.is_swap_layout_dirty {
-                text = text.selected();
-            }
-            let padding = 2 + 2 * self.edge_width();
-            line.add(Line::encoded(
-                serialize_ribbon(&text),
-                width(&name) + padding,
-                grid_width(&name) + padding,
-            ));
+            let colors = &self.mode.style.colors;
+            let palette = if dim || tab.is_swap_layout_dirty {
+                &colors.ribbon_unselected
+            } else {
+                &colors.ribbon_selected
+            };
+            let body = self.label(&format!(" {name} "), palette.base, palette.background);
+            line.ansi.push_str("\x1b[0m"); // Clear any styling left by the shortcut component.
+            line.add(self.tile(body, palette.background, false, "1"));
             return Some(line);
         }
         let (position, length) = self.scroll?;

@@ -619,7 +619,7 @@ fn tab_bar_marks_hidden_tabs_and_groups_whenever_a_marker_fits() {
                 // The status makes way for a marker. The plus button already has.
                 (
                     61,
-                    " zeus (mouse1) | ← +2 || [2] two || +1 → | Alt <[]> BASE",
+                    " zeus (mouse1) | ← +2 || [2] two || +1 → | Alt <[]> | BASE |",
                 ),
                 (
                     60,
@@ -641,7 +641,7 @@ fn tab_bar_marks_hidden_tabs_and_groups_whenever_a_marker_fits() {
             &groups[..],
             2,
             &[
-                (54, " zeus (mouse1) | ← +1 || Group 1 |  Alt <[]> BASE"),
+                (54, " zeus (mouse1) | ← +1 || Group 1 |  Alt <[]> | BASE |"),
                 (51, " zeus (mouse1) | Default || Group 1 || + |"),
                 (35, " zeus (mouse1) | ← +1 || Group 1 |"),
                 (33, " zeus | Default || Group 1 |"),
@@ -1177,6 +1177,39 @@ fn tab_bar_group_items_match_tab_hover_with_arrows_and_dimming() {
             assert_eq!(plain, item(&mut bar, tab));
         }
     }
+}
+
+#[test]
+fn tab_bar_discards_stale_hits_before_a_batched_repaint() {
+    let mut bar = Bar::new();
+    let mut tabs = [
+        tab(0, "A", true),
+        grouped(tab(1, "B", false), 2, "Other"),
+        tab(2, "C", false),
+    ];
+    bar.tabs(&tabs);
+    bar.render(1, 100);
+    let c = bar.start(Target::Tab(1));
+    bar.mode(&ModeInfo {
+        tab_groups: Some(false),
+        ..Default::default()
+    });
+    bar.click_does_nothing(c);
+    bar.sends(Mouse::ScrollUp(1), switch(2));
+    bar.render(1, 100);
+    bar.click(bar.start(Target::Tab(2)), switch(3));
+
+    bar.mode(&ModeInfo::default());
+    bar.render(2, 100);
+    let other = bar.start(Target::Group(1));
+    tabs[1] = grouped(tab(1, "B", false), 3, "Replacement");
+    bar.tabs(&tabs);
+    bar.click_does_nothing(other);
+    bar.render(2, 100);
+    bar.click(
+        bar.start(Target::Group(1)),
+        run(Action::SwitchTabGroup { id: 3 }),
+    );
 }
 
 #[test]
