@@ -795,6 +795,11 @@ fn a_stale_search_cannot_open_or_answer_until_the_rescan() {
         browser.type_text("txt");
         browser.event(listing(&["stale.txt"]), []);
         assert_eq!(browser.selected().as_deref(), Some("stale.txt"));
+        browser.reply(
+            json!({"FsMetadata": {"path": "/host/stale.txt", "follow_symlinks": false}}),
+            Json::Null,
+        );
+        browser.key("Enter", []);
         browser.event(listing(&["fresh.txt"]), [scan()]);
         browser.shows("Refreshing /");
         browser.key("Enter", []);
@@ -810,6 +815,35 @@ fn a_stale_search_cannot_open_or_answer_until_the_rescan() {
         } else {
             browser.key("Enter", [open_file("/fresh.txt", "/")]);
         }
+    }
+}
+
+#[test]
+fn an_overlapping_scan_allows_only_a_verified_first_match() {
+    let mut browser = Browser::open(&[]);
+    browser.key("Left", [change("/")]);
+    browser.event(changed("/"), [scan()]);
+    browser.type_text("txt");
+    browser.event(listing(&["fresh.txt"]), []);
+    let command = PluginCommand::FsMetadata {
+        path: "/host/fresh.txt".into(),
+        follow_symlinks: false,
+    };
+    browser.refuse(command.clone());
+    browser.key("Enter", []);
+    for (is_dir, is_symlink) in [(true, false), (false, true), (false, false)] {
+        let metadata = FileMetadata {
+            is_dir,
+            is_symlink,
+            is_file: !is_dir && !is_symlink,
+            len: 1,
+        };
+        browser
+            .test
+            .expect(command.clone(), TypedReply::FsMetadata(Some(metadata)))
+            .unwrap();
+        let valid = !is_dir && !is_symlink;
+        browser.key("Enter", valid.then(|| open_file("/fresh.txt", "/")));
     }
 }
 

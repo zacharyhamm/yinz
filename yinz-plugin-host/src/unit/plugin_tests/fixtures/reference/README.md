@@ -124,13 +124,15 @@ of an absent run; the provider agent of live panes; and the ignored requests fro
 other difference, or another count, fails. The fixture files are not edited.
 
 The strider recordings also replay against the Rust plugin that replaced its Scheme port. They
-compare commands, update decisions and cells, with five differences:
+compare commands, update decisions and cells, with six differences:
 
 - The plugin rejects clicks on the header, as the Scheme port did. The original opened the first
   entry instead.
 - Three recorded listings arrive without the `HostFolderChanged` event that a real host sends
   first: after Left, Ctrl+E and `/`. The plugin ignores listings until the host confirms the
   folder, so the replay delivers that event and expects its `ScanHostFolder`.
+- The navigation recording leaves the scan of `/work/docs` unanswered. Before opening
+  `/work/alpha.rs`, the plugin checks `/host/alpha.rs` with `FsMetadata` in the current folder.
 - The `new.txt` listing in the hidden-files recording answers no scan. Listings do not name their
   folder, so an extra one can come from an earlier folder. The plugin reads the folder again, and
   the replay expects one more `ScanHostFolder`. Both renders while waiting show `Refreshing /work`

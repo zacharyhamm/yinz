@@ -212,6 +212,11 @@ fn strider_rust_plugin_matches_recorded_navigation_search_and_file_selection() {
     replay.key("r");
     replay.key("s");
     replay.render(20, 100);
+    // The /work/docs scan never answered, so verify the match before the recorded open.
+    replay.plugin.expect_raw(
+        json!({"FsMetadata": {"path": "/host/alpha.rs", "follow_symlinks": false}}),
+        Ok(json!({"is_dir": false, "is_file": true, "is_symlink": false, "len": 13000})),
+    );
     let commands = replay.key("Enter");
     assert!(commands
         .iter()

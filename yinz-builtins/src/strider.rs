@@ -60,6 +60,8 @@ pub struct Strider {
     /// Scans of the current folder that have not answered. Listings do not name their folder, so
     /// one more than this means that one of them came from an earlier folder.
     expected: usize,
+    /// Earlier scans whose replies might be mistaken for the current folder's.
+    earlier: usize,
     /// Whether the selection and search results may come from an earlier folder's listing.
     stale: bool,
 }
@@ -277,6 +279,9 @@ impl Strider {
             // confirmation may have read the other one.
             self.stale = true;
         }
+        if !self.structured {
+            self.earlier += self.expected;
+        }
         self.expected = 0;
         self.scan(host);
         true
@@ -332,6 +337,7 @@ impl Strider {
             match self.expected.checked_sub(1) {
                 Some(expected) => self.expected = expected,
                 None => {
+                    self.earlier = self.earlier.saturating_sub(1);
                     self.scan(host);
                     self.stale = true;
                 },
@@ -564,6 +570,27 @@ impl Strider {
         }
         let selected = self.selection().and_then(|index| self.listed_entry(index));
         let selected = selected.map(|(entry, _)| (entry.path.clone(), entry.is_dir));
+        // A missing scan may never answer. Check the entry on activation instead of waiting.
+        if self.earlier > 0
+            && let Some((path, is_dir)) = &selected
+        {
+            let Some(name) = Path::new(path).file_name() else {
+                return;
+            };
+            let command = PluginCommand::FsMetadata {
+                path: Path::new("/host").join(name),
+                follow_symlinks: false,
+            };
+            match host.command(command) {
+                Ok(TypedReply::FsMetadata(Some(entry)))
+                    if !entry.is_symlink && entry.is_dir == *is_dir => {},
+                Err(error) => {
+                    refusal(error, host);
+                    return;
+                },
+                _ => return,
+            }
+        }
         match selected {
             Some((path, true)) => {
                 self.change_folder(path, host);
