@@ -80,6 +80,7 @@ struct Replay {
     key: Option<String>,
     selected: bool,
     feedback: bool,
+    placement: Option<Value>,
 }
 
 fn replay(configuration: &[(&str, &str)], hostname: &str) -> Replay {
@@ -102,6 +103,7 @@ fn replay(configuration: &[(&str, &str)], hostname: &str) -> Replay {
         key: config.get("tooltip").map(|s| s.to_string()),
         selected: false,
         feedback: false,
+        placement: None,
     };
     replay.check(json!(["load"]), None);
     replay
@@ -124,6 +126,17 @@ impl Replay {
         let deno: Vec<(Value, u32)> =
             serde_json::from_value(result["deno_commands"].clone()).unwrap();
         assert_eq!(normalize(deno.into_iter().map(|c| c.0).collect()), expected);
+        // Older traces only repositioned on mode updates. Reuse the last command
+        // with the new layout dimensions when bindings arrive after placement.
+        if input[1].get("InitialKeybinds").is_some()
+            && let Some(command) = &self.placement
+        {
+            let coords = &command["ChangeFloatingPanesCoordinates"][0][1];
+            let (rows, cols) = TooltipLayout::new(&self.mode).preferred_size();
+            if coords["width"]["Fixed"] != cols + 4 || coords["height"]["Fixed"] != rows + 2 {
+                expected.push(command.clone());
+            }
+        }
         // Current labels and grapheme widths change the preferred size in older recordings.
         for cmd in &mut expected {
             for path in [
@@ -142,6 +155,12 @@ impl Replay {
                     coords["y"]["Fixed"] = json!(height.saturating_sub(rows + 4));
                 }
             }
+        }
+        if let Some(command) = expected
+            .iter()
+            .find(|c| c.get("ChangeFloatingPanesCoordinates").is_some())
+        {
+            self.placement = Some(command.clone());
         }
         let actual = normalize(
             self.bar.commands()[self.cursor..]
@@ -1708,6 +1727,55 @@ fn compact_bar_invalid_updates_identity_wheel_and_feedback() {
 }
 
 #[test]
+fn compact_bar_shared_clipboard_feedback() {
+    let mut bar = sdk(&[("shared", "true"), ("tooltip", "Ctrl y")], "", 1);
+    let peer = Actor {
+        id: 2,
+        generation: None,
+    };
+    let render = |bar: &mut Harness<CompactBar>, actor: Actor| {
+        respond_as(bar, "", actor.id);
+        let Ok(v1::Value::Frame(output)) = bar.render(actor, 1, 100).unwrap().value else {
+            panic!("missing SDK frame")
+        };
+        compact_line(&compact_cells(&ModeInfo::default(), true, 1, 100, &output)[0])
+    };
+    for actor in [CLIENT, peer.clone()] {
+        respond_as(&mut bar, "", actor.id);
+        bar.update(
+            actor.clone(),
+            Event::TabUpdate(tabs(&["main", "second"], 0)),
+        )
+        .unwrap();
+    }
+    for (event, text) in [
+        (
+            Event::CopyToClipboard(CopyDestination::System),
+            "Text copied to system clipboard",
+        ),
+        (
+            Event::SystemClipboardFailure,
+            "Error using the system clipboard.",
+        ),
+    ] {
+        respond_as(&mut bar, "", CLIENT.id);
+        assert!(bar.update(CLIENT, event).unwrap().render_requested);
+        for actor in [CLIENT, peer.clone()] {
+            assert_eq!(render(&mut bar, actor).trim(), text);
+        }
+        assert!(
+            bar.update(peer.clone(), Event::InputReceived)
+                .unwrap()
+                .render_requested
+        );
+        for actor in [CLIENT, peer.clone()] {
+            assert!(render(&mut bar, actor).contains("second"));
+        }
+    }
+    bar.verify().unwrap();
+}
+
+#[test]
 fn compact_tooltip_immediate_open_and_dismiss() {
     for first in ["legacy", "compact_open", "automatic"] {
         let mut bar = sdk(&[("is_tooltip", "true")], "", 1);
@@ -1840,16 +1908,18 @@ fn compact_bar_private_binding_targets_only_one_instance() {
 
 #[test]
 fn compact_tooltip_initial_keys_and_rename_fallback() {
-    for initial_first in [false, true] {
+    for (initial_first, persisted) in [(false, false), (false, true), (true, true), (true, false)] {
         let mut bar = sdk(&[("is_tooltip", "true")], "", 1);
-        bar.pipe(CLIENT, message("toggle_persisted_tooltip", true, None))
-            .unwrap();
+        if persisted {
+            bar.pipe(CLIENT, message("toggle_persisted_tooltip", true, None))
+                .unwrap();
+        }
         let bindings = compact_bindings(
             InputMode::Pane,
             [('f', vec![Action::ToggleFocusFullscreen])],
         );
         let mut events = [
-            Event::InitialKeybinds(bindings.keybinds),
+            Event::InitialKeybinds(bindings.keybinds.clone()),
             Event::ModeUpdate(ModeInfo {
                 mode: InputMode::Pane,
                 ..Default::default()
@@ -1861,23 +1931,35 @@ fn compact_tooltip_initial_keys_and_rename_fallback() {
         for event in events {
             bar.update(CLIENT, event).unwrap();
         }
-        for (mode, text) in [
-            (InputMode::Pane, "Toggle fullscreen"),
-            (InputMode::RenamePane, "Renaming pane..."),
-        ] {
-            let info = ModeInfo {
-                mode,
-                ..Default::default()
-            };
-            bar.update(CLIENT, Event::ModeUpdate(info.clone())).unwrap();
-            let output = frame(&mut bar, 10, 80);
-            assert!(
-                compact_cells(&info, true, 10, 80, &output)
-                    .iter()
-                    .any(|row| compact_line(row).contains(text)),
-                "{text}"
-            );
+        let coords = bar
+            .commands()
+            .iter()
+            .rev()
+            .find_map(|c| {
+                c.call
+                    .command
+                    .pointer("/ChangeFloatingPanesCoordinates/0/1")
+            })
+            .unwrap();
+        let rows = coords["height"]["Fixed"].as_u64().unwrap() as usize - 2;
+        let cols = coords["width"]["Fixed"].as_u64().unwrap() as usize - 2;
+        let output = frame(&mut bar, rows, cols);
+        assert!(compact_cells(&bindings, true, rows, cols, &output)
+            .iter()
+            .any(|row| compact_line(row).contains("Toggle fullscreen")));
+        if !persisted {
+            bar.verify().unwrap();
+            continue;
         }
+        let info = ModeInfo {
+            mode: InputMode::RenamePane,
+            ..Default::default()
+        };
+        bar.update(CLIENT, Event::ModeUpdate(info.clone())).unwrap();
+        let output = frame(&mut bar, 10, 80);
+        assert!(compact_cells(&info, true, 10, 80, &output)
+            .iter()
+            .any(|row| compact_line(row).contains("Renaming pane...")));
         assert!(!bar.commands().iter().any(|c| c.call.command == "CloseSelf"));
         bar.pipe(CLIENT, message("toggle_persisted_tooltip", true, None))
             .unwrap();

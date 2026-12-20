@@ -753,8 +753,6 @@ struct View {
     tabs: Vec<TabInfo>,
     regions: Vec<Region>,
     installed: bool,
-    copied: Option<CopyDestination>,
-    failed: bool,
 }
 
 impl View {
@@ -762,8 +760,11 @@ impl View {
         self.tabs.iter().find(|tab| tab.active)
     }
 
-    fn coordinates(&self) -> FloatingPaneCoordinates {
-        let (rows, cols) = TooltipLayout::new(&self.mode).preferred_size();
+    fn preferred_size(&self) -> (usize, usize) {
+        TooltipLayout::new(&self.mode).preferred_size()
+    }
+
+    fn coordinates(&self, (rows, cols): (usize, usize)) -> FloatingPaneCoordinates {
         let height = self.active().map_or(0, |tab| tab.display_area_rows.get());
         FloatingPaneCoordinates {
             x: Some(Fixed(2)),
@@ -773,6 +774,16 @@ impl View {
             pinned: Some(true),
             borderless: Some(false),
         }
+    }
+
+    fn reposition(&self, id: PluginId, size: (usize, usize), host: &mut Host<'_>) {
+        send(
+            host,
+            PluginCommand::ChangeFloatingPanesCoordinates(vec![(
+                PaneId::Plugin(id),
+                self.coordinates(size),
+            )]),
+        );
     }
 
     fn launch(&self, config: &BTreeMap<String, String>, persist: bool, host: &mut Host<'_>) {
@@ -793,7 +804,7 @@ impl View {
             pane_title: Some(format!("{:?}", self.mode.mode)),
             ..Default::default()
         });
-        message.floating_pane_coordinates = Some(self.coordinates());
+        message.floating_pane_coordinates = Some(self.coordinates(self.preferred_size()));
         send(host, PluginCommand::MessageToPlugin(message));
     }
 
@@ -835,6 +846,10 @@ pub struct CompactBar {
     hostname: String,
     config: BTreeMap<String, String>,
     views: HashMap<ClientId, View>,
+    // Clipboard results are broadcast once for the whole bar.
+    copied: Option<CopyDestination>,
+    failed: bool,
+    tooltip_size: Option<(usize, usize)>,
     own_tab: Option<TabPosition>,
     selected: bool,
     tooltip: bool,
@@ -970,6 +985,13 @@ impl Plugin for CompactBar {
             Event::InitialKeybinds(keys) => {
                 if !keys.is_empty() {
                     view.mode.keybinds = keys;
+                    if let Some(previous) = &mut self.tooltip_size {
+                        let size = view.preferred_size();
+                        if size != *previous {
+                            view.reposition(self.id, size, host);
+                            *previous = size;
+                        }
+                    }
                 }
                 true
             },
@@ -1016,13 +1038,9 @@ impl Plugin for CompactBar {
                     if !self.persisted && !transient {
                         send(host, PluginCommand::CloseSelf);
                     } else if self.persisted || previous != mode {
-                        send(
-                            host,
-                            PluginCommand::ChangeFloatingPanesCoordinates(vec![(
-                                PaneId::Plugin(self.id),
-                                view.coordinates(),
-                            )]),
-                        );
+                        let size = view.preferred_size();
+                        self.tooltip_size = Some(size);
+                        view.reposition(self.id, size, host);
                         send(
                             host,
                             PluginCommand::RenamePluginPane(self.id, format!("{mode:?}")),
@@ -1038,21 +1056,25 @@ impl Plugin for CompactBar {
                 view.mouse(mouse, host);
                 false
             },
-            Event::CopyToClipboard(dest) => view.copied.replace(dest) != Some(dest),
+            Event::CopyToClipboard(dest) => self.copied.replace(dest) != Some(dest),
             Event::SystemClipboardFailure => {
-                view.failed = true;
+                self.failed = true;
                 true
             },
             Event::InputReceived => {
-                let changed = view.copied.is_some() || view.failed;
-                view.failed = false;
-                view.copied = None;
+                let changed = self.copied.is_some() || self.failed;
+                self.failed = false;
+                self.copied = None;
                 changed
             },
             _ => false,
         };
         // Input may arrive before the replacement frame.
-        if changed {
+        if changed && (self.failed || self.copied.is_some()) {
+            for view in self.views.values_mut() {
+                view.regions.clear();
+            }
+        } else if changed {
             view.regions.clear();
         }
         changed
@@ -1113,8 +1135,8 @@ impl Plugin for CompactBar {
         if self.tooltip {
             return TooltipLayout::new(&view.mode).render(rows, cols);
         }
-        if view.failed || view.copied.is_some() {
-            let text = match view.copied {
+        if self.failed || self.copied.is_some() {
+            let text = match self.copied {
                 Some(CopyDestination::Command) => "Text piped to external command",
                 Some(CopyDestination::Primary) => "Text copied to system primary selection",
                 Some(CopyDestination::System) => "Text copied to system clipboard",
