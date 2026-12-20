@@ -732,23 +732,26 @@ pub(super) fn dispatch(
                 .active_tab_ids
                 .get(&actor)
                 .and_then(|id| screen.core.tabs.get(id))
-                && let Some(parent) = tab
+            {
+                let active = tab
                     .get_plugin_ids_including_suppressed()
                     .into_iter()
                     .filter(|id| candidates.contains_key(id))
-                    .min()
-            {
-                screen
-                    .core
-                    .bus
-                    .senders
-                    .send_to_plugin(PluginInstruction::CompactToggle {
-                        actor,
-                        parent,
-                        load_id: candidates[&parent],
-                        notification_end,
-                    })
-                    .context("route compact toggle to active bar")?;
+                    .min();
+                if let Some(parent) = active.or_else(|| candidates.keys().copied().min()) {
+                    screen
+                        .core
+                        .bus
+                        .senders
+                        .send_to_plugin(PluginInstruction::CompactToggle {
+                            dismiss_only: active.is_none(),
+                            actor,
+                            parent,
+                            load_id: candidates[&parent],
+                            notification_end,
+                        })
+                        .context("route compact toggle")?;
+                }
             }
         },
         ScreenInstruction::GetCurrentTabInfo {

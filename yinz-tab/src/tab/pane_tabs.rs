@@ -169,7 +169,10 @@ impl Tab {
             .iter()
             .position(|slot| slot.pane_id() == Some(pane.pid()))
             .or_else(|| mounted.and_then(|tabs| tabs.blank_slot));
-        if let Some(index) = displayed {
+        // A projected sibling must retain the selection and metadata used to build its run.
+        if let Some(index) = displayed
+            && pane.tooltip_owner().is_none()
+        {
             layout.active = index;
             // This member's live map already travels on the outer pane.
             layout.tabs[index].metadata.clear();

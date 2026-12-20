@@ -380,6 +380,7 @@ impl SessionLayoutMetadata {
     ) {
         let mut update_cmd_in_pane_metadata = |pane_layout_metadata: &mut PaneLayoutMetadata| {
             if let PaneId::Plugin(id) = pane_layout_metadata.id
+                && !pane_layout_metadata.projected
                 && let Some(run_plugin) = plugin_ids_to_run_plugins.remove(&id)
             {
                 pane_layout_metadata.run =
@@ -608,6 +609,7 @@ pub struct TabLayoutMetadata {
 
 #[derive(Debug, Clone)]
 pub struct PaneLayoutMetadata {
+    projected: bool,
     metadata: yinz_types::data::PaneMetadataMap,
     pub pane_tabs: Option<yinz_types::pane_tabs::PaneTabsLayout>,
     id: PaneId,
@@ -624,6 +626,13 @@ pub struct PaneLayoutMetadata {
 }
 
 impl PaneLayoutMetadata {
+    // Keep the source ID for extraction, but never refresh this run from the source guest.
+    pub fn project_plugin(&mut self, plugin: RunPluginOrAlias) {
+        self.projected = true;
+        self.run = Some(Run::Plugin(plugin));
+        self.title = None;
+    }
+
     /// For a saved session: resume this pane's agent on restore only if it is running now.
     ///
     /// A restored pane's `run` still carries the record it was started from, which says nothing
@@ -709,6 +718,7 @@ impl PaneLayoutMetadata {
             command.require_cwd = false;
         }
         PaneLayoutMetadata {
+            projected: false,
             metadata: Default::default(),
             pane_tabs: None,
             id,

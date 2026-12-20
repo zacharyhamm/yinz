@@ -875,7 +875,8 @@ Raw before and final samples, all in milliseconds:
 
 The bundled compact bar installs its transient key for each attachment.
 A configured key sends a directed `toggle_tooltip` to the parent on the
-active tab. Shared parents use the callback client from `GetPluginIds` and
+active tab. Without a matching active bar, the key can only dismiss existing
+help for that attachment and key. Shared parents use the callback client from `GetPluginIds` and
 handle the internal `compact_attach` and `compact_detach` pipes. Keep mode,
 keys, active tab and display rows per callback client.
 

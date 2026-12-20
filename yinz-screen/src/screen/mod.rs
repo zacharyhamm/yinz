@@ -4298,6 +4298,28 @@ impl Screen {
             } else {
                 tab.stack_list_serialization_geoms()
             };
+            let project = |p: &dyn Pane, pane: &mut PaneLayoutMetadata| {
+                tab.omit_tooltip_slot(p, &mut pane.pane_tabs);
+                if p.tooltip_owner().is_some() {
+                    let tabs = pane.pane_tabs.as_ref()?;
+                    let slot = &tabs.tabs[tabs.active];
+                    // Mount validated the descriptor. Resolve it without starting a source guest.
+                    let mut plugin = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+                        &slot.location,
+                        &Some(slot.configuration.clone()),
+                        None,
+                        slot.initial_cwd.clone(),
+                    )
+                    .inspect_err(|e| log::error!("cannot restore pane tab: {e}"))
+                    .ok()?;
+                    if slot.initial_cwd.is_some() {
+                        plugin = plugin.with_initial_cwd(slot.initial_cwd.clone());
+                    }
+                    plugin.populate_run_plugin_if_needed(&self.core.plugin_aliases);
+                    pane.project_plugin(plugin);
+                }
+                Some(())
+            };
             let tiled_panes: Vec<(PaneId, PaneLayoutMetadata)> = tab
                 .get_tiled_panes()
                 .map(|(pane_id, p)| {
@@ -4322,8 +4344,7 @@ impl Screen {
                 } else {
                     tab.hidden_stack_list_members_for_serialization(false)
                 })
-                .filter(|(_, p, _)| p.tooltip_owner().is_none())
-                .map(|(pane_id, p, mut geom)| {
+                .filter_map(|(pane_id, p, mut geom)| {
                     if p.is_builtin_tab_bar() && !geom.is_stacked() {
                         geom.rows.constraint = p.configured_rows().constraint;
                     }
@@ -4365,11 +4386,11 @@ impl Screen {
                                 .map(|member| member.metadata().clone())
                         },
                     );
-                    tab.omit_tooltip_slot(p, &mut pane.pane_tabs);
-                    (
+                    project(p, &mut pane)?;
+                    Some((
                         pane_id,
                         purpose.apply_agent(pane, p.terminal().and_then(|term| term.agent_info())),
-                    )
+                    ))
                 })
                 .collect();
             let floating_panes: Vec<(PaneId, PaneLayoutMetadata)> = if for_warp {
@@ -4389,8 +4410,7 @@ impl Screen {
                     None => (*pane_id, p.as_ref(), p.position_and_size()),
                 }
             }))
-            .filter(|(_, p, _)| p.tooltip_owner().is_none())
-            .map(|(pane_id, p, geom)| {
+            .filter_map(|(pane_id, p, geom)| {
                 let focused_clients: Vec<ClientId> = active_pane_ids
                     .iter()
                     .filter_map(|(c_id, p_id)| {
@@ -4429,11 +4449,11 @@ impl Screen {
                             .map(|member| member.metadata().clone())
                     },
                 );
-                tab.omit_tooltip_slot(p, &mut pane.pane_tabs);
-                (
+                project(p, &mut pane)?;
+                Some((
                     pane_id,
                     purpose.apply_agent(pane, p.terminal().and_then(|term| term.agent_info())),
-                )
+                ))
             })
             .collect();
             (tiled_panes, floating_panes, hide_floating_panes)

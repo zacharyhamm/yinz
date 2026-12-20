@@ -593,14 +593,15 @@ fn compact_tooltip_shared_bar_uses_the_acting_attachment() {
 fn compact_tooltip_follows_its_owner_across_real_tab_switches() {
     use yinz_cli::args::CliAction;
     let layout = r#"layout {
-        default_tab_template {
+        tab_template name="with_bar" {
             children
             pane size=1 borderless=true {
                 plugin location="yinz:compact-bar" { tooltip "Ctrl y"; }
             }
         }
-        tab name="home" focus=true { pane command="/bin/sh" { args "-c" "echo HOME-PTY && cat"; }; }
-        tab name="away" { pane command="/bin/sh" { args "-c" "echo AWAY-PTY && cat"; }; }
+        with_bar name="home" focus=true { pane command="/bin/sh" { args "-c" "echo HOME-PTY && cat"; }; }
+        with_bar name="away" { pane command="/bin/sh" { args "-c" "echo AWAY-PTY && cat"; }; }
+        tab name="plain" { pane command="/bin/sh" { args "-c" "echo PLAIN-PTY && cat"; }; }
     }"#;
     let size = Size {
         cols: 240,
@@ -685,6 +686,22 @@ fn compact_tooltip_follows_its_owner_across_real_tab_switches() {
         assert_ne!(fresh, previous);
         previous = fresh;
     }
+    peer.send_stdin(&keys::ctrl('t'));
+    peer.send_stdin(&keys::key('3'));
+    peer.wait_until("help follows to a tab without a bar", |g| {
+        g.contains("PLAIN-PTY") && g.contains("Quit")
+    });
+    assert_eq!(tooltip(2, Some("Normal")), previous);
+    peer.send_stdin(&keys::ctrl('y'));
+    peer.wait_until("owner dismisses without a bar", |g| {
+        g.contains("PLAIN-PTY") && !g.contains("Quit")
+    });
+    peer.send_stdin(&keys::ctrl('y'));
+    peer.send_stdin(b"still-plain");
+    peer.wait_until("terminal receives subsequent input", |g| {
+        g.contains("still-plain")
+    });
+    assert_eq!(tooltip(2, None), None);
     peer.quit();
     session.quit();
 }

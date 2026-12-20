@@ -340,6 +340,7 @@ pub enum PluginInstruction {
         source_pane_id: Option<PaneId>,
     },
     CompactToggle {
+        dismiss_only: bool,
         actor: ClientId,
         parent: PluginId,
         load_id: u64,

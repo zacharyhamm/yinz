@@ -12846,12 +12846,12 @@ fn compact_tooltip_selection_cannot_cross_parent_reload() {
         .insert(parent, vec![]);
     let (shutdown, _rx) = tokio::sync::mpsc::channel(1);
     bridge
-        .compact_toggle(parent, selected, actor, shutdown.clone(), None)
+        .compact_toggle(false, parent, selected, actor, shutdown.clone(), None)
         .unwrap();
     assert!(bridge.cached_events_for_pending_plugins[&parent].is_empty());
 
     bridge
-        .compact_toggle(parent, replacement, actor, shutdown, None)
+        .compact_toggle(false, parent, replacement, actor, shutdown, None)
         .unwrap();
     assert_eq!(bridge.cached_events_for_pending_plugins[&parent].len(), 1);
 }
@@ -12970,6 +12970,11 @@ fn queued_compact_tooltip(first: &str, disconnect: bool) {
         return;
     }
     let before = test.bridge.cached_events_for_pending_plugins[&child].len();
+    let (_, load) = test.bridge.compact_candidate(parent).unwrap();
+    test.bridge
+        .compact_toggle(true, parent, load, loader, shutdown.clone(), None)
+        .unwrap();
+    assert!(!test.bridge.closing_tooltips.contains(&child));
     for destination in [Some(child), None] {
         test.bridge
             .pipe_messages(
@@ -12996,6 +13001,10 @@ fn queued_compact_tooltip(first: &str, disconnect: bool) {
     toggle(&mut test.bridge);
     assert!(test.bridge.closing_tooltips.contains(&child));
     let replacement = PluginId::new(test.bridge.next_plugin_id);
+    test.bridge
+        .compact_toggle(true, parent, load, actor, shutdown.clone(), None)
+        .unwrap();
+    assert_eq!(PluginId::new(test.bridge.next_plugin_id), replacement);
     toggle(&mut test.bridge);
     assert_ne!(replacement, child);
     release.send(()).unwrap();

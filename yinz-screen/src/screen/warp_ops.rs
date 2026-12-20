@@ -74,8 +74,14 @@ impl PreparedTabWarp {
             );
         for ((metadata, pane_tabs), &id) in maps.zip(&self.slots) {
             if let Some(pane) = tab.get_pane_with_id(id) {
-                metadata.clone_from(pane.metadata());
                 *pane_tabs = tab.pane_tabs_layout_for_warp(pane);
+                if pane.tooltip_owner().is_some() {
+                    if let Some(tabs) = pane_tabs {
+                        *metadata = std::mem::take(&mut tabs.tabs[tabs.active].metadata);
+                    }
+                } else {
+                    metadata.clone_from(pane.metadata());
+                }
             }
         }
     }
@@ -1258,10 +1264,6 @@ impl Screen {
             tab.get_pane_with_id(*id)
                 .is_none_or(|p| p.tooltip_owner().is_none())
         });
-        if transfer_ids.is_empty() {
-            return Err("this tab has no panes to move".into());
-        }
-
         let name = Some(tab.name().to_owned()).filter(|name| !name.is_empty());
         let user_named = tab.is_user_named();
         let viewport = tab.size();
@@ -1271,6 +1273,9 @@ impl Screen {
         // time the screen has stopped changing.
         let (tiled, floating, hide_floating_panes) =
             self.tab_panes_for_layout(tab_index, tab, false, LayoutPurpose::Warp);
+        if transfer_ids.is_empty() && tiled.is_empty() && floating.is_empty() {
+            return Err("this tab has no panes to move".into());
+        }
         let manifests =
             |panes: &[(PaneId, PaneLayoutMetadata)]| -> Vec<(PaneId, PaneLayoutManifest)> {
                 panes
@@ -1283,6 +1288,7 @@ impl Screen {
                         // arrives too. See `carried_caption` for what stays behind.
                         manifest.title = tab
                             .get_pane_with_id(*pane_id)
+                            .filter(|p| p.tooltip_owner().is_none())
                             .and_then(carried_caption)
                             .or(manifest.title);
                         (*pane_id, manifest)

@@ -1415,6 +1415,7 @@ impl PluginBridge {
 
     pub(crate) fn compact_toggle(
         &mut self,
+        dismiss_only: bool,
         parent: PluginId,
         load_id: u64,
         actor: ClientId,
@@ -1422,8 +1423,35 @@ impl PluginBridge {
         notification_end: Option<NotificationEnd>,
     ) -> Result<()> {
         // A reload can reuse the pane ID while Screen selects the active bar.
-        if !self.load_is_current(parent, load_id) {
+        if !self.load_is_current(parent, load_id) || !self.client_is_connected(&actor) {
             return Ok(());
+        }
+        if dismiss_only {
+            // An inactive parent has stale tab state. Never ask it to launch.
+            let Some(key) = self
+                .compact_parents
+                .get(&parent)
+                .and_then(|run| run.configuration.inner().get("tooltip"))
+            else {
+                return Ok(());
+            };
+            let Some(id) = self.tooltips.iter().find_map(|(id, (owner, run))| {
+                (*owner == actor
+                    && !self.closing_tooltips.contains(id)
+                    && run.configuration.inner().get("tooltip") == Some(key))
+                .then_some(*id)
+            }) else {
+                return Ok(());
+            };
+            self.closing_tooltips.insert(id);
+            let pipe = PipeMessage::new(
+                PipeSource::Plugin(parent),
+                "toggle_persisted_tooltip",
+                &None,
+                &Some([("compact_dismiss".into(), String::new())].into()),
+                true,
+            );
+            return self.send_tooltip_pipe(id, actor, pipe, shutdown, notification_end);
         }
         self.pipe_with_origin(
             vec![(
@@ -1531,6 +1559,17 @@ impl PluginBridge {
             &Some(message.message_args),
             true,
         );
+        self.send_tooltip_pipe(id, actor, pipe, shutdown, None)
+    }
+
+    fn send_tooltip_pipe(
+        &mut self,
+        id: PluginId,
+        actor: ClientId,
+        pipe: PipeMessage,
+        shutdown: Sender<()>,
+        notification_end: Option<NotificationEnd>,
+    ) -> Result<()> {
         let mut deliveries = vec![];
         if !self.admit_pipe(
             true,
@@ -1543,7 +1582,7 @@ impl PluginBridge {
         ) {
             return self.unload_plugin(id);
         }
-        self.schedule_pipes(deliveries, shutdown, None);
+        self.schedule_pipes(deliveries, shutdown, notification_end);
         Ok(())
     }
 

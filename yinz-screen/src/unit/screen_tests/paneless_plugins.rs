@@ -2842,6 +2842,9 @@ fn mount_compact_tooltip(
         descriptor("Files", "yinz:strider"),
         descriptor("Other", "yinz:status-bar"),
     ];
+    tabs[1].metadata.insert("saved".into(), true.into());
+    tabs[1].configuration.insert("view".into(), "tree".into());
+    tabs[1].initial_cwd = Some("/files".into());
     tabs.truncate(slots);
     harness
         .screen
@@ -2963,22 +2966,113 @@ fn release_tooltip_tab_terminals(
 }
 
 #[test]
-fn compact_tooltip_whole_tab_departure_does_not_load_a_dormant_sibling() {
+fn compact_tooltip_displayed_preserves_siblings_on_save_dump_and_warp() {
+    use yinz_session::session_serialization::serialize_session_layout;
+
     let mut harness = Harness::new();
-    mount_compact_tooltip(&mut harness, 0, 3);
+    let id = mount_compact_tooltip(&mut harness, 2, 3);
+    let other = PluginId::new(8);
     let screen = &mut harness.screen;
-    let (tab, terminals, prepared) = screen.check_tab_can_be_warped(None, CLIENT).unwrap();
-    assert_eq!(terminals, [TerminalId::new(1)]);
-    let released = release_tooltip_tab_terminals(terminals);
     screen
-        .take_released_tab_for_warp(None, tab, released, prepared)
+        .pane_tab_loaded(id, 2, 1, Ok((other, run("yinz:status-bar"))))
         .unwrap();
-    assert!(!harness.has_pane(PLUGIN));
-    assert!(closes_pty_pane(&harness.pty_instructions(), PLUGIN));
+    screen
+        .update_pane_metadata(PaneId::Plugin(other), "live".into(), Some(true.into()))
+        .unwrap();
+    screen
+        .pane_tabs_command(PaneTabsCommand::Select { id, index: 0 }, CLIENT)
+        .unwrap();
+    screen
+        .update_pane_metadata(PaneId::Plugin(PLUGIN), "private".into(), Some(true.into()))
+        .unwrap();
+    let tab = TabId::new(0);
+    let mut expected = screen.core.tabs[&tab]
+        .pane_tabs_info(id)
+        .unwrap()
+        .tabs
+        .into_iter()
+        .skip(1)
+        .map(|slot| slot.descriptor)
+        .collect::<Vec<_>>();
+    expected[1].metadata = [("live".into(), true.into())].into();
+    let mut expected = PaneTabsLayout {
+        active: 0,
+        tabs: expected,
+    };
+    for mut metadata in [
+        screen.session_save_layout_metadata(None),
+        screen.get_layout_metadata(None, Some(tab)),
+    ] {
+        metadata.update_plugin_cmds(
+            [(PLUGIN, run("yinz:compact-bar").get_run_plugin().unwrap())].into(),
+        );
+        let (kdl, _) = serialize_session_layout(metadata.into()).unwrap();
+        let layout = yinz_config::kdl::layout::from_kdl(&kdl, None, None, None).unwrap();
+        let float = &layout.tabs[0].2[0];
+        assert_eq!(float.pane_tabs.as_ref(), Some(&expected));
+        assert!(float.metadata.is_empty());
+    }
+    harness.plugin.try_iter().for_each(drop);
+    let (_, terminals, prepared) = screen.check_tab_can_be_warped(Some(tab), CLIENT).unwrap();
+    let moved = screen
+        .take_released_tab_for_warp(
+            None,
+            tab,
+            release_tooltip_tab_terminals(terminals),
+            prepared,
+        )
+        .unwrap();
+    let float = &moved.floating_layout[0];
+    assert_eq!(
+        float.metadata,
+        std::mem::take(&mut expected.tabs[0].metadata)
+    );
+    assert_eq!(float.pane_tabs.as_ref(), Some(&expected));
+    let Some(Run::Plugin(plugin)) = &float.run else {
+        panic!("missing projected plugin")
+    };
+    assert_eq!(plugin.location_string(), "yinz:strider");
+    assert_eq!(plugin.get_initial_cwd(), Some("/files".into()));
+    assert_eq!(plugin.get_configuration().unwrap().inner()["view"], "tree");
     assert!(!harness
         .plugin
         .try_iter()
         .any(|(op, _)| matches!(op, PluginInstruction::LoadPaneTab { .. })));
+}
+
+#[test]
+fn compact_tooltip_whole_tab_departure_does_not_load_a_dormant_sibling() {
+    for active in [0, 2] {
+        let mut harness = Harness::new();
+        mount_compact_tooltip(&mut harness, active, 3);
+        if active == 2 {
+            // Other was requested before departure and has not landed.
+            assert!(harness
+                .plugin
+                .try_iter()
+                .any(|(op, _)| matches!(op, PluginInstruction::LoadPaneTab { index: 2, .. })));
+        }
+        let screen = &mut harness.screen;
+        let (tab, terminals, prepared) = screen.check_tab_can_be_warped(None, CLIENT).unwrap();
+        assert_eq!(terminals, [TerminalId::new(1)]);
+        let released = release_tooltip_tab_terminals(terminals);
+        let moved = screen
+            .take_released_tab_for_warp(None, tab, released, prepared)
+            .unwrap();
+        let float = &moved.floating_layout[0];
+        let tabs = float.pane_tabs.as_ref().unwrap();
+        assert_eq!(tabs.active, active.saturating_sub(1));
+        let Some(Run::Plugin(plugin)) = &float.run else {
+            panic!("missing sibling")
+        };
+        assert_eq!(plugin.location_string(), tabs.tabs[tabs.active].location);
+        assert!(!harness.has_pane(PLUGIN));
+        assert!(closes_pty_pane(&harness.pty_instructions(), PLUGIN));
+        assert!(!harness
+            .plugin
+            .try_iter()
+            .any(|(op, _)| matches!(op, PluginInstruction::LoadPaneTab { .. })));
+    }
 }
 
 #[test]

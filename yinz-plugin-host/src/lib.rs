@@ -1542,12 +1542,14 @@ pub fn plugin_thread_main(
                 plugin_bridge.pipe_messages(pipe_messages, shutdown_send.clone(), None)?;
             },
             PluginInstruction::CompactToggle {
+                dismiss_only,
                 actor,
                 parent,
                 load_id,
                 notification_end,
             } => {
                 plugin_bridge.compact_toggle(
+                    dismiss_only,
                     parent,
                     load_id,
                     actor,
