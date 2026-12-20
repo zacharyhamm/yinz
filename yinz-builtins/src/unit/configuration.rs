@@ -1091,6 +1091,7 @@ fn locked_preset_captures_unlock_key_and_updates_all_modes_without_changing_prim
             pane.shows(&format!("\"{suggestion}\""));
         }
         pane.press(chord);
+        pane.shows("apply/save");
         pane.shows(&format!("Unlock Toggle: {}", key(chord)));
         pane.mode(info);
         pane.shows(&format!("Unlock Toggle: {}", key(chord)));
@@ -1146,8 +1147,15 @@ fn unlock_navigation_and_capture_escape_return_without_closing() {
     // Enter always leaves a mode, so capture goes on.
     pane.press("Enter");
     pane.shows("[Enter new key]");
+    let capture = pane.text_at(30, 120);
+    assert!(capture.contains("Next key replaces the unlock toggle"));
+    assert!(capture.contains("<ESC> - cancel"));
+    for shortcut in ["<Ctrl a>", "<Ctrl c>", "<ENTER>", "<SPACE>"] {
+        assert!(!capture.contains(shortcut), "{capture}");
+    }
     pane.press("Esc");
     pane.hides("[Enter new key]");
+    pane.shows("apply/save");
     pane.close("Esc");
 }
 

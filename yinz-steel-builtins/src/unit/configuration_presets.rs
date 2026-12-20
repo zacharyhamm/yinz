@@ -2674,6 +2674,40 @@ fn rebind_ownership_follows_a_leader_that_was_replaced_or_restored() {
 }
 
 #[test]
+fn rebind_ownership_detects_a_second_toggle_when_only_the_action_changes() {
+    let mut config = LEADERS[0].config(&modifiers(&[Ctrl]));
+    for (mode, action) in [(Locked, switch(Normal)), (Normal, Action::Quit)] {
+        config
+            .keybinds
+            .get_input_mode_mut(&mode)
+            .insert(key("Super g"), vec![action]);
+    }
+    let mut draft = reopen(&config, &[]);
+    let row = apply(&mut draft, &mut config);
+    config
+        .keybinds
+        .get_input_mode_mut(&Normal)
+        .insert(key("Super g"), vec![switch(Locked)]);
+
+    update(&mut draft, &config);
+    assert!(draft.needs_recognition());
+    draft.recognize(&[&row]);
+    let field = ModifierField::Primary;
+    for mut editor in [draft, reopen(&config, &[&row])] {
+        assert!(editor.unconfirmed(field));
+        let choices = editor.choices(field);
+        let ctrl = choices
+            .iter()
+            .find(|choice| choice.leader == Some(key("Ctrl g")))
+            .unwrap();
+        assert_eq!(ctrl.other_leaders, [key("Super g")]);
+        editor.confirm(field, ctrl);
+        update(&mut editor, &config);
+        assert!(!editor.unconfirmed(field));
+    }
+}
+
+#[test]
 fn rebind_ownership_partial_second_toggle_is_not_inferred_away() {
     for leaders in &LEADERS[..2] {
         let mut config = leaders.config(&modifiers(&[Super]));

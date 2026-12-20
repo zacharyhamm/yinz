@@ -368,8 +368,8 @@ pub(crate) fn recheck(
 ) {
     if *ownership != FamilyOwnership::Unknown {
         let unowned = unowned(family, bindings, ownership);
-        let known = witness.union(acknowledged).cloned().collect();
-        if family_shaped(family, bindings, &unowned, &known).is_empty() {
+        // A witnessed slot can gain a leader action without changing its key.
+        if family_shaped(family, bindings, &unowned, acknowledged).is_empty() {
             witness.extend(
                 unowned
                     .into_iter()
@@ -387,14 +387,12 @@ pub(crate) fn recheck(
 fn accepts(family: Family, bindings: &Bindings, record: &Record, field: ModifierField) -> bool {
     let ownership = record.ownership.family(field);
     let owned = owned_slots(family, ownership);
-    let witness = record.witness.family(field);
     *ownership != FamilyOwnership::Unknown
         && owned
             .iter()
             .all(|(slot, action)| runs(bindings, slot, action))
-        && live_slots(family, bindings)
-            .iter()
-            .all(|slot| owned.contains_key(slot) || witness.contains(slot))
+        && witness(family, bindings, ownership)
+            .is_some_and(|unrelated| unrelated.is_subset(record.witness.family(field)))
 }
 
 /// Recognize a family from the layouts the presets generate.

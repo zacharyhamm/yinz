@@ -399,7 +399,13 @@ pub(crate) fn rebind(view: &Rebind<'_>, rows: usize, columns: usize) -> String {
     let message_row = (rows.saturating_sub(15) / 2 + 14)
         .min(rows.saturating_sub(2))
         .max(y + 10);
-    canvas.footer(
+    let help: &[&str] = if matches!(view.primary, Leader::Capturing) {
+        &[
+            "Next key replaces the unlock toggle. <ESC> - cancel",
+            "New toggle key or <ESC> to cancel",
+            "New key / <ESC>",
+        ]
+    } else {
         &[
             "Help: <←↓↑→> - navigate, <SPACE> - select, <ENTER> - apply, <Ctrl a> - save, <Ctrl c> - reset, <ESC> - close",
             "Help: <←↓↑→/SPACE> - navigate/select, <ENTER/Ctrl a> - apply/save, <Ctrl c> - reset, <ESC> - close",
@@ -407,11 +413,9 @@ pub(crate) fn rebind(view: &Rebind<'_>, rows: usize, columns: usize) -> String {
             "<←↓↑→>/<SPACE>/<ENTER>/<Ctrl a>/<Ctrl c>/<ESC>",
             "<←↓↑→/SPACE/ENTER/^a/^c/ESC>",
             "<↓↑/SPACE/ENTER/ESC>",
-        ],
-        message,
-        x,
-        message_row,
-    );
+        ]
+    };
+    canvas.footer(help, message, x, message_row);
     canvas.out
 }
 
