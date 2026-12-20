@@ -121,11 +121,19 @@ impl Runs {
 
 impl Held {
     fn writes(&self) -> Option<Vec<Mutation>> {
-        let header = if self.pending? == Pending::Release && self.revision != REV_ABSENT {
-            // After an unsaved rename the stored row still has the old owner.
-            rows::run_owned_mutation(&self.run, &self.base.owner(), self.revision)
-        } else {
-            rows::run_mutation(&self.run, self.revision)
+        let header = match self.pending? {
+            Pending::Release if self.revision != REV_ABSENT => {
+                rows::run_owned_mutation(&self.run, &self.base.owner(), self.revision)
+            },
+            // An unchanged live source must also force reconciliation after the pane leaves.
+            Pending::Adopt
+                if self.revision != REV_ABSENT
+                    && self.run.ended_at_ms.is_some()
+                    && self.base.ended_at_ms.is_none() =>
+            {
+                rows::run_owned_mutation(&self.run, &self.stored_as, self.revision)
+            },
+            _ => rows::run_mutation(&self.run, self.revision),
         };
         Some(std::iter::once(header).chain(self.new_rows()).collect())
     }

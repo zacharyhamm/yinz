@@ -448,19 +448,27 @@ fn obsolete_release_adds_its_entries_to_the_destination() {
 
 #[test]
 fn unsaved_adoption_that_ended_leaves_an_active_run_with_its_source() {
-    for source_ended in [false, true] {
+    for (source_writes, source_ended) in [(false, false), (true, false), (true, true)] {
         let db = Db::new();
         db.save(&stored_run("x", 7));
         let mut destination = Server::new(&db, "h1", "destination");
         destination.update(vec![agent(3, "x"), shell(4)]);
         destination.append(X, "destination");
+        fail_writes(&db);
+        assert!(destination.persist().is_err());
+        db.heal();
         destination.update(vec![shell(4)]);
         let mut source = stored_run("x", 7);
         if source_ended {
             source = closed(source);
         }
-        source = with_entries(source, vec![entry(1, "original"), entry(2, "source")]);
-        db.save(&source);
+        let mut texts = vec!["original"];
+        if source_writes {
+            source = with_entries(source, vec![entry(1, "original"), entry(2, "source")]);
+            db.save(&source);
+            texts.push("source");
+        }
+        texts.push("destination");
         destination.persist().unwrap();
         let stored = db.header(X);
         if source_ended {
@@ -468,10 +476,10 @@ fn unsaved_adoption_that_ended_leaves_an_active_run_with_its_source() {
             assert_eq!((stored.pane_id, stored.ended_at_ms), (3, Some(99)));
         } else {
             source.entries.clear();
-            source.revision = 3;
+            source.revision = texts.len() as u64;
             assert_eq!(stored, source);
         }
-        assert_eq!(stored_texts(&db), ["original", "source", "destination"]);
+        assert_eq!(stored_texts(&db), texts);
         assert!(destination.runs.held.is_empty());
     }
 }
