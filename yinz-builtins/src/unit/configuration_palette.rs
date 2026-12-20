@@ -1299,6 +1299,69 @@ fn going_back_to_the_field_list_keeps_earlier_fields() {
 }
 
 #[test]
+fn back_to_argument_corrects_the_same_action() {
+    let mut state = snapshot(section("context_menu", vec![section("First", vec![])]));
+    state
+        .templates
+        .insert("context_menu/*".into(), vec![leaf("Write")]);
+    let mut editor = Editor::open(state, "context_menu");
+    editor.choose_all(&["entry:0", "children"]);
+    let actions = editor.view.clone();
+    let add = |editor: &mut Editor| {
+        editor.choose_all(&["add", "template:0"]);
+        editor.act("add-argument", json!({}));
+    };
+    let keep = |editor: &mut Editor, byte: &str| {
+        editor.submit(json!({"type": "Number", "value": byte}));
+        editor.submit(json!({}));
+    };
+    add(&mut editor);
+    let argument = editor.view.clone();
+    keep(&mut editor, "65");
+    editor.back(&argument);
+    keep(&mut editor, "66");
+    editor.back(&actions);
+    add(&mut editor);
+    keep(&mut editor, "67");
+    editor.choose("save");
+    editor.apply(SESSION);
+    assert_eq!(
+        editor.state.clients["1"][0].children[0].children,
+        [66, 67].map(|byte| node("Write", vec![json!(byte)], vec![]))
+    );
+}
+
+#[test]
+fn bind_alias_shows_location_in_collision_and_layer_reviews() {
+    let plugins = |url| section("plugins", vec![location("bind", url)]);
+    let mut state = layers(
+        plugins("yinz:strider"),
+        plugins("yinz:strider"),
+        plugins("yinz:about"),
+    );
+    state
+        .templates
+        .insert("plugins".into(), vec![location("bind", "yinz:tab-bar")]);
+    let mut editor = Editor::open(state, "plugins");
+    editor.choose_all(&["add", "template:0"]);
+    editor.submit(json!({}));
+    assert_eq!(
+        editor.view["title"],
+        escape_literal("Replace bind? Existing entry: location=yinz:strider")
+    );
+    editor.approve();
+    editor.choose("save");
+    editor.apply(PERMANENT);
+    assert!(editor.writes.is_empty());
+    assert_eq!(
+        editor.view["description"],
+        escape_literal("plugins / bind, saved configuration: location=yinz:about")
+    );
+    editor.approve();
+    assert_eq!(editor.state.saved[0], plugins("yinz:tab-bar"));
+}
+
+#[test]
 fn back_to_a_new_action_corrects_it_and_add_can_repeat_it() {
     let write = |text: &str| node("WriteChars", vec![json!(text)], vec![]);
     let mut state = snapshot(section("context_menu", vec![section("First", vec![])]));

@@ -690,7 +690,7 @@ pub(super) fn same(path: &[String], left: &[&Node], right: &[&Node]) -> bool {
 }
 
 /// Whether this path names a key mode whose entries each bind one chord.
-pub(super) fn holds_bindings(path: &[String]) -> bool {
+pub(crate) fn holds_bindings(path: &[String]) -> bool {
     matches!(path, [root, mode] if root == "keybinds" && concrete_mode(mode))
 }
 

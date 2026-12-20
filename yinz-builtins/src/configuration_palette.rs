@@ -1,12 +1,17 @@
 use crate::{
     configuration_drafts::{
-        entries_at, is_chord_node, key, startup_only, Commit, Draft, Layer, NodeId, Pending,
-        PendingChange, Replacement, Scalar,
+        entries_at, holds_bindings, is_chord_node, key, startup_only, Commit, Draft, Layer, NodeId,
+        Pending, PendingChange, Replacement, Scalar,
     },
     session_palette::single_line,
 };
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::BTreeMap, fmt::Display, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    fmt::Display,
+    rc::Rc,
+};
 use yinz_plugin_sdk::{
     palette::{
         self, choice, escape_literal, ActionList, Choice, Field, Form, Input, Outcome, Page,
@@ -413,7 +418,7 @@ fn replaced_values(replaces: &[Replacement]) -> Result<String, Error> {
         };
         let (path, mut value) = named_value(replacement);
         if let Some(nodes) = &replacement.effective {
-            let result = describe_values(nodes, replacement.section);
+            let result = describe_values(nodes, replacement);
             let result = if result.is_empty() {
                 "present"
             } else {
@@ -447,15 +452,16 @@ fn replaced_values(replaces: &[Replacement]) -> Result<String, Error> {
 fn named_value(replacement: &Replacement) -> (String, String) {
     (
         title(&replacement.path),
-        describe_values(&replacement.current, replacement.section),
+        describe_values(&replacement.current, replacement),
     )
 }
 
-fn describe_values(nodes: &[Node], section: bool) -> String {
+fn describe_values(nodes: &[Node], replacement: &Replacement) -> String {
+    let mode = matches!(replacement.path.as_slice(), [parent @ .., _] if holds_bindings(parent));
     let mut values: Vec<_> = match nodes {
         [] => vec!["not set".to_owned()],
-        nodes if section => nodes.iter().map(section_value).collect(),
-        nodes => nodes.iter().map(value).collect(),
+        nodes if replacement.section => nodes.iter().map(section_value).collect(),
+        nodes => nodes.iter().map(|node| value(node, mode)).collect(),
     };
     values.retain(|value| !value.is_empty());
     values.join("; ")
@@ -847,7 +853,7 @@ enum Slot {
 /// The values on one node page. Leaving the page drops them.
 #[derive(Clone)]
 struct Local {
-    place: Place,
+    place: Rc<Cell<Place>>,
     node: Node,
     /// The values when the page opened or was last kept. Where `node` differs, this page
     /// changed them. Where the draft differs, another page did.
@@ -857,7 +863,7 @@ struct Local {
 impl Local {
     fn new(place: Place, node: Node) -> Self {
         Self {
-            place,
+            place: Rc::new(Cell::new(place)),
             opened: node.clone(),
             node,
         }
@@ -865,7 +871,7 @@ impl Local {
 
     /// Take over what other pages have kept in the draft, and leave this page's own edits.
     fn refresh(&mut self, draft: &Draft) -> Result<(), Error> {
-        let Place::At(id) = self.place else {
+        let Place::At(id) = self.place.get() else {
             return Ok(());
         };
         let now = draft.entry(id).map_err(message)?.node();
@@ -926,7 +932,7 @@ fn node_form(draft: &Shared, mut local: Local) -> Response {
     let path = {
         let draft = draft.borrow();
         local.refresh(&draft)?;
-        match local.place {
+        match local.place.get() {
             Place::At(id) => draft.path(id).map_err(message)?,
             Place::Below(parent) => {
                 let mut path = draft.path(parent).map_err(message)?;
@@ -1105,10 +1111,21 @@ fn keep(draft: &Shared, typed: Node, page: &NodePage) -> Response {
         ..page.borrow().clone()
     };
     local.refresh(&draft.borrow())?;
-    let (place, node) = (local.place, local.node);
-    let binding = node.name == "bind";
-    let chord = is_chord_node(&node.name);
-    let label = if chord { chords(&node) } else { key(&node) };
+    let (place, node) = (local.place.get(), local.node);
+    let chord = is_chord_node(&node.name) && {
+        let draft = draft.borrow();
+        let parent = match place {
+            Place::Below(parent) => parent,
+            Place::At(id) => draft.parent(id).map_err(message)?,
+        };
+        holds_bindings(&draft.path(parent).map_err(message)?)
+    };
+    let binding = chord && node.name == "bind";
+    let label = if chord {
+        chords(&node)
+    } else {
+        node.name.clone()
+    };
     let (change, existing) = {
         let draft = draft.borrow();
         let mut existing = vec![];
@@ -1139,7 +1156,7 @@ fn keep(draft: &Shared, typed: Node, page: &NodePage) -> Response {
         let id = apply(&mut draft.borrow_mut(), &change)?;
         let mut page = page.borrow_mut();
         // Back can restore this form after an insert. Further edits belong to that entry.
-        page.place = Place::At(id);
+        page.place.set(Place::At(id));
         page.node = typed.clone();
         page.opened = typed.clone();
         // The draft can spell a chord in another way than the user typed it.
@@ -1157,7 +1174,7 @@ fn keep(draft: &Shared, typed: Node, page: &NodePage) -> Response {
     }
     let values: Vec<_> = existing
         .iter()
-        .map(value)
+        .map(|node| value(node, chord))
         .filter(|value| !value.is_empty())
         .collect();
     let values = if values.is_empty() {
@@ -1198,9 +1215,24 @@ fn apply(draft: &mut Draft, change: &Change) -> Result<NodeId, Error> {
 
 fn add_argument(draft: &Shared, local: Local) -> Response {
     let draft = draft.clone();
+    let opened = local.place.get();
     show(new_value("Argument", move |_, value| {
         let mut local = local.clone();
-        local.node.arguments.push(value);
+        // After an insert, Back edits this slot in the kept entry, including any later arguments.
+        if let (Place::Below(_), Place::At(id)) = (opened, local.place.get()) {
+            let index = local.node.arguments.len();
+            let kept = draft.borrow().entry(id).map_err(message)?.node();
+            local.opened = kept.clone();
+            local.node = kept;
+            let argument = local
+                .node
+                .arguments
+                .get_mut(index)
+                .ok_or_else(|| message("The argument is no longer in this entry"))?;
+            *argument = value;
+        } else {
+            local.node.arguments.push(value);
+        }
         node_form(&draft, local)
     })?)
 }
@@ -1363,20 +1395,20 @@ fn chords(node: &Node) -> String {
 }
 
 /// An entry's values without its name. A binding's value is its actions.
-fn value(node: &Node) -> String {
+fn value(node: &Node, in_mode: bool) -> String {
     let nested = |separator| {
         let nested: Vec<_> = node
             .children
             .iter()
             .map(|child| {
-                format!("{} {}", child.name, value(child))
+                format!("{} {}", child.name, value(child, false))
                     .trim_end()
                     .to_owned()
             })
             .collect();
         nested.join(separator)
     };
-    if is_chord_node(&node.name) {
+    if in_mode && is_chord_node(&node.name) {
         return nested(", ");
     }
     let quoted = |value: &Value| match value {
@@ -1396,10 +1428,13 @@ fn value(node: &Node) -> String {
 
 /// A section's own values and the order of its entries.
 fn section_value(node: &Node) -> String {
-    let own = value(&Node {
-        children: vec![],
-        ..node.clone()
-    });
+    let own = value(
+        &Node {
+            children: vec![],
+            ..node.clone()
+        },
+        false,
+    );
     let names: Vec<_> = node
         .children
         .iter()
@@ -1414,7 +1449,14 @@ fn section_value(node: &Node) -> String {
 fn title(path: &[String]) -> String {
     let parts: Vec<_> = path
         .iter()
-        .map(|part| {
+        .enumerate()
+        .map(|(index, part)| {
+            if index == 1
+                && path[0] == "plugins"
+                && matches!(part.as_str(), "bind:[]" | "unbind:[]")
+            {
+                return part.trim_end_matches(":[]").to_owned();
+            }
             let chords = part.strip_prefix("bind:").and_then(|chords| {
                 let chords: Vec<String> = serde_json::from_str(chords).ok()?;
                 (!chords.is_empty()).then(|| chords.join(" "))
