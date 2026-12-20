@@ -854,6 +854,7 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
             true,
             json!([]),
         ),
+        ("hegeltest", None, json!("dev"), true, json!([])),
         ("tempfile", None, json!("dev"), false, json!([])),
         (
             "yinz-plugin-sdk",
