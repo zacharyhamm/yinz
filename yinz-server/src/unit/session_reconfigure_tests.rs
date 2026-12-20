@@ -8997,6 +8997,58 @@ plugin_runners { sibling "R"; }"#,
     }
 
     #[test]
+    fn guarded_rebind_checks_peers_when_saving_an_earlier_local_edit() {
+        let peer = ClientId::new(2);
+        let f = Fixture::new(&[CLIENT, peer]);
+        f.with(|session| session.report_keyboard_support(CLIENT, true));
+        let expected = || {
+            let mut expected = f.expected(CLIENT);
+            expected.kitty_keyboard = Some(true);
+            expected
+        };
+        let exit = |chord| {
+            (
+                InputMode::Locked,
+                key(chord),
+                vec![Action::SwitchToMode {
+                    input_mode: InputMode::Normal,
+                }],
+            )
+        };
+        let edit = (
+            vec![exit("Ctrl m")],
+            vec![(InputMode::Locked, key("Ctrl g"))],
+        );
+        assert_eq!(
+            f.guarded(CLIENT, edit, false, expected()),
+            RebindOutcome::Applied
+        );
+        let before = f.untouched();
+        assert_conflict(
+            f.guarded(CLIENT, Default::default(), true, expected()),
+            "another client",
+        );
+        assert_eq!(f.untouched(), before);
+
+        // A peer's own unsaved exit survives the shared save.
+        let alternative = (vec![exit("F6")], vec![]);
+        assert_eq!(
+            f.guarded(peer, alternative, false, f.expected(peer)),
+            RebindOutcome::Applied
+        );
+        assert_eq!(
+            f.guarded(CLIENT, Default::default(), true, expected()),
+            RebindOutcome::Saved
+        );
+        let bindings = f.client_config(peer).keybinds;
+        assert_eq!(bound(&bindings, InputMode::Locked, "Ctrl g"), None);
+        assert_eq!(
+            bound(&bindings, InputMode::Locked, "F6"),
+            Some(exit("F6").2)
+        );
+    }
+
+    #[test]
     fn guarded_rebind_keeps_two_clients_independent() {
         let other = ClientId::new(2);
         let f = Fixture::new(&[CLIENT, other]);

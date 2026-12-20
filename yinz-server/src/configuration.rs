@@ -2790,6 +2790,7 @@ impl SessionMetaData {
     /// is the reason for a conflict, which changed nothing.
     fn apply_guarded_rebind(
         &mut self,
+        peers: &[ClientId],
         client_id: ClientId,
         rebind: yinz_bus::server_instruction::GuardedRebind,
     ) -> Result<Option<GuardedSave>, String> {
@@ -2852,6 +2853,38 @@ impl SessionMetaData {
             );
             let patches = editor::keybinding_patches(&changes)?;
             let saved = editor::apply(&staged.saved_config, &patches)?;
+            if !peers.is_empty() && !changes.is_empty() {
+                // A save includes earlier unsaved edits and overlays those slots on each peer.
+                let mut preview = staged.clone();
+                preview.commit_saved_keybinds(saved.clone(), &changes);
+                let name = self.senders.session.current();
+                for &peer in peers {
+                    let live = self
+                        .current_input_modes
+                        .get(&peer)
+                        .copied()
+                        .unwrap_or_else(|| staged.get_client_default_input_mode(&peer));
+                    let kitty = self.keyboard_capability(peer);
+                    let safe =
+                        |config: &SessionConfiguration| {
+                            let bindings = config.get_client_keybinds(&peer).0.iter().flat_map(
+                                |(&mode, keys)| {
+                                    keys.iter()
+                                        .map(move |(key, actions)| (mode, key, actions.as_slice()))
+                                },
+                            );
+                            yinz_types::input::keybinds::can_leave_locked(
+                                bindings,
+                                live,
+                                kitty,
+                                Some(&name),
+                            )
+                        };
+                    if !safe(&preview) && safe(&staged) {
+                        return Err("another client would have no key to leave Locked mode".into());
+                    }
+                }
+            }
             let fragment = editor::patches_to_kdl(&patches)?.to_string();
             Some(GuardedSave {
                 changes,
@@ -2916,16 +2949,22 @@ pub(super) fn rebind_client_keys_guarded(
 
     let conflict = |reason: String| Ok(RebindOutcome::Conflict { reason });
     // Clients leave on this thread, so the answer holds for the rest of the request.
-    if !session_state
-        .read()
-        .to_anyhow()
-        .context("failed to read which clients are attached")?
-        .is_interactive(&client_id)
-    {
-        return conflict("the client is no longer attached".into());
-    }
+    let peers = {
+        let state = session_state
+            .read()
+            .to_anyhow()
+            .context("failed to read which clients are attached")?;
+        if !state.is_interactive(&client_id) {
+            return conflict("the client is no longer attached".into());
+        }
+        state
+            .interactive_client_ids()
+            .into_iter()
+            .filter(|id| *id != client_id && state.is_interactive(id))
+            .collect::<Vec<_>>()
+    };
     let applied = with_session_mut(session_data, |session| {
-        session.apply_guarded_rebind(client_id, rebind)
+        session.apply_guarded_rebind(&peers, client_id, rebind)
     })?
     .context("session is unavailable")?;
     let save = match applied {

@@ -1,11 +1,76 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::actions::Action;
-use crate::data::{InputMode, KeybindsVec};
+use crate::data::{InputMode, InputMode::Locked, KeybindsVec};
+use crate::internal_ids::SessionName;
 use crate::keys::{BareKey, KeyWithModifier};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+/// A reachable Locked mode needs an exit this keyboard can send without leaving the session.
+pub fn can_leave_locked<'a>(
+    bindings: impl IntoIterator<Item = (InputMode, &'a KeyWithModifier, &'a [Action])>,
+    live: InputMode,
+    kitty_keyboard: bool,
+    session_name: Option<&SessionName>,
+) -> bool {
+    let mut reachable = live == Locked;
+    for (mode, key, actions) in bindings {
+        if mode != Locked {
+            reachable |= requests_locked(actions);
+        } else if (kitty_keyboard || key.legacy_terminal_can_send())
+            && has_attached_exit(actions, session_name)
+        {
+            return true;
+        }
+    }
+    !reachable
+}
+
+fn requested_mode(action: &Action) -> Option<InputMode> {
+    match action {
+        Action::SwitchToMode { input_mode } | Action::SwitchModeForAllClients { input_mode } => {
+            Some(*input_mode)
+        },
+        _ => None,
+    }
+}
+
+pub fn requests_locked(actions: &[Action]) -> bool {
+    actions
+        .iter()
+        .any(|action| requested_mode(action) == Some(Locked))
+}
+
+fn has_attached_exit(actions: &[Action], session_name: Option<&SessionName>) -> bool {
+    let mut mode = Locked;
+    let mut may_hold_palette_input = false;
+    for action in actions {
+        match action {
+            Action::ToggleCommandPalette | Action::OpenAgents => {
+                // Dismissal can restore the mode in effect when the palette opened.
+                if mode == Locked {
+                    return false;
+                }
+                may_hold_palette_input = true;
+            },
+            Action::Detach => return false,
+            Action::SwitchSession { name, .. } if Some(name) != session_name => return false,
+            Action::SkipConfirm { action } if **action == Action::Quit => return false,
+            _ => {
+                if let Some(requested) = requested_mode(action) {
+                    // A later Locked request can take effect if the palette did not open.
+                    if may_hold_palette_input && requested == Locked {
+                        return false;
+                    }
+                    mode = requested;
+                }
+            },
+        }
+    }
+    mode != Locked
+}
 
 /// Used in the config struct
 #[derive(Clone, PartialEq, Deserialize, Serialize, Default)]

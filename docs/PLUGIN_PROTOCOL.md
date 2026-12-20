@@ -1341,7 +1341,9 @@ the part of the client's `ModeInfo` that the edits were planned from: session
 name, live mode, base mode, `capabilities.kitty_keyboard` and the complete
 keybindings. Omit `kitty_keyboard` when `ModeInfo` omits it. The server compares
 these values and applies the edits in one step. It also refuses an edit to a key
-that a session override or a plugin default controls.
+that a session override or a plugin default controls. A save also conflicts if
+applying the saved bindings to another attached client would leave that client
+able to enter or stay in Locked mode without a usable key to leave it.
 
 | Outcome | Meaning |
 |---|---|

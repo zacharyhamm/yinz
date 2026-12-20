@@ -19,7 +19,10 @@ use yinz_plugin_sdk::types::{
         BareKey, ExpectedBindings, InputMode, InputMode::*, KeyModifier, KeyWithModifier, ModeInfo,
     },
     geometry::{Direction, Resize},
-    input::actions::Action,
+    input::{
+        actions::Action,
+        keybinds::{can_leave_locked, requests_locked},
+    },
     internal_ids::SessionName,
 };
 
@@ -1224,13 +1227,6 @@ impl<'a> Changes<'a> {
         snapshot: &Snapshot,
         key: &KeyWithModifier,
     ) -> Result<(), Conflict> {
-        let session_name = snapshot.session_name.as_ref();
-        // An exit counts only if this client's terminal can send its chord.
-        let can_send = |key: &KeyWithModifier| {
-            snapshot.kitty_keyboard == Some(true) || key.legacy_terminal_can_send()
-        };
-        let mut locked_reachable = snapshot.live == Locked;
-        let mut has_exit = false;
         let final_bindings = self
             .bindings
             .iter()
@@ -1243,14 +1239,12 @@ impl<'a> Changes<'a> {
                     .iter()
                     .map(|((mode, key), action)| (*mode, key, std::slice::from_ref(action))),
             );
-        for (mode, key, actions) in final_bindings {
-            if mode == Locked {
-                has_exit |= can_send(key) && has_attached_exit(actions, session_name);
-            } else {
-                locked_reachable |= requests_locked(actions);
-            }
-        }
-        if locked_reachable && !has_exit {
+        if !can_leave_locked(
+            final_bindings,
+            snapshot.live,
+            snapshot.kitty_keyboard == Some(true),
+            snapshot.session_name.as_ref(),
+        ) {
             return Err(binding_conflict(
                 (Locked, key.clone()),
                 BindingConflict::LastLockedExit,
@@ -1258,50 +1252,6 @@ impl<'a> Changes<'a> {
         }
         Ok(())
     }
-}
-
-fn requested_mode(action: &Action) -> Option<InputMode> {
-    match action {
-        Action::SwitchToMode { input_mode } | Action::SwitchModeForAllClients { input_mode } => {
-            Some(*input_mode)
-        },
-        _ => None,
-    }
-}
-
-fn requests_locked(actions: &[Action]) -> bool {
-    actions
-        .iter()
-        .any(|action| requested_mode(action) == Some(Locked))
-}
-
-fn has_attached_exit(actions: &[Action], session_name: Option<&SessionName>) -> bool {
-    let mut mode = Locked;
-    let mut may_hold_palette_input = false;
-    for action in actions {
-        match action {
-            Action::ToggleCommandPalette | Action::OpenAgents => {
-                // Dismissal can restore the mode in effect when the palette opened.
-                if mode == Locked {
-                    return false;
-                }
-                may_hold_palette_input = true;
-            },
-            Action::Detach => return false,
-            Action::SwitchSession { name, .. } if Some(name) != session_name => return false,
-            Action::SkipConfirm { action } if **action == Action::Quit => return false,
-            _ => {
-                if let Some(requested) = requested_mode(action) {
-                    // A later Locked request can take effect if the palette did not open.
-                    if may_hold_palette_input && requested == Locked {
-                        return false;
-                    }
-                    mode = requested;
-                }
-            },
-        }
-    }
-    mode != Locked
 }
 
 fn binding_conflict((mode, key): Slot, reason: BindingConflict) -> Conflict {

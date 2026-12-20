@@ -946,6 +946,32 @@ fn assert_leaves_locked_mode_with(client: &impl Screen, exit: &[u8]) {
 }
 
 #[test]
+fn shared_save_cannot_remove_the_legacy_peers_unlock_key() {
+    let home = Home::new();
+    let mut legacy = home.start(&format!(
+        "keybinds {{\n{}\n{}\n}}",
+        another_exit("Ctrl m"),
+        F6_LOCKS
+    ));
+    let kitty = legacy.attach_client(SIZE);
+    kitty.is_unlocked();
+    kitty.answer_kitty_keyboard_query();
+
+    kitty.open_editor(b"\x0fc");
+    kitty.shows_leaders("Ctrl", "Alt");
+    kitty.toggle_primary(&[CTRL]);
+    kitty.send(&keys::ctrl('a'));
+    kitty.says("Nothing changed: another client would have no key to leave Locked mode");
+    kitty.dismiss("Nothing changed");
+    kitty.close_editor();
+    assert_eq!(home.managed(), "");
+    kitty.opens_pane_mode_with(&keys::ctrl('p'));
+    assert_leaves_locked_mode_with(&legacy, &keys::ctrl('g'));
+    kitty.quit();
+    legacy.quit();
+}
+
+#[test]
 fn only_a_keyboard_with_exact_chords_may_rely_on_ctrl_m() {
     let home = Home::new();
     let mut legacy = home.start(&format!(
