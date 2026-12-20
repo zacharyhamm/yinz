@@ -17,7 +17,8 @@
   (test-wait-for "only the shell is left" (lambda ()
       (and (= 1 (length (terminals))) (not (shows? title)) (not (shows? "FZF_READY")) (not (shows? "VIEWER<"))))))
 (define (start)
-  (s-fixture (hash "project/notes one.txt" "one" "project/sub/book two.md" "two")
+  ;; Keep the project label independent of Git markers above the temporary home.
+  (s-fixture (hash "project/.git/HEAD" "ref: refs/heads/main\n" "project/notes one.txt" "one" "project/sub/book two.md" "two")
     (hash "fzf" fzf "vi" (viewer "VIEWER") "my-viewer" (viewer "VIEWER")))
   (s-start (hash "columns" 120 "rows" 36))
   (test-wait-for-text "yinz-test>")
