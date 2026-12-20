@@ -941,6 +941,10 @@ fn merge_arguments(
     if whole.is_ok() || page.len() < length || now.len() < length {
         return whole;
     }
+    // Back can restore a form whose additions are already part of the kept arguments.
+    if page.len() > length && now.len() > length {
+        return whole;
+    }
     let shared = (0..length).map(|i| merge(&opened[i], &page[i], &now[i]));
     let added = now[length..].iter().chain(&page[length..]).cloned();
     shared.chain(added.map(Ok)).collect()

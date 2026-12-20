@@ -1299,6 +1299,40 @@ fn going_back_to_the_field_list_keeps_earlier_fields() {
 }
 
 #[test]
+fn back_to_intermediate_write_form_rejects_overlapping_additions() {
+    let write = |args| node("Write", args, vec![]);
+    let entry = section("First", vec![write(vec![json!(65)])]);
+    let state = snapshot(section("context_menu", vec![entry]));
+    let mut editor = Editor::open(state, "context_menu");
+    editor.choose_all(&["entry:0", "children", "entry:0"]);
+    let menu = editor.view.clone();
+    editor.choose("edit");
+    editor.act("add-argument", json!({}));
+    editor.submit(json!({"type": "Number", "value": "66"}));
+    let intermediate = editor.view.clone();
+    editor.act("add-argument", json!({}));
+    editor.submit(json!({"type": "Number", "value": "67"}));
+    editor.submit(json!({}));
+
+    editor.back(&intermediate);
+    for byte in ["66", "68"] {
+        let error = editor.try_submit(json!({"arg:1": byte})).unwrap_err();
+        assert!(error.contains("open the fields"), "{error}");
+        assert_eq!(editor.view, intermediate);
+    }
+    editor.back(&menu);
+    editor.choose("edit");
+    assert_eq!(editor.field("arg:1")["initialValue"], "66");
+    editor.submit(json!({"arg:1": "68"}));
+    editor.choose("save");
+    editor.apply(SESSION);
+    assert_eq!(
+        editor.state.clients["1"][0].children[0].children,
+        [write(vec![json!(65), json!(68), json!(67)])]
+    );
+}
+
+#[test]
 fn back_to_argument_corrects_an_existing_write() {
     for replace_slot in [false, true] {
         let write = |args| node("Write", args, vec![]);
