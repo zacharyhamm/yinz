@@ -67,3 +67,21 @@ fn lookup_uses_the_configured_environment() {
     );
     assert_eq!(env.inner()["TERM"], "xterm-kitty");
 }
+
+#[test]
+fn only_a_preferred_term_without_an_entry_is_replaced() {
+    let system = tempfile::tempdir().unwrap();
+    install(system.path(), "x/xterm-ghostty");
+    for (term, expected) in [
+        ("xterm-kitty", Some("xterm-256color")),
+        ("xterm-ghostty", None),
+        ("xterm-custom", None),
+        ("xterm-256color", None),
+    ] {
+        assert_eq!(
+            replacement_for_missing_entry_in(term, |_| None, &[system.path()]),
+            expected,
+            "{term}"
+        );
+    }
+}

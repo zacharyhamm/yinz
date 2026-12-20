@@ -480,6 +480,7 @@ fn start_pane(
     // ssh session happened to start it, possibly another login, hours ago, and
     // shared by every pane and every session that reaches this machine.
     let mut env = remote_env::compose(&remote_env::LoginSource::from_user(&user), carried_env);
+    remote_env::replace_missing_term(&mut env, |name| std::env::var_os(name));
     // The pane's token, so a hook running inside it can name it to this broker
     // (`report_agent_hook`). Minted before the spawn for exactly that reason.
     let token = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();

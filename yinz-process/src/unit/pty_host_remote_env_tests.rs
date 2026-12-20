@@ -187,3 +187,24 @@ fn the_childs_path_is_read_back_from_what_was_composed() {
     );
     assert_eq!(path_in(&[]), None);
 }
+
+/// The asking machine chooses `TERM` from its own terminfo entries, so the far machine keeps
+/// the choice only if it has the entry too.
+#[test]
+fn a_carried_term_is_kept_only_where_its_entry_is_installed() {
+    let home = tempfile::tempdir().unwrap();
+    let login = LoginSource {
+        home: Some(home.path().to_owned()),
+        ..a_test_login()
+    };
+    let term = |carried: &str| {
+        let mut env = compose(&login, vec![("TERM".to_owned(), carried.to_owned())]);
+        replace_missing_term(&mut env, |_| None);
+        env.into_iter().find(|(name, _)| name == "TERM").unwrap().1
+    };
+    assert_eq!(term("xterm-custom"), "xterm-custom");
+    let entries = home.path().join(".terminfo/x");
+    std::fs::create_dir_all(&entries).unwrap();
+    std::fs::write(entries.join("xterm-kitty"), b"").unwrap();
+    assert_eq!(term("xterm-kitty"), "xterm-kitty");
+}

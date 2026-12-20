@@ -200,6 +200,29 @@ pub(crate) fn compose(
     env
 }
 
+/// Keep a carried `TERM` usable here. The asking machine picks one from the terminfo entries
+/// installed *there*, which says nothing about this machine. `inherited` reads the environment
+/// the pane gets beneath the composed one.
+pub(crate) fn replace_missing_term(
+    env: &mut [(String, String)],
+    inherited: impl Fn(&str) -> Option<OsString>,
+) {
+    let Some(index) = env.iter().rposition(|(name, _)| name == "TERM") else {
+        return;
+    };
+    let replacement =
+        yinz_runtime::pane_term::replacement_for_missing_entry(&env[index].1, |name| {
+            env.iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| OsString::from(value))
+                .or_else(|| inherited(name))
+        });
+    if let Some(term) = replacement {
+        env[index].1 = term.to_owned();
+    }
+}
+
 /// The `PATH` a composed environment will give the child, for the pre-flight
 /// command lookup that would otherwise search the *supervisor's* `PATH`.
 pub(crate) fn path_in(env: &[(String, String)]) -> Option<&OsStr> {

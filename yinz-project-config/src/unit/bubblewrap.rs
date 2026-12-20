@@ -479,6 +479,32 @@ fn environment_arguments_are_private_and_preserve_values() {
 }
 
 #[test]
+fn a_term_is_replaced_only_when_the_sandbox_cannot_see_its_entry() {
+    let (_temp, env) = fixture();
+    let plain = Declaration::default();
+    let declared = Declaration {
+        env: BTreeMap::from([("TERMINFO".into(), "/opt/terminfo".into())]),
+        ..Default::default()
+    };
+    // Whether this machine's own /usr carries the entry decides the first case.
+    let visible = TERMINFO.iter().any(|dir| {
+        ["x", "78"]
+            .iter()
+            .any(|letter| Path::new(dir).join(letter).join("xterm-kitty").is_file())
+    });
+    assert_eq!(
+        env.term_replacement(&plain, "xterm-kitty"),
+        (!visible).then_some("xterm-256color")
+    );
+    assert_eq!(env.term_replacement(&declared, "xterm-kitty"), None);
+    assert_eq!(env.term_replacement(&plain, "vt100"), None);
+    let entries = env.home.join(".terminfo/x");
+    fs::create_dir_all(&entries).unwrap();
+    fs::write(entries.join("xterm-kitty"), b"").unwrap();
+    assert_eq!(env.term_replacement(&plain, "xterm-kitty"), None);
+}
+
+#[test]
 fn environment_arguments_reject_nuls_and_missing_inherited_variables() {
     if yinz_test_support::reexec_test() {
         return;
