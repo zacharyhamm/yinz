@@ -3777,6 +3777,7 @@ fn builtin_sdk_inspection_offline() {
         ("test-fixture", "sdk"),
         ("test-fixture-unknown", "sdk"),
         ("status-bar", "sdk"),
+        ("agent-service", "sdk"),
     ] {
         assert!(list["builtins"].as_array().unwrap().contains(&json!({
             "location": format!("yinz:{tag}"),
@@ -4019,9 +4020,9 @@ fn builtin_sdk_inspection_lifecycle() {
     assert_eq!(cold["runtime"], "not loaded");
     assert_eq!(cold["plugins"], json!([]));
     // The server always starts agent-opencode, even with default plugins disabled.
-    let steel = status("agent-service");
+    let steel = status("compact-bar");
     assert!(
-        steel.contains("yinz:agent-service declared runner: steel (not loaded)"),
+        steel.contains("yinz:compact-bar declared runner: steel (not loaded)"),
         "{steel}"
     );
 

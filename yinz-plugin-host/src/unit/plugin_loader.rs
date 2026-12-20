@@ -134,7 +134,7 @@ fn builtin_resolution_loader() {
             .unwrap();
         runner.prepare(entry, false).unwrap()
     };
-    for tag in ["agent-opencode"] {
+    for tag in ["agent-opencode", "compact-bar"] {
         let mut config = builtin_plugin(tag);
         assert!(registry.select(&mut config, None).unwrap().is_none());
         let prepared = read(&config, &Steel);

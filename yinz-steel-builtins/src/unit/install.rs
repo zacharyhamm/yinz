@@ -21,7 +21,6 @@ fn fresh_install_omits_retired_agent_service() {
     ] {
         assert!(!root.join(path).exists());
     }
-    assert!(root.join("shared/agent-service.scm").is_file());
 }
 
 #[test]

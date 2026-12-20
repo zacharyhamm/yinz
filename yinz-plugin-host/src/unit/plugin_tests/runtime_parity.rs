@@ -1,4 +1,4 @@
-//! Compare real Scheme guests with recordings captured from the original Wasm runtimes.
+//! Compare SDK plugins with recordings captured from the original Wasm runtimes.
 //! Recorded commands run against independent host services, preserving database and filesystem checks.
 use super::reference_trace::Trace;
 use crate::response::DecodedResponse;
@@ -6,15 +6,10 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::AtomicU64, Arc, Mutex},
 };
 use yinz_terminal::panes::{grid::Grid, terminal_character::TerminalCharacter};
 use yinz_types::data::{Event, InputMode, ModeInfo, PipeMessage, PluginCommand};
-use yinz_types::internal_ids::PluginId;
-use yinz_types::own_pane::own_pane_command;
 
 pub(crate) type Reply = Result<DecodedResponse, String>;
 pub(crate) fn json_reply(value: impl serde::Serialize) -> Reply {
@@ -22,19 +17,6 @@ pub(crate) fn json_reply(value: impl serde::Serialize) -> Reply {
 }
 pub(crate) type Responder = Arc<dyn Fn(&PluginCommand) -> Option<Reply> + Send + Sync>;
 type Commands = Arc<Mutex<Vec<Value>>>;
-
-fn record(commands: &Commands, command: &PluginCommand) {
-    let mut value = serde_json::to_value(command).unwrap();
-    // These payloads are sets. Preserve order for every ordered argument and event.
-    for name in ["Subscribe", "Unsubscribe"] {
-        if let Some(values) = value.get_mut(name).and_then(Value::as_array_mut) {
-            values.sort_by_key(Value::to_string);
-        }
-    }
-    super::reference_trace::legacy_project_fields(&mut value);
-    super::reference_trace::legacy_entry_definition(&mut value);
-    commands.lock().unwrap().push(value);
-}
 
 pub(crate) fn default_reply(command: &PluginCommand) -> Option<Reply> {
     Some(match command {
@@ -129,114 +111,6 @@ impl WasmReference {
         }
         self.commands.lock().unwrap().extend(commands);
         result
-    }
-    pub(crate) fn take_commands(&self) -> Vec<Value> {
-        std::mem::take(&mut *self.commands.lock().unwrap())
-    }
-}
-
-pub(crate) struct SteelReference {
-    pub(crate) runtime: yinz_steel::Runtime,
-    commands: Commands,
-}
-impl SteelReference {
-    pub(crate) fn with_clock(
-        name: &str,
-        configuration: BTreeMap<String, String>,
-        _filesystem_root: &Path,
-        responder: Responder,
-        clock: Option<Arc<AtomicU64>>,
-    ) -> Self {
-        Self::instance(name, configuration, responder, clock, None)
-    }
-    fn instance(
-        name: &str,
-        configuration: BTreeMap<String, String>,
-        responder: Responder,
-        clock: Option<Arc<AtomicU64>>,
-        worker: Option<&str>,
-    ) -> Self {
-        let source = yinz_steel_builtins::fixture_source(name).unwrap();
-        Self::instance_of_source(name, &source, configuration, responder, clock, worker)
-    }
-    fn instance_of_source(
-        name: &str,
-        source: &str,
-        configuration: BTreeMap<String, String>,
-        responder: Responder,
-        clock: Option<Arc<AtomicU64>>,
-        worker: Option<&str>,
-    ) -> Self {
-        // As the host's gate does: a plugin that declares no pane for this configuration runs
-        // headless, and every command that needs its own pane is refused. The plugin's own id is
-        // the one its `GetPluginIds` reply gives it.
-        let headless = !yinz_steel::manifest::pane_declaration(source)
-            .unwrap()
-            .applies(&configuration);
-        let me = responder(&PluginCommand::GetPluginIds)
-            .and_then(Result::ok)
-            .and_then(|reply| reply.expect_json()["plugin_id"].as_u64())
-            .and_then(|id| u32::try_from(id).ok())
-            .map_or(PluginId::new(u32::MAX), PluginId::new);
-        let plugin = name.to_owned();
-        let commands = Commands::default();
-        let recorded = commands.clone();
-        let host = move |_, _, value: Value| {
-            let command = yinz_steel::binary::decode_command(value)?;
-            if headless && let Some(refused) = own_pane_command(&command, me) {
-                panic!(
-                    "{plugin} declares no pane, so the host refuses its '{refused}': {command:?}"
-                );
-            }
-            record(&recorded, &command);
-            let Some(response) = responder(&command) else {
-                return Ok(Value::Null);
-            };
-            Ok(match response.map_err(anyhow::Error::msg)? {
-                DecodedResponse::Json(value) => value,
-                DecodedResponse::Bytes(bytes) => serde_json::to_value(bytes)?,
-            })
-        };
-        let mut runtime = match clock {
-            Some(clock) => {
-                let wall_clock = clock.clone();
-                yinz_steel::Runtime::new_with_clocks(
-                    host,
-                    move || clock.load(Ordering::SeqCst),
-                    move || wall_clock.load(Ordering::SeqCst) as i64,
-                )
-            },
-            None => yinz_steel::Runtime::new(host),
-        }
-        .unwrap();
-        let mut root = yinz_steel::modules::SourceRoot::file(
-            &yinz_steel_builtins::asset_dir().join(format!("{name}.scm")),
-            None,
-        )
-        .unwrap();
-        runtime.eval_with_source_root(source, &mut root).unwrap();
-        if let Some(worker) = worker {
-            runtime
-                .invoke("yinz-worker-bind", vec![Value::String(worker.into())])
-                .unwrap();
-        } else {
-            runtime
-                .load(serde_json::to_value(configuration).unwrap())
-                .unwrap();
-        }
-        Self { runtime, commands }
-    }
-    pub(crate) fn update(&mut self, event: &Event) -> bool {
-        self.runtime
-            .update(crate::event::event_to_json(event).unwrap())
-            .unwrap()
-    }
-    pub(crate) fn pipe(&mut self, message: &PipeMessage) -> Option<bool> {
-        Some(
-            self.runtime
-                .pipe(serde_json::to_value(message).unwrap())
-                .unwrap(),
-        )
     }
     pub(crate) fn take_commands(&self) -> Vec<Value> {
         std::mem::take(&mut *self.commands.lock().unwrap())

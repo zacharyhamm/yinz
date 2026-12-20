@@ -225,37 +225,6 @@ fn opencode_registers_launch_restart_and_external_hook_contract() {
     assert!(content.contains("__TOKEN_ENV__"));
 }
 
-pub(super) fn rendered_text(output: &str) -> String {
-    output
-        .split("\u{1b}Py")
-        .skip(1)
-        .flat_map(|component| {
-            component
-                .split("\u{1b}\\")
-                .next()
-                .unwrap()
-                .split(';')
-                .skip(1)
-                .filter(|field| !field.contains('/'))
-                .map(|body| {
-                    let text = body
-                        .rsplit('$')
-                        .next()
-                        .unwrap()
-                        .trim_start_matches(['x', 'z', 'd', '|']);
-                    String::from_utf8(
-                        text.split(',')
-                            .filter(|byte| !byte.is_empty())
-                            .map(|byte| byte.parse::<u8>().unwrap())
-                            .collect(),
-                    )
-                    .unwrap()
-                })
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn builtin_harness_records_fs_write_and_web_request_bytevectors_as_legacy_bytes() {
     let raw = Arc::new(Mutex::new(Vec::new()));

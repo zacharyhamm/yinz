@@ -9,16 +9,16 @@ fn inspection_reads_selected_installed_source_and_imports_again() {
         inspect_agent_provider("yinz:agent-opencode", data.path()).unwrap(),
         embedded
     );
-    assert!(inspect_agent_provider("yinz:agent-service", data.path()).is_err());
+    assert!(inspect_agent_provider("yinz:compact-bar", data.path()).is_err());
     assert!(inspect_agent_provider("yinz:../agent-opencode", data.path()).is_err());
     std::fs::create_dir_all(&root).unwrap();
     let opencode = root.join("agent-opencode.scm");
-    for path in [&opencode, &root.join("agent-service.scm")] {
+    for path in [&opencode, &root.join("compact-bar.scm")] {
         std::fs::write(path, "(require \"./provider.scm\")").unwrap();
     }
     for kind in ["first", "second"] {
         std::fs::write(root.join("provider.scm"), format!("(provide agent-provider) (define agent-provider (hash \"kind\" \"{kind}\" \"executable\" \"/usr/bin/true\"))")).unwrap();
-        for selector in [opencode.to_str().unwrap(), "yinz:agent-service"] {
+        for selector in [opencode.to_str().unwrap(), "yinz:compact-bar"] {
             let provider = inspect_agent_provider(selector, data.path()).unwrap();
             assert_eq!(provider.kind, kind);
         }

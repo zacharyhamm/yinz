@@ -4,7 +4,7 @@ use super::*;
 fn registry_lookup_is_exact() {
     for (tag, pane) in [
         ("compact-bar", PanePolicy::Always),
-        ("status-bar", PanePolicy::Always),
+        ("agent-opencode", PanePolicy::None),
     ] {
         assert_eq!(lookup(tag), Some(&Builtin::steel(tag, pane)));
     }

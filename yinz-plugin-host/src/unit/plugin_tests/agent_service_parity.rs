@@ -1,6 +1,6 @@
 use super::{
     data_parity::DataHost,
-    runtime_parity::{default_reply, Responder, SteelReference, WasmReference},
+    runtime_parity::{default_reply, Responder, WasmReference},
 };
 use super::{
     runtime_parity::json_reply,
