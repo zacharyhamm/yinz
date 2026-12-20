@@ -111,6 +111,7 @@ class Fixture {
     this.retarget = false;
     this.prompt = 'submitted';
     this.launchInstance = 'browser-instance';
+    this.launchProject = 'Review';
     this.revokeOnPrompt = false;
     this.screenTick = 0;
     this.rows = null; // optional successful list payload, including [] for the empty state
@@ -344,7 +345,10 @@ function agentRoute(fx, entry) {
     return [400, { error: { code: 'invalid', message: 'Invalid request body' } }];
   };
   if (p === '/api/agent/launch-choices' && entry.method === 'GET') {
-    return [200, { server_instance: fx.launchInstance, session: 'browser-check', providers: [...launchPanes.keys()], projects: ['Review'], worktrees: entry.query.has('project')
+    if (entry.query.has('project') && entry.query.get('project') !== fx.launchProject) {
+      return [400, { error: { code: 'invalid', message: 'Project no longer exists' } }];
+    }
+    return [200, { server_instance: fx.launchInstance, session: 'browser-check', providers: [...launchPanes.keys()], projects: [fx.launchProject], worktrees: entry.query.has('project')
       ? [{ path: '/review', branch: null }] : [] }];
   }
   if (entry.method !== 'POST') return [405, { error: { code: 'method_not_allowed' } }];
@@ -357,7 +361,7 @@ function agentRoute(fx, entry) {
     const { checkout } = body;
     const existing = exactKeys(checkout, ['type', 'path']) && checkout.type === 'existing' && checkout.path === '/review';
     const created = exactKeys(checkout, ['type', 'branch']) && checkout.type === 'new' && typeof checkout.branch === 'string' && !!checkout.branch.trim();
-    if (!paneId || body.project !== 'Review' || !(existing || created)) return invalid('checkout');
+    if (!paneId || body.project !== fx.launchProject || !(existing || created)) return invalid('checkout');
     return [200, { session: 'browser-check', pane_id: paneId, kind: body.kind }];
   }
   if (p === '/api/agent/dupe' || p === '/api/agent/fork') {
@@ -10245,7 +10249,7 @@ async function correctedLaunch(page, fx, form, rejectedIds, where) {
   check(launchPosts(fx) === posts + 1, `${where}: the corrected launch sent ${launchPosts(fx) - posts} POSTs`);
   check(!rejectedIds.includes(body.submission_id), `${where}: the corrected launch reused a rejected ID`);
   check(JSON.stringify(body.checkout) === JSON.stringify({ type: 'new', branch: 'free-branch' })
-    && body.kind === 'codex' && body.project === 'Review', `${where}: corrected body ${JSON.stringify(body)}`);
+    && body.kind === 'codex' && body.project === fx.launchProject, `${where}: corrected body ${JSON.stringify(body)}`);
   return body;
 }
 
@@ -10379,6 +10383,23 @@ async function rejectedStartAfterLeaving(open) {
   await checkLaunch.click();
   await textUntil(page, '#sheet-start [role=alert]', LAUNCH_REJECTED, 'the rechecked retry');
   await attemptedFields(form, 'the rechecked retry');
+
+  // The rejected project's lookup now fails before it can supply any options.
+  await leaveDuring('Start agent', rejection);
+  await until('rejection before project removal', async () => await savedPendingLaunch(page) === null);
+  const posts = launchPosts(fx);
+  fx.launchProject = 'Replacement';
+  await back();
+  await reopen();
+  check(await form.getByLabel('Provider').inputValue() === ATTEMPTED.provider
+    && await form.getByLabel('Branch name').inputValue() === ATTEMPTED.branch
+    && await form.getByRole('button', { name: 'Start agent', exact: true }).isDisabled(),
+    'a missing project lost the draft or allowed submission');
+  await form.getByLabel('Project').selectOption(fx.launchProject);
+  await form.getByLabel('Worktree').waitFor();
+  const fields = await startFields(form);
+  check(launchPosts(fx) === posts && JSON.stringify(fields) === JSON.stringify({ ...ATTEMPTED, project: fx.launchProject }),
+    'selecting a replacement launched or changed the draft');
   await correctedLaunch(page, fx, form, fx.bodies('/api/agent/launch').map((body) => body.submission_id), 'reopened Start');
   check(fx.bodies('/api/agent/launch')[1].submission_id === saved.submission_id, 'Check launch changed the submission');
 }

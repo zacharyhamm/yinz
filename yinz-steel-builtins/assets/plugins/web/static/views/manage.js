@@ -274,10 +274,19 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const [project, setProject] = useState(attempted?.project ?? '');
   const [checkout, setCheckout] = useState(attempted ? attemptedCheckout(attempted) : '');
   const [branch, setBranch] = useState(attempted?.checkout.branch ?? '');
-  const [choices, retry] = useChoices(project, (signal) => env.api.get(
-    '/api/agent/launch-choices' + (project ? `?project=${encodeURIComponent(project)}` : ''), { signal }), validLaunchChoices);
   const initial = useRef(null);
+  const [choices, retry] = useChoices(project, async (signal) => {
+    if (!project) return launchChoices(env, signal);
+    const reply = await env.api.get(`/api/agent/launch-choices?project=${encodeURIComponent(project)}`, { signal });
+    // A restored project can disappear before the form has loaded any options.
+    if (!reply.ok && !initial.current && !signal.aborted) {
+      const all = await launchChoices(env, signal);
+      if (all.ok && validLaunchChoices(all.data)) return { ...reply, alternatives: all.data };
+    }
+    return reply;
+  }, validLaunchChoices);
   if (choices?.ok) initial.current = choices.data;
+  else if (choices?.alternatives) initial.current = choices.alternatives;
   const projects = initial.current?.projects || [];
   const providers = initial.current?.providers || [];
   const trees = choices?.data?.worktrees || [];
@@ -501,7 +510,10 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     <label>Provider<select name="provider" required value=${provider} onChange=${edit(setProvider)}>
       <option value="">Choose a provider</option>${providers.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>
-    <label>Project<select name="project" required value=${project} onChange=${edit((value) => { setProject(value); setCheckout(''); })}>
+    <label>Project<select name="project" required value=${project} onChange=${edit((value) => {
+      setProject(value);
+      if (!create || projects.includes(project)) setCheckout('');
+    })}>
       <option value="">Choose a project</option>${projects.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>
     ${choices?.ok && !projects.length ? html`<p>Register a project in Yinz to start an agent.</p>` : null}
