@@ -1104,10 +1104,14 @@ env {
 }
 ```
 
-`ssh` passes `TERM` to the host it connects to. If programs there report an unknown
-terminal, install the entry on that host or use the setting above. Some programs treat
-`xterm-kitty` as Kitty itself and may try features Yinz does not have. A running session
-keeps the environment it started with, so recreate it to pick up a change.
+A remote pane uses `xterm-256color` if its host lacks the chosen `xterm-kitty` or
+`xterm-ghostty` entry. So does a Bubblewrap pane that cannot see the entry, such as one in
+`~/.terminfo`.
+
+`ssh` passes `TERM` unchanged to the host it connects to. If programs there report an
+unknown terminal, install the entry on that host or use the setting above. Some programs
+treat `xterm-kitty` as Kitty itself and may try features Yinz does not have. A running
+session keeps the environment it started with, so recreate it to pick up a change.
 
 ### Clipboard publisher
 

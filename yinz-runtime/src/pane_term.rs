@@ -26,6 +26,33 @@ pub fn pane_term(lookup: impl Fn(&str) -> Option<OsString>) -> &'static str {
 }
 
 fn pane_term_in(lookup: impl Fn(&str) -> Option<OsString>, system: &[&Path]) -> &'static str {
+    let dirs = terminfo_dirs(lookup, system);
+    PREFERRED
+        .into_iter()
+        .find(|term| installed(&dirs, term))
+        .unwrap_or(FALLBACK)
+}
+
+/// The replacement for a `TERM` chosen on another machine, when it is one that [`pane_term`]
+/// prefers and this machine lacks its entry. Any other value is the user's own and is kept.
+pub fn replacement_for_missing_entry(
+    term: &str,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Option<&'static str> {
+    replacement_for_missing_entry_in(term, lookup, &SYSTEM_TERMINFO_DIRS.map(Path::new))
+}
+
+/// [`replacement_for_missing_entry`] where only `system` of the system directories are visible.
+pub fn replacement_for_missing_entry_in(
+    term: &str,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    system: &[&Path],
+) -> Option<&'static str> {
+    (PREFERRED.contains(&term) && !installed(&terminfo_dirs(lookup, system), term))
+        .then_some(FALLBACK)
+}
+
+fn terminfo_dirs(lookup: impl Fn(&str) -> Option<OsString>, system: &[&Path]) -> Vec<PathBuf> {
     let set = |name: &str| lookup(name).filter(|value| !value.is_empty());
     let mut dirs: Vec<PathBuf> = set("TERMINFO").map(PathBuf::from).into_iter().collect();
     dirs.extend(set("HOME").map(|home| PathBuf::from(home).join(".terminfo")));
@@ -34,10 +61,11 @@ fn pane_term_in(lookup: impl Fn(&str) -> Option<OsString>, system: &[&Path]) -> 
         dirs.extend(std::env::split_paths(&listed).filter(|dir| !dir.as_os_str().is_empty()));
     }
     dirs.extend(system.iter().map(PathBuf::from));
-    PREFERRED
-        .into_iter()
-        .find(|term| dirs.iter().any(|dir| has_entry(dir, term)))
-        .unwrap_or(FALLBACK)
+    dirs
+}
+
+fn installed(dirs: &[PathBuf], term: &str) -> bool {
+    dirs.iter().any(|dir| has_entry(dir, term))
 }
 
 /// Entries are filed under their first letter, or its hex code on case-insensitive filesystems.
