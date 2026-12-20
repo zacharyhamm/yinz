@@ -20,7 +20,10 @@ impl ScreenCore {
     pub(super) fn get_pane_info(&self, pane_id: PaneId) -> Option<PaneInfo> {
         // Search through all tabs to find the pane
         for tab in self.tabs.values() {
-            if let Some(pane_info) = tab.get_pane_info(pane_id) {
+            if let Some(mut pane_info) = tab.get_pane_info(pane_id) {
+                if let PaneId::Terminal(id) = pane_id {
+                    pane_info.process.process_serial = self.process_serials.get(&id).copied();
+                }
                 return Some(pane_info);
             }
         }

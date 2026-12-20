@@ -404,6 +404,9 @@ pub enum ScreenInstruction {
     ),
     /// The machine a pane's process runs on, for panes that are not local.
     /// Sent once when the pane is created and once when it closes.
+    PaneReplaced(TerminalId, Option<String>, u64),
+    ForgetProcess(TerminalId),
+    ProcessObservation(Box<yinz_types::data::Event>),
     UpdatePaneHost(TerminalId, Option<String>),
     /// A decoration to compose in front of a pane's title, or `None` to drop it.
     ///

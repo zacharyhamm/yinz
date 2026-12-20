@@ -739,6 +739,7 @@ struct ScreenCore {
     pub(crate) terminal_foreground_cmds: HashMap<TerminalId, Vec<String>>,
     /// The machine each remote pane runs on. Absent for local panes, which is
     /// nearly all of them.
+    process_serials: HashMap<TerminalId, u64>,
     terminal_hosts: HashMap<TerminalId, String>,
     /// The name each tab last showed a plugin, so a change to one that no other
     /// event reports — a lone pane retitling itself, a project arriving, a
@@ -1594,6 +1595,7 @@ impl Screen {
                 has_created_tab: false,
                 terminal_cwds: HashMap::new(),
                 terminal_foreground_cmds: HashMap::new(),
+                process_serials: HashMap::new(),
                 terminal_hosts: HashMap::new(),
                 last_plugin_tab_names: HashMap::new(),
                 tab_projects: HashMap::new(),
@@ -4079,6 +4081,14 @@ impl Screen {
     /// either would cost the session a whole-manifest broadcast to say nothing.
     ///
     pub fn set_pane_host(&mut self, terminal_id: TerminalId, host: Option<String>) -> Result<()> {
+        self.report_process(terminal_id, host, false)
+    }
+    fn report_process(
+        &mut self,
+        terminal_id: TerminalId,
+        host: Option<String>,
+        replaced: bool,
+    ) -> Result<()> {
         self.with_pane(PaneId::Terminal(terminal_id), |pane| {
             if let Some(term) = pane.terminal_mut() {
                 term.set_remote_host(host.clone());
@@ -4088,7 +4098,7 @@ impl Screen {
             Some(host) => self.core.terminal_hosts.insert(terminal_id, host.clone()) != Some(host),
             None => self.core.terminal_hosts.remove(&terminal_id).is_some(),
         };
-        if changed {
+        if changed || replaced {
             self.refresh_agent_worktrees();
             self.render()?;
             self.log_and_report_session_state()?;

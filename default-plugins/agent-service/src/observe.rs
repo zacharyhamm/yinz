@@ -32,7 +32,7 @@ pub enum Observation {
 }
 
 impl Observation {
-    fn pane(&self) -> TerminalId {
+    pub(crate) fn pane(&self) -> TerminalId {
         match self {
             Self::Command { pane, .. }
             | Self::CommandLookup { pane, .. }

@@ -1431,3 +1431,44 @@ fn status_bar_subscribes_and_renders_rust_publication() {
     assert!(row.contains("◔ 70%"), "{row}");
     bar.verify().unwrap();
 }
+
+#[test]
+fn process_serial_distinguishes_reruns_from_a_host_correction() {
+    for remote in [false, true] {
+        let mut s = state();
+        let mut p = pane(TERM, "shell", Some("sh"));
+        p.process.cwd = Some("/same".into());
+        subscribe(&mut s);
+        p.process.host = Some("old".into());
+        settle(&mut s, vec![p.clone()]);
+        s.observe_event(Observation::Command {
+            pane: TERM,
+            argv: vec!["claude".into()],
+            is_foreground: true,
+        });
+        assert!(s.visible_agent(TERM.get()).is_some());
+        assert_eq!(payload(&publish(&mut s), AGENT_COUNTS)["total"], 1);
+        if remote {
+            p.process.host = Some("new".into());
+            let e = settle(&mut s, vec![p.clone()]);
+            assert!(!e
+                .panes
+                .iter()
+                .any(|(_, c)| matches!(c, PaneChange::Replaced)));
+            assert!(s.visible_agent(TERM.get()).is_none());
+        }
+        p.process.process_serial = Some(1);
+        let e = settle(&mut s, vec![p.clone()]);
+        assert_eq!(
+            e.panes
+                .iter()
+                .filter(|(_, c)| matches!(c, PaneChange::Replaced))
+                .count(),
+            1
+        );
+        assert!(s.visible_agent(TERM.get()).is_none());
+        assert_eq!(s.all_panes().next().unwrap().cwd.as_deref(), Some("/same"));
+        assert_eq!(payload(&publish(&mut s), AGENT_COUNTS)["total"], 0);
+        assert!(settle(&mut s, vec![p]).panes.is_empty());
+    }
+}

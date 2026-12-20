@@ -16,39 +16,6 @@ use yinz_types::data::{Event, InputMode, ModeInfo, PipeMessage, PluginCommand};
 use yinz_types::internal_ids::PluginId;
 use yinz_types::own_pane::own_pane_command;
 
-// Retained recordings predate OSC display overlays. Their provider and display
-// records must still agree; dedicated OSC tests cover their intentional divergence.
-pub(crate) fn legacy_provider_agents(value: &mut Value) {
-    match value {
-        Value::Object(object) => {
-            if object.contains_key("pane_id") && object.contains_key("provider_agent") {
-                assert_eq!(object.get("provider_agent"), object.get("agent"));
-                object.remove("provider_agent");
-            }
-            for child in object.values_mut() {
-                legacy_provider_agents(child);
-            }
-            object.sort_keys();
-        },
-        Value::Array(items) => {
-            for child in items {
-                legacy_provider_agents(child);
-            }
-        },
-        Value::String(text) if text.contains("\"pane_id\"") && text.contains("\"agent\"") => {
-            if let Ok(mut payload) = serde_json::from_str::<Value>(text) {
-                let newline = text.ends_with('\n');
-                legacy_provider_agents(&mut payload);
-                *text = payload.to_string();
-                if newline {
-                    text.push('\n');
-                }
-            }
-        },
-        _ => {},
-    }
-}
-
 pub(crate) type Reply = Result<DecodedResponse, String>;
 pub(crate) fn json_reply(value: impl serde::Serialize) -> Reply {
     Ok(DecodedResponse::Json(serde_json::to_value(value).unwrap()))
@@ -173,14 +140,6 @@ pub(crate) struct SteelReference {
     commands: Commands,
 }
 impl SteelReference {
-    pub(crate) fn new(
-        name: &str,
-        configuration: BTreeMap<String, String>,
-        filesystem_root: &Path,
-        responder: Responder,
-    ) -> Self {
-        Self::with_clock(name, configuration, filesystem_root, responder, None)
-    }
     pub(crate) fn with_clock(
         name: &str,
         configuration: BTreeMap<String, String>,
@@ -199,16 +158,6 @@ impl SteelReference {
     ) -> Self {
         let source = yinz_steel_builtins::fixture_source(name).unwrap();
         Self::instance_of_source(name, &source, configuration, responder, clock, worker)
-    }
-    /// A builtin's runtime evaluating `source` in place of the shipped entry file, resolving its
-    /// imports as the shipped one does.
-    pub(crate) fn from_source(
-        name: &str,
-        source: &str,
-        configuration: BTreeMap<String, String>,
-        responder: Responder,
-    ) -> Self {
-        Self::instance_of_source(name, source, configuration, responder, None, None)
     }
     fn instance_of_source(
         name: &str,
@@ -289,12 +238,6 @@ impl SteelReference {
                 .unwrap(),
         )
     }
-    pub(crate) fn render(&mut self, rows: usize, columns: usize) -> String {
-        self.runtime
-            .render(rows, columns)
-            .unwrap()
-            .replace("\n\r", "\n")
-    }
     pub(crate) fn take_commands(&self) -> Vec<Value> {
         std::mem::take(&mut *self.commands.lock().unwrap())
     }
@@ -369,178 +312,6 @@ pub(crate) fn assert_same_cells(
     );
 }
 
-pub(crate) struct Pair {
-    pub(crate) wasm: WasmReference,
-    pub(crate) steel: SteelReference,
-    pub(crate) mode: ModeInfo,
-    service: bool,
-    unrecorded_hook_publications: u64,
-    _root: tempfile::TempDir,
-}
-impl Pair {
-    pub(crate) fn with_hosts(
-        name: &str,
-        configuration: BTreeMap<String, String>,
-        wasm_responder: Responder,
-        steel_responder: Responder,
-        clock: Option<Arc<AtomicU64>>,
-    ) -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let mut pair = Self {
-            service: name == "agent-service",
-            wasm: WasmReference::with_clock(
-                name,
-                configuration.clone(),
-                root.path(),
-                wasm_responder,
-                clock.clone(),
-            ),
-            steel: SteelReference::with_clock(
-                name,
-                configuration,
-                root.path(),
-                steel_responder,
-                clock,
-            ),
-            mode: ModeInfo::default(),
-            unrecorded_hook_publications: 0,
-            _root: root,
-        };
-        pair.commands();
-        pair
-    }
-    pub(crate) fn commands(&mut self) -> Vec<Value> {
-        self.commands_for_event(false)
-    }
-    fn commands_for_event(&mut self, hook_event: bool) -> Vec<Value> {
-        self.compare_commands_for_event(hook_event, |_, _| {})
-    }
-    pub(crate) fn compare_commands_for_event(
-        &mut self,
-        hook_event: bool,
-        adapt: impl FnOnce(&mut Vec<Value>, &mut Vec<Value>),
-    ) -> Vec<Value> {
-        let mut actual = self.steel.take_commands();
-        let expected = self.wasm.take_commands();
-        let is_snapshot = |command: &Value| {
-            command.pointer("/MessageToPlugin/message_name")
-                == Some(&serde_json::json!("agent_snapshot"))
-        };
-        // Receipt timestamps now publish even when a hook leaves the legacy snapshot unchanged.
-        // Keep comparing every recorded publication, accounting for these extra sequence values.
-        if hook_event && !expected.iter().any(is_snapshot) {
-            let mut publication = None;
-            actual.retain(|command| {
-                if !is_snapshot(command) {
-                    return true;
-                }
-                let seq = command
-                    .pointer("/MessageToPlugin/message_args/seq")
-                    .unwrap();
-                if let Some(previous) = &publication {
-                    assert_eq!(
-                        seq, previous,
-                        "one hook publication shared by all subscribers"
-                    );
-                }
-                publication = Some(seq.clone());
-                false
-            });
-            self.unrecorded_hook_publications += u64::from(publication.is_some());
-        }
-        let normalize = |commands: Vec<Value>, sequence_offset: u64, current: bool| {
-            let commands = if self.service {
-                normalize_run_persistence(commands, current)
-            } else {
-                commands
-            };
-            commands
-                .into_iter()
-                // Provider-chain and cache tests cover these new service effects.
-                .filter(|command| {
-                    command != "GetProjectProviders"
-                        && command.get("PublishProjectLocations").is_none()
-                        && command.get("Subscribe")
-                            != Some(&serde_json::json!(["ProjectProvidersChanged"]))
-                })
-                .map(|mut command| {
-                    if let Some(Value::Array(events)) = command.get_mut("Subscribe") {
-                        events.sort_by_key(Value::to_string);
-                    }
-                    if let Some(preset) = command.pointer_mut("/Reconfigure/0")
-                        && let Some(source) = preset.as_str()
-                    {
-                        *preset = Value::String(super::reference_trace::legacy_preset(source));
-                    }
-                    // Live hook receipt times postdate the recordings. The builtin service's
-                    // timestamp test checks their publication and preservation separately.
-                    if command.pointer("/MessageToPlugin/message_name")
-                        == Some(&serde_json::json!("agent_snapshot"))
-                        && let Some(Value::String(payload)) =
-                            command.pointer_mut("/MessageToPlugin/message_payload")
-                    {
-                        let mut snapshot: Value = serde_json::from_str(payload).unwrap();
-                        for field in ["panes", "suppressed_panes"] {
-                            if let Some(panes) =
-                                snapshot.get_mut(field).and_then(Value::as_array_mut)
-                            {
-                                for pane in panes {
-                                    pane.as_object_mut().unwrap().remove("last_hook_at_ms");
-                                }
-                            }
-                        }
-                        legacy_provider_agents(&mut snapshot);
-                        *payload = snapshot.to_string();
-                        let seq = command
-                            .pointer_mut("/MessageToPlugin/message_args/seq")
-                            .unwrap();
-                        let number = seq.as_str().unwrap().parse::<u64>().unwrap();
-                        *seq =
-                            Value::String(number.checked_sub(sequence_offset).unwrap().to_string());
-                    }
-                    legacy_provider_agents(&mut command);
-                    normalize_command_settings(&mut command, current);
-                    command
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut expected = normalize(expected, 0, false);
-        let mut actual = normalize(actual, self.unrecorded_hook_publications, true);
-        adapt(&mut actual, &mut expected);
-        assert_eq!(
-            actual, expected,
-            "actual runtimes emitted different host commands"
-        );
-        expected
-    }
-    pub(crate) fn event(&mut self, event: Event) -> Vec<Value> {
-        if let Event::ModeUpdate(mode) = &event {
-            self.mode = mode.clone();
-        }
-        let actual = self.steel.update(&event);
-        let expected = self.wasm.update(&event);
-        assert_eq!(actual, expected, "update decision for {event:?}");
-        self.commands_for_event(matches!(event, Event::AgentEvent(_)))
-    }
-    pub(crate) fn pipe(&mut self, message: PipeMessage) {
-        let actual = self.steel.pipe(&message);
-        let expected = self.wasm.pipe(&message);
-        assert_eq!(actual, expected);
-        self.commands();
-    }
-    pub(crate) fn render(&mut self, rows: usize, cols: usize) {
-        let expected = self.wasm.render(rows, cols);
-        let actual = self.steel.render(rows, cols);
-        self.commands();
-        assert_same_cells(
-            &cells(&expected, rows, cols, &self.mode),
-            &cells(&actual, rows, cols, &self.mode),
-            &format!("{rows}x{cols}"),
-        );
-    }
-}
-
-/// The default keymap as it was when the recordings were made.
 pub(crate) fn recorded_mode(locked: bool) -> ModeInfo {
     let mut mode = ModeInfo {
         base_mode: Some(if locked {
@@ -566,7 +337,7 @@ pub(crate) fn recorded_mode(locked: bool) -> ModeInfo {
 }
 
 // Compare the original ordered mutations while checking the new revision contract separately.
-fn normalize_run_persistence(commands: Vec<Value>, current: bool) -> Vec<Value> {
+pub(super) fn normalize_run_persistence(commands: Vec<Value>, current: bool) -> Vec<Value> {
     let mut normalized = Vec::new();
     let mut hydrating: Option<Value> = None;
     for mut command in commands {
@@ -807,4 +578,36 @@ fn settings_normalization_only_changes_valid_settings_json_in_commands() {
     let expected = unrelated.clone();
     normalize_command_settings(&mut unrelated, true);
     assert_eq!(unrelated, expected);
+}
+// Retained recordings predate OSC display overlays. Their provider and display
+// records must still agree; dedicated OSC tests cover their intentional divergence.
+pub(crate) fn legacy_provider_agents(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if object.contains_key("pane_id") && object.contains_key("provider_agent") {
+                assert_eq!(object.get("provider_agent"), object.get("agent"));
+                object.remove("provider_agent");
+            }
+            for child in object.values_mut() {
+                legacy_provider_agents(child);
+            }
+            object.sort_keys();
+        },
+        Value::Array(items) => {
+            for child in items {
+                legacy_provider_agents(child);
+            }
+        },
+        Value::String(text) if text.contains("\"pane_id\"") && text.contains("\"agent\"") => {
+            if let Ok(mut payload) = serde_json::from_str::<Value>(text) {
+                let newline = text.ends_with('\n');
+                legacy_provider_agents(&mut payload);
+                *text = payload.to_string();
+                if newline {
+                    text.push('\n');
+                }
+            }
+        },
+        _ => {},
+    }
 }

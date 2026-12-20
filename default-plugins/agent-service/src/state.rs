@@ -110,7 +110,7 @@ pub struct State {
     // A delayed reply identifies terminals by number and cannot prove their incarnation.
     bootstrap_blocked: BTreeSet<u32>,
     // The screen's launch command is independent of the PTY's foreground samples.
-    // shortcut: a same-command rerun needs an observed status edge, use a host incarnation ID when available.
+    serials: BTreeMap<u32, u64>,
     launch_commands: BTreeMap<u32, String>,
     pub(crate) commands: BTreeMap<u32, Option<String>>,
     pub(crate) checkouts: BTreeMap<u32, Checkout>,
@@ -149,6 +149,7 @@ impl State {
             focus_candidates: None,
             bootstrapped: false,
             bootstrap_blocked: BTreeSet::new(),
+            serials: BTreeMap::new(),
             launch_commands: BTreeMap::new(),
             commands: BTreeMap::new(),
             checkouts: BTreeMap::new(),
@@ -246,7 +247,9 @@ impl State {
                 let PaneId::Terminal(id) = fallback.id else {
                     continue;
                 };
-                if self.bootstrap_blocked.contains(&id.get()) {
+                if self.bootstrap_blocked.contains(&id.get())
+                    || self.serials.get(&id.get()).copied() != fallback.process.process_serial
+                {
                     continue;
                 }
                 let observed = self.commands.contains_key(&id.get());
@@ -256,7 +259,7 @@ impl State {
                 let previous = pane.clone();
                 let lookup = lookups.remove(&id).unwrap_or_default();
                 let mut command = None;
-                if !observed && pane.command.is_none() {
+                if !observed && pane.command.is_none() && pane.host == fallback.process.host {
                     command = lookup
                         .command
                         .filter(|argv| !argv.is_empty())
@@ -292,6 +295,18 @@ impl State {
 
     /// A bare pane report can answer liveness queries while its positional join is pending.
     pub fn stage_panes(&mut self, manifest: PaneManifest) {
+        if let Some(previous) = &self.pending_manifest {
+            self.pending_observations.retain(|input| {
+                let identity = |view: &PaneManifest| {
+                    view.panes
+                        .values()
+                        .flatten()
+                        .find(|p| p.id == PaneId::Terminal(input.pane()))
+                        .map(|p| (p.process.process_serial, p.process.host.clone()))
+                };
+                identity(previous) == identity(&manifest)
+            });
+        }
         self.pending_manifest = Some(manifest);
     }
 
@@ -299,6 +314,24 @@ impl State {
         self.pending_manifest.as_ref().map_or_else(
             || self.all_panes().map(|pane| pane.pane_id).collect(),
             panes::manifest_pane_ids,
+        )
+    }
+
+    pub(crate) fn process_identity(&self, id: u32) -> (Option<u64>, Option<String>) {
+        if let Some(manifest) = &self.pending_manifest {
+            return manifest
+                .panes
+                .values()
+                .flatten()
+                .find(|p| p.id == PaneId::Terminal(TerminalId::new(id)))
+                .map(|p| (p.process.process_serial, p.process.host.clone()))
+                .unwrap_or_default();
+        }
+        (
+            self.serials.get(&id).copied(),
+            self.all_panes()
+                .find(|p| p.pane_id == id)
+                .and_then(|p| p.host.clone()),
         )
     }
 
@@ -325,6 +358,12 @@ impl State {
         let Some(session) = current.filter(|session| session.is_current_session) else {
             return (Effects::default(), Ok(()));
         };
+        if self.owner.is_known() && self.owner.yinz_session_name != session.name {
+            self.pending_observations.clear();
+        }
+        if self.is_settling() {
+            self.stage_panes(session.panes.clone());
+        }
         let owner_changed = self.set_owner(session.name);
         let effects = self.settle(
             &session.panes,
@@ -398,6 +437,16 @@ impl State {
         let mut visible = panes::terminal_panes(manifest, tabs);
         let mut suppressed = panes::suppressed_terminal_panes(manifest, tabs);
         let live = panes::manifest_pane_ids(manifest);
+        let serials: BTreeMap<_, _> = manifest
+            .panes
+            .values()
+            .flatten()
+            .filter_map(|p| match p.id {
+                PaneId::Terminal(id) => Some((id.get(), p.process.process_serial?)),
+                _ => None,
+            })
+            .collect();
+        let previous_serials = std::mem::replace(&mut self.serials, serials);
         self.commands.retain(|id, _| live.contains(id));
         self.checkouts.retain(|id, _| live.contains(id));
         let mut effects = Effects::default();
@@ -469,12 +518,24 @@ impl State {
             {
                 pane.command = None;
             }
-            let replaced = old.is_some_and(|old| {
-                pane.status == AgentStatus::Running
-                    && (old.status != AgentStatus::Running || launch_changed)
-            });
-            if old.is_some_and(|old| pane.host != old.host) {
+            let confirmed = old.is_some()
+                && self
+                    .serials
+                    .get(&id)
+                    .is_some_and(|serial| previous_serials.get(&id) != Some(serial));
+            let replaced = confirmed
+                || old.is_some_and(|old| {
+                    pane.status == AgentStatus::Running
+                        && (old.status != AgentStatus::Running || launch_changed)
+                });
+            let moved = old.is_some_and(|old| pane.host != old.host);
+            if moved || confirmed {
                 self.checkouts.remove(&id);
+                self.commands.remove(&id);
+                self.pending_release.remove(&id);
+                if !self.bootstrapped {
+                    self.bootstrap_blocked.insert(id);
+                }
             }
             if let Some(old) = old {
                 if replaced {
@@ -482,13 +543,13 @@ impl State {
                     effects
                         .panes
                         .push((TerminalId::new(id), PaneChange::Replaced));
-                } else {
+                } else if !moved {
                     pane.command = pane.command.take().or_else(|| old.command.clone());
                     pane.detected.clone_from(&old.detected);
                 }
             }
             let checkout = self.checkouts.entry(id).or_default();
-            checkout.observe_screen(pane.cwd.take().map(normalized), replaced);
+            checkout.observe_screen(pane.cwd.take().map(normalized), replaced && !confirmed);
             if !self.bootstrap_blocked.contains(&id)
                 && let Some(lookup) = lookups.remove(&TerminalId::new(id))
             {
@@ -534,7 +595,9 @@ impl State {
                 self.clear_feed(id);
             }
             pane.cwd = self.checkouts.get(&id).and_then(Checkout::current);
-            if !first_replay && let Some(change) = location_change(pane, old) {
+            if !first_replay
+                && let Some(change) = location_change(pane, if confirmed { None } else { old })
+            {
                 effects.panes.push((TerminalId::new(id), change));
             }
         }
@@ -750,6 +813,10 @@ impl State {
                 false
             });
         });
+    }
+
+    pub(crate) fn register(&mut self, request: Subscription<'_>) {
+        self.subscribers.register(request);
     }
 
     /// Compare both streams after applying the complete enrichment. Explicit requests

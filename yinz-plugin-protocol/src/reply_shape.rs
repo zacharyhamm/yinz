@@ -310,6 +310,7 @@ impl Scope {
                 "pane_tabs"
                 | "multipane"
                 | "display_title"
+                | "process_serial"
                 | "last_agent_session_id"
                 | "last_hook_at_ms",
                 WireShape::Null,

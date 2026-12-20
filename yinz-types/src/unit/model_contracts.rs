@@ -872,3 +872,28 @@ fn pane_info_without_defaulted_keys_reads_todays_defaults() {
     assert_eq!(pane.default_fg, None);
     assert_eq!(pane.default_bg, None);
 }
+
+#[test]
+fn process_serial_is_optional_and_unsigned() {
+    use crate::data::PaneInfo;
+    let mut v = serde_json::to_value(PaneInfo::default()).unwrap();
+    assert!(v.get("process_serial").is_none());
+    for value in [
+        serde_json::json!(null),
+        serde_json::json!(1),
+        serde_json::json!(u64::MAX),
+    ] {
+        v["process_serial"] = value.clone();
+        let pane: PaneInfo = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(pane.process.process_serial, value.as_u64());
+        assert_eq!(serde_json::to_value(pane).unwrap()["process_serial"], value);
+    }
+    for bad in [
+        serde_json::json!(-1),
+        serde_json::json!(1.5),
+        serde_json::json!("2"),
+    ] {
+        v["process_serial"] = bad;
+        assert!(serde_json::from_value::<PaneInfo>(v.clone()).is_err());
+    }
+}

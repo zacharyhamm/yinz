@@ -899,3 +899,18 @@ fn redacted_tool_metadata_stays_out_of_the_run() {
     server.hook(7, call);
     assert_eq!(server.held(X).pending, None);
 }
+
+#[test]
+fn superseded_split_report_cannot_record_a_prompt_on_the_next_process() {
+    let db = Db::new();
+    let mut server = on_x(&db);
+    server.stage(vec![agent(7, "x")]);
+    server.hook(7, prompt("x", "old process"));
+    let mut replacement = agent(7, "y");
+    replacement.process.process_serial = Some(1);
+    server.stage(vec![replacement]);
+    server.hook(7, prompt("y", "new process"));
+    server.unstage();
+    assert!(!words(&server.held(X).run).contains(&"old process"));
+    assert_eq!(words(&server.held(Y).run), ["new process"]);
+}

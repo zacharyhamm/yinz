@@ -180,6 +180,7 @@ impl Screen {
                 .terminal_cwds
                 .get(&terminal_id)
                 .map(|cwd| cwd.to_string_lossy().into_owned());
+            pane_info.process.process_serial = self.core.process_serials.get(&terminal_id).copied();
             pane_info.process.host = self.core.terminal_hosts.get(&terminal_id).cloned();
         }
         panes
@@ -268,9 +269,10 @@ impl Screen {
         let tab_names = self.plugin_tab_names();
 
         for tab in self.core.tabs.values() {
-            let pane_infos = tab.pane_infos();
-
-            for pane_info in pane_infos {
+            for mut pane_info in tab.pane_infos() {
+                if let PaneId::Terminal(id) = pane_info.id {
+                    pane_info.process.process_serial = self.core.process_serials.get(&id).copied();
+                }
                 if should_include_pane(&pane_info, show_all) {
                     pane_entries.push(create_pane_list_entry(
                         pane_info,

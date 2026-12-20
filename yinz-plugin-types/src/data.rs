@@ -1410,6 +1410,8 @@ pub struct PaneInfoProcess {
     /// Last reported conversation, retained after SessionEnd until a fresh restart,
     /// command replacement, or provider change.
     pub last_agent_session_id: Option<String>,
+    /// Session-local successful rerun number. Absent before the first replacement.
+    pub process_serial: Option<u64>,
     /// Receipt time of the last accepted live hook. Replay and display updates do not change it.
     pub last_hook_at_ms: Option<i64>,
 }
@@ -1463,6 +1465,9 @@ struct PaneInfoWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
     last_agent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    process_serial: Option<u64>,
     pane_x: Column,
     pane_content_x: Column,
     pane_y: Row,
@@ -1517,6 +1522,7 @@ impl From<PaneInfoWire> for PaneInfo {
             is_held,
             restart_error,
             last_agent_session_id,
+            process_serial,
             pane_x,
             pane_content_x,
             pane_y,
@@ -1580,6 +1586,7 @@ impl From<PaneInfoWire> for PaneInfo {
                 agent,
                 program_status,
                 last_agent_session_id,
+                process_serial,
                 last_hook_at_ms,
             },
             title,
@@ -1639,6 +1646,7 @@ impl From<PaneInfo> for PaneInfoWire {
                     agent,
                     program_status,
                     last_agent_session_id,
+                    process_serial,
                     last_hook_at_ms,
                 },
             title,
@@ -1664,6 +1672,7 @@ impl From<PaneInfo> for PaneInfoWire {
             is_held,
             restart_error,
             last_agent_session_id,
+            process_serial,
             pane_x,
             pane_content_x,
             pane_y,

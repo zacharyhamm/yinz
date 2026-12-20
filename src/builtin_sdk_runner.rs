@@ -70,6 +70,9 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("shared-test", || {
         yinz_plugin_sdk::run(yinz_builtins::shared_test::SharedTest::default())
     }),
+    ("agent-service", || {
+        yinz_plugin_sdk::run(agent_service::AgentService::default())
+    }),
     ("project-store", || {
         yinz_plugin_sdk::run(project_store::ProjectStorePlugin::default())
     }),

@@ -9,6 +9,8 @@ use agent_proto::wire::{AgentEvent, AgentHook};
 
 #[derive(Clone, Debug)]
 pub(super) struct Queued {
+    owner: Option<Owner>,
+    process: (Option<u64>, Option<String>),
     pane: u32,
     kind: String,
     hook: AgentHook,
@@ -86,6 +88,8 @@ impl Runs {
             return (Vec::new(), Ok(()));
         };
         let event = Queued {
+            owner: state.owner().is_known().then(|| state.owner().clone()),
+            process: state.process_identity(event.pane_id.get()),
             pane: event.pane_id.get(),
             kind: event.kind.clone(),
             hook,
@@ -112,6 +116,14 @@ impl Runs {
         errors: &mut Vec<String>,
     ) {
         for event in std::mem::take(&mut self.queued) {
+            if event
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner != &self.owner)
+                || event.process != update.state.process_identity(event.pane)
+            {
+                continue;
+            }
             update.now_ms = event.at_ms;
             self.record_event(&event, update, backend, errors);
         }

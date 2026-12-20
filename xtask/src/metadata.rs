@@ -384,6 +384,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             // The route decoder answers with the Rust web app's response type.
             "yinz-builtins",
             // Replays its recordings against the Rust builtin.
+            "agent-service",
             "project-store",
             // The web action fixture drives the Rust web app through the SDK.
             "yinz-plugin-sdk",
@@ -485,7 +486,12 @@ const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-steel-builtins", &["yinz-plugin-sdk"]),
     (
         "yinz-plugin-host",
-        &["project-store", "yinz-panes", "yinz-plugin-sdk"],
+        &[
+            "agent-service",
+            "project-store",
+            "yinz-panes",
+            "yinz-plugin-sdk",
+        ],
     ),
     ("yinz-routing", &["yinz-runtime"]),
     ("yinz-muse", &["yinz-test-support"]),

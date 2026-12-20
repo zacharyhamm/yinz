@@ -690,3 +690,34 @@ fn locations_are_published_until_accepted_and_again_after_a_provider_change() {
     probes.publish_locations(&state, &mut host).unwrap();
     assert_eq!(host.commands.len(), 3);
 }
+
+#[test]
+fn same_checkout_rerun_rejects_old_git_results_and_starts_only_one_pair() {
+    let (mut state, mut probes, now, old) = probing();
+    let mut p = at(7, "/work");
+    p.process.process_serial = Some(1);
+    settle(&mut state, vec![p]);
+    probes.replaced(&state, TERM);
+    let fresh = git(&probes.resolve(&state, now));
+    assert_eq!(fresh.len(), 2);
+    assert!(probes.resolve(&state, now).is_empty());
+    finish(
+        &mut probes,
+        &state,
+        &old,
+        Some(0),
+        &metadata("/work", Some("old")),
+    );
+    assert!(known(&probes, "/work").is_none());
+    finish(
+        &mut probes,
+        &state,
+        &fresh,
+        Some(0),
+        &metadata("/work", Some("new")),
+    );
+    assert_eq!(
+        known(&probes, "/work").unwrap().branch.as_deref(),
+        Some("new")
+    );
+}

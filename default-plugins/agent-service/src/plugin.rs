@@ -1,0 +1,667 @@
+use crate::*;
+use agent_proto::{
+    service_api,
+    store::{self, Backend},
+    wire,
+};
+use project_store::SdkBackend;
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, time::Instant};
+use yinz_plugin_sdk::{Capabilities, Host as SdkHost, Plugin};
+use yinz_tile::prelude::*;
+use yinz_types::plugin_data::{FetchRequest, WatchMode};
+
+type Map = BTreeMap<String, String>;
+type Db<'a, 'b> = SdkBackend<'a, 'b>;
+struct Turn<'a, 'b, 'c>(&'a Db<'b, 'c>);
+impl crate::Host for Turn<'_, '_, '_> {
+    fn command(&mut self, c: PluginCommand) -> Result<TypedReply> {
+        self.0.command(c).map_err(|e| anyhow!("{e}"))
+    }
+}
+fn logged<T, E: std::fmt::Display>(db: &Db, r: std::result::Result<T, E>) -> Option<T> {
+    r.map_err(|e| db.log(&format!("agent-service: {e}"))).ok()
+}
+fn send(db: &Db, commands: impl IntoIterator<Item = PluginCommand>) {
+    for c in commands {
+        logged(db, db.command(c));
+    }
+}
+fn message(id: u32, name: &str, payload: Value) -> PluginCommand {
+    PluginCommand::MessageToPlugin(MessageToPlugin {
+        destination_plugin_id: Some(PluginId::new(id)),
+        message_name: name.into(),
+        message_payload: Some(payload.to_string()),
+        ..Default::default()
+    })
+}
+fn arm(db: &Db) {
+    send(db, [PluginCommand::SetTimeout(FractionalSeconds::new(5.))]);
+}
+
+#[derive(Default)]
+pub struct AgentService {
+    clock: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    retry: Option<Map>,
+    live: Option<Service>,
+}
+impl AgentService {
+    pub fn with_clock(clock: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self {
+            clock: Some(clock),
+            ..Default::default()
+        }
+    }
+}
+struct Service {
+    clock: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    state: State,
+    runs: Runs,
+    probes: Probes,
+    usage: Usage,
+    summaries: Summaries,
+    completions: Completions,
+    config: Map,
+    env: Map,
+    prefixes: BTreeMap<u32, String>,
+    watches: BTreeMap<&'static str, DataWatchId>,
+    requests: BTreeMap<String, (Instant, Identify)>,
+    restored: bool,
+    defined: bool,
+    dirty: bool,
+}
+impl Plugin for AgentService {
+    const CAPABILITIES: Capabilities = Capabilities {
+        pipe: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, config: Map, host: &mut SdkHost<'_>) {
+        use EventType::*;
+        let db = SdkBackend::new(host);
+        send(
+            &db,
+            [PluginCommand::Subscribe(
+                [
+                    ProjectProvidersChanged,
+                    AgentProvidersChanged,
+                    AgentEvent,
+                    PaneUpdate,
+                    TabUpdate,
+                    CommandChanged,
+                    CwdChanged,
+                    SessionUpdate,
+                    RunCommandResult,
+                    WebRequestResult,
+                    CustomMessage,
+                    Timer,
+                ]
+                .into(),
+            )],
+        );
+        let Some(TypedReply::PluginIds(ids)) = logged(&db, db.command(PluginCommand::GetPluginIds))
+        else {
+            self.retry = Some(config);
+            arm(&db);
+            return;
+        };
+        let providers = match logged(&db, db.command(PluginCommand::GetAgentProviders)) {
+            Some(TypedReply::AgentProviders(v)) => v,
+            _ => vec![],
+        };
+        let projects = match logged(&db, db.command(PluginCommand::GetProjectProviders)) {
+            Some(TypedReply::ProjectProviders(v)) => v,
+            _ => vec![],
+        };
+        let env = match logged(
+            &db,
+            db.command(PluginCommand::GetSessionEnvironmentVariables),
+        ) {
+            Some(TypedReply::StringMap(v)) => v,
+            _ => Map::new(),
+        };
+        let mut s = Service {
+            clock: self.clock.clone(),
+            state: State::new(ids.host_id, providers),
+            runs: Runs::default(),
+            probes: Probes::new(projects),
+            config,
+            env,
+            usage: Usage::default(),
+            summaries: Summaries::default(),
+            completions: Completions::default(),
+            prefixes: Default::default(),
+            watches: Default::default(),
+            requests: Default::default(),
+            restored: false,
+            defined: false,
+            dirty: false,
+        };
+        s.start(&db);
+        arm(&db);
+        send(&db, [PluginCommand::MessageToPlugin(service_api::hello())]);
+        self.live = Some(s);
+    }
+    fn unload(&mut self, host: &mut SdkHost<'_>) {
+        self.retry = None;
+        if let Some(mut s) = self.live.take() {
+            let db = SdkBackend::new(host);
+            logged(&db, s.runs.persist(&db));
+            for watch_id in s.watches.into_values() {
+                logged(&db, db.command(PluginCommand::DataUnwatch { watch_id }));
+            }
+        }
+    }
+    fn update(&mut self, event: Event, host: &mut SdkHost<'_>) -> bool {
+        if matches!(event, Event::Timer(_))
+            && let Some(config) = self.retry.take()
+        {
+            self.load(config, host);
+            return false;
+        }
+        if let Some(s) = &mut self.live {
+            s.update(event, &SdkBackend::new(host));
+        }
+        false
+    }
+    fn pipe(&mut self, m: PipeMessage, host: &mut SdkHost<'_>) -> bool {
+        if let Some(s) = &mut self.live {
+            s.pipe(m, &SdkBackend::new(host));
+        }
+        false
+    }
+}
+impl Service {
+    fn now(&self) -> i64 {
+        self.clock.as_ref().map_or_else(
+            || now_ms().get(),
+            |clock| clock.load(std::sync::atomic::Ordering::Relaxed) as i64,
+        )
+    }
+
+    fn start(&mut self, db: &Db) {
+        if !self.defined {
+            self.defined = logged(db, db.define_all(&store::shared_defs())).is_some();
+        }
+        for name in ["project", "agent_assignment", "agent_latch"] {
+            if !self.watches.contains_key(name)
+                && let Some(handle) =
+                    logged(db, db.watch(&FetchRequest::entity(name), WatchMode::Rows))
+            {
+                self.watches.insert(name, handle.watch_id);
+            }
+        }
+        if !self.state.bootstrapped()
+            && !self.state.is_settling()
+            && let Ok(TypedReply::SessionList(list)) = db.command(PluginCommand::GetSessionList)
+            && let Some(session) = list
+                .live_sessions
+                .into_iter()
+                .find(|s| s.is_current_session && !s.tabs.is_empty())
+        {
+            let mut lookups = BTreeMap::new();
+            for p in session.panes.panes.values().flatten() {
+                if let PaneId::Terminal(id) = p.id {
+                    let command =
+                        match db.command(PluginCommand::GetPaneRunningCommand { pane_id: p.id }) {
+                            Ok(TypedReply::Strings(argv)) => Some(argv),
+                            _ => None,
+                        };
+                    let cwd = lookup_cwd(db, p.id);
+                    lookups.insert(id, BootstrapLookup { command, cwd });
+                }
+            }
+            let (effects, r) = self.state.bootstrap(Some(session), lookups, db);
+            self.dirty = logged(db, r).is_none();
+            self.apply(db, effects);
+        }
+    }
+    fn apply(&mut self, db: &Db, e: Effects) {
+        for (id, change) in &e.panes {
+            if matches!(change, PaneChange::Replaced) {
+                self.probes.replaced(&self.state, *id);
+            }
+        }
+        self.summaries.apply(&self.state, &e);
+        for (id, change) in &e.panes {
+            if let PaneChange::Prompt {
+                submitted: Some(prompt),
+                ..
+            } = change
+                && let Some((pane, _)) = self.state.visible_agent(id.get())
+                && (self.state.snapshot().manual_kinds.contains_key(&id.get())
+                    || pane.agent.is_some()
+                    || pane.detected.is_some())
+                && let Some(title) = agent_proto::agents::prompt_title(prompt)
+            {
+                send(db, [PluginCommand::RenameTerminalPane(*id, title)]);
+            }
+        }
+        for w in &e.waiting {
+            send(
+                db,
+                [PluginCommand::Notify(
+                    w.text.clone(),
+                    Some(PaneId::Terminal(w.pane)),
+                    None,
+                )],
+            );
+        }
+        if !e.cleanup.is_empty() {
+            logged(db, db.apply(e.cleanup.clone()));
+        }
+        if !self.state.owner().is_known() || self.state.is_settling() {
+            return;
+        }
+        if !self.restored {
+            self.restored = logged(db, self.runs.restore(&self.state, db)).is_some();
+        }
+        // A failed row must not stop the other restored runs from settling.
+        {
+            let (commands, r) = self.runs.settle(&self.state, &e, self.now(), db);
+            send(db, commands);
+            logged(db, r);
+            for id in self.runs.take_finished() {
+                self.summary(db, SummaryTarget::Run(id), None);
+            }
+        }
+        let steps = self.probes.resolve(&self.state, Instant::now());
+        self.steps(db, steps);
+    }
+    fn steps(&mut self, db: &Db, steps: Vec<ProbeStep>) {
+        for step in steps {
+            match step {
+                ProbeStep::Command(c) => {
+                    if logged(db, db.command(c.clone())).is_none()
+                        && let PluginCommand::RunCommand(_, _, _, ctx, _, _) = c
+                    {
+                        self.probes.finish_git(&self.state, None, vec![], &ctx);
+                    }
+                },
+                ProbeStep::Identify(q) => {
+                    let id = format!("identify-{}-{}", q.probe, q.attempt);
+                    send(
+                        db,
+                        [message(
+                            q.provider.plugin_id,
+                            "yinz_rpc_call",
+                            json!({"version":1,"call_id":id,"name":format!("project-identify:{}",q.provider.id),"payload":q.cwd}),
+                        )],
+                    );
+                    self.requests.insert(id, (Instant::now() + q.timeout, q));
+                },
+            }
+        }
+    }
+    fn identify(&mut self, db: &Db, id: &str, result: std::result::Result<Value, String>) {
+        if let Some((_, q)) = self.requests.remove(id) {
+            let steps = self.probes.finish_identify(
+                &self.state,
+                &mut Turn(db),
+                Instant::now,
+                q.probe,
+                q.attempt,
+                result,
+            );
+            self.steps(db, steps);
+        }
+    }
+    fn publish(
+        &mut self,
+        db: &Db,
+        force: bool,
+        subscription: Option<service_api::Subscription<'_>>,
+    ) {
+        logged(db, self.runs.persist(db));
+        if logged(
+            db,
+            self.probes.publish_locations(&self.state, &mut Turn(db)),
+        )
+        .is_none()
+        {
+            if let Some(request) = subscription {
+                self.state.register(request);
+            }
+            return;
+        }
+        if !self.state.is_settling() {
+            let live = self.state.live_terminals();
+            self.prefixes.retain(|id, _| live.contains(id));
+            for pane in self.state.all_panes() {
+                let id = pane.pane_id;
+                let prefix = pane
+                    .checkout_location()
+                    .and_then(|at| self.probes.repositories().get(&at)?.checkout_label());
+                if self.prefixes.get(&id) != prefix.as_ref()
+                    && logged(
+                        db,
+                        db.command(PluginCommand::SetPaneTitlePrefix {
+                            pane_id: PaneId::Terminal(TerminalId::new(id)),
+                            prefix: prefix.clone(),
+                        }),
+                    )
+                    .is_some()
+                {
+                    if let Some(label) = prefix {
+                        self.prefixes.insert(id, label);
+                    } else {
+                        self.prefixes.remove(&id);
+                    }
+                }
+            }
+        }
+        let (weekly_remaining_by_pane, weekly_stale_by_pane) = self.usage.by_pane(&self.state);
+        let data = Enrichment {
+            repositories: self.probes.repositories().clone(),
+            summaries: self.summaries.by_pane(),
+            runs: self.runs.headers(),
+            weekly_remaining_by_pane,
+            weekly_stale_by_pane,
+        };
+        if let Some(messages) = logged(db, self.state.publish(data, force, subscription)) {
+            send(db, messages.into_iter().map(PluginCommand::MessageToPlugin));
+        }
+    }
+    fn update(&mut self, event: Event, db: &Db) {
+        let refresh_remote = matches!(event, Event::CwdChanged(..));
+        let mut force = false;
+        let e = match event {
+            Event::PaneUpdate(p) => {
+                self.state.stage_panes(p);
+                return;
+            },
+            Event::TabUpdate(t) => self.state.settle_tabs(&t),
+            Event::SessionUpdate(list, _) => {
+                let Some(s) = list
+                    .into_iter()
+                    .find(|s| s.is_current_session && !s.tabs.is_empty())
+                else {
+                    return;
+                };
+                if self.state.owner().is_known() && s.name != self.state.owner().yinz_session_name {
+                    self.probes.invalidate();
+                    self.requests.clear();
+                    self.summaries.cancel_requests();
+                }
+                let (e, r) = self.state.session_update(Some(s), None, db);
+                self.dirty |= logged(db, r).is_none();
+                e
+            },
+            Event::AgentProvidersChanged(v) => {
+                self.state.replace_providers(v);
+                Effects::default()
+            },
+            Event::ProjectProvidersChanged(v) => {
+                self.requests.clear();
+                let steps = self
+                    .probes
+                    .providers_changed(&self.state, v, Instant::now());
+                self.steps(db, steps);
+                Effects::default()
+            },
+            Event::PluginDataChanged { watch_id, .. }
+                if self.watches.values().any(|id| *id == watch_id) =>
+            {
+                self.dirty = logged(db, self.state.refresh_metadata(db)).is_none();
+                force = true;
+                Effects::default()
+            },
+            Event::CommandChanged(PaneId::Terminal(pane), argv, is_foreground, _) => {
+                self.state.observe_event(Observation::Command {
+                    pane,
+                    argv,
+                    is_foreground,
+                })
+            },
+            Event::CwdChanged(PaneId::Terminal(pane), path, _) => {
+                self.state.observe_event(Observation::Cwd {
+                    pane,
+                    cwd: path.to_string_lossy().into_owned(),
+                })
+            },
+            Event::AgentEvent(event) => {
+                let at = self.now();
+                if wire::AgentHook::from_json(&event.raw).is_err() {
+                    return;
+                }
+                let e = self.state.observe_event(Observation::Hook(event.clone()));
+                let (cmd, r) = self.runs.record(&self.state, &event, at, db);
+                send(db, cmd);
+                logged(db, r);
+                e
+            },
+            Event::RunCommandResult(code, out, _, ctx) => {
+                self.probes.finish_git(&self.state, code, out, &ctx);
+                Effects::default()
+            },
+            Event::WebRequestResult(status, _, body, ctx) => {
+                if let Some(cmd) = self.completions.finish(status, &body, &ctx) {
+                    send(db, cmd);
+                } else if let Some(target) = self.summaries.target(&ctx) {
+                    self.summary(db, target, Some((status, &body, &ctx)));
+                }
+                Effects::default()
+            },
+            Event::CustomMessage(name, payload) if name == "agent-response" => {
+                if let Ok(v) = serde_json::from_str::<Value>(&payload)
+                    && let Some(id) = v["id"].as_str()
+                {
+                    self.usage
+                        .finish(id, Ok(v["response"].clone()), Instant::now());
+                }
+                Effects::default()
+            },
+            Event::Timer(t) => {
+                arm(db);
+                self.tick(db, ElapsedMillis::new((t.get() * 1000.) as u64));
+                Effects::default()
+            },
+            _ => return,
+        };
+        self.apply(db, e);
+        if refresh_remote {
+            self.probes.refresh_remote(&self.state, &mut Turn(db));
+        }
+        self.publish(db, force, None);
+    }
+    fn tick(&mut self, db: &Db, elapsed: ElapsedMillis) {
+        self.start(db);
+        if self.dirty {
+            self.dirty = logged(db, self.state.refresh_metadata(db)).is_none();
+        }
+        let now = Instant::now();
+        for id in self
+            .requests
+            .iter()
+            .filter(|(_, (end, _))| *end <= now)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>()
+        {
+            self.identify(db, &id, Err("provider timed out".into()));
+        }
+        send(db, self.completions.tick());
+        self.summaries.tick(&self.state, elapsed);
+        if let Some(cmd) = logged(db, self.usage.request(&self.state, now)) {
+            send(db, cmd);
+        }
+        let steps = self.probes.tick(&self.state, &mut Turn(db), now, elapsed);
+        self.steps(db, steps);
+        if self.state.is_settling() {
+            return;
+        }
+        let mut readings = BTreeMap::new();
+        for id in self.state.live_terminals() {
+            let pane = TerminalId::new(id);
+            let pane_id = PaneId::Terminal(pane);
+            if (self.state.pending_release.contains(&id)
+                || self
+                    .state
+                    .all_panes()
+                    .any(|p| p.pane_id == id && p.command.is_none()))
+                && let Ok(TypedReply::Strings(argv)) =
+                    db.command(PluginCommand::GetPaneRunningCommand { pane_id })
+            {
+                let e = self.state.observe_event(Observation::CommandLookup {
+                    pane,
+                    argv: Some(argv),
+                });
+                self.apply(db, e);
+            }
+            if self
+                .state
+                .all_panes()
+                .any(|p| p.pane_id == id && p.cwd.is_none())
+                && let Some(cwd) = lookup_cwd(db, pane_id)
+            {
+                let e = self
+                    .state
+                    .observe_event(Observation::ReplacementCwd { pane, cwd });
+                self.apply(db, e);
+            }
+            if self.state.visible_agent(id).is_some()
+                && let Ok(TypedReply::Scrollback(Some(r))) =
+                    db.command(PluginCommand::GetPaneScrollback {
+                        pane_id,
+                        get_full_scrollback: false,
+                    })
+            {
+                readings.insert(pane, r);
+            }
+        }
+        send(db, self.state.sample_activity(&readings, elapsed));
+    }
+    fn summary(&mut self, db: &Db, target: SummaryTarget, reply: Option<(u16, &[u8], &Map)>) {
+        let id = match &target {
+            SummaryTarget::Run(id) => Some(id.clone()),
+            SummaryTarget::Pane(id) => self.runs.run_on(*id).map(str::to_owned),
+        };
+        let now = self.now();
+        let mut work = |run: Option<&mut agent_proto::agents::AgentRun>| {
+            let input = SummaryInput {
+                state: &self.state,
+                repositories: self.probes.repositories(),
+                config: &self.config,
+                env: &self.env,
+                now_ms: now,
+            };
+            if let Some((status, body, ctx)) = reply {
+                return self
+                    .summaries
+                    .finish(&self.state, status, body, ctx, run, now);
+            }
+            match target {
+                SummaryTarget::Pane(p) => {
+                    self.summaries.summarize_pane(input, &mut Turn(db), p, run)
+                },
+                SummaryTarget::Run(_) => {
+                    run.map_or_else(Vec::new, |r| self.summaries.summarize_run(input, r))
+                },
+            }
+        };
+        if let Some(id) = id {
+            if let Some(Some(commands)) = logged(db, self.runs.edit(&id, db, |run| work(Some(run))))
+            {
+                send(db, commands);
+            }
+        } else {
+            send(db, work(None));
+        }
+    }
+    fn pipe(&mut self, m: PipeMessage, db: &Db) {
+        let payload = m.payload.as_deref().unwrap_or_default();
+        match m.name.as_str() {
+            "agent_action" => {
+                let request = serde_json::from_str::<wire::Mutation>(payload);
+                match m.source {
+                    PipeSource::Cli(pipe) => {
+                        let result = request.map_err(|e| e.to_string()).and_then(|r| {
+                            operation(
+                                &mut self.state,
+                                self.probes.repositories(),
+                                &mut Turn(db),
+                                db,
+                                &r.op,
+                                &r.args,
+                                m.pane_id,
+                            )
+                            .map_err(|e| e.to_string())
+                        });
+                        let reply = match result {
+                            Ok(data) => json!({"ok":true,"data":data}),
+                            Err(error) => json!({"ok":false,"error":error}),
+                        };
+                        send(
+                            db,
+                            [
+                                PluginCommand::CliPipeOutput(pipe.clone(), format!("{reply}\n")),
+                                PluginCommand::UnblockCliPipeInput(pipe),
+                            ],
+                        );
+                    },
+                    PipeSource::Plugin(id) => {
+                        if let Ok(r) = request
+                            && !r.request_id.is_empty()
+                        {
+                            send(
+                                db,
+                                [message(
+                                    id.get(),
+                                    "yinz_rpc_reply",
+                                    json!({"version":1,"call_id":r.request_id,"result":{"ok":false,"error":"agent operations require a CLI caller"}}),
+                                )],
+                            );
+                        }
+                    },
+                    _ => return,
+                }
+            },
+            "llm_complete" => send(db, self.completions.start(&m, &self.config, &self.env)),
+            "agent_refresh" => {
+                let steps = self
+                    .probes
+                    .refresh(&self.state, &mut Turn(db), Instant::now());
+                self.steps(db, steps);
+            },
+            "agent_summarize" => {
+                if let Ok(r) = serde_json::from_str::<wire::SummarizeRequest>(payload) {
+                    if let Some(p) = r.pane_id {
+                        self.summary(db, SummaryTarget::Pane(TerminalId::new(p)), None);
+                    } else if let Some(id) = r.run_id {
+                        self.summary(db, SummaryTarget::Run(id), None);
+                    }
+                }
+            },
+            "yinz_rpc_reply" => {
+                if let PipeSource::Plugin(source) = m.source
+                    && let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && v["version"] == 1
+                    && let Some(id) = v["call_id"].as_str()
+                    && self
+                        .requests
+                        .get(id)
+                        .is_some_and(|(_, q)| q.provider.plugin_id == source.get())
+                {
+                    self.identify(
+                        db,
+                        id,
+                        v.get("result")
+                            .cloned()
+                            .ok_or_else(|| v["error"].to_string()),
+                    );
+                }
+            },
+            _ => {
+                if let Some(sub) = service_api::decode_subscription(&m) {
+                    self.publish(db, false, Some(sub));
+                }
+                return;
+            },
+        }
+        self.publish(db, false, None);
+    }
+}
+fn lookup_cwd(db: &Db, pane_id: PaneId) -> Option<String> {
+    match db.command(PluginCommand::GetPaneCwd { pane_id }) {
+        Ok(TypedReply::String(cwd)) if !cwd.is_empty() => Some(cwd),
+        _ => None,
+    }
+}

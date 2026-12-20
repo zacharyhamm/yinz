@@ -91,10 +91,6 @@ mod fixture_tests;
 mod configuration_preset_tests;
 
 #[cfg(test)]
-#[path = "unit/agent_service.rs"]
-mod agent_service_tests;
-
-#[cfg(test)]
 #[path = "unit/install.rs"]
 mod install_tests;
 

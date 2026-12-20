@@ -642,6 +642,8 @@ pub struct Pty {
     /// Once a layout has been reported, a session gone clean again still has to replace it:
     /// otherwise periodic checkpoints keep rewriting the panes and agents it used to have.
     layout_reported: bool,
+    process_serial: u64,
+    replaced: std::collections::HashSet<TerminalId>,
     terminal_cwds: HashMap<TerminalId, PathBuf>, // terminal_id -> cwd
     pane_activity_flags: HashMap<TerminalId, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     terminal_cmds: HashMap<TerminalId, Vec<String>>,
@@ -749,6 +751,8 @@ impl Pty {
             post_command_discovery_hook,
             plugin_cwds: HashMap::new(),
             layout_reported: false,
+            process_serial: 0,
+            replaced: Default::default(),
             terminal_cwds: HashMap::new(),
             pane_activity_flags: HashMap::new(),
             terminal_cmds: HashMap::new(),
@@ -2024,16 +2028,36 @@ impl Pty {
         let PaneId::Terminal(id) = pane_id else {
             return Err(anyhow!("cannot respawn plugin panes"));
         };
-        if previous_host != self.host_of_pane(&pane_id) {
-            self.forget_terminal_cwd(id);
+        if spawned.is_err() {
+            if previous_host != self.host_of_pane(&pane_id) {
+                self.forget_terminal_cwd(id);
+            }
+            self.re_report_terminal_host(id);
         }
-        self.re_report_terminal_host(id);
         let SpawnedRerun { reader, child_pid } = spawned?;
+        self.process_serial += 1;
+        self.replaced.insert(id);
+        self.terminal_cmds.remove(&id);
+        self.terminal_cwds.remove(&id);
+        self.terminal_reported_commands.remove(&id);
+        self.terminal_detected_themes.remove(&id);
+        self.id_to_child_pid.remove(&id);
+        self.bus
+            .senders
+            .send_to_screen(ScreenInstruction::PaneReplaced(
+                id,
+                self.host_of_pane(&pane_id),
+                self.process_serial,
+            ))?;
         self.start_terminal_reader(id, reader);
         if let Some(child_pid) = child_pid {
             self.id_to_child_pid.insert(id, child_pid);
             self.capture_initial_cwd(id, child_pid, requested_cwd);
         }
+        if let Some(flag) = self.pane_activity_flags.get(&id) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.update_and_report_cwds();
         if let Some(plugin) = self.originating_plugins.get(&id) {
             self.bus.senders.send_plugin_event(
                 plugin.plugin_id,

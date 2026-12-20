@@ -829,7 +829,14 @@ fn close_pane_by_ref_targets_only_the_named_supervisor() {
 
 #[test]
 fn background_operations_data_revisions_and_waits_work_without_chat() {
-    let session = Session::new();
+    let session = Session::start(
+        |dir| {
+            let retired = dir.join("yinz/plugins/builtins/agent-service.scm");
+            assert!(!retired.exists());
+            std::fs::write(retired, "(error \"stale agent service\")").unwrap();
+        },
+        false,
+    );
     let pane = session.1.as_str();
     let id = pane.strip_prefix("terminal_").unwrap();
     let context = success(session.run(&["action", "context"], None));

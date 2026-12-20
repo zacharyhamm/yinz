@@ -99,6 +99,7 @@ dependencies = [
  "agent-proto",
  "log",
  "project-data",
+ "project-store",
  "serde",
  "serde_json",
  "yinz-builtins",
@@ -7156,6 +7157,7 @@ checksum = "ac366ea532fa8ee6a992cec9dea525b1dc284e69702f36c2ab5fbebadc81ec86"
 name = "yinz"
 version = "0.1.2-alpha.44"
 dependencies = [
+ "agent-service",
  "anyhow",
  "base64 0.22.1",
  "clap",
@@ -7694,6 +7696,7 @@ name = "yinz-plugin-host"
 version = "0.1.2-alpha.44"
 dependencies = [
  "agent-proto",
+ "agent-service",
  "anyhow",
  "chrono",
  "close_fds",

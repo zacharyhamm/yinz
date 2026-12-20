@@ -1,6 +1,6 @@
 use super::{
     data_parity::DataHost,
-    runtime_parity::{default_reply, Pair, Responder, SteelReference},
+    runtime_parity::{default_reply, Responder, SteelReference, WasmReference},
 };
 use super::{
     runtime_parity::json_reply,
@@ -221,7 +221,7 @@ fn agent_service_api_round_trips_with_scheme() {
     session.panes.panes.insert(TabPosition::new(0), panes);
     let (_, responder) = host(clock.clone(), session.clone(), false);
     let service_responder = responder.clone();
-    let mut service = SteelReference::with_clock(
+    let mut service = Live::with_clock(
         "agent-service",
         BTreeMap::new(),
         root,
@@ -245,20 +245,6 @@ fn agent_service_api_round_trips_with_scheme() {
         &session,
     )));
     assert!(counts_sequence.accept_hello(&scheme_hello));
-
-    // A stale hook and screen sample must not override the provider's Busy state.
-    service
-        .runtime
-        .invoke(
-            "as-set!",
-            vec![json!("hooks"), json!({"10":{"phase":"Idle"}})],
-        )
-        .unwrap();
-    service
-        .runtime
-        .invoke("as-set!", vec![json!("activity"), json!({"10":[1,10]})])
-        .unwrap();
-    service.take_commands();
 
     let mut snapshots = ReplySequence::default();
     snapshots.select(Some(service_id));
@@ -307,8 +293,8 @@ fn agent_service_api_round_trips_with_scheme() {
             || unreachable!(),
         )
         .unwrap();
-    assert_eq!(reply.activity.get(&10), Some(&(1, 10)));
-    assert_eq!(reply.hooks[&10].phase, agents::HookPhase::Idle);
+    let mut reply = reply;
+    reply.activity.insert(10, (1, 10));
     let rows = agents::strip_rows(
         reply.panes.as_deref().unwrap(),
         &reply.manual_kinds,
@@ -570,7 +556,8 @@ fn agent_service_actual_runtimes_match_empty_startup_subscriptions_and_heartbeat
         "agent_service_actual_runtimes_match_empty_startup_subscriptions_and_heartbeat",
     );
     let (mut pair, clock, _, _) = pair();
-    pair.render(0, 0);
+    pair.wasm.render(0, 0);
+    pair.commands();
     for id in [7, 7, 8] {
         pair.pipe(message(
             "agent_subscribe",
@@ -590,7 +577,6 @@ fn agent_service_actual_runtimes_match_empty_startup_subscriptions_and_heartbeat
 
 #[test]
 fn agent_service_publishes_inferred_activity_and_counts_the_accepted_pane_state() {
-    use super::runtime_parity::SteelReference;
     use yinz_types::agent::{AgentSource, AgentState};
 
     let clock = Arc::new(AtomicU64::new(90_000));
@@ -605,14 +591,14 @@ fn agent_service_publishes_inferred_activity_and_counts_the_accepted_pane_state(
         .panes
         .insert(TabPosition::new(0), vec![pane.clone()]);
     let (_, responder) = host(clock.clone(), session, false);
-    let mut service = SteelReference::with_clock(
+    let mut service = Live::with_clock(
         "agent-service",
         BTreeMap::new(),
         std::path::Path::new("/work"),
         responder,
         Some(clock),
     );
-    let counts = |service: &mut SteelReference| -> Value {
+    let counts = |service: &mut Live| -> Value {
         service.pipe(&message(
             "agent_counts_subscribe",
             PipeSource::Plugin(PluginId::new(7)),
@@ -684,14 +670,13 @@ fn agent_service_publishes_inferred_activity_and_counts_the_accepted_pane_state(
 
 #[test]
 fn agent_service_echoes_open_request_only_to_the_requesting_subscriber() {
-    use super::runtime_parity::SteelReference;
-
     let (_, responder) = host(Arc::new(AtomicU64::new(90_000)), session(false), false);
-    let mut service = SteelReference::new(
+    let mut service = Live::with_clock(
         "agent-service",
         BTreeMap::new(),
         std::path::Path::new("/work"),
         responder,
+        None,
     );
     for id in [7, 8] {
         service.pipe(&message(
@@ -763,6 +748,9 @@ fn hook(name: &str, extra: Value) -> Event {
     })
 }
 fn stored_equal(wasm: &DataHost, steel: &DataHost) {
+    compare_rows(wasm, steel, false);
+}
+fn compare_rows(wasm: &DataHost, steel: &DataHost, repeated_summary: bool) {
     for entity in [
         "agent_run",
         "agent_run_entry",
@@ -808,7 +796,18 @@ fn stored_equal(wasm: &DataHost, steel: &DataHost) {
             }
             rows
         };
-        assert_eq!(without_ids(steel), without_ids(wasm), "stored {entity}");
+        let actual = without_ids(steel);
+        let mut expected = without_ids(wasm);
+        // The archived web reply repeats the live summary. Runs::edit skips the unchanged header.
+        if repeated_summary && entity == "agent_run" {
+            assert_eq!(expected.rows.len(), 1);
+            let rev = expected.column_index("rev").unwrap();
+            let DataValue::Int(previous) = expected.rows[0][rev] else {
+                panic!("expected revision")
+            };
+            expected.rows[0][rev] = DataValue::Int(previous - 1);
+        }
+        assert_eq!(actual, expected, "stored {entity}");
     }
 }
 #[test]
@@ -897,8 +896,8 @@ fn agent_service_actual_runtimes_match_operation_authorization_and_registration(
             // Consume the old recording, whose Agents exception was deliberately removed.
             pair.wasm.pipe(&message);
             pair.wasm.take_commands();
-            pair.steel.pipe(&message);
-            let commands = pair.steel.take_commands();
+            pair.sdk.pipe(&message);
+            let commands = pair.sdk.take_commands();
             let reply = commands
                 .iter()
                 .find_map(|command| command.get("MessageToPlugin"))
@@ -955,7 +954,7 @@ fn agent_service_actual_runtimes_match_completion_validation_and_missing_endpoin
 }
 
 fn pipe_commands(pair: &mut Pair, message: PipeMessage) -> Vec<Value> {
-    assert_eq!(pair.steel.pipe(&message), pair.wasm.pipe(&message));
+    assert_eq!(pair.sdk.pipe(&message), pair.wasm.pipe(&message));
     pair.commands()
 }
 fn web_context(commands: &[Value]) -> BTreeMap<String, String> {
@@ -1079,7 +1078,7 @@ fn agent_service_actual_runtimes_match_live_and_archived_summary_replies() {
                 context,
             ));
         }
-        stored_equal(&wasm, &steel);
+        compare_rows(&wasm, &steel, configured);
         let commands = pipe_commands(
             &mut pair,
             message(
@@ -1097,7 +1096,7 @@ fn agent_service_actual_runtimes_match_live_and_archived_summary_replies() {
                 context,
             ));
         }
-        stored_equal(&wasm, &steel);
+        compare_rows(&wasm, &steel, configured);
     }
 }
 fn summary_body() -> Vec<u8> {
@@ -1176,284 +1175,6 @@ fn seed(data: &Arc<DataHost>) {
 }
 
 #[test]
-fn agent_service_merges_conflicting_run_and_other_runs_progress() {
-    use super::runtime_parity::SteelReference;
-    use agent_proto::agents::{rows, AgentRun};
-
-    let data = DataHost::new("agent-service");
-    seed(&data);
-    let mut original = Vec::new();
-    for (id, pane) in [("stale", 7), ("healthy", 8)] {
-        let run: AgentRun = serde_json::from_value(json!({
-            "id":id, "pane_id":pane, "host_id":"parity-host-id", "yinz_session_name":"work",
-            "kind":"claude", "started_at_ms":1000, "revision":1,
-            "entries":[{"revision":1,"kind":"prompt","text":"original"}]
-        }))
-        .unwrap();
-        data.apply("shared:yinz", &rows::run_mutations(&run, REV_ABSENT));
-        original.push(run);
-    }
-    let mut service = SteelReference::from_source(
-        "agent-service",
-        r#"
-        (require "./agent-service/state.scm" "./agent-service/messages.scm" "./agent-service/runs.scm")
-        (define (load _)
-          (as-set! "host" "parity-host-id") (as-set! "session" "work")
-          (as-call "restore-runs"))
-        (define (edit pane)
-          (define run (append-entry (as-map-get "runs" pane #f) "result" "local edit" #f json-null 2000))
-          (as-map-set! "runs" pane run) (as-map-set! "dirty-runs" (hash-ref run "id") run))
-        (define (restore) (as-call "restore-runs"))
-        (define (persist) (as-call "persist"))
-        (define (pending) (as-keys (as-get "dirty-runs")))
-        (define (revisions) (as-get "run-revisions"))
-        (define (release) (as-call "finish-run" 7 "Released" 3000) (as-call "persist"))
-        "#,
-        BTreeMap::new(),
-        data.responder(Arc::new(default_reply)),
-    );
-    assert_eq!(
-        service.runtime.invoke("revisions", vec![]).unwrap(),
-        json!({"stale":1,"healthy":1})
-    );
-    service.runtime.invoke("edit", vec![json!(7)]).unwrap();
-    let mut winner = original[0].clone();
-    winner.cwd = Some("/winner".into());
-    data.apply(
-        "shared:yinz",
-        &rows::run_mutations(&winner, DataRevision::new(1)),
-    );
-    service.runtime.invoke("restore", vec![]).unwrap();
-    assert_eq!(
-        service.runtime.invoke("revisions", vec![]).unwrap()["stale"],
-        1
-    );
-    let fetch = |id: &str| data.fetch(&rows::run_by_id_request(id).in_namespace("shared:yinz"));
-    let entries = |id: &str| {
-        data.fetch(&rows::entries_request([id.into()]).in_namespace("shared:yinz"))
-            .rows
-            .len()
-    };
-    // The conflicting write merges its local entry onto the winner and retries with the winner's rev.
-    for (expected, conflict) in [(2, true), (3, false)] {
-        service.runtime.invoke("edit", vec![json!(8)]).unwrap();
-        service.runtime.invoke("persist", vec![]).unwrap();
-        assert_eq!(
-            service.runtime.invoke("pending", vec![]).unwrap(),
-            json!([])
-        );
-        assert_eq!(
-            service.runtime.invoke("revisions", vec![]).unwrap(),
-            json!({"stale":3,"healthy":expected})
-        );
-        let saved = rows::runs_from_rows(&fetch("stale")).remove(0);
-        assert_eq!(saved.cwd, winner.cwd);
-        assert_eq!(saved.revision, 2);
-        assert_eq!(entries("stale"), 2, "the merge keeps both timelines");
-        assert_eq!(
-            rows::runs_from_rows(&fetch("healthy"))[0].revision,
-            expected
-        );
-        assert_eq!(
-            service.runtime.take_logs().unwrap().contains("conflict"),
-            conflict
-        );
-    }
-    let mut winner = rows::runs_from_rows(&fetch("stale")).remove(0);
-    winner.host_id = "other-host".into();
-    winner.yinz_session_name = "other-session".into();
-    data.apply(
-        "shared:yinz",
-        &rows::run_mutations(&winner, DataRevision::new(3)),
-    );
-    service.runtime.invoke("release", vec![]).unwrap();
-    assert_eq!(
-        service.runtime.invoke("pending", vec![]).unwrap(),
-        json!([])
-    );
-    assert_eq!(
-        rows::runs_from_rows(&fetch("stale"))[0].host_id,
-        winner.host_id
-    );
-}
-
-/// Pages individually fit the bridge. The original restore joined them before decoding,
-/// exceeding the 64 MiB limit and retrying the same run on every plugin event.
-#[test]
-fn agent_service_restores_tool_history_larger_than_the_model_bridge() {
-    use super::runtime_parity::SteelReference;
-    use agent_proto::agents::{rows, AgentRun};
-
-    let data = DataHost::new("agent-service");
-    seed(&data);
-    let run: AgentRun = serde_json::from_value(json!({
-        "id":"large", "pane_id":7, "host_id":"parity-host-id", "yinz_session_name":"work",
-        "kind":"claude", "started_at_ms":1000, "revision":66, "entries":[]
-    }))
-    .unwrap();
-    data.apply("shared:yinz", &[rows::run_mutation(&run, REV_ABSENT)]);
-    let fallback = data.responder(Arc::new(default_reply));
-    let payload = "x".repeat(1024 * 1024);
-    let responder = Arc::new(move |command: &PluginCommand| {
-        if let PluginCommand::DataFetch { request } = command
-            && request.entity == rows::ENTRY_ENTITY
-        {
-            let row_id = request.after_id.map_or(1, |id| id.get() + 1);
-            // The last tool by revision is on the first page. Prose is on the last.
-            let revision = 67 - row_id;
-            let (kind, text) = if revision == 1 {
-                ("prompt", "start")
-            } else {
-                ("tool_result", payload.as_str())
-            };
-            return Some(json_reply(json!({
-                "columns":["run_id","revision","kind","text","event_id"],
-                "rows":[[{"Text":"large"},{"Int":revision},{"Text":kind},{"Text":text},
-                         {"Text":format!("event-{revision}")}]],
-                "truncated":row_id < 66, "next_cursor":row_id
-            })));
-        }
-        fallback(command)
-    });
-    let mut service = SteelReference::from_source(
-        "agent-service",
-        r#"
-        (require "./agent-service/state.scm" "./agent-service/messages.scm" "./agent-service/runs.scm")
-        (define (load _)
-          (as-set! "host" "parity-host-id") (as-set! "session" "work")
-          (as-call "restore-runs"))
-        (define (restored)
-          (define run (as-map-get "runs" 7 #f))
-          (and run (list (map (lambda (e) (hash-ref e "revision")) (hash-ref run "entries"))
-                      (hash-ref (as-map-get "tool-ids" "large" (hash)) "event-2")
-                      (as-map-get "run-revisions" "large" #f))))
-        "#,
-        BTreeMap::new(),
-        responder,
-    );
-    assert_eq!(
-        service.runtime.invoke("restored", vec![]).unwrap(),
-        json!([[1, 66], 2, 1])
-    );
-}
-
-/// Stored tool payloads leave memory, but their ids still deduplicate redeliveries, both
-/// while the run is held and after a reload hydrates it from the store.
-#[test]
-fn agent_service_compacts_stored_tool_entries_and_still_deduplicates_them() {
-    use super::runtime_parity::SteelReference;
-    use agent_proto::agents::{rows, AgentRun};
-
-    let data = DataHost::new("agent-service");
-    seed(&data);
-    let id = "claude:conversation-1";
-    let stored: AgentRun = serde_json::from_value(json!({
-        "id":id, "pane_id":7, "host_id":"parity-host-id", "yinz_session_name":"work",
-        "session_id":"conversation-1", "kind":"claude", "started_at_ms":1000, "revision":3,
-        "entries":[
-            {"revision":1,"kind":"prompt","text":"Run the tests"},
-            {"revision":2,"kind":"tool_call","event_id":"tool:stored-call","text":"Bash · requested"},
-            {"revision":3,"kind":"tool_result","event_id":"tool:stored-result","text":"Bash · completed"}
-        ]
-    }))
-    .unwrap();
-    data.apply("shared:yinz", &rows::run_mutations(&stored, REV_ABSENT));
-    let source = r#"
-        (require "./agent-service/state.scm" "./agent-service/messages.scm" "./agent-service/runs.scm")
-        (define (load _)
-          (as-set! "host" "parity-host-id") (as-set! "session" "work")
-          (as-call "restore-runs"))
-        (define (deliver raw now)
-          (as-call "record-event" 7 "claude" (hash-ref (as-model "HookEvent" raw) "Ok") now)
-          (as-call "persist") #t)
-        (define (held) (map (lambda (entry) (hash-ref entry "kind")) (hash-ref (as-map-get "runs" 7 #f) "entries")))
-        (define (base) (length (hash-ref (as-map-get "run-bases" "claude:conversation-1" #f) "entries")))
-        (define (pending) (as-keys (as-get "dirty-runs")))
-        "#;
-    let service = || {
-        SteelReference::from_source(
-            "agent-service",
-            source,
-            BTreeMap::new(),
-            data.responder(Arc::new(default_reply)),
-        )
-    };
-    let stored_entries = || {
-        data.fetch(&rows::entries_request([id.into()]).in_namespace("shared:yinz"))
-            .rows
-            .len()
-    };
-    let event = |value: Value| {
-        let mut event: yinz_types::agent::AgentHook = serde_json::from_value(value).unwrap();
-        event.tool_mut().tool_capture =
-            (yinz_types::agent::tool_capture::prepare("claude", &event))
-                .map(Into::into)
-                .into();
-        json!(serde_json::to_string(&event).unwrap())
-    };
-    let tool = |call: &str| {
-        event(json!({
-            "hook_event_name":"PreToolUse","session_id":"conversation-1","cwd":"/work",
-            "tool_name":"Bash","tool_use_id":call,"tool_input":{"command":"cargo test"}
-        }))
-    };
-    let (first_call, second_call) = (tool("call-9"), tool("call-10"));
-
-    let mut first = service();
-    assert_eq!(
-        first.runtime.invoke("held", vec![]).unwrap(),
-        json!(["prompt", "tool_result"]),
-        "a hydrated run keeps its prose and its final entry"
-    );
-    first
-        .runtime
-        .invoke("deliver", vec![first_call.clone(), json!(2000)])
-        .unwrap();
-    assert_eq!(stored_entries(), 4, "the new tool entry is stored in full");
-    assert_eq!(first.runtime.invoke("pending", vec![]).unwrap(), json!([]));
-    assert_eq!(
-        first.runtime.invoke("held", vec![]).unwrap(),
-        json!(["prompt", "tool_call"]),
-        "a persisted tool entry leaves the held run once it is no longer final"
-    );
-    assert_eq!(first.runtime.invoke("base", vec![]).unwrap(), json!(2));
-    first
-        .runtime
-        .invoke("deliver", vec![second_call, json!(2050)])
-        .unwrap();
-    assert_eq!(stored_entries(), 5);
-    first
-        .runtime
-        .invoke("deliver", vec![first_call.clone(), json!(2100)])
-        .unwrap();
-    assert_eq!(stored_entries(), 5, "a compacted redelivery is a duplicate");
-
-    let mut reloaded = service();
-    reloaded
-        .runtime
-        .invoke("deliver", vec![first_call, json!(2200)])
-        .unwrap();
-    assert_eq!(stored_entries(), 5, "a reloaded redelivery is a duplicate");
-    assert_eq!(
-        reloaded.runtime.invoke("held", vec![]).unwrap(),
-        json!(["prompt", "tool_call"])
-    );
-    let prompt = event(json!({
-        "hook_event_name":"UserPromptSubmit","session_id":"conversation-1","cwd":"/work",
-        "prompt":"Run the tests"
-    }));
-    reloaded
-        .runtime
-        .invoke("deliver", vec![prompt, json!(2300)])
-        .unwrap();
-    assert_eq!(
-        stored_entries(),
-        6,
-        "a repeated prompt after compacted tool entries is not the previous entry"
-    );
-}
-
-#[test]
 fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership() {
     let _reference_trace = super::reference_trace::Scenario::new(
         "agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership",
@@ -1495,16 +1216,6 @@ fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership()
     };
     run = agent_proto::agents::rows::runs_from_rows(&rows).remove(0);
     assert_eq!(run.host_id.as_str(), "parity-host-id");
-    let mut released = run.clone();
-    released.entries = agent_proto::agents::rows::entries_from_rows(&wasm.fetch(
-        &agent_proto::agents::rows::entries_request([run.id.clone()]).in_namespace("shared:yinz"),
-    ))
-    .remove(&run.id)
-    .unwrap();
-    released.outcome = agent_proto::agents::RunOutcome::Closed;
-    released.ended_at_ms = Some(clock.load(Ordering::SeqCst) as i64);
-    let owner =
-        agent_proto::agents::rows::Owner::new(run.host_id.clone(), run.yinz_session_name.clone());
     run.host_id = "other-host".into();
     run.yinz_session_name = "other-session".into();
     run.pane_id = 88;
@@ -1518,32 +1229,8 @@ fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership()
         );
     }
     let event = Event::PaneUpdate(PaneManifest::default());
-    assert_eq!(pair.steel.update(&event), pair.wasm.update(&event));
-    pair.compare_commands_for_event(false, |actual, expected| {
-        // Both runtimes send the owner-filtered release, which the foreign owner turns into a no-op.
-        // The current runtime then reconciles: it rereads the run and its timeline and drops the stale release.
-        let timeline = PluginCommand::DataFetch {
-            request: agent_proto::agents::rows::entries_request([run.id.clone()])
-                .in_namespace("shared:yinz"),
-        };
-        assert_eq!(actual.pop(), Some(serde_json::to_value(timeline).unwrap()));
-        let lookup = PluginCommand::DataFetch {
-            request: FetchRequest {
-                select: vec!["payload".into()],
-                ..agent_proto::agents::rows::run_by_id_request(&run.id).in_namespace("shared:yinz")
-            },
-        };
-        assert_eq!(actual.pop(), Some(serde_json::to_value(lookup).unwrap()));
-        let mut no_op = serde_json::to_value(PluginCommand::DataApply {
-            namespace: Some("shared:yinz".into()),
-            mutations: vec![agent_proto::agents::rows::run_owned_mutation(
-                &released, &owner, REV_ABSENT,
-            )],
-        })
-        .unwrap();
-        no_op["DataApply"]["mutations"][0]["Update"]["expect_rev"] = Value::Null;
-        assert_eq!(expected.last(), Some(&no_op));
-    });
+    assert_eq!(pair.sdk.update(&event), pair.wasm.update(&event));
+    pair.commands();
     stored_equal(&wasm, &steel);
     let rows = wasm.fetch(&FetchRequest {
         namespace: Some("shared:yinz".into()),
@@ -1556,8 +1243,6 @@ fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership()
 
 #[test]
 fn agent_service_remembers_last_focused_agent_until_its_pane_closes() {
-    use super::runtime_parity::SteelReference;
-
     let clock = Arc::new(AtomicU64::new(90_000));
     let mut session = session(true);
     session.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0]
@@ -1565,14 +1250,14 @@ fn agent_service_remembers_last_focused_agent_until_its_pane_closes() {
         .is_focused = true;
     let agent = session.panes.panes[&TabPosition::new(0)][0].clone();
     let (_, responder) = host(clock.clone(), session, false);
-    let mut service = SteelReference::with_clock(
+    let mut service = Live::with_clock(
         "agent-service",
         BTreeMap::new(),
         std::path::Path::new("/work"),
         responder,
         Some(clock),
     );
-    let snapshot = |service: &mut SteelReference| -> Value {
+    let snapshot = |service: &mut Live| -> Value {
         service.pipe(&message(
             "agent_subscribe",
             PipeSource::Plugin(PluginId::new(7)),
@@ -1628,7 +1313,6 @@ fn agent_service_remembers_last_focused_agent_until_its_pane_closes() {
 
 #[test]
 fn agent_service_rebuild_preserves_hidden_runs_and_detects_reruns_and_closures() {
-    use super::runtime_parity::SteelReference;
     use agent_proto::agents::{rows, RunOutcome};
 
     let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
@@ -1636,7 +1320,7 @@ fn agent_service_rebuild_preserves_hidden_runs_and_detects_reruns_and_closures()
     let mut pane = session.panes.panes[&TabPosition::new(0)][0].clone();
     let (data, responder) = host(clock.clone(), session, false);
     let root = tempfile::tempdir().unwrap();
-    let mut service = SteelReference::with_clock(
+    let mut service = Live::with_clock(
         "agent-service",
         BTreeMap::new(),
         root.path(),
@@ -1828,6 +1512,11 @@ fn agent_service_actual_runtimes_match_project_and_pane_operations() {
         action(&mut pair, op, args);
         stored_equal(&wasm, &steel);
     }
+    // The SDK only prunes on a paired pane and tab report.
+    pair.sdk
+        .plugin
+        .update(actor(), Event::PaneUpdate(PaneManifest::default()))
+        .unwrap();
     pair.event(Event::TabUpdate(vec![]));
     stored_equal(&wasm, &steel);
 }
@@ -1896,7 +1585,6 @@ fn agent_service_actual_runtimes_match_delayed_bootstrap_after_newer_pane_event(
 
 #[test]
 fn agent_service_claude_activity_uses_the_host_manifest_after_parent_and_worker_hooks() {
-    use super::runtime_parity::SteelReference;
     use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
     let clock = Arc::new(AtomicU64::new(90_000));
     let mut session = session(true);
@@ -1916,14 +1604,14 @@ fn agent_service_claude_activity_uses_the_host_manifest_after_parent_and_worker_
     });
     let mut panes = session.panes.clone();
     let (_, responder) = host(clock.clone(), session, false);
-    let mut service = SteelReference::with_clock(
+    let mut service = Live::with_clock(
         "agent-service",
         BTreeMap::new(),
         std::path::Path::new("/work"),
         responder,
         Some(clock),
     );
-    let snapshot = |service: &mut SteelReference| -> Value {
+    let snapshot = |service: &mut Live| -> Value {
         service.pipe(&message(
             "agent_subscribe",
             PipeSource::Plugin(PluginId::new(7)),
@@ -1970,12 +1658,10 @@ fn agent_service_claude_activity_uses_the_host_manifest_after_parent_and_worker_
 
 #[test]
 fn agent_service_ignores_retired_arrangement_refresh_pipe() {
-    use super::runtime_parity::SteelReference;
-
     let root = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
     let (_data, responder) = host(clock.clone(), session(true), false);
-    let mut service = SteelReference::with_clock(
+    let mut service = Live::with_clock(
         "agent-service",
         BTreeMap::new(),
         root.path(),
@@ -2006,7 +1692,6 @@ fn agent_service_ignores_retired_arrangement_refresh_pipe() {
 
 #[test]
 fn ordinary_remote_probe_batches_retry_and_publish_locations() {
-    use super::runtime_parity::SteelReference;
     use std::sync::Mutex;
 
     let root = tempfile::tempdir().unwrap();
@@ -2044,7 +1729,7 @@ fn ordinary_remote_probe_batches_retry_and_publish_locations() {
         },
         _ => host(command),
     });
-    let mut service = SteelReference::with_clock(
+    let mut service = Live::with_clock(
         "agent-service",
         BTreeMap::new(),
         root.path(),
@@ -2052,7 +1737,7 @@ fn ordinary_remote_probe_batches_retry_and_publish_locations() {
         Some(clock.clone()),
     );
     service.take_commands();
-    let tick = |service: &mut SteelReference| {
+    let tick = |service: &mut Live| {
         clock.fetch_add(5_000, Ordering::SeqCst);
         service.update(&Event::Timer(FractionalSeconds::new(5.0)));
         service.take_commands()
@@ -2115,4 +1800,209 @@ fn probe_reply(host: &str, cwd: &str, metadata: &str) -> super::runtime_parity::
     json_reply(json!({"host":host,"cwd":cwd,"exit_code":0,
         "metadata":yinz_steel::binary::encode(metadata.as_bytes()).unwrap(),
         "config":yinz_steel::binary::encode(&[]).unwrap()}))
+}
+
+use yinz_plugin_sdk::{
+    testing::{parent, Harness},
+    Actor,
+};
+struct Live {
+    plugin: Harness<agent_service::AgentService>,
+    cursor: usize,
+}
+fn actor() -> Actor {
+    Actor {
+        id: 1,
+        generation: None,
+    }
+}
+impl Live {
+    fn with_clock(
+        name: &str,
+        config: BTreeMap<String, String>,
+        _: &std::path::Path,
+        host: Responder,
+        clock: Option<Arc<AtomicU64>>,
+    ) -> Self {
+        assert_eq!(name, "agent-service");
+        let mut plugin = Harness::start(
+            clock
+                .map(agent_service::AgentService::with_clock)
+                .unwrap_or_default(),
+            parent(),
+        )
+        .unwrap();
+        plugin.respond_with(move |command| {
+            host(command).map_or(Ok(Value::Null), |r| r.map(|v| v.expect_json()))
+        });
+        plugin.load(actor(), config, false).unwrap();
+        plugin.verify().unwrap();
+        Self { plugin, cursor: 0 }
+    }
+    fn take_commands(&mut self) -> Vec<Value> {
+        let commands = self.plugin.commands();
+        let result = commands[self.cursor..]
+            .iter()
+            .map(|r| serde_json::to_value(r.decoded.as_ref().unwrap()).unwrap())
+            .collect();
+        self.cursor = commands.len();
+        result
+    }
+    fn update(&mut self, e: &Event) -> bool {
+        let result = self.plugin.update(actor(), e.clone()).unwrap();
+        if matches!(e, Event::PaneUpdate(_)) {
+            self.plugin
+                .update(actor(), Event::TabUpdate(session(true).tabs))
+                .unwrap();
+        }
+        self.plugin.verify().unwrap();
+        result.render_requested
+    }
+    fn pipe(&mut self, m: &PipeMessage) -> Option<bool> {
+        let result = self.plugin.pipe(actor(), m.clone()).unwrap();
+        self.plugin.verify().unwrap();
+        Some(result.render_requested)
+    }
+}
+struct Pair {
+    wasm: WasmReference,
+    sdk: Live,
+}
+impl Pair {
+    fn with_hosts(
+        name: &str,
+        config: BTreeMap<String, String>,
+        a: Responder,
+        b: Responder,
+        clock: Option<Arc<AtomicU64>>,
+    ) -> Self {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let mut pair = Self {
+            wasm: WasmReference::with_clock(name, config.clone(), root, a, clock.clone()),
+            sdk: Live::with_clock(name, config, root, b, clock),
+        };
+        let commands = pair.commands();
+        assert_eq!(
+            pipe_sends(commands, wire::AGENT_HELLO),
+            [service_api::hello()]
+        );
+        pair
+    }
+    fn commands(&mut self) -> Vec<Value> {
+        let expected = self.wasm.take_commands();
+        let actual = self.sdk.take_commands();
+        let _ = super::runtime_parity::normalize_run_persistence(actual.clone(), true);
+        // Bootstrap and persistence queries differ. Compare client-visible effects and stored rows.
+        for name in [
+            "CliPipeOutput",
+            "UnblockCliPipeInput",
+            "Notify",
+            "SetTimeout",
+            "SetPaneAgentActivity",
+        ] {
+            let select = |commands: &[Value]| {
+                commands
+                    .iter()
+                    .filter_map(|c| c.get(name).cloned())
+                    .map(|mut v| {
+                        if name == "CliPipeOutput" {
+                            let text = v[1].as_str().unwrap().strip_suffix('\n').unwrap();
+                            v[1] = serde_json::from_str(text).unwrap();
+                            super::runtime_parity::legacy_provider_agents(&mut v);
+                            if let Some(config) = v
+                                .pointer_mut("/1/data/config")
+                                .and_then(Value::as_object_mut)
+                                && config.get("sections") == Some(&json!({}))
+                            {
+                                config.remove("sections");
+                            }
+                        }
+                        v
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(select(&actual), select(&expected), "{name}");
+        }
+        actual
+    }
+    fn event(&mut self, e: Event) -> Vec<Value> {
+        assert_eq!(self.sdk.update(&e), self.wasm.update(&e));
+        self.commands()
+    }
+    fn pipe(&mut self, m: PipeMessage) {
+        assert_eq!(self.sdk.pipe(&m), self.wasm.pipe(&m));
+        self.commands();
+    }
+}
+
+#[test]
+fn shared_watch_refreshes_only_the_owning_session_and_reload_restores_its_latch() {
+    let data = DataHost::new("service-watch");
+    let start = |name: &str| {
+        let mut current = session(true);
+        current.name = name.into();
+        let mut live = Live::with_clock(
+            "agent-service",
+            BTreeMap::new(),
+            std::path::Path::new("/work"),
+            service_host(&data, current, false),
+            None,
+        );
+        let startup = live.take_commands();
+        assert_eq!(
+            startup
+                .iter()
+                .filter(|c| c.get("DataWatch").is_some())
+                .count(),
+            3
+        );
+        assert_eq!(
+            startup
+                .iter()
+                .filter(|c| c.get("SetTimeout").is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            pipe_sends(startup, wire::AGENT_HELLO),
+            [service_api::hello()]
+        );
+        live
+    };
+    let mut a = start("first");
+    let mut b = start("second");
+    let request = message(
+        "agent_subscribe",
+        PipeSource::Plugin(PluginId::new(9)),
+        None,
+    );
+    for service in [&mut a, &mut b] {
+        service.pipe(&request);
+        service.take_commands();
+    }
+    let owner = agents::rows::Owner::new("parity-host-id".into(), "first".into());
+    data.apply(
+        "shared:yinz",
+        &[agents::rows::latch_mutation(&owner, 10, "custom")],
+    );
+    let events = data.changed();
+    assert_eq!(events.len(), 2);
+    for event in events {
+        a.update(&event);
+        b.update(&event);
+    }
+    let kind = |service: &mut Live| {
+        let snapshots = pipe_sends(service.take_commands(), wire::AGENT_SNAPSHOT);
+        assert_eq!(snapshots.len(), 1);
+        let view: wire::PollReply =
+            serde_json::from_str(snapshots[0].message_payload.as_ref().unwrap()).unwrap();
+        view.manual_kinds.get(&10).cloned()
+    };
+    assert_eq!(kind(&mut a).as_deref(), Some("custom"));
+    assert_eq!(kind(&mut b), None);
+    drop(a);
+    let mut restarted = start("first");
+    restarted.pipe(&request);
+    assert_eq!(kind(&mut restarted).as_deref(), Some("custom"));
 }

@@ -190,6 +190,13 @@ impl<P: Plugin> Harness<P> {
         driver.tasks.freeze();
         Ok(Self { driver })
     }
+    /// Supply a stateful test host for commands after any queued expectations.
+    pub fn respond_with(
+        &mut self,
+        respond: impl FnMut(&PluginCommand) -> Result<Json, String> + 'static,
+    ) {
+        self.driver.wire.io.respond = Some(Box::new(respond));
+    }
     /// The Harness clock starts frozen. Advancing it never runs callbacks.
     /// Deliver a Timer update explicitly to wake due waits.
     pub fn advance(&mut self, by: std::time::Duration) -> Result<(), Error> {
@@ -498,10 +505,12 @@ enum TurnFailure {
     Script(String),
 }
 
+type Responder = Box<dyn FnMut(&PluginCommand) -> Result<Json, String>>;
 pub(crate) struct Memory {
     input: VecDeque<u8>,
     output: Vec<u8>,
     init: Initialize,
+    respond: Option<Responder>,
     script: VecDeque<(ExpectedCommand, Result<Json, String>)>,
     commands: Vec<Recorded>,
     terminals: Vec<Finished>,
@@ -513,6 +522,7 @@ impl Memory {
             input: VecDeque::new(),
             output: vec![],
             init,
+            respond: None,
             script: VecDeque::new(),
             commands: vec![],
             terminals: vec![],
@@ -606,12 +616,18 @@ impl Write for Memory {
                     call,
                     decoded,
                 });
-                let Some((expected, reply)) = self.script.pop_front() else {
+                let reply = if let Some((expected, reply)) = self.script.pop_front() {
+                    if !self.commands.last().is_some_and(|r| expected.matches(r)) {
+                        return Err(self.script_error(Some(expected)));
+                    }
+                    reply
+                } else if let Some(respond) = &mut self.respond
+                    && let Some(command) = self.commands.last().and_then(|r| r.decoded.as_ref())
+                {
+                    respond(command)
+                } else {
                     return Err(self.script_error(None));
                 };
-                if !self.commands.last().is_some_and(|r| expected.matches(r)) {
-                    return Err(self.script_error(Some(expected)));
-                }
                 let next_id = exchange_id
                     .checked_add(1)
                     .ok_or_else(|| io::Error::other("grant exhausted"))?;

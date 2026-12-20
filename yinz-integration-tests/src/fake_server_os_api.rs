@@ -460,7 +460,35 @@ impl TerminalSupervision for FakeServerOsApi {
     }
 }
 
-impl RemotePanes for FakeServerOsApi {}
+impl RemotePanes for FakeServerOsApi {
+    fn remote_pane_host(&self, id: TerminalId) -> Option<String> {
+        self.shared_ptys.remote_host_of(id)
+    }
+    fn is_remote_pane(&self, id: TerminalId) -> bool {
+        self.remote_pane_host(id).is_some()
+    }
+    fn remote_pane_ids(&self) -> Vec<TerminalId> {
+        let ids = self
+            .shared_ptys
+            .read(|r| r.fake_pty_states.keys().copied().collect::<Vec<_>>());
+        ids.into_iter()
+            .filter(|id| self.is_remote_pane(*id))
+            .collect()
+    }
+    fn remote_pane_status(
+        &self,
+        id: TerminalId,
+    ) -> Option<yinz_server::os_input_output::RemoteStatus> {
+        let command = self.shared_ptys.run_command_of(id)?;
+        command.target.display()?;
+        Some(yinz_server::os_input_output::RemoteStatus {
+            cwd: command.cwd.map(|p| p.to_string_lossy().into_owned()),
+            shell_argv: self.shared_ptys.process_commands().remove(&id),
+            foreground_argv: self.shared_ptys.foreground_commands().remove(&id),
+            ..Default::default()
+        })
+    }
+}
 
 impl ClientTransport for FakeServerOsApi {
     fn send_to_client(&self, client_id: ClientId, msg: ServerToClientMsg) -> Result<()> {

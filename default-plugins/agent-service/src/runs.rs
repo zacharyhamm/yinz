@@ -104,7 +104,6 @@ impl Held {
         });
     }
 
-    /// The revision of the entry with this event id, including tool entries no longer held.
     fn recorded(&self, event_id: &str) -> Option<u64> {
         self.run
             .entries
@@ -191,6 +190,7 @@ impl View {
 
 /// Work in progress while one view settles or one event is recorded.
 struct Update<'a> {
+    state: &'a State,
     panes: BTreeMap<u32, &'a AgentPane>,
     now_ms: i64,
     commands: Vec<PluginCommand>,
@@ -201,6 +201,7 @@ struct Update<'a> {
 impl<'a> Update<'a> {
     fn new(state: &'a State, now_ms: i64) -> Self {
         Self {
+            state,
             panes: state.all_panes().map(|pane| (pane.pane_id, pane)).collect(),
             now_ms,
             commands: Vec::new(),
@@ -217,6 +218,14 @@ impl<'a> Update<'a> {
 }
 
 impl Runs {
+    pub(crate) fn headers(&self) -> Vec<agent_proto::agents::AgentRunHeader> {
+        self.held
+            .values()
+            .filter(|h| h.run.owner() == self.owner)
+            .map(|h| h.run.header())
+            .collect()
+    }
+
     /// The revision of the entry with this event id, including tool entries no longer held.
     pub fn recorded_revision(&self, run_id: &str, event_id: &str) -> Option<u64> {
         self.held.get(run_id)?.recorded(event_id)

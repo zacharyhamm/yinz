@@ -107,7 +107,11 @@ pub const BUILTINS: &[Builtin] = &[
             value: "true",
         },
     },
-    Builtin::steel("agent-service", PanePolicy::None),
+    Builtin {
+        tag: "agent-service",
+        destination: Destination::Sdk,
+        pane: PanePolicy::None,
+    },
     Builtin {
         tag: "project-store",
         destination: Destination::Sdk,

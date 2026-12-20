@@ -487,7 +487,7 @@ impl ScreenInstruction {
             | I::UpdatePaneCwd(..)
             | I::UpdatePaneForegroundCommand(..)
             | I::UpdateDetectedAgentTheme(..)
-            | I::UpdatePaneHost(..)
+            | I::PaneReplaced(..) | I::ForgetProcess(..) | I::ProcessObservation(..) | I::UpdatePaneHost(..)
             | I::OpenInitialTabs { .. }
             | I::NewTab(..)
             | I::TabGroup(..)

@@ -2307,6 +2307,7 @@ fn check_nested_pane_shapes(mut check: impl FnMut(Value, Option<PaneInfo>, Value
         "pane_tabs",
         "multipane",
         "display_title",
+        "process_serial",
         "last_agent_session_id",
         "last_hook_at_ms",
     ] {

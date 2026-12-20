@@ -98,6 +98,24 @@ impl Probes {
         }
     }
 
+    pub(crate) fn invalidate(&mut self) {
+        self.pending.clear();
+        self.backoff.clear();
+        self.repositories.clear();
+    }
+
+    pub(crate) fn replaced(&mut self, state: &State, id: TerminalId) {
+        if let Some(at) = state
+            .all_panes()
+            .find(|p| p.pane_id == id.get())
+            .and_then(|p| p.checkout_location())
+        {
+            self.pending.remove(&at);
+            self.backoff.remove(&at);
+            self.repositories.remove(&at);
+        }
+    }
+
     pub fn repositories(&self) -> &Probed {
         &self.repositories
     }

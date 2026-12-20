@@ -1,4 +1,4 @@
-//! State and decisions for a future agent-service driver.
+//! The supervised agent service.
 //!
 //! [`State`] owns what the screen and the hooks report. [`Probes`], [`Usage`], [`Completions`] and
 //! [`Summaries`] each own one kind of asynchronous work and read the state. They return that work
@@ -6,6 +6,8 @@
 //! [`Runs`] owns the runs this server holds and which pane each one is on. It records agent events on
 //! them, writes them to the store, and repairs stored history.
 
+mod plugin;
+pub use plugin::AgentService;
 mod capture;
 mod completions;
 mod observe;

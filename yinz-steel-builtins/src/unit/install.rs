@@ -10,6 +10,21 @@ fn fresh_install_omits_retired_notes_and_todos() {
 }
 
 #[test]
+fn fresh_install_omits_retired_agent_service() {
+    let data = tempfile::tempdir().unwrap();
+    install(&asset_dir(), data.path()).unwrap();
+    let root = data.path().join("plugins/builtins");
+    for path in [
+        "agent-service.scm",
+        "agent-service",
+        "shared/agent-status.scm",
+    ] {
+        assert!(!root.join(path).exists());
+    }
+    assert!(root.join("shared/agent-service.scm").is_file());
+}
+
+#[test]
 fn fresh_install_omits_retired_project_store_sources() {
     let data = tempfile::tempdir().unwrap();
     install(&asset_dir(), data.path()).unwrap();

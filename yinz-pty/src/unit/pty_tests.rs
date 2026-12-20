@@ -664,7 +664,9 @@ fn make_pty_with_screen_receiver(mock: MockOsApi) -> (Pty, PluginReceiver, Scree
 fn collect_pane_host_instructions(rx: &ScreenReceiver) -> Vec<(TerminalId, Option<String>)> {
     let mut updates = Vec::new();
     while let Ok((instruction, _)) = rx.try_recv() {
-        if let ScreenInstruction::UpdatePaneHost(terminal_id, host) = instruction {
+        if let ScreenInstruction::UpdatePaneHost(terminal_id, host)
+        | ScreenInstruction::PaneReplaced(terminal_id, host, _) = instruction
+        {
             updates.push((terminal_id, host));
         }
     }
@@ -1569,6 +1571,7 @@ fn a_second_deferred_rerun_is_queued_and_the_first_result_is_kept() {
         .request_rerun(PaneId::Terminal(crate::TerminalId::new(41)), second, None)
         .unwrap()
         .is_none());
+    assert_eq!(pty.process_serial, 0);
     os_api.spawn_release.wait();
 
     let (pending, spawned) = resolved_rerun(&pty_rx);
@@ -1582,6 +1585,7 @@ fn a_second_deferred_rerun_is_queued_and_the_first_result_is_kept() {
         "the second is off-thread now"
     );
 
+    assert_eq!(pty.process_serial, 1);
     place_launches(&mut pty);
     os_api.spawn_started.wait();
     os_api.spawn_release.wait();
@@ -1589,6 +1593,7 @@ fn a_second_deferred_rerun_is_queued_and_the_first_result_is_kept() {
     assert_eq!(pending.run_command.args, vec!["--second".to_owned()]);
     pty.handle_rerun_spawned(pending, spawned).unwrap();
 
+    assert_eq!(pty.process_serial, 2);
     assert!(!pty.reruns.contains_key(&TerminalId::new(41)));
     assert_eq!(
         *os_api.resolved_spawns.lock().unwrap(),
@@ -2676,13 +2681,13 @@ fn a_respawn_onto_another_host_clears_the_old_hosts_cwd() {
 
     assert!(pty.terminal_cwds.is_empty());
     assert_eq!(
-        collect_pane_cwd_instructions(&screen_rx),
-        vec![(TerminalId::new(7), None)]
+        collect_pane_host_instructions(&screen_rx),
+        vec![(TerminalId::new(7), Some("new-box".into()))]
     );
 }
 
 #[test]
-fn a_same_host_respawn_keeps_its_cwd_until_the_host_reports_again() {
+fn a_same_host_rerun_invalidates_its_cwd() {
     let mock = MockOsApi::new();
     mock.set_remote_host(crate::TerminalId::new(7), "build-box");
     let (mut pty, _plugin_rx, screen_rx) = make_pty_with_screen_receiver(mock);
@@ -2704,11 +2709,12 @@ fn a_same_host_respawn_keeps_its_cwd_until_the_host_reports_again() {
     )
     .unwrap();
 
+    assert!(pty.terminal_cwds.is_empty());
+    assert_eq!(pty.process_serial, 1);
     assert_eq!(
-        pty.terminal_cwds.get(&TerminalId::new(7)),
-        Some(&PathBuf::from("/srv/on-build-box"))
+        collect_pane_host_instructions(&screen_rx),
+        vec![(TerminalId::new(7), Some("build-box".into()))]
     );
-    assert!(collect_pane_cwd_instructions(&screen_rx).is_empty());
 }
 
 #[test]

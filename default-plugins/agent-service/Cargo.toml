@@ -9,6 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+project-store = { path = "../project-store" }
+yinz-plugin-sdk = { path = "../../yinz-plugin-sdk" }
 agent-proto = { path = "../agent-proto" }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -166,6 +166,7 @@ pub fn decode_from_kdl(
             is_held,
             restart_error: None,
             last_agent_session_id: None,
+            process_serial: None,
             last_hook_at_ms: optional_int_node!("last_hook_at_ms", i64),
             terminal_command,
             plugin_url,

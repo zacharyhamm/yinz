@@ -1910,3 +1910,23 @@ fn run_that_was_never_stored_is_created_even_when_released() {
     assert_eq!(db.header(X).outcome, RunOutcome::Closed);
     assert_eq!(db.texts(X), [(1, "original".to_owned())]);
 }
+
+#[test]
+fn hydration_keeps_event_ids_beyond_a_page_of_large_tool_entries() {
+    let db = Db::new();
+    let mut run = stored_run("x", 7);
+    run.revision = 128;
+    run.entries = (1..=run.revision)
+        .map(|revision| {
+            let mut item = tool(revision);
+            item.text = "x".repeat(16 * 1024);
+            item
+        })
+        .collect();
+    let first = run.entries[0].event_id.clone().unwrap();
+    db.save(&run);
+    db.page.set(9);
+    let (server, _) = Server::started(&db, vec![agent(7, "x")]);
+    assert_eq!(server.runs.recorded_revision(X, &first), Some(1));
+    assert_eq!(server.held(X).run.entries.len(), 1);
+}

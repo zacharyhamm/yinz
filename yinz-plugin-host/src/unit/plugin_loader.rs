@@ -134,7 +134,7 @@ fn builtin_resolution_loader() {
             .unwrap();
         runner.prepare(entry, false).unwrap()
     };
-    for tag in ["agent-opencode", "agent-service"] {
+    for tag in ["agent-opencode"] {
         let mut config = builtin_plugin(tag);
         assert!(registry.select(&mut config, None).unwrap().is_none());
         let prepared = read(&config, &Steel);
@@ -190,6 +190,7 @@ fn builtin_resolution_loader() {
         "multiple-select",
         "file-finder",
         "new-agent",
+        "agent-service",
         "project-store",
         "strider",
         "configuration-palette",

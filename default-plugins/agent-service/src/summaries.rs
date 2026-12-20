@@ -87,6 +87,11 @@ impl Default for Summaries {
 }
 
 impl Summaries {
+    pub(crate) fn cancel_requests(&mut self) {
+        self.pane_requests.clear();
+        self.run_requests.clear();
+    }
+
     /// The accepted pane summaries, for [`crate::Enrichment`].
     pub fn by_pane(&self) -> agents::Summaries {
         self.accepted

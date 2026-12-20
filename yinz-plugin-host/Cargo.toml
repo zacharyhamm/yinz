@@ -60,6 +60,7 @@ close_fds = "0.3.2"
 nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "signal", "socket", "term", "uio", "user"] }
 
 [dev-dependencies]
+agent-service = { path = "../default-plugins/agent-service" }
 project-store = { path = "../default-plugins/project-store" }
 yinz-plugin-sdk = { path = "../yinz-plugin-sdk", default-features = false, features = ["test-support"] }
 yinz-panes = { path = "../yinz-panes" }

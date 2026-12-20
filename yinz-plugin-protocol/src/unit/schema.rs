@@ -1205,6 +1205,7 @@ fn pane_omissions() {
     });
     pane.display_title = Some(String::new());
     pane.geometry.cursor = Some(CellCoordinates::default());
+    pane.process.process_serial = Some(9);
     pane.process.last_agent_session_id = Some("id".into());
     pane.process.last_hook_at_ms = Some(0);
     pane.process.agent.as_mut().unwrap().wait_reason = Some(AgentWaitReason::Permission);
@@ -1219,6 +1220,7 @@ fn pane_omissions() {
             "pane_tabs",
             "multipane",
             "display_title",
+            "process_serial",
             "last_agent_session_id",
             "last_hook_at_ms",
             "agent/wait_reason",

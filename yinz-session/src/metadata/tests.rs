@@ -91,6 +91,7 @@ fn serialize_and_deserialize_session_info_with_data() {
                 exit_status: None,
                 restart_error: None,
                 last_agent_session_id: None,
+                process_serial: None,
                 last_hook_at_ms: None,
                 is_held: false,
                 terminal_command: Some("foo".to_owned()),
@@ -140,6 +141,7 @@ fn serialize_and_deserialize_session_info_with_data() {
                 exit_status: None,
                 restart_error: None,
                 last_agent_session_id: None,
+                process_serial: None,
                 last_hook_at_ms: None,
                 is_held: false,
                 terminal_command: None,
@@ -413,6 +415,7 @@ fn pane_hook_recency_survives_peer_metadata_and_is_optional_for_old_peers() {
     for stamp in [None, Some(123)] {
         let pane = PaneInfo {
             process: PaneInfoProcess {
+                process_serial: Some(42),
                 last_hook_at_ms: stamp,
                 ..Default::default()
             },
@@ -425,6 +428,9 @@ fn pane_hook_recency_survives_peer_metadata_and_is_optional_for_old_peers() {
             .insert(yinz_types::internal_ids::TabPosition::new(0), vec![pane]);
         let encoded = session_info::to_string(&session).unwrap();
         let decoded = session_info::from_string(&encoded, &"current".into()).unwrap();
+        session.panes.panes.values_mut().next().unwrap()[0]
+            .process
+            .process_serial = None;
         assert_eq!(decoded.panes, session.panes);
         assert_eq!(encoded.contains("last_hook_at_ms"), stamp.is_some());
     }

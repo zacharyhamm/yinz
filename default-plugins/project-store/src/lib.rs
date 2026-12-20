@@ -34,10 +34,7 @@ impl<'turn, 'host> ProjectStore<'turn, 'host> {
     /// Pass the trusted host identity from startup's plugin IDs.
     pub fn new(host: &'turn mut Host<'host>, host_id: &'turn HostId) -> Self {
         Self {
-            backend: SdkBackend {
-                host: RefCell::new(host),
-                last_entry_revision: Cell::new(None),
-            },
+            backend: SdkBackend::new(host),
             host_id,
         }
     }
@@ -167,9 +164,24 @@ pub struct Remembered {
     pub replaced: Option<String>,
 }
 
-struct SdkBackend<'turn, 'host> {
+pub struct SdkBackend<'turn, 'host> {
     host: RefCell<&'turn mut Host<'host>>,
     last_entry_revision: Cell<Option<i64>>,
+}
+
+impl<'turn, 'host> SdkBackend<'turn, 'host> {
+    pub fn new(host: &'turn mut Host<'host>) -> Self {
+        Self {
+            host: RefCell::new(host),
+            last_entry_revision: Cell::new(None),
+        }
+    }
+    pub fn command(&self, command: PluginCommand) -> Result<TypedReply, Error> {
+        self.host.borrow_mut().command(command)
+    }
+    pub fn log(&self, message: &str) {
+        self.host.borrow_mut().log(message);
+    }
 }
 
 impl Backend for SdkBackend<'_, '_> {

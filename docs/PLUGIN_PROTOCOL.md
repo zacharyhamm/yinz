@@ -973,6 +973,7 @@ interface PaneInfo {
   id: number; is_plugin: boolean; is_focused: boolean; is_fullscreen: boolean; is_floating: boolean; is_suppressed: boolean; is_stack_list_member: boolean;
   display_title?: string | null;
   title: string; exited: boolean; exit_status: number | null; is_held: boolean; restart_error: string | null;
+  process_serial?: Integer | null;
   last_agent_session_id?: string | null;
   program_status?: ProgramStatusView; last_hook_at_ms?: Integer | null;
   pane_x: Integer; pane_content_x: Integer; pane_y: Integer; pane_content_y: Integer;
@@ -1563,7 +1564,9 @@ The direct tab query and `GetSessionList` tab entries accept absent or null
 `group` and `incarnation`, and absent or empty `other_focused_client_slots`. Each populated
 slot is null or an integer from 1 through 10. The direct and session pane
 paths accept absent or null `pane_tabs`, `multipane`, `display_title`,
-`last_agent_session_id`, and signed `last_hook_at_ms`. A populated pane-tabs
+`last_agent_session_id`, and signed `last_hook_at_ms`. The optional unsigned
+`process_serial` identifies successful reruns in local session manifests. It is
+absent before the first rerun and is not stored in peer checkpoints. A populated pane-tabs
 group at either pane path or in the direct `PaneTabs` reply accepts absent or
 null slot `terminal_id` and descriptor `initial_cwd`. It also accepts absent
 or empty descriptor `metadata`, whose values are open JSON. The writer omits

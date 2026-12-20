@@ -19,6 +19,7 @@ workspace = true
 [dependencies]
 yinz-native-terminal = { path = "yinz-native-terminal", optional = true }
 project-data = { path = "default-plugins/project-data" }
+agent-service = { path = "default-plugins/agent-service" }
 project-store = { path = "default-plugins/project-store" }
 isahc = { workspace = true }
 sha2 = { workspace = true }

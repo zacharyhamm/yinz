@@ -900,6 +900,24 @@ pub(super) fn dispatch(
         ScreenInstruction::UpdatePaneName(c, client_id, _completion_tx) => {
             panes::update_pane_name(screen, c, client_id)?
         },
+        ScreenInstruction::PaneReplaced(id, host, serial) => {
+            screen.core.process_serials.insert(id, serial);
+            screen.core.terminal_cwds.remove(&id);
+            screen.report_process(id, host, true)?;
+            panes::update_pane_foreground_command(state, screen, id, Vec::new(), None)?;
+        },
+        ScreenInstruction::ForgetProcess(id) => {
+            screen.core.process_serials.remove(&id);
+        },
+        ScreenInstruction::ProcessObservation(event) => {
+            screen
+                .core
+                .bus
+                .senders
+                .send_to_plugin(crate::plugins::PluginInstruction::Update(vec![(
+                    None, None, *event,
+                )]))?;
+        },
         ScreenInstruction::UpdatePaneHost(terminal_id, host) => {
             screen.set_pane_host(terminal_id, host)?;
         },

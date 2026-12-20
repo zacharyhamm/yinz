@@ -349,6 +349,21 @@ impl Pty {
 
     /// Record where a pane is, and say so when it has moved.
     ///
+    fn report_observation(&self, id: TerminalId, event: Event) {
+        // Keep observations behind their replacement manifest in Screen's FIFO.
+        if self.replaced.contains(&id) {
+            let _ = self
+                .bus
+                .senders
+                .send_to_screen(ScreenInstruction::ProcessObservation(Box::new(event)));
+        } else {
+            let _ = self
+                .bus
+                .senders
+                .send_to_plugin(PluginInstruction::Update(vec![(None, None, event)]));
+        }
+    }
+
     /// The single writer of `terminal_cwds`. Everything that learns a pane's
     /// folder — the initial capture, the ticker, OSC 7 — goes through here, so
     /// there is one place that decides a change has happened and one place that
@@ -359,18 +374,14 @@ impl Pty {
         }
         let pane_id = PaneId::Terminal(terminal_id);
         let focused_client_ids = self.focused_clients(pane_id);
-        let _ = self
-            .bus
-            .senders
-            .send_to_plugin(PluginInstruction::Update(vec![(
-                None,
-                None,
-                Event::CwdChanged(
-                    pane_id,
-                    cwd.clone(),
-                    focused_client_ids.into_iter().collect(),
-                ),
-            )]));
+        self.report_observation(
+            terminal_id,
+            Event::CwdChanged(
+                pane_id,
+                cwd.clone(),
+                focused_client_ids.into_iter().collect(),
+            ),
+        );
         let _ = self
             .bus
             .senders
@@ -423,6 +434,12 @@ impl Pty {
     }
 
     pub(super) fn forget_terminal_host(&mut self, terminal_id: TerminalId) {
+        if self.replaced.remove(&terminal_id) {
+            let _ = self
+                .bus
+                .senders
+                .send_to_screen(ScreenInstruction::ForgetProcess(terminal_id));
+        }
         let _ = self
             .bus
             .senders
@@ -653,19 +670,15 @@ impl Pty {
                     .filter(|(_, active_pane)| *active_pane == &pane_id)
                     .map(|(client_id, _)| *client_id)
                     .collect();
-                let _ = self
-                    .bus
-                    .senders
-                    .send_to_plugin(PluginInstruction::Update(vec![(
-                        None,
-                        None,
-                        Event::CommandChanged(
-                            pane_id,
-                            command.clone(),
-                            is_foreground,
-                            focused_client_ids.into_iter().collect(),
-                        ),
-                    )]));
+                self.report_observation(
+                    *terminal_id,
+                    Event::CommandChanged(
+                        pane_id,
+                        command.clone(),
+                        is_foreground,
+                        focused_client_ids.into_iter().collect(),
+                    ),
+                );
                 let _ = self.bus.senders.send_to_screen(
                     ScreenInstruction::UpdatePaneForegroundCommand(
                         *terminal_id,
