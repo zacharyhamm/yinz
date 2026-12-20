@@ -3,9 +3,9 @@ import test from 'node:test';
 
 test('login clears credentials and verifies the bearer before reporting success', async () => {
   let submit;
-  const input = {};
+  const input = {disabled: false};
   const status = {};
-  const button = {textContent: 'Log in'};
+  const button = {disabled: false, textContent: 'Log in'};
   const form = {addEventListener(name, handler) {
     assert.equal(name, 'submit');
     submit = handler;
@@ -13,12 +13,21 @@ test('login clears credentials and verifies the bearer before reporting success'
   globalThis.document = {querySelector: selector => ({form, button, '#password': input, '#status': status})[selector]};
   await import('../../custom-web/static/login.js');
 
-  for (const failure of ['login', null]) {
+  for (const [code, delay, expected] of [
+    [401, null, 'Login failed. Try again.'],
+    [429, null, 'Too many attempts. Try again later.'],
+    [429, '1', 'Too many attempts. Try again in 1 second.'],
+    [429, '60', 'Too many attempts. Try again in 60 seconds.'],
+    [200, null, 'Logged in']
+  ]) {
     const calls = [];
     globalThis.fetch = async (path, options) => {
       calls.push([path, options]);
       if (path === '/api/login') {
-        return {ok: failure !== 'login', json: async () => ({token: 'test-token'})};
+        return {
+          status: code, ok: code === 200, json: async () => ({token: 'test-token'}),
+          headers: new Headers(delay ? {'Retry-After': delay} : {})
+        };
       }
       return {ok: true, text: async () => 'GET:7'};
     };
@@ -27,10 +36,12 @@ test('login clears credentials and verifies the bearer before reporting success'
     assert.equal(input.value, '');
     assert.equal(calls[0][0], '/api/login');
     assert.equal(JSON.parse(calls[0][1].body).password, 'test password');
-    assert.deepEqual(calls.slice(1), failure === 'login' ? [] : [
+    assert.deepEqual(calls.slice(1), code !== 200 ? [] : [
       ['/api/echo/7', {headers: {Authorization: 'Bearer test-token'}}]
     ]);
-    assert.equal(status.textContent, failure ? 'Login failed. Try again.' : 'Logged in');
+    assert.equal(status.textContent, expected);
+    assert.equal(input.disabled, false);
+    assert.equal(button.disabled, false);
   }
 
   for (const retryStatus of [200, 401]) {
@@ -59,22 +70,23 @@ test('login clears credentials and verifies the bearer before reporting success'
     assert.equal(button.textContent, 'Log in');
   }
 
-  for (const latestOk of [true, false]) {
-    let finishFirst;
-    const first = new Promise(resolve => { finishFirst = resolve; });
-    globalThis.fetch = async (path, options) => {
-      if (path === '/api/echo/7') return {ok: true, text: async () => 'GET:7'};
-      if (JSON.parse(options.body).password === 'first') return first;
-      return {ok: latestOk, json: async () => ({token: 'latest'})};
-    };
-    input.value = 'first';
-    const pending = submit({preventDefault() {}});
-    input.value = 'second';
-    await submit({preventDefault() {}});
-    const expected = latestOk ? 'Logged in' : 'Login failed. Try again.';
-    assert.equal(status.textContent, expected);
-    finishFirst({ok: !latestOk, json: async () => ({token: 'old'})});
-    await pending;
-    assert.equal(status.textContent, expected);
-  }
+  const calls = [];
+  let finishLogin;
+  const login = new Promise(resolve => { finishLogin = resolve; });
+  globalThis.fetch = async (path, options) => {
+    calls.push([path, options.method]);
+    if (path === '/api/login') return login;
+    return {ok: true, text: async () => 'GET:7'};
+  };
+  input.value = 'test password';
+  const pending = submit({preventDefault() {}});
+  const duplicate = submit({preventDefault() {}});
+  assert.equal(input.disabled, true);
+  assert.equal(button.disabled, true);
+  assert.equal(status.textContent, 'Logging in…');
+  assert.deepEqual(calls, [['/api/login', 'POST']]);
+  finishLogin({ok: true, json: async () => ({token: 'issued'})});
+  await Promise.all([pending, duplicate]);
+  assert.deepEqual(calls.map(([path]) => path), ['/api/login', '/api/echo/7']);
+  assert.equal(status.textContent, 'Logged in');
 });
