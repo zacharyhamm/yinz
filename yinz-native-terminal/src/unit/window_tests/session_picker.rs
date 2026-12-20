@@ -88,6 +88,66 @@ fn remote_choices_filter_resize_and_cancel_without_connecting() {
 }
 
 #[test]
+fn picker_filters_complete_key_and_ime_text_without_executing_controls() {
+    use winit::event::Ime;
+    let mut app = picker_app();
+    app.picker = Some(Picker::Choosing {
+        state: PickerState::new(vec![row("box", "one"), row("box", "café東京")], "attach"),
+        mixed: None,
+        hooks: HOOKS,
+    });
+    app.picker_key(&Key::Character("café".into()), || panic!())
+        .unwrap();
+    app.event(
+        WindowEvent::Ime(Ime::Preedit("とう".into(), None)),
+        || panic!(),
+    )
+    .unwrap();
+    app.event(
+        WindowEvent::Ime(Ime::Commit("東\n京\r".into())),
+        || panic!(),
+    )
+    .unwrap();
+    let Some(Picker::Choosing { state, .. }) = &app.picker else {
+        panic!("missing picker")
+    };
+    assert_eq!(state.input(), "café東京");
+    assert_eq!(state.visible_names(), ["box / café東京"]);
+}
+
+#[test]
+fn closing_local_connection_joins_pending_discovery() {
+    use yinz_test_support::{default_timeout, Watched};
+    let mut app = picker_app();
+    let local = vec![row("Local", "work")];
+    let release = Watched::new(false);
+    let gate = release.clone();
+    let (tx, rx) = mpsc::channel();
+    let discovery = Discovery::start_with(vec!["box".into()], move |_, _| {
+        tx.send("started").unwrap();
+        gate.wait_until("window close", default_timeout(), |ready| {
+            ready.then_some(())
+        });
+        tx.send("finished").unwrap();
+        Ok(vec![])
+    });
+    app.picker = Some(Picker::Choosing {
+        state: PickerState::new(discovery.rows(&local), "attach"),
+        mixed: Some((discovery, local)),
+        hooks: HOOKS,
+    });
+    assert_eq!(rx.recv_timeout(default_timeout()), Ok("started"));
+    app.picker_key(&Key::Named(NamedKey::Enter), || panic!())
+        .unwrap();
+    app.event(WindowEvent::CloseRequested, || {}).unwrap();
+    *release.lock() = true;
+    let worker = app.picker_worker.take().expect("local connection worker");
+    app.finish_remote(&app.attachment.clone().unwrap(), Some(worker));
+    assert_eq!(rx.try_recv(), Ok("finished"));
+    assert_eq!(app.cancelled, Some(yinz_client::INTERRUPTED_EXIT_STATUS));
+}
+
+#[test]
 fn pending_local_connection_can_redraw_and_close_before_a_late_wake() {
     let mut app = picker_app();
     let (tx, results) = mpsc::channel();
@@ -159,6 +219,7 @@ fn mixed_discovery_keeps_the_selected_local_session_and_enter_attaches() {
     enter(&mut app, ElementState::Pressed, false);
     assert!(matches!(app.picker, Some(Picker::ConnectingLocal(_))));
     assert!(app.sender.is_none());
+    app.event(WindowEvent::Focused(false), || panic!()).unwrap();
     assert_eq!(
         wakes.recv_timeout(yinz_test_support::default_timeout()),
         Ok(REMOTE_WAKE)
@@ -175,6 +236,13 @@ fn mixed_discovery_keeps_the_selected_local_session_and_enter_attaches() {
     peer.set_recv_timeout(Some(yinz_test_support::default_timeout()))
         .unwrap();
     assert!(peer.recv_client_msg().msg().is_some(), "opening handshake");
+    assert!(matches!(
+        peer.recv_client_msg().msg(),
+        Some((
+            ClientToServerMsg::HostTerminalFocusChanged { focused: false },
+            _
+        ))
+    ));
     app.connection_geometry.received_frame = true;
     assert!(app.pane_ready());
     enter(&mut app, ElementState::Pressed, true);

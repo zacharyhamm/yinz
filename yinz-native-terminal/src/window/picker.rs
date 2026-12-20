@@ -158,6 +158,9 @@ impl App {
                 self.open_connection(Some(connection), Host::YinzCli)?;
                 self.connection_geometry.first_frame_deadline =
                     Instant::now() + FIRST_FRAME_TIMEOUT;
+                self.send(ClientToServerMsg::HostTerminalFocusChanged {
+                    focused: self.focused,
+                })?;
                 if self.surfaces.is_some() {
                     self.publish_palette()?;
                 }
@@ -206,11 +209,26 @@ impl App {
         }
     }
 
+    pub(super) fn picker_text(&mut self, text: &str) {
+        if let Some(Picker::Choosing { state, .. }) = &mut self.picker {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                state.handle(PickerKey::Char(c));
+            }
+            self.pacer.schedule();
+        }
+    }
+
     pub(super) fn picker_key(&mut self, key: &Key, exit: impl FnOnce()) -> Result<()> {
         let Some(Picker::Choosing { state, hooks, .. }) = &mut self.picker else {
             self.connecting_key(key, exit);
             return Ok(());
         };
+        if let Key::Character(text) = key
+            && !self.modifiers.control_key()
+        {
+            self.picker_text(text);
+            return Ok(());
+        }
         let Some(key) = picker_key(key, self.modifiers) else {
             return Ok(());
         };
@@ -247,7 +265,7 @@ impl App {
         let attachment = self.attachment.clone();
         let previous = self.picker.take();
         let (tx, results) = mpsc::channel();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("native-local-connect".into())
             .spawn(move || {
                 // Dropping mixed discovery joins its workers.
@@ -270,6 +288,7 @@ impl App {
                 }
             })
             .context("start native local connection")?;
+        self.picker_worker = Some(worker);
         self.picker = Some(Picker::ConnectingLocal(results));
         self.pacer.schedule();
         Ok(())
@@ -324,7 +343,6 @@ fn picker_key(key: &Key, modifiers: ModifiersState) -> Option<PickerKey> {
             _ => return None,
         },
         Key::Named(NamedKey::Space) => PickerKey::Char(' '),
-        Key::Character(text) => PickerKey::Char(text.chars().next()?),
         _ => return None,
     })
 }

@@ -97,16 +97,21 @@ impl PickerState {
         let held = self
             .selected()
             .filter(|row| self.interacted || row.selectable())
-            .and_then(|row| {
-                rows.iter().position(|next| {
-                    row.destination == next.destination
-                        && (row.destination.is_some() || row.label == next.label)
-                })
-            });
+            .cloned();
         self.rows = rows;
         self.visible.clear();
         self.refilter();
-        if let Some(row) = held {
+        let Some(held) = held else { return };
+        let matches = self.visible.iter().copied().filter(|&i| {
+            let next = &self.rows[i];
+            match (&held.destination, &next.destination) {
+                // Discovery replaces a host's status row with its sessions.
+                (None, Some(Destination::Remote { host, .. })) => held.label == *host,
+                (None, None) => held.label == next.label,
+                _ => held.destination == next.destination,
+            }
+        });
+        if let Some(row) = matches.min_by_key(|&i| !self.rows[i].selectable()) {
             self.cursor_to_row(row);
         }
     }

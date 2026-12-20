@@ -469,6 +469,40 @@ fn first_remote_result_replaces_an_initially_disabled_selection() {
 }
 
 #[test]
+fn highlighted_loading_host_resolves_to_its_own_sessions() {
+    let mut fresh = row("Local / Start a new session", SessionListing::Running);
+    fresh.destination = Some(Destination::StartFresh);
+    let mut loading = row("box", SessionListing::Denied);
+    loading.destination = None;
+    loading.status = Some("loading…".into());
+    let mut blocked = remote_row("box", "stuck");
+    blocked.listing = SessionListing::Unresponsive;
+    let ready = remote_row("box", "work");
+    for filter in ["", "bo"] {
+        let mut state = PickerState::new(vec![fresh.clone(), loading.clone()], "attach");
+        state.handle(PickerKey::Down);
+        type_str(&mut state, filter);
+        state.replace_rows(vec![
+            fresh.clone(),
+            remote_row("box2", "work"),
+            blocked.clone(),
+            ready.clone(),
+        ]);
+        assert_eq!(state.input(), filter);
+        assert_eq!(
+            state.handle(PickerKey::Enter),
+            Outcome::Picked(ready.destination.clone().unwrap())
+        );
+    }
+
+    let mut state = PickerState::new(vec![fresh.clone(), loading], "attach");
+    state.handle(PickerKey::Down);
+    state.replace_rows(vec![fresh, blocked.clone()]);
+    assert_eq!(state.selected(), Some(&blocked));
+    assert_eq!(state.handle(PickerKey::Enter), Outcome::Continue);
+}
+
+#[test]
 fn discovery_keeps_the_highlight_on_disabled_sessions_and_host_status_rows() {
     let mut fresh = row("Local / Start a new session", SessionListing::Running);
     fresh.destination = Some(Destination::StartFresh);

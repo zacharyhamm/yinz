@@ -269,7 +269,7 @@ struct App {
     /// `sync_blur`.
     blur: BlurState,
     picker: Option<picker::Picker>,
-    /// Discovery followed by forward preparation for a remote selection.
+    /// Join discovery or connection work before the CLI can exit.
     picker_worker: Option<std::thread::JoinHandle<()>>,
     /// A remote forward still being prepared off the window loop, see [`run_remote`].
     connecting: Option<Connecting>,
@@ -4440,6 +4440,7 @@ impl App {
                 Reaction::Redraw => self.composition_changed(now),
                 Reaction::Nothing => {},
             },
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.picker_text(&text),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
