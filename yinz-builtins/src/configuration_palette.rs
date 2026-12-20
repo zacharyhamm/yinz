@@ -869,6 +869,7 @@ enum Slot {
 #[derive(Clone)]
 struct Local {
     place: Rc<Cell<Place>>,
+    keeps: Rc<Cell<usize>>,
     added: ArgumentSlots,
     removed_from: Option<usize>,
     node: Node,
@@ -881,6 +882,7 @@ impl Local {
     fn new(place: Place, node: Node) -> Self {
         Self {
             place: Rc::new(Cell::new(place)),
+            keeps: Rc::default(),
             added: BTreeMap::new(),
             removed_from: None,
             opened: node.clone(),
@@ -1174,17 +1176,16 @@ fn keep(draft: &Shared, typed: Node, page: &NodePage) -> Response {
     let finish = move || {
         let id = apply(&mut draft.model.borrow_mut(), &change)?;
         let mut page = page.borrow_mut();
+        let mut arguments = draft.arguments.borrow_mut();
+        let slots = arguments.entry(id).or_default();
         let removed = page.removed_from.take();
         if matches!(place, Place::Below(_)) {
-            draft
-                .arguments
-                .borrow_mut()
-                .insert(id, std::mem::take(&mut page.added));
-        } else if let Some(index) = removed
-            && let Some(slots) = draft.arguments.borrow_mut().get_mut(&id)
-        {
+            slots.clear();
+        } else if let Some(index) = removed {
             slots.retain(|&i, _| i < index);
         }
+        slots.append(&mut page.added);
+        page.keeps.set(page.keeps.get() + 1);
         // Back can restore this form after an insert. Further edits belong to that entry.
         page.place.set(Place::At(id));
         page.node = typed.clone();
@@ -1245,12 +1246,14 @@ fn apply(draft: &mut Draft, change: &Change) -> Result<NodeId, Error> {
 
 fn add_argument(draft: &Shared, local: Local) -> Response {
     let draft = draft.clone();
-    let opened = local.place.get();
+    let opened = local.keeps.get();
     let slot = Rc::new(());
     show(new_value("Argument", move |_, value| {
         let mut local = local.clone();
-        // After an insert, Back edits this slot in the kept entry, including any later arguments.
-        if let (Place::Below(_), Place::At(id)) = (opened, local.place.get()) {
+        // Back to this Argument after Keep corrects its slot. A fresh Add opens a new one.
+        if let Place::At(id) = local.place.get()
+            && local.keeps.get() != opened
+        {
             let index = local.node.arguments.len();
             let slots = draft.arguments.borrow();
             let current = slots.get(&id).and_then(|slots| slots.get(&index));
@@ -1262,6 +1265,7 @@ fn add_argument(draft: &Shared, local: Local) -> Response {
             let kept = draft.model.borrow().entry(id).map_err(message)?.node();
             local.opened = kept.clone();
             local.node = kept;
+            local.added.clear();
             local.removed_from = None;
             let argument = local
                 .node
@@ -1270,9 +1274,7 @@ fn add_argument(draft: &Shared, local: Local) -> Response {
                 .ok_or_else(|| message("The argument is no longer in this entry"))?;
             *argument = value;
         } else {
-            if matches!(opened, Place::Below(_)) {
-                local.added.insert(local.node.arguments.len(), slot.clone());
-            }
+            local.added.insert(local.node.arguments.len(), slot.clone());
             local.node.arguments.push(value);
         }
         node_form(&draft, local)

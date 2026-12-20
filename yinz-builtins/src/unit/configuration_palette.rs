@@ -1299,6 +1299,45 @@ fn going_back_to_the_field_list_keeps_earlier_fields() {
 }
 
 #[test]
+fn back_to_argument_corrects_an_existing_write() {
+    for replace_slot in [false, true] {
+        let write = |args| node("Write", args, vec![]);
+        let entry = section("First", vec![write(vec![json!(65)])]);
+        let state = snapshot(section("context_menu", vec![entry]));
+        let mut editor = Editor::open(state, "context_menu");
+        editor.choose_all(&["entry:0", "children"]);
+        let actions = editor.view.clone();
+        editor.choose_all(&["entry:0", "edit"]);
+        editor.act("add-argument", json!({}));
+        let argument = editor.view.clone();
+        let number = |byte| json!({"type": "Number", "value": byte});
+        editor.submit(number("66"));
+        editor.submit(json!({}));
+        editor.back(&argument);
+        editor.submit(number("67"));
+        editor.submit(json!({}));
+        if replace_slot {
+            editor.choose("edit");
+            editor.act("remove-value", json!({}));
+            editor.choose("arg:1");
+            editor.act("add-argument", json!({}));
+            editor.submit(number("67"));
+            editor.submit(json!({}));
+            editor.back(&argument);
+            let error = editor.try_submit(number("68")).unwrap_err();
+            assert!(error.contains("open the fields"), "{error}");
+        }
+        editor.back(&actions);
+        editor.choose("save");
+        editor.apply(SESSION);
+        assert_eq!(
+            editor.state.clients["1"][0].children[0].children,
+            [write(vec![json!(65), json!(67)])]
+        );
+    }
+}
+
+#[test]
 fn back_to_argument_corrects_the_same_action() {
     let mut state = snapshot(section("context_menu", vec![section("First", vec![])]));
     state
