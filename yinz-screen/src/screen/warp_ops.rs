@@ -951,7 +951,7 @@ impl Screen {
         let ids = tab.warp_pane_ids(Some(pane_id))?;
         if ids.iter().any(|id| {
             tab.get_pane_with_id(*id)
-                .is_some_and(|p| p.tooltip_owner().is_some())
+                .is_some_and(|p| p.tooltip_owner().is_some() || tab.owned_tooltip_slot(p).is_some())
         }) {
             return Err("A compact tooltip cannot leave its attachment".into());
         }
@@ -1540,6 +1540,9 @@ impl Screen {
             )?;
             self.warp.released_metadata_bytes.insert(hold.id(), bytes);
         }
+        // Extraction takes parked pane-tab children too. Remember their IDs for host teardown.
+        let local_tooltips =
+            (!prepared.pane_group).then(|| tab.owned_tooltips().collect::<Vec<_>>());
         let removed = tab.extract_warp_panes(&prepared.slots);
         // Whole-tab departure reconciles once, after relocating surviving overlays.
         if prepared.pane_group && !removed.is_empty() {
@@ -1566,9 +1569,7 @@ impl Screen {
             }
             self.clear_nested_guest(id);
         }
-        if !prepared.pane_group {
-            // The regular sweep assumes every plugin was already released.
-            let local: Vec<_> = self.core.tabs[&tab_index].owned_tooltips().collect();
+        if let Some(local) = local_tooltips {
             for (id, _) in local {
                 self.remove_plugin_pane_quietly(id);
                 self.unload_paneless_plugin(id);

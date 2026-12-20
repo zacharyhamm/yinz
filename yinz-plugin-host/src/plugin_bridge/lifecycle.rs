@@ -606,6 +606,10 @@ impl PluginBridge {
         };
         let pane = pane.for_client(client_id);
 
+        if self.next_plugin_id >= yinz_bus::plugins::PLUGIN_ID_LIMIT {
+            pane.reject("plugin IDs exhausted");
+            return Err(anyhow!("plugin IDs exhausted"));
+        }
         let plugin_id = PluginId::new(self.next_plugin_id);
         // Taken now, whatever becomes of this load: an id is never reused (the screen keeps
         // unloaded ids to drop late pane records for them), including one whose load fails

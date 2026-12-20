@@ -2822,3 +2822,177 @@ fn compact_tooltip_hidden_companion_rejects_group_warp_and_keeps_terminal() {
         .get_pane_with_id(root)
         .is_some());
 }
+
+fn mount_compact_tooltip(
+    harness: &mut Harness,
+    active: usize,
+) -> yinz_types::pane_tabs::PaneTabsId {
+    harness.screen.add_client(ClientId::new(2)).unwrap();
+    assert!(add_compact_tooltip(harness, CLIENT));
+    let descriptor = |label: &str, url: &str| PaneTabDescriptor {
+        label: label.into(),
+        location: url.into(),
+        metadata: Default::default(),
+        initial_cwd: None,
+        configuration: BTreeMap::new(),
+    };
+    harness
+        .screen
+        .pane_tabs_command(
+            PaneTabsCommand::Mount {
+                pane_id: PaneId::Plugin(PLUGIN),
+                layout: PaneTabsLayout {
+                    active,
+                    tabs: vec![
+                        descriptor("Help", "yinz:compact-bar"),
+                        descriptor("Files", "yinz:strider"),
+                        descriptor("Other", "yinz:status-bar"),
+                    ],
+                },
+                existing: 0,
+            },
+            CLIENT,
+        )
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+#[test]
+fn compact_tooltip_mounted_retirement_promotes_an_unloaded_or_pending_sibling() {
+    for migrate in [false, true] {
+        let mut harness = Harness::new();
+        let id = mount_compact_tooltip(&mut harness, usize::from(!migrate));
+        if migrate {
+            let (reply, _result) = crossbeam::channel::bounded(1);
+            harness
+                .screen
+                .session_migration(yinz_bus::migration::ScreenRequest::PrepareUpdate {
+                    operation: uuid::Uuid::new_v4().to_string(),
+                    client: CLIENT,
+                    reply,
+                });
+        } else {
+            harness.screen.remove_client(CLIENT).unwrap();
+        }
+        assert!(!harness.has_pane(PLUGIN));
+        let peer = ClientId::new(2);
+        let (_, _, terminals, _) = harness.screen.migration_inventory(peer).unwrap();
+        assert_eq!(terminals, vec![TerminalId::new(1)]);
+        let tab = &harness.screen.core.tabs[&TabId::new(0)];
+        let info = tab.pane_tabs_info(id).unwrap();
+        assert_eq!(info.active, 0);
+        assert_eq!(info.tabs.len(), 2);
+        assert_eq!(info.tabs[0].descriptor.label, "Files");
+        assert_eq!(info.tabs[0].state, PaneTabLoadState::Loading);
+        let loads: Vec<_> = harness
+            .plugin
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                PluginInstruction::LoadPaneTab {
+                    index, generation, ..
+                } => Some((index, generation)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, [(1, 1)]);
+        let files = PluginId::new(8);
+        harness
+            .screen
+            .pane_tab_loaded(id, 1, 1, Ok((files, run("yinz:strider"))))
+            .unwrap();
+        let tab = &harness.screen.core.tabs[&TabId::new(0)];
+        assert!(tab.get_pane_with_id(info.pane_id).is_none());
+        assert_eq!(
+            tab.pane_tabs_info(id).unwrap().pane_id,
+            PaneId::Plugin(files)
+        );
+        assert_eq!(tab.blank_pane_tab_slot(id), None);
+    }
+}
+
+#[test]
+fn compact_tooltip_parked_member_blocks_direct_transfer_and_is_omitted_on_save_and_warp() {
+    use yinz_types::internal_ids::SupervisorId;
+    let mut harness = Harness::new();
+    let id = mount_compact_tooltip(&mut harness, 2);
+    let other = PluginId::new(8);
+    let screen = &mut harness.screen;
+    screen
+        .pane_tab_loaded(id, 2, 1, Ok((other, run("yinz:status-bar"))))
+        .unwrap();
+    let pane = PaneId::Plugin(other);
+    assert!(
+        matches!(screen.prepare_pane_group(Some(pane), CLIENT), Err(reason) if reason.contains("attachment"))
+    );
+    let tab_id = TabId::new(0);
+    let tab = &screen.core.tabs[&tab_id];
+    let check = |layout: &PaneTabsLayout| {
+        assert_eq!(layout.active, 1);
+        assert_eq!(layout.tabs.len(), 2);
+        assert_eq!(layout.tabs[0].label, "Files");
+        assert_eq!(layout.tabs[1].label, "Other");
+    };
+    for purpose in [
+        crate::screen::LayoutPurpose::SessionSave,
+        crate::screen::LayoutPurpose::Dump,
+    ] {
+        let (_, floating, _) = screen.tab_panes_for_layout(tab_id, tab, false, purpose);
+        check(floating[0].1.pane_tabs.as_ref().unwrap());
+    }
+    assert_eq!(tab.pane_tabs_info(id).unwrap().tabs.len(), 3);
+    let (_, terminals, mut prepared) = screen
+        .check_tab_can_be_warped(Some(tab_id), CLIENT)
+        .unwrap();
+    prepared.capture_pane_metadata(&screen.core.tabs[&tab_id]);
+    check(prepared.floating_layout[0].pane_tabs.as_ref().unwrap());
+    let released = terminals
+        .into_iter()
+        .map(|id| {
+            (
+                id,
+                Ok(released_for_warp(ReleasedPane::Local(ReleasedPtyHost {
+                    host_id: SupervisorId::new("terminal"),
+                    host_pid: ProcessId::new(1),
+                    control_socket: Some("/tmp/terminal.sock".into()),
+                }))),
+            )
+        })
+        .collect();
+    let moved = screen
+        .take_released_tab_for_warp(None, tab_id, released, prepared)
+        .unwrap();
+    check(moved.floating_layout[0].pane_tabs.as_ref().unwrap());
+    assert!(closes_pty_pane(&harness.pty_instructions(), PLUGIN));
+}
+
+#[test]
+fn compact_tooltip_retirement_preserves_a_loaded_sibling_and_its_selection() {
+    for displayed in [false, true] {
+        let mut harness = Harness::new();
+        let id = mount_compact_tooltip(&mut harness, 2);
+        let other = PluginId::new(8);
+        let screen = &mut harness.screen;
+        screen
+            .pane_tab_loaded(id, 2, 1, Ok((other, run("yinz:status-bar"))))
+            .unwrap();
+        if displayed {
+            screen
+                .pane_tabs_command(PaneTabsCommand::Select { id, index: 0 }, CLIENT)
+                .unwrap();
+            screen.remove_client(CLIENT).unwrap();
+        } else {
+            screen
+                .pane_tabs_command(PaneTabsCommand::Retry { id, index: 0 }, CLIENT)
+                .unwrap();
+        }
+        let tab = &screen.core.tabs[&TabId::new(0)];
+        let info = tab.pane_tabs_info(id).unwrap();
+        assert_eq!(info.pane_id, PaneId::Plugin(other));
+        assert_eq!(info.tabs.len(), 2);
+        assert_eq!(info.active, 1);
+        assert_eq!(info.tabs[0].state, PaneTabLoadState::Unloaded);
+        assert_eq!(tab.blank_pane_tab_slot(id), None);
+        assert!(!harness.has_pane(PLUGIN));
+    }
+}

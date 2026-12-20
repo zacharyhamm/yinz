@@ -121,9 +121,8 @@ impl Screen {
                 id
             },
             PaneTabsCommand::Retry { id, index } => {
-                let tab = self.pane_tabs_tab_mut(id)?;
-                tab.close_pane_tab_child(id, index)?;
-                tab.select_pane_tab(id, index, client)?;
+                self.pane_tabs_tab_mut(id)?
+                    .retry_pane_tab(id, index, client)?;
                 id
             },
             PaneTabsCommand::CloseChild { id, index } => {

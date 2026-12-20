@@ -73,6 +73,9 @@ impl LayoutQueryTrace {
 #[path = "unit/layout_query_trace_tests.rs"]
 mod layout_query_trace_tests;
 
+/// Above this limit the screen can represent a loading sibling without reusing a retired ID.
+pub const PLUGIN_ID_LIMIT: u32 = u32::MAX / 2;
+
 /// The plugin id a state report is addressed to when no plugin wants it but a `yinz events`
 /// client does. No plugin ever has this id, so the plugin thread loads nothing for it and the
 /// report reaches the CLI subscribers alone. See `PluginBridge::forward_events_to_cli_subscribers`.

@@ -8351,6 +8351,27 @@ fn a_plugin_opened_in_place_of_a_pane_refuses_an_existing_instance() {
 }
 
 #[test]
+fn compact_tooltip_loading_container_ids_are_never_assigned_to_guests() {
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    test.bridge.next_plugin_id = yinz_bus::plugins::PLUGIN_ID_LIMIT;
+    let error = test
+        .bridge
+        .load_plugin(
+            &None,
+            None,
+            Size::default(),
+            None,
+            false,
+            Some(client),
+            shown(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("plugin IDs exhausted"));
+}
+
+#[test]
 fn a_load_that_cannot_be_prepared_still_uses_up_its_plugin_id() {
     use std::os::unix::fs::PermissionsExt;
     if nix::unistd::Uid::effective().is_root() {

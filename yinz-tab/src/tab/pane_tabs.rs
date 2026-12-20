@@ -9,7 +9,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) struct PaneTabs {
     pub info: PaneTabsInfo,
     pub(super) views: HashMap<ClientId, PaneTabsView>,
-    generations: Vec<u64>,
+    // Load replies carry the original slot index even after a tooltip is retired.
+    generations: Vec<(usize, u64)>,
     visibility: HashMap<PluginId, bool>,
     last_geometry: Option<(PaneGeom, Offset, bool)>,
     blank_slot: Option<usize>,
@@ -37,6 +38,14 @@ pub(super) struct PaneTabsCarry {
 
 pub(super) fn take_carry(pane: &mut Box<dyn Pane>) -> Option<PaneTabsCarry> {
     pane.take_pane_tabs_transfer()?.into_contents()
+}
+
+fn after_removal(index: usize, removed: usize, remaining: usize) -> usize {
+    if index > removed {
+        index - 1
+    } else {
+        index.min(remaining - 1)
+    }
 }
 
 impl Tab {
@@ -122,6 +131,28 @@ impl Tab {
         self.pane_tabs.get(&id)?.blank_slot
     }
 
+    pub fn owned_tooltip_slot(&self, pane: &dyn Pane) -> Option<usize> {
+        let info = &self.pane_tabs.get(&pane.pane_tabs()?.id)?.info;
+        info.tabs.iter().position(|slot| {
+            slot.pane_id()
+                .and_then(|id| self.get_pane_with_id(id))
+                .is_some_and(|member| member.tooltip_owner().is_some())
+        })
+    }
+
+    pub fn omit_tooltip_slot(&self, pane: &dyn Pane, layout: &mut Option<PaneTabsLayout>) {
+        if let Some(tabs) = layout
+            && let Some(index) = self.owned_tooltip_slot(pane)
+        {
+            tabs.tabs.remove(index);
+            if tabs.tabs.is_empty() {
+                *layout = None;
+            } else {
+                tabs.active = after_removal(tabs.active, index, tabs.tabs.len());
+            }
+        }
+    }
+
     pub fn pane_tabs_layout_for_warp(&self, pane: &dyn Pane) -> Option<PaneTabsLayout> {
         let Some(view) = pane.pane_tabs() else {
             return pane.pending_pane_tabs_layout().cloned();
@@ -143,7 +174,9 @@ impl Tab {
             // This member's live map already travels on the outer pane.
             layout.tabs[index].metadata.clear();
         }
-        Some(layout)
+        let mut layout = Some(layout);
+        self.omit_tooltip_slot(pane, &mut layout);
+        layout
     }
 
     /// The pane occupying the container's slot when a move names any pane-tab member.
@@ -237,7 +270,7 @@ impl Tab {
                 last_geometry: None,
                 blank_slot: None,
                 visibility: HashMap::new(),
-                generations: vec![0; info.tabs.len()],
+                generations: (0..info.tabs.len()).map(|index| (index, 0)).collect(),
                 info,
             },
         );
@@ -292,9 +325,9 @@ impl Tab {
             .tabs
             .get_mut(index)
             .context("invalid pane tab index")?;
-        tabs.generations[index] += 1;
+        tabs.generations[index].1 += 1;
         slot.state = PaneTabLoadState::Loading;
-        let generation = tabs.generations[index];
+        let (index, generation) = tabs.generations[index];
         let descriptor = slot.descriptor.clone();
         let pane = tabs.info.pane_id;
         let size = self
@@ -345,18 +378,18 @@ impl Tab {
         generation: u64,
         result: std::result::Result<(PluginId, RunPluginOrAlias), String>,
     ) -> Result<()> {
-        let valid = self
-            .pane_tabs
-            .get(&id)
-            .is_some_and(|tabs| tabs.generations.get(index) == Some(&generation));
-        if !valid {
+        let Some(index) = self.pane_tabs.get(&id).and_then(|tabs| {
+            tabs.generations
+                .iter()
+                .position(|key| *key == (index, generation))
+        }) else {
             if let Ok((plugin_id, _)) = result {
                 self.senders
                     .send_to_plugin(PluginInstruction::Unload(plugin_id))
                     .context("failed to unload stale pane tab")?;
             }
             return Ok(());
-        }
+        };
         match result {
             Ok((plugin_id, run)) => {
                 let mut pane = self.build_pane(
@@ -491,6 +524,26 @@ impl Tab {
         self.refresh_pane_tabs(id)
     }
 
+    pub fn retry_pane_tab(&mut self, id: PaneTabsId, index: usize, client: ClientId) -> Result<()> {
+        let count = self
+            .pane_tabs
+            .get(&id)
+            .context("unknown pane tabs")?
+            .info
+            .tabs
+            .len();
+        self.close_pane_tab_child(id, index)?;
+        // A retired tooltip has no retry slot. Its old index may now name a sibling.
+        if self
+            .pane_tabs
+            .get(&id)
+            .is_some_and(|tabs| tabs.info.tabs.len() == count)
+        {
+            self.select_pane_tab(id, index, client)?;
+        }
+        Ok(())
+    }
+
     pub fn close_pane_tab_child(&mut self, id: PaneTabsId, index: usize) -> Result<()> {
         self.release_pane_tab_child(id, index, true)
     }
@@ -527,7 +580,7 @@ impl Tab {
             .blank_slot
             .take()
             .context("blank pane tab disappeared")?;
-        tabs.generations[index] += 1;
+        tabs.generations[index].1 += 1;
         tabs.info.tabs[index].plugin_id = Some(plugin);
         tabs.info.tabs[index].state = PaneTabLoadState::Loading;
         self.refresh_pane_tabs(id)
@@ -535,8 +588,109 @@ impl Tab {
         Ok(true)
     }
 
+    fn retire_tooltip_slot(
+        &mut self,
+        id: PaneTabsId,
+        index: usize,
+        plugin: PluginId,
+        owner: ClientId,
+    ) -> Result<()> {
+        let pane = PaneId::Plugin(plugin);
+        let info = &self.pane_tabs[&id].info;
+        if info.tabs.len() == 1 {
+            self.pane_tabs.remove(&id);
+            self.close_pane(pane, false, None);
+            return Ok(());
+        }
+        let displayed = info.pane_id == pane;
+        let next = if info.active != index {
+            info.active
+        } else {
+            info.tabs
+                .iter()
+                .enumerate()
+                .find(|(i, slot)| *i != index && slot.pane_id().is_some())
+                .map_or((index + 1) % info.tabs.len(), |(i, _)| i)
+        };
+        let mut loading = false;
+        if displayed {
+            let sibling = &info.tabs[next];
+            let target = if let Some(target) = sibling.pane_id() {
+                target
+            } else {
+                // The host assigns the real ID asynchronously. Give the sibling its own
+                // container now so migration can capture its run and metadata immediately.
+                let desc = &sibling.descriptor;
+                let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+                    &desc.location,
+                    &Some(desc.configuration.clone()),
+                    None,
+                    desc.initial_cwd.clone(),
+                )
+                .map_err(|error| anyhow!(error))?;
+                let target = PaneId::Plugin(PluginId::new(
+                    yinz_bus::plugins::PLUGIN_ID_LIMIT + plugin.get(),
+                ));
+                let mut child = self.build_pane(target, None, Some(Run::Plugin(run)), None)?;
+                let tabs = self.pane_tabs.get_mut(&id).context("missing pane tabs")?;
+                *child.metadata_mut() =
+                    std::mem::take(&mut tabs.info.tabs[next].descriptor.metadata);
+                self.park_pane(child);
+                loading = true;
+                target
+            };
+            self.reveal_pane_tab(id, target)?;
+        }
+        self.suppressed_panes.remove(&pane);
+        self.worker_stacks.remove(&pane);
+        let tabs = self.pane_tabs.get_mut(&id).context("missing pane tabs")?;
+        tabs.info.tabs.remove(index);
+        tabs.generations.remove(index);
+        tabs.visibility.remove(&plugin);
+        let remap = |i| after_removal(i, index, tabs.info.tabs.len());
+        let active = remap(next);
+        tabs.info.active = active;
+        tabs.blank_slot = if loading {
+            Some(active)
+        } else {
+            tabs.blank_slot.map(remap)
+        };
+        for view in tabs.views.values_mut() {
+            view.highlight = remap(view.highlight);
+            view.reveal = view.reveal.map(remap);
+        }
+        if loading && tabs.info.tabs[active].state != PaneTabLoadState::Loading {
+            let client = self
+                .connected_clients_in_app
+                .borrow()
+                .iter()
+                .copied()
+                .find(|c| *c != owner)
+                .unwrap_or(owner);
+            self.load_pane_tab(id, active, client)?;
+        }
+        self.refresh_pane_tabs(id)
+    }
+
     /// Empties pane tab `index`, unloading the plugin it showed when `unload` says so.
     fn release_pane_tab_child(&mut self, id: PaneTabsId, index: usize, unload: bool) -> Result<()> {
+        if let Some(plugin) = self
+            .pane_tabs
+            .get(&id)
+            .and_then(|tabs| tabs.info.tabs.get(index))
+            .and_then(|slot| slot.plugin_id)
+            && let Some(owner) = self
+                .get_pane_with_id(PaneId::Plugin(plugin))
+                .and_then(|p| p.tooltip_owner())
+        {
+            self.retire_tooltip_slot(id, index, plugin, owner)?;
+            if unload {
+                self.senders
+                    .send_to_plugin(PluginInstruction::Unload(plugin))
+                    .context("failed to unload tooltip")?;
+            }
+            return Ok(());
+        }
         let tabs = self.pane_tabs.get_mut(&id).context("unknown pane tabs")?;
         let slot = tabs
             .info
@@ -546,7 +700,7 @@ impl Tab {
         if slot.terminal_id.is_some() {
             bail!("close the containing pane to close its terminal tab");
         }
-        tabs.generations[index] += 1;
+        tabs.generations[index].1 += 1;
         slot.state = PaneTabLoadState::Unloaded;
         if let Some(plugin) = slot.plugin_id.take() {
             // Keep the displayed pane as a blank slot until retry replaces it. It owns no guest.
@@ -847,8 +1001,7 @@ impl Tab {
                         PaneTabLoadState::Failed(_) | PaneTabLoadState::Unloaded
                     ) =>
                 {
-                    self.close_pane_tab_child(id, info.active)?;
-                    self.select_pane_tab(id, info.active, client)?;
+                    self.retry_pane_tab(id, info.active, client)?;
                 },
                 _ => {},
             }

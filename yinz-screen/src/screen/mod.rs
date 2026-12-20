@@ -4337,7 +4337,7 @@ impl Screen {
                         .terminal()
                         .map(|term| term.get_pane_default_colors())
                         .unwrap_or_default();
-                    let pane = PaneLayoutMetadata::new(
+                    let mut pane = PaneLayoutMetadata::new(
                         pane_id,
                         geom,
                         p.borderless(),
@@ -4365,6 +4365,7 @@ impl Screen {
                                 .map(|member| member.metadata().clone())
                         },
                     );
+                    tab.omit_tooltip_slot(p, &mut pane.pane_tabs);
                     (
                         pane_id,
                         purpose.apply_agent(pane, p.terminal().and_then(|term| term.agent_info())),
@@ -4400,7 +4401,7 @@ impl Screen {
                     .terminal()
                     .map(|term| term.get_pane_default_colors())
                     .unwrap_or_default();
-                let pane = PaneLayoutMetadata::new(
+                let mut pane = PaneLayoutMetadata::new(
                     pane_id,
                     geom,
                     false, // floating panes are never borderless
@@ -4428,6 +4429,7 @@ impl Screen {
                             .map(|member| member.metadata().clone())
                     },
                 );
+                tab.omit_tooltip_slot(p, &mut pane.pane_tabs);
                 (
                     pane_id,
                     purpose.apply_agent(pane, p.terminal().and_then(|term| term.agent_info())),
