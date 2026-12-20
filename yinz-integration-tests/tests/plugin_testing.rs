@@ -727,20 +727,24 @@ fn sdk_guide_agent_waiting_hook_notifies_after_approval() {
     assert!(report.tests.len() == 1 && report.passed(), "{report:#?}");
 }
 
+fn table_config(root: &std::path::Path) -> String {
+    let table = yinz_integration_tests::test_env::stage_example(root, "palette-table");
+    format!(
+        r#"load_plugins clear-defaults=true {{ "file:{}" {{ shared true; }}; }}
+keybinds {{ normal {{ bind "Ctrl Alt p" {{ ToggleCommandPalette; }}; }}; }}"#,
+        table.display()
+    )
+}
+
 #[test]
 fn external_fixture_palette_table_wraps_and_opens_original_action() {
     use yinz_integration_tests::{keys, TestRunner, TERMINAL_SIZE};
     let root = tempfile::tempdir().unwrap();
-    let table = yinz_integration_tests::test_env::stage_example(root.path(), "palette-table");
     let mut size = TERMINAL_SIZE;
     size.rows = 35;
     size.cols = 100;
     let mut session = TestRunner::new(size)
-        .with_config(&format!(
-            r#"load_plugins clear-defaults=true {{ "file:{}" {{ shared true; }}; }}
-keybinds {{ normal {{ bind "Ctrl Alt p" {{ ToggleCommandPalette; }}; }}; }}"#,
-            table.display()
-        ))
+        .with_config(&table_config(root.path()))
         .start();
     session.expect_pty_spawn().output(b"SHELL READY");
     session.wait_until("shell ready", |grid| grid.contains("SHELL READY"));
@@ -1548,6 +1552,72 @@ mod external_sessions {
             .lines()
             .any(|line| line == format!("hanging unload {runner}")));
         retired_group(runner);
+    }
+
+    #[test]
+    fn external_fixture_real_session_palette() {
+        use std::{io::Write, sync::Mutex};
+        use yinz_integration_tests::{client_screen::ClientScreen, TERMINAL_SIZE};
+        use yinz_ipc::{
+            consts::ipc_connect,
+            ipc::{ClientToServerMsg as Client, IpcSenderWithContext, ServerToClientMsg as Server},
+        };
+        use yinz_types::input::cli_assets::CliAssets;
+
+        let session = Session(tempfile::tempdir().unwrap());
+        let dir = session.0.path();
+        fs::write(dir.join("config.kdl"), super::table_config(dir)).unwrap();
+        session.start();
+        let socket = dir
+            .join(yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR.as_str())
+            .join("rpc");
+        let mut sender = IpcSenderWithContext::<Client>::new(ipc_connect(&socket).unwrap());
+        let mut receiver = sender.get_receiver::<Server>().unwrap();
+        sender
+            .send_client_msg(Client::AttachClient {
+                cli_assets: CliAssets {
+                    terminal_window_size: TERMINAL_SIZE,
+                    config_file_path: Some(dir.join("config.kdl")),
+                    ..Default::default()
+                },
+                tab_number_to_focus: None,
+                pane_to_focus: None,
+            })
+            .unwrap();
+        let screen = ClientScreen::new(Mutex::new(TERMINAL_SIZE).into());
+        let mut wait = |needles: &[&str]| {
+            let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+            loop {
+                let Some((message, _)) = receiver.recv_server_msg_until(deadline).msg() else {
+                    panic!("waiting for {needles:?}: {:?}", screen.snapshot().lines());
+                };
+                if let Server::Render { content } = message {
+                    screen.writer().write_all(content.as_bytes()).unwrap();
+                    let grid = screen.snapshot();
+                    if needles.iter().all(|text| grid.contains(text)) {
+                        return;
+                    }
+                }
+            }
+        };
+        let mut key = |name: &str, bytes: &[u8]| {
+            sender
+                .send_client_msg(Client::Key {
+                    key: name.parse().unwrap(),
+                    raw_bytes: bytes.to_vec(),
+                    is_kitty_keyboard_protocol: false,
+                })
+                .unwrap();
+        };
+        key("Ctrl Alt p", b"\x1b\x10");
+        for ch in "tableex".chars() {
+            key(&ch.to_string(), &[ch as u8]);
+        }
+        wait(&["tableex", "Open table example"]);
+        key("Enter", b"\r");
+        wait(&["Jump to number"]);
+        key("Enter", b"\r");
+        wait(&["Opened the original table action."]);
     }
 
     #[test]

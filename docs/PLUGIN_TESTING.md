@@ -975,8 +975,10 @@ errors and Scheme-specific palette registration helpers retain their original dr
 The disposable session also exercises named worker retirement across reload,
 a crashing initializer, grant denial and an unresponsive unload. The keyboard test starts
 a headless terminal, sends a key to the manifest pane and checks server and
-runner retirement after a controlled failure. The whole-app harness covers
-bracketed paste and palette actions. The installed test-session
+runner retirement after a controlled failure. A separate client attaches to a
+disposable server, filters the palette for the Rust table example and opens
+the first record. It checks the rendered result after each selection. The
+whole-app harness covers bracketed paste and table layout. The installed test-session
 adapter separately checks literal dollar signs and assertion cleanup.
 
 ### Focused migration checks
