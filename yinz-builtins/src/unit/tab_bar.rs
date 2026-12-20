@@ -271,7 +271,11 @@ fn fingerprint(frame: &str) -> u64 {
 fn cutout(start: usize, end: usize) -> ModeInfo {
     let mut mode = mode(true);
     mode.session_name = Some(SessionName::from("s"));
-    mode.top_cutout = Some(yinz_plugin_sdk::types::data::CutoutColumns { start, end });
+    mode.top_cutout = Some(yinz_plugin_sdk::types::data::CutoutColumns {
+        start,
+        end,
+        rows: 1,
+    });
     mode
 }
 
@@ -1553,10 +1557,15 @@ fn plain_swap_frame_bytes() {
         m.top_cutout = Some(CutoutColumns {
             start: 99,
             end: 110,
+            rows: 1,
         });
         bar.mode(&m);
         assert_eq!(bar.raw(rows, 100), expected);
-        m.top_cutout = Some(CutoutColumns { start: 30, end: 50 });
+        m.top_cutout = Some(CutoutColumns {
+            start: 30,
+            end: 50,
+            rows: 1,
+        });
         bar.mode(&m);
         assert!(bar.raw(rows, 100).contains("\x1bPyribbon;"));
         m.top_cutout = None;
@@ -1570,7 +1579,7 @@ fn tab_bar_replay_cap_keeps_an_ordered_name_budget() {
     for cap in [0, 7, 8] {
         let mut bar = TabBar::with_name_cap(cap);
         bar.tabs_changed(vec![tab(0, "123456789", true)]);
-        assert!(bar.frame(false, 100).output.contains("1234567…"));
+        assert!(bar.frame(1, 100).output.contains("1234567…"));
     }
 }
 
@@ -1582,7 +1591,11 @@ fn cutout_plus_hover_tracks_final_regions_after_expiry_and_resize() {
     ] {
         let mut bar = Bar::new();
         let mut m = mode(false);
-        m.top_cutout = Some(CutoutColumns { start: 30, end: 50 });
+        m.top_cutout = Some(CutoutColumns {
+            start: 30,
+            end: 50,
+            rows: 1,
+        });
         bar.mode(&m);
         bar.tabs(&[
             grouped(tab(0, "A", true), 0, "G"),
@@ -1614,7 +1627,11 @@ fn cutout_plus_hover_tracks_final_regions_after_expiry_and_resize() {
 fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() {
     let mut bar = Bar::new();
     let mut m = mode(false);
-    m.top_cutout = Some(CutoutColumns { start: 30, end: 50 });
+    m.top_cutout = Some(CutoutColumns {
+        start: 30,
+        end: 50,
+        rows: 1,
+    });
     bar.mode(&m);
     let mut tabs = [tab(0, "A", true), tab(1, "B", false), tab(2, "C", false)];
     bar.tabs(&tabs);
@@ -1633,7 +1650,11 @@ fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() 
     let plain = bar.cells(2, 100)[0][13].clone();
     assert!(bar.hover((0, 13)));
     assert_ne!(bar.cells(2, 100)[0][13], plain);
-    m.top_cutout = Some(CutoutColumns { start: 12, end: 30 });
+    m.top_cutout = Some(CutoutColumns {
+        start: 12,
+        end: 30,
+        rows: 1,
+    });
     bar.mode(&m);
     assert_eq!(bar.cells(2, 100)[0][32], plain);
     bar.click_does_nothing((0, 13));
@@ -1643,4 +1664,307 @@ fn cutout_hover_clears_when_a_title_moves_a_tab_or_a_group_moves_past_the_gap() 
     bar.mode(&m);
     bar.raw(2, 100);
     assert_eq!(bar.0.plugin().hovered, None);
+}
+
+fn tall_cutout(start: usize, end: usize, rows: usize) -> ModeInfo {
+    let mut mode = cutout(start, end);
+    mode.capabilities.arrow_fonts = false;
+    mode.top_cutout = Some(CutoutColumns { start, end, rows });
+    mode
+}
+
+fn named(names: &[&str]) -> Vec<TabInfo> {
+    let names = names.iter().enumerate();
+    names.map(|(at, name)| tab(at, name, at == 0)).collect()
+}
+
+fn slice(row: &[Cell], columns: Range<usize>) -> String {
+    let columns = row.iter().take(columns.end).skip(columns.start);
+    columns.map(|(character, _)| character).collect()
+}
+
+/// Checks that nothing is drawn, or can be clicked, behind the cutout.
+fn assert_clear(bar: &mut Bar, rows: usize, columns: usize, gap: Range<usize>) -> Vec<Vec<Cell>> {
+    let cells = bar.cells(rows, columns);
+    for row in &cells {
+        assert!(row.len() < columns.max(1), "{}", text(row));
+        assert_eq!(slice(row, gap.clone()).trim(), "", "{}", text(row));
+    }
+    for region in &bar.0.plugin().regions {
+        let columns = &region.columns;
+        assert!(
+            columns.is_empty() || columns.end <= gap.start || columns.start >= gap.end,
+            "{region:?}"
+        );
+    }
+    cells
+}
+
+const LONG_NAMES: [&str; 4] = [
+    "review pull request",
+    "deploy staging server",
+    "fix login timeout",
+    "write release notes",
+];
+
+#[test]
+fn tab_names_wrap_beside_a_cutout_before_tabs_collapse() {
+    let mut bar = Bar::new();
+    bar.mode(&tall_cutout(40, 55, 1));
+    bar.tabs(&named(&LONG_NAMES));
+    let single = bar.raw(1, 100);
+    assert!(bar.render(1, 100)[0].contains('→'));
+    // A bar with more rows than fit beside the cutout still draws one line.
+    assert_eq!(bar.raw(2, 100), single);
+
+    bar.mode(&tall_cutout(40, 55, 2));
+    let cells = assert_clear(&mut bar, 2, 100, 40..55);
+    let rows: Vec<_> = cells.iter().map(|row| text(row)).collect();
+    assert_eq!(rows.len(), 2);
+    assert!(!rows[0].contains('→'), "{rows:?}");
+    for word in LONG_NAMES.iter().flat_map(|name| name.split(' ')) {
+        assert!(
+            rows.iter().any(|row| row.contains(word)),
+            "{word}: {rows:?}"
+        );
+    }
+    // Either line of a tab selects it. The new-tab button has only the first.
+    for index in 1..LONG_NAMES.len() {
+        let (row, column) = bar.start(Target::Tab(index));
+        assert_eq!(row, 0);
+        for row in 0..2 {
+            bar.click((row, column), switch(index as u32 + 1));
+        }
+    }
+    let (_, plus) = bar.start(Target::NewTab);
+    bar.click((0, plus), NEW_TAB);
+    bar.click_does_nothing((1, plus));
+    // Hovering either line highlights both.
+    let (_, column) = bar.start(Target::Tab(1));
+    assert!(bar.hover((1, column)));
+    let hovered = bar.cells(2, 100);
+    for row in 0..2 {
+        assert_ne!(hovered[row][column + 1], cells[row][column + 1]);
+    }
+
+    // Names that fit stay on the first line, beside the names of the host and session.
+    bar.tabs(&named(&["one", "two words"]));
+    let rows = bar.render(2, 100);
+    assert!(rows[0].contains("two words"));
+    assert_eq!(rows[1].replace('\u{e0b0}', "").trim(), "s");
+
+    // Names that shrink a little at a time still end up clear of the cutout.
+    bar.tabs(&named(&[
+        "review pull request",
+        "write release notes",
+        "a name that is long enough to wrap",
+        "docs",
+        "investigate flaky socket test",
+        "fix login timeout",
+        "one",
+        "main",
+        "deploy staging server",
+    ]));
+    for lines in 2..=4 {
+        for columns in 1..180 {
+            let middle: usize = columns / 2;
+            let gap = middle.saturating_sub(8)..middle + 8;
+            bar.mode(&tall_cutout(gap.start, gap.end, lines));
+            assert_clear(&mut bar, lines, columns, gap);
+        }
+    }
+}
+
+#[test]
+fn wrapped_tab_names_cut_only_their_last_line_and_keep_wide_text_whole() {
+    let mut bar = Bar::new();
+    let mut render = |names: &[&str], rows, columns| {
+        bar.mode(&tall_cutout(200, 210, rows));
+        bar.tabs(&named(names));
+        let cells = assert_clear(&mut bar, rows, columns, 200..210);
+        cells.iter().map(|row| text(row)).collect::<Vec<_>>()
+    };
+    let long = "a name that is a good deal longer than the forty-five columns one line may use";
+    assert!(render(&[long], 1, 160)[0].contains('…'));
+    let rows = render(&[long], 2, 160);
+    assert!(!rows.concat().contains('…'), "{rows:?}");
+    assert!(rows[1].contains("may use"));
+    // A word longer than a line breaks.
+    let word = "x".repeat(120);
+    let rows = render(&[&word], 2, 160);
+    assert!(!rows[0].contains('…'));
+    assert!(rows[1].contains("x…"));
+    let rows = render(&[&word], 3, 160);
+    assert_eq!(rows.len(), 3);
+    assert!(!rows.concat().contains('…'));
+    for columns in 1..120 {
+        render(
+            &[
+                "日本語のとても長いタブの名前",
+                "端末の二番目のタブ",
+                "👩‍💻 e\u{301} ログを見る",
+            ],
+            2,
+            columns,
+        );
+    }
+
+    let mut flagged = tab(0, long, true);
+    flagged.is_fullscreen_active = true;
+    flagged.has_bell_notification = true;
+    flagged.other_focused_clients = vec![ClientId::new(2)];
+    bar.tabs(&[flagged]);
+    bar.mode(&tall_cutout(200, 210, 2));
+    let rows = bar.render(2, 60);
+    assert!(rows.concat().contains("(FULLSCREEN) [!]"), "{rows:?}");
+    for columns in 1..60 {
+        assert_clear(&mut bar, 2, columns, 200..210);
+    }
+}
+
+#[test]
+fn a_group_row_takes_the_first_line_beside_a_cutout_and_tabs_wrap_below_it() {
+    let mut bar = Bar::new();
+    let tabs = named(&LONG_NAMES).into_iter();
+    let mut tabs: Vec<_> = tabs.map(|tab| grouped(tab, 0, "Project")).collect();
+    tabs.push(grouped(tab(4, "other", false), 1, "Other"));
+    bar.tabs(&tabs);
+    bar.mode(&tall_cutout(30, 45, 1));
+    let rows = bar.cells(2, 90);
+    assert_eq!(slice(&rows[0], 30..45).trim(), "");
+    assert_ne!(slice(&rows[1], 30..45).trim(), "");
+    bar.mode(&tall_cutout(30, 45, 2));
+    assert_eq!(assert_clear(&mut bar, 2, 90, 30..45).len(), 2);
+    bar.mode(&tall_cutout(30, 45, 3));
+    let cells = assert_clear(&mut bar, 3, 90, 30..45);
+    let rows: Vec<_> = cells.iter().map(|row| text(row)).collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].contains("Project"));
+    assert!(rows[1].contains("review"), "{rows:?}");
+    assert!(rows[2].contains("pull"), "{rows:?}");
+    let (row, column) = bar.start(Target::Tab(1));
+    assert_eq!(row, 1);
+    bar.click((2, column), switch(2));
+}
+
+#[test]
+fn host_name_is_centered_over_the_session_name_beside_a_tall_cutout() {
+    let mut bar = Bar::new();
+    let start = |bar: &mut Bar, rows, cols| {
+        let cells = assert_clear(bar, rows, 100, 40..55);
+        let starts = cells.iter().map(|row| slice(row, 0..cols));
+        starts.collect::<Vec<_>>()
+    };
+    let session = |name: &str, rows| {
+        let mut mode = tall_cutout(40, 55, rows);
+        mode.session_name = Some(SessionName::from(name));
+        mode
+    };
+    bar.tabs(&named(&["one", "two"]));
+    bar.mode(&session("my-session", 2));
+    assert_eq!(start(&mut bar, 2, 12), ["    host    ", " my-session "]);
+    // An odd spare column goes on the right, and a shorter session name is centered instead.
+    bar.mode(&session("session", 2));
+    assert_eq!(start(&mut bar, 2, 9), ["  host   ", " session "]);
+    bar.mode(&session("s", 2));
+    assert_eq!(start(&mut bar, 2, 6), [" host ", "  s   "]);
+    // More rows leave the names on the first two.
+    bar.mode(&session("my-session", 4));
+    assert_eq!(
+        start(&mut bar, 4, 12),
+        [
+            "    host    ",
+            " my-session ",
+            "            ",
+            "            "
+        ]
+    );
+
+    // One row, a hidden, missing or empty name, and one too long for the space keep one line.
+    bar.mode(&session("my-session", 1));
+    assert_eq!(start(&mut bar, 2, 19), [" host (my-session) "]);
+    bar.mode(&session("my-session", 2));
+    assert_eq!(start(&mut bar, 1, 19), [" host (my-session) "]);
+    let mut hidden = session("my-session", 2);
+    hidden.style.hide_session_name = true;
+    let mut missing = hidden.clone();
+    missing.style.hide_session_name = false;
+    missing.session_name = None;
+    let long = "n".repeat(39);
+    for mode in [hidden, missing, session("", 2), session(&long, 2)] {
+        bar.mode(&mode);
+        let rows = start(&mut bar, 2, 6);
+        assert_eq!(rows[0], " host ");
+        assert_eq!(rows[1].trim(), "");
+    }
+
+    // The ancestors on the second line return to the host session, and nothing else there does.
+    let mut mode = nested(tall_cutout(40, 55, 2));
+    bar.mode(&mode);
+    let rows = start(&mut bar, 2, 16);
+    assert_eq!(rows, ["      host      ", " parent ▸ child "]);
+    assert_eq!(bar.at(Target::HostSession), (1, 1..10));
+    for at in [(0, 2), (1, 0), (1, 10)] {
+        bar.click_does_nothing(at);
+    }
+    for at in [(1, 1), (1, 9)] {
+        bar.click(at, PluginCommand::FocusHostSession);
+    }
+
+    // With tab groups the host is beside the groups and the session beside the tabs.
+    bar.tabs(&[
+        grouped(tab(0, "first", true), 0, "Project"),
+        grouped(tab(1, "second", false), 0, "Project"),
+        grouped(tab(2, "third", false), 1, "Other"),
+    ]);
+    let rows = start(&mut bar, 2, 16);
+    assert_eq!(rows, ["      host      ", " parent ▸ child "]);
+    let cells = bar.cells(2, 100);
+    assert_eq!(slice(&cells[0], 18..25), "Project");
+    assert_eq!(slice(&cells[1], 18..23), "first");
+    bar.click_does_nothing((0, 2));
+    bar.click((1, 2), PluginCommand::FocusHostSession);
+    bar.click(bar.start(Target::Tab(1)), switch(2));
+    bar.click(
+        bar.start(Target::Group(1)),
+        run(Action::SwitchTabGroup { id: 1 }),
+    );
+
+    // Ancestors too long for the space go before the stacking does.
+    mode.session_ancestry = vec![SessionName::from(long.as_str())];
+    bar.mode(&mode);
+    assert_eq!(start(&mut bar, 2, 7), [" host  ", " child "]);
+    assert!(!bar.drawn(Target::HostSession));
+}
+
+#[test]
+fn stacked_names_line_up_or_share_a_line_at_every_width() {
+    for (host, session) in [
+        ("host", "my-session"),
+        ("端末", "s"),
+        ("a-long-host-name", "s"),
+    ] {
+        let mut bar = Bar::on(host);
+        for groups in 1..=2 {
+            bar.tabs(&[
+                grouped(tab(0, "first tab", true), 0, "Project"),
+                grouped(tab(1, "second", false), groups - 1, "Other"),
+            ]);
+            for (gap, rows) in [(8..20, 2), (20..32, 2), (20..32, 3), (40..55, 2)] {
+                let mut mode = tall_cutout(gap.start, gap.end, rows);
+                mode.session_name = Some(SessionName::from(session));
+                bar.mode(&mode);
+                for columns in 1..100 {
+                    let cells = assert_clear(&mut bar, rows, columns, gap.clone());
+                    let Some(below) = cells.get(1) else { continue };
+                    // A stacked session name is centered on the host name above it.
+                    let names = width(host).max(width(session)) + 2;
+                    if slice(below, 0..names).trim() == session {
+                        let above = slice(&cells[0], 0..names);
+                        assert_eq!(above.replace(' ', ""), host, "{columns}");
+                    }
+                }
+            }
+        }
+    }
 }

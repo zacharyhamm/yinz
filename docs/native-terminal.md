@@ -279,14 +279,16 @@ and only a name's last line is cut. With several tab groups, the group row takes
 band's first row and the tabs the rest.
 
 With two or more rows, the host name sits above the session name at the left of the
-bar, the shorter of the two centred on the longer. With several tab groups the host name sits beside the groups and the session name beside the tabs.
-In a nested fullscreen session the parent sessions precede the session name; click
-them to return to the host session. The names share one line, as without a notch,
-when the session name is hidden or they do not fit beside the notch.
+bar, the shorter of the two centred on the longer. With several tab groups the host
+name sits beside the groups and the session name beside the tabs. In a nested
+fullscreen session the parent sessions precede the session name; click them to
+return to the host session. The names share one line, as without a notch, when the
+session name is hidden or they do not fit beside the notch.
 
 The session's other windows show the same bar, so it stays at one row unless the
-rows fit beside the notch of every window viewing the tab. It also keeps any height other than the default `size=2` that a
-layout gives it. Sessions from before this keep one row in the band.
+rows fit beside the notch of every window viewing the tab. It also keeps any height
+other than the default `size=2` that a layout gives it. Sessions from before this
+keep one row in the band.
 
 `notch_mode` takes one plain boolean and defaults to `false`. Sessions from before
 notch mode never receive the cutout; their tab bar draws under the notch.

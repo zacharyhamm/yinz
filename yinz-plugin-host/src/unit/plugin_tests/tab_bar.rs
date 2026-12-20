@@ -723,7 +723,11 @@ fn cutout_keeps_unicode_tiles_out_of_the_gap_without_wrapping() {
                 mode.capabilities.arrow_fonts = simple;
                 let start = cols / 3;
                 let end = start + 13;
-                mode.top_cutout = Some(yinz_types::data::CutoutColumns { start, end });
+                mode.top_cutout = Some(yinz_types::data::CutoutColumns {
+                    start,
+                    end,
+                    rows: 1,
+                });
                 bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
                 let done = bar.render(CLIENT, rows, cols).unwrap();
                 let Ok(v1::Value::Frame(frame)) = done.value else {
@@ -756,8 +760,11 @@ fn cutout_and_plain_swap_ribbons_fit_when_client_and_grid_arrows_differ() {
         for end in [90, 99] {
             let mut mode = ModeInfo::default();
             mode.update_arrow_fonts(arrows);
-            mode.top_cutout =
-                (end == 90).then_some(yinz_types::data::CutoutColumns { start: 90, end: 99 });
+            mode.top_cutout = (end == 90).then_some(yinz_types::data::CutoutColumns {
+                start: 90,
+                end: 99,
+                rows: 1,
+            });
             bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
             let done = bar.render(CLIENT, 1, 100).unwrap();
             let Ok(v1::Value::Frame(frame)) = done.value else {

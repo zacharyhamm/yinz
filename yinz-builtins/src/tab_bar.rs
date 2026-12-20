@@ -1,6 +1,6 @@
 //! The tab bar: a row of tabs, under a row of tab groups when there are several.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 use yinz_plugin_sdk::{
     types::{
@@ -8,7 +8,7 @@ use yinz_plugin_sdk::{
             CutoutColumns, EventType, InputMode, KeybindsVec, ModeInfo, Mouse, PaletteColor,
             PaneFrameStyle, StyledText, TabInfo,
         },
-        graphemes::strip_control_characters,
+        graphemes::{clusters, strip_control_characters},
         input::actions::Action,
         internal_ids::{TabId, TabNumber, TabPosition},
         tab_bar::TabGroupInfo,
@@ -33,6 +33,8 @@ const MIN_NAME_BUDGET: usize = 8;
 /// The fewest columns the active name keeps, not counting its flags, until its tile is cut: a wide
 /// character and an ellipsis.
 const SHORTEST_NAME: usize = 3;
+/// The fewest columns that names wrap to, beside a tall cutout, before tabs collapse instead.
+const WRAPPED_NAME_FLOOR: usize = 10;
 const GROUP_NAME_CAP: usize = 40;
 const HINT_SECONDS: f64 = 5.0;
 /// Emphasis levels a text component accepts.
@@ -63,51 +65,116 @@ struct Frame {
     regions: Vec<Region>,
 }
 
+/// One item of a row. It can be taller than one line beside a display cutout, and shorter than its
+/// row, which leaves the lines under it blank.
+#[derive(Clone)]
+struct Tile {
+    lines: Vec<Line>,
+}
+
+impl From<Line> for Tile {
+    fn from(line: Line) -> Self {
+        Self { lines: vec![line] }
+    }
+}
+
+impl Tile {
+    fn len(&self) -> usize {
+        self.lines.iter().map(|line| line.len).max().unwrap_or(0)
+    }
+
+    fn cols(&self) -> usize {
+        self.lines.iter().map(|line| line.cols).max().unwrap_or(0)
+    }
+
+    fn room(&self) -> usize {
+        self.len().max(self.cols())
+    }
+
+    fn clip(self, cols: usize) -> Self {
+        Self {
+            lines: self.lines.into_iter().map(|line| line.clip(cols)).collect(),
+        }
+    }
+}
+
 struct Part {
-    line: Line,
+    tile: Tile,
+    cols: usize,
     target: Option<Target>,
     start: usize,
 }
 
+/// The host name centered over the session name, equally wide.
+struct Names {
+    host: Line,
+    session: Line,
+    /// The columns of the session's ancestors, which return to the host session.
+    ancestors: Option<Range<usize>>,
+}
+
+/// The shape that every row of a frame shares.
+#[derive(Clone, Copy)]
+struct Shape<'a> {
+    group_row: bool,
+    /// How many lines each tab has. More than one only beside a display cutout.
+    tab_lines: usize,
+    /// The names to stack over two lines, or `None` to write them on one.
+    names: Option<&'a Names>,
+}
+
 struct Row {
+    /// The first line's row in the pane.
     index: usize,
+    lines: usize,
     parts: Vec<Part>,
     len: usize,
     cols: usize,
     suffix: usize,
     padding: Option<usize>,
+    /// Whether the first part is the stacked names.
+    stacked: bool,
 }
 
 impl Row {
-    fn new(index: usize) -> Self {
+    fn new(index: usize, lines: usize) -> Self {
         Self {
             index,
+            lines,
             parts: vec![],
             len: 0,
             cols: 0,
             suffix: 0,
             padding: None,
+            stacked: false,
         }
+    }
+
+    /// Whether the stacked names start the row, where the other row's names line up with them.
+    fn starts_with_names(&self) -> bool {
+        self.stacked && self.parts.first().is_some_and(|part| part.start == 0)
     }
 
     fn room(&self) -> usize {
         self.len.max(self.cols)
     }
 
-    fn add(&mut self, line: Line) {
-        self.push(line, None);
+    fn add(&mut self, tile: impl Into<Tile>) {
+        self.push(tile.into(), None);
     }
 
-    fn target(&mut self, line: Line, target: Target) {
-        self.push(line, Some(target));
+    fn target(&mut self, tile: impl Into<Tile>, target: Target) {
+        self.push(tile.into(), Some(target));
     }
 
-    fn push(&mut self, line: Line, target: Option<Target>) {
+    fn push(&mut self, tile: Tile, target: Option<Target>) {
         let start = self.cols;
-        self.cols += line.cols;
-        self.len += line.len;
+        let cols = tile.cols();
+        self.cols += cols;
+        self.len += tile.len();
         self.parts.push(Part {
-            line,
+            tile,
+            cols,
             target,
             start,
         });
@@ -121,19 +188,19 @@ impl Row {
         let (tiles, controls) = self.parts.split_at_mut(self.suffix);
         let mut cursor = left;
         for part in tiles {
-            if cursor < gap.end && cursor + part.line.cols > gap.start {
+            if cursor < gap.end && cursor + part.cols > gap.start {
                 cursor = gap.end;
             }
             part.start = cursor;
-            cursor += part.line.cols;
+            cursor += part.cols;
         }
         let mut end = right;
         for part in controls.iter_mut().rev() {
-            if end > gap.start && end.saturating_sub(part.line.cols) < gap.end {
+            if end > gap.start && end.saturating_sub(part.cols) < gap.end {
                 end = gap.start;
             }
-            let Some(start) = end.checked_sub(part.line.cols) else {
-                return cursor + part.line.cols - end;
+            let Some(start) = end.checked_sub(part.cols) else {
+                return cursor + part.cols - end;
             };
             part.start = start;
             end = start;
@@ -296,8 +363,7 @@ impl Plugin for TabBar {
     }
 
     fn render(&mut self, rows: usize, columns: usize, _: &mut Host<'_>) -> String {
-        let group_row = self.group_row_visible(rows);
-        let mut frame = self.frame(group_row, columns);
+        let mut frame = self.frame(rows, columns);
         if let Some(target) = self.hovered
             && (self.mode.capabilities.arrow_fonts
                 || !frame
@@ -306,7 +372,7 @@ impl Plugin for TabBar {
                     .any(|region| region.target == target && self.regions.contains(region)))
         {
             self.hovered = None;
-            frame = self.frame(group_row, columns);
+            frame = self.frame(rows, columns);
         }
         self.regions = frame.regions;
         frame.output
@@ -502,38 +568,77 @@ impl TabBar {
         }
     }
 
-    fn frame(&self, group_row: bool, columns: usize) -> Frame {
+    fn frame(&self, rows: usize, columns: usize) -> Frame {
         if self.tabs.is_empty() {
             return Frame::default();
         }
         // The last column stays free.
         let cols = columns.saturating_sub(1);
-        let layout = |width| {
-            if group_row {
-                self.group_row(width)
-            } else {
-                self.tab_row(0, width)
+        let group_row = self.group_row_visible(rows);
+        // How many of the bar's rows the cutout crosses.
+        let beside = self.mode.top_cutout.map_or(0, |gap| gap.rows).min(rows);
+        let shape = Shape {
+            group_row,
+            tab_lines: beside.saturating_sub(usize::from(group_row)).max(1),
+            names: None,
+        };
+        if beside > 1 {
+            for names in self.stacked_names() {
+                let shape = Shape {
+                    names: Some(&names),
+                    ..shape
+                };
+                let rows = self.rows(shape, beside, cols);
+                if rows.iter().all(Row::starts_with_names) {
+                    let mut frame = self.draw(rows);
+                    if let Some(columns) = names.ancestors {
+                        frame.regions.push(Region {
+                            row: 1,
+                            columns,
+                            target: Target::HostSession,
+                        });
+                    }
+                    return frame;
+                }
             }
-        };
-        let mut frame = Frame::default();
-        let top = match self.mode.top_cutout.and_then(|gap| gap.within(0, cols)) {
-            None => layout(cols),
-            Some(gap) => Self::fit_row(cols, gap, layout),
-        };
-        self.draw(&mut frame, top);
-        if group_row {
-            frame.output.push_str("\r\n");
-            self.draw(&mut frame, self.tab_row(1, cols));
         }
-        frame
+        self.draw(self.rows(shape, beside, cols))
     }
 
-    fn fit_row(cols: usize, gap: CutoutColumns, layout: impl Fn(usize) -> Row) -> Row {
+    /// Lays out the rows of a frame, those that the cutout crosses around it.
+    fn rows(&self, shape: Shape<'_>, beside: usize, cols: usize) -> Vec<Row> {
+        let gap = self.mode.top_cutout.and_then(|gap| gap.within(0, cols));
+        let tabs = |index| {
+            let gap = gap.filter(|_| index == 0 || beside > index);
+            let empty = Row::new(index, shape.tab_lines);
+            Self::fit_row(cols, gap, empty, |width| self.tab_row(index, width, shape))
+        };
+        if !shape.group_row {
+            return vec![tabs(0)];
+        }
+        let groups = Self::fit_row(cols, gap, Row::new(0, 1), |width| {
+            self.group_row(width, shape.names)
+        });
+        vec![groups, tabs(1)]
+    }
+
+    /// Lays a row out around `gap`, or returns `empty` if the gap covers all of it.
+    fn fit_row(
+        cols: usize,
+        gap: Option<CutoutColumns>,
+        empty: Row,
+        layout: impl Fn(usize) -> Row,
+    ) -> Row {
+        let Some(gap) = gap else {
+            return layout(cols);
+        };
         let mut budget = cols - (gap.end - gap.start);
         if budget == 0 {
-            return Row::new(0);
+            return empty;
         }
-        for _ in 0..4 {
+        // Wrapped names shrink a column at a time, so they can take more tries.
+        let tries = if empty.lines > 1 { 12 } else { 4 };
+        for _ in 0..tries {
             let mut row = layout(budget);
             let overflow = row.flow(0, cols, gap);
             if overflow == 0 {
@@ -557,20 +662,36 @@ impl TabBar {
         row
     }
 
-    fn draw(&self, frame: &mut Frame, row: Row) {
+    fn draw(&self, rows: Vec<Row>) -> Frame {
+        let mut frame = Frame::default();
+        for row in rows {
+            for index in 0..row.lines {
+                if row.index + index > 0 {
+                    frame.output.push_str("\r\n");
+                }
+                self.draw_line(&mut frame, &row, index);
+            }
+        }
+        frame
+    }
+
+    fn draw_line(&self, frame: &mut Frame, row: &Row, index: usize) {
         let mut cursor = 0;
-        for part in row.parts {
+        for part in &row.parts {
+            let Some(line) = part.tile.lines.get(index) else {
+                continue;
+            };
             if part.start > cursor {
                 frame
                     .output
                     .push_str(&self.padding(part.start - cursor).ansi);
             }
-            frame.output.push_str(&part.line.ansi);
-            cursor = part.start + part.line.cols;
+            frame.output.push_str(&line.ansi);
+            cursor = part.start + line.cols;
             if let Some(target) = part.target {
                 frame.regions.push(Region {
-                    row: row.index,
-                    columns: part.start..cursor,
+                    row: row.index + index,
+                    columns: part.start..part.start + part.cols,
                     target,
                 });
             }
@@ -583,8 +704,8 @@ impl TabBar {
         paint(&" ".repeat(count), Some(background), background, "")
     }
 
-    fn group_row(&self, cols: usize) -> Row {
-        let mut row = Row::new(0);
+    fn group_row(&self, cols: usize, names: Option<&Names>) -> Row {
+        let mut row = Row::new(0, 1);
         let active = self
             .groups
             .iter()
@@ -596,7 +717,8 @@ impl TabBar {
         });
         let active_tile = |budget| tile(active, budget);
         let marker = sides.least_beside(active_tile(SHORTEST_NAME).room(), cols);
-        self.prefix(&mut row, cols.saturating_sub(marker), &active_tile);
+        let names = names.map(|names| names.host.clone().into());
+        self.prefix(&mut row, names, cols.saturating_sub(marker), &active_tile);
         let room = cols.saturating_sub(row.room());
         let budget = room
             .saturating_sub(2 * self.edge_width() + 3)
@@ -608,23 +730,48 @@ impl TabBar {
         self.finish(row, tiles, active, (Target::Group, Target::NewGroup), cols)
     }
 
-    fn tab_row(&self, index: usize, cols: usize) -> Row {
+    fn tab_row(&self, index: usize, cols: usize, shape: Shape<'_>) -> Row {
         let below_groups = index > 0;
-        let mut row = Row::new(index);
-        let tile =
-            |index: usize, budget| self.tab_tile(index, &self.tabs[index], budget, below_groups);
+        let lines = shape.tab_lines;
+        let mut row = Row::new(index, lines);
+        let flat_left = below_groups && shape.names.is_none();
+        let tile = |index: usize, budget| {
+            let flat_left = flat_left && index == 0;
+            self.tab_tile(index, &self.tabs[index], budget, lines, flat_left)
+        };
         let sides = self.sides(self.tabs.len(), self.active, &|index| {
             tile(index, self.name_cap).room()
         });
         let active_tile = |budget| tile(self.active, budget);
         let marker = sides.least_beside(active_tile(SHORTEST_NAME).room(), cols);
-        if !below_groups {
-            self.prefix(&mut row, cols.saturating_sub(marker), &active_tile);
+        if !flat_left {
+            let names = shape.names.map(|names| {
+                let mut lines = vec![names.host.clone(), names.session.clone()];
+                // The group row above has the host name.
+                Tile {
+                    lines: lines.split_off(usize::from(below_groups)),
+                }
+            });
+            self.prefix(&mut row, names, cols.saturating_sub(marker), &active_tile);
         }
         let room = cols.saturating_sub(row.room());
-        let budget = room
+        let mut budget = room
             .saturating_sub(4 * self.edge_width() + 5)
             .clamp(MIN_NAME_BUDGET, self.name_cap);
+        if lines > 1 {
+            let free = room.saturating_sub(3 + 2 * self.edge_width());
+            let status = (index == 0)
+                .then(|| {
+                    let active = active_tile(WRAPPED_NAME_FLOOR).room();
+                    self.hint(free.saturating_sub(active))
+                        .or_else(|| self.indicator())
+                })
+                .flatten()
+                .map_or(0, |status| status.room());
+            budget = self.wrapped_budget(budget, free.saturating_sub(status), &|index, budget| {
+                tile(index, budget).room()
+            });
+        }
         let mut tiles: Vec<_> = (0..self.tabs.len())
             .map(|index| tile(index, budget))
             .collect();
@@ -632,12 +779,47 @@ impl TabBar {
         self.finish(row, tiles, self.active, (Target::Tab, Target::NewTab), cols)
     }
 
+    /// The longest name lines, up to `cap` columns, that show every tab in `cols`. Names wrap to
+    /// more lines as these get shorter. The shortest if the tabs do not all fit anyway.
+    fn wrapped_budget(
+        &self,
+        cap: usize,
+        cols: usize,
+        width: &dyn Fn(usize, usize) -> usize,
+    ) -> usize {
+        let fits = |budget| {
+            // Stop at the first tab that does not fit. A session can have thousands.
+            (0..self.tabs.len())
+                .try_fold(0, |used, index| {
+                    Some(used + width(index, budget)).filter(|used| *used <= cols)
+                })
+                .is_some()
+        };
+        let floor = WRAPPED_NAME_FLOOR.min(cap);
+        if fits(cap) {
+            return cap;
+        }
+        if !fits(floor) {
+            return floor;
+        }
+        let (mut low, mut high) = (floor, cap);
+        while high - low > 1 {
+            let middle = (low + high) / 2;
+            if fits(middle) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
     /// Adds the visible tiles, the plus button and, at the first row's right edge, the status.
     /// The active tile must already fit. The button and the status never take a marker's place.
     fn finish(
         &self,
         mut row: Row,
-        tiles: Vec<Line>,
+        tiles: Vec<Tile>,
         active: usize,
         (target, plus): (fn(usize) -> Target, Target),
         cols: usize,
@@ -654,9 +836,10 @@ impl TabBar {
         });
         let status_width = status.as_ref().map_or(0, Line::room);
         let visible = self.visible(&tiles, active, &sides, room - status_width);
+        let lines = row.lines;
         let tabs = visible.tiles;
         if visible.left_marker {
-            row.target(self.marker(tabs.start, true), target(tabs.start - 1));
+            row.target(self.marker(tabs.start, true, lines), target(tabs.start - 1));
         }
         for (index, tile) in tiles
             .into_iter()
@@ -667,7 +850,10 @@ impl TabBar {
             row.target(tile, target(index));
         }
         if visible.right_marker {
-            row.target(self.marker(count - tabs.end, false), target(tabs.end));
+            row.target(
+                self.marker(count - tabs.end, false, lines),
+                target(tabs.end),
+            );
         }
         row.add(self.fill());
         row.suffix = row.parts.len();
@@ -726,7 +912,7 @@ impl TabBar {
 
     /// The tiles to draw around the active one, alternating sides, and the markers for the hidden
     /// ones. If both markers do not fit, one is kept. If none does, the active tile is alone.
-    fn visible(&self, tiles: &[Line], active: usize, sides: &Sides, cols: usize) -> Visible {
+    fn visible(&self, tiles: &[Tile], active: usize, sides: &Sides, cols: usize) -> Visible {
         let room = cols.saturating_sub(tiles[active].room());
         if sides.both() > room {
             let (narrow, left) = sides.narrow_marker();
@@ -768,27 +954,100 @@ impl TabBar {
         }
     }
 
-    /// Adds the host and session names. `cols` excludes the room kept for an overflow marker. In a
-    /// short row the session name goes first, as soon as the active tile would need a name below its
-    /// usual minimum. The host name is shortened only once the active name cannot be, and goes when
-    /// nothing of it would be left to read.
-    fn prefix(&self, row: &mut Row, cols: usize, active_tile: &dyn Fn(usize) -> Line) {
-        let colors = &self.mode.style.colors.text_unselected;
-        let dim = dimmed(&self.mode);
-        let paint = |text: &str, color, attributes| {
-            let (color, attributes) = if dim {
-                (None, "2")
-            } else {
-                (Some(color), attributes)
-            };
-            paint(text, color, colors.background, attributes)
+    fn name_label(&self, text: &str, color: PaletteColor, attributes: &str) -> Line {
+        let (color, attributes) = if dimmed(&self.mode) {
+            (None, "2")
+        } else {
+            (Some(color), attributes)
         };
-        let hostname = if self.hostname.is_empty() {
+        paint(text, color, self.background(), attributes)
+    }
+
+    fn host_name(&self) -> &str {
+        if self.hostname.is_empty() {
             "Yinz"
         } else {
             &self.hostname
+        }
+    }
+
+    fn session_name(&self) -> Option<Cow<'_, str>> {
+        let name = self.mode.session_name.as_ref()?;
+        (!self.mode.style.hide_session_name).then(|| strip_control_characters(name.as_str()))
+    }
+
+    /// The sessions around this one, while it fills its host's screen.
+    fn ancestors(&self) -> Option<String> {
+        if self.mode.host_fullscreen != Some(true) || self.mode.session_ancestry.is_empty() {
+            return None;
+        }
+        let names = self.mode.session_ancestry.iter();
+        let names: Vec<_> = names
+            .map(|name| strip_control_characters(name.as_str()))
+            .collect();
+        Some(names.join(" ▸ "))
+    }
+
+    /// The ways to stack the host name over the session name, best first: with the session's
+    /// ancestors, if it has any, then without.
+    fn stacked_names(&self) -> Vec<Names> {
+        let colors = &self.mode.style.colors.text_unselected;
+        let Some(name) = self.session_name().filter(|name| !name.is_empty()) else {
+            return vec![];
         };
-        let label = |name: &str| paint(&format!(" {name} "), colors.base, "1");
+        let stack = |ancestors: Option<Line>, name: Line| {
+            let host = self.name_label(self.host_name(), colors.base, "1");
+            let nested = ancestors.as_ref().map(|ancestors| ancestors.cols);
+            let mut session = ancestors.unwrap_or_default();
+            session.add(name);
+            let inner = host.room().max(session.room());
+            let left = |line: &Line| 1 + (inner - line.cols) / 2;
+            let center = |line: Line| {
+                let space = |count| self.name_label(&" ".repeat(count), colors.base, "1");
+                let (before, after) = (left(&line), inner + 2 - left(&line) - line.cols);
+                let mut centered = space(before);
+                centered.add(line);
+                centered.add(space(after));
+                centered
+            };
+            let start = left(&session);
+            Names {
+                ancestors: nested.map(|cols| start..start + cols),
+                host: center(host),
+                session: center(session),
+            }
+        };
+        let nested = self.ancestors().map(|ancestors| {
+            stack(
+                Some(self.name_label(&format!("{ancestors} ▸ "), colors.base, "3")),
+                self.name_label(&name, colors.emphasis_0, "1"),
+            )
+        });
+        let plain = stack(None, self.name_label(&name, colors.base, "1"));
+        nested.into_iter().chain([plain]).collect()
+    }
+
+    /// Adds the host and session names. `cols` excludes the room kept for an overflow marker. In a
+    /// short row the session name goes first, as soon as the active tile would need a name below its
+    /// usual minimum. The host name is shortened only once the active name cannot be, and goes when
+    /// nothing of it would be left to read. `stacked` names are added whole or not at all.
+    fn prefix(
+        &self,
+        row: &mut Row,
+        stacked: Option<Tile>,
+        cols: usize,
+        active_tile: &dyn Fn(usize) -> Tile,
+    ) {
+        if let Some(names) = stacked {
+            if names.room() + active_tile(MIN_NAME_BUDGET).room() <= cols {
+                row.stacked = true;
+                row.add(names);
+            }
+            return;
+        }
+        let colors = &self.mode.style.colors.text_unselected;
+        let hostname = self.host_name();
+        let label = |name: &str| self.name_label(&format!(" {name} "), colors.base, "1");
         let host = label(hostname);
         let shortest = active_tile(SHORTEST_NAME).room();
         if host.room() + shortest > cols {
@@ -799,33 +1058,20 @@ impl TabBar {
             return;
         }
         row.add(host);
-        let Some(name) = self
-            .mode
-            .session_name
-            .as_ref()
-            .filter(|_| !self.mode.style.hide_session_name)
-        else {
+        let Some(name) = self.session_name() else {
             return;
         };
-        let name = strip_control_characters(name.as_str());
         let room = cols.saturating_sub(row.room() + active_tile(MIN_NAME_BUDGET).room());
-        if self.mode.host_fullscreen != Some(true) || self.mode.session_ancestry.is_empty() {
-            let name = paint(&format!("({name}) "), colors.base, "1");
+        let Some(ancestors) = self.ancestors() else {
+            let name = self.name_label(&format!("({name}) "), colors.base, "1");
             if name.room() <= room {
                 row.add(name);
             }
             return;
-        }
-        let ancestors = self
-            .mode
-            .session_ancestry
-            .iter()
-            .map(|name| strip_control_characters(name.as_str()))
-            .collect::<Vec<_>>()
-            .join(" ▸ ");
-        let ancestors = paint(&format!("({ancestors} ▸ "), colors.base, "3");
-        let name = paint(&name, colors.emphasis_0, "1");
-        let end = paint(") ", colors.base, "1");
+        };
+        let ancestors = self.name_label(&format!("({ancestors} ▸ "), colors.base, "3");
+        let name = self.name_label(&name, colors.emphasis_0, "1");
+        let end = self.name_label(") ", colors.base, "1");
         if ancestors.room() + name.room() + end.room() <= room {
             row.target(ancestors, Target::HostSession);
             row.add(name);
@@ -833,7 +1079,7 @@ impl TabBar {
         }
     }
 
-    fn group_tile(&self, index: usize, group: &TabGroupInfo, budget: usize) -> Line {
+    fn group_tile(&self, index: usize, group: &TabGroupInfo, budget: usize) -> Tile {
         let colors = &self.mode.style.colors;
         let selected = group.id == self.focused_group;
         let dim = dimmed(&self.mode);
@@ -853,9 +1099,18 @@ impl TabBar {
             background,
             false,
         )
+        .into()
     }
 
-    fn tab_tile(&self, index: usize, tab: &TabInfo, budget: usize, below_groups: bool) -> Line {
+    /// A tab with its name on up to `lines` lines. It is `lines` tall either way.
+    fn tab_tile(
+        &self,
+        index: usize,
+        tab: &TabInfo,
+        budget: usize,
+        lines: usize,
+        flat_left: bool,
+    ) -> Tile {
         let colors = &self.mode.style.colors;
         let dim = dimmed(&self.mode);
         let palette = if tab.active && !dim {
@@ -893,11 +1148,16 @@ impl TabBar {
             strip_control_characters(&tab.name)
         };
         // Flags can use up the budget by themselves, but must not hide which tab is active.
-        let flags = width(state) + width(bell);
         let shortest = if tab.active { SHORTEST_NAME } else { 0 };
-        let name = ellipsize(&name, budget.saturating_sub(flags).max(shortest));
+        let titles = wrap_title(&name, &format!("{state}{bell}"), budget, shortest, lines);
+        let widest = titles.iter().map(|title| grid_width(title)).max();
+        let widest = widest.unwrap_or(0);
         let label = |text: &str| self.label(text, foreground, background);
-        let mut body = label(&format!(" {name}{state}{bell} "));
+        let padded = |title: &str, cols: usize| {
+            let padding = " ".repeat(cols.saturating_sub(grid_width(title)));
+            label(&format!(" {title}{padding} "))
+        };
+        let mut body = padded(&titles[0], widest);
         if !tab.other_focused_clients.is_empty() {
             body.add(label("["));
             for slot in client_slots(tab) {
@@ -906,13 +1166,32 @@ impl TabBar {
             }
             body.add(label("]"));
         }
-        self.tile(body, background, below_groups && index == 0)
+        let inner = body.cols - 2;
+        let mut bodies = vec![body];
+        bodies.extend((1..lines).map(|line| {
+            let title = titles.get(line).map_or("", String::as_str);
+            padded(title, inner)
+        }));
+        let bodies = bodies.into_iter();
+        Tile {
+            lines: bodies
+                .map(|body| self.tile(body, background, flat_left))
+                .collect(),
+        }
     }
 
-    fn marker(&self, hidden: usize, left: bool) -> Line {
+    fn marker(&self, hidden: usize, left: bool, lines: usize) -> Tile {
         let colors = &self.mode.style.colors.ribbon_unselected;
-        let label = self.label(&marker_label(hidden, left), colors.base, colors.background);
-        self.tile(label, colors.background, false)
+        let text = marker_label(hidden, left);
+        let blank = " ".repeat(grid_width(&text));
+        let texts = std::iter::once(text.as_str()).chain(std::iter::repeat(blank.as_str()));
+        let line = |text| {
+            let label = self.label(text, colors.base, colors.background);
+            self.tile(label, colors.background, false)
+        };
+        Tile {
+            lines: texts.take(lines).map(line).collect(),
+        }
     }
 
     fn label(&self, text: &str, foreground: PaletteColor, background: PaletteColor) -> Line {
@@ -1041,12 +1320,12 @@ fn paint(
 /// least room for a marker. When not even the shortest name fits, the row has nothing else left to
 /// give up, so the tile is cut.
 fn fit(
-    tile: &dyn Fn(usize) -> Line,
+    tile: &dyn Fn(usize) -> Tile,
     budget: usize,
     cols: usize,
     sides: &Sides,
     marker: usize,
-) -> Line {
+) -> Tile {
     let both = sides.both();
     let beside = if tile(MIN_NAME_BUDGET).room() + both <= cols {
         both
@@ -1061,9 +1340,54 @@ fn fit(
         .unwrap_or_else(|| tile(SHORTEST_NAME).clip(cols))
 }
 
+/// The columns to leave for text, so that it fits by both widths.
+fn measure(text: &str) -> usize {
+    width(text).max(grid_width(text))
+}
+
+/// `name` and its `flags` on at most `lines` lines of `cols` columns. Only the last line is cut,
+/// and it keeps `shortest` columns of the name beside long flags.
+fn wrap_title(name: &str, flags: &str, cols: usize, shortest: usize, lines: usize) -> Vec<String> {
+    let mut titles = vec![];
+    let mut name = name;
+    loop {
+        if titles.len() + 1 >= lines || measure(name) + measure(flags) <= cols {
+            let room = cols.saturating_sub(measure(flags)).max(shortest);
+            titles.push(ellipsize(name, room) + flags);
+            return titles;
+        }
+        if measure(name) <= cols {
+            titles.push(name.to_owned());
+            titles.push(flags.trim_start().to_owned());
+            return titles;
+        }
+        let (line, rest) = split_line(name, cols);
+        titles.push(line.to_owned());
+        name = rest;
+    }
+}
+
+/// Splits text after as much as fits, at a space if there is one. The line always takes a
+/// character, so wrapping ends.
+fn split_line(text: &str, cols: usize) -> (&str, &str) {
+    let (mut at, mut used, mut space) = (0, 0, None);
+    for (cluster, _) in clusters(text) {
+        if cluster == " " && at > 0 {
+            space = Some(at);
+        }
+        used += measure(cluster).max(1);
+        if used > cols && at > 0 {
+            let (line, rest) = text.split_at(space.unwrap_or(at));
+            return (line.trim_end(), rest.trim_start());
+        }
+        at += cluster.len();
+    }
+    (text, "")
+}
+
 /// Shortens by character, counting at least one column for each.
 fn ellipsize(text: &str, budget: usize) -> String {
-    if width(text).max(grid_width(text)) <= budget {
+    if measure(text) <= budget {
         return text.to_owned();
     }
     let Some(mut room) = budget.checked_sub(1) else {
