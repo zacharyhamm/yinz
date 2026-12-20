@@ -1618,7 +1618,7 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
         let plugins = data_dir.join("plugins");
         let tree = plugins.join("builtins");
         let name = if case == "tag" {
-            "status-bar.scm"
+            "compact-bar.scm"
         } else {
             "probe.scm"
         };
@@ -1636,7 +1636,7 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
         }
         let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
             if case == "tag" {
-                "yinz:status-bar"
+                "yinz:compact-bar"
             } else {
                 "file:probe.scm"
             },

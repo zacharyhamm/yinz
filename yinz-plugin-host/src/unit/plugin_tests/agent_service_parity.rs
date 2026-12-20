@@ -1,7 +1,10 @@
-use super::runtime_parity::json_reply;
 use super::{
     data_parity::DataHost,
     runtime_parity::{default_reply, Pair, Responder, SteelReference},
+};
+use super::{
+    runtime_parity::json_reply,
+    status_bar::{self, CLIENT},
 };
 use agent_proto::{agents, service_api, wire};
 use serde_json::{json, Value};
@@ -329,7 +332,20 @@ fn agent_service_api_round_trips_with_scheme() {
     };
     assert_eq!(AgentCounts::from_rows(&rows), expected);
 
-    let count_request = service_api::subscribe_counts(Some(service_id)).unwrap();
+    let mut bar = status_bar::start(
+        std::rc::Rc::new(std::cell::Cell::new(super::bar_parity::NOW)),
+        session.clone(),
+        false,
+    );
+    let Some(PluginCommand::MessageToPlugin(count_request)) =
+        bar.commands().last().unwrap().decoded.clone()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        count_request,
+        service_api::subscribe_counts(Some(service_id)).unwrap()
+    );
     for id in [bar_id, store_id, bar_id] {
         let request = deliver(&count_request, PipeSource::Plugin(id), Some(service_id));
         let decoded = service_api::decode_subscription(&request).unwrap();
@@ -342,6 +358,11 @@ fn agent_service_api_round_trips_with_scheme() {
             "unchanged counts reply only to the requester"
         );
         let pipe = deliver(&sends[0], source.clone(), Some(id));
+        if id == bar_id {
+            bar.pipe(CLIENT, pipe.clone()).unwrap();
+            let row = yinz_types::text::sanitize(&status_bar::frame(&mut bar, 1, 300));
+            assert!(row.contains("1w 1b 1i"), "{row}");
+        }
         let reply = counts_sequence.accept_counts(&pipe).unwrap();
         assert_eq!(reply.counts, expected);
     }
@@ -377,36 +398,25 @@ fn agent_service_api_round_trips_with_scheme() {
         );
     }
 
-    let mut bar =
-        SteelReference::with_clock("status-bar", BTreeMap::new(), root, responder, Some(clock));
-    status_bar_service_api(&mut bar, session, service_id, bar_id);
+    bar.verify().unwrap();
+    status_bar_service_api(session, service_id, bar_id);
 }
 
-fn status_bar_service_api(
-    bar: &mut SteelReference,
-    mut session: SessionInfo,
-    service: PluginId,
-    bar_id: PluginId,
-) {
-    use service_api::{AgentCounts, CountsReply, Quota, ReplySequence, Subscription};
-
+fn status_bar_service_api(mut session: SessionInfo, service: PluginId, bar_id: PluginId) {
+    use service_api::{AgentCounts, CountsReply, Quota, ReplySequence};
+    let mut bar = status_bar::start(
+        std::rc::Rc::new(std::cell::Cell::new(super::bar_parity::NOW)),
+        session.clone(),
+        false,
+    );
     let source = PipeSource::Plugin(service);
     let replacement = PluginId::new(43);
     let mut sequence = ReplySequence::default();
     sequence.select(Some(service));
-    let check_subscription = |bar: &SteelReference, id| {
-        let sends = pipe_sends(bar.take_commands(), wire::AGENT_COUNTS_SUBSCRIBE);
-        assert_eq!(sends, [service_api::subscribe_counts(Some(id)).unwrap()]);
-        let pipe = deliver(&sends[0], PipeSource::Plugin(bar_id), Some(id));
-        assert_eq!(
-            service_api::decode_subscription(&pipe),
-            Some(Subscription::Counts(bar_id))
-        );
-    };
-    check_subscription(bar, service);
-    bar.update(&Event::TabUpdate(session.tabs.clone()));
-    bar.update(&Event::PaneUpdate(session.panes.clone()));
-
+    bar.update(CLIENT, Event::TabUpdate(session.tabs.clone()))
+        .unwrap();
+    bar.update(CLIENT, Event::PaneUpdate(session.panes.clone()))
+        .unwrap();
     let reply = CountsReply {
         counts: AgentCounts {
             total: 1,
@@ -417,29 +427,33 @@ fn status_bar_service_api(
         weekly_stale_by_pane: [(1, true)].into(),
     };
     let send = service_api::counts(bar_id, 1, &reply).unwrap();
-    let check_state = |bar: &SteelReference, busy, usage: Value, stale| {
-        let state = bar.runtime.value("state").unwrap();
-        assert_eq!(state["counts"], json!({"busy":busy,"waiting":0,"idle":0}));
-        assert_eq!(state["usage"], usage);
-        assert_eq!(state["usage-stale"], stale);
+    let check_state = |bar: &mut _, busy: u64, usage: Value, stale: bool| {
+        let row = yinz_types::text::sanitize(&status_bar::frame(bar, 1, 300));
+        assert_eq!(row.contains(&format!("{busy}b")), busy != 0, "{row}");
+        assert_eq!(row.contains("◔"), !usage.is_null(), "{row}");
+        if !usage.is_null() {
+            assert!(row.contains("◔ 72%"), "{row}");
+        }
+        assert_eq!(row.contains("stale"), stale, "{row}");
+        bar.verify_script().unwrap();
     };
     let pipe = deliver(&send, source.clone(), Some(bar_id));
     assert_eq!(sequence.accept_counts(&pipe), Some(reply.clone()));
-    assert_eq!(bar.pipe(&pipe), Some(true));
-    check_state(bar, 1, json!(72), true);
-    assert_eq!(bar.pipe(&pipe), Some(false));
+    assert!(bar.pipe(CLIENT, pipe.clone()).unwrap().render_requested);
+    check_state(&mut bar, 1, json!(72), true);
+    assert!(!bar.pipe(CLIENT, pipe.clone()).unwrap().render_requested);
     assert!(sequence.accept_counts(&pipe).is_none());
     let foreign_send = service_api::counts(bar_id, 99, &CountsReply::default()).unwrap();
     let foreign = deliver(&foreign_send, PipeSource::Plugin(replacement), Some(bar_id));
-    assert_eq!(bar.pipe(&foreign), Some(false));
+    assert!(!bar.pipe(CLIENT, foreign.clone()).unwrap().render_requested);
     assert!(sequence.accept_counts(&foreign).is_none());
-    check_state(bar, 1, json!(72), true);
+    check_state(&mut bar, 1, json!(72), true);
 
     let hello = deliver(&service_api::hello(), source.clone(), None);
     assert!(sequence.accept_hello(&hello));
-    assert_eq!(bar.pipe(&hello), Some(true));
-    check_state(bar, 0, Value::Null, false);
-    check_subscription(bar, service);
+    status_bar::subscription(&mut bar, service);
+    assert!(bar.pipe(CLIENT, hello.clone()).unwrap().render_requested);
+    check_state(&mut bar, 0, Value::Null, false);
 
     {
         let mut oversized = deliver(
@@ -454,14 +468,14 @@ fn status_bar_service_api(
             yinz_types::json_bridge::MAX_INPUT_BYTES - payload.len(),
         ));
         assert!(sequence.accept_counts(&oversized).is_none());
-        let error = bar
-            .runtime
-            .pipe(serde_json::to_value(&oversized).unwrap())
-            .unwrap_err();
-        assert_eq!(error.to_string(), "JSON bridge value exceeds size limit");
+        assert!(
+            !bar.pipe(CLIENT, oversized.clone())
+                .unwrap()
+                .render_requested
+        );
         oversized.payload.as_mut().unwrap().push(' ');
         assert!(sequence.accept_counts(&oversized).is_none());
-        check_state(bar, 0, Value::Null, false);
+        check_state(&mut bar, 0, Value::Null, false);
     }
 
     let raw_reply = |seq, busy: &str, quota: &str, stale: &str| {
@@ -480,8 +494,8 @@ fn status_bar_service_api(
         raw_reply(1, "1.0", r#"{"1":72}"#, "{}"),
     ] {
         assert!(sequence.accept_counts(&invalid).is_none());
-        assert_eq!(bar.pipe(&invalid), Some(false));
-        check_state(bar, 0, Value::Null, false);
+        assert!(!bar.pipe(CLIENT, invalid.clone()).unwrap().render_requested);
+        check_state(&mut bar, 0, Value::Null, false);
     }
     for (seq, quota, stale, expected, usage) in [
         (
@@ -511,8 +525,8 @@ fn status_bar_service_api(
         let reply = sequence.accept_counts(&pipe).unwrap();
         assert_eq!(reply.counts.busy, seq);
         assert_eq!(reply.quota(1), expected);
-        assert_eq!(bar.pipe(&pipe), Some(true));
-        check_state(bar, seq, usage, false);
+        assert!(bar.pipe(CLIENT, pipe.clone()).unwrap().render_requested);
+        check_state(&mut bar, seq, usage, false);
     }
 
     let mut ambiguous = session.clone();
@@ -523,10 +537,11 @@ fn status_bar_service_api(
         let id = service_api::service_from_sessions(&sessions);
         assert!(service_api::subscribe_counts(id).is_none());
         sequence.select(id);
-        bar.update(&Event::SessionUpdate(sessions, vec![]));
-        assert!(pipe_sends(bar.take_commands(), wire::AGENT_COUNTS_SUBSCRIBE).is_empty());
-        check_state(bar, 0, Value::Null, false);
-        assert_eq!(bar.pipe(&hello), Some(false));
+        bar.update(CLIENT, Event::SessionUpdate(sessions, vec![]))
+            .unwrap();
+        bar.verify_script().unwrap();
+        check_state(&mut bar, 0, Value::Null, false);
+        assert!(!bar.pipe(CLIENT, hello.clone()).unwrap().render_requested);
         assert!(!sequence.accept_hello(&hello));
     }
     let plugin = session.plugins.remove(&service).unwrap();
@@ -534,15 +549,20 @@ fn status_bar_service_api(
     sequence.select(service_api::service_from_sessions(std::slice::from_ref(
         &session,
     )));
-    bar.update(&Event::SessionUpdate(vec![session], vec![]));
-    check_subscription(bar, replacement);
+    status_bar::subscription(&mut bar, replacement);
+    bar.update(CLIENT, Event::SessionUpdate(vec![session], vec![]))
+        .unwrap();
     let old = raw_reply(100, "4", "{}", "{}");
     assert!(sequence.accept_counts(&old).is_none());
-    assert_eq!(bar.pipe(&old), Some(false));
+    assert!(!bar.pipe(CLIENT, old.clone()).unwrap().render_requested);
     let restarted = deliver(&send, PipeSource::Plugin(replacement), Some(bar_id));
     assert_eq!(sequence.accept_counts(&restarted), Some(reply));
-    assert_eq!(bar.pipe(&restarted), Some(true));
-    check_state(bar, 1, json!(72), true);
+    assert!(
+        bar.pipe(CLIENT, restarted.clone())
+            .unwrap()
+            .render_requested
+    );
+    check_state(&mut bar, 1, json!(72), true);
 }
 #[test]
 fn agent_service_actual_runtimes_match_empty_startup_subscriptions_and_heartbeat() {

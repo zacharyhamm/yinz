@@ -2,16 +2,12 @@ use super::reference_trace::Trace;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
-use yinz_terminal::panes::{grid::Grid, terminal_character::TerminalCharacter, AnsiCode};
+use yinz_terminal::panes::{grid::Grid, terminal_character::TerminalCharacter};
 use yinz_types::{
     data::{Event, InputMode, ModeInfo, PluginCommand},
     input::{actions::Action, layout::RunPluginOrAlias},
-    units::FractionalSeconds,
 };
 
 pub(super) const NOW: u64 = 1_757_078_399_750; // Just before a UTC minute, with a deterministic offset.
@@ -21,121 +17,45 @@ pub(super) struct Pair {
     trace: Trace,
     pub(super) steel: yinz_steel::Runtime,
     steel_commands: Arc<Mutex<Vec<Value>>>,
-    steel_replies: Arc<Mutex<BTreeMap<String, Value>>>,
-    pub(super) now: Arc<AtomicU64>,
-    pub(super) offset: Arc<std::sync::atomic::AtomicI32>,
-    pub(super) commands: Arc<Mutex<Vec<Value>>>,
+    commands: Vec<Value>,
     pub(super) mode: ModeInfo,
-    pub(super) cache: tempfile::TempDir,
-    status_bar: bool,
     compact_bar: bool,
 }
 
 impl Pair {
     fn reference(&mut self, input: Value) -> (Value, Value) {
-        let input = json!([
-            input,
-            self.now.load(Ordering::SeqCst),
-            self.offset.load(Ordering::SeqCst)
-        ]);
+        let input = json!([input, NOW, 19800]);
         let (result, _) = self.trace.replay(input, |_| {
             panic!("bar reference uses its deterministic JSON host")
         });
-        *self.commands.lock().unwrap() =
-            serde_json::from_value(result["commands"].clone()).unwrap();
+        self.commands = serde_json::from_value(result["commands"].clone()).unwrap();
         self.deno_commands.extend(
             serde_json::from_value::<Vec<(Value, u32)>>(result["deno_commands"].clone()).unwrap(),
         );
-        if let Some(cache) = result["cache"].as_str() {
-            std::fs::write(self.cache.path().join("status-bar-tips.cache"), cache).unwrap();
-        }
         (result["wasm"].clone(), result["deno"].clone())
     }
-    pub(super) fn set_offset(&mut self, offset: i32) {
-        self.offset.store(offset, Ordering::SeqCst);
-    }
-    pub(super) fn reload_tip(
-        &mut self,
-        cache: Value,
-        configuration: &BTreeMap<String, String>,
-    ) -> String {
-        std::fs::write(
-            self.cache.path().join("status-bar-tips.cache"),
-            cache.to_string(),
-        )
-        .unwrap();
-        let (chosen, _) = self.reference(json!(["reload_tip", cache, configuration]));
-        let chosen = chosen.as_str().unwrap().to_owned();
-        self.reload_steel_tip(&chosen, configuration);
-        self.compare_commands();
-        chosen
-    }
-    pub(super) fn new(classic: bool) -> Self {
-        Self::builtin(
-            "status-bar",
-            BTreeMap::from([("classic".to_owned(), classic.to_string())]),
-            "",
-        )
-    }
-
     pub(super) fn builtin(
         name: &str,
         configuration: BTreeMap<String, String>,
         hostname: &str,
     ) -> Self {
         let cache = tempfile::tempdir().unwrap();
-        std::fs::write(
-            cache.path().join("status-bar-tips.cache"),
-            r#"{"yinz_version":"test","cached_data":{"quicknav":1}}"#,
-        )
-        .unwrap();
-        let now = Arc::new(AtomicU64::new(NOW));
-        let commands = Arc::new(Mutex::new(Vec::new()));
-        let offset = Arc::new(std::sync::atomic::AtomicI32::new(19_800));
         let trace = Trace::new("bars", name, json!([configuration, hostname]), cache.path());
         let steel_commands = Arc::new(Mutex::new(Vec::new()));
-        let steel_replies = Arc::new(Mutex::new(BTreeMap::from([
-            (
-                "GetPluginIds".to_owned(),
-                json!({"hostname":hostname,"plugin_id":0,"client_id":0}),
-            ),
-            ("GetYinzVersion".to_owned(), json!("test")),
-            (
-                "GetSessionList".to_owned(),
-                json!({"live_sessions":[{"is_current_session":true,"plugins":{"42":{"location":"yinz:agent-service"}}}]}),
-            ),
-        ])));
         let recorded = steel_commands.clone();
-        let replies = steel_replies.clone();
-        let zone = offset.clone();
+        let ids = json!({"hostname":hostname,"plugin_id":0,"client_id":0});
         let mut steel = yinz_steel::Runtime::new(move |_, _, command: Value| {
             let typed = yinz_steel::binary::decode_command(command.clone()).unwrap();
-            recorded.lock().unwrap().push(command.clone());
-            if matches!(typed, PluginCommand::GetLocalUtcOffset { .. }) {
-                return Ok(json!(zone.load(Ordering::SeqCst)));
-            }
-            let name = command
-                .as_str()
-                .or_else(|| {
-                    command
-                        .as_object()
-                        .and_then(|c| c.keys().next().map(String::as_str))
-                })
-                .unwrap();
-            Ok(replies
-                .lock()
-                .unwrap()
-                .get(name)
-                .cloned()
-                .unwrap_or(Value::Null))
+            recorded.lock().unwrap().push(command);
+            Ok(match typed {
+                PluginCommand::GetPluginIds => ids.clone(),
+                PluginCommand::GetYinzVersion => json!("test"),
+                _ => Value::Null,
+            })
         })
         .unwrap();
         steel.eval(&format!("(define parity-clock (vector {NOW})) (define (yinz-now-ms) (vector-ref parity-clock 0))
-            (define (yinz-wall-clock-ms) (vector-ref parity-clock 0))
-            (define parity-random (vector 0)) (define (yinz-random-integer n) (vector-ref parity-random 0))
-            (define (parity-choose-tip chosen cache)
-              (vector-set! parity-random 0 (let loop ((names (sort (hash-keys->list (hash-ref cache \"cached_data\")) string<?)) (index 0))
-                (if (equal? (car names) chosen) index (loop (cdr names) (+ index 1))))))")).unwrap();
+            (define (yinz-wall-clock-ms) (vector-ref parity-clock 0))")).unwrap();
         let mut root = yinz_steel::modules::SourceRoot::file(
             &yinz_steel_builtins::asset_dir().join(format!("{name}.scm")),
             None,
@@ -153,13 +73,8 @@ impl Pair {
             trace,
             steel,
             steel_commands,
-            steel_replies,
-            now,
-            offset,
-            commands,
+            commands: vec![],
             mode: ModeInfo::default(),
-            cache,
-            status_bar: name == "status-bar",
             compact_bar: name == "compact-bar",
         };
         pair.reference(json!(["load"]));
@@ -168,42 +83,14 @@ impl Pair {
     }
 
     pub(super) fn compare_commands(&mut self) {
-        // Cache IO is WASI in the reference and SDK commands in Deno; compare the shared host actions.
-        let filter = |command: &Value| {
-            let name = command
-                .as_str()
-                .or_else(|| {
-                    command
-                        .as_object()
-                        .and_then(|c| c.keys().next().map(String::as_str))
-                })
-                .unwrap();
-            !self.status_bar
-                || !["FsMetadata", "FsRead", "FsWrite", "GetYinzVersion"].contains(&name)
-        };
-        let expected: Vec<_> = self
-            .commands
-            .lock()
-            .unwrap()
-            .drain(..)
-            .filter(&filter)
-            .collect();
-        let actual: Vec<_> = self
-            .deno_commands
-            .drain(..)
-            .map(|(c, _)| c)
-            .filter(filter)
-            .collect();
+        let expected = std::mem::take(&mut self.commands);
+        let actual: Vec<_> = self.deno_commands.drain(..).map(|(c, _)| c).collect();
         // Subscription order is a set at the host boundary.
         let normalize = |commands: Vec<Value>| {
             commands
                 .into_iter()
                 .map(|mut c| {
                     if let Some(Value::Array(events)) = c.get_mut("Subscribe") {
-                        if self.status_bar {
-                            events
-                                .retain(|event| event != "PaneUpdate" && event != "SessionUpdate");
-                        }
                         events.sort_by_key(Value::to_string);
                     }
                     if let Some(timeout) = c.get_mut("SetTimeout") {
@@ -218,24 +105,10 @@ impl Pair {
             normalize(expected.clone()),
             "Deno/Wasm host commands differ"
         );
-        // Steel tracks outstanding timers; its scheduling is covered by the status-bar tests.
-        let shared_command = |command: &Value| {
-            !self.status_bar
-                || (command.get("SetTimeout").is_none()
-                    && command != "GetSessionList"
-                    && command.get("MessageToPlugin").is_none())
-        };
-        let steel = self
-            .steel_commands
-            .lock()
-            .unwrap()
-            .drain(..)
-            .filter(filter)
-            .filter(&shared_command)
-            .collect();
+        let steel = self.steel_commands.lock().unwrap().drain(..).collect();
         assert_eq!(
             normalize(steel),
-            normalize(expected.into_iter().filter(shared_command).collect()),
+            normalize(expected),
             "Steel/Wasm host commands differ"
         );
     }
@@ -247,62 +120,9 @@ impl Pair {
         let (expected, actual) = self.reference(json!(["update", event]));
         let expected = expected.as_bool().unwrap();
         assert_eq!(actual, json!(expected), "update decision for {event:?}");
-        let timer_before = (self.status_bar && matches!(event, Event::Timer(_))).then(|| {
-            (
-                self.steel.value("state").unwrap()["clock"].clone(),
-                self.steel
-                    .invoke("hint-until", vec![])
-                    .unwrap()
-                    .as_u64()
-                    .unwrap(),
-            )
-        });
-        // Frozen traces supplied hook counts through PaneUpdate. Feed the same values through
-        // the new pipe to retain their rendering assertions; service classification has its own tests.
-        let steel = if let Event::PaneUpdate(manifest) = &event
-            && self.status_bar
-        {
-            let (mut busy, mut waiting, mut idle) = (0, 0, 0);
-            for agent in manifest
-                .panes
-                .values()
-                .flatten()
-                .filter_map(|pane| pane.process.agent.as_ref())
-            {
-                use yinz_types::agent::AgentState;
-                match agent.state {
-                    AgentState::Exited => {},
-                    AgentState::Idle => idle += 1,
-                    AgentState::Waiting if agent.wait_needs_a_person => waiting += 1,
-                    _ => busy += 1,
-                }
-            }
-            let seq = self.steel.value("service-seq").unwrap().as_u64().unwrap() + 1;
-            self.steel.pipe(json!({"source":{"Plugin":42},"name":"agent_counts",
-                "payload":json!({"total":busy+waiting+idle,"busy":busy,"waiting":waiting,"idle":idle,"held":0,"exited":0,"unknown":0}).to_string(),
-                "args":{"seq":seq.to_string()},"is_private":true})).unwrap()
-        } else {
-            self.steel
-                .update(current_bar_event(&event, self.status_bar))
-                .unwrap()
-        };
-        // The frozen reference animates; Steel redraws timers only for clock or hint changes.
-        let expected = if let Some((clock, hint)) = timer_before {
-            clock != self.steel.value("state").unwrap()["clock"]
-                || (hint != 0 && hint <= self.now.load(Ordering::SeqCst))
-        } else {
-            expected
-        };
+        let steel = self.steel.update(current_bar_event(&event)).unwrap();
         assert_eq!(steel, expected, "Steel update decision for {event:?}");
         self.compare_commands();
-    }
-
-    pub(super) fn at(&mut self, now: u64) {
-        self.now.store(now, Ordering::SeqCst);
-        self.steel
-            .eval(&format!("(vector-set! parity-clock 0 {now})"))
-            .unwrap();
-        self.event(Event::Timer(FractionalSeconds::new(0.0)));
     }
 
     pub(super) fn pipe(&mut self, message: yinz_types::data::PipeMessage) {
@@ -366,57 +186,11 @@ impl Pair {
                         } if alias.name == "agents")
                     })
             });
-        if (self.status_bar || legacy_picker_hint) && self.mode.mode == InputMode::Agent {
+        if (legacy_picker_hint) && self.mode.mode == InputMode::Agent {
             assert_eq!(left, right);
             return steel_cells;
         }
-        let mut steel_expected = left.clone();
-        if self.status_bar && rows == 1 && self.steel.value("state").unwrap()["classic"] == false {
-            // Preserve historical layout/style coverage while replacing the retired animation.
-            for row in &mut steel_expected {
-                for i in 0..row.len() {
-                    let glyph = row[i].character;
-                    if "⣾⣽⣻⢿⡿⣟⣯⣷".contains(glyph) {
-                        row[i].character = '●';
-                    } else if "|/-\\".contains(glyph)
-                        && i > 0
-                        && row[i - 1].character.is_ascii_digit()
-                    {
-                        row[i].character = 'b';
-                    }
-                    let range = if glyph == '◆' {
-                        let end = i
-                            + 1
-                            + row[i + 1..]
-                                .iter()
-                                .take_while(|c| c.character.is_ascii_digit())
-                                .count();
-                        i..end
-                    } else if glyph == 'w' && i > 0 && row[i - 1].character.is_ascii_digit() {
-                        let digits = row[..i]
-                            .iter()
-                            .rev()
-                            .take_while(|c| c.character.is_ascii_digit())
-                            .count();
-                        i - digits..i + 1
-                    } else {
-                        continue;
-                    };
-                    for cell in &mut row[range] {
-                        cell.styles.update(|style| {
-                            style.foreground =
-                                Some(self.mode.style.colors.exit_code_error.base.into());
-                            style.bold = Some(AnsiCode::On);
-                            style.dim = Some(AnsiCode::Reset);
-                        });
-                    }
-                }
-            }
-        }
-        for (runtime, left, right) in [
-            ("Deno", &left, &right),
-            ("Steel", &steel_expected, &steel_cells),
-        ] {
+        for (runtime, left, right) in [("Deno", &left, &right), ("Steel", &left, &steel_cells)] {
             if left != right {
                 let plain = |rows: &[Vec<TerminalCharacter>]| {
                     rows.iter()
@@ -437,33 +211,7 @@ impl Pair {
                 panic!("{:?} {rows}x{cols}:\nWasm: {:?}\n{runtime}: {:?}\nfirst different cell (position, characters and styles): {first:?}", self.mode.mode, plain(left), plain(right));
             }
         }
-        if self.status_bar {
-            steel_cells
-        } else {
-            left
-        }
-    }
-
-    pub(super) fn reload_steel_tip(
-        &mut self,
-        chosen: &str,
-        configuration: &BTreeMap<String, String>,
-    ) {
-        // Random sequences may differ; steer the choice through the same real cache path.
-        let cache = json!({"yinz_version":"test","cached_data":{"quicknav":21,chosen:21}});
-        self.steel
-            .invoke("parity-choose-tip", vec![json!(chosen), cache.clone()])
-            .unwrap();
-        let mut replies = self.steel_replies.lock().unwrap();
-        replies.insert("FsMetadata".into(), json!({}));
-        replies.insert("FsRead".into(), json!(cache.to_string().as_bytes()));
-        drop(replies);
-        self.steel.load(json!(configuration)).unwrap();
-        assert_eq!(
-            self.steel.value("state").unwrap()["tipName"],
-            chosen,
-            "controlled cache must choose the same tip"
-        );
+        left
     }
 }
 
@@ -511,12 +259,12 @@ pub(super) fn rgb_theme(info: &mut ModeInfo) {
     }
 }
 
-fn current_bar_event(event: &Event, status_bar: bool) -> Value {
-    fn convert(value: &mut Value, status_bar: bool) {
+fn current_bar_event(event: &Event) -> Value {
+    fn convert(value: &mut Value) {
         match value {
             Value::Array(values) => {
                 for value in values {
-                    convert(value, status_bar);
+                    convert(value);
                 }
             },
             Value::Object(object) => {
@@ -526,7 +274,7 @@ fn current_bar_event(event: &Event, status_bar: bool) -> Value {
                         .and_then(|value| value.pointer("/plugin/Alias/name"))
                         .is_some_and(|name| name == "agents")
                 }) {
-                    if status_bar || object.contains_key("LaunchOrFocusPlugin") {
+                    if object.contains_key("LaunchOrFocusPlugin") {
                         *value = json!("OpenAgents");
                     } else {
                         // The custom LaunchPlugin fixture checks generic payload grouping.
@@ -543,7 +291,7 @@ fn current_bar_event(event: &Event, status_bar: bool) -> Value {
                     }
                 } else {
                     for value in object.values_mut() {
-                        convert(value, status_bar);
+                        convert(value);
                     }
                 }
             },
@@ -551,6 +299,6 @@ fn current_bar_event(event: &Event, status_bar: bool) -> Value {
         }
     }
     let mut value = serde_json::to_value(event).unwrap();
-    convert(&mut value, status_bar);
+    convert(&mut value);
     value
 }

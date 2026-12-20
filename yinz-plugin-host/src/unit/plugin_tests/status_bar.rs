@@ -1,6 +1,6 @@
-use super::bar_parity::{rgb_theme, shipped, Pair, NOW};
+use super::bar_parity::{rgb_theme, shipped, NOW};
 use serde_json::json;
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::collections::BTreeMap;
 use yinz_types::data::Event;
 use yinz_types::{
     agent::{AgentInfo, AgentSource, AgentState},
@@ -15,7 +15,7 @@ use yinz_types::{
 fn visual_parity(classic: bool, rows: usize) {
     use strum::IntoEnumIterator;
     {
-        let mut pair = Pair::new(classic);
+        let mut pair = Replay::new(classic);
         pair.event(Event::TabUpdate(vec![TabInfo {
             active: true,
             active_swap_layout_name: Some("vertical".into()),
@@ -68,7 +68,7 @@ fn quit_hint_tracks_configured_bindings_without_a_command_palette_hint_in_both_b
         "quit_hint_tracks_configured_bindings_without_a_command_palette_hint_in_both_bars",
     );
     for (classic, rows) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
-        let mut pair = Pair::new(classic);
+        let mut pair = Replay::new(classic);
         let mut info = shipped(InputMode::Normal);
         for expected in [Some("q"), Some("x"), None] {
             if expected != Some("q") {
@@ -107,7 +107,7 @@ fn status_bar_wasm_plugin_events_and_timing_parity() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "status_bar_wasm_deno_events_and_timing_parity",
     );
-    let mut pair = Pair::new(false);
+    let mut pair = Replay::new(false);
     pair.event(Event::InitialKeybinds(shipped(InputMode::Normal).keybinds));
     pair.event(Event::ModeUpdate(ModeInfo::default()));
     pair.event(Event::TabUpdate(vec![TabInfo {
@@ -198,18 +198,19 @@ fn status_bar_wasm_plugin_events_and_timing_parity() {
         modifiers: [KeyModifier::Alt].into_iter().collect(),
         is_live: false,
     });
-    pair.at(clock + 4000);
+    // The minute timer remains armed when the inferred Alt timeout arrives late.
+    pair.tick(clock + 4000, None);
     pair.render(1, 500);
     pair.set_offset(-18_000);
-    pair.at((pair.now.load(Ordering::SeqCst) / 3_600_000 + 1) * 3_600_000);
+    pair.at((pair.now.get() / 3_600_000 + 1) * 3_600_000);
     pair.render(1, 500);
     pair.render(2, 80);
     pair.render(1, 80);
     pair.event(Event::Mouse(Mouse::Hover(0, 0)));
-    let deadline = pair.now.load(Ordering::SeqCst) + 30_000;
-    pair.at(deadline - 1);
+    let deadline = pair.now.get() + 30_000;
+    pair.tick(deadline - 1, Some(1));
     pair.render(1, 500);
-    pair.at(deadline);
+    pair.tick(deadline, None);
     pair.render(1, 500);
     let midnight = (NOW / 86_400_000 + 2) * 86_400_000 + 18_000_000;
     pair.at(midnight - 1);
@@ -224,7 +225,7 @@ fn status_bar_wasm_deno_locked_base_rgb_and_missing_bindings() {
         "status_bar_wasm_deno_locked_base_rgb_and_missing_bindings",
     );
     use strum::IntoEnumIterator;
-    let mut pair = Pair::new(false);
+    let mut pair = Replay::new(false);
     pair.event(Event::TabUpdate(vec![TabInfo {
         active: true,
         ..Default::default()
@@ -307,14 +308,14 @@ fn status_bar_wasm_deno_custom_bindings_unicode_and_reconfiguration() {
         None,
     )
     .unwrap();
-    let mut pair = Pair::new(false);
+    let mut pair = Replay::new(false);
     pair.event(Event::TabUpdate(vec![TabInfo {
         active: true,
         selectable_tiled_panes_count: 2,
         ..Default::default()
     }]));
     let mut bindings = config.keybinds.to_keybinds_vec();
-    // KDL bindings live in maps; give both original runtimes and Steel a stable fixture order.
+    // KDL bindings live in maps; give the recordings and SDK a stable fixture order.
     bindings.sort_by_key(|(mode, _)| serde_json::to_string(mode).unwrap());
     for (_, keys) in &mut bindings {
         keys.sort_by_key(|(key, _)| serde_json::to_string(key).unwrap());
@@ -364,7 +365,7 @@ fn status_bar_wasm_deno_nested_fullscreen_floating_and_swap_layouts() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "status_bar_wasm_deno_nested_fullscreen_floating_and_swap_layouts",
     );
-    let mut pair = Pair::new(false);
+    let mut pair = Replay::new(false);
     for mode in [InputMode::Normal, InputMode::Locked, InputMode::Pane] {
         for (dimmed, ascended) in [(false, false), (true, false), (false, true)] {
             let mut info = shipped(mode);
@@ -415,7 +416,7 @@ fn status_bar_wasm_deno_all_cached_tips() {
         "compact_layout",
         "move_tabs",
     ];
-    let mut pair = Pair::new(false);
+    let mut pair = Replay::new(false);
     pair.event(Event::ModeUpdate(shipped(InputMode::Normal)));
     pair.event(Event::TabUpdate(vec![TabInfo {
         active: true,
@@ -443,7 +444,7 @@ fn status_bar_wasm_deno_narrow_width_transitions() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "status_bar_wasm_deno_narrow_width_transitions",
     );
-    let mut pair = Pair::new(false);
+    let mut pair = Replay::new(false);
     pair.event(Event::TabUpdate(vec![TabInfo {
         active: true,
         ..Default::default()
@@ -463,7 +464,7 @@ fn status_bar_mixed_agents_remain_static() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "status_bar_wasm_deno_mixed_agents_and_animation_frames",
     );
-    let mut pair = Pair::new(false);
+    let mut pair = Replay::new(false);
     let agent = |state, wait_needs_a_person| PaneInfo {
         process: PaneInfoProcess {
             agent: Some(AgentInfo {
@@ -503,7 +504,7 @@ fn status_bar_mixed_agents_remain_static() {
         pair.event(Event::PaneUpdate(manifest.clone()));
         pair.event(Event::PaneUpdate(manifest));
         for _ in 0..9 {
-            pair.at(pair.now.load(Ordering::SeqCst) + 125);
+            pair.at(pair.now.get() + 125);
             for cols in [4, 5, 10, 25, 60, 120, 150, 200, 300, 500] {
                 let frame = pair.render(1, cols);
                 if cols == 500 {
@@ -525,7 +526,7 @@ fn status_bar_wasm_deno_theme_colors_follow_mode_updates() {
     use yinz_terminal::panes::AnsiCode;
     use yinz_types::colors::PaletteColor;
 
-    let mut pair = Pair::new(false);
+    let mut pair = Replay::new(false);
     pair.event(Event::PaneUpdate(PaneManifest {
         panes: [(
             yinz_types::internal_ids::TabPosition::new(0),
@@ -653,8 +654,7 @@ fn status_cell_text(cells: &StatusCells) -> String {
     cells.iter().map(|cell| cell.text()).collect()
 }
 
-fn compare_status(
-    steel: &mut yinz_steel::Runtime,
+fn check_status(
     state: &yinz_runtime::builtins::status_render::StatusSnapshot<'_>,
     rows: usize,
     cols: usize,
@@ -662,70 +662,22 @@ fn compare_status(
     yinz_runtime::builtins::status_render::StatusFrame,
     Vec<StatusCells>,
 ) {
-    use yinz_runtime::builtins::status_render::{render, WeeklyUsage};
-
-    let reference = steel.invoke("fixture-render", vec![
-        json!({
-            "modeInfo": state.mode_info, "tabs": state.tabs, "classic": state.classic,
-            "hintRevealed": state.hint_revealed, "tipName": state.tip_name,
-            "counts": {"busy": state.counts.busy, "waiting": state.counts.waiting, "idle": state.counts.idle},
-            "clock": {"time": state.time, "date": state.date},
-            "usage": match state.usage {
-                None => json!(null),
-                Some(WeeklyUsage::Unknown) => json!("?"),
-                Some(WeeklyUsage::Percent(value)) => json!(value),
-            },
-            "usage-stale": state.usage_stale,
-            "copied": state.copied.map_or(json!(false), |destination| json!(destination)),
-            "clipboardFailure": state.clipboard_failure,
-            "newPaneHovered": state.new_pane_hovered, "floatingHovered": state.floating_hovered,
-        }),
-        json!(rows), json!(cols),
-    ]).unwrap();
-    let frame = render(state, rows, cols);
-    let reference_range = |name: &str| {
-        let range = &reference[name];
-        if range == false {
-            None
-        } else {
-            let [start, end] = serde_json::from_value::<[usize; 2]>(range.clone()).unwrap();
-            Some(start..end)
-        }
-    };
-    let context = format!(
-        "{:?} classic={} {rows}x{cols} plain={}",
-        state.mode_info.mode, state.classic, state.mode_info.capabilities.arrow_fonts
-    );
-    assert_eq!(frame.new_pane, reference_range("newPane"), "{context}");
-    assert_eq!(frame.floating, reference_range("floating"), "{context}");
-    // Each explicit row break implies a carriage return in the plugin pane. Rendering rows
-    // independently also lets a spare Grid row expose an implicit wrap from either renderer.
-    let reference_rows: Vec<_> = reference["line"]["part"]
-        .as_str()
-        .unwrap()
-        .split('\n')
-        .collect();
-    assert_eq!(frame.rows.len(), reference_rows.len(), "{context}");
+    let frame = yinz_builtins::status_render::render(state, rows, cols);
+    for range in [&frame.new_pane, &frame.floating].into_iter().flatten() {
+        assert!(range.start < range.end && range.end <= cols);
+    }
     let cells = frame
         .rows
         .iter()
-        .zip(reference_rows)
-        .map(|(rust, steel)| {
-            let (rust, rust_wrapped) = status_row_cells(state.mode_info, rust, cols);
-            let (steel, steel_wrapped) = status_row_cells(state.mode_info, steel, cols);
+        .map(|row| {
+            let (cells, wrapped) = status_row_cells(state.mode_info, row, cols);
             assert!(
-                !rust_wrapped && !steel_wrapped,
-                "{context}: Rust {:?}, Steel {:?}",
-                status_cell_text(&rust),
-                status_cell_text(&steel)
+                !wrapped,
+                "{:?} {rows}x{cols}: {}",
+                state.mode_info.mode,
+                status_cell_text(&cells)
             );
-            assert!(
-                rust == steel,
-                "{context}: Rust {:?}, Steel {:?}",
-                status_cell_text(&rust),
-                status_cell_text(&steel)
-            );
-            rust
+            cells
         })
         .collect();
     (frame, cells)
@@ -755,25 +707,9 @@ fn status_snapshot<'a>(
 }
 
 #[test]
-fn rust_status_cells_and_hit_regions_match_steel() {
+fn rust_status_cells_and_hit_regions_fit() {
     use yinz_runtime::builtins::status_render::{render, AgentCounts, StatusFrame, WeeklyUsage};
     use yinz_types::{geometry::Direction, tab_bar::TabGroupInfo};
-
-    let mut steel =
-        yinz_steel::Runtime::new(|_, _, _| panic!("status snapshot must not call the host"))
-            .unwrap();
-    let mut source_root = yinz_steel::modules::SourceRoot::file(
-        &yinz_steel_builtins::asset_dir().join("status-bar.scm"),
-        None,
-    )
-    .unwrap();
-    steel
-        .eval_with_source_root(
-            r#"(require "./bar/status-render.scm")
-           (define (fixture-render state rows cols) (bar-status-render state rows cols))"#,
-            &mut source_root,
-        )
-        .unwrap();
 
     let switch = |input_mode| Action::SwitchToMode { input_mode };
     let new_pane = Action::NewPane {
@@ -790,7 +726,7 @@ fn rust_status_cells_and_hit_regions_match_steel() {
     }
     for cols in 1..=20 {
         for rows in [1, 2] {
-            compare_status(&mut steel, &state, rows, cols);
+            check_status(&state, rows, cols);
         }
     }
     mode.keybinds = vec![(
@@ -800,7 +736,7 @@ fn rust_status_cells_and_hit_regions_match_steel() {
     let mut state = status_snapshot(&mode, &[]);
     state.hint_revealed = true;
     for cols in 4..=23 {
-        let (_, cells) = compare_status(&mut steel, &state, 1, cols);
+        let (_, cells) = check_status(&state, 1, cols);
         if cols < 8 {
             assert_eq!(status_cell_text(&cells[0]), " ".repeat(cols));
         }
@@ -854,7 +790,7 @@ fn rust_status_cells_and_hit_regions_match_steel() {
             ] {
                 for hover_floating in [false, true] {
                     state.floating_hovered = hover_floating;
-                    let (frame, cells) = compare_status(&mut steel, &state, 1, cols);
+                    let (frame, cells) = check_status(&state, 1, cols);
                     if cols < short_width {
                         assert_eq!((frame.new_pane, frame.floating), (None, None));
                         continue;
@@ -984,10 +920,10 @@ fn rust_status_cells_and_hit_regions_match_steel() {
         for cols in 1..=114 {
             let mut state = status_snapshot(&mode, &tabs);
             state.hint_revealed = true;
-            compare_status(&mut steel, &state, 1, cols);
+            check_status(&state, 1, cols);
             state.classic = true;
-            compare_status(&mut steel, &state, 1, cols);
-            compare_status(&mut steel, &state, 2, cols);
+            check_status(&state, 1, cols);
+            check_status(&state, 2, cols);
         }
         for group_case in 0..4 {
             let mut candidate = mode.clone();
@@ -1002,7 +938,7 @@ fn rust_status_cells_and_hit_regions_match_steel() {
             }
             let mut state = status_snapshot(&candidate, &tabs);
             state.hint_revealed = true;
-            let (_, cells) = compare_status(&mut steel, &state, 1, 180);
+            let (_, cells) = check_status(&state, 1, 180);
             assert_eq!(
                 status_cell_text(&cells[0]).contains("Switch group"),
                 group_case == 0
@@ -1023,7 +959,7 @@ fn rust_status_cells_and_hit_regions_match_steel() {
                 };
                 state.usage = usage;
                 state.usage_stale = matches!(usage, Some(WeeklyUsage::Percent(_)));
-                compare_status(&mut steel, &state, 1, cols);
+                check_status(&state, 1, cols);
             }
         }
 
@@ -1033,7 +969,7 @@ fn rust_status_cells_and_hit_regions_match_steel() {
                 for (classic, rows) in [(false, 1), (true, 1), (true, 2)] {
                     let mut state = status_snapshot(&mode, &tabs);
                     state.classic = classic;
-                    compare_status(&mut steel, &state, rows, cols);
+                    check_status(&state, rows, cols);
                 }
             }
         }
@@ -1051,7 +987,7 @@ fn rust_status_cells_and_hit_regions_match_steel() {
             tabs[0].are_floating_panes_visible = floating;
             tabs[0].panes_to_hide = 3;
             let state = status_snapshot(&mode, &tabs);
-            let (_, cells) = compare_status(&mut steel, &state, 2, 100);
+            let (_, cells) = check_status(&state, 2, 100);
             assert!(status_cell_text(&cells[1]).contains(expected));
         }
 
@@ -1065,13 +1001,13 @@ fn rust_status_cells_and_hit_regions_match_steel() {
             state.copied = copied;
             state.clipboard_failure = true;
             state.hint_revealed = true;
-            let (_, cells) = compare_status(&mut steel, &state, 1, 80);
+            let (_, cells) = check_status(&state, 1, 80);
             assert!(status_cell_text(&cells[0]).contains(if copied.is_some() {
                 "Text "
             } else {
                 " Error "
             }));
-            compare_status(&mut steel, &state, 2, 80);
+            check_status(&state, 2, 80);
         }
         for dimmed in [false, true] {
             let mut mode = mode.clone();
@@ -1085,7 +1021,7 @@ fn rust_status_cells_and_hit_regions_match_steel() {
             for cols in [3, 4, 9, 11, 15, 18, 20, 80] {
                 for (classic, rows) in [(false, 1), (true, 1), (true, 2)] {
                     state.classic = classic;
-                    let (_, cells) = compare_status(&mut steel, &state, rows, cols);
+                    let (_, cells) = check_status(&state, rows, cols);
                     assert!(!status_cell_text(cells.last().unwrap()).contains("Text"));
                 }
             }
@@ -1257,4 +1193,529 @@ fn rust_classic_floating_guidance_keeps_shortcuts_whole() {
             );
         }
     }
+}
+
+use super::reference_trace::Trace;
+use serde_json::Value;
+use std::{cell::Cell, rc::Rc};
+use yinz_builtins::status_bar::StatusBar;
+use yinz_plugin_sdk::{
+    testing::{parent, Harness},
+    v1, Actor, TypedReply,
+};
+use yinz_terminal::panes::terminal_character::TerminalCharacter;
+use yinz_types::{
+    data::{EventType, PluginCommand, PluginInfo, SessionInfo, SessionListSnapshot},
+    internal_ids::PluginId,
+    units::FractionalSeconds,
+};
+
+pub(super) const CLIENT: Actor = Actor {
+    id: 1,
+    generation: None,
+};
+pub(super) fn subscription(bar: &mut Harness<StatusBar>, id: PluginId) {
+    bar.expect(
+        PluginCommand::MessageToPlugin(
+            agent_proto::service_api::subscribe_counts(Some(id)).unwrap(),
+        ),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+}
+pub(super) fn start(now: Rc<Cell<u64>>, session: SessionInfo, classic: bool) -> Harness<StatusBar> {
+    use EventType::*;
+    let mut bar = Harness::start(
+        StatusBar::with_clock(move || (now.get() as i64, now.get())),
+        parent(),
+    )
+    .unwrap();
+    bar.expect_refused(
+        PluginCommand::FsMetadata {
+            path: "/tmp/status-bar-tips.cache".into(),
+            follow_symlinks: false,
+        },
+        "empty",
+    )
+    .unwrap();
+    bar.expect(PluginCommand::SetSelectable(false), TypedReply::Unit(()))
+        .unwrap();
+    zone(&mut bar, NOW, 19800);
+    timer(&mut bar, 250);
+    bar.expect(
+        PluginCommand::Subscribe(
+            [
+                Timer,
+                ModifiersHeld,
+                ModeUpdate,
+                TabUpdate,
+                PaneUpdate,
+                SessionUpdate,
+                CopyToClipboard,
+                InputReceived,
+                SystemClipboardFailure,
+                InitialKeybinds,
+                Mouse,
+            ]
+            .into(),
+        ),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    bar.expect(
+        PluginCommand::GetSessionList,
+        TypedReply::SessionList(SessionListSnapshot {
+            live_sessions: vec![session],
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    subscription(&mut bar, PluginId::new(42));
+    assert!(
+        bar.load(
+            CLIENT,
+            [("classic".into(), classic.to_string())].into(),
+            false
+        )
+        .unwrap()
+        .loaded
+    );
+    bar.verify().unwrap();
+    bar
+}
+fn zone(bar: &mut Harness<StatusBar>, now: u64, offset: i32) {
+    bar.expect(
+        PluginCommand::GetLocalUtcOffset {
+            epoch_ms: yinz_types::units::SignedUnixMillis::new(now as i64),
+            client_id: None,
+            timezone: None,
+        },
+        TypedReply::NullableSigned(Some(offset)),
+    )
+    .unwrap();
+}
+fn timer(bar: &mut Harness<StatusBar>, ms: u64) {
+    bar.expect(
+        PluginCommand::SetTimeout(FractionalSeconds::new(ms as f64 / 1000.)),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+}
+pub(super) fn frame(bar: &mut Harness<StatusBar>, rows: usize, cols: usize) -> String {
+    let v1::Value::Frame(row) = bar.render(CLIENT, rows, cols).unwrap().value.unwrap() else {
+        panic!()
+    };
+    row
+}
+
+struct Replay {
+    trace: Trace,
+    bar: Harness<StatusBar>,
+    now: Rc<Cell<u64>>,
+    offset: i32,
+    seq: u64,
+    mode: ModeInfo,
+    classic: bool,
+    tip: Option<String>,
+    tabs: Vec<TabInfo>,
+}
+impl Replay {
+    fn new(classic: bool) -> Self {
+        let now = Rc::new(Cell::new(NOW));
+        let trace = Trace::new(
+            "bars",
+            "status-bar",
+            json!([{"classic":classic.to_string()},""]),
+            std::path::Path::new("/work"),
+        );
+        let mut session = SessionInfo::new("work".into());
+        session.is_current_session = true;
+        session.plugins.insert(
+            PluginId::new(42),
+            PluginInfo {
+                location: "yinz:agent-service".into(),
+                ..Default::default()
+            },
+        );
+        let bar = start(now.clone(), session, classic);
+        let mut replay = Self {
+            trace,
+            bar,
+            now,
+            offset: 19800,
+            seq: 0,
+            mode: ModeInfo::default(),
+            classic,
+            tip: None,
+            tabs: vec![],
+        };
+        replay.record(json!(["load"]));
+        replay
+    }
+    fn record(&mut self, input: Value) -> Value {
+        self.trace
+            .replay(json!([input, self.now.get(), self.offset]), |_| panic!())
+            .0
+    }
+    fn reload_tip(&mut self, cache: Value, configuration: &BTreeMap<String, String>) -> String {
+        let result = self.record(json!(["reload_tip", cache, configuration]));
+        self.tip = Some(result["wasm"].as_str().unwrap().into());
+        self.tip.clone().unwrap()
+    }
+    fn set_offset(&mut self, offset: i32) {
+        self.offset = offset;
+    }
+    fn at(&mut self, t: u64) {
+        self.tick(t, Some(60000 - t % 60000));
+    }
+    fn tick(&mut self, t: u64, next: Option<u64>) {
+        let previous = self.now.replace(t);
+        if previous / 3600000 != t / 3600000 {
+            zone(&mut self.bar, t, self.offset)
+        }
+        if let Some(delay) = next {
+            timer(&mut self.bar, delay);
+        }
+        self.event(Event::Timer(FractionalSeconds::new(0.)));
+    }
+    fn event(&mut self, event: Event) {
+        let result = self.record(json!(["update", event]));
+        assert_eq!(result["wasm"], result["deno"]);
+        match &event {
+            Event::ModeUpdate(mode) => self.mode = mode.clone(),
+            Event::TabUpdate(tabs) => self.tabs = tabs.clone(),
+            Event::ModifiersHeld {
+                is_live: false,
+                modifiers,
+            } if self.now.get() > NOW && modifiers.contains(&KeyModifier::Alt) => {
+                timer(&mut self.bar, 3000)
+            },
+            Event::Mouse(Mouse::Hover(0, 0)) if self.now.get() > NOW => timer(&mut self.bar, 30000),
+            Event::Mouse(Mouse::LeftClick(..)) => {
+                for c in result["commands"].as_array().unwrap() {
+                    if c == "NewPane" || c.get("ToggleFloatingPanes").is_some() {
+                        self.bar
+                            .expect(
+                                serde_json::from_value(c.clone()).unwrap(),
+                                TypedReply::Unit(()),
+                            )
+                            .unwrap();
+                    }
+                }
+            },
+            _ => {},
+        }
+        if let Event::PaneUpdate(manifest) = &event {
+            let (mut busy, mut waiting, mut idle) = (0, 0, 0);
+            for agent in manifest
+                .panes
+                .values()
+                .flatten()
+                .filter_map(|pane| pane.process.agent.as_ref())
+            {
+                use yinz_types::agent::AgentState;
+                match agent.state {
+                    AgentState::Exited => {},
+                    AgentState::Idle => idle += 1,
+                    AgentState::Waiting if agent.wait_needs_a_person => waiting += 1,
+                    _ => busy += 1,
+                }
+            }
+            self.seq += 1;
+            // The recording supplied counts in PaneUpdate, before the service owned them.
+            use agent_proto::service_api::{self, AgentCounts, CountsReply};
+            let recipient = PluginId::new(CLIENT.id);
+            let reply = CountsReply {
+                counts: AgentCounts {
+                    total: busy + waiting + idle,
+                    busy,
+                    waiting,
+                    idle,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let send = service_api::counts(recipient, self.seq, &reply).unwrap();
+            let msg = super::agent_service_parity::deliver(
+                &send,
+                yinz_types::data::PipeSource::Plugin(PluginId::new(42)),
+                Some(recipient),
+            );
+            self.bar.pipe(CLIENT, msg).unwrap();
+        }
+        let compare_redraw = matches!(
+            event,
+            Event::Mouse(_)
+                | Event::ModifiersHeld { .. }
+                | Event::InputReceived
+                | Event::CopyToClipboard(_)
+                | Event::SystemClipboardFailure
+        );
+        let done = self.bar.update(CLIENT, event).unwrap();
+        if compare_redraw {
+            assert_eq!(json!(done.render_requested), result["wasm"]);
+        }
+        assert_eq!(done.value, Ok(v1::Value::Unit));
+        self.bar
+            .verify_script()
+            .unwrap_or_else(|e| panic!("{} {:?} {e}", self.now.get(), result["commands"]));
+    }
+    pub(super) fn render(&mut self, rows: usize, cols: usize) -> String {
+        self.render_cells(rows, cols)
+            .iter()
+            .flat_map(|row| row.iter().map(|c| c.character))
+            .collect()
+    }
+
+    pub(super) fn render_cells(&mut self, rows: usize, cols: usize) -> Vec<Vec<TerminalCharacter>> {
+        use yinz_terminal::panes::{grid::Grid, AnsiCode};
+        let result = self.record(json!(["render", rows, cols]));
+        let expected = result["wasm"].as_str().unwrap();
+        let actual = result["deno"].as_str().unwrap().replace('\n', "\n\r");
+        let sdk = if let Some(tip) = &self.tip {
+            let mut snapshot = status_snapshot(&self.mode, &self.tabs);
+            snapshot.tip_name = tip;
+            yinz_builtins::status_render::render(&snapshot, rows, cols)
+                .rows
+                .join("\n\r")
+        } else {
+            frame(&mut self.bar, rows, cols)
+        };
+        if rows == 0 || cols == 0 {
+            assert!(sdk.is_empty());
+            return vec![];
+        }
+        let cells = |text: &str| -> Vec<Vec<TerminalCharacter>> {
+            let mut grid = Grid::new(
+                rows.max(1),
+                cols.max(1),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                self.mode.style,
+                false,
+                !self.mode.capabilities.arrow_fonts,
+                true,
+                true,
+                false,
+            );
+            vte::Parser::new().advance(&mut grid, text.as_bytes());
+            grid.as_character_lines()
+        };
+        let left = cells(expected);
+        let right = cells(&actual);
+        let sdk_cells = cells(&sdk);
+        // The old bar could wrap and scroll the first row away. Require bounded rows in those cases.
+        if expected
+            .split('\n')
+            .any(|row| status_row_cells(&self.mode, row, cols).1)
+        {
+            assert_eq!(left, right);
+            for row in sdk.split('\n') {
+                assert!(!status_row_cells(&self.mode, row, cols).1);
+            }
+            return sdk_cells;
+        }
+        // The original Agent mode predates OpenAgents.
+        if self.mode.mode == InputMode::Agent {
+            assert_eq!(left, right);
+            return sdk_cells;
+        }
+        let mut sdk_expected = left.clone();
+        if rows == 1 && !self.classic {
+            // Preserve historical layout/style coverage while replacing the retired animation.
+            for row in &mut sdk_expected {
+                for i in 0..row.len() {
+                    let glyph = row[i].character;
+                    if "⣾⣽⣻⢿⡿⣟⣯⣷".contains(glyph) {
+                        row[i].character = '●';
+                    } else if "|/-\\".contains(glyph)
+                        && i > 0
+                        && row[i - 1].character.is_ascii_digit()
+                    {
+                        row[i].character = 'b';
+                    }
+                    let range = if glyph == '◆' {
+                        let end = i
+                            + 1
+                            + row[i + 1..]
+                                .iter()
+                                .take_while(|c| c.character.is_ascii_digit())
+                                .count();
+                        i..end
+                    } else if glyph == 'w' && i > 0 && row[i - 1].character.is_ascii_digit() {
+                        let digits = row[..i]
+                            .iter()
+                            .rev()
+                            .take_while(|c| c.character.is_ascii_digit())
+                            .count();
+                        i - digits..i + 1
+                    } else {
+                        continue;
+                    };
+                    for cell in &mut row[range] {
+                        cell.styles.update(|style| {
+                            style.foreground =
+                                Some(self.mode.style.colors.exit_code_error.base.into());
+                            style.bold = Some(AnsiCode::On);
+                            style.dim = Some(AnsiCode::Reset);
+                        });
+                    }
+                }
+            }
+        }
+        for (runtime, left, right) in [("Deno", &left, &right), ("SDK", &sdk_expected, &sdk_cells)]
+        {
+            if left != right {
+                let plain = |rows: &[Vec<TerminalCharacter>]| {
+                    rows.iter()
+                        .map(|row| row.iter().map(|c| c.character).collect::<String>())
+                        .collect::<Vec<_>>()
+                };
+                let first = left
+                    .iter()
+                    .zip(right)
+                    .enumerate()
+                    .find_map(|(row, (a, b))| {
+                        a.iter().zip(b).enumerate().find(|(_, (a, b))| a != b).map(
+                            |(col, (a, b))| {
+                                (row, col, a.character, &a.styles, b.character, &b.styles)
+                            },
+                        )
+                    });
+                panic!("{:?} {rows}x{cols}:\nWasm: {:?}\n{runtime}: {:?}\nfirst different cell (position, characters and styles): {first:?}", self.mode.mode, plain(left), plain(right));
+            }
+        }
+        sdk_cells
+    }
+}
+#[test]
+fn group_navigation_hint_follows_pane_navigation_and_distinct_group_ids() {
+    use yinz_types::{
+        data::InputMode, input::actions::Action, keys::KeyWithModifier, tab_bar::TabGroupInfo,
+    };
+
+    let config = yinz_config::config::Config::from_kdl(
+        include_str!("../../../../yinz-config/assets/config/default.kdl"),
+        None,
+    )
+    .unwrap();
+    let mut mode = ModeInfo {
+        keybinds: config.keybinds.to_keybinds_vec(),
+        ..Default::default()
+    };
+    let mut tabs = vec![
+        TabInfo {
+            active: true,
+            selectable_tiled_panes_count: 1,
+            ..Default::default()
+        },
+        TabInfo::default(),
+    ];
+    let draw = |bar: &mut Harness<StatusBar>| {
+        status_cell_text(&status_row_cells(&ModeInfo::default(), &frame(bar, 1, 300), 300).0)
+    };
+    let mut status = start(
+        Rc::new(Cell::new(NOW)),
+        SessionInfo {
+            is_current_session: true,
+            plugins: [(
+                PluginId::new(42),
+                PluginInfo {
+                    location: "yinz:agent-service".into(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        },
+        false,
+    );
+    status
+        .update(CLIENT, Event::ModeUpdate(mode.clone()))
+        .unwrap();
+    status
+        .update(
+            CLIENT,
+            Event::ModifiersHeld {
+                modifiers: [KeyModifier::Alt].into(),
+                is_live: true,
+            },
+        )
+        .unwrap();
+    for (ids, visible) in [([0, 0], false), ([0, 2], true), ([2, 2], false)] {
+        for (tab, id) in tabs.iter_mut().zip(ids) {
+            tab.group = Some(TabGroupInfo {
+                id,
+                name: "same".into(),
+            });
+        }
+        status
+            .update(CLIENT, Event::TabUpdate(tabs.clone()))
+            .unwrap();
+        let frame = draw(&mut status);
+        assert_eq!(frame.contains("Switch group"), visible, "{frame}");
+        if visible {
+            assert!(frame.contains("Shift h|Shift l"), "{frame}");
+        }
+    }
+    tabs[1].group.as_mut().unwrap().id = 3;
+    status
+        .update(CLIENT, Event::TabUpdate(tabs.clone()))
+        .unwrap();
+    for input_mode in [InputMode::Locked, InputMode::Select, InputMode::Tab] {
+        mode.mode = input_mode;
+        status
+            .update(CLIENT, Event::ModeUpdate(mode.clone()))
+            .unwrap();
+        let frame = draw(&mut status);
+        assert!(
+            !frame.contains("Switch group") && !frame.contains("Groups"),
+            "{frame}"
+        );
+    }
+
+    mode.mode = InputMode::Normal;
+    let normal = &mut mode
+        .keybinds
+        .iter_mut()
+        .find(|(mode, _)| *mode == InputMode::Normal)
+        .unwrap()
+        .1;
+    for (shortcut, action) in [
+        ("Ctrl Shift j", Action::GoToPreviousTabGroup),
+        ("Ctrl Shift k", Action::GoToNextTabGroup),
+    ] {
+        normal.retain(|(_, actions)| !actions.contains(&action));
+        normal.push((shortcut.parse::<KeyWithModifier>().unwrap(), vec![action]));
+    }
+    status
+        .update(CLIENT, Event::ModeUpdate(mode.clone()))
+        .unwrap();
+    let frame = draw(&mut status);
+    assert!(
+        frame.contains("Switch group") && frame.contains("Ctrl-Shift <j|k>"),
+        "{frame}"
+    );
+    let normal = &mut mode
+        .keybinds
+        .iter_mut()
+        .find(|(mode, _)| *mode == InputMode::Normal)
+        .unwrap()
+        .1;
+    normal.retain(|(_, actions)| {
+        !actions.iter().any(|action| {
+            matches!(
+                action,
+                Action::MoveFocusOrTab { .. } | Action::MoveFocus { .. }
+            )
+        })
+    });
+    status
+        .update(CLIENT, Event::ModeUpdate(mode.clone()))
+        .unwrap();
+    assert!(!draw(&mut status).contains("Switch group"));
 }

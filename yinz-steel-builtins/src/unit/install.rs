@@ -49,8 +49,8 @@ fn install_replaces_shipped_files_and_preserves_unrelated_files() {
     let data = tempfile::tempdir().unwrap();
     std::fs::create_dir(source.path().join("shared")).unwrap();
     std::fs::write(source.path().join("shared/module.scm"), "first").unwrap();
-    std::fs::write(source.path().join("status-bar.scm"), "entry").unwrap();
-    std::fs::write(source.path().join("status-bar.test.scm"), "suite").unwrap();
+    std::fs::write(source.path().join("agent-opencode.scm"), "entry").unwrap();
+    std::fs::write(source.path().join("agent-opencode.test.scm"), "suite").unwrap();
     install(source.path(), data.path()).unwrap();
     let root = data.path().join("plugins/builtins");
     std::fs::write(root.join("custom.scm"), "unrelated").unwrap();
@@ -69,24 +69,24 @@ fn install_replaces_shipped_files_and_preserves_unrelated_files() {
         std::fs::read_to_string(data.path().join("plugin-data.db")).unwrap(),
         "database"
     );
-    assert!(root.join("status-bar.test.scm").is_file());
+    assert!(root.join("agent-opencode.test.scm").is_file());
     assert_eq!(
-        builtin_path(data.path(), "status-bar").unwrap(),
-        root.join("status-bar.scm")
+        builtin_path(data.path(), "agent-opencode").unwrap(),
+        root.join("agent-opencode.scm")
     );
-    assert!(builtin_path(data.path(), "../status-bar").is_err());
+    assert!(builtin_path(data.path(), "../agent-opencode").is_err());
     assert_eq!(
         builtin_path(data.path(), "custom").unwrap_err().to_string(),
         "unknown builtin plugin 'custom'"
     );
     let empty = tempfile::tempdir().unwrap();
-    let error = builtin_path(empty.path(), "status-bar")
+    let error = builtin_path(empty.path(), "agent-opencode")
         .unwrap_err()
         .to_string();
     assert!(error.contains(
         &empty
             .path()
-            .join("plugins/builtins/status-bar.scm")
+            .join("plugins/builtins/agent-opencode.scm")
             .display()
             .to_string()
     ));
@@ -110,10 +110,10 @@ fn reinstall_replaces_file_symlinks_without_writing_their_targets() {
     let data = tempfile::tempdir().unwrap();
     let outside = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(outside.path(), "unrelated").unwrap();
-    std::fs::write(source.path().join("status-bar.scm"), "shipped").unwrap();
+    std::fs::write(source.path().join("agent-opencode.scm"), "shipped").unwrap();
     let root = data.path().join("plugins/builtins");
     std::fs::create_dir_all(&root).unwrap();
-    let target = root.join("status-bar.scm");
+    let target = root.join("agent-opencode.scm");
     std::os::unix::fs::symlink(outside.path(), &target).unwrap();
     install(source.path(), data.path()).unwrap();
     assert!(!target.is_symlink());
@@ -131,7 +131,7 @@ fn steel_source_resolution_shares_the_builtin_session_generation() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
     std::fs::create_dir_all(&root).unwrap();
-    let entry = root.join("status-bar.scm");
+    let entry = root.join("agent-opencode.scm");
     std::fs::write(&entry, "; old entry").unwrap();
     std::fs::write(root.join("dependency.scm"), "; old dependency").unwrap();
     // Pin through the builtin crate, then resolve through Steel after publication.
@@ -151,7 +151,26 @@ fn steel_source_resolution_shares_the_builtin_session_generation() {
         "; old dependency"
     );
     assert_eq!(
-        std::fs::read_to_string(builtin_path(data.path(), "status-bar").unwrap()).unwrap(),
+        std::fs::read_to_string(builtin_path(data.path(), "agent-opencode").unwrap()).unwrap(),
         "; old entry"
     );
+}
+
+#[test]
+fn fresh_install_omits_retired_status_bar_sources() {
+    let data = tempfile::tempdir().unwrap();
+    install(&asset_dir(), data.path()).unwrap();
+    let root = data.path().join("plugins/builtins");
+    for file in [
+        "status-bar.scm",
+        "status-bar.test.scm",
+        "bar/status-render.scm",
+        "bar/hints.scm",
+        "bar/tips.scm",
+        "shared/agent-service.scm",
+    ] {
+        assert!(!root.join(file).exists(), "{file}");
+    }
+    assert!(root.join("status-bar.integration.test.scm").is_file());
+    assert!(builtin_path(data.path(), "status-bar").is_err());
 }

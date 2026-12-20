@@ -1789,7 +1789,7 @@ fn plugin_cli_targets_resolve_managed_names_and_explicit_paths() {
         std::fs::write(root.join(name), "(define invalid").unwrap();
     }
     std::fs::write(managed.join("fallback.scm"), "(define valid 1)").unwrap();
-    std::fs::write(root.join("config.kdl"), format!("user_plugin_dir \"{}\"\nplugins {{ fallback location=\"file:fallback.scm\"; selected location=\"file:{}\"; builtin location=\"yinz:status-bar\"; wasm location=\"file:missing.wasm\"; }}\n", managed.display(), root.join("selected.scm").display())).unwrap();
+    std::fs::write(root.join("config.kdl"), format!("user_plugin_dir \"{}\"\nplugins {{ fallback location=\"file:fallback.scm\"; selected location=\"file:{}\"; builtin location=\"yinz:agent-opencode\"; wasm location=\"file:missing.wasm\"; }}\n", managed.display(), root.join("selected.scm").display())).unwrap();
     for name in ["foo", "foo.scm", "folder/foo", "fallback"] {
         let report = success(
             command(root)
@@ -3329,7 +3329,7 @@ fn plugin_status_session_discovery() {
     };
     let declared = output_text(status("status-bar"));
     for text in [
-        "yinz:status-bar declared runner: steel (runtime status unknown:",
+        "yinz:status-bar declared runner: sdk (runtime status unknown:",
         socket_file.to_str().unwrap(),
         "check YINZ_SOCKET_DIR",
     ] {
@@ -3394,7 +3394,7 @@ fn plugin_status_session_discovery() {
     let reason = "multiple sessions available; pass --session NAME";
     assert_eq!(
         output_text(builtin).trim(),
-        format!("yinz:status-bar declared runner: steel (runtime status unknown: {reason})")
+        format!("yinz:status-bar declared runner: sdk (runtime status unknown: {reason})")
     );
     failure(id, reason);
 }
@@ -3518,10 +3518,7 @@ fn plugin_status_pins_session_and_transport_failure() {
     let rows = String::from_utf8(output.stdout).unwrap();
     let rows: Vec<_> = rows.lines().collect();
     assert_eq!(rows.len(), 3, "{rows:?}");
-    assert_eq!(
-        rows[0],
-        "yinz:status-bar declared runner: steel (not loaded)"
-    );
+    assert_eq!(rows[0], "yinz:status-bar declared runner: sdk (not loaded)");
     assert!(
         rows[1].starts_with(
             "yinz:link declared runner: sdk (runtime status unknown: session disconnected"
@@ -3530,7 +3527,7 @@ fn plugin_status_pins_session_and_transport_failure() {
     );
     assert_eq!(
         rows[2],
-        "yinz:status-bar declared runner: steel (runtime status unknown)"
+        "yinz:status-bar declared runner: sdk (runtime status unknown)"
     );
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(
@@ -3717,11 +3714,14 @@ fn builtin_sdk_inspection_offline() {
         &stale,
         &install.join("test-fixture-unknown.scm"),
         &install.join("status-bar.scm"),
+        &install.join("agent-opencode.scm"),
         &install.join("repl.scm"),
     ] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, scheme).unwrap();
     }
+    let status_bar = success(run(&["check", "status-bar", "--json"]));
+    assert_eq!(status_bar["builtin"]["location"], "yinz:status-bar");
     let list = success(run(&["list"]));
     assert_eq!(list["directory"], json!(managed));
     assert_eq!(list["files"], json!([nested, source]));
@@ -3729,7 +3729,7 @@ fn builtin_sdk_inspection_offline() {
     for (tag, runner_kind) in [
         ("test-fixture", "sdk"),
         ("test-fixture-unknown", "sdk"),
-        ("status-bar", "steel"),
+        ("status-bar", "sdk"),
     ] {
         assert!(list["builtins"].as_array().unwrap().contains(&json!({
             "location": format!("yinz:{tag}"),
@@ -3768,7 +3768,7 @@ fn builtin_sdk_inspection_offline() {
         ),
         (&["check", "plugin_42"], "session instance ID"),
         (
-            &["check", "status-bar"],
+            &["check", "agent-opencode"],
             "check the installed source with --file",
         ),
         (&["check", "yinz:repl"], "unknown builtin plugin"),
@@ -3784,7 +3784,7 @@ fn builtin_sdk_inspection_offline() {
             "{report}"
         );
     }
-    let installed = install.join("status-bar.scm");
+    let installed = install.join("agent-opencode.scm");
     success(run(&[
         "check",
         "--file",
@@ -3971,9 +3971,10 @@ fn builtin_sdk_inspection_lifecycle() {
     let cold = log(TAG, None);
     assert_eq!(cold["runtime"], "not loaded");
     assert_eq!(cold["plugins"], json!([]));
-    let steel = status("status-bar");
+    // The server always starts agent-opencode, even with default plugins disabled.
+    let steel = status("agent-service");
     assert!(
-        steel.contains("yinz:status-bar declared runner: steel (not loaded)"),
+        steel.contains("yinz:agent-service declared runner: steel (not loaded)"),
         "{steel}"
     );
 

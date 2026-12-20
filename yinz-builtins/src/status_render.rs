@@ -24,14 +24,14 @@ use crate::{
     common_ui::{fill_line, group_keys},
 };
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AgentCounts {
     pub busy: usize,
     pub waiting: usize,
     pub idle: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WeeklyUsage {
     Unknown,
     Percent(u8),

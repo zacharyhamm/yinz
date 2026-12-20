@@ -101,7 +101,9 @@ dependencies = [
  "project-data",
  "serde",
  "serde_json",
+ "yinz-builtins",
  "yinz-plugin-protocol",
+ "yinz-plugin-sdk",
  "yinz-tile",
  "yinz-types",
 ]
@@ -7267,6 +7269,7 @@ dependencies = [
 name = "yinz-builtins"
 version = "0.1.2-alpha.44"
 dependencies = [
+ "chrono",
  "hegeltest",
  "project-data",
  "serde",

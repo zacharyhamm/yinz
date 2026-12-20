@@ -596,7 +596,7 @@ fn builtin_imports_come_from_the_retained_generation() {
     use std::fs;
     use yinz_runtime::builtin_generation::{builtin_path, pin_session_generation};
 
-    const TAG: &str = "status-bar";
+    const TAG: &str = "compact-bar";
     let data = tempfile::tempdir().unwrap();
     let data = data.path().canonicalize().unwrap();
     let plugins = data.join("plugins");

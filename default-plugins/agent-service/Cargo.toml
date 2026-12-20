@@ -17,5 +17,7 @@ yinz-tile = { path = "../../yinz-tile" }
 yinz-types = { workspace = true }
 
 [dev-dependencies]
+yinz-builtins = { path = "../../yinz-builtins" }
+yinz-plugin-sdk = { path = "../../yinz-plugin-sdk", features = ["test-support"] }
 log = { workspace = true }
 project-data = { path = "../project-data", features = ["test-support"] }

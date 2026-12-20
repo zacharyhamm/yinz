@@ -108,6 +108,11 @@ fn installed_builtin_configuration_palette_stale() {
 }
 
 #[test]
+fn installed_builtin_status_bar_stale() {
+    run_builtin_with_stale_source("status-bar");
+}
+
+#[test]
 fn installed_builtin_tab_bar_stale() {
     run_builtin_with_stale_source("tab-bar");
 }
@@ -427,13 +432,15 @@ fn installed_async_plugin_api_returns_results_and_cancels_while_input_continues(
 (define (load configuration)
   (yinz-then (yinz-wait-for-permissions '("AuthorPlugins")) (lambda (_)
     (yinz-command (hash "Subscribe" '("Key")))
-    (yinz-then (yinz-test-plugin "status-bar" (hash "kind" "unit" "filter" "session")) (lambda (report)
+    (yinz-then (yinz-test-plugin "agent-opencode" (hash "kind" "unit" "filter" "OpenCode")) (lambda (report)
       (yinz-log (string-append "API_REPORT " (yinz-json-string report)))
+      (yinz-then (yinz-test-plugin "agent-opencode" (hash "kind" "unit" "filter" "NoSuchOpenCodeCase")) (lambda (miss)
+      (yinz-log (string-append "API_MISS " (yinz-json-string miss)))
       (set! pending (yinz-test-plugin "hanging.test.scm" (hash "kind" "unit")))
       (set! status "test running; press c to cancel") (yinz-request-render)
       (yinz-then (yinz-catch (yinz-then pending (lambda (_) (set! status "unexpected completion")))
           (lambda (failure) (set! status (string-append "cancelled: " failure))))
-        (lambda (_) (yinz-request-render))))))))
+        (lambda (_) (yinz-request-render))))))))))
 (define (update event)
   (if (and (hash? event) (hash-contains? event "Key"))
       (begin (when pending (yinz-cancel! pending)) #t) #f))
@@ -453,7 +460,14 @@ fn installed_async_plugin_api_returns_results_and_cancels_while_input_continues(
   (assert-equal (length (hash-ref report "tests")) 1)
   (define result (car (hash-ref report "tests")))
   (assert-equal (hash-ref result "kind") "unit") (assert-equal (hash-ref result "status") "passed")
-  (assert (string-contains? (hash-ref result "name") "session"))
+  (assert-equal (hash-ref result "name") "OpenCode registers its Scheme provider and hook adapter")
+  (define miss (yinz-json-parse (trim (car (split-many (car (reverse (split-many (test-session "logs") "API_MISS "))) "\n")))))
+  (assert-equal (length (hash-ref miss "tests")) 1)
+  (define failed (car (hash-ref miss "tests")))
+  (assert-equal (hash-ref failed "name") "discovery")
+  (assert-equal (hash-ref failed "kind") "unit")
+  (assert-equal (hash-ref failed "status") "failed")
+  (assert-equal (hash-ref failed "error") "no matching tests")
   (test-session "key" "c") (test-wait-for-text "cancelled:")))
 "#,
     )
@@ -562,7 +576,7 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
         let config = root.path().join("config.kdl");
         std::fs::write(
             &config,
-            format!("plugins {{ status-bar location=\"{url}\"; }}\n"),
+            format!("plugins {{ agent-opencode location=\"{url}\"; }}\n"),
         )
         .unwrap();
         command.arg("--config").arg(config);
@@ -570,7 +584,14 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
     let result = command
         .arg("--data-dir")
         .arg(root.path().join("data/yinz"))
-        .args(["plugins", "test", "status-bar", "--kind", "unit", "--json"])
+        .args([
+            "plugins",
+            "test",
+            "agent-opencode",
+            "--kind",
+            "unit",
+            "--json",
+        ])
         .current_dir(root.path())
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -592,24 +613,7 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
     let names: Vec<_> = report.tests.iter().map(|test| test.name.as_str()).collect();
     assert_eq!(
         names,
-        [
-            "status bar keeps drawing when tip cache fails: FsMetadata",
-            "status bar keeps drawing when tip cache fails: FsRead",
-            "status bar keeps drawing when tip cache fails: FsWrite",
-            "status bar keeps drawing when tip cache fails: malformed",
-            "status bar keeps drawing when tip cache fails: invalid counts",
-            "status bar tip cache threshold and version: test/20",
-            "status bar tip cache threshold and version: old/300",
-            "status bar deduplicates timers through repeated Alt and pointer reveals",
-            "status bar rearms when a backward clock step makes its timer early",
-            "status bar keeps scheduling after a forward clock step",
-            "status bar schedules before an outstanding timer after a forward clock step",
-            "status bar refreshes the UTC offset at the next whole hour",
-            "status bar names the Agents picker binding",
-            "status bar names the Tab-mode arrows for bindings that also leave the mode",
-            "status bar clipboard messages clear on input and live Alt release restores the clock",
-            "status bar draws while session discovery is unavailable",
-        ]
+        ["OpenCode registers its Scheme provider and hook adapter"]
     );
 }
 

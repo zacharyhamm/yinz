@@ -346,3 +346,81 @@ fn detach_and_attach_session() {
 
 #[path = "unit/clients/client_timezone.rs"]
 mod client_timezone;
+
+#[test]
+fn status_bar_classic_owner_keeps_pane_binding_after_peer_leaves() {
+    use yinz_cli::args::CliAction;
+    let size = Size {
+        cols: 220,
+        rows: 40,
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let config = r#"
+        load_plugins clear-defaults=true {}
+        mirror_session false
+        keybinds {
+            locked { bind "F4" { SwitchToMode "Normal"; }; }
+            shared { bind "F5" { LaunchOrFocusPlugin "configuration" { floating true; move_to_focused_tab true; }; }; }
+        }
+    "#;
+    let layout = r#"layout {
+        pane
+        pane size=1 borderless=true {
+            plugin location="yinz:status-bar" { classic true; shared true; }
+        }
+    }"#;
+    let mut owner = TestRunner::new(size)
+        .with_config_dir(folder.path().to_owned())
+        .with_config(config)
+        .with_layout(LayoutInfo::Stringified(layout.into()))
+        .start_with_plugin_server("printf '$ '; exec cat");
+    let owner_keys =
+        |g: &GridSnapshot| g.contains("Ctrl +") && g.contains("<p> PANE") && !g.contains("Super +");
+    owner.wait_until("owner Ctrl p", owner_keys);
+    let peer = owner.attach_client(size);
+    peer.wait_until("peer Ctrl p", owner_keys);
+    peer.send_stdin(b"\x1b[15~");
+    peer.wait_until("leader editor", |g| g.contains("Rebind leader keys"));
+    // Replace Ctrl with Super on this attachment only.
+    for key in [
+        b"\x1b[B".as_slice(),
+        b" ",
+        b"\x1b[B",
+        b"\x1b[B",
+        b" ",
+        b"\x1b[B",
+        b"\x1b[B",
+    ] {
+        peer.send_stdin(key);
+    }
+    peer.wait_until("peer selected Super", |g| g.contains("Primary: Super"));
+    peer.send_stdin(&keys::ENTER);
+    peer.wait_until("peer applied", |g| {
+        g.contains("Configuration applied to current session.")
+    });
+    peer.send_stdin(b"x");
+    peer.wait_until("peer dismissed", |g| {
+        !g.contains("Configuration applied to current session.")
+    });
+    peer.send_stdin(&keys::ESC);
+    peer.wait_until("peer Super p", |g| {
+        !g.contains("Rebind leader keys") && g.contains("Super +") && g.contains("<p> PANE")
+    });
+    owner.wait_until("owner still Ctrl p", owner_keys);
+    peer.quit();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let (code, list) = owner.run_cli_action_reporting(CliAction::ListClients);
+        assert_eq!(code, 0, "{list}");
+        if list.contains("CLIENT_ID") && list.lines().filter(|l| !l.trim().is_empty()).count() == 2
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{list}");
+    }
+    owner.send_stdin(&keys::ctrl('p'));
+    owner.wait_until("owner in Pane", |g| g.contains("Fullscreen"));
+    owner.send_stdin(&keys::ENTER);
+    owner.wait_until("owner Ctrl p restored", owner_keys);
+    owner.quit();
+}

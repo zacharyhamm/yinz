@@ -12,7 +12,7 @@ fn registry_lookup_is_exact() {
         assert_eq!(lookup(builtin.tag), Some(builtin));
         let expected = match builtin.tag {
             "agent-exit" | "configuration" | "multiple-select" | "quit-confirmation"
-            | "shared-test" | "strider" | "tab-bar" => {
+            | "shared-test" | "strider" | "tab-bar" | "status-bar" => {
                 assert_eq!(builtin.pane, PanePolicy::Always);
                 Destination::Sdk
             },

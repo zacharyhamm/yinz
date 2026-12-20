@@ -854,6 +854,7 @@ fn resolved_yinz_builtins_graph_is_engine_free() {
             true,
             json!([]),
         ),
+        ("chrono", None, Value::Null, false, json!(["std", "clock"])),
         ("hegeltest", None, json!("dev"), true, json!([])),
         ("tempfile", None, json!("dev"), false, json!([])),
         (

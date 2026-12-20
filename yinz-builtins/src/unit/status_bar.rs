@@ -1,83 +1,271 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
+use super::*;
+use serde_json::json;
+use std::{cell::Cell, rc::Rc};
+use yinz_plugin_sdk::{
+    testing::{parent, Harness},
+    types::{
+        self as yinz_types,
+        data::{InputMode, PluginInfo, SessionListSnapshot},
+        input::actions::Action,
+        text::sanitize,
+    },
+    v1,
 };
 
-use serde_json::{json, Value};
-use yinz_steel::Runtime;
-use yinz_types::data::{Event, ModeInfo, TabInfo};
-
-use crate::tests::{plugin_with_prelude, rendered_text, Host};
-
+const A: Actor = Actor {
+    id: 1,
+    generation: None,
+};
 struct Status {
-    runtime: Runtime,
-    host: Arc<Mutex<Host>>,
+    bar: Harness<StatusBar>,
+    now: Rc<Cell<(i64, u64)>>,
+}
+fn session(id: u32) -> SessionInfo {
+    SessionInfo {
+        is_current_session: true,
+        plugins: [(
+            PluginId::new(id),
+            PluginInfo {
+                location: "yinz:agent-service".into(),
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    }
 }
 impl Status {
     fn new(classic: bool) -> Self {
-        let (runtime, host) = plugin_with_prelude(
-            "status-bar",
-            json!({"classic":classic.to_string()}),
-            BTreeMap::from([
-                ("GetLocalUtcOffset".to_owned(), json!(0)),
-                ("GetYinzVersion".to_owned(), json!("test")),
-                (
-                    "GetSessionList".to_owned(),
-                    json!({"live_sessions":[{"is_current_session":true,"plugins":{"42":{"location":"yinz:agent-service"}}}]}),
-                ),
-            ]),
-            "(define test-clock (vector 0)) (define (yinz-now-ms) (vector-ref test-clock 0))
-             (define (yinz-wall-clock-ms) (vector-ref test-clock 0))",
+        Self::start(classic, true)
+    }
+
+    fn start(classic: bool, discover: bool) -> Self {
+        use EventType::*;
+        let now = Rc::new(Cell::new((0, 0)));
+        let clock = now.clone();
+        let mut bar = Harness::start(StatusBar::with_clock(move || clock.get()), parent()).unwrap();
+        bar.expect_refused(
+            PluginCommand::FsMetadata {
+                path: "/tmp/status-bar-tips.cache".into(),
+                follow_symlinks: false,
+            },
+            "unavailable",
+        )
+        .unwrap();
+        let mut s = Self { bar, now };
+        s.command(PluginCommand::SetSelectable(false));
+        s.zone(0, Some(0));
+        s.timer(60.);
+        s.command(PluginCommand::Subscribe(
+            [
+                Timer,
+                ModifiersHeld,
+                ModeUpdate,
+                TabUpdate,
+                PaneUpdate,
+                SessionUpdate,
+                CopyToClipboard,
+                InputReceived,
+                SystemClipboardFailure,
+                InitialKeybinds,
+                Mouse,
+            ]
+            .into(),
+        ));
+        if discover {
+            s.bar
+                .expect(
+                    PluginCommand::GetSessionList,
+                    TypedReply::SessionList(SessionListSnapshot {
+                        live_sessions: vec![session(42)],
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            s.subscribe(42);
+        } else {
+            s.bar
+                .expect_refused(PluginCommand::GetSessionList, "unavailable")
+                .unwrap();
+        }
+        assert!(
+            s.bar
+                .load(A, [("classic".into(), classic.to_string())].into(), false)
+                .unwrap()
+                .loaded
         );
-        Self { runtime, host }
+        s.bar.verify().unwrap();
+        s
     }
-    fn counts(&mut self, busy: u64, waiting: u64, idle: u64) -> bool {
-        let seq = self.runtime.value("service-seq").unwrap().as_u64().unwrap() + 1;
-        self.count_message(42, seq, json!({"total":busy+waiting+idle,"busy":busy,"waiting":waiting,"idle":idle,"held":0,"exited":0,"unknown":0}))
+
+    fn command(&mut self, c: PluginCommand) {
+        self.bar.expect(c, TypedReply::Unit(())).unwrap();
     }
-    fn count_message(&mut self, sender: u32, seq: u64, payload: Value) -> bool {
-        self.runtime.pipe(json!({"source":{"Plugin":sender},"name":"agent_counts","payload":payload.to_string(),"args":{"seq":seq.to_string()},"is_private":true})).unwrap()
+
+    fn subscribe(&mut self, id: u32) {
+        self.command(PluginCommand::MessageToPlugin(
+            MessageToPlugin::new("agent_counts_subscribe")
+                .with_destination_plugin_id(PluginId::new(id)),
+        ))
     }
+
+    fn zone(&mut self, wall: i64, offset: Option<i32>) {
+        let cmd = PluginCommand::GetLocalUtcOffset {
+            epoch_ms: SignedUnixMillis::new(wall),
+            client_id: None,
+            timezone: None,
+        };
+        if offset.is_some() {
+            self.bar
+                .expect(cmd, TypedReply::NullableSigned(offset))
+                .unwrap()
+        } else {
+            self.bar.expect_refused(cmd, "unavailable").unwrap()
+        }
+    }
+
+    fn timer(&mut self, seconds: f64) {
+        self.command(PluginCommand::SetTimeout(FractionalSeconds::new(seconds)))
+    }
+
     fn event(&mut self, value: Value) -> bool {
-        let event: Event = serde_json::from_value(value).unwrap();
-        self.runtime
-            .update(serde_json::to_value(event).unwrap())
+        self.bar
+            .update(A, serde_json::from_value(value).unwrap())
             .unwrap()
+            .render_requested
     }
-    fn render(&mut self, rows: usize, cols: usize) -> String {
-        let output = self.runtime.render(rows, cols).unwrap();
-        let components = rendered_text(&output);
-        let plain = self
-            .runtime
-            .invoke("yinz-text-sanitize", vec![json!(output)])
-            .unwrap();
-        format!("{}{components}", plain.as_str().unwrap())
+
+    fn pipe(&mut self, value: Value) -> bool {
+        self.bar
+            .pipe(A, serde_json::from_value(value).unwrap())
+            .unwrap()
+            .render_requested
     }
-    fn set_time(&mut self, now: usize) {
-        self.runtime
-            .eval(&format!("(vector-set! test-clock 0 {now})"))
-            .unwrap();
+
+    fn count_message(&mut self, sender: u32, seq: u64, payload: Value) -> bool {
+        self.pipe(json!({
+            "source":{"Plugin":sender}, "name":"agent_counts", "payload":payload.to_string(),
+            "args":{"seq":seq.to_string()}, "is_private":true
+        }))
     }
-    fn advance(&mut self, now: usize) -> bool {
-        self.set_time(now);
+
+    fn counts(&mut self, busy: u64, waiting: u64, idle: u64) -> bool {
+        let payload = json!({
+            "total":busy+waiting+idle, "busy":busy, "waiting":waiting, "idle":idle,
+            "held":0,"exited":0,"unknown":0
+        });
+        self.count_message(42, self.bar.plugin().stream.seq + 1, payload)
+    }
+
+    fn visible(&self) -> Value {
+        let c = self.bar.plugin().stream.counts;
+        json!({"busy":c.busy,"waiting":c.waiting,"idle":c.idle})
+    }
+
+    fn set_time(&self, t: u64) {
+        self.now.set((t as i64, t))
+    }
+
+    fn advance(&mut self, t: u64) -> bool {
+        self.set_time(t);
         self.event(json!({"Timer":0}))
     }
+
     fn named(&self, name: &str) -> Vec<Value> {
-        self.host
-            .lock()
-            .unwrap()
-            .commands
+        self.bar
+            .commands()
             .iter()
+            .map(|c| json!(c.decoded))
             .filter(|c| c.get(name).is_some())
-            .cloned()
             .collect()
     }
-    fn tab(&mut self) {
-        self.event(json!({"TabUpdate":[TabInfo {active:true,name:"main".to_owned(),selectable_tiled_panes_count:1,..Default::default()}]}));
+
+    fn frame(&mut self, actor: Actor, rows: usize, cols: usize) -> String {
+        let v1::Value::Frame(frame) = self.bar.render(actor, rows, cols).unwrap().value.unwrap()
+        else {
+            panic!()
+        };
+        frame
     }
+
+    fn render(&mut self, rows: usize, cols: usize) -> String {
+        let output = self.frame(A, rows, cols);
+        sanitize(&output) + &rendered_text(&output)
+    }
+
+    fn tab(&mut self) {
+        self.event(json!({"TabUpdate":[TabInfo{active:true,selectable_tiled_panes_count:1,..Default::default()}]}));
+    }
+
     fn mode(&mut self, mode: Value) {
         self.event(json!({"ModeUpdate":mode}));
     }
+}
+
+#[test]
+fn shared_classic_keeps_owner_keys_after_retirement() {
+    let mut s = Status::new(true);
+    let b = Actor {
+        id: 2,
+        generation: Some("00000000-0000-0000-0000-000000000002".into()),
+    };
+    let keys = |key: &str| {
+        Event::InitialKeybinds(vec![(
+            InputMode::Normal,
+            vec![(
+                key.parse().unwrap(),
+                vec![Action::SwitchToMode {
+                    input_mode: InputMode::Pane,
+                }],
+            )],
+        )])
+    };
+    s.bar.update(A, keys("Ctrl x")).unwrap();
+    s.zone(0, Some(0));
+    s.timer(60.);
+    s.bar.update(b.clone(), keys("Ctrl z")).unwrap();
+    for (actor, own, other) in [(A, "<x>", "<z>"), (b.clone(), "<z>", "<x>")] {
+        s.bar
+            .update(actor.clone(), Event::ModeUpdate(ModeInfo::default()))
+            .unwrap();
+        let row = sanitize(&s.frame(actor, 1, 300));
+        assert!(row.contains(own) && !row.contains(other), "{row}");
+    }
+    s.bar
+        .call(None, v1::Operation::RetireClient(v1::Retire { client: b }))
+        .unwrap();
+    assert_eq!(s.bar.plugin().views.len(), 1);
+    s.bar
+        .update(A, Event::ModeUpdate(ModeInfo::default()))
+        .unwrap();
+    let row = s.render(1, 301);
+    assert!(row.contains("<x>") && !row.contains("<z>"), "{row}");
+    s.zone(0, Some(0));
+    s.timer(60.);
+    let fresh = Actor {
+        id: 2,
+        generation: Some("00000000-0000-0000-0000-000000000003".into()),
+    };
+    assert!(!sanitize(&s.frame(fresh, 1, 300)).contains("<z>"));
+    s.bar.verify().unwrap();
+}
+
+#[test]
+fn clock_steps_and_hourly_retry() {
+    let mut s = Status::new(false);
+    for (wall, mono, offset, delay, time) in [
+        (3600000, 60000, Some(19800), 60., "06:30"),
+        (3599000, 120000, Some(-18000), 1., "19:59"),
+        (7200000, 121000, None, 60., "02:00"),
+        (10800000, 181000, Some(3600), 60., "04:00"),
+    ] {
+        s.zone(wall, offset);
+        s.timer(delay);
+        s.now.set((wall, mono));
+        assert!(s.event(json!({"Timer":0})));
+        assert!(s.render(1, 200).contains(time));
+    }
+    s.bar.verify().unwrap();
 }
 
 #[test]
@@ -101,6 +289,7 @@ fn status_clock_and_tip_draw_in_single_and_classic_rows() {
 fn status_deduplicates_alt_pointer_and_late_timer_events() {
     let mut status = Status::new(false);
     status.render(1, 80);
+    status.timer(3.);
     for _ in 0..20 {
         status.event(json!({"ModifiersHeld":{"modifiers":["Alt"],"is_live":false}}));
         status.event(json!({"Mouse":{"Hover":[0,0]}}));
@@ -112,49 +301,14 @@ fn status_deduplicates_alt_pointer_and_late_timer_events() {
     );
     assert!(status.advance(3000));
     assert_eq!(status.named("SetTimeout").len(), 2);
+    status.timer(60.);
     status.advance(60000);
     assert_eq!(status.named("SetTimeout").len(), 3);
     assert!(status.render(1, 80).contains("00:01"));
+    status.timer(60.);
     status.advance(120000);
     assert_eq!(status.named("SetTimeout").len(), 4);
     assert!(status.render(1, 80).contains("00:02"));
-}
-
-#[test]
-fn status_refreshes_local_offset_hourly_and_falls_back_on_host_failure() {
-    let mut status = Status::new(false);
-    status
-        .host
-        .lock()
-        .unwrap()
-        .replies
-        .insert("GetLocalUtcOffset".to_owned(), json!(19800));
-    status.advance(3600000);
-    let frame = status.render(1, 80);
-    assert!(
-        frame.contains("06:30"),
-        "{frame}; offset {:?}; clock {:?}; calls {:?}",
-        status.runtime.value("utc-offset"),
-        status.runtime.value("state").unwrap()["clock"],
-        status.named("GetLocalUtcOffset")
-    );
-    status.advance(7199999);
-    assert_eq!(status.named("GetLocalUtcOffset").len(), 2);
-    status
-        .host
-        .lock()
-        .unwrap()
-        .replies
-        .insert("GetLocalUtcOffset".to_owned(), json!(-18000));
-    status.advance(7200000);
-    assert!(status.render(1, 80).contains("21:00"));
-    assert_eq!(status.named("GetLocalUtcOffset").len(), 3);
-    status.host.lock().unwrap().failures.insert(
-        "GetLocalUtcOffset".to_owned(),
-        "offset unavailable".to_owned(),
-    );
-    status.advance(10800000);
-    assert!(status.render(1, 80).contains("03:00"));
 }
 
 #[test]
@@ -167,16 +321,23 @@ fn status_clipboard_and_live_alt_release_restore_clock_and_mouse_actions() {
         [{"bare_key":{"Char":"f"},"key_modifiers":["Alt"]},["ToggleFloatingPanes"]]
     ]]]);
     status.mode(mode);
+    status.timer(30.);
     status.event(json!({"ModifiersHeld":{"modifiers":["Alt"],"is_live":true}}));
     assert!(status.render(1, 200).contains("New Pane"));
-    let col = status.runtime.value("new-pane-range").unwrap()[0].clone();
+
+    let frame = &status.bar.plugin().views[&(1, None)].frame;
+    let col = frame.new_pane.as_ref().unwrap().start;
+    let float = frame.floating.as_ref().unwrap().start;
+    for _ in 0..2 {
+        status.command(PluginCommand::NewPane);
+        status.event(json!({"Mouse":{"LeftClick":[0,col]}}));
+        status.command(PluginCommand::ToggleFloatingPanes { tab_id: None });
+        status.event(json!({"Mouse":{"LeftClick":[0,float]}}));
+    }
+    status.event(json!({"Mouse":{"LeftClick":[1,col]}}));
+    status.render(0, 0);
     status.event(json!({"Mouse":{"LeftClick":[0,col]}}));
-    assert!(status
-        .host
-        .lock()
-        .unwrap()
-        .commands
-        .contains(&json!("NewPane")));
+    status.bar.verify().unwrap();
     status.event(json!({"Mouse":{"Hover":[0,65535]}}));
     status.event(json!({"ModifiersHeld":{"modifiers":[],"is_live":true}}));
     assert!(status.render(1, 200).contains("00:00"));
@@ -194,96 +355,6 @@ fn status_clipboard_and_live_alt_release_restore_clock_and_mouse_actions() {
     assert!(status
         .render(1, 200)
         .contains("Error using the system clipboard"));
-}
-
-#[test]
-fn group_navigation_hint_follows_pane_navigation_and_distinct_group_ids() {
-    use yinz_types::{
-        data::InputMode, input::actions::Action, keys::KeyWithModifier, tab_bar::TabGroupInfo,
-    };
-
-    let config = yinz_config::config::Config::from_kdl(
-        include_str!("../../../yinz-config/assets/config/default.kdl"),
-        None,
-    )
-    .unwrap();
-    let mut mode = ModeInfo {
-        keybinds: config.keybinds.to_keybinds_vec(),
-        ..Default::default()
-    };
-    let mut tabs = vec![
-        TabInfo {
-            active: true,
-            selectable_tiled_panes_count: 1,
-            ..Default::default()
-        },
-        TabInfo::default(),
-    ];
-    let mut status = Status::new(false);
-    status.mode(json!(mode));
-    status.event(json!({"ModifiersHeld":{"modifiers":["Alt"],"is_live":true}}));
-    for (ids, visible) in [([0, 0], false), ([0, 2], true), ([2, 2], false)] {
-        for (tab, id) in tabs.iter_mut().zip(ids) {
-            tab.group = Some(TabGroupInfo {
-                id,
-                name: "same".into(),
-            });
-        }
-        status.event(json!({"TabUpdate":tabs}));
-        let frame = status.render(1, 300);
-        assert_eq!(frame.contains("Switch group"), visible, "{frame}");
-        if visible {
-            assert!(frame.contains("Shift h|Shift l"), "{frame}");
-        }
-    }
-    tabs[1].group.as_mut().unwrap().id = 3;
-    status.event(json!({"TabUpdate":tabs}));
-    for input_mode in [InputMode::Locked, InputMode::Select, InputMode::Tab] {
-        mode.mode = input_mode;
-        status.mode(json!(mode));
-        let frame = status.render(1, 300);
-        assert!(
-            !frame.contains("Switch group") && !frame.contains("Groups"),
-            "{frame}"
-        );
-    }
-
-    mode.mode = InputMode::Normal;
-    let normal = &mut mode
-        .keybinds
-        .iter_mut()
-        .find(|(mode, _)| *mode == InputMode::Normal)
-        .unwrap()
-        .1;
-    for (shortcut, action) in [
-        ("Ctrl Shift j", Action::GoToPreviousTabGroup),
-        ("Ctrl Shift k", Action::GoToNextTabGroup),
-    ] {
-        normal.retain(|(_, actions)| !actions.contains(&action));
-        normal.push((shortcut.parse::<KeyWithModifier>().unwrap(), vec![action]));
-    }
-    status.mode(json!(mode));
-    let frame = status.render(1, 300);
-    assert!(
-        frame.contains("Switch group") && frame.contains("Ctrl-Shift <j|k>"),
-        "{frame}"
-    );
-    let normal = &mut mode
-        .keybinds
-        .iter_mut()
-        .find(|(mode, _)| *mode == InputMode::Normal)
-        .unwrap()
-        .1;
-    normal.retain(|(_, actions)| {
-        !actions.iter().any(|action| {
-            matches!(
-                action,
-                Action::MoveFocusOrTab { .. } | Action::MoveFocus { .. }
-            )
-        })
-    });
-    status.mode(json!(mode));
-    assert!(!status.render(1, 300).contains("Switch group"));
 }
 
 #[test]
@@ -394,10 +465,7 @@ fn status_counts_agents_without_animation_timers() {
     status.render(1, 200);
     assert!(status.counts(2, 1, 1));
     assert!(!status.counts(2, 1, 1));
-    assert_eq!(
-        status.runtime.value("state").unwrap()["counts"],
-        json!({"busy":2,"waiting":1,"idle":1})
-    );
+    assert_eq!(status.visible(), json!({"busy":2,"waiting":1,"idle":1}));
     assert_eq!(status.named("SetTimeout"), vec![json!({"SetTimeout":60.0})]);
     let frame = status.render(1, 200);
     assert!(frame.contains("1w"));
@@ -408,7 +476,9 @@ fn status_counts_agents_without_animation_timers() {
         assert_eq!(status.render(1, 200), frame);
     }
     assert_eq!(status.named("SetTimeout"), vec![json!({"SetTimeout":60.0})]);
+    status.timer(59.);
     assert!(!status.advance(1000));
+    status.timer(60.);
     assert!(status.advance(60000));
     assert!(status.render(1, 200).contains("00:01"));
     for mode_name in [
@@ -478,18 +548,15 @@ fn status_agent_transitions_are_static_across_fonts_widths_and_layouts() {
                 }
                 for cols in [0, 1, 20, 80, 200] {
                     status.set_time(0);
-                    let frame = status.runtime.render(rows, cols).unwrap();
+                    let frame = status.frame(A, rows, cols);
                     for now in [125, 499, 500, 999] {
                         status.set_time(now);
-                        assert_eq!(status.runtime.render(rows, cols).unwrap(), frame);
+                        assert_eq!(status.frame(A, rows, cols), frame);
                     }
                 }
                 assert_eq!(status.named("SetTimeout"), vec![json!({"SetTimeout":60.0})]);
             }
-            assert_eq!(
-                status.runtime.value("state").unwrap()["counts"],
-                json!({"busy":0,"waiting":0,"idle":0})
-            );
+            assert_eq!(status.visible(), json!({"busy":0,"waiting":0,"idle":0}));
         }
     }
 }
@@ -508,10 +575,10 @@ fn status_counts_reject_invalid_messages_and_clear_on_service_changes() {
         json!({"seq":"-1"}),
         json!({"seq":"1.5"}),
     ] {
-        assert!(!status.runtime.pipe(json!({"source":{"Plugin":42},"name":"agent_counts","payload":valid.to_string(),"args":args,"is_private":true})).unwrap());
+        assert!(!status.pipe(json!({"source":{"Plugin":42},"name":"agent_counts","payload":valid.to_string(),"args":args,"is_private":true})));
     }
-    assert!(!status.runtime.pipe(json!({"source":{"Plugin":42},"name":"agent_counts","payload":"{","args":{"seq":"2"},"is_private":true})).unwrap());
-    assert!(!status.runtime.pipe(json!({"source":{"Plugin":99},"name":"agent_hello","payload":null,"args":{},"is_private":false})).unwrap());
+    assert!(!status.pipe(json!({"source":{"Plugin":42},"name":"agent_counts","payload":"{","args":{"seq":"2"},"is_private":true})));
+    assert!(!status.pipe(json!({"source":{"Plugin":99},"name":"agent_hello","payload":null,"args":{},"is_private":false})));
     for invalid in [json!({}), json!([]), json!(null), json!("bad")] {
         assert!(!status.count_message(42, 2, invalid));
     }
@@ -524,28 +591,31 @@ fn status_counts_reject_invalid_messages_and_clear_on_service_changes() {
             assert!(!status.count_message(42, 2, invalid));
         }
     }
-    assert_eq!(
-        status.runtime.value("state").unwrap()["counts"],
-        json!({"busy":2,"waiting":1,"idle":3})
-    );
+    assert_eq!(status.visible(), json!({"busy":2,"waiting":1,"idle":3}));
     assert!(status.count_message(42, 2, valid));
     assert!(!status.event(json!({"PaneUpdate":{"panes":{}}})));
-    assert!(status.runtime.pipe(json!({"source":{"Plugin":42},"name":"agent_hello","payload":null,"args":{},"is_private":false})).unwrap());
+    status.subscribe(42);
+    assert!(status.pipe(json!({"source":{"Plugin":42},"name":"agent_hello","payload":null,"args":{},"is_private":false})));
     assert_eq!(status.named("MessageToPlugin").len(), 2);
-    assert_eq!(
-        status.runtime.value("state").unwrap()["counts"],
-        json!({"busy":0,"waiting":0,"idle":0})
-    );
+    assert_eq!(status.visible(), json!({"busy":0,"waiting":0,"idle":0}));
     assert!(status.counts(1, 0, 0));
-    assert_eq!(
+
+    assert!(
         status
-            .runtime
-            .invoke("discover-service!", vec![json!([])])
-            .unwrap(),
-        true
+            .bar
+            .update(A, Event::SessionUpdate(vec![], vec![]))
+            .unwrap()
+            .render_requested
     );
     assert!(!status.counts(2, 0, 0));
-    assert_eq!(status.runtime.invoke("discover-service!", vec![json!([{"is_current_session":true,"plugins":{"43":{"location":"yinz:agent-service"}}}])]).unwrap(), false);
+    status.subscribe(43);
+    assert!(
+        !status
+            .bar
+            .update(A, Event::SessionUpdate(vec![session(43)], vec![]))
+            .unwrap()
+            .render_requested
+    );
     assert_eq!(status.named("MessageToPlugin").len(), 3);
     assert!(status.count_message(
         43,
@@ -589,11 +659,30 @@ fn weekly_usage_renders_between_counts_and_clock_and_clears() {
     status.event(panes(1));
     let payload = json!({"total":1,"busy":1,"waiting":0,"idle":0,"held":0,"exited":0,"unknown":0,"weekly_remaining_by_pane":{"1":72,"2":41}});
     assert!(status.count_message(42, 1, payload.clone()));
-    let mut other_client = Status::new(false);
-    other_client.tab();
-    other_client.event(panes(2));
-    assert!(other_client.count_message(42, 1, payload.clone()));
-    assert!(other_client.render(1, 200).contains("◔ 41%"));
+    let peer = Actor {
+        id: 2,
+        generation: None,
+    };
+    status.zone(0, Some(0));
+    status.timer(60.);
+    status
+        .bar
+        .update(
+            peer.clone(),
+            Event::TabUpdate(vec![TabInfo {
+                active: true,
+                ..Default::default()
+            }]),
+        )
+        .unwrap();
+    status
+        .bar
+        .update(peer.clone(), serde_json::from_value(panes(2)).unwrap())
+        .unwrap();
+    assert!(sanitize(&status.frame(peer, 1, 200)).contains("◔ 41%"));
+    let mut inactive = payload.clone();
+    inactive["weekly_remaining_by_pane"]["3"] = json!(0);
+    assert!(!status.count_message(42, 2, inactive));
     let frame = status.render(1, 200);
     let usage = frame.find("◔ 72%").unwrap();
     assert!(frame.find("●1").or_else(|| frame.find("1b")).unwrap() < usage);
@@ -605,17 +694,17 @@ fn weekly_usage_renders_between_counts_and_clock_and_clears() {
     assert!(status.event(panes(2)));
     assert!(status.render(1, 200).contains("◔ 41%"));
     assert!(status.event(panes(3)));
-    assert!(!status.render(1, 200).contains("◔"));
+    assert!(status.render(1, 200).contains("◔ 0%"));
     assert!(status.event(panes(1)));
     assert!(status.render(1, 200).contains("◔ 72%"));
     status.event(json!({"TabUpdate":[TabInfo {active:false,..Default::default()}]}));
     assert!(!status.render(1, 200).contains("◔"));
     status.tab();
     assert!(status.render(1, 200).contains("◔ 72%"));
-    assert!(!status.count_message(99, 2, payload));
+    assert!(!status.count_message(99, 3, payload));
     assert!(status.count_message(
         42,
-        2,
+        3,
         json!({"total":1,"busy":1,"waiting":0,"idle":0,"held":0,"exited":0,"unknown":0})
     ));
     assert!(!status.render(1, 200).contains("◔"));
@@ -653,6 +742,109 @@ fn weekly_usage_shows_unknown_and_stale_then_recovers_without_changing_percentag
     assert!(frame.contains("◔ 72%"));
     assert!(!frame.contains("stale"));
     // A service replacement must remove both the old value and its freshness marker.
-    status.runtime.invoke("clear-counts!", vec![]).unwrap();
+    status
+        .bar
+        .update(A, Event::SessionUpdate(vec![], vec![]))
+        .unwrap();
     assert!(!status.render(1, 200).contains("◔"));
+}
+fn rendered_text(output: &str) -> String {
+    output
+        .split("\u{1b}Py")
+        .skip(1)
+        .flat_map(|component| {
+            component
+                .split("\u{1b}\\")
+                .next()
+                .unwrap()
+                .split(';')
+                .skip(1)
+                .filter(|field| !field.contains('/'))
+                .map(|body| {
+                    let text = body
+                        .rsplit('$')
+                        .next()
+                        .unwrap()
+                        .trim_start_matches(['x', 'z', 'd', '|']);
+                    String::from_utf8(
+                        text.split(',')
+                            .filter(|byte| !byte.is_empty())
+                            .map(|byte| byte.parse::<u8>().unwrap())
+                            .collect(),
+                    )
+                    .unwrap()
+                })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn discovery_failure_and_unload_leave_no_live_timers() {
+    let mut s = Status::start(false, false);
+    assert!(s.render(1, 200).contains("00:00"));
+    assert!(!s.counts(1, 0, 0));
+    s.subscribe(42);
+    s.bar
+        .update(A, Event::SessionUpdate(vec![session(42)], vec![]))
+        .unwrap();
+    assert!(s.counts(1, 0, 0));
+    s.bar
+        .call(Some(A), v1::Operation::Unload)
+        .unwrap()
+        .value
+        .unwrap();
+    assert!(s.bar.plugin().views.is_empty());
+    assert!(s.bar.plugin().stream.service.is_none());
+    let before = s.bar.commands().len();
+    let late = s
+        .bar
+        .update(A, Event::Timer(FractionalSeconds::new(60.)))
+        .unwrap();
+    assert_eq!(late.value, Ok(v1::Value::Unit));
+    assert!(!late.render_requested);
+    assert!(s.bar.plugin().views.is_empty());
+    assert_eq!(s.bar.commands().len(), before);
+    s.bar.verify_script().unwrap();
+}
+
+#[test]
+fn forward_step_arms_an_earlier_minute_before_an_outstanding_timer() {
+    let mut s = Status::new(false);
+    s.timer(3.);
+    assert!(s.event(json!({"ModifiersHeld":{"modifiers":["Alt"],"is_live":false}})));
+    for (mono, delay, time) in [
+        (3000, Some(27.), "00:02"),
+        (30000, None, "00:03"),
+        (60000, Some(30.), "00:03"),
+        (90000, Some(60.), "00:04"),
+    ] {
+        s.now.set((150000 + mono as i64, mono));
+        if let Some(delay) = delay {
+            s.timer(delay)
+        }
+        s.event(json!({"Timer":0}));
+        assert!(s.render(1, 200).contains(time));
+    }
+    s.bar.verify().unwrap();
+}
+
+#[test]
+fn hover_extends_live_alt_without_duplicate_redraws() {
+    let mut s = Status::new(false);
+    let normal = s.render(1, 200);
+    let alt = json!({"ModifiersHeld":{"modifiers":["Alt"],"is_live":true}});
+    let hover = json!({"Mouse":{"Hover":[0,0]}});
+    s.timer(30.);
+    assert!(s.event(alt.clone()));
+    assert!(!s.event(alt));
+    s.set_time(1000);
+    assert!(!s.event(hover.clone()));
+    s.set_time(2000);
+    assert!(!s.event(hover));
+    s.timer(2.);
+    assert!(!s.advance(30000));
+    assert!(s.advance(32000));
+    assert_eq!(s.render(1, 200), normal);
+    s.bar.verify().unwrap();
 }

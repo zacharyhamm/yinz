@@ -13,6 +13,7 @@ builtin-sdk-fixture = []
 web-render = ["dep:yinz-tile-markdown"]
 
 [dependencies]
+chrono = { workspace = true }
 project-data = { path = "../default-plugins/project-data" }
 serde = { workspace = true }
 serde_json = { workspace = true }

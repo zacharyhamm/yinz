@@ -169,15 +169,13 @@ fn default_background_plugins_add_no_pane_beside_the_layout_bars() {
 
 /// This server refuses SDK builtins, as one without a verified image to run them from does. The
 /// user sees the failure in the plugin's status, not as a pane or a toast in every default
-/// session. The tab bar is an SDK builtin too, but the layout gives it a pane.
+/// session. The layout reserves panes for both SDK bars even when they cannot start.
 #[test]
 fn default_sdk_builtin_that_cannot_start_adds_no_pane_or_toast() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE).refuse_sdk_builtins().start();
     let terminal = yinz.expect_pty_spawn();
     terminal.output(PROMPT);
-    yinz.wait_until("status bar and prompt", |grid| {
-        grid.status_bar_appears() && grid.contains("$ ")
-    });
+    yinz.wait_until("terminal prompt", |grid| grid.contains("$ "));
     let plugins = wait_for_plugins(&yinz, "plugin-palette to fail", |plugins| {
         plugins.iter().any(|status| {
             status.location == "yinz:plugin-palette" && status.state == PluginState::Failed

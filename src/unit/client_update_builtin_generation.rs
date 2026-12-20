@@ -18,11 +18,16 @@ fn install_scheme(data: &Path, release: &str) {
         format!(r#"(provide generation-value) (define generation-value "import-{release}")"#),
     )
     .unwrap();
-    for tag in ["status-bar", "compact-bar"] {
+    for tag in ["agent-opencode", "compact-bar"] {
+        let declaration = if tag == "compact-bar" {
+            "(yinz-declare-pane)"
+        } else {
+            ""
+        };
         fs::write(
             tree.join(format!("{tag}.scm")),
             format!(
-                r#"(yinz-declare-pane)
+                r#"{declaration}
 (require "./generation-value.scm")
 (define (load config) (yinz-log (string-append "entry-{release}/{tag}/" generation-value)))
 (define (render rows columns) "")"#,
@@ -481,18 +486,18 @@ fn exchange(rollback: bool) {
     if rollback {
         open().publish_prefix_for_test(1).unwrap();
         assert_refused(&peer_fixture(&a));
-        load_scheme(&a, "generation-a", "status-bar", "A");
+        load_scheme(&a, "generation-a", "agent-opencode", "A");
         sdk(&a, "generation-a", false, "split");
         open().publish_prefix_for_test(2).unwrap();
     } else {
         open().publish().unwrap();
-        load_scheme(&a, "generation-a", "status-bar", "A");
+        load_scheme(&a, "generation-a", "agent-opencode", "A");
     }
 
     let b_inventory = start(&b, "generation-b", &operation);
     assert_ne!(a_inventory.server_pid, b_inventory.server_pid);
     let attached_b = attach(&b, "generation-b");
-    load_scheme(&b, "generation-b", "status-bar", "B");
+    load_scheme(&b, "generation-b", "agent-opencode", "B");
     let b_web = assert_web(&b, "generation-b", "B", None);
     #[cfg(target_os = "linux")]
     let published_b = fs::metadata(&b.binary).unwrap();
@@ -552,7 +557,7 @@ fn exchange(rollback: bool) {
         let restored = peer_fixture(&a);
         let inventory = start(&restored, "restored-a", &operation);
         let attached_restored = attach(&restored, "restored-a");
-        load_scheme(&restored, "restored-a", "status-bar", "A");
+        load_scheme(&restored, "restored-a", "agent-opencode", "A");
         drop(attached_restored);
         stop(&restored, "restored-a", &inventory);
     }

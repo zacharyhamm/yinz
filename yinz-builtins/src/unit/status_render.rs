@@ -88,7 +88,7 @@ fn snapshot_is_bounded_and_recomputes_hit_regions() {
 
     assert_eq!(
         crate::lookup("status-bar").unwrap().destination,
-        crate::Destination::Steel
+        crate::Destination::Sdk
     );
 }
 

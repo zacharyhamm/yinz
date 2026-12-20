@@ -1335,3 +1335,99 @@ fn cli_and_keybind_subscriptions_force_token_free_snapshots() {
         assert!(publish(&mut state).is_empty());
     }
 }
+
+#[test]
+fn status_bar_subscribes_and_renders_rust_publication() {
+    use agent_proto::service_api;
+    use yinz_plugin_sdk::{
+        testing::{parent, Harness},
+        v1, Actor, Event,
+    };
+    use yinz_types::{
+        data::{PipeMessage, PipeSource, PluginInfo},
+        units::{FractionalSeconds, SignedUnixMillis},
+    };
+    const CLIENT: Actor = Actor {
+        id: 1,
+        generation: None,
+    };
+    let mut bar = Harness::start(
+        yinz_builtins::status_bar::StatusBar::with_clock(|| (0, 0)),
+        parent(),
+    )
+    .unwrap();
+    let mut state = state();
+    let mut p = pane(TERM, "shell", Some("codex"));
+    p.focus.is_focused = true;
+    settle(&mut state, vec![p.clone()]);
+    let mut live = session("work", report([(0, vec![p])]), vec![tab(0, FIRST, true)]);
+    let service = PluginId::new(42);
+    live.plugins.insert(
+        service,
+        PluginInfo {
+            location: service_api::SERVICE_LOCATION.into(),
+            ..Default::default()
+        },
+    );
+    bar.expect(
+        PluginCommand::MessageToPlugin(service_api::subscribe_counts(Some(service)).unwrap()),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    bar.update(CLIENT, Event::SessionUpdate(vec![live.clone()], vec![]))
+        .unwrap();
+    let Some(PluginCommand::MessageToPlugin(request)) =
+        bar.commands().last().unwrap().decoded.as_ref()
+    else {
+        panic!()
+    };
+    let deliver = |send: &MessageToPlugin, id| {
+        PipeMessage::new(
+            PipeSource::Plugin(id),
+            &send.message_name,
+            &send.message_payload,
+            &Some(send.message_args.clone()),
+            true,
+        )
+    };
+    let request = deliver(request, SUBSCRIBER);
+    let messages = state
+        .publish(
+            Enrichment {
+                weekly_remaining_by_pane: [(TERM.get(), Some(70))].into(),
+                ..Default::default()
+            },
+            false,
+            Some(service_api::decode_subscription(&request).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].destination_plugin_id, Some(SUBSCRIBER));
+    bar.expect(
+        PluginCommand::GetLocalUtcOffset {
+            epoch_ms: SignedUnixMillis::new(0),
+            client_id: None,
+            timezone: None,
+        },
+        TypedReply::NullableSigned(Some(0)),
+    )
+    .unwrap();
+    bar.expect(
+        PluginCommand::SetTimeout(FractionalSeconds::new(60.)),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    bar.update(CLIENT, Event::TabUpdate(live.tabs)).unwrap();
+    bar.update(CLIENT, Event::PaneUpdate(live.panes)).unwrap();
+    assert!(
+        bar.pipe(CLIENT, deliver(&messages[0], service))
+            .unwrap()
+            .render_requested
+    );
+    let v1::Value::Frame(row) = bar.render(CLIENT, 1, 300).unwrap().value.unwrap() else {
+        panic!()
+    };
+    let row = yinz_types::text::sanitize(&row);
+    assert!(row.contains("◔ 70%"), "{row}");
+    bar.verify().unwrap();
+}
