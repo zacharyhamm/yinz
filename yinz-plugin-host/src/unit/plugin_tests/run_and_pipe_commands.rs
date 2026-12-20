@@ -1299,6 +1299,7 @@ pub fn a_keybind_pipe_opened_in_place_asks_the_screen_to_replace_the_focused_pan
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::KeybindPipe {
+        key_origin: None,
         name: "go".to_owned(),
         payload: None,
         plugin: Some(format!("file:{}", *PLUGIN_FIXTURE)),

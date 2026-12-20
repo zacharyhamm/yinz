@@ -470,3 +470,200 @@ fn status_bar_peer_copy_feedback_clears_for_both_clients_on_peer_input() {
         owner.quit();
     }
 }
+
+#[test]
+fn compact_tooltip_shared_bar_uses_the_acting_attachment() {
+    use yinz_cli::args::CliAction;
+    let layout = r#"layout {
+        pane
+        pane size=1 borderless=true {
+            plugin location="yinz:compact-bar" {
+                tooltip "Ctrl y"
+                shared true
+            }
+        }
+    }"#;
+    let size = Size {
+        cols: 240,
+        rows: 40,
+    };
+    let mut session = TestRunner::new(size)
+        .with_config("load_plugins clear-defaults=true {\n}\n")
+        .with_layout(LayoutInfo::Stringified(layout.into()))
+        .start_with_plugin_server("printf 'READY\\r\\n'\ncat\n");
+    let floats = |session: &yinz_integration_tests::TestSession| {
+        let (status, json) = session.run_cli_action_reporting(CliAction::ListPanes {
+            tab: false,
+            command: false,
+            state: true,
+            geometry: true,
+            all: true,
+            json: true,
+        });
+        assert_eq!(status, 0, "{json}");
+        let panes: yinz_types::data::ListPanesResponse = serde_json::from_str(&json).unwrap();
+        let bars: Vec<_> = panes
+            .into_iter()
+            .map(|p| p.pane_info)
+            .filter(|p| p.process.plugin_url.as_deref() == Some("yinz:compact-bar"))
+            .collect();
+        assert_eq!(bars.iter().filter(|p| !p.focus.is_floating).count(), 1);
+        bars.into_iter()
+            .filter(|p| p.focus.is_floating)
+            .map(|p| {
+                assert!(!p.focus.is_selectable);
+                p.id
+            })
+            .collect::<Vec<_>>()
+    };
+    session.wait_until("compact bar loaded", |grid| {
+        grid.contains("READY") && grid.contains("Tooltip")
+    });
+    let peer = session.attach_client(size);
+    peer.wait_until("second attachment has the shared bar", |grid| {
+        grid.contains("Tooltip")
+    });
+    peer.send_stdin(&keys::ctrl('y'));
+    peer.wait_until("second attachment opens help", |grid| grid.contains("Quit"));
+    session.wait_until("shared frame without peer output", |grid| {
+        grid.contains("Normal") && !grid.contains("Quit")
+    });
+    session.save_session();
+    let saved = session
+        .wait_for_serialized_layout("saved compact bar", |layout| layout.contains("compact-bar"));
+    assert!(!saved.contains("is_tooltip"));
+    assert_eq!(saved.matches("compact-bar").count(), 1);
+    let first = floats(&session);
+    assert_eq!(first.len(), 1);
+    session.send_stdin(&keys::ctrl('y'));
+    session.wait_until("first attachment opens its own help", |grid| {
+        grid.contains("Quit")
+    });
+    let both = floats(&session);
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&first[0]));
+    session.send_stdin(&keys::ctrl('y'));
+    peer.wait_until("underlying tooltip is visible again", |grid| {
+        grid.contains("Quit")
+    });
+    session.wait_until("first attachment dismissed help", |grid| {
+        !grid.contains("Quit")
+    });
+    assert_eq!(floats(&session), first);
+    peer.send_stdin(&keys::ctrl('y'));
+    peer.wait_until("second attachment dismissed help", |grid| {
+        !grid.contains("Quit")
+    });
+    assert!(floats(&session).is_empty());
+    peer.send_stdin(&keys::ctrl('y'));
+    peer.wait_until("second attachment reopened help", |grid| {
+        grid.contains("Quit")
+    });
+    let reopened = floats(&session);
+    assert_ne!(reopened, first);
+    assert_eq!(
+        session.run_cli_action(CliAction::ClosePane {
+            pane_ref: None,
+            pane_id: Some(reopened[0].to_string())
+        }),
+        0
+    );
+    peer.wait_until("explicit close removes help", |grid| !grid.contains("Quit"));
+    peer.send_stdin(&keys::ctrl('y'));
+    peer.wait_until("next key opens fresh help", |grid| grid.contains("Quit"));
+    assert_ne!(floats(&session), reopened);
+    peer.quit();
+    session.wait_until("shared frame removed", |grid| !grid.contains("Normal"));
+    assert!(floats(&session).is_empty());
+    let survivor = session.attach_client(size);
+    survivor.wait_until("new client sees bar", |grid| grid.contains("Tooltip"));
+    session.detach_main_client();
+    for open in [true, false, true] {
+        survivor.send_stdin(&keys::ctrl('y'));
+        survivor.wait_until("toggle after shared parent rekey", |grid| {
+            grid.contains("Quit") == open
+        });
+        assert_eq!(floats(&session).len(), usize::from(open));
+    }
+    survivor.quit();
+    session.quit();
+}
+
+#[test]
+fn compact_tooltip_follows_its_owner_across_real_tab_switches() {
+    use yinz_cli::args::CliAction;
+    let layout = r#"layout {
+        default_tab_template {
+            children
+            pane size=1 borderless=true {
+                plugin location="yinz:compact-bar" { tooltip "Ctrl y"; }
+            }
+        }
+        tab name="home" focus=true { pane command="/bin/sh" { args "-c" "echo HOME-PTY && cat"; }; }
+        tab name="away" { pane command="/bin/sh" { args "-c" "echo AWAY-PTY && cat"; }; }
+    }"#;
+    let size = Size {
+        cols: 240,
+        rows: 40,
+    };
+    let mut session = TestRunner::new(size)
+        .with_config("mirror_session false\nload_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified(layout.into()))
+        .start_with_plugin_server("cat\n");
+    let tooltip = |tab: usize, title: &str| {
+        let (status, json) = session.run_cli_action_reporting(CliAction::ListPanes {
+            tab: false,
+            command: false,
+            state: true,
+            geometry: true,
+            all: true,
+            json: true,
+        });
+        assert_eq!(status, 0, "{json}");
+        let panes: yinz_types::data::ListPanesResponse = serde_json::from_str(&json).unwrap();
+        let floats: Vec<_> = panes
+            .iter()
+            .filter(|p| p.pane_info.focus.is_floating)
+            .collect();
+        assert_eq!(floats.len(), 1, "{json}");
+        let pane = &floats[0].pane_info;
+        assert_eq!(floats[0].tab_position.get(), tab);
+        assert_eq!(pane.title, title);
+        assert!(!pane.focus.is_selectable && !pane.focus.is_focused);
+        pane.id
+    };
+    session.wait_until("home bar ready", |g| {
+        g.contains("HOME-PTY") && g.contains("Tooltip")
+    });
+    let peer = session.attach_client(size);
+    peer.wait_until("second client on home", |g| {
+        g.contains("HOME-PTY") && g.contains("Tooltip")
+    });
+    peer.send_stdin(&keys::ctrl('y'));
+    peer.wait_until("persisted tooltip", |g| g.contains("Quit"));
+    let id = tooltip(0, "Normal");
+    peer.send_stdin(&keys::ctrl('t'));
+    peer.send_stdin(&keys::key('2'));
+    peer.wait_until("tooltip moves with peer", |g| {
+        g.contains("AWAY-PTY") && g.contains("Quit")
+    });
+    assert_eq!(tooltip(1, "Normal"), id);
+    session.wait_until("first client stayed home", |g| {
+        g.contains("HOME-PTY") && !g.contains("Normal")
+    });
+    peer.send_stdin(&keys::ctrl('p'));
+    peer.wait_until("mode follows peer", |g| g.contains("New pane"));
+    assert_eq!(tooltip(1, "Pane"), id);
+    peer.send_stdin(&keys::ctrl('t'));
+    peer.send_stdin(&keys::key('1'));
+    peer.wait_until("tooltip returns", |g| {
+        g.contains("HOME-PTY") && g.contains("Quit")
+    });
+    assert_eq!(tooltip(0, "Normal"), id);
+    peer.send_stdin(&keys::ctrl('y'));
+    peer.wait_until("dismiss on home", |g| {
+        !g.contains("Quit") && !g.contains("Normal")
+    });
+    peer.quit();
+    session.quit();
+}

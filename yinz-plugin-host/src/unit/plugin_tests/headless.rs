@@ -1170,6 +1170,7 @@ impl Path {
                 source_pane_id: None,
             }),
             Path::KeybindPipe => send(PluginInstruction::KeybindPipe {
+                key_origin: None,
                 name: "ping".into(),
                 payload: None,
                 plugin: Some(url),
@@ -1186,6 +1187,7 @@ impl Path {
                 notification_end: Some(completion),
             }),
             Path::MessageFromPlugin => send(PluginInstruction::MessageFromPlugin {
+                tooltip_source: None,
                 source_plugin_id: PluginId::new(99),
                 message: yinz_types::data::MessageToPlugin {
                     plugin_url: Some(url),

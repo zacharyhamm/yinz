@@ -142,13 +142,33 @@ impl Tab {
                 continue;
             };
             let full_rect = visible_pane.position_and_size();
-            let collapsed_member_count = list.members.len().saturating_sub(1);
+            let members: Vec<_> = list
+                .members
+                .iter()
+                .filter(|id| {
+                    self.get_pane_with_id(**id)
+                        .is_none_or(|p| p.tooltip_owner().is_none())
+                })
+                .collect();
+            let Some(first) = members.first() else {
+                continue;
+            };
+            if members.len() == 1 {
+                synthetic_geoms.insert(**first, full_rect);
+                continue;
+            }
+            let selected = if visible_pane.tooltip_owner().is_some() {
+                **first
+            } else {
+                list.visible
+            };
+            let collapsed_member_count = members.len() - 1;
             let mut running_y = full_rect.y;
-            for member in &list.members {
+            for member in members {
                 let mut member_geom = full_rect;
                 member_geom.stacked = Some(next_synthetic_stack_id);
                 member_geom.y = running_y;
-                if *member == list.visible {
+                if *member == selected {
                     member_geom.rows.set_inner(
                         full_rect
                             .rows

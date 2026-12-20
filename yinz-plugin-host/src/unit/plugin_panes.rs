@@ -38,6 +38,7 @@ fn show(n: u32, client_id: Option<ClientId>, reserved_slot: Option<PaneId>) -> S
         client_id,
         completion: None,
         overlay: None,
+        owned_tooltip: false,
         reserved_slot,
     }
 }
@@ -883,6 +884,7 @@ fn plugin_panes_hook_payload_matches_the_replace_pane_hook() {
         should_focus_plugin: should_focus,
         client_id,
         completion_tx: completion,
+        owned_tooltip: _,
         stated_overlay_placement: overlay,
         ..
     } = &**request;

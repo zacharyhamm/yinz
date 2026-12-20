@@ -69,12 +69,17 @@ fn receive_keybind_placement(
     loop {
         let (instruction, _) = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         if let PluginInstruction::KeybindPipe {
+            key_origin,
             should_open_in_place,
             pane_id_to_replace,
             notification_end,
             ..
         } = instruction
         {
+            assert_eq!(
+                key_origin, None,
+                "explicit actions must never acquire key authority"
+            );
             assert_eq!(
                 notification_end.unwrap().plugin_build_target,
                 expected_focus

@@ -792,6 +792,10 @@ pub trait Pane: TiledGridPane {
     fn waiting_pulse(&self) -> Option<f32> {
         None
     }
+    fn tooltip_owner(&self) -> Option<ClientId> {
+        None
+    }
+    fn set_tooltip_owner(&mut self, _owner: ClientId) {}
     fn invoked_with(&self) -> &Option<Run>;
     fn is_setup_wizard(&self) -> bool {
         matches!(self.invoked_with(), Some(Run::Plugin(plugin)) if plugin.is_setup_wizard())

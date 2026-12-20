@@ -1916,6 +1916,7 @@ mod admission {
                     should_focus_plugin: None,
                     client_id: None,
                     completion_tx: None,
+                    owned_tooltip: false,
                     stated_overlay_placement: None,
                 })),
                 true,

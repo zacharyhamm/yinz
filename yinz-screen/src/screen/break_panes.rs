@@ -206,7 +206,10 @@ impl Screen {
             ))
             .with_context(err_context);
         };
-        let active_pane_run_instruction = active_pane.invoked_with().clone();
+        let active_pane_run_instruction = active_pane
+            .tooltip_owner()
+            .is_none()
+            .then(|| active_pane.invoked_with().clone());
         let Some(tab) = self.core.tabs.get_mut(&tab_index) else {
             // unreachable - the tab was created above - but the pane must still go somewhere
             self.return_extracted_pane((
@@ -254,7 +257,9 @@ impl Screen {
                     Some(client_id),
                 )
                 .non_fatal();
-                tiled_panes_layout.ignore_run_instruction(active_pane_run_instruction.clone());
+                if let Some(run) = active_pane_run_instruction {
+                    tiled_panes_layout.ignore_run_instruction(run);
+                }
             },
         }
         if let Some(entry) = carried_respawn
@@ -359,7 +364,10 @@ impl Screen {
             tab.accept_overlay_container(container);
         }
         for (placement, mut pane, carried_respawn) in extracted_panes {
-            let run_instruction = pane.invoked_with().clone();
+            let run_instruction = pane
+                .tooltip_owner()
+                .is_none()
+                .then(|| pane.invoked_with().clone());
             let pane_id = pane.pid();
             let without_relayout = true;
 
@@ -384,7 +392,9 @@ impl Screen {
             if let Some(entry) = carried_respawn {
                 tab.restore_pending_respawn(pane_id, entry);
             }
-            tiled_panes_layout.ignore_run_instruction(run_instruction.clone());
+            if let Some(run) = run_instruction {
+                tiled_panes_layout.ignore_run_instruction(run);
+            }
         }
         self.core
             .bus
@@ -674,6 +684,25 @@ impl Screen {
             }
         }
 
+        for &id in &outcome.moved {
+            if let PaneId::Plugin(pid) = id
+                && let Some(owner) = self.core.tabs[&tab_id]
+                    .get_pane_with_id(id)
+                    .and_then(|p| p.tooltip_owner())
+                && self.core.active_tab_ids.get(&owner) == Some(&tab_id)
+                && let Some(mode) = self.core.mode_info.get(&owner)
+            {
+                self.core
+                    .bus
+                    .senders
+                    .send_to_plugin(PluginInstruction::Update(vec![(
+                        Some(pid),
+                        Some(owner),
+                        Event::ModeUpdate(mode.clone()),
+                    )]))
+                    .context("refresh moved compact tooltip")?;
+            }
+        }
         // focus last, so the destination renders with the panes already in it
         if should_change_focus_to_target_tab
             && (!outcome.moved.is_empty() || outcome.returned_to_source.is_empty())

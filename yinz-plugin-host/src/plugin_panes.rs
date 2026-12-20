@@ -95,6 +95,7 @@ fn refuse(mut completion: NotificationEnd, error: String) {
 /// plugin id (unknown until the load starts) and `start_suppressed` (always false here).
 #[derive(Debug)]
 pub(crate) struct ShowPane {
+    pub owned_tooltip: bool,
     pub should_float: Option<bool>,
     pub in_place: bool,
     pub replaced: ReplacedPane,
@@ -145,6 +146,7 @@ impl ShowPane {
             client_id: Some(client_id),
             completion: None,
             overlay: None,
+            owned_tooltip: false,
             reserved_slot: None,
         }
     }
@@ -171,6 +173,7 @@ impl ShowPane {
             client_id: Some(client_id),
             completion: None,
             overlay: None,
+            owned_tooltip: false,
             reserved_slot: Some(slot),
         }
     }
@@ -192,6 +195,7 @@ impl ShowPane {
             should_focus_plugin: self.should_focus,
             client_id: self.client_id,
             completion_tx: self.completion,
+            owned_tooltip: self.owned_tooltip,
             stated_overlay_placement: self.overlay,
         }))
     }
@@ -225,6 +229,7 @@ fn parked_add_plugin(
         should_focus_plugin: None,
         client_id: Some(client_id),
         completion_tx: None,
+        owned_tooltip: false,
         stated_overlay_placement: None,
     }))
 }
@@ -1058,6 +1063,7 @@ impl PaneLedger {
             client_id,
             completion: None,
             overlay: None,
+            owned_tooltip: false,
             reserved_slot: None,
         }
         .into_add_plugin(plugin_id)

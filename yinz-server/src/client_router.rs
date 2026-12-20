@@ -939,7 +939,13 @@ pub(crate) fn route_thread_main(
                                                 cli_client_id: None,
                                             }).with_context(err_context).non_fatal();
 
-                                        match route_action(
+                                        let key_origin = if matches!(action, Action::KeybindPipe { .. }) {
+                                            session_state.read().to_anyhow().context("check key origin")?
+                                                .is_interactive(&client_id).then_some(client_id)
+                                        } else {
+                                            None
+                                        };
+                                        match yinz_routing::route_action_with_key_origin(
                                             action,
                                             client_id,
                                             None,
@@ -950,6 +956,7 @@ pub(crate) fn route_thread_main(
                                             Some(os_input.clone()),
                                             leaves_clipboard_message,
                                             true, // is_client_input
+                                            key_origin,
                                         ) {
                                             Ok(route_action_should_break) => {
                                                 if route_action_should_break.0 {

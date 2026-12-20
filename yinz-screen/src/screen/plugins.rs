@@ -414,6 +414,7 @@ impl Screen {
     /// parked in `pending` and the caller must not report.
     pub(super) fn add_plugin(
         &mut self,
+        owned_tooltip: bool,
         should_float: Option<bool>,
         should_be_in_place: bool,
         replaced: ReplacedPane,
@@ -440,6 +441,24 @@ impl Screen {
             }
             return Ok(false);
         }
+        if owned_tooltip
+            && (self.migration_blocks_normal_work()
+                || self
+                    .core
+                    .bus
+                    .senders
+                    .session_update_quiesced
+                    .load(std::sync::atomic::Ordering::Acquire)
+                || !client_id.is_some_and(|id| {
+                    self.core.connected_clients.borrow().contains(&id)
+                        && self.core.active_tab_ids.contains_key(&id)
+                }))
+        {
+            pending.waiting_for_pane.remove(&PaneId::Plugin(plugin_id));
+            self.core.unloaded_plugins.insert(plugin_id);
+            self.unload_paneless_plugin(plugin_id);
+            return Ok(false);
+        }
         // Clear headless state before parking so the reload's initialization can wait for its pane.
         let was_headless = self.core.paneless_plugins.remove(&plugin_id).is_some();
         if was_headless {
@@ -457,7 +476,11 @@ impl Screen {
                 .context("failed to restore the plugin's pane tab")?,
             _ => false,
         };
-        let client_id = client_id.and_then(|client_id| self.client_to_act_for(client_id));
+        let client_id = if owned_tooltip {
+            client_id
+        } else {
+            client_id.and_then(|client_id| self.client_to_act_for(client_id))
+        };
         // The launch tab may be gone, and a replay no longer has headless state to fall back on.
         let tab_index = if client_id.is_none() && (was_headless || tab_index.is_none()) {
             tab_index
@@ -484,6 +507,7 @@ impl Screen {
                     should_focus_plugin,
                     client_id,
                     completion_tx,
+                    owned_tooltip,
                     stated_overlay_placement,
                 })));
             return Ok(false);
@@ -628,6 +652,16 @@ impl Screen {
             Err::<(), _>(anyhow!("Tab index not found: {:?}", tab_index)).non_fatal();
         }
         let pane_id = PaneId::Plugin(plugin_id);
+        if owned_tooltip && let Some(owner) = client_id {
+            let Some(pane) = self
+                .tab_containing_pane_mut(pane_id)
+                .and_then(|tab| tab.get_pane_with_id_mut(pane_id))
+            else {
+                self.unload_paneless_plugin(plugin_id);
+                return Ok(false);
+            };
+            pane.set_tooltip_owner(owner);
+        }
         self.apply_manifest_identity(plugin_id);
         let plugin_exists = self.core.tabs.values().any(|tab| tab.has_plugin(plugin_id));
         if plugin_exists && let Some(pending_events) = pending.waiting_for_pane.remove(&pane_id) {
@@ -1059,6 +1093,7 @@ impl Screen {
             .bus
             .senders
             .send_to_plugin(PluginInstruction::KeybindPipe {
+                key_origin: None,
                 name: RELAUNCH_PIPE.to_owned(),
                 payload: None,
                 plugin: None,

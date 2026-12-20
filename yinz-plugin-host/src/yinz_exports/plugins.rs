@@ -105,6 +105,24 @@ pub(super) fn message_to_plugin(
     env: &PluginEnv,
     mut message_to_plugin: MessageToPlugin,
 ) -> Result<()> {
+    let tooltip_source = (env.plugin_config.location.display() == "yinz:compact-bar"
+        && !env
+            .plugin_config
+            .initial_userspace_configuration
+            .inner()
+            .get("is_tooltip")
+            .is_some_and(|v| v == "true")
+        && message_to_plugin.plugin_url.as_deref() == Some("yinz:OWN_URL")
+        && message_to_plugin.destination_plugin_id.is_none()
+        && message_to_plugin
+            .plugin_config
+            .get("is_tooltip")
+            .is_some_and(|v| v == "true")
+        && matches!(
+            message_to_plugin.message_name.as_str(),
+            "launch_tooltip_if_not_launched" | "toggle_persisted_tooltip"
+        ))
+    .then_some((env.client_id, env.instance_id, env.generation));
     if message_to_plugin.plugin_url.as_deref() == Some("yinz:OWN_URL") {
         message_to_plugin.plugin_url = Some(env.plugin_config.location.display());
     }
@@ -120,6 +138,7 @@ pub(super) fn message_to_plugin(
     }
     env.senders
         .send_to_plugin(PluginInstruction::MessageFromPlugin {
+            tooltip_source,
             source_plugin_id: env.plugin_id,
             message: message_to_plugin,
         })

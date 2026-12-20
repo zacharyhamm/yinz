@@ -375,6 +375,7 @@ pub fn plugin_thread_main(
                         client_id: Some(client_id),
                         completion: completion_tx,
                         overlay: overlay_placement,
+                        owned_tooltip: false,
                         reserved_slot: None,
                     },
                     PaneLoad {
@@ -712,6 +713,7 @@ pub fn plugin_thread_main(
                                 client_id: None,
                                 completion: completion_tx.take(),
                                 overlay: None,
+                                owned_tooltip: false,
                                 reserved_slot: None,
                             }));
                             match plugin_bridge.load_plugin(
@@ -1540,6 +1542,7 @@ pub fn plugin_thread_main(
                 plugin_bridge.pipe_messages(pipe_messages, shutdown_send.clone(), None)?;
             },
             PluginInstruction::KeybindPipe {
+                key_origin,
                 name,
                 payload,
                 plugin,
@@ -1616,20 +1619,32 @@ pub fn plugin_thread_main(
                         },
                     }
                 }
-                plugin_bridge.pipe_messages(
+                plugin_bridge.pipe_with_origin(
                     pipe_messages,
                     shutdown_send.clone(),
                     notification_end,
+                    key_origin.filter(|actor| {
+                        *actor == cli_client_id
+                            && plugin_and_client_id.is_none_or(|(_, id)| id == *actor)
+                    }),
                 )?;
             },
             PluginInstruction::CachePluginEvents { plugin_id } => {
                 plugin_bridge.cache_plugin_events(plugin_id);
             },
             PluginInstruction::MessageFromPlugin {
+                tooltip_source,
                 source_plugin_id,
                 message,
             } => {
                 let mut pipe_messages = vec![];
+                if let Some(source) = tooltip_source {
+                    plugin_bridge
+                        .compact_launch(source_plugin_id, source, message, shutdown_send.clone())
+                        .context("dispatch compact tooltip")
+                        .non_fatal();
+                    continue;
+                }
                 let skip_cache = message
                     .new_plugin_args
                     .as_ref()
@@ -1961,6 +1976,7 @@ pub fn plugin_thread_main(
                             client_id: Some(client_id),
                             completion: completion.take(),
                             overlay: None,
+                            owned_tooltip: false,
                             reserved_slot: None,
                         }))
                     },
@@ -2220,20 +2236,28 @@ fn pipe_to_specific_plugins(
     ) {
         Ok(run_plugin_or_alias) => {
             let initial_cwd = run_plugin_or_alias.get_initial_cwd();
-            let all_plugin_ids = plugin_bridge.get_or_load_plugins(
-                run_plugin_or_alias,
-                size,
-                initial_cwd.or_else(|| cwd.clone()),
-                skip_cache,
-                should_float,
-                implicit_in_place,
-                pane_title.clone(),
-                *pane_id_to_replace,
-                cli_client_id,
-                floating_pane_coordinates,
-                should_focus.unwrap_or(false),
-                allow_load,
-            )?;
+            let all_plugin_ids = if name == "toggle_tooltip"
+                && let Some(run) = run_plugin_or_alias
+                    .get_run_plugin()
+                    .filter(PluginBridge::compact_parent)
+            {
+                plugin_bridge.compact_targets(&run)
+            } else {
+                plugin_bridge.get_or_load_plugins(
+                    run_plugin_or_alias,
+                    size,
+                    initial_cwd.or_else(|| cwd.clone()),
+                    skip_cache,
+                    should_float,
+                    implicit_in_place,
+                    pane_title.clone(),
+                    *pane_id_to_replace,
+                    cli_client_id,
+                    floating_pane_coordinates,
+                    should_focus.unwrap_or(false),
+                    allow_load,
+                )?
+            };
             for (plugin_id, client_id) in all_plugin_ids {
                 pipe_messages.push((
                     Some(plugin_id),

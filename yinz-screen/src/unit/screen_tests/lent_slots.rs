@@ -272,6 +272,7 @@ fn a_plugin_opened_in_place_of_a_pane_id_is_checked_before_loading_and_lent_the_
     let mut pending = PendingEvents::default();
     screen
         .add_plugin(
+            false,
             Some(false),
             true,
             ReplacedPane::Lend,

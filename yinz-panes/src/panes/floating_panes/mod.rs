@@ -1885,7 +1885,10 @@ impl FloatingPanes {
     pub fn get_plugin_pane_id(&self, run_plugin_or_alias: &RunPluginOrAlias) -> Option<PaneId> {
         self.panes
             .iter()
-            .find(|(_id, pane)| run_plugin_or_alias.is_equivalent_to_run(pane.invoked_with()))
+            .find(|(_id, pane)| {
+                pane.tooltip_owner().is_none()
+                    && run_plugin_or_alias.is_equivalent_to_run(pane.invoked_with())
+            })
             .map(|(id, _)| *id)
     }
     pub fn focus_pane_if_exists(&mut self, pane_id: PaneId, client_id: ClientId) -> Result<()> {
@@ -1914,7 +1917,7 @@ impl FloatingPanes {
         match self
             .panes
             .iter_mut()
-            .find(|(_, p)| p.invoked_with() == &run)
+            .find(|(_, p)| p.tooltip_owner().is_none() && p.invoked_with() == &run)
         {
             Some((_, pane)) => {
                 pane.set_geom(geom);

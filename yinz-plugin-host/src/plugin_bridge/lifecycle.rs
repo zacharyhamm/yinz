@@ -561,6 +561,10 @@ impl PluginBridge {
             self.remember_plugin_location(run);
         }
 
+        let owned_tooltip = matches!(&pane,PaneRequest::Show(show) if show.owned_tooltip);
+        if owned_tooltip && !client_id.is_some_and(|id| self.client_is_connected(&id)) {
+            return Err(anyhow!("compact tooltip owner disconnected"));
+        }
         let client_id = client_id
             .and_then(|client_id| {
                 // first attempt to use a connected client (because this might be a cli_client that
@@ -617,6 +621,9 @@ impl PluginBridge {
             Some(run) => {
                 // Even resolution failures complete asynchronously. Keep their initial
                 // pipes pending until the failure instruction supplies the diagnostic.
+                if owned_tooltip {
+                    self.tooltips.insert(plugin_id, (client_id, run.clone()));
+                }
                 self.loading_plugins.insert((plugin_id, run.clone()));
                 let plugin_config = match self.select_plugin(&run) {
                     Ok(plugin_config) => plugin_config,
@@ -648,6 +655,9 @@ impl PluginBridge {
                         .non_fatal();
                 }
 
+                if Self::compact_parent(&run) {
+                    self.compact_parents.insert(plugin_id, run.clone());
+                }
                 if plugin_config.is_shared() {
                     self.shared_plugin_ids.insert(plugin_id);
                 }
@@ -696,11 +706,18 @@ impl PluginBridge {
                 });
 
                 self.plugin_executor.register_plugin(plugin_id);
-                self.prepare_manifest(
+                if let Err(error) = self.prepare_manifest(
                     plugin_id,
                     loading_context.plugin_config.clone(),
                     Purpose::Initial(Box::new(loading_context)),
-                )?;
+                ) {
+                    if owned_tooltip && self.tooltips.contains_key(&plugin_id) {
+                        self.unload_plugin(plugin_id)
+                            .context("cancel compact tooltip preparation")
+                            .non_fatal();
+                    }
+                    return Err(error);
+                }
             },
             None => {
                 self.panes
@@ -725,6 +742,7 @@ impl PluginBridge {
         let plugin_executor = self.plugin_executor.clone();
         let senders = self.senders.clone();
         let unloaded_while_loading = self.unloaded_while_loading.clone();
+        let owned = self.tooltips.contains_key(&plugin_id);
         loading_context.execute_prepared(
             self.plugin_executor.clone(),
             senders.clone(),
@@ -741,13 +759,17 @@ impl PluginBridge {
                     return;
                 }
                 let loaded = loading_context.and_then(|loading_context| {
-                    PluginLoader::new(
+                    let mut loader = PluginLoader::new(
                         loading_context,
                         senders.clone(),
                         plugin_map.clone(),
                         connected_clients.clone(),
-                    )
-                    .start_plugin()
+                    );
+                    if owned {
+                        loader.without_connected_clients().start_plugin()
+                    } else {
+                        loader.start_plugin()
+                    }
                 });
                 if load_was_cancelled(
                     &unloaded_while_loading,
@@ -856,6 +878,9 @@ impl PluginBridge {
         {
             self.pending_plugin_reloads.remove(&run);
         }
+        self.tooltips.remove(&pid);
+        self.closing_tooltips.remove(&pid);
+        self.compact_parents.remove(&pid);
         self.shared_plugin_ids.remove(&pid);
         self.load_ids.remove(&pid);
         self.manifest_attempts.remove(&pid);
@@ -1147,6 +1172,9 @@ impl PluginBridge {
         if let Some(attempt) = self.manifest_attempts.get(&plugin_id) {
             *attempt.attachment.lock().unwrap() = crate::plugin_loader::AttachmentFailure::None;
         }
+        if self.tooltips.contains_key(&plugin_id) {
+            return self.unload_plugin(plugin_id);
+        }
         self.latest_plugin_errors.insert(plugin_id, error);
         self.finish_pipe_requests();
 
@@ -1171,6 +1199,9 @@ impl PluginBridge {
         plugin_id: PluginId,
         caller: Option<crate::TerminalId>,
     ) -> Result<()> {
+        if self.tooltips.contains_key(&plugin_id) {
+            return self.unload_plugin(plugin_id);
+        }
         self.check_build(plugin_id)?;
         let picker = self.picks.contains_key(&plugin_id);
         self.cancel_plugin_picks(plugin_id);
@@ -1651,10 +1682,14 @@ impl PluginBridge {
             started_at.elapsed()
         );
         for plugin_id in existing_plugin_ids {
+            if self.tooltips.contains_key(&plugin_id) {
+                continue;
+            }
             if self.plugin_is_shared(&plugin_id) {
                 // a shared plugin has one instance for the whole session - we don't load another
                 // one for this client, we just make sure it's owned by a connected client
                 self.rekey_shared_plugin_if_owner_gone(plugin_id, client_id, true);
+                self.compact_attachment(plugin_id, client_id, true);
                 continue;
             }
             new_plugins.insert(plugin_id);
@@ -1893,6 +1928,19 @@ impl PluginBridge {
     }
 
     pub fn remove_client(&mut self, client_id: ClientId) {
+        let retiring: Vec<_> = self
+            .tooltips
+            .iter()
+            .filter_map(|(id, (owner, _))| (*owner == client_id).then_some(*id))
+            .collect();
+        for id in retiring {
+            self.unload_plugin(id)
+                .context("retire compact tooltip")
+                .non_fatal();
+        }
+        for id in self.compact_parents.keys() {
+            self.compact_attachment(*id, client_id, false);
+        }
         let released = self.builds.disconnect(client_id);
         let pending: Vec<_> = self
             .attaching

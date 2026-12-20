@@ -168,6 +168,7 @@ struct PreparedLayout {
 
 #[derive(Clone)]
 pub struct LayoutPane {
+    tooltip_owner: Option<ClientId>,
     id: PaneId,
     geom: PaneGeom,
     run: Option<Run>,
@@ -180,6 +181,7 @@ impl LayoutPane {
         Self {
             id,
             run,
+            tooltip_owner: None,
             geom: PaneGeom::default(),
             selectable: true,
             borderless: false,
@@ -199,6 +201,7 @@ impl LayoutPane {
 
     pub fn existing(pane: &dyn Pane) -> Self {
         Self {
+            tooltip_owner: pane.tooltip_owner(),
             id: pane.pid(),
             geom: pane.position_and_size(),
             run: pane.invoked_with().clone(),
@@ -355,7 +358,10 @@ impl<'a> LayoutApplier<'a> {
                 let mut existing = std::mem::take(&mut tiled);
                 let mut unmatched = vec![];
                 for (layout, geom) in remaining_positions {
-                    if let Some(index) = existing.iter().position(|pane| pane.run == layout.run) {
+                    if let Some(index) = existing
+                        .iter()
+                        .position(|pane| pane.tooltip_owner.is_none() && pane.run == layout.run)
+                    {
                         let mut pane = existing.remove(index);
                         pane.geom = geom;
                         pane.borderless = layout.borderless.unwrap_or(pane.borderless);
@@ -378,7 +384,10 @@ impl<'a> LayoutApplier<'a> {
                         });
                     if let Some(index) = index {
                         let (slot, geom) = remaining_positions.remove(index);
-                        if let Some(pane) = tiled.iter_mut().find(|pane| &pane.run == run) {
+                        if let Some(pane) = tiled
+                            .iter_mut()
+                            .find(|pane| pane.tooltip_owner.is_none() && &pane.run == run)
+                        {
                             pane.geom = geom;
                             pane.borderless = slot.borderless.unwrap_or(pane.borderless);
                         }
@@ -393,6 +402,7 @@ impl<'a> LayoutApplier<'a> {
                     &mut terminals,
                 )? {
                     tiled.push(LayoutPane {
+                        tooltip_owner: None,
                         id,
                         geom,
                         run: layout.run,
@@ -453,8 +463,9 @@ impl<'a> LayoutApplier<'a> {
                 existing.sort_by_key(|pane| (pane.geom.logical_position, pane.id));
                 let mut unmatched = vec![];
                 for (index, layout) in floating.iter().enumerate() {
-                    if let Some(pane_index) =
-                        existing.iter().position(|pane| pane.run == layout.run)
+                    if let Some(pane_index) = existing
+                        .iter()
+                        .position(|pane| pane.tooltip_owner.is_none() && pane.run == layout.run)
                     {
                         order.push((index, Some(existing.remove(pane_index).id)));
                     } else {
@@ -472,7 +483,9 @@ impl<'a> LayoutApplier<'a> {
                             .then(|| {
                                 existing
                                     .iter()
-                                    .find(|pane| pane.run == layout.run)
+                                    .find(|pane| {
+                                        pane.tooltip_owner.is_none() && pane.run == layout.run
+                                    })
                                     .map(|pane| pane.id)
                             })
                             .flatten(),
@@ -578,6 +591,9 @@ impl<'a> LayoutApplier<'a> {
                 ))
             },
         };
+        if let Some(owner) = pane.tooltip_owner {
+            blank.set_tooltip_owner(owner);
+        }
         blank.set_selectable(pane.selectable);
         blank.set_borderless(pane.borderless);
         blank
@@ -735,6 +751,7 @@ impl<'a> LayoutApplier<'a> {
         let mut positions_left = vec![];
         for (layout, position_and_size) in positions_left_without_exact_matches {
             match existing_tab_state.find_and_extract_pane_with_same_logical_position(
+                &layout.run,
                 position_and_size.logical_position,
             ) {
                 Some(pane) => {
@@ -749,8 +766,8 @@ impl<'a> LayoutApplier<'a> {
         // fill the remaining panes by order of their logical position
         for (layout, position_and_size) in positions_left {
             // now let's try to find panes on a best-effort basis
-            if let Some(pane) =
-                existing_tab_state.find_and_extract_pane(position_and_size.logical_position)
+            if let Some(pane) = existing_tab_state
+                .find_and_extract_pane(&layout.run, position_and_size.logical_position)
             {
                 placements.push((pane, position_and_size, layout));
             }
@@ -1527,6 +1544,7 @@ impl<'a> LayoutApplier<'a> {
                 )
                 .or_else(|| {
                     existing_tab_state.find_and_extract_pane_with_same_logical_position(
+                        &floating_pane_layout.run,
                         floating_pane_layout.logical_position,
                     )
                 }) {
@@ -1541,9 +1559,10 @@ impl<'a> LayoutApplier<'a> {
 
         // fill the remaining panes by order of their logical position
         for floating_pane_layout in positions_left {
-            if let Some(pane) =
-                existing_tab_state.find_and_extract_pane(floating_pane_layout.logical_position)
-            {
+            if let Some(pane) = existing_tab_state.find_and_extract_pane(
+                &floating_pane_layout.run,
+                floating_pane_layout.logical_position,
+            ) {
                 panes_to_apply.push((pane, floating_pane_layout));
             }
         }
@@ -1889,7 +1908,7 @@ impl ExistingTabState {
     ) -> Option<Box<dyn Pane>> {
         let candidates = self.pane_candidates();
         let pane_id = candidates.iter().find_map(|(_pid, p)| {
-            if p.invoked_with() == run {
+            if p.tooltip_owner().is_none() && p.invoked_with() == run {
                 Some(p.pid())
             } else {
                 None
@@ -1899,9 +1918,13 @@ impl ExistingTabState {
     }
     pub fn find_and_extract_pane_with_same_logical_position(
         &mut self,
+        run: &Option<Run>,
         logical_position: Option<usize>,
     ) -> Option<Box<dyn Pane>> {
-        let candidates = self.pane_candidates();
+        let mut candidates = self.pane_candidates();
+        if matches!(run, Some(Run::Plugin(_))) {
+            candidates.retain(|(_, p)| p.tooltip_owner().is_none());
+        }
         if let Some(current_pane_id_with_same_logical_position) =
             self.find_pane_id_with_same_logical_position(&candidates, logical_position)
         {
@@ -1913,9 +1936,13 @@ impl ExistingTabState {
     }
     pub fn find_and_extract_pane(
         &mut self,
+        run: &Option<Run>,
         logical_position: Option<usize>,
     ) -> Option<Box<dyn Pane>> {
-        let candidates = self.pane_candidates();
+        let mut candidates = self.pane_candidates();
+        if matches!(run, Some(Run::Plugin(_))) {
+            candidates.retain(|(_, p)| p.tooltip_owner().is_none());
+        }
         if let Some(current_pane_id_with_same_logical_position) =
             self.find_pane_id_with_same_logical_position(&candidates, logical_position)
         {
@@ -1965,7 +1992,7 @@ impl ExistingTabState {
         }
         let panes_with_same_contents = candidates
             .iter()
-            .filter(|(_pid, p)| p.invoked_with() == run)
+            .filter(|(_pid, p)| p.tooltip_owner().is_none() && p.invoked_with() == run)
             .collect::<Vec<_>>();
         if panes_with_same_contents.len() > 1 {
             panes_with_same_contents

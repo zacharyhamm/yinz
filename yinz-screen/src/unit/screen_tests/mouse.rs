@@ -665,6 +665,7 @@ fn pane_group_control_opens_in_the_grouping_clients_tab() {
         let mut pending = PendingEvents::default();
         screen
             .add_plugin(
+                false,
                 Some(true),
                 false,
                 ReplacedPane::Close,

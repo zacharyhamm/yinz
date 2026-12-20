@@ -1113,6 +1113,7 @@ pub struct ApplyLayoutRequest {
 /// The payload of [`ScreenInstruction::AddPlugin`].
 #[derive(Debug, Clone)]
 pub struct AddPluginRequest {
+    pub owned_tooltip: bool,
     pub should_float: Option<bool>,
     /// Whether the plugin is opened in place of another pane.
     pub should_be_in_place: bool,

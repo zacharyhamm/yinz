@@ -248,6 +248,7 @@ fn steel_completion_real_dispatch_permissions_and_reload_isolation() {
                     break;
                 },
                 PluginInstruction::MessageFromPlugin {
+                    tooltip_source: _,
                     source_plugin_id,
                     mut message,
                 } if message.message_name == "llm_complete" => {
@@ -258,6 +259,7 @@ fn steel_completion_real_dispatch_permissions_and_reload_isolation() {
                     message.message_name = "llm_complete_result".into();
                     message.message_payload = Some(serde_json::json!({"request_id":request["request_id"],"content":request["messages"][0]["content"],"tool_calls":[],"finish_reason":"stop","model":"deterministic-peer","usage":null,"error":""}).to_string());
                     replies.lock().push(PluginInstruction::MessageFromPlugin {
+                        tooltip_source: None,
                         source_plugin_id: PluginId::new(7),
                         message,
                     });
@@ -366,6 +368,7 @@ const KEYBINDINGS_PLUGIN: &str = r#"
 
 fn keybind_pipe(name: &str) -> PluginInstruction {
     PluginInstruction::KeybindPipe {
+        key_origin: None,
         name: name.to_owned(),
         payload: None,
         plugin: None,

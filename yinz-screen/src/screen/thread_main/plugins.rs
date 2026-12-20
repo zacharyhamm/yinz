@@ -207,6 +207,7 @@ pub(super) fn start_or_reload_plugin_pane(
 pub(super) fn add_plugin(
     state: &mut EventLoopState,
     screen: &mut Screen,
+    owned_tooltip: bool,
     should_float: Option<bool>,
     should_be_in_place: bool,
     replaced: ReplacedPane,
@@ -224,6 +225,7 @@ pub(super) fn add_plugin(
     stated_overlay_placement: Option<OverlayPlacement>,
 ) -> Result<()> {
     if screen.add_plugin(
+        owned_tooltip,
         should_float,
         should_be_in_place,
         replaced,

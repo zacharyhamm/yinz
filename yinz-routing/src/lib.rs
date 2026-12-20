@@ -76,10 +76,38 @@ pub fn route_action(
     pane_id: Option<PaneId>,
     senders: ThreadSenders,
     default_shell: Option<TerminalAction>,
+    seen_cli_pipes: Option<&mut HashSet<String>>,
+    os_input: Option<Box<dyn ClientTransport>>,
+    leaves_clipboard_message: bool,
+    is_client_input: bool,
+) -> Result<(bool, Option<ActionCompletionResult>)> {
+    route_action_with_key_origin(
+        action,
+        client_id,
+        cli_client_id,
+        pane_id,
+        senders,
+        default_shell,
+        seen_cli_pipes,
+        os_input,
+        leaves_clipboard_message,
+        is_client_input,
+        None,
+    )
+}
+
+pub fn route_action_with_key_origin(
+    action: Action,
+    client_id: ClientId,
+    cli_client_id: Option<ClientId>,
+    pane_id: Option<PaneId>,
+    senders: ThreadSenders,
+    default_shell: Option<TerminalAction>,
     mut seen_cli_pipes: Option<&mut HashSet<String>>,
     os_input: Option<Box<dyn ClientTransport>>,
     leaves_clipboard_message: bool,
     is_client_input: bool,
+    key_origin: Option<ClientId>,
 ) -> Result<(bool, Option<ActionCompletionResult>)> {
     if senders
         .session_update_quiesced
@@ -1893,6 +1921,7 @@ pub fn route_action(
                 }
                 senders
                     .send_to_plugin(PluginInstruction::KeybindPipe {
+                        key_origin,
                         name,
                         payload,
                         plugin,

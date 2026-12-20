@@ -337,6 +337,7 @@ pub enum PluginInstruction {
         source_pane_id: Option<PaneId>,
     },
     KeybindPipe {
+        key_origin: Option<ClientId>,
         name: String,
         payload: Option<String>,
         plugin: Option<String>,
@@ -358,6 +359,7 @@ pub enum PluginInstruction {
         plugin_id: PluginId,
     },
     MessageFromPlugin {
+        tooltip_source: Option<(ClientId, PluginInstanceId, Option<u64>)>,
         source_plugin_id: PluginId,
         message: MessageToPlugin,
     },

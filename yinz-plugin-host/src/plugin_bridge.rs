@@ -134,6 +134,7 @@ impl AttachmentCache {
 
 #[derive(Clone, Debug)]
 pub(crate) struct CachedPipeRoute {
+    trusted: bool,
     load: u64,
     // Replay narrows even a broadcast to one destination.
     directed: bool,
@@ -224,6 +225,9 @@ pub struct PluginBridge {
     load_ids: HashMap<PluginId, u64>,
     // Preparation can select a different manifest without publishing a replacement.
     manifest_attempts: HashMap<PluginId, Arc<crate::plugin_loader::ManifestAttempt>>,
+    compact_parents: HashMap<PluginId, RunPlugin>,
+    tooltips: HashMap<PluginId, (ClientId, RunPlugin)>,
+    closing_tooltips: HashSet<PluginId>,
     // plugins that run as a single instance for the whole session rather than one per client
     shared_plugin_ids: HashSet<PluginId>,
     plugin_ids_waiting_for_permission_request: HashSet<PluginId>,
@@ -453,6 +457,9 @@ impl PluginBridge {
             next_load_id: 0,
             load_ids: HashMap::new(),
             manifest_attempts: HashMap::new(),
+            compact_parents: HashMap::new(),
+            tooltips: HashMap::new(),
+            closing_tooltips: HashSet::new(),
             shared_plugin_ids: HashSet::new(),
             attaching: HashMap::new(),
             cached_events_for_pending_plugins: HashMap::new(),
@@ -1084,6 +1091,16 @@ impl PluginBridge {
             let events: Vec<_> = updates
                 .iter()
                 .filter_map(|(pid, cid, event)| {
+                    if (self.tooltips.contains_key(plugin_id)
+                        || self.compact_parents.contains_key(plugin_id))
+                        && matches!(
+                            event,
+                            Event::TabUpdate(_) | Event::ModeUpdate(_) | Event::InitialKeybinds(_)
+                        )
+                        && !cid.is_some_and(|c| self.client_is_connected(&c))
+                    {
+                        return None;
+                    }
                     let event_type = EventType::from(event);
                     let wanted = (subs.contains(&event_type)
                         || event_type == EventType::PermissionRequestResult)
@@ -1172,6 +1189,15 @@ impl PluginBridge {
         // being loaded, we'll send them these events when they load)
         for (pid, cid, event) in updates.drain(..) {
             for (&(id, owner), cache) in &mut self.attaching {
+                if self.compact_parents.contains_key(&id)
+                    && cid.is_none()
+                    && matches!(
+                        event,
+                        Event::ModeUpdate(_) | Event::TabUpdate(_) | Event::InitialKeybinds(_)
+                    )
+                {
+                    continue;
+                }
                 if Self::message_is_directed_at_plugin(pid, cid, &id, &owner, false) {
                     let position = self
                         .cached_events_for_pending_plugins
@@ -1297,11 +1323,212 @@ impl PluginBridge {
         );
         Ok(())
     }
+    fn compact_attachment(&self, id: PluginId, actor: ClientId, joining: bool) {
+        if !self.plugin_is_shared(&id)
+            || !self
+                .compact_parents
+                .get(&id)
+                .is_some_and(|run| run.configuration.inner().contains_key("tooltip"))
+        {
+            return;
+        }
+        let Some(((.., instance, _), instance_id)) = self
+            .plugin_map
+            .lock()
+            .unwrap()
+            .pipe_instances()
+            .into_iter()
+            .find(|((pid, ..), _)| *pid == id)
+        else {
+            return;
+        };
+        self.plugin_executor.execute_for_plugin_tagged(
+            id,
+            "compact_attachment",
+            false,
+            move |senders, map, clients| {
+                if joining && !clients.lock().unwrap().contains(&actor) {
+                    return;
+                }
+                if map
+                    .lock()
+                    .unwrap()
+                    .instance_generation(id, instance_id)
+                    .is_none()
+                {
+                    return;
+                }
+                let mut plugin = instance.lock().unwrap();
+                let previous = plugin.env().client_id;
+                let message = PipeMessage::new(
+                    PipeSource::Keybind,
+                    if joining {
+                        "compact_attach"
+                    } else {
+                        "compact_detach"
+                    },
+                    &Some(actor.to_string()),
+                    &None,
+                    true,
+                );
+                apply_pipe_message_to_plugin(
+                    id,
+                    actor,
+                    &[],
+                    &mut plugin,
+                    &message,
+                    true,
+                    None,
+                    &mut vec![],
+                    &senders,
+                )
+                .context("update shared compact bar attachment")
+                .non_fatal();
+                plugin.env_mut().client_id = previous;
+            },
+        );
+    }
+
+    pub(crate) fn compact_parent(run: &RunPlugin) -> bool {
+        run.location.display() == "yinz:compact-bar"
+            && !run
+                .configuration
+                .inner()
+                .get("is_tooltip")
+                .is_some_and(|v| v == "true")
+    }
+
+    pub(crate) fn compact_targets(&self, run: &RunPlugin) -> Vec<(PluginId, Option<ClientId>)> {
+        self.compact_parents
+            .iter()
+            .filter(|(_, p)| {
+                p.configuration.inner().get("tooltip") == run.configuration.inner().get("tooltip")
+            })
+            .map(|(id, _)| (*id, None))
+            .collect()
+    }
+
+    pub(crate) fn compact_launch(
+        &mut self,
+        parent: PluginId,
+        source: (ClientId, PluginInstanceId, Option<u64>),
+        mut message: yinz_types::data::MessageToPlugin,
+        shutdown: Sender<()>,
+    ) -> Result<()> {
+        let (actor, instance, generation) = source;
+        if !self.client_is_connected(&actor)
+            || !self.compact_parents.contains_key(&parent)
+            || self.senders.session_update_quiesced.load(Ordering::Acquire)
+            || !self
+                .plugin_map
+                .lock()
+                .unwrap()
+                .instance_generation(parent, instance)
+                .is_some_and(|(owner, g)| {
+                    (owner == actor || self.plugin_is_shared(&parent)) && generation == Some(g)
+                })
+        {
+            return Ok(());
+        }
+        if message
+            .plugin_config
+            .get("shared")
+            .is_some_and(|v| v.trim() == "true")
+        {
+            message.plugin_config.remove("shared");
+        }
+        let run = RunPlugin {
+            location: self.compact_parents[&parent].location.clone(),
+            configuration: yinz_types::input::layout::PluginUserConfiguration::new(
+                message.plugin_config,
+            ),
+            ..Default::default()
+        };
+        let existing = self.tooltips.iter().find_map(|(id, (owner, other))| {
+            (*owner == actor
+                && !self.closing_tooltips.contains(id)
+                && other.configuration.without_caller_context()
+                    == run.configuration.without_caller_context())
+            .then_some(*id)
+        });
+        let toggle = message.message_name == "toggle_persisted_tooltip";
+        let id = if let Some(id) = existing {
+            if toggle {
+                self.closing_tooltips.insert(id);
+            }
+            id
+        } else {
+            if toggle {
+                message
+                    .message_args
+                    .insert("compact_open".into(), String::new());
+            }
+            let pane = PaneRequest::Show(Box::new(crate::plugin_panes::ShowPane {
+                owned_tooltip: true,
+                should_float: Some(true),
+                in_place: false,
+                replaced: yinz_bus::pty::ReplacedPane::Suppress,
+                run: RunPluginOrAlias::RunPlugin(run.clone()),
+                title: message.new_plugin_args.and_then(|args| args.pane_title),
+                tab: None,
+                pane_id_to_replace: None,
+                cwd: None,
+                coordinates: message.floating_pane_coordinates,
+                should_focus: Some(false),
+                client_id: Some(actor),
+                completion: None,
+                overlay: None,
+                reserved_slot: None,
+            }));
+            self.load_plugin(
+                &Some(run),
+                None,
+                Size::default(),
+                None,
+                false,
+                Some(actor),
+                pane,
+            )
+            .context("launch compact tooltip")?
+            .0
+        };
+        let pipe = PipeMessage::new(
+            PipeSource::Plugin(parent),
+            message.message_name,
+            &message.message_payload,
+            &Some(message.message_args),
+            true,
+        );
+        let mut deliveries = vec![];
+        if !self.admit_pipe(
+            true,
+            Some(id),
+            None,
+            Some(actor),
+            pipe,
+            None,
+            &mut deliveries,
+        ) {
+            return self.unload_plugin(id);
+        }
+        self.schedule_pipes(deliveries, shutdown, None);
+        Ok(())
+    }
+
     pub fn pipe_messages(
         &mut self,
         messages: Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
         shutdown_sender: Sender<()>,
         notification_end: Option<NotificationEnd>,
+    ) -> Result<()> {
+        self.pipe_with_origin(messages, shutdown_sender, notification_end, None)
+    }
+    pub(crate) fn pipe_with_origin(
+        &mut self,
+        messages: Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
+        shutdown_sender: Sender<()>,
+        notification_end: Option<NotificationEnd>,
+        origin: Option<ClientId>,
     ) -> Result<()> {
         // URL fan-out is several destinations of the same input, not several requests.
         let mut requests = HashMap::new();
@@ -1316,7 +1543,29 @@ impl PluginBridge {
             } else {
                 None
             };
-            self.admit_pipe(plugin, None, client, message, request, &mut deliveries);
+            let mut message = message;
+            let mut client = client;
+            let mut trusted = false;
+            if matches!(message.source, PipeSource::Keybind)
+                && client.is_none_or(|id| Some(id) == origin)
+                && plugin.is_some_and(|id| self.compact_parents.contains_key(&id))
+                && message.name == "toggle_tooltip"
+                && message.is_private
+                && let Some(actor) = origin.filter(|a| self.client_is_connected(a))
+            {
+                trusted = true;
+                client = Some(actor);
+                message.payload = Some(actor.to_string());
+            }
+            self.admit_pipe(
+                trusted,
+                plugin,
+                None,
+                client,
+                message,
+                request,
+                &mut deliveries,
+            );
         }
         self.schedule_pipes(deliveries, shutdown_sender, notification_end);
         self.finish_pipe_requests();
@@ -1327,6 +1576,7 @@ impl PluginBridge {
     /// destination; it never admits a callback. Register the entire fan-out before scheduling.
     fn admit_pipe(
         &mut self,
+        trusted: bool,
         plugin: Option<PluginId>,
         replay: Option<CachedPipeRoute>,
         client: Option<ClientId>,
@@ -1337,10 +1587,33 @@ impl PluginBridge {
         let directed = replay
             .as_ref()
             .map_or(plugin.is_some(), |route| route.directed);
+        let allowed = |id: &PluginId| {
+            if let Some((owner, _)) = self.tooltips.get(id) {
+                return trusted
+                    && client == Some(*owner)
+                    && self.connected_clients.lock().unwrap().contains(owner);
+            }
+            if self.compact_parents.contains_key(id)
+                && matches!(
+                    message.name.as_str(),
+                    "toggle_tooltip" | "compact_attach" | "compact_detach"
+                )
+            {
+                return trusted
+                    && plugin == Some(*id)
+                    && client.is_some_and(|actor| {
+                        self.connected_clients.lock().unwrap().contains(&actor)
+                    });
+            }
+            true
+        };
         let mut admitted = false;
         let mut available = HashSet::new();
         let instances = self.plugin_map.lock().unwrap().pipe_instances();
         for ((id, owner, instance, _), instance_id) in instances {
+            if !allowed(&id) {
+                continue;
+            }
             let shared = self.plugin_is_shared(&id);
             if !Self::message_is_directed_at_plugin(plugin, client, &id, &owner, shared) {
                 continue;
@@ -1381,6 +1654,9 @@ impl PluginBridge {
         // on first admission. Replay must only fan out to live recipients.
         if replay.is_none() {
             for (&(id, owner), cache) in &mut self.attaching {
+                if !allowed(&id) {
+                    continue;
+                }
                 if !Self::message_is_directed_at_plugin(plugin, client, &id, &owner, false) {
                     continue;
                 }
@@ -1399,6 +1675,7 @@ impl PluginBridge {
                         message.clone(),
                         request,
                         CachedPipeRoute {
+                            trusted,
                             load: cache.ticket,
                             directed,
                         },
@@ -1407,7 +1684,8 @@ impl PluginBridge {
             }
         }
         for (id, cache) in &mut self.cached_events_for_pending_plugins {
-            if plugin.is_some_and(|plugin| plugin != *id)
+            if !allowed(id)
+                || plugin.is_some_and(|plugin| plugin != *id)
                 || client.is_some_and(|owner| self.attaching.contains_key(&(*id, owner)))
             {
                 continue;
@@ -1431,7 +1709,11 @@ impl PluginBridge {
                 client,
                 message.clone(),
                 request,
-                CachedPipeRoute { load, directed },
+                CachedPipeRoute {
+                    load,
+                    directed,
+                    trusted,
+                },
             ));
         }
         if let (false, Some(plugin), Some(request)) = (admitted, plugin, request) {
@@ -1457,18 +1739,31 @@ impl PluginBridge {
                 message,
                 request,
             } = delivery;
+            let private = self.tooltips.contains_key(&plugin)
+                || (self.compact_parents.contains_key(&plugin) && message.name == "toggle_tooltip");
             let guard = shutdown.clone();
             let notification = notification_end.take();
             let accepted = self.plugin_executor.execute_for_plugin_tagged(
                 plugin,
                 format!("pipe:{}", message.name),
                 false,
-                move |senders, _, _| {
+                move |senders, map, clients| {
+                    if private
+                        && (!clients.lock().unwrap().contains(&client)
+                            || map
+                                .lock()
+                                .unwrap()
+                                .instance_generation(plugin, instance_id)
+                                .is_none())
+                    {
+                        return;
+                    }
                     let _guard = guard;
                     let _notification = notification;
                     let mut instance = instance.lock().unwrap();
                     let mut assets = vec![];
                     let unavailable = instance.is_unavailable();
+                    let previous = instance.env().client_id;
                     let result = apply_pipe_message_to_plugin(
                         plugin,
                         client,
@@ -1480,6 +1775,9 @@ impl PluginBridge {
                         &mut assets,
                         &senders,
                     );
+                    if private {
+                        instance.env_mut().client_id = previous;
+                    }
                     let generation = instance.env().generation;
                     drop(instance);
                     match result {
@@ -1502,6 +1800,11 @@ impl PluginBridge {
                 },
             );
             if !accepted {
+                if self.tooltips.contains_key(&plugin) {
+                    self.unload_plugin(plugin)
+                        .context("retire undeliverable compact tooltip")
+                        .non_fatal();
+                }
                 self.pending_pipes.complete(PipeCompletion {
                     plugin_id: plugin,
                     instance_id,
@@ -1604,6 +1907,12 @@ impl PluginBridge {
             }
             self.plugin_ids_waiting_for_permission_request
                 .remove(&plugin_id);
+            if self.compact_parents.contains_key(&plugin_id) && self.plugin_is_shared(&plugin_id) {
+                let clients = self.connected_clients.lock().unwrap().clone();
+                for client in clients {
+                    self.compact_attachment(plugin_id, client, true);
+                }
+            }
             // Each plugin's replay and deferred reload stand alone: one failure must not
             // strand the plugins after it, or end the plugin thread.
             self.apply_cached_events_and_resizes_for_plugin(plugin_id, shutdown_sender.clone())
@@ -2352,6 +2661,15 @@ impl PluginBridge {
                 scoped.sort_by_key(|(position, _)| *position);
                 messages = scoped.into_iter().map(|(_, message)| message).collect();
             }
+            // The persisted opening must reach Steel before initial updates clear first-run.
+            if self.tooltips.contains_key(&plugin_id)
+                && let Some(index) = messages.iter().position(|msg| {
+                    matches!(msg, EventOrPipeMessage::PipeMessage(_, pipe, _, route)
+                        if route.trusted && pipe.args.contains_key("compact_open"))
+                })
+            {
+                messages[..=index].rotate_right(1);
+            }
             let mut events = vec![];
             for message in messages {
                 if let EventOrPipeMessage::PipeMessage(client, message, request, route) = message {
@@ -2363,6 +2681,7 @@ impl PluginBridge {
                     let mut deliveries = vec![];
                     let load = route.load;
                     let admitted = self.admit_pipe(
+                        route.trusted,
                         Some(plugin_id),
                         Some(route),
                         client,
@@ -2427,6 +2746,16 @@ impl PluginBridge {
                 continue;
             }
             let mut events = events.clone();
+            if self.tooltips.contains_key(&id) || self.compact_parents.contains_key(&id) {
+                events.retain(|m| match m {
+                    EventOrPipeMessage::Event(
+                        c,
+                        Event::TabUpdate(_) | Event::ModeUpdate(_) | Event::InitialKeybinds(_),
+                        _,
+                    ) => c.is_some_and(|c| self.client_is_connected(&c)),
+                    _ => true,
+                });
+            }
             if self.attaching.contains_key(&(id, owner)) {
                 events.retain(|message| !matches!(message, EventOrPipeMessage::Event(None, ..)));
             }
@@ -2569,7 +2898,8 @@ impl PluginBridge {
         self.loading_plugins
             .iter()
             .find_map(|(plugin_id, run_plugin)| {
-                if self.normalize_plugin(run_plugin.clone()).location == location
+                if !self.tooltips.contains_key(plugin_id)
+                    && self.normalize_plugin(run_plugin.clone()).location == location
                     && run_plugin.configuration.without_caller_context() == wanted
                 {
                     Some(*plugin_id)
@@ -2654,7 +2984,9 @@ impl PluginBridge {
                 .unwrap()
                 .manifest_ids(&manifest.root, &run.configuration);
         }
-        self.all_plugin_ids_for_plugin_location(&run.location, &run.configuration)
+        let mut ids = self.all_plugin_ids_for_plugin_location(&run.location, &run.configuration)?;
+        ids.retain(|id| !self.tooltips.contains_key(id));
+        Ok(ids)
     }
 
     fn all_plugin_ids_for_plugin_location(
@@ -2746,6 +3078,7 @@ impl PluginBridge {
                     == target.location
             })
             .flat_map(|(_, configurations)| instances_of(configurations, &target.configuration))
+            .filter(|(id, _)| !self.tooltips.contains_key(id))
             .map(|(plugin, client)| (*plugin, Some(*client)))
             .collect();
         destinations
@@ -3028,6 +3361,7 @@ impl PluginBridge {
                         client_id: Some(ClientId::NONE),
                         completion: implicit_in_place,
                         overlay: None,
+                        owned_tooltip: false,
                         reserved_slot: None,
                     }));
                     match self.load_plugin(
@@ -3470,6 +3804,11 @@ pub(crate) fn apply_events_to_plugin(
             event,
             Event::ModifiersHeld { .. } | Event::PermissionRequestResult(_) | Event::ModeUpdate(_)
         ) && !senders.session.owns_attachment(*client_id)
+        {
+            continue;
+        }
+        if running_plugin.env().plugin_config.location.display() == "yinz:compact-bar"
+            && !senders.session.owns_attachment(*client_id)
         {
             continue;
         }

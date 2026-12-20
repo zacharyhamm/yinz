@@ -138,6 +138,7 @@ impl Screen {
             let _ = reply.send(Ok(MigrationPreparation::Waiting(pending)));
             return Ok(());
         }
+        self.retire_tooltips(None);
         let plugins: Vec<_> = self
             .core
             .tabs
@@ -378,6 +379,14 @@ impl Screen {
         &mut self,
         event: ScreenInstruction,
     ) -> Option<ScreenInstruction> {
+        if (self.migration_blocks_normal_work() || self.transfer.preparing_migration.is_some())
+            && let ScreenInstruction::AddPlugin(request) = &event
+            && request.owned_tooltip
+        {
+            self.core.unloaded_plugins.insert(request.plugin_id);
+            self.unload_paneless_plugin(request.plugin_id);
+            return None;
+        }
         self.transfer.defer_for_migration(event, false)
     }
 

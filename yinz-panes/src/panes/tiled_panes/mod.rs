@@ -463,7 +463,7 @@ impl TiledPanes {
             .panes
             .iter()
             .find_map(|(pid, p)| {
-                if p.invoked_with() == &run {
+                if p.tooltip_owner().is_none() && p.invoked_with() == &run {
                     Some(pid)
                 } else {
                     None
@@ -1801,7 +1801,9 @@ impl TiledPanes {
     }
     /// Whether a pane started with `run` is already in this layer.
     pub fn has_pane_with_run(&self, run: &Option<Run>) -> bool {
-        self.panes.values().any(|pane| pane.invoked_with() == run)
+        self.panes
+            .values()
+            .any(|pane| pane.tooltip_owner().is_none() && pane.invoked_with() == run)
     }
     pub fn set_geom_for_pane_with_run(
         &mut self,
@@ -1812,7 +1814,7 @@ impl TiledPanes {
         match self
             .panes
             .iter_mut()
-            .find(|(_, p)| p.invoked_with() == &run)
+            .find(|(_, p)| p.tooltip_owner().is_none() && p.invoked_with() == &run)
         {
             Some((_, pane)) => {
                 pane.set_geom(geom);
@@ -3395,7 +3397,10 @@ impl TiledPanes {
     pub fn get_plugin_pane_id(&self, run_plugin_or_alias: &RunPluginOrAlias) -> Option<PaneId> {
         self.panes
             .iter()
-            .find(|(_id, pane)| run_plugin_or_alias.is_equivalent_to_run(pane.invoked_with()))
+            .find(|(_id, pane)| {
+                pane.tooltip_owner().is_none()
+                    && run_plugin_or_alias.is_equivalent_to_run(pane.invoked_with())
+            })
             .map(|(id, _)| *id)
     }
     pub fn pane_info(&self, current_pane_group: &HashMap<ClientId, Vec<PaneId>>) -> Vec<PaneInfo> {

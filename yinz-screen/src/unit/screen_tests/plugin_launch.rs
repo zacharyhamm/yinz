@@ -328,6 +328,7 @@ fn in_place_plugin_launch_metadata_and_placement_follow_the_replacement() {
                     should_focus_plugin: focus,
                     client_id: Some(client),
                     completion_tx: completion,
+                    owned_tooltip: false,
                     stated_overlay_placement: overlay,
                 })))
                 .unwrap();

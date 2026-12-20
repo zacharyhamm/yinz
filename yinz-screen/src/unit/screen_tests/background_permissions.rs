@@ -44,6 +44,7 @@ fn attach(mock: &MockScreen, tab: TabId) {
             should_focus_plugin: Some(false),
             client_id: Some(CLIENT),
             completion_tx: None,
+            owned_tooltip: false,
             stated_overlay_placement: None,
         })))
         .unwrap();

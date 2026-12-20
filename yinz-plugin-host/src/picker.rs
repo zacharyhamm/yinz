@@ -268,6 +268,7 @@ impl PluginBridge {
                             ..Default::default()
                         },
                     ))),
+                    owned_tooltip: false,
                     reserved_slot: None,
                 }));
                 if let Err(error) = self.load_plugin(

@@ -1508,3 +1508,62 @@ fn attachment_generation_refusal_and_replacement_have_independent_frame_one() {
         router.join().unwrap().unwrap();
     }
 }
+
+#[test]
+fn compact_tooltip_addressed_actions_never_inherit_configured_key_authority() {
+    use yinz_ipc::ipc::IpcSenderWithContext;
+    for (cli, addressed, name) in [
+        (false, true, "toggle_tooltip"),
+        (true, true, "toggle_tooltip"),
+        (true, false, "toggle_tooltip"),
+        (false, true, "ordinary"),
+    ] {
+        let (client, _, threads, origin, target, router) =
+            retired_action_router(false, ROUTER_TEST_TIMEOUT);
+        let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(client);
+        sender
+            .send_client_msg(ClientToServerMsg::Action {
+                action: Action::KeybindPipe {
+                    name: Some(name.into()),
+                    payload: Some(target.to_string()),
+                    args: None,
+                    plugin: Some("compact-bar".into()),
+                    plugin_id: None,
+                    configuration: None,
+                    launch_new: false,
+                    skip_cache: false,
+                    floating: None,
+                    in_place: None,
+                    cwd: None,
+                    pane_title: None,
+                },
+                client_id: addressed.then_some(target),
+                is_cli_client: cli,
+                terminal_id: None,
+            })
+            .unwrap();
+        loop {
+            if let PluginInstruction::KeybindPipe {
+                key_origin,
+                cli_client_id,
+                notification_end,
+                name: received,
+                ..
+            } = threads
+                .plugin_receiver
+                .recv_timeout(ROUTER_TEST_TIMEOUT)
+                .unwrap()
+                .0
+            {
+                assert_eq!(key_origin, None);
+                assert_eq!(received, name);
+                assert_eq!(cli_client_id, if addressed { target } else { origin });
+                drop(notification_end);
+                break;
+            }
+        }
+        drop(sender);
+        wait_for_router_remove(&threads, origin);
+        router.join().unwrap().unwrap();
+    }
+}

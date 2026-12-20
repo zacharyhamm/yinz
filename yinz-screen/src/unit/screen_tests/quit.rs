@@ -1922,6 +1922,7 @@ fn explicit_close_before_creation_waits_for_removal_and_completion() {
                     should_focus_plugin: Some(true),
                     client_id: Some(client),
                     completion_tx: None,
+                    owned_tooltip: false,
                     stated_overlay_placement: None,
                 }))
             } else {

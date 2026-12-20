@@ -949,6 +949,12 @@ impl Screen {
             .find(|(_, tab)| tab.get_pane_with_id(pane_id).is_some())
             .ok_or_else(|| format!("there is no pane {pane_id:?} in this session"))?;
         let ids = tab.warp_pane_ids(Some(pane_id))?;
+        if ids.iter().any(|id| {
+            tab.get_pane_with_id(*id)
+                .is_some_and(|p| p.tooltip_owner().is_some())
+        }) {
+            return Err("A compact tooltip cannot leave its attachment".into());
+        }
         if ids.len() == 1 && matches!(pane_id, PaneId::Terminal(_)) {
             return Ok(None);
         }
@@ -1247,7 +1253,11 @@ impl Screen {
             .get(&tab_index)
             .ok_or_else(|| format!("there is no tab {tab_index} in this session"))?;
 
-        let transfer_ids = tab.warp_pane_ids(None)?;
+        let mut transfer_ids = tab.warp_pane_ids(None)?;
+        transfer_ids.retain(|id| {
+            tab.get_pane_with_id(*id)
+                .is_none_or(|p| p.tooltip_owner().is_none())
+        });
         if transfer_ids.is_empty() {
             return Err("this tab has no panes to move".into());
         }
@@ -1557,6 +1567,12 @@ impl Screen {
             self.clear_nested_guest(id);
         }
         if !prepared.pane_group {
+            // The regular sweep assumes every plugin was already released.
+            let local: Vec<_> = self.core.tabs[&tab_index].owned_tooltips().collect();
+            for (id, _) in local {
+                self.remove_plugin_pane_quietly(id);
+                self.unload_paneless_plugin(id);
+            }
             self.empty_and_close_tab(tab_index);
         }
 

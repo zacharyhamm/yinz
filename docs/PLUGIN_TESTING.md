@@ -870,3 +870,22 @@ Raw before and final samples, all in milliseconds:
 | startup-repeat-final | 7 | 96.866876 | 0.361612 | 0.153710 | 0.073499 | 97.703424 |
 | startup-repeat-final | 8 | 93.884481 | 0.439679 | 0.207101 | 0.115889 | 94.930564 |
 | startup-repeat-final | 9 | 91.753833 | 0.379145 | 0.176222 | 0.103585 | 92.670751 |
+
+### Compact bar tooltip contract
+
+The bundled compact bar installs its transient key for each attachment.
+A configured key sends a directed `toggle_tooltip` to the parent on the
+active tab. Shared parents use the callback client from `GetPluginIds` and
+handle the internal `compact_attach` and `compact_detach` pipes. Keep mode,
+keys, active tab and display rows per callback client.
+
+The Rust renderer in #798 must use `MessageToPlugin` with the original
+`yinz:OWN_URL`, no destination ID, the copied configuration with
+`is_tooltip=true`, and either `launch_tooltip_if_not_launched` or
+`toggle_persisted_tooltip`. The host binds the child to the live attachment.
+Consume the opening persisted pipe's `compact_open` argument immediately
+so a second toggle closes the child even before an update. The argument
+has no routing authority. Keep the pinned frame, mode title, and indexed
+tab move without focus. Pane reports and explicit pane operations remain
+shared. Private tooltips disappear on detach or migration preparation and
+occupy no saved layout or transferred tab slot.

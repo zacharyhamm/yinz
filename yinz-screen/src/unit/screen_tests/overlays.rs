@@ -380,6 +380,7 @@ fn self_sizing_modals_never_paint_the_default_outline() {
                         should_focus_plugin: Some(true),
                         client_id: Some(CLIENT_1),
                         completion_tx: None,
+                        owned_tooltip: false,
                         stated_overlay_placement: None,
                     })))
                     .unwrap();

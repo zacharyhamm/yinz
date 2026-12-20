@@ -1438,6 +1438,7 @@ pub(super) fn dispatch(
         )?,
         ScreenInstruction::AddPlugin(request) => {
             let AddPluginRequest {
+                owned_tooltip,
                 should_float,
                 should_be_in_place,
                 replaced,
@@ -1457,6 +1458,7 @@ pub(super) fn dispatch(
             plugins::add_plugin(
                 state,
                 screen,
+                owned_tooltip,
                 should_float,
                 should_be_in_place,
                 replaced,
@@ -1472,7 +1474,7 @@ pub(super) fn dispatch(
                 client_id,
                 completion_tx,
                 stated_overlay_placement,
-            )?
+            )?;
         },
         ScreenInstruction::PluginPaneless {
             plugin_id,

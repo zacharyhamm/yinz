@@ -119,6 +119,7 @@ pub struct PluginPane {
     /// The loading indicator as last written into the pane, so a clock tick that would draw the
     /// same thing writes nothing. See `progress_animation_offset`.
     last_loading_indication: Option<String>,
+    tooltip_owner: Option<ClientId>,
     invoked_with: Option<Run>,
     loading_indication: LoadingIndication,
     /// Instances loading for one client while the plugin keeps running for the others - a client
@@ -210,6 +211,7 @@ impl PluginPane {
             style,
             pane_frame_color_override: None,
             last_loading_indication: None,
+            tooltip_owner: None,
             invoked_with,
             loading_indication,
             client_loads: HashMap::new(),
@@ -1234,6 +1236,12 @@ impl Pane for PluginPane {
             .as_ref()
             .filter(|override_| override_.applies_to(client_id))
             .map_or(1.0, |override_| override_.strength(Instant::now()))
+    }
+    fn tooltip_owner(&self) -> Option<ClientId> {
+        self.tooltip_owner
+    }
+    fn set_tooltip_owner(&mut self, owner: ClientId) {
+        self.tooltip_owner = Some(owner);
     }
     fn invoked_with(&self) -> &Option<Run> {
         &self.invoked_with

@@ -2602,31 +2602,46 @@ impl Tab {
     pub fn warp_relationships(&self, slots: &[PaneId]) -> yinz_types::data::WarpRelationships {
         use yinz_types::data::{WarpHiddenPane, WarpRelationships, WarpStackList};
         let index = |id: PaneId| slots.iter().position(|p| *p == id).map(|i| i as u32);
-        WarpRelationships {
-            hidden: slots
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, id)| {
-                    self.suppressed_panes.get(id).map(|pane| WarpHiddenPane {
-                        pane: slot as u32,
-                        restored_by: pane.restored_by.and_then(|cover| index(cover.pane_id)),
-                        is_scrollback_editor: pane
-                            .restored_by
-                            .is_some_and(|cover| cover.is_scrollback_editor),
-                    })
+        let mut promoted = HashSet::new();
+        let stacks = self
+            .stack_lists
+            .values()
+            .filter_map(|list| {
+                let members: Vec<_> = list.members.iter().filter_map(|id| index(*id)).collect();
+                let selected = match index(list.visible) {
+                    Some(selected) => selected,
+                    None => {
+                        let selected = *members.first()?;
+                        promoted.insert(selected);
+                        selected
+                    },
+                };
+                (members.len() > 1).then_some(WarpStackList { members, selected })
+            })
+            .collect();
+        let hidden = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, id)| {
+                let pane = self.suppressed_panes.get(id)?;
+                let slot = slot as u32;
+                if promoted.contains(&slot) {
+                    return None;
+                }
+                let restored_by = pane.restored_by.and_then(|cover| index(cover.pane_id));
+                if pane.restored_by.is_some() && restored_by.is_none() {
+                    return None;
+                }
+                Some(WarpHiddenPane {
+                    pane: slot,
+                    restored_by,
+                    is_scrollback_editor: pane
+                        .restored_by
+                        .is_some_and(|cover| cover.is_scrollback_editor),
                 })
-                .collect(),
-            stacks: self
-                .stack_lists
-                .values()
-                .filter_map(|list| {
-                    index(list.visible).map(|selected| WarpStackList {
-                        members: list.members.iter().filter_map(|id| index(*id)).collect(),
-                        selected,
-                    })
-                })
-                .collect(),
-        }
+            })
+            .collect();
+        WarpRelationships { hidden, stacks }
     }
 
     /// Remove a transfer as a unit: neither covers nor list members promote a replacement.
@@ -3268,6 +3283,16 @@ impl Tab {
             })
             .collect()
     }
+    pub fn owned_tooltips(&self) -> impl Iterator<Item = (PluginId, ClientId)> + '_ {
+        self.get_plugin_ids_including_suppressed()
+            .into_iter()
+            .filter_map(|id| {
+                Some((
+                    id,
+                    self.get_pane_with_id(PaneId::Plugin(id))?.tooltip_owner()?,
+                ))
+            })
+    }
     /// Hidden plugins still need events to know when to show themselves again.
     pub fn get_plugin_ids_including_suppressed(&self) -> Vec<PluginId> {
         let mut plugin_ids = self.get_plugin_ids();
@@ -3825,12 +3850,18 @@ impl Tab {
                     .iter()
                     .map(|(id, entry)| (id, &entry.pane)),
             )
-            .find(|(id, pane)| matches(**id, pane.invoked_with()))
+            .filter(|(id, pane)| {
+                pane.tooltip_owner().is_none() && matches(**id, pane.invoked_with())
+            })
             .map(|(id, _)| *id)
             .map(|pane| {
                 self.pane_tabs_of(pane)
                     .map(|id| self.pane_tabs[&id].info.pane_id)
                     .unwrap_or(pane)
+            })
+            .find(|id| {
+                self.get_pane_with_id(*id)
+                    .is_some_and(|p| p.tooltip_owner().is_none())
             })
     }
 

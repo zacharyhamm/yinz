@@ -4267,8 +4267,10 @@ impl Screen {
             let mut scrollback_editor_subjects: HashMap<PaneId, &dyn Pane> = HashMap::new();
             for (_pane_id, suppressed) in tab.get_suppressed_panes() {
                 if let Some(stand_in) = suppressed.restored_by
-                    && stand_in.is_scrollback_editor
-                    && !for_warp
+                    && ((stand_in.is_scrollback_editor && !for_warp)
+                        || tab
+                            .get_pane_with_id(stand_in.pane_id)
+                            .is_some_and(|p| p.tooltip_owner().is_some()))
                 {
                     scrollback_editor_subjects.insert(stand_in.pane_id, suppressed.pane.as_ref());
                 }
@@ -4320,6 +4322,7 @@ impl Screen {
                 } else {
                     tab.hidden_stack_list_members_for_serialization(false)
                 })
+                .filter(|(_, p, _)| p.tooltip_owner().is_none())
                 .map(|(pane_id, p, mut geom)| {
                     if p.is_builtin_tab_bar() && !geom.is_stacked() {
                         geom.rows.constraint = p.configured_rows().constraint;
@@ -4385,6 +4388,7 @@ impl Screen {
                     None => (*pane_id, p.as_ref(), p.position_and_size()),
                 }
             }))
+            .filter(|(_, p, _)| p.tooltip_owner().is_none())
             .map(|(pane_id, p, geom)| {
                 let focused_clients: Vec<ClientId> = active_pane_ids
                     .iter()
@@ -5085,10 +5089,12 @@ fn find_already_running_panes(
     let mut layout_tiled_instructions = tiled_layout.extract_run_instructions();
     let running_tiled_instructions: Vec<Option<Run>> = active_tab
         .get_tiled_panes()
+        .filter(|(_, pane)| pane.tooltip_owner().is_none())
         .map(|(_, pane)| pane.invoked_with().clone())
         .chain(
             active_tab
                 .suppressed_stack_list_members()
+                .filter(|(_, pane)| pane.tooltip_owner().is_none())
                 .map(|(_, pane)| pane.invoked_with().clone()),
         )
         .collect();
@@ -5106,6 +5112,7 @@ fn find_already_running_panes(
 
     let mut running_floating_instructions: Vec<Option<Run>> = active_tab
         .get_floating_panes()
+        .filter(|(_, pane)| pane.tooltip_owner().is_none())
         .map(|(_, pane)| pane.invoked_with().clone())
         .collect();
 

@@ -1549,3 +1549,191 @@ fn web_startup_live_update_restores_headless_builtin_and_browser_identity() {
 fn web_startup_live_update_rollback_preserves_publication_and_browser_identity() {
     migration_with_web(true, true);
 }
+
+#[test]
+fn compact_tooltip_reopens_on_a_new_attachment_after_live_adoption() {
+    compact_tooltip_migration(false);
+}
+
+#[test]
+fn compact_tooltip_reopens_after_source_readoption() {
+    compact_tooltip_migration(true);
+}
+
+fn compact_tooltip_migration(rollback: bool) {
+    let session = Session::new();
+    yinz_steel_builtins::install(
+        &yinz_steel_builtins::asset_dir(),
+        &session.0.path().join("data/yinz"),
+    )
+    .unwrap();
+    fs::write(
+        session.0.path().join("config.kdl"),
+        "detachable_panes true\nload_plugins clear-defaults=true\n",
+    )
+    .unwrap();
+    let layout = r#"layout {
+        tab name="compact-migration" {
+            pane command="/bin/cat"
+            pane size=1 borderless=true {
+                plugin location="yinz:compact-bar" { tooltip "Ctrl y"; }
+            }
+        }
+    }"#;
+    assert!(session
+        .command()
+        .arg("--server")
+        .arg(session.socket())
+        .status()
+        .unwrap()
+        .success());
+    let operation = uuid::Uuid::new_v4().to_string();
+    let attach = |first: bool| {
+        let mut peer = Peer::connect(&session.socket());
+        let mut cli_assets = yinz_types::input::cli_assets::CliAssets {
+            terminal_window_size: yinz_types::pane_size::Size {
+                rows: 40,
+                cols: 240,
+            },
+            ..Default::default()
+        };
+        let message = if first {
+            cli_assets.layout = Some(yinz_types::data::LayoutInfo::Stringified(layout.into()));
+            cli_assets.config_file_path = Some(session.0.path().join("config.kdl"));
+            cli_assets.force_run_layout_commands = true;
+            ClientToServerMsg::FirstClientConnected { cli_assets }
+        } else {
+            ClientToServerMsg::AttachClient {
+                cli_assets,
+                tab_number_to_focus: None,
+                pane_to_focus: None,
+            }
+        };
+        peer.sender.send_client_msg(message).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            match peer.receiver.recv_server_msg_until(deadline) {
+                IpcRecv::Msg(ServerToClientMsg::Render { content }, _)
+                    if content.contains(&format!("({NAME})")) =>
+                {
+                    break
+                },
+                IpcRecv::Msg(_, _) => {},
+                _ => panic!("compact bar did not render"),
+            }
+        }
+        let identity = peer.request(&operation, UpdateCommand::Identity).unwrap();
+        (peer, identity["requesting_client"].as_u64().unwrap())
+    };
+    let toggle = |peer: &mut Peer, open: bool| {
+        peer.sender
+            .send_client_msg(ClientToServerMsg::Key {
+                key: "Ctrl y".parse().unwrap(),
+                raw_bytes: vec![25],
+                is_kitty_keyboard_protocol: false,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            let out = session
+                .command()
+                .args(["--session", NAME, "action", "list-panes", "--all", "--json"])
+                .output()
+                .unwrap();
+            let panes: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+            let floats: Vec<_> = panes.iter().filter(|p| p["is_floating"] == true).collect();
+            if floats.len() == usize::from(open)
+                && floats.iter().all(|p| p["is_selectable"] == false)
+            {
+                return floats.first().map(|p| p["id"].clone());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected open={open}, saw {panes:?}"
+            );
+            std::thread::park_timeout(Duration::from_millis(30));
+        }
+    };
+    let (mut owner, old_id) = attach(true);
+    toggle(&mut owner, true);
+    let mut source = Peer::connect(&session.socket());
+    let inventory: Inventory = serde_json::from_value(
+        source
+            .request(&operation, UpdateCommand::Inventory)
+            .unwrap(),
+    )
+    .unwrap();
+    let frozen = source.prepare_update(&operation);
+    assert_eq!(
+        frozen.tabs[0].panes.len(),
+        2,
+        "only the bar and terminal migrate"
+    );
+    assert_eq!(frozen.tabs.len(), 1);
+    let snapshot = session.0.path().join("compact-snapshot.json");
+    source
+        .request(
+            &operation,
+            UpdateCommand::ReleaseMigration {
+                snapshot: snapshot.clone(),
+                forward_agent_reports: false,
+                destination_pane_metadata: false,
+            },
+        )
+        .unwrap();
+    let (mut destination, _) = target(&session, &inventory, &operation);
+    let bootstrap = destination
+        .request(&operation, UpdateCommand::Identity)
+        .unwrap();
+    assert_eq!(bootstrap["requesting_client"].as_u64(), Some(old_id));
+    destination
+        .request(
+            &operation,
+            UpdateCommand::AdoptMigration {
+                snapshot: snapshot.clone(),
+            },
+        )
+        .unwrap();
+    if rollback {
+        destination
+            .request(&operation, UpdateCommand::AbortMigration)
+            .unwrap();
+        source
+            .request(&operation, UpdateCommand::AdoptMigration { snapshot })
+            .unwrap();
+        source
+            .request(&operation, UpdateCommand::FinishMigration)
+            .unwrap();
+    } else {
+        source
+            .request(
+                &operation,
+                UpdateCommand::RenameSession {
+                    name: "retired-update".into(),
+                },
+            )
+            .unwrap();
+        destination
+            .request(
+                &operation,
+                UpdateCommand::RenameSession { name: NAME.into() },
+            )
+            .unwrap();
+        destination
+            .request(&operation, UpdateCommand::FinishMigration)
+            .unwrap();
+    }
+    let (mut fresh, new_id) = attach(false);
+    assert_ne!(old_id, new_id);
+    let first = toggle(&mut fresh, true);
+    toggle(&mut fresh, false);
+    assert_ne!(first, toggle(&mut fresh, true));
+    if rollback {
+        return;
+    }
+    source
+        .sender
+        .send_client_msg(ClientToServerMsg::KillSession)
+        .unwrap();
+    assert_server_exited(inventory.server_pid);
+}

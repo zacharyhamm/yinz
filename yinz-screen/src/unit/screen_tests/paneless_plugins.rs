@@ -130,6 +130,7 @@ impl Harness {
         let placed = self
             .screen
             .add_plugin(
+                false,
                 Some(true),
                 false,
                 ReplacedPane::Suppress,
@@ -648,11 +649,13 @@ fn assert_reload_waits_when_no_tab_survives(client: Option<ClientId>) {
         should_focus_plugin: focus,
         client_id: client,
         completion_tx: completion,
+        owned_tooltip: _,
         stated_overlay_placement: overlay,
     } = *request;
     assert!(harness
         .screen
         .add_plugin(
+            false,
             should_float,
             in_place,
             replaced,
@@ -738,6 +741,7 @@ fn assert_deferred_reload_preserves_initialization_and_errors(
             should_focus_plugin: Some(false),
             client_id: launch_client,
             completion_tx: Some(completion),
+            owned_tooltip: false,
             stated_overlay_placement: Some(OverlayPlacement::dismissible(None)),
         })),
         ScreenInstruction::SetSelectable(pane_id, false),
@@ -907,6 +911,7 @@ fn an_add_plugin_parked_for_a_client_is_dropped_when_the_plugin_goes_paneless() 
             should_focus_plugin: None,
             client_id: None,
             completion_tx: Some(completion),
+            owned_tooltip: false,
             stated_overlay_placement: None,
         })));
 
@@ -2605,4 +2610,209 @@ fn attachment_generation_layout_lands_after_requester_departure() {
             client != CLIENT
         );
     }
+}
+
+fn add_compact_tooltip(harness: &mut Harness, actor: ClientId) -> bool {
+    harness
+        .screen
+        .add_plugin(
+            true,
+            Some(true),
+            false,
+            ReplacedPane::Suppress,
+            run("yinz:compact-bar"),
+            Some("Normal".into()),
+            None,
+            PLUGIN,
+            None,
+            None,
+            false,
+            None,
+            Some(false),
+            Some(actor),
+            None,
+            None,
+            &mut harness.pending,
+        )
+        .unwrap()
+}
+
+#[test]
+fn compact_tooltip_rejects_recycled_attachment_before_placement() {
+    let mut harness = Harness::new();
+    let stale =
+        ClientId::for_attachment(1, yinz_types::internal_ids::AttachmentGeneration([7; 16]));
+    assert!(!add_compact_tooltip(&mut harness, stale));
+    assert!(!harness.has_pane(PLUGIN));
+    assert!(harness.pending.waiting_for_client.is_empty());
+    assert!(closes_pty_pane(&harness.pty_instructions(), PLUGIN));
+}
+
+#[test]
+fn compact_tooltip_is_local_across_tabs_and_absent_from_persistent_slots() {
+    let mut harness = Harness::new();
+    let peer = ClientId::new(2);
+    harness.screen.add_client(peer).unwrap();
+    assert!(add_compact_tooltip(&mut harness, CLIENT));
+    let screen = &mut harness.screen;
+    let id = PaneId::Plugin(PLUGIN);
+    let tab_id = TabId::new(0);
+    let tab = &screen.core.tabs[&tab_id];
+    let run = tab.get_pane_with_id(id).unwrap().invoked_with().clone();
+    assert_eq!(tab.find_plugin_by(|_, r| r == &run), None);
+    for purpose in [
+        crate::screen::LayoutPurpose::Dump,
+        crate::screen::LayoutPurpose::SessionSave,
+        crate::screen::LayoutPurpose::Warp,
+    ] {
+        let (tiled, floating, _) = screen.tab_panes_for_layout(tab_id, tab, false, purpose);
+        assert!(floating.is_empty());
+        assert_eq!(tiled.len(), 1);
+    }
+    assert!(
+        matches!(screen.prepare_pane_group(Some(id),CLIENT),Err(reason) if reason.contains("attachment"))
+    );
+    let (_, terminals, warp) = screen
+        .check_tab_can_be_warped(Some(tab_id), CLIENT)
+        .unwrap();
+    assert_eq!(terminals, vec![TerminalId::new(1)]);
+    assert!(!warp.slots.contains(&id));
+    assert!(!screen
+        .targeted_plugin_ids(peer, EventType::TabUpdate)
+        .contains(&PLUGIN));
+    new_tab(screen, 2, LAYOUT_TAB);
+    assert_eq!(
+        screen
+            .targeted_plugin_ids(CLIENT, EventType::TabUpdate)
+            .iter()
+            .filter(|p| **p == PLUGIN)
+            .count(),
+        1
+    );
+    screen.remove_client(CLIENT).unwrap();
+    assert!(!harness.has_pane(PLUGIN));
+}
+
+#[test]
+fn compact_tooltip_retires_before_migration_inventory() {
+    let mut harness = Harness::new();
+    assert!(add_compact_tooltip(&mut harness, CLIENT));
+    let (reply, _result) = crossbeam::channel::bounded(1);
+    harness
+        .screen
+        .session_migration(yinz_bus::migration::ScreenRequest::PrepareUpdate {
+            operation: uuid::Uuid::new_v4().to_string(),
+            client: CLIENT,
+            reply,
+        });
+    assert!(!harness.has_pane(PLUGIN));
+    let (_, _, terminals, _) = harness.screen.migration_inventory(CLIENT).unwrap();
+    assert_eq!(terminals, vec![TerminalId::new(1)]);
+}
+
+#[test]
+fn compact_tooltip_override_requires_an_ordinary_allocation_then_reuses_it() {
+    let mut harness = Harness::new();
+    assert!(add_compact_tooltip(&mut harness, CLIENT));
+    let tab = harness.screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
+    let owned = PaneId::Plugin(PLUGIN);
+    let ordinary = PluginId::new(9);
+    let plugin = run("yinz:compact-bar");
+    let layout = TiledPaneLayout::default();
+    let slot = yinz_types::input::layout::FloatingPaneLayout {
+        run: Some(Run::Plugin(plugin.clone())),
+        ..Default::default()
+    };
+    let slots = vec![slot.clone()];
+    let focus = tab.get_active_pane_id(CLIENT);
+    assert!(
+        crate::screen::find_already_running_panes(&layout, &slots, tab)
+            .1
+            .is_empty()
+    );
+    assert!(tab
+        .validate_override_layout(
+            &layout,
+            &slots,
+            &[],
+            &[],
+            &HashMap::new(),
+            true,
+            true,
+            CLIENT
+        )
+        .is_err());
+    assert_eq!(tab.get_active_pane_id(CLIENT), focus);
+    for (retain, allocations) in [
+        (true, HashMap::from([(plugin.clone(), vec![ordinary])])),
+        (true, HashMap::new()),
+        (false, HashMap::new()),
+    ] {
+        tab.override_layout(
+            layout.clone(),
+            slots.clone(),
+            None,
+            None,
+            vec![],
+            vec![],
+            allocations,
+            true,
+            retain,
+            CLIENT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(tab.find_plugin(&plugin), Some(PaneId::Plugin(ordinary)));
+        assert_eq!(tab.get_pane_with_id(owned).is_some(), retain);
+        assert_eq!(
+            crate::screen::find_already_running_panes(&layout, &[slot.clone(), slot.clone()], tab)
+                .1,
+            vec![0]
+        );
+    }
+}
+
+#[test]
+fn compact_tooltip_hidden_companion_rejects_group_warp_and_keeps_terminal() {
+    use yinz_types::data::{WarpHiddenPane, WarpRelationships};
+    let mut harness = Harness::new();
+    assert!(add_compact_tooltip(&mut harness, CLIENT));
+    let root = PaneId::Terminal(TerminalId::new(1));
+    let child = PaneId::Plugin(PLUGIN);
+    let tab = TabId::new(0);
+    harness
+        .screen
+        .core
+        .tabs
+        .get_mut(&tab)
+        .unwrap()
+        .restore_warp_relationships(
+            &[root, child],
+            &WarpRelationships {
+                hidden: vec![WarpHiddenPane {
+                    pane: 1,
+                    restored_by: Some(0),
+                    is_scrollback_editor: false,
+                }],
+                stacks: vec![],
+            },
+        )
+        .unwrap();
+    harness.pty_instructions();
+    assert!(
+        matches!(harness.screen.prepare_pane_group(Some(root),CLIENT),Err(reason) if reason.contains("attachment"))
+    );
+    assert!(harness.pty_instructions().is_empty());
+    let (_, terminals, prepared) = harness
+        .screen
+        .check_tab_can_be_warped(Some(tab), CLIENT)
+        .unwrap();
+    assert_eq!(terminals, vec![TerminalId::new(1)]);
+    assert_eq!(prepared.slots, vec![root]);
+    assert!(harness.has_pane(PLUGIN));
+    harness.screen.retire_tooltips(Some(CLIENT));
+    assert!(!harness.has_pane(PLUGIN));
+    assert!(harness.screen.core.tabs[&tab]
+        .get_pane_with_id(root)
+        .is_some());
 }

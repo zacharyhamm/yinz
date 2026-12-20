@@ -498,6 +498,13 @@ impl Screen {
                 plugin_ids.push(*bg_pid);
             }
         }
+        for (id, owner) in self.core.tabs.values().flat_map(|tab| tab.owned_tooltips()) {
+            if owner != client_id || !self.core.active_tab_ids.contains_key(&client_id) {
+                plugin_ids.retain(|p| *p != id);
+            } else if event_type == EventType::TabUpdate && !plugin_ids.contains(&id) {
+                plugin_ids.push(id);
+            }
+        }
         plugin_ids
     }
     /// Broadcast a ModeUpdate event to active-tab plugins and subscribed background plugins.

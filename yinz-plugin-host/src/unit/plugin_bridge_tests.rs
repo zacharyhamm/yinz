@@ -25,6 +25,7 @@ fn shown() -> PaneRequest {
         client_id: None,
         completion: None,
         overlay: None,
+        owned_tooltip: false,
         reserved_slot: None,
     }))
 }
@@ -12805,4 +12806,127 @@ fn shared_reload_reselects_detached_owner_before_load() {
         assert_eq!(actor, peer);
         assert_eq!(load_actors(replacement), [peer]);
     }
+}
+
+#[test]
+fn compact_tooltip_queued_pair_retires_only_its_own_id() {
+    let mut test = TestBridge::new();
+    let (loader, actor) = (ClientId::new(1), ClientId::new(2));
+    test.connect(&[loader, actor]);
+    let mut run = RunPlugin {
+        location: RunPluginLocation::Yinz(PluginTag::new("compact-bar")),
+        ..Default::default()
+    };
+    run.configuration.insert("shared", "true");
+    run.configuration.insert("tooltip", "Ctrl y");
+    let (parent, _) = test
+        .bridge
+        .load_plugin(
+            &Some(run.clone()),
+            None,
+            Size { rows: 1, cols: 120 },
+            None,
+            false,
+            Some(loader),
+            shown(),
+        )
+        .unwrap();
+    test.finish_reload(parent);
+    let instance = test.instance_id(parent, loader);
+    let (_, generation) = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .instance_generation(parent, instance)
+        .unwrap();
+    let (shutdown, _rx) = tokio::sync::mpsc::channel(1);
+    let toggle = |bridge: &mut PluginBridge| {
+        let mut config = run.configuration.inner().clone();
+        config.insert("is_tooltip".into(), "true".into());
+        bridge
+            .compact_launch(
+                parent,
+                (actor, instance, Some(generation)),
+                yinz_types::data::MessageToPlugin {
+                    message_name: "toggle_persisted_tooltip".into(),
+                    plugin_config: config,
+                    ..Default::default()
+                },
+                shutdown.clone(),
+            )
+            .unwrap();
+    };
+    let child = PluginId::new(test.bridge.next_plugin_id);
+    test.bridge.plugin_executor.register_plugin(child);
+    let release = test.hold_executor(child);
+    toggle(&mut test.bridge);
+    let before = test.bridge.cached_events_for_pending_plugins[&child].len();
+    for destination in [Some(child), None] {
+        test.bridge
+            .pipe_messages(
+                vec![(
+                    destination,
+                    Some(actor),
+                    PipeMessage::new(
+                        PipeSource::Plugin(parent),
+                        "toggle_persisted_tooltip",
+                        &None,
+                        &None,
+                        true,
+                    ),
+                )],
+                shutdown.clone(),
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        test.bridge.cached_events_for_pending_plugins[&child].len(),
+        before
+    );
+    toggle(&mut test.bridge);
+    assert!(test.bridge.closing_tooltips.contains(&child));
+    let replacement = PluginId::new(test.bridge.next_plugin_id);
+    toggle(&mut test.bridge);
+    assert_ne!(replacement, child);
+    release.send(()).unwrap();
+    test.finish_reload(child);
+    test.finish_reload(replacement);
+    let closes: Vec<_> = test
+        .receiver::<ScreenInstruction>()
+        .try_iter()
+        .filter_map(|(event, _)| match event {
+            ScreenInstruction::CloseSelf(id, client) => Some((id, client)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closes, vec![(child, actor)]);
+    test.bridge.unload_plugin(child).unwrap();
+    assert_eq!(
+        test.bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .owner_client_ids_of_plugin_id(replacement),
+        vec![actor]
+    );
+    assert!(!test.bridge.plugin_is_shared(&replacement));
+    assert!(test
+        .bridge
+        .instances_for_run(&test.bridge.tooltips[&replacement].1)
+        .is_empty());
+    test.bridge.remove_client(actor);
+    let recycled = ClientId::for_attachment(
+        2,
+        yinz_types::render_negotiation::AttachmentGeneration([9; 16]),
+    );
+    test.connect(&[loader, recycled]);
+    // A queued callback from the old attachment must not create a child for its successor.
+    toggle(&mut test.bridge);
+    assert!(test.bridge.tooltips.is_empty());
+    assert!(!test
+        .bridge
+        .cached_events_for_pending_plugins
+        .contains_key(&replacement));
 }

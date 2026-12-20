@@ -237,11 +237,28 @@ impl Screen {
         self.remove_client_inner(client_id, was_attached)
     }
 
+    pub(super) fn retire_tooltips(&mut self, departing: Option<ClientId>) {
+        let ids: Vec<_> = self
+            .core
+            .tabs
+            .values()
+            .flat_map(|tab| tab.owned_tooltips())
+            .filter_map(|(id, owner)| departing.is_none_or(|c| c == owner).then_some(id))
+            .collect();
+        for id in ids {
+            self.remove_plugin_pane_quietly(id);
+            // Disconnect unloads on the host too. Migration keeps the attachment alive.
+            if departing.is_none() {
+                self.unload_paneless_plugin(id);
+            }
+        }
+    }
     pub(super) fn remove_client_inner(
         &mut self,
         client_id: ClientId,
         clean_panes: bool,
     ) -> Result<()> {
+        self.retire_tooltips(Some(client_id));
         self.core.focus_before_web_mutation.remove(&client_id);
         self.notices.clear_return_target(client_id);
         let err_context = || format!("failed to remove client {client_id}");
