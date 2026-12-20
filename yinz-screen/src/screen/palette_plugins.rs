@@ -252,6 +252,43 @@ impl CommandPaletteState {
         );
     }
 
+    fn scope(&self, provider: &ProviderKey) -> Scope {
+        Scope {
+            registration: provider.1.clone(),
+            opening: self.plugins.opening,
+            view: self.widget.view(),
+            revision: self.plugins.revision,
+        }
+    }
+
+    fn schedule_source_refresh(
+        &self,
+        senders: &yinz_bus::thread_bus::ThreadSenders,
+        client: ClientId,
+    ) {
+        if let Some(Nested {
+            display: View::Actions {
+                source: Some(_), ..
+            },
+            provider,
+            ..
+        }) = self.plugins.views.get(&self.widget.view())
+        {
+            let scope = self.scope(provider);
+            let senders = senders.clone();
+            crate::global_async_runtime::get_tokio_runtime().spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                senders
+                    .send_to_screen(ScreenInstruction::CommandPalette(Instruction::Refresh {
+                        client,
+                        scope,
+                    }))
+                    .context("refreshing visible palette source")
+                    .non_fatal();
+            });
+        }
+    }
+
     fn request(
         &mut self,
         senders: &yinz_bus::thread_bus::ThreadSenders,
@@ -261,12 +298,7 @@ impl CommandPaletteState {
         execution: Option<Execution>,
         source: Option<String>,
     ) {
-        let scope = Scope {
-            registration: provider.1.clone(),
-            opening: self.plugins.opening,
-            view: self.widget.view(),
-            revision: self.plugins.revision,
-        };
+        let scope = self.scope(&provider);
         let viewport = source.as_ref().and_then(|_| {
             let nested = self.plugins.views.get(&self.widget.view())?;
             let View::Actions { actions, .. } = &nested.display else {
@@ -514,6 +546,7 @@ impl Screen {
         };
         if *outcome == Outcome::Cancel {
             state.cancel_requests(&self.core.bus.senders, client);
+            state.schedule_source_refresh(&self.core.bus.senders, client);
             state.sections(&self.palette.palette_providers);
             return true;
         }
@@ -1362,28 +1395,7 @@ impl Screen {
                 },
             }
         }
-        if matches!(
-            state.plugins.views.get(&scope.view),
-            Some(Nested {
-                display: View::Actions {
-                    source: Some(_),
-                    ..
-                },
-                ..
-            })
-        ) {
-            let senders = self.core.bus.senders.clone();
-            crate::global_async_runtime::get_tokio_runtime().spawn(async move {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                senders
-                    .send_to_screen(ScreenInstruction::CommandPalette(Instruction::Refresh {
-                        client,
-                        scope,
-                    }))
-                    .context("refreshing visible palette source")
-                    .non_fatal();
-            });
-        }
+        state.schedule_source_refresh(&self.core.bus.senders, client);
         state.sections(&self.palette.palette_providers);
         true
     }

@@ -4617,13 +4617,16 @@ fn provider_refresh_highlights_the_best_match_of_a_new_query() {
     // The rows still answer the old query, so painting them does not hold one.
     view.paint();
     assert_eq!(view.palette.held_id(), None);
+    assert_eq!(view.enter(), None);
     view.reply(&["c", "b"]);
     assert_eq!(view.highlighted(), Some("c"));
+    assert_eq!(view.enter().as_deref(), Some("c"));
 
     // A row chosen after the edit stays.
     view.palette.insert_text("r");
     key(&mut view.palette, BareKey::Down);
     assert_eq!(view.palette.held_id(), Some("b"));
+    assert_eq!(view.enter().as_deref(), Some("b"));
     view.reply(&["a", "c", "b"]);
     assert_eq!(view.highlighted(), Some("b"));
     view.palette.insert_text("s");

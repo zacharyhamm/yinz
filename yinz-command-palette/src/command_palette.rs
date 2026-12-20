@@ -1861,12 +1861,11 @@ impl CommandPalette {
             },
             BareKey::Enter if key.has_no_modifiers() => {
                 if let Some(entry) = self.selected_entry() {
-                    if self
-                        .frame
-                        .source
-                        .as_ref()
-                        .is_some_and(|source| source.await_draw)
-                    {
+                    if self.frame.source.as_ref().is_some_and(|source| {
+                        source.await_draw
+                            || (!self.frame.selection_explicit
+                                && source.answered.as_deref() != Some(self.query()))
+                    }) {
                         return Outcome::None;
                     }
                     if self.is_status(&entry.id) {

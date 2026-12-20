@@ -679,7 +679,10 @@ fn rename_form(host: &mut Host<'_>) -> Response {
 
 fn validate_name(host: &mut Host<'_>, name: &str) -> Result<(), Error> {
     if name.trim().is_empty()
-        || matches!(name, "." | "..")
+        || matches!(
+            name,
+            "." | ".." | ".session-locks" | ".session-creation-locks"
+        )
         || name.contains('/')
         || single_line(name) != name
         || (name.starts_with("pty-broker-v") && name.ends_with(".sock"))

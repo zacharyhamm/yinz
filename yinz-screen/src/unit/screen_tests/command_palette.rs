@@ -10720,9 +10720,21 @@ fn plugin_palette_escape_cancels_the_running_action() {
         })
         .expect("the row's action");
     assert!(running.load(Ordering::Acquire));
+    let ticks = palette_actions_receiver(&mut view.screen);
     view.key(BareKey::Esc);
     assert!(!running.load(Ordering::Acquire));
     assert!(view.screen.palette.command_palettes.contains_key(&CLIENT));
+
+    let (instruction, _) = ticks
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let ScreenInstruction::CommandPalette(tick) = instruction else {
+        panic!("expected the next source refresh");
+    };
+    assert!(view.screen.plugin_palette_instruction(tick));
+    assert_eq!(view.discovered().as_deref(), Some("a"));
+    view.reply(&["a", "new-tab"]);
+    assert!(view.paint().contains("new-tab"));
 }
 
 #[test]

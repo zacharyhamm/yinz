@@ -843,13 +843,19 @@ fn command_palette_new_session_validates_then_hands_off_name_and_directory() {
     });
     yinz.send_stdin(b"\x1b[A");
     yinz.send_stdin(&keys::ctrl('u'));
-    let name = format!("{}-new", yinz.session_name());
-    yinz.send_stdin(name.as_bytes());
-    yinz.send_stdin(b"\r\x1b[B\r");
+    yinz.send_stdin(b".session-locks\r\x1b[B\r");
     yinz.wait_until("configuration preserves name", |s| {
-        s.contains("Layout (type to search)") && s.contains(&name)
+        s.contains("Layout (type to search)") && s.contains(".session-locks")
     });
     yinz.send_stdin(b"\r\r/tmp\r\r");
+    yinz.wait_until("reserved name rejected with configuration intact", |s| {
+        s.contains("valid session name") && s.contains("Default") && s.contains("/tmp")
+    });
+    yinz.send_stdin(b"\x1b[A\x1b[A\x1b[A");
+    yinz.send_stdin(&keys::ctrl('u'));
+    let name = format!("{}-new", yinz.session_name());
+    yinz.send_stdin(name.as_bytes());
+    yinz.send_stdin(b"\r\r\r\r");
     let connection = yinz.take_session_switch();
     assert_eq!(
         connection.name.as_ref().map(|name| name.as_str()),
