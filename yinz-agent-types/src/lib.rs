@@ -241,7 +241,7 @@ impl AgentSource {
 pub struct AgentSpawnSpec {
     /// Run in the explicitly prepared project Bubblewrap environment.
     pub bubblewrap: bool,
-    /// The agent to run, by kind: `claude`, `codex`, `pi`, `cursor`, `muse`, `opencode`,
+    /// The agent to run, by kind: `claude`, `codex`, `pi`, `cursor`, `muse`,
     /// or any other name the agent detection would recognise. Resolved to a program by
     /// `agent::launch::binary_for`.
     pub kind: Option<String>,
@@ -256,7 +256,7 @@ pub struct AgentSpawnSpec {
     /// Optional reasoning effort, translated by the shared launch planner.
     pub effort: Option<String>,
     /// An opening prompt: the last positional argument for `claude`, `codex` and
-    /// `cursor-agent`, and `--prompt <prompt>` for `opencode`.
+    /// `cursor-agent`.
     pub prompt: Option<String>,
     /// The branch to create. Absent means no Git work at all: run where we are.
     pub branch: Option<String>,
@@ -278,9 +278,7 @@ pub struct AgentSpawnSpec {
     pub env: BTreeMap<String, String>,
     /// How much the agent may do without asking, in the agent's own terms - see
     /// `agent::launch::shape_args` for what each kind accepts. `skip` is understood by every
-    /// kind that has a way to turn permissions off. `opencode` has no full bypass, so its
-    /// `skip` and `auto` both become `--auto`, which approves only what is not explicitly
-    /// denied.
+    /// kind that has a way to turn permissions off.
     pub permission_mode: Option<String>,
     /// A session to resume: an id, or `last` for the most recent.
     pub resume: Option<String>,
@@ -367,10 +365,8 @@ pub mod hook_model;
 pub use hook_model::AgentHook;
 mod hook_wire;
 pub use hook_wire::codex_hooks_ready;
-pub mod opencode;
 pub mod provider;
-pub mod tool_capture;
-pub use opencode::*;
 pub mod report;
+pub mod tool_capture;
 
 pub mod program_status;

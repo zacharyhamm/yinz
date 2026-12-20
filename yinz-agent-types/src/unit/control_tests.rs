@@ -2020,7 +2020,7 @@ fn web_slash_input_types_arbitrary_tokens_and_pastes_arguments() {
             (b"/plan".to_vec(), b" args".to_vec())
         );
     }
-    for kind in ["opencode", "agy", "muse", "custom"] {
+    for kind in ["agy", "muse", "custom"] {
         assert!(web_slash_input(kind, "/plan")
             .unwrap_err()
             .contains("unsupported"));

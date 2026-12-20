@@ -34,7 +34,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -91,7 +91,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -155,7 +155,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -221,7 +221,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -273,7 +273,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -332,7 +332,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -403,7 +403,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -462,7 +462,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Bash git",
@@ -521,7 +521,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -599,7 +599,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -656,7 +656,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -713,7 +713,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -763,7 +763,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -821,7 +821,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -892,7 +892,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -949,7 +949,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1006,7 +1006,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1064,7 +1064,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1136,7 +1136,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1207,7 +1207,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1264,7 +1264,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1328,7 +1328,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1385,7 +1385,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -1456,7 +1456,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1534,7 +1534,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1591,7 +1591,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1648,7 +1648,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1720,7 +1720,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1784,7 +1784,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1842,7 +1842,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1899,7 +1899,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -1951,7 +1951,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Bash git",
@@ -2008,7 +2008,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -2072,7 +2072,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -2138,7 +2138,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -2210,7 +2210,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -2288,7 +2288,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -2309,245 +2309,6 @@
           "new-other-prompt": "\"status_unavailable\" matches=false acknowledges=false",
           "new-unpinned": "\"status_unavailable\" matches=false acknowledges=false",
           "accepted": "null matches=false acknowledges=true",
-          "accepted-other-turn": "null matches=false acknowledges=false"
-        }
-      }
-    },
-    "opencode-pre-tool-use-translated": {
-      "hook_state": "Busy",
-      "waiting_needs_a_person": true,
-      "hook_detail": "Bash cargo",
-      "tool_summary": "Bash cargo",
-      "waiting_detail": null,
-      "question_text": null,
-      "is_claude_interruption": false,
-      "is_worker": false,
-      "pruned": {
-        "pruned(),64,512,262144": "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"ses_1\",\"source\":null,\"cwd\":\"/work\",\"notification_type\":null,\"tool_use_id\":\"call_1\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cargo build --release\"},\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null}",
-        "0": "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"ses_1\",\"source\":null,\"cwd\":\"/work\",\"notification_type\":null,\"tool_use_id\":\"call_1\",\"tool_name\":\"Bash\",\"tool_input\":{},\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null}",
-        "16": "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"ses_1\",\"source\":null,\"cwd\":\"/work\",\"notification_type\":null,\"tool_use_id\":\"call_1\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cargo bui\"},\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null}"
-      },
-      "broadcast": {
-        "input_bytes": 295,
-        "borrowed": true,
-        "raw": "<input>",
-        "event": "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"ses_1\",\"source\":null,\"cwd\":\"/work\",\"notification_type\":null,\"tool_use_id\":\"call_1\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cargo build --release\"},\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null}"
-      },
-      "agent_event": {
-        "pane_id": 7,
-        "kind": "opencode",
-        "hook": "PreToolUse",
-        "session_id": "ses_1",
-        "state": "Busy",
-        "detail": "Bash cargo",
-        "prompt": null,
-        "last_message": null,
-        "tool_name": "Bash",
-        "cwd": "/work",
-        "raw": "<input>"
-      },
-      "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
-          "hook_state_for": "Busy",
-          "hook_wait_reason": "other",
-          "hook_detail_for": "Bash cargo",
-          "hook_outcome": "reported {\"kind\":\"<kind>\",\"state\":\"Busy\",\"source\":\"Reported\",\"detail\":\"Bash cargo\",\"waiting_on\":null,\"wait_needs_a_person\":false,\"cwd\":\"/work\",\"session_id\":\"ses_1\",\"run_id\":null}",
-          "is_claude_task_notification": false
-        }
-      },
-      "observe": {
-        "claude,codex,muse,agy,pi": {
-          "new": "null matches=false acknowledges=false",
-          "new-other-prompt": "null matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
-          "accepted": "null matches=false acknowledges=true",
-          "accepted-other-turn": "null matches=false acknowledges=false"
-        },
-        "custom": {
-          "new": "\"status_unavailable\" matches=false acknowledges=false",
-          "new-other-prompt": "\"status_unavailable\" matches=false acknowledges=false",
-          "new-unpinned": "\"status_unavailable\" matches=false acknowledges=false",
-          "accepted": "null matches=false acknowledges=true",
-          "accepted-other-turn": "null matches=false acknowledges=false"
-        }
-      }
-    },
-    "opencode-session-start-translated": {
-      "hook_state": "Idle",
-      "waiting_needs_a_person": true,
-      "hook_detail": null,
-      "tool_summary": null,
-      "waiting_detail": null,
-      "question_text": null,
-      "is_claude_interruption": false,
-      "is_worker": false,
-      "pruned": {
-        "pruned(),0,16,64,512,262144": "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"\",\"source\":\"startup\",\"cwd\":null,\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null}"
-      },
-      "broadcast": {
-        "input_bytes": 257,
-        "borrowed": true,
-        "raw": "<input>",
-        "event": "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"\",\"source\":\"startup\",\"cwd\":null,\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null}"
-      },
-      "agent_event": {
-        "pane_id": 7,
-        "kind": "opencode",
-        "hook": "SessionStart",
-        "session_id": null,
-        "state": "Idle",
-        "detail": null,
-        "prompt": null,
-        "last_message": null,
-        "tool_name": null,
-        "cwd": null,
-        "raw": "<input>"
-      },
-      "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
-          "hook_state_for": "Idle",
-          "hook_wait_reason": "other",
-          "hook_detail_for": null,
-          "hook_outcome": "reported {\"kind\":\"<kind>\",\"state\":\"Idle\",\"source\":\"Reported\",\"detail\":null,\"waiting_on\":null,\"wait_needs_a_person\":false,\"cwd\":null,\"session_id\":null,\"run_id\":null}",
-          "is_claude_task_notification": false
-        }
-      },
-      "observe": {
-        "claude,codex,muse,agy,pi,custom": {
-          "new": "\"status_unavailable\" matches=false acknowledges=false",
-          "new-other-prompt": "\"status_unavailable\" matches=false acknowledges=false",
-          "new-unpinned": "\"status_unavailable\" matches=false acknowledges=false",
-          "accepted": "\"status_unavailable\" matches=false acknowledges=true",
-          "accepted-other-turn": "\"status_unavailable\" matches=false acknowledges=false"
-        }
-      }
-    },
-    "opencode-message-display-translated": {
-      "hook_state": null,
-      "waiting_needs_a_person": true,
-      "hook_detail": null,
-      "tool_summary": null,
-      "waiting_detail": null,
-      "question_text": null,
-      "is_claude_interruption": false,
-      "is_worker": false,
-      "pruned": {
-        "pruned(),16,64,512,262144": "{\"hook_event_name\":\"MessageDisplay\",\"session_id\":\"ses_1\",\"turn_id\":\"msg_1\",\"source\":null,\"cwd\":\"/work\",\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"message_id\":\"msg_1\",\"index\":0,\"final\":true,\"delta\":\"all done\"}",
-        "0": "{\"hook_event_name\":\"MessageDisplay\",\"session_id\":\"ses_1\",\"turn_id\":\"msg_1\",\"source\":null,\"cwd\":\"/work\",\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"message_id\":\"msg_1\",\"index\":0,\"final\":true,\"delta\":\"\",\"message_incomplete\":true}"
-      },
-      "broadcast": {
-        "input_bytes": 343,
-        "borrowed": true,
-        "raw": "<input>",
-        "event": "{\"hook_event_name\":\"MessageDisplay\",\"session_id\":\"ses_1\",\"turn_id\":\"msg_1\",\"source\":null,\"cwd\":\"/work\",\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"message_id\":\"msg_1\",\"index\":0,\"final\":true,\"delta\":\"all done\"}"
-      },
-      "agent_event": {
-        "pane_id": 7,
-        "kind": "opencode",
-        "hook": "MessageDisplay",
-        "session_id": "ses_1",
-        "state": null,
-        "detail": null,
-        "prompt": null,
-        "last_message": null,
-        "tool_name": null,
-        "cwd": "/work",
-        "raw": "<input>"
-      },
-      "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
-          "hook_state_for": null,
-          "hook_wait_reason": "other",
-          "hook_detail_for": null,
-          "hook_outcome": "nothing",
-          "is_claude_task_notification": false
-        }
-      },
-      "observe": {
-        "claude,codex,muse,agy,pi": {
-          "new": "null matches=false acknowledges=false",
-          "new-other-prompt": "null matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
-          "accepted": "null matches=false acknowledges=true",
-          "accepted-other-turn": "null matches=false acknowledges=false"
-        },
-        "custom": {
-          "new": "\"status_unavailable\" matches=false acknowledges=false",
-          "new-other-prompt": "\"status_unavailable\" matches=false acknowledges=false",
-          "new-unpinned": "\"status_unavailable\" matches=false acknowledges=false",
-          "accepted": "null matches=false acknowledges=true",
-          "accepted-other-turn": "null matches=false acknowledges=false"
-        }
-      }
-    },
-    "opencode-stop-wire": {
-      "hook_state": "Idle",
-      "waiting_needs_a_person": true,
-      "hook_detail": null,
-      "tool_summary": null,
-      "waiting_detail": null,
-      "question_text": null,
-      "is_claude_interruption": false,
-      "is_worker": false,
-      "pruned": {
-        "pruned(),16,64,512,262144": "{\"hook_event_name\":\"Stop\",\"session_id\":\"ses_1\",\"turn_id\":\"msg_1\",\"source\":null,\"cwd\":\"/work\",\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":\"done\",\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null}",
-        "0": "{\"hook_event_name\":\"Stop\",\"session_id\":\"ses_1\",\"turn_id\":\"msg_1\",\"source\":null,\"cwd\":\"/work\",\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":\"\",\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null}"
-      },
-      "broadcast": {
-        "input_bytes": 111,
-        "borrowed": true,
-        "raw": "<input>",
-        "event": "{\"hook_event_name\":\"Stop\",\"session_id\":\"ses_1\",\"turn_id\":\"msg_1\",\"source\":null,\"cwd\":\"/work\",\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":\"done\",\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null}"
-      },
-      "agent_event": {
-        "pane_id": 7,
-        "kind": "opencode",
-        "hook": "Stop",
-        "session_id": "ses_1",
-        "state": "Idle",
-        "detail": null,
-        "prompt": null,
-        "last_message": "done",
-        "tool_name": null,
-        "cwd": "/work",
-        "raw": "<input>"
-      },
-      "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
-          "hook_state_for": "Idle",
-          "hook_wait_reason": "other",
-          "hook_detail_for": null,
-          "hook_outcome": "reported {\"kind\":\"<kind>\",\"state\":\"Idle\",\"source\":\"Reported\",\"detail\":null,\"waiting_on\":null,\"wait_needs_a_person\":false,\"cwd\":\"/work\",\"session_id\":\"ses_1\",\"run_id\":null}",
-          "is_claude_task_notification": false
-        },
-        "claude,agy": {
-          "hook_state_for": "Busy",
-          "hook_wait_reason": "other",
-          "hook_detail_for": null,
-          "hook_outcome": "reported {\"kind\":\"<kind>\",\"state\":\"Busy\",\"source\":\"Reported\",\"detail\":null,\"waiting_on\":null,\"wait_needs_a_person\":false,\"cwd\":\"/work\",\"session_id\":\"ses_1\",\"run_id\":null}",
-          "is_claude_task_notification": false
-        }
-      },
-      "observe": {
-        "claude,agy": {
-          "new": "null matches=false acknowledges=false",
-          "new-other-prompt": "null matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
-          "accepted": "null matches=false acknowledges=true",
-          "accepted-other-turn": "null matches=false acknowledges=false"
-        },
-        "codex,muse,pi": {
-          "new": "null matches=false acknowledges=false",
-          "new-other-prompt": "null matches=false acknowledges=false",
-          "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
-          "accepted": "\"completed\" matches=false acknowledges=true changed={\"finished\":true}",
-          "accepted-other-turn": "null matches=false acknowledges=false"
-        },
-        "custom": {
-          "new": "\"status_unavailable\" matches=false acknowledges=false",
-          "new-other-prompt": "\"status_unavailable\" matches=false acknowledges=false",
-          "new-unpinned": "\"status_unavailable\" matches=false acknowledges=false",
-          "accepted": "\"completed\" matches=false acknowledges=true changed={\"finished\":true}",
           "accepted-other-turn": "null matches=false acknowledges=false"
         }
       }
@@ -2586,7 +2347,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -2658,7 +2419,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -2736,7 +2497,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -2787,7 +2548,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -2851,7 +2612,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -2908,7 +2669,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -2979,7 +2740,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -3029,7 +2790,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -3087,7 +2848,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -3158,7 +2919,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -3217,7 +2978,7 @@
       },
       "agent_event": {
         "pane_id": 7,
-        "kind": "opencode",
+        "kind": "custom",
         "hook": "PreToolUse",
         "session_id": null,
         "state": "Busy",
@@ -3229,7 +2990,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -3267,7 +3028,7 @@
       },
       "agent_event": {
         "pane_id": 7,
-        "kind": "opencode",
+        "kind": "custom",
         "hook": "PreToolUse",
         "session_id": null,
         "state": "Busy",
@@ -3279,7 +3040,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -3329,7 +3090,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -3382,7 +3143,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": "AskUserQuestion",
@@ -3448,7 +3209,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": "AskUserQuestion",
@@ -3515,7 +3276,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": "AskUserQuestion",
@@ -3581,7 +3342,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": "request_user_input",
@@ -3647,7 +3408,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": "ask_question",
@@ -3713,7 +3474,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": "AskUserQuestion",
@@ -3780,7 +3541,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": "AskUserQuestion",
@@ -3848,7 +3609,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": "ExitPlanMode",
@@ -3913,7 +3674,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -3993,7 +3754,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Read main.rs",
@@ -4053,7 +3814,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Edit very_long_file_name_tha…",
@@ -4112,7 +3873,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Write relative.txt",
@@ -4171,7 +3932,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "NotebookEdit analysis.ipynb",
@@ -4229,7 +3990,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Read /",
@@ -4287,7 +4048,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Read",
@@ -4346,7 +4107,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "view_file README.md",
@@ -4405,7 +4166,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "write_to_file new.rs",
@@ -4464,7 +4225,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "replace_file_content badname.rs",
@@ -4523,7 +4284,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "run_command cargo",
@@ -4582,7 +4343,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Bash git",
@@ -4640,7 +4401,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Bash",
@@ -4697,7 +4458,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Bash",
@@ -4756,7 +4517,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Bash /opt/toolchains/bin/a-r…",
@@ -4814,7 +4575,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "MyTool",
@@ -4872,7 +4633,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -4931,7 +4692,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -4997,7 +4758,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -5063,7 +4824,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -5122,7 +4883,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -5188,7 +4949,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -5247,7 +5008,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -5320,7 +5081,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -5377,7 +5138,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -5437,7 +5198,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -5503,7 +5264,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Bash cargo",
@@ -5562,7 +5323,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Bash cargo",
@@ -5621,7 +5382,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Bash cargo",
@@ -5680,7 +5441,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Bash cargo",
@@ -5739,7 +5500,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Bash cargo",
@@ -5798,7 +5559,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Bash cargo",
@@ -5857,7 +5618,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Edit lib.rs",
@@ -5916,7 +5677,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Edit lib.rs",
@@ -5975,7 +5736,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -6055,7 +5816,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -6135,7 +5896,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Bash cargo",
@@ -6194,7 +5955,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "permission",
           "hook_detail_for": "Bash cargo",
@@ -6253,7 +6014,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -6333,7 +6094,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -6413,7 +6174,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -6493,7 +6254,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -6573,7 +6334,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -6653,7 +6414,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -6733,7 +6494,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -6798,7 +6559,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -6864,7 +6625,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -6937,7 +6698,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -7009,7 +6770,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -7073,7 +6834,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7137,7 +6898,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7209,7 +6970,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7295,7 +7056,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7367,7 +7128,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7446,7 +7207,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7525,7 +7286,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7604,7 +7365,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7683,7 +7444,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7755,7 +7516,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7834,7 +7595,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7885,7 +7646,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -7950,7 +7711,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8021,7 +7782,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8099,7 +7860,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8177,7 +7938,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8242,7 +8003,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8306,7 +8067,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8372,7 +8133,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": "AskUserQuestion",
@@ -8431,7 +8192,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "permission",
           "hook_detail_for": null,
@@ -8502,7 +8263,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8560,7 +8321,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8631,7 +8392,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8704,7 +8465,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8791,7 +8552,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8870,7 +8631,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -8949,7 +8710,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9021,7 +8782,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9074,7 +8835,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9153,7 +8914,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9231,7 +8992,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9295,7 +9056,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9352,7 +9113,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9410,7 +9171,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9489,7 +9250,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9570,7 +9331,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9665,7 +9426,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Waiting",
           "hook_wait_reason": "question",
           "hook_detail_for": null,
@@ -9739,7 +9500,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9820,7 +9581,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": null,
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9879,7 +9640,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -9954,7 +9715,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,agy,custom": {
           "hook_state_for": "Busy",
           "hook_wait_reason": "other",
           "hook_detail_for": "Bash cargo",
@@ -10013,7 +9774,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,
@@ -10086,7 +9847,7 @@
         "raw": "<input>"
       },
       "kinds": {
-        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,custom": {
           "hook_state_for": "Idle",
           "hook_wait_reason": "other",
           "hook_detail_for": null,

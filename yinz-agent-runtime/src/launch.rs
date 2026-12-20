@@ -42,9 +42,7 @@ impl OfferedProvider {
         if let Some(&builtin) = OFFERED.iter().find(|&&builtin| builtin == kind) {
             return Some(Self::Builtin(builtin));
         }
-        provider(kind)
-            .filter(|provider| provider.kind == kind)
-            .map(Self::Custom)
+        crate::provider::registered_provider(kind).map(Self::Custom)
     }
 
     /// A live pane can report a recognized builtin that the new-agent picker omits.

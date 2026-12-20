@@ -1836,7 +1836,7 @@ fn plugin_cli_targets_resolve_managed_names_and_explicit_paths() {
         std::fs::write(root.join(name), "(define invalid").unwrap();
     }
     std::fs::write(managed.join("fallback.scm"), "(define valid 1)").unwrap();
-    std::fs::write(root.join("config.kdl"), format!("user_plugin_dir \"{}\"\nplugins {{ fallback location=\"file:fallback.scm\"; selected location=\"file:{}\"; builtin location=\"yinz:agent-opencode\"; wasm location=\"file:missing.wasm\"; }}\n", managed.display(), root.join("selected.scm").display())).unwrap();
+    std::fs::write(root.join("config.kdl"), format!("user_plugin_dir \"{}\"\nplugins {{ fallback location=\"file:fallback.scm\"; selected location=\"file:{}\"; builtin location=\"yinz:status-bar\"; wasm location=\"file:missing.wasm\"; }}\n", managed.display(), root.join("selected.scm").display())).unwrap();
     for name in ["foo", "foo.scm", "folder/foo", "fallback"] {
         let report = success(
             command(root)
@@ -1860,15 +1860,26 @@ fn plugin_cli_targets_resolve_managed_names_and_explicit_paths() {
     assert!(!out.status.success());
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(!report["diagnostics"].as_array().unwrap().is_empty());
-    for alias in ["builtin", "wasm"] {
-        failure(
-            command(root)
-                .args(["--config", "config.kdl", "plugins", "check", alias])
-                .output()
-                .unwrap(),
-            "unsupported",
-        );
-    }
+    success(
+        command(root)
+            .args([
+                "--config",
+                "config.kdl",
+                "plugins",
+                "check",
+                "builtin",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    failure(
+        command(root)
+            .args(["--config", "config.kdl", "plugins", "check", "wasm"])
+            .output()
+            .unwrap(),
+        "unsupported",
+    );
     success(
         command(root)
             .args([
@@ -2231,7 +2242,8 @@ fn plugin_reload_headless_reserved_paths_preserve_instance() {
     let duplicate_id = format!("plugin_{}", duplicate["plugins"][0]["id"].as_u64().unwrap());
     let stopped = success(session.run(&["plugins", "stop", &duplicate_id, "--json"], None));
     assert_eq!(stopped["plugins"][0]["state"], "stopped");
-    let builtin = success(session.run(&["plugins", "log", "yinz:agent-opencode", "--json"], None));
+    success(session.run(&["plugins", "start", "yinz:agent-policy", "--json"], None));
+    let builtin = success(session.run(&["plugins", "log", "yinz:agent-policy", "--json"], None));
     assert!(builtin["runtime"].as_str().unwrap().starts_with("plugin_"));
 }
 
@@ -2815,15 +2827,18 @@ plugins {{
         .unwrap();
         let builtin = root.join("yinz/plugins/builtins");
         fs::create_dir_all(&builtin).unwrap();
-        fs::create_dir(root.join("plugins/agent-opencode")).unwrap();
-        fs::copy(&file, root.join("plugins/agent-opencode/plugin.kdl")).unwrap();
         fs::write(builtin.join("agent-opencode.scm"), "; builtin").unwrap();
         fs::copy(
             root.join("plugins/demo.test.scm"),
             builtin.join("agent-opencode.test.scm"),
         )
         .unwrap();
-        for name in ["demo", "demo.scm", "agent-opencode"] {
+        assert!(
+            !run(&["test", "agent-opencode", "--kind", "unit", "--json"])
+                .status
+                .success()
+        );
+        for name in ["demo", "demo.scm"] {
             assert_eq!(
                 success(run(&["test", name, "--kind", "unit", "--json"]))["tests"][0]["status"],
                 "passed"
@@ -3788,7 +3803,7 @@ fn builtin_sdk_inspection_offline() {
         .as_array()
         .unwrap()
         .iter()
-        .all(|row| row["location"] != "yinz:repl"));
+        .all(|row| row["location"] != "yinz:repl" && row["location"] != "yinz:agent-opencode"));
     for name in ["test-fixture", "sdk", "yinz:%74est-fixture"] {
         let report = success(run(&["check", name, "--json"]));
         assert_eq!(
@@ -3815,10 +3830,7 @@ fn builtin_sdk_inspection_offline() {
             "--handshake requires a plugin.kdl",
         ),
         (&["check", "plugin_42"], "session instance ID"),
-        (
-            &["check", "agent-opencode"],
-            "check the installed source with --file",
-        ),
+        (&["check", "yinz:agent-opencode"], "unknown builtin plugin"),
         (&["check", "yinz:repl"], "unknown builtin plugin"),
     ] {
         let out = run(&[args, &["--json"]].concat());
@@ -4019,7 +4031,6 @@ fn builtin_sdk_inspection_lifecycle() {
     let cold = log(TAG, None);
     assert_eq!(cold["runtime"], "not loaded");
     assert_eq!(cold["plugins"], json!([]));
-    // The server always starts agent-opencode, even with default plugins disabled.
     let sdk = status("compact-bar");
     assert!(
         sdk.contains("yinz:compact-bar declared runner: sdk (not loaded)"),

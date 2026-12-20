@@ -4152,16 +4152,7 @@ fn init_session(
         );
         let plugin_aliases = config.plugins.clone();
         let runners = config.plugin_runners.clone();
-        let mut background_plugins = config.background_plugins.clone();
-        // Agent support is a host requirement independent of configuration ownership.
-        background_plugins.insert(RunPluginOrAlias::RunPlugin(
-            yinz_types::input::layout::RunPlugin {
-                location: yinz_types::input::layout::RunPluginLocation::Yinz(
-                    yinz_types::data::PluginTag::new("agent-opencode"),
-                ),
-                ..Default::default()
-            },
-        ));
+        let background_plugins = config.background_plugins.clone();
         let hooks = config.hooks.clone();
         let context_menu = config.context_menu.clone();
         let session_env_vars = session_env_vars.clone();

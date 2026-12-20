@@ -37,17 +37,3 @@ fn reinstall_replaces_legacy_reports_and_keeps_other_handlers() {
         }
     }
 }
-#[test]
-fn reinstall_removes_only_the_owned_legacy_opencode_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let destination = dir.path().join("yinz.js");
-    let legacy = dir.path().join("hocus.js");
-    std::fs::write(&legacy, "// hocus-opencode-plugin\n").unwrap();
-    remove_legacy_opencode(&destination, "yinz-opencode-plugin", true).unwrap();
-    assert!(legacy.exists());
-    remove_legacy_opencode(&destination, "yinz-opencode-plugin", false).unwrap();
-    assert!(!legacy.exists());
-    std::fs::write(&legacy, "// user plugin\n").unwrap();
-    remove_legacy_opencode(&destination, "yinz-opencode-plugin", false).unwrap();
-    assert!(legacy.exists());
-}

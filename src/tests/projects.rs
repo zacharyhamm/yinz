@@ -412,34 +412,62 @@ fn projects_legacy_runs_and_import_markers_survive_a_restart() {
 }
 
 #[test]
-fn projects_skill_install_uses_custom_codex_home_and_defaults_to_both_agents() {
-    let temp = tempfile::tempdir().unwrap();
-    let codex_home = temp.path().join("custom codex");
-    let install = |args: &[&str]| {
-        command(temp.path())
-            .env("CODEX_HOME", &codex_home)
-            .args(["skills", "install", "yinz-sessions"])
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let dry = install(&["--dry-run"]);
-    assert!(dry.status.success());
-    assert!(!codex_home.exists());
-    assert!(install(&[]).status.success());
-    let codex = codex_home.join("skills/yinz-sessions/SKILL.md");
-    let claude = temp.path().join(".claude/skills/yinz-sessions/SKILL.md");
-    assert_eq!(
-        std::fs::read(&codex).unwrap(),
-        std::fs::read(&claude).unwrap()
-    );
-    assert!(install(&[]).status.success());
-    std::fs::write(&codex, "custom").unwrap();
-    assert!(!install(&[]).status.success());
-    assert_eq!(std::fs::read_to_string(&codex).unwrap(), "custom");
-    assert!(install(&["--force"]).status.success());
-    assert_eq!(
-        std::fs::read(codex).unwrap(),
-        std::fs::read(claude).unwrap()
-    );
+fn projects_skill_install_defaults_and_all_preserve_retired_files() {
+    for selection in [&[][..], &["--agent", "all"][..]] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let install = |args: &[&str]| {
+            command(root)
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("PI_CODING_AGENT_DIR")
+                .env("HOME", root)
+                .env("XDG_CONFIG_HOME", root)
+                .env("CODEX_HOME", root.join("custom codex"))
+                .args(["skills", "install", "yinz-sessions"])
+                .args(selection)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        if selection.is_empty() {
+            assert!(!install(&["--agent", "opencode"]).status.success());
+            assert!(!String::from_utf8_lossy(&install(&["--help"]).stdout).contains("opencode"));
+        }
+        let relative = "skills/yinz-sessions/SKILL.md";
+        let paths = [".claude", "custom codex", ".pi/agent", "muse", ".gemini"]
+            .map(|d| root.join(d).join(relative));
+        let dry = install(&["--dry-run"]);
+        assert!(dry.status.success());
+        let text = String::from_utf8(dry.stdout).unwrap();
+        assert_eq!(text.lines().count(), paths.len(), "{text}");
+        for p in &paths {
+            assert!(!p.exists());
+            assert!(
+                text.lines()
+                    .any(|line| line == format!("Would install: {}", p.display())),
+                "{text}"
+            );
+        }
+        assert!(install(&[]).status.success());
+        assert!(!root.join("opencode").exists());
+        let old = root.join("opencode").join(relative);
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "old").unwrap();
+        let unrelated = root.join("opencode/custom");
+        std::fs::write(&unrelated, "keep").unwrap();
+        let expected = include_bytes!("../../assets/skills/yinz-sessions/SKILL.md");
+        for p in &paths {
+            assert_eq!(std::fs::read(p).unwrap(), expected);
+        }
+        assert!(install(&[]).status.success());
+        std::fs::write(&paths[1], "custom").unwrap();
+        assert!(!install(&[]).status.success());
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"custom");
+        let forced = install(&["--force"]);
+        assert!(forced.status.success());
+        assert!(!String::from_utf8_lossy(&forced.stdout).contains("opencode"));
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), expected);
+        assert_eq!(std::fs::read(old).unwrap(), b"old");
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"keep");
+    }
 }

@@ -1,12 +1,13 @@
 //! Blocking native palette work. No Git operation or launch wait runs on screen.
 use super::agent_control;
 use super::agent_launch::{
-    available_worktrees, branch_exists, prepare_agent, primary_worktree, selected_worktree,
-    spawn_agent_prepared, AgentSpawnError, PreparedAgent,
+    available_worktrees, branch_exists, prepare_agent_with_plan, primary_worktree,
+    selected_worktree, spawn_agent_prepared, AgentSpawnError, PreparedAgent,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic;
 use std::time::Duration;
+use yinz_agent_runtime::launch::OfferedProvider;
 use yinz_bus::command_palette::{
     AgentAction, AgentChoice, AgentProject, AgentReply, AgentRequest, Instruction,
 };
@@ -353,19 +354,24 @@ pub(crate) fn execute(
                 return Err("Project name and destination directory are required".into());
             }
             current_source(request, senders)?;
-            Ok(AgentReply::Launched(agent_control::control_agent(
-                yinz_types::agent::control::AgentRequest::SpawnNewProject {
-                    name: name.clone(),
-                    destination: destination.into(),
-                    spec: AgentSpawnSpec {
-                        kind: Some(kind.clone()),
-                        ..Default::default()
-                    },
-                    placement: AgentPlacement::Automatic,
+            Ok(AgentReply::Launched(super::agent_launch::selected_control(
+                kind,
+                || {
+                    agent_control::control_agent(
+                        yinz_types::agent::control::AgentRequest::SpawnNewProject {
+                            name: name.clone(),
+                            destination: destination.into(),
+                            spec: AgentSpawnSpec {
+                                kind: Some(kind.clone()),
+                                ..Default::default()
+                            },
+                            placement: AgentPlacement::Automatic,
+                        },
+                        request.client,
+                        senders,
+                        data,
+                    )
                 },
-                request.client,
-                senders,
-                data,
             )))
         },
         Start { kind, project } => {
@@ -501,14 +507,15 @@ pub(crate) fn execute(
             branch,
         } => {
             let (spec, cwd) = project_launch(kind, project, path.as_deref(), branch.clone(), data)?;
-            launch(request, senders, data, spec, |spec| {
-                prepare_agent(
+            launch(request, senders, data, spec, |spec, p| {
+                prepare_agent_with_plan(
                     &*agent_control::session_paths(senders)?,
                     spec,
                     cwd,
                     None,
                     data,
                     &senders.session.current(),
+                    |spec| p.plan(spec),
                 )
             })
         },
@@ -525,8 +532,8 @@ pub(crate) fn execute(
                 allow_outside_worktree: Some(true),
                 ..Default::default()
             };
-            launch(request, senders, data, spec, |_| {
-                existing_command(&*agent_control::session_paths(senders)?, kind, cwd, target)
+            launch(request, senders, data, spec, |_, p| {
+                existing_command(&*agent_control::session_paths(senders)?, p, cwd, target)
             })
         },
         Fork => choices(
@@ -548,10 +555,10 @@ pub(crate) fn execute(
                 kind: Some(kind.clone()),
                 ..Default::default()
             };
-            launch(request, senders, data, spec, |_| {
+            launch(request, senders, data, spec, |_, p| {
                 existing_command(
                     &*agent_control::session_paths(senders)?,
-                    kind,
+                    p,
                     cwd,
                     source.process.target.clone(),
                 )
@@ -610,11 +617,15 @@ pub(super) fn source_directory<'a>(
 
 fn existing_command(
     paths: &yinz_runtime::RuntimePaths,
-    kind: &str,
+    provider: &OfferedProvider,
     cwd: &str,
     target: PaneTarget,
 ) -> Result<PreparedAgent, AgentSpawnError> {
-    let command = yinz_agent_runtime::launch::command_in_context(kind, None, target)?;
+    let (mut command, _) = provider.plan(&AgentSpawnSpec {
+        hooks: Some(!target.is_remote()),
+        ..Default::default()
+    })?;
+    command.target = target;
     prepare_existing_command(paths, cwd, command)
 }
 
@@ -643,7 +654,10 @@ fn launch(
     senders: &ThreadSenders,
     data: &DataAccess,
     spec: AgentSpawnSpec,
-    prepare: impl FnOnce(&mut AgentSpawnSpec) -> Result<PreparedAgent, AgentSpawnError>,
+    prepare: impl FnOnce(
+        &mut AgentSpawnSpec,
+        &OfferedProvider,
+    ) -> Result<PreparedAgent, AgentSpawnError>,
 ) -> Result<AgentReply, String> {
     let source_pane = if matches!(request.action, AgentAction::Duplicate { .. }) {
         Some(
@@ -657,8 +671,22 @@ fn launch(
     };
     let still_valid = || current_source(request, senders).map(drop);
     still_valid()?;
+    let kind = spec.kind.as_deref().ok_or("Provider is unavailable")?;
+    let provider = if matches!(
+        request.action,
+        AgentAction::Duplicate { kind: None } | AgentAction::History(_)
+    ) {
+        OfferedProvider::from_live_agent(kind)
+    } else {
+        OfferedProvider::resolve(kind)
+    };
+    let Some(provider) = provider else {
+        return Ok(AgentReply::Launched(
+            AgentSpawnError::from("Provider is unavailable").into_response(),
+        ));
+    };
     let prepare = |spec: &mut AgentSpawnSpec| {
-        let mut prepared = prepare(spec)?;
+        let mut prepared = prepare(spec, &provider)?;
         still_valid()
             .map_err(|error| AgentSpawnError::failed(error, Some(prepared.resources())))?;
         mark_agent_command(&mut prepared.command);
@@ -671,6 +699,7 @@ fn launch(
         request.client,
         senders,
         data,
+        Some(&provider),
         prepare,
     ) {
         Ok(spawned) => agent_control::register_spawned_agent(senders, spawned),

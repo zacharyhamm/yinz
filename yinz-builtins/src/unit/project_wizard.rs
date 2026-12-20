@@ -1434,3 +1434,17 @@ fn pending_creation_says_where_a_late_result_appears() {
     launch_agent(&mut test);
     assert!(!view(&test).creating);
 }
+
+#[test]
+fn retired_provider_chooser_wizard_keeps_saved_project() {
+    let mut test = enter_launch();
+    let id = launch_agent(&mut test);
+    deliver(
+        &mut test,
+        response(&id, failed_launch("Provider is unavailable", false)),
+    );
+    let state = view(&test);
+    assert_eq!(state.phase, Phase::LaunchChoice);
+    assert_eq!(state.project.unwrap().name, "project");
+    assert!(state.status.contains("Provider is unavailable"));
+}

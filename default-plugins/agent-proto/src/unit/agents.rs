@@ -373,42 +373,46 @@ fn a_shell_prompt_outranks_the_title_the_last_program_left() {
     );
 }
 
-/// opencode is detected like every other kind, which is what puts a pane a person
+/// samplebot is detected like every other kind, which is what puts a pane a person
 /// started by hand into the agents strip. From its command first - a path or a
 /// bare binary, flags and all - then from its title when nothing has said what it runs,
 /// and the latch survives a shell-out the way any other agent's does.
 #[test]
-fn an_opencode_pane_is_detected_from_its_command_and_its_title() {
+fn an_samplebot_pane_is_detected_from_its_command_and_its_title() {
     yinz_types::agent::provider::register(
         0,
         yinz_types::agent::provider::AgentProvider {
-            kind: "opencode".into(),
-            executable: "opencode".into(),
+            kind: "samplebot".into(),
+            executable: "samplebot".into(),
             ..Default::default()
         },
     )
     .unwrap();
     assert_eq!(
-        detect_kind("shell", Some("/home/u/.opencode/bin/opencode --prompt fix")).as_deref(),
-        Some("opencode"),
+        detect_kind(
+            "shell",
+            Some("/home/u/.samplebot/bin/samplebot --prompt fix")
+        )
+        .as_deref(),
+        Some("samplebot"),
     );
     assert_eq!(
         classify(
-            &pane(3, "shell", Some("opencode --auto --prompt go")),
+            &pane(3, "shell", Some("samplebot --auto --prompt go")),
             &manual(&[]),
         ),
-        Some(("opencode".to_owned(), "auto")),
+        Some(("samplebot".to_owned(), "auto")),
     );
     assert_eq!(
-        classify(&pane(4, "opencode — src/main.rs", None), &manual(&[])),
-        Some(("opencode".to_owned(), "auto")),
+        classify(&pane(4, "samplebot — src/main.rs", None), &manual(&[])),
+        Some(("samplebot".to_owned(), "auto")),
     );
     assert_eq!(
-        classify(&latched(5, "opencode", "git status"), &manual(&[])),
-        Some(("opencode".to_owned(), "auto")),
+        classify(&latched(5, "samplebot", "git status"), &manual(&[])),
+        Some(("samplebot".to_owned(), "auto")),
     );
     // Back at a prompt, the title it left behind is outlived like any other agent's.
-    assert_eq!(detect_kind("opencode", Some("zsh")).as_deref(), None);
+    assert_eq!(detect_kind("samplebot", Some("zsh")).as_deref(), None);
 }
 
 #[test]
@@ -2660,7 +2664,7 @@ fn compact_provider_names() {
     for (kind, expected) in [
         ("codex", "CDX"),
         ("claude", "CLA"),
-        ("opencode", "OPC"),
+        ("samplebot", "SAM"),
         ("gemini", "GEM"),
         ("cursor", "CUR"),
         ("qwen", "QWN"),

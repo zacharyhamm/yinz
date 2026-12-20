@@ -35,12 +35,6 @@ pub fn config_root(
             Some(root) => root,
             None => home()?.join(".pi/agent"),
         },
-        // opencode reads its config from `$XDG_CONFIG_HOME/opencode`, and falls back to
-        // `~/.config/opencode` where that is unset, the way opencode itself does.
-        "opencode" => match non_empty(xdg_config_home) {
-            Some(root) => root.join("opencode"),
-            None => home()?.join(".config/opencode"),
-        },
         // One root for the install and the launcher's startup verification.
         "muse" => match non_empty(xdg_config_home) {
             Some(root) => root.join("muse"),

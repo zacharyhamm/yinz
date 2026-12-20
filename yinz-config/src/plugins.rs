@@ -173,7 +173,7 @@ impl PluginConfig {
     /// configuration block; builtin pane drivers always share their session lifetime.
     pub fn is_shared(&self) -> bool {
         // Pane drivers must survive detach and create only one pane per launch.
-        if matches!(&self.location, RunPluginLocation::Yinz(tag) if matches!(tag.to_string().as_str(), "new-agent" | "agent-opencode" | "file-finder"))
+        if matches!(&self.location, RunPluginLocation::Yinz(tag) if matches!(tag.to_string().as_str(), "new-agent" | "file-finder"))
         {
             return true;
         }

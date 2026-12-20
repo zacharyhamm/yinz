@@ -145,12 +145,16 @@ pub(super) fn ordinal(s: &str) -> Option<usize> {
     }
 }
 
+pub(super) fn matches_without_title(agent: &Agent, target: &str) -> bool {
+    let mut identity = agent.clone();
+    identity.title.clear();
+    matching_target(target)(&identity)
+}
+
 pub(super) fn matching_target(target: &str) -> impl Fn(&Agent) -> bool {
     let target = normalize(target);
-    // OpenCode conversations can outlive the plugin that offers new launches.
     let offered = yinz_agent_runtime::launch::offered();
     let mut providers: Vec<_> = offered.iter().map(|p| normalize(p)).collect();
-    providers.push("opencode".into());
     providers.retain(|name| !name.is_empty());
     providers.sort_by_key(|name| std::cmp::Reverse(name.len()));
     move |agent| matches(agent, &target, &providers)
@@ -173,6 +177,30 @@ fn matches(agent: &Agent, mut target: &str, providers: &[String]) -> bool {
     let project = normalize(&agent.project);
     let session = normalize(&agent.session);
     let branch = normalize(&agent.branch);
+    if let Some(name) = target
+        .strip_prefix("the ")
+        .unwrap_or(target)
+        .strip_suffix(" agent")
+        && !name.contains(' ')
+        && !matches!(
+            name,
+            "waiting"
+                | "busy"
+                | "idle"
+                | "running"
+                | "a"
+                | "an"
+                | "all"
+                | "the"
+                | "that"
+                | "one"
+                | "it"
+                | "which"
+                | "who"
+        )
+    {
+        return name == kind;
+    }
     while !target.is_empty() {
         let (word, mut rest) = target.split_once(' ').unwrap_or((target, ""));
         let locations: &[&str] = match word {

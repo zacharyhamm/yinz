@@ -3,6 +3,13 @@ use yinz_config::plugins::PluginConfig;
 use yinz_types::data::PluginTag;
 use yinz_types::input::layout::{RunPlugin, RunPluginLocation};
 
+fn file_plugin(path: &std::path::Path) -> PluginConfig {
+    PluginConfig::from_run_plugin(&RunPlugin {
+        location: RunPluginLocation::File(path.into()),
+        ..Default::default()
+    })
+    .unwrap()
+}
 fn builtin_plugin(name: &str) -> PluginConfig {
     PluginConfig::from_run_plugin(&RunPlugin {
         location: RunPluginLocation::Yinz(PluginTag::new(name)),
@@ -15,7 +22,9 @@ fn builtin_plugin(name: &str) -> PluginConfig {
 fn builtin_prefetch_guard_blocks_publication_until_initializers_release_the_generation() {
     let data = tempfile::tempdir().unwrap();
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
-    let guard = script_source(&builtin_plugin("agent-opencode"), None, data.path())
+    let entry = data.path().join("plugins/builtins/probe.scm");
+    std::fs::write(&entry, "; probe").unwrap();
+    let guard = script_source(&file_plugin(&entry), None, data.path())
         .unwrap()
         .guard
         .unwrap();
@@ -39,9 +48,15 @@ fn builtins_use_only_selected_data_directory_and_reload_disk_edits() {
     let data = tempfile::tempdir().unwrap();
     let user = tempfile::tempdir().unwrap();
     std::fs::write(user.path().join("agent-opencode.scm"), "; impostor").unwrap();
-    let plugin = builtin_plugin("agent-opencode");
+    assert!(PluginConfig::from_run_plugin(&RunPlugin {
+        location: RunPluginLocation::Yinz(PluginTag::new("agent-opencode")),
+        ..Default::default()
+    })
+    .is_none());
+    let mut plugin = builtin_plugin("link");
+    plugin.location = RunPluginLocation::Yinz(PluginTag::new("agent-opencode"));
     let error = script_source(&plugin, Some(user.path()), data.path()).unwrap_err();
-    assert!(error.to_string().contains("reinstall"));
+    assert!(error.to_string().contains("unknown builtin"));
     let missing = yinz_steel_builtins::builtin_path(data.path(), "agent-opencode").unwrap_err();
     assert_eq!(format!("{error:#}"), format!("{missing:#}"));
     let mut direct = plugin.clone();
@@ -55,7 +70,8 @@ fn builtins_use_only_selected_data_directory_and_reload_disk_edits() {
     let path = data.path().join("plugins/builtins/agent-opencode.scm");
     for source in ["; first", "; second"] {
         std::fs::write(&path, source).unwrap();
-        let selected = script_source(&plugin, Some(user.path()), data.path()).unwrap();
+        assert!(script_source(&plugin, None, data.path()).is_err());
+        let selected = script_source(&direct, Some(user.path()), data.path()).unwrap();
         assert_eq!(selected.path, path);
         assert_eq!(&*selected.source, source);
     }
@@ -70,7 +86,11 @@ fn builtin_entrypoint_symlink_escape_is_rejected() {
     let root = data.path().join("plugins/builtins");
     std::fs::create_dir_all(&root).unwrap();
     std::os::unix::fs::symlink(outside.path(), root.join("agent-opencode.scm")).unwrap();
-    assert!(script_source(&builtin_plugin("agent-opencode"), None, data.path()).is_err());
+    assert!(
+        yinz_steel::modules::SourceRoot::file(&root.join("agent-opencode.scm"), Some(&root))
+            .and_then(|s| s.read_entry())
+            .is_err()
+    );
 }
 
 #[test]
@@ -82,7 +102,7 @@ fn builtin_dependencies_and_source_sizes_remain_confined() {
     let path = root.join("agent-opencode.scm");
     std::fs::write(&path, "; entry").unwrap();
     std::os::unix::fs::symlink(outside.path(), root.join("dependency.scm")).unwrap();
-    let selected = script_source(&builtin_plugin("agent-opencode"), None, data.path()).unwrap();
+    let selected = script_source(&file_plugin(&path), None, data.path()).unwrap();
     let mut sources = yinz_steel::modules::SourceRoot::file(&selected.path, None).unwrap();
     let entry = sources.entry_id().to_owned();
     assert!(sources.load(&entry, "./dependency.scm").is_err());
@@ -92,7 +112,7 @@ fn builtin_dependencies_and_source_sizes_remain_confined() {
         vec![b' '; yinz_steel::MAX_SOURCE_BYTES + 1],
     )
     .unwrap();
-    assert!(script_source(&builtin_plugin("agent-opencode"), None, data.path()).is_err());
+    assert!(script_source(&file_plugin(&path), None, data.path()).is_err());
 }
 
 #[test]
@@ -134,14 +154,10 @@ fn builtin_resolution_loader() {
             .unwrap();
         runner.prepare(entry, false).unwrap()
     };
-    {
-        let tag = "agent-opencode";
-        let mut config = builtin_plugin(tag);
-        assert!(registry.select(&mut config, None).unwrap().is_none());
-        let prepared = read(&config, &Steel);
-        assert_eq!(prepared.path, root.join(format!("{tag}.scm")));
-        assert!(prepared.source.is_some() && prepared.guard.is_some());
-    }
+    fs::write(&source, "; probe").unwrap();
+    let prepared = read(&file_plugin(&source), &Steel);
+    assert!(prepared.source.is_some() && prepared.guard.is_some());
+    fs::remove_file(&source).unwrap();
 
     let stale = r#"(yinz-declare-pane) (define (render rows columns) "STALE_SCHEME")"#;
     for exists in [false, true] {

@@ -4424,7 +4424,7 @@ fn recovery_rejects_busy_waiting_unreported_and_dead_targets() {
         "exited",
     ] {
         let kind = if condition == "unsupported" {
-            "opencode"
+            "samplebot"
         } else {
             "codex"
         };

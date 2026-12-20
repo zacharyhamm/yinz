@@ -25,6 +25,6 @@ Inspection on 2026-11-11 used Zellij commit `c8585459c37186fae1321727ad8dd4c9648
 
 - Codex source `e58bf8f5233b51e7cd1679d947e3028c1ed91b06` has idle/working/done/error and permission/question/auth reports, with terminal capability/environment gating. These reports carry no Yinz submission identity.
 - Pi source `b22e525b325ff1934b4110f7fc60426fd6f0a8f3` supports root records, reports dialogs and compaction, and queries terminal support. Do not assume child records or progress.
-- [Zellij's integration matrix](https://zellij.dev/documentation/inbox-integrations.html) lists Claude Code 2.1.295+, Codex 0.163+ (richer states in 0.164), Pi 1.1+, and OpenCode 2.1+. OpenCode is listed as lacking done/error. These version claims are matrix evidence, not a guarantee for an installed executable; other providers and versions remain unverified here.
+- [Zellij's integration matrix](https://zellij.dev/documentation/inbox-integrations.html) lists Claude Code 2.1.295+, Codex 0.163+ (richer states in 0.164), and Pi 1.1+. These version claims are matrix evidence, not a guarantee for an installed executable; other providers and versions remain unverified here.
 
 Support is determined from actual valid reports, never solely from agent name or advertised version. Keep hooks enabled for older agents, disabled terminal reporting, partial implementations, remote environments that suppress reporting, and fields the protocol does not supply.

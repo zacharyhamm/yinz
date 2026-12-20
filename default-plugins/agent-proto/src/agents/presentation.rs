@@ -110,7 +110,6 @@ pub(super) fn compact_kind(kind: &str) -> String {
     match kind {
         "codex" => "CDX".into(),
         "claude" => "CLA".into(),
-        "opencode" => "OPC".into(),
         "gemini" => "GEM".into(),
         "cursor" => "CUR".into(),
         "qwen" => "QWN".into(),

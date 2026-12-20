@@ -497,8 +497,18 @@ fn new_agent_rust_plugin_matches_recorded_provider_refresh_and_launch_errors() {
     replay.viewports();
     replay.event(Event::AgentProvidersChanged(vec![]));
     replay.viewports();
-    replay.key("Enter");
-    replay.viewports();
+    // The old form submitted the first provider after removal. Require a new choice.
+    let enter = Event::Key("Enter".parse().unwrap());
+    replay.recording.update(&enter);
+    assert!(matches!(
+        replay.calls.lock().unwrap().as_slice(),
+        [(PluginCommand::SpawnAgent { .. }, _)]
+    ));
+    replay.plugin.update(CLIENT, enter).unwrap();
+    replay.plugin.verify().unwrap();
+    for (rows, cols) in [(30, 120), (30, 100), (20, 60), (12, 34), (6, 20)] {
+        replay.recording.render(rows, cols);
+    }
 }
 
 #[test]
@@ -659,4 +669,137 @@ fn new_agent_rust_plugin_matches_recorded_hidden_sandbox_source() {
     let open = sent(&commands, "OpenCommandPaneNearPlugin");
     assert_eq!(open[0]["cwd"], "/sandbox/work");
     assert_eq!(open[0]["target"]["Bubblewrap"]["root"], "/sandbox");
+}
+
+#[test]
+fn retired_provider_duplicate_canonical_kind() {
+    use yinz_types::agent::provider::AgentProvider;
+    for (kind, exe, aliases) in [
+        ("", "", ""),
+        ("helper", "distinct", "opencode"),
+        ("helper", "/opt/bin/opencode", ""),
+        ("opencode", "distinct", ""),
+    ] {
+        let mut plugin = Harness::start(
+            NewAgent::new(launch::plan, launch::command_in_context),
+            parent(),
+        )
+        .unwrap();
+        let unit = || TypedReply::Unit(());
+        plugin
+            .expect(
+                PluginCommand::Subscribe([EventType::AgentProvidersChanged].into()),
+                unit(),
+            )
+            .unwrap();
+        plugin
+            .expect(
+                PluginCommand::GetAgentProviders,
+                TypedReply::AgentProviders(vec![]),
+            )
+            .unwrap();
+        plugin
+            .expect(
+                PluginCommand::MessageToPlugin(MessageToPlugin::new("agent_subscribe")),
+                unit(),
+            )
+            .unwrap();
+        plugin
+            .expect(
+                PluginCommand::Subscribe(
+                    [
+                        EventType::Key,
+                        EventType::Mouse,
+                        EventType::TabUpdate,
+                        EventType::PastedText,
+                        EventType::Visible,
+                        EventType::PaneUpdate,
+                    ]
+                    .into(),
+                ),
+                unit(),
+            )
+            .unwrap();
+        plugin
+            .load(CLIENT, from_pane_7("duplicate_focused"), false)
+            .unwrap();
+        let mut provider = AgentProvider {
+            kind: kind.into(),
+            executable: exe.into(),
+            ..Default::default()
+        };
+        if !aliases.is_empty() {
+            provider.aliases.push(aliases.into());
+        }
+        provider.launch.args.push("--selected".into());
+        plugin
+            .expect(
+                PluginCommand::GetAgentProviders,
+                TypedReply::AgentProviders(if kind.is_empty() {
+                    vec![]
+                } else {
+                    vec![provider]
+                }),
+            )
+            .unwrap();
+        if kind == "opencode" {
+            let context = BTreeMap::from([
+                ("agent_pane".into(), "true".into()),
+                ("agent_agent_host_cwd".into(), "true".into()),
+                ("agent_source_pane".into(), "terminal_7".into()),
+                (
+                    "agent_source_pane_ref".into(),
+                    super::reference_trace::FIXTURE_PANE_REF.into(),
+                ),
+            ]);
+            plugin
+                .expect(
+                    PluginCommand::OpenCommandPaneNearPlugin(
+                        yinz_types::command::CommandToRun {
+                            path: exe.into(),
+                            args: vec!["--selected".into()],
+                            cwd: Some("/work/topic".into()),
+                            target: yinz_types::command::PaneTarget::Ssh {
+                                host: "build-box".into(),
+                            },
+                            ..Default::default()
+                        },
+                        context,
+                    ),
+                    TypedReply::Launch(protocol::LaunchReply::NullableTerminal(Some(
+                        TerminalId::new(12),
+                    ))),
+                )
+                .unwrap();
+            plugin
+                .expect(
+                    PluginCommand::FocusTerminalPane(TerminalId::new(12), false, false),
+                    unit(),
+                )
+                .unwrap();
+        } else {
+            plugin
+                .expect(
+                    PluginCommand::Notify("Provider is unavailable".into(), None, None),
+                    unit(),
+                )
+                .unwrap();
+        }
+        plugin.expect(PluginCommand::CloseSelf, unit()).unwrap();
+        let mut payload = agent(None, Some("build-box"));
+        payload["panes"][0]["detected"] = json!("opencode");
+        plugin
+            .pipe(
+                CLIENT,
+                PipeMessage::new(
+                    PipeSource::Plugin(PluginId::new(2)),
+                    "agent_snapshot",
+                    &Some(payload.to_string()),
+                    &None,
+                    false,
+                ),
+            )
+            .unwrap();
+        plugin.verify().unwrap();
+    }
 }

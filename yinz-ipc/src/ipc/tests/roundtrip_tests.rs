@@ -6604,7 +6604,7 @@ fn signal_quit_capability_defaults_to_false_for_older_servers() {
 #[test]
 fn warp_agent_tracking_roundtrip_preserves_provider_evidence() {
     use yinz_types::agent::{control::AgentOutcome, tracking::*};
-    for kind in ["claude", "codex", "agy", "muse", "pi", "opencode"] {
+    for kind in ["claude", "codex", "agy", "muse", "pi"] {
         let agent = yinz_types::agent::hook_outcome(kind, &{
             let mut hook = yinz_types::agent::AgentHook::new("UserPromptSubmit");
             hook.envelope.session_id = Some("conversation".into());

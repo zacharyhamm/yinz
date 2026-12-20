@@ -1350,7 +1350,7 @@ fn source_lock_blocked(directory: &std::path::Path) -> bool {
 }
 
 fn write_generation(tree: &std::path::Path, name: &str, marker: &str) {
-    let declaration = if name == "agent-opencode.scm" {
+    let declaration = if name == "headless.scm" {
         ""
     } else {
         "(yinz-declare-pane)"
@@ -1593,7 +1593,7 @@ fn retained_alias_keeps_cached_permissions_and_absolute_reload_identity() {
 fn prefetched_entry_and_guard_cover_parent_and_named_worker_eval() {
     check_guard(
         [
-            "tag",
+            "headless",
             "user",
             "alias",
             "site",
@@ -1622,8 +1622,8 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
         let data_dir = data.path().canonicalize().unwrap();
         let plugins = data_dir.join("plugins");
         let tree = plugins.join("builtins");
-        let name = if case == "tag" {
-            "agent-opencode.scm"
+        let name = if case == "headless" {
+            "headless.scm"
         } else {
             "probe.scm"
         };
@@ -1640,8 +1640,8 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
             .unwrap();
         }
         let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
-            if case == "tag" {
-                "yinz:agent-opencode"
+            if case == "headless" {
+                "file:headless.scm"
             } else {
                 "file:probe.scm"
             },
@@ -1650,7 +1650,7 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
         .unwrap();
         let config = PluginConfig::from_run_plugin(&run).unwrap();
         let owner = yinz_runtime::plugin_location::location_url(&config.location);
-        if case != "tag" {
+        if case != "headless" {
             assert_eq!(
                 config.location,
                 RunPluginLocation::File(data_dir.join(name))
@@ -1706,7 +1706,7 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
             });
         }
         assert!(context.declare_pane(&test.bridge.senders).unwrap());
-        assert_eq!(context.prefetched_declaration, Some(case != "tag"));
+        assert_eq!(context.prefetched_declaration, Some(case != "headless"));
         assert_eq!(context.prefetched_source.as_ref().unwrap().path, entry);
         assert_eq!(context.data_owner, owner);
         assert_eq!(context.plugin_config.location, config.location);

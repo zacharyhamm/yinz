@@ -5,7 +5,7 @@ fn session_generation_keeps_missing_builtins_missing_after_publication() {
     let data = tempfile::tempdir().unwrap();
     fs::create_dir(data.path().join("plugins")).unwrap();
     let generation = pin_session_generation(data.path()).unwrap();
-    let entry = data.path().join("plugins/builtins/agent-opencode.scm");
+    let entry = data.path().join("plugins/builtins/sample.scm");
     assert!(!source_path(&entry).unwrap().exists());
     fs::create_dir(entry.parent().unwrap()).unwrap();
     fs::write(&entry, "new release").unwrap();
@@ -25,7 +25,7 @@ fn session_generation_preserves_live_edits_then_pins_old_sources_after_exchange(
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
     fs::create_dir_all(&root).unwrap();
-    let entry = root.join("agent-opencode.scm");
+    let entry = root.join("sample.scm");
     fs::write(&entry, "old").unwrap();
     fs::write(root.join("dependency.scm"), "dependency old").unwrap();
     let generation = pin_session_generation(data.path()).unwrap();
@@ -49,10 +49,7 @@ fn session_generation_preserves_live_edits_then_pins_old_sources_after_exchange(
         fs::read_to_string(retained.parent().unwrap().join("dependency.scm")).unwrap(),
         "dependency old"
     );
-    assert_eq!(
-        builtin_path(data.path(), "agent-opencode").unwrap(),
-        retained
-    );
+    assert_eq!(source_path(&root.join("sample.scm")).unwrap(), retained);
     drop(generation);
     assert!(!retained.exists());
     assert_eq!(source_path(&entry).unwrap(), entry);
@@ -68,12 +65,12 @@ fn session_generation_remembers_removed_builtin_entrypoints_and_rejects_escapes(
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
     fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("agent-opencode.scm"), "old").unwrap();
+    fs::write(root.join("sample.scm"), "old").unwrap();
     let _generation = pin_session_generation(data.path()).unwrap();
     fs::rename(&root, data.path().join("retired")).unwrap();
     fs::create_dir(&root).unwrap();
     assert_eq!(
-        fs::read_to_string(builtin_path(data.path(), "agent-opencode").unwrap()).unwrap(),
+        fs::read_to_string(source_path(&root.join("sample.scm")).unwrap()).unwrap(),
         "old"
     );
     assert!(source_path(&root.join("../secret.scm")).is_err());
@@ -86,7 +83,7 @@ fn session_generation_reads_read_only_installation_without_sidecar() {
     let plugins = data.path().join("plugins");
     let root = plugins.join("builtins");
     fs::create_dir_all(&root).unwrap();
-    let entry = root.join("agent-opencode.scm");
+    let entry = root.join("sample.scm");
     fs::write(&entry, "read-only builtin").unwrap();
     fs::set_permissions(&entry, fs::Permissions::from_mode(0o444)).unwrap();
     for directory in [&root, &plugins, data.path()] {
@@ -94,7 +91,7 @@ fn session_generation_reads_read_only_installation_without_sidecar() {
     }
     // Restore directory permissions even if pinning failed, so cleanup can run.
     let result = pin_session_generation(data.path()).and_then(|generation| {
-        let contents = fs::read_to_string(builtin_path(data.path(), "agent-opencode")?)?;
+        let contents = fs::read_to_string(source_path(&root.join("sample.scm"))?)?;
         Ok((generation, contents))
     });
     for directory in [data.path(), &plugins, &root] {
@@ -218,7 +215,7 @@ fn nested_static_assets_survive_exchange_without_unserved_records() {
 fn deferred_access_keeps_the_removed_inode_and_releases_the_generation() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
-    let entry = root.join("agent-opencode.scm");
+    let entry = root.join("sample.scm");
     fs::create_dir_all(&root).unwrap();
     fs::write(&entry, "A").unwrap();
     let pin = pin_session_generation(data.path()).unwrap();
@@ -304,7 +301,7 @@ fn session_generation_distinguishes_invalid_roots_and_retains_servable_bytes() {
     assert!(pin_session_generation(data.path()).is_err());
     fs::remove_file(&root).unwrap();
     fs::create_dir(&root).unwrap();
-    let entry = root.join("agent-opencode.scm");
+    let entry = root.join("sample.scm");
     fs::write(&entry, "old").unwrap();
     let pin = pin_session_generation(data.path()).unwrap();
     let records = root.join("private-records");

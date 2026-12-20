@@ -90,7 +90,7 @@ cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_bui
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_project_store_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_policy$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_policy_stale$/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_opencode$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_external_agent_provider$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_exit$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_agent_exit_stale$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_session_palette$/)' --no-tests fail

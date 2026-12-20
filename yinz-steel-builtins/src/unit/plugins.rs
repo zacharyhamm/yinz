@@ -7,8 +7,6 @@ use serde_json::{json, Value};
 use yinz_steel::Runtime;
 use yinz_types::{internal_ids::PluginId, own_pane::own_pane_command};
 
-use crate::fixture_source;
-
 #[test]
 fn registered_builtins_are_disk_entrypoints() {
     let names = yinz_runtime::consts::BUILTIN_PLUGIN_NAMES;
@@ -42,33 +40,6 @@ pub(super) struct Host {
     pane: Value,
     pub(super) replies: BTreeMap<String, Value>,
     pub(super) failures: BTreeMap<String, String>,
-}
-
-fn plugin(tag: &str, configuration: Value) -> (Runtime, Arc<Mutex<Host>>) {
-    plugin_with_replies(tag, configuration, BTreeMap::new())
-}
-
-pub(super) fn plugin_with_replies(
-    tag: &str,
-    configuration: Value,
-    replies: BTreeMap<String, Value>,
-) -> (Runtime, Arc<Mutex<Host>>) {
-    plugin_with_prelude(tag, configuration, replies, "")
-}
-
-pub(super) fn plugin_with_prelude(
-    tag: &str,
-    configuration: Value,
-    replies: BTreeMap<String, Value>,
-    prelude: &str,
-) -> (Runtime, Arc<Mutex<Host>>) {
-    plugin_with_source(
-        tag,
-        &fixture_source(tag).unwrap(),
-        configuration,
-        replies,
-        prelude,
-    )
 }
 
 pub(super) fn plugin_with_source(
@@ -177,13 +148,7 @@ fn the_test_host_refuses_own_pane_commands_only_from_plugins_without_a_pane() {
             "{declaration}\n(define (load configuration) (yinz-command (hash \"RenamePluginPane\" (list 42 \"x\"))) (yinz-command \"HideSelf\"))"
         );
         std::panic::catch_unwind(|| {
-            plugin_with_source(
-                "agent-opencode",
-                &source,
-                configuration,
-                BTreeMap::new(),
-                "",
-            )
+            plugin_with_source("fixture", &source, configuration, BTreeMap::new(), "")
         })
         .map(|(_, host)| host.lock().unwrap().commands.len())
     };
@@ -195,42 +160,11 @@ fn the_test_host_refuses_own_pane_commands_only_from_plugins_without_a_pane() {
 }
 
 #[test]
-fn opencode_registers_launch_restart_and_external_hook_contract() {
-    let (_, host) = plugin("agent-opencode", json!({}));
-    let host = host.lock().unwrap();
-    assert_eq!(host.commands.len(), 1);
-    let provider = &host.commands[0]["RegisterAgentProvider"];
-    assert_eq!(provider["kind"], "opencode");
-    assert_eq!(provider["executable"], "opencode");
-    assert_eq!(
-        provider["launch"]["prompt_args"],
-        json!(["--prompt", "{value}"])
-    );
-    assert_eq!(
-        provider["launch"]["resume_args"],
-        json!(["--session", "{value}"])
-    );
-    assert_eq!(provider["launch"]["permissions"]["skip"], json!(["--auto"]));
-    assert!(provider.get("input").is_none());
-    assert_eq!(provider["restart"]["max_positionals"], 1);
-    assert!(provider["restart"]["forbidden_commands"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("run")));
-    let hook = &provider["hooks"][0];
-    assert_eq!(hook["path"], "opencode/plugin/yinz.js");
-    let content = hook["content"].as_str().unwrap();
-    assert!(content.contains("JSON.stringify(toHookEvent(payload))"));
-    assert!(content.contains("AskUserQuestion"));
-    assert!(content.contains("__TOKEN_ENV__"));
-}
-
-#[test]
 fn builtin_harness_records_fs_write_and_web_request_bytevectors_as_legacy_bytes() {
     let raw = Arc::new(Mutex::new(Vec::new()));
     let observed = raw.clone();
     let (mut runtime, host) = plugin_with_command_observer(
-        "agent-opencode",
+        "fixture",
         "(define (load configuration) json-null)",
         json!({}),
         [
@@ -271,7 +205,7 @@ fn builtin_harness_records_fs_write_and_web_request_bytevectors_as_legacy_bytes(
 #[test]
 fn shared_bar_defaults_match_mode_info() {
     let (mut runtime, _) = plugin_with_source(
-        "agent-opencode",
+        "fixture",
         r#"(require "./bar/default-mode.scm")"#,
         json!({}),
         BTreeMap::new(),

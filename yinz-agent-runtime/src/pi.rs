@@ -25,8 +25,7 @@ pub const PANE_TOKEN_ENV: &str = "YINZ_REMOTE_PANE_TOKEN";
 /// The pi events the extension reports, in wiring order.
 ///
 /// The count is what `yinz hooks install --agent pi` says it wired, and the
-/// installer's tests assert the template carries every one of them - the same contract
-/// `OPENCODE_HOOK_EVENTS` keeps.
+/// installer tests verify every event in the template.
 pub const PI_HOOK_EVENTS: &[&str] = &[
     "session_start",
     "session_before_compact",
@@ -45,9 +44,7 @@ pub const PI_HOOK_EVENTS: &[&str] = &[
 /// The extension a pi pane loads, with `__YINZ_BIN__`, `__TOKEN_ENV__` and
 /// `__VERSION__` left for [`render_pi_extension`] to fill in.
 ///
-/// A template rather than a `format!` for the same reason the opencode plugin is one:
-/// the body is TypeScript, whose braces would all have to be doubled, and a missed
-/// substitution has to fail a test rather than write an extension pi cannot parse.
+/// A literal template preserves TypeScript braces. Tests check every substitution.
 pub const PI_EXTENSION_TEMPLATE: &str = include_str!("pi-extension.ts");
 
 /// The generated extension's path under the platform's per-user data dir.

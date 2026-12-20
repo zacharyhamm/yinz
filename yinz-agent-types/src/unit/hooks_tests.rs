@@ -663,7 +663,7 @@ fn claude_permission_evaluation_stays_busy_until_a_prompt_notification() {
                     );
                 }
                 assert_eq!(hook_state_for("claude", &prompt.model()), expected);
-                for provider in ["codex", "muse", "opencode"] {
+                for provider in ["codex", "muse"] {
                     assert_eq!(hook_state_for(provider, &prompt.model()), None);
                 }
                 let broadcast = AgentEvent::from_hook(

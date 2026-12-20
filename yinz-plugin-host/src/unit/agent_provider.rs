@@ -4,11 +4,7 @@ use super::*;
 fn inspection_reads_selected_installed_source_and_imports_again() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
-    let embedded = yinz_runtime::builtins::opencode::provider().unwrap();
-    assert_eq!(
-        inspect_agent_provider("yinz:agent-opencode", data.path()).unwrap(),
-        embedded
-    );
+    assert!(inspect_agent_provider("yinz:agent-opencode", data.path()).is_err());
     assert!(inspect_agent_provider("yinz:compact-bar", data.path()).is_err());
     assert!(inspect_agent_provider("yinz:../agent-opencode", data.path()).is_err());
     std::fs::create_dir_all(&root).unwrap();
@@ -21,10 +17,7 @@ fn inspection_reads_selected_installed_source_and_imports_again() {
         let provider = inspect_agent_provider(opencode.to_str().unwrap(), data.path()).unwrap();
         assert_eq!(provider.kind, kind);
         assert!(inspect_agent_provider("yinz:compact-bar", data.path()).is_err());
-        assert_eq!(
-            inspect_agent_provider("yinz:agent-opencode", data.path()).unwrap(),
-            embedded
-        );
+        assert!(inspect_agent_provider("yinz:agent-opencode", data.path()).is_err());
     }
 }
 
@@ -46,10 +39,9 @@ fn named_tests_use_the_selected_installed_suite_and_read_edits() {
             format!("(test \"{name}\" (lambda () (assert #t)))"),
         )
         .unwrap();
-        let report = crate::testing::run_named(
+        let report = crate::testing::run(
             data.path(),
-            user.path(),
-            "agent-opencode",
+            &root.join("agent-opencode.test.scm"),
             &Default::default(),
             None,
             &std::sync::atomic::AtomicBool::new(false),

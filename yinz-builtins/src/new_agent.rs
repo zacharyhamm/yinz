@@ -65,6 +65,7 @@ impl NewAgent {
             job: Job::New,
             panel: None,
             path_edited: false,
+            reselect: false,
             error: None,
             note: None,
             requested_size: None,
@@ -98,7 +99,9 @@ impl Plugin for NewAgent {
         match event {
             Event::AgentProvidersChanged(providers) => {
                 state.launcher.providers = providers;
+                let selected = state.kind();
                 state.refresh_agents();
+                state.reselect |= selected != state.kind();
                 true
             },
             Event::PaneUpdate(manifest) => {
@@ -243,9 +246,30 @@ impl Launcher {
             .map_err(Error::Message)
     }
 
-    fn classify(&self, pane: &AgentPane, snapshot: &Snapshot) -> Option<String> {
+    fn classify(&self, pane: &AgentPane, snapshot: &Snapshot) -> Option<(String, &'static str)> {
         self.with(|| classify(pane, &snapshot.manual_kinds))
-            .map(|(kind, _)| kind)
+    }
+
+    fn selected_beside(
+        &self,
+        pane: &AgentPane,
+        kind: &str,
+        host: &mut Host<'_>,
+    ) -> Result<CommandToRun, Error> {
+        if yinz_plugin_sdk::types::agent::KINDS.contains(&kind) {
+            return self.beside(pane, kind);
+        }
+        let providers = host
+            .call(PluginCommand::GetAgentProviders, |reply| match reply {
+                TypedReply::AgentProviders(providers)
+                    if providers.iter().any(|p| p.kind == kind) =>
+                {
+                    Some(providers)
+                },
+                _ => None,
+            })
+            .map_err(|_| Error::Message("Provider is unavailable".into()))?;
+        Self { providers, ..*self }.beside(pane, kind)
     }
 
     /// The command for `kind` where `pane` runs.
@@ -272,6 +296,7 @@ struct State {
     /// The overlay group to hide before focusing the launched pane.
     panel: Option<PaneId>,
     path_edited: bool,
+    reselect: bool,
     error: Option<String>,
     note: Option<String>,
     requested_size: Option<(usize, usize, usize)>,
@@ -614,6 +639,10 @@ impl State {
     ) -> bool {
         match event {
             FormEvent::ButtonPressed(_) => {
+                if self.reselect {
+                    self.error = Some("Provider is unavailable. Choose an agent.".into());
+                    return true;
+                }
                 let launched = match &self.job {
                     Job::Fork { caller, source } => self.fork(caller, source, host),
                     _ => self.submit(host),
@@ -652,7 +681,10 @@ impl State {
         self.error = missing.then(|| NOT_AN_AGENT.to_owned());
         match id {
             "path" => self.path_edited = true,
-            "agent" => self.refresh_launch(true),
+            "agent" => {
+                self.reselect = false;
+                self.refresh_launch(true)
+            },
             "project" => {
                 self.fill_worktree();
                 self.probe_git(shared, host);
@@ -720,7 +752,7 @@ impl State {
             Source::Waiting => Err(Error::Message("still reading the focused pane".into())),
             Source::Missing => Err(Error::Message(NOT_AN_AGENT.into())),
             Source::Ready(pane) => {
-                let command = self.launcher.beside(pane, &self.kind())?;
+                let command = self.launcher.selected_beside(pane, &self.kind(), host)?;
                 open_beside(caller, command, host)
             },
         }
@@ -737,8 +769,14 @@ impl State {
             .and_then(|pane| Some((self.launcher.classify(&pane, snapshot)?, pane)));
         let Job::Fork { source, .. } = &mut self.job else {
             let launched = found
-                .and_then(|(kind, pane)| self.launcher.beside(&pane, &kind).ok())
                 .ok_or_else(|| Error::Message(NOT_AN_AGENT.into()))
+                .and_then(|((kind, origin), pane)| {
+                    if origin == "manual" {
+                        self.launcher.beside(&pane, &kind)
+                    } else {
+                        self.launcher.selected_beside(&pane, &kind, host)
+                    }
+                })
                 .and_then(|command| open_beside(caller, command, host));
             match launched {
                 Ok(pane) => self.finish(Some(pane), host),
@@ -749,7 +787,7 @@ impl State {
             }
             return false;
         };
-        let Some((kind, pane)) = found else {
+        let Some(((kind, _), pane)) = found else {
             *source = Source::Missing;
             self.error = Some(NOT_AN_AGENT.into());
             return true;

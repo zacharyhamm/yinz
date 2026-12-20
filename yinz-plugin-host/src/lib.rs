@@ -98,8 +98,8 @@ use {
     yinz_types::data::Mouse, yinz_types::data::PipeMessage, yinz_types::data::PipeSource,
     yinz_types::input::command::TerminalAction, yinz_types::input::keybinds::Keybinds,
     yinz_types::input::layout::Layout, yinz_types::input::layout::Run,
-    yinz_types::input::layout::RunPlugin, yinz_types::input::layout::RunPluginLocation,
-    yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::plugins::PluginAliases,
+    yinz_types::input::layout::RunPlugin, yinz_types::input::layout::RunPluginOrAlias,
+    yinz_types::input::plugins::PluginAliases,
 };
 
 pub struct PinnedGeneration(
@@ -235,25 +235,10 @@ pub fn plugin_thread_main(
     let mut update_readiness: Option<update_quiescence::Readiness> = None;
     let mut update_reports = update_quiescence::DeferredReports::default();
 
-    let host_required: Vec<_> = background_plugins
-        .iter()
-        .filter(|declaration| {
-            declaration
-                .get_run_plugin()
-                .is_some_and(|run| matches!(run.location, RunPluginLocation::Yinz(tag) if tag.to_string() == "agent-opencode"))
-        })
-        .cloned()
-        .collect();
     plugin_bridge
         .reconcile_background_plugins(background_plugins, initiating_client_id)
         .context("reconcile startup background plugins")
         .non_fatal();
-    for declaration in host_required {
-        plugin_bridge
-            .start_background_plugin(declaration.clone(), initiating_client_id, true)
-            .with_context(|| format!("start host-required plugin {declaration:?}"))
-            .non_fatal();
-    }
     // The one message `drain_updates` pulled off the bus that was not an `Update`; it is
     // handled by the next iteration, in the order it arrived.
     let mut queued: Option<(PluginInstruction, ErrorContext)> = None;

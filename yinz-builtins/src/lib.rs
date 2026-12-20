@@ -25,7 +25,6 @@ pub mod configuration_ownership;
 pub mod configuration_presets;
 pub mod configuration_rebind;
 mod configuration_render;
-pub mod opencode;
 pub mod project_wizard;
 pub mod quit_confirmation;
 pub mod session_palette;
@@ -60,16 +59,6 @@ pub struct Builtin {
     pub tag: &'static str,
     pub destination: Destination,
     pub pane: PanePolicy,
-}
-
-impl Builtin {
-    const fn steel(tag: &'static str, pane: PanePolicy) -> Self {
-        Self {
-            tag,
-            destination: Destination::Steel,
-            pane,
-        }
-    }
 }
 
 pub const BUILTINS: &[Builtin] = &[
@@ -141,7 +130,6 @@ pub const BUILTINS: &[Builtin] = &[
         destination: Destination::Sdk,
         pane: PanePolicy::None,
     },
-    Builtin::steel("agent-opencode", PanePolicy::None),
     Builtin {
         tag: "agent-exit",
         destination: Destination::Sdk,

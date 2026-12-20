@@ -86,7 +86,7 @@ fn corpus_round_trips_flat_to_model_to_flat() {
 }
 
 /// The shape `HookEvent` writes, with `session_id: ""` and explicit nulls, reaches `raw` from
-/// the opencode and agy translations and from every pruned broadcast.
+/// the agy translations and from every pruned broadcast.
 #[test]
 fn hookevent_serialized_shape_round_trips() {
     for fixture in accepted() {
@@ -556,7 +556,7 @@ fn corpus_covers_each_provider_and_event_kind() {
     assert!(corpus.iter().all(|f| !f.origin.is_empty()));
 
     let providers: BTreeSet<_> = corpus.iter().map(|f| f.provider.as_str()).collect();
-    for provider in ["claude", "codex", "agy", "opencode", "muse", "pi"] {
+    for provider in ["claude", "codex", "agy", "muse", "pi"] {
         assert!(providers.contains(provider), "no {provider} fixture");
     }
     let kinds: BTreeSet<_> = corpus.iter().map(|f| f.kind.as_str()).collect();

@@ -2,10 +2,7 @@ use super::*;
 
 #[test]
 fn registry_lookup_is_exact() {
-    assert_eq!(
-        lookup("agent-opencode"),
-        Some(&Builtin::steel("agent-opencode", PanePolicy::None))
-    );
+    assert!(lookup("agent-opencode").is_none());
     for builtin in BUILTINS {
         assert_eq!(lookup(builtin.tag), Some(builtin));
         let expected = match builtin.tag {

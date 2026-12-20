@@ -1404,3 +1404,69 @@ fn assert_checkout_lookup(trace: &str, checkout: &Path) {
         );
     }
 }
+
+#[test]
+fn retired_provider_modal_stale_choice() {
+    modal_provider(false);
+}
+#[test]
+fn retired_provider_modal_pinned_launch() {
+    modal_provider(true);
+}
+
+fn modal_provider(available: bool) {
+    use yinz_types::agent::provider::{register, unregister_owner, AgentProvider};
+    let (root, data, mut request) = repository();
+    let host = Host::with_reservation(|| {
+        assert!(unregister_owner(805));
+    });
+    let mut env = crate::test_env::test_env();
+    env.senders = host.senders.clone();
+    env.data_access = Arc::new(data);
+    env.plugin_cwd = root.path().to_owned();
+    env.builtin_sdk = true;
+    env.plugin_config.location = yinz_types::input::layout::RunPluginLocation::Yinz(
+        yinz_types::data::PluginTag::new("new-agent"),
+    );
+    *env.permissions.lock().unwrap() = Some(std::collections::HashSet::from([
+        yinz_types::data::PermissionType::RunCommands,
+    ]));
+    let mut provider = AgentProvider {
+        kind: "samplebot".into(),
+        executable: "/opt/bin/modal-worker".into(),
+        ..Default::default()
+    };
+    provider.launch.args = vec!["--selected".into()];
+    register(805, provider).unwrap();
+    if !available {
+        assert!(unregister_owner(805));
+    }
+    request.spec.kind = Some("Samplebot".into());
+    request.spec.worktree = Some(true);
+    let command = yinz_types::data::PluginCommand::SpawnAgent {
+        spec: request.spec,
+        source_directory: None,
+        cwd: None,
+        name: None,
+        context: Default::default(),
+        start_suppressed: false,
+    };
+    let result = super::super::run_plugin_command(&mut env, command);
+    if available {
+        result.unwrap();
+        let commands = host.commands.lock();
+        assert_eq!(commands.len(), 1);
+        let command = &commands[0];
+        assert_eq!(
+            command.command,
+            std::path::Path::new("/opt/bin/modal-worker")
+        );
+        assert!(command.args.contains(&"--selected".into()));
+        assert!(command.originating_plugin.is_some());
+    } else {
+        assert!(format!("{:#}", result.err().unwrap()).contains("Provider is unavailable"));
+        assert!(host.resolutions.lock().is_empty());
+        assert!(host.commands.lock().is_empty());
+        assert!(!root.path().join(".worktrees/review").exists());
+    }
+}

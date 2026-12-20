@@ -233,7 +233,7 @@ attempt provenance. Destination metadata alone does not imply ownership.
 
 `agent spawn --help` describes every launch option. Recognized kinds are
 `muse`, `codex`, `claude`, `cursor`, `qwen`, `gemini`, `aider`, `cline`,
-`opencode`, `pi` and `agy`. Recognition does not imply prompt support.
+`pi` and `agy`. Recognition does not imply prompt support.
 Loaded Scheme and manifest agent plugins add their own kinds and executable aliases.
 Kind names ignore case. Recognized executable aliases, such as `cursor-agent`,
 remain valid.
@@ -680,9 +680,8 @@ failed or been interrupted. For Claude Code, Codex, Muse, Pi, and Antigravity (a
 requires reported idle state and prompt readiness. `unconsumed_input` alone does
 not hold the wait, because the prompt that follows replaces that input; the reply
 still reports the reason. An unpinned Muse pane without its visible composer
-remains pending. For other agents, including
-OpenCode, matching lifecycle reports of idle state can satisfy the wait even
-though `ready` and `prompt_supported` remain false. Other state waits observe the
+remains pending. For other agents, matching lifecycle reports of idle state
+can satisfy the wait even though `ready` and `prompt_supported` remain false. Other state waits observe the
 requested state. A state wait does not prove that a particular task completed
 successfully.
 
@@ -1223,7 +1222,6 @@ Coverage includes events that Yinz receives. Claude can omit rejected calls.
 Codex hosted tools lack hooks, and `write_stdin` can complete an earlier command without a new call hook.
 Codex completion alone does not establish success. Muse payload limits can prevent hooks from starting.
 Pi results during dialogs are archived without changing pane state.
-OpenCode child calls retain worker attribution after verified ancestry lookup. Failed lookups suppress the report.
 Antigravity uses `step:<stepIdx>` as its call ID and has no documented output body.
 Other agents need an adapter that emits the shared hook contract. Executable detection alone does not capture tools.
 
@@ -1234,21 +1232,22 @@ Refresh installed adapters on each local or remote agent host:
 
 ```sh
 yinz hooks install --agent pi
-yinz hooks install --agent opencode
 ```
 
-The `opencode` selector installs the bundled hook. To keep a hook from a
-customized OpenCode Scheme provider, pass its file path, for example
-`yinz hooks install --agent /path/to/agent-opencode.scm`. Use that same
-path for `hooks status` and `hooks uninstall`.
+### Cleaning up an older OpenCode installation
 
-If another regular JavaScript or TypeScript file in `opencode/plugin/` or
-`opencode/plugins/` carries the Yinz hook marker, the bundled install stops and
-leaves it in place. Use the explicit Scheme path to reinstall that hook.
-When switching from the bundled hook to a custom hook at a different path,
-run `yinz hooks uninstall --agent opencode` before installing with the Scheme
-path. When the bundled install replaces an older hook at `yinz.js`, it saves
-the previous file as `yinz.js.bak`.
+Yinz no longer ships OpenCode support. Back up your KDL files and remove
+`agent-opencode` aliases, `yinz:agent-opencode` load entries and OpenCode
+defaults. Leftover builtin sources cannot register a builtin. Explicit file
+plugins and independently registered providers still work. Saved history stays
+readable. Old hooks can still send flat reports.
+
+On each local and remote host, back up `opencode/plugin/` and `opencode/plugins/`
+under `$XDG_CONFIG_HOME` (default `~/.config`). Inspect `yinz.js` for the
+`yinz-opencode-plugin` marker and legacy `hocus.js` for `hocus-opencode-plugin`.
+Remove only verified, unmodified generated files. Keep custom hooks and settings.
+
+### Browsing history
 
 The history browser opens the newest 30 conversation entries. Tool traffic does not
 consume those slots. Load earlier messages fetches a preceding chronological page;
@@ -1405,16 +1404,6 @@ yinz hooks status --agent ./my-agent.scm
 yinz hooks uninstall --agent ./my-agent.scm
 ```
 
-Live sessions load the installed [OpenCode Scheme provider](../yinz-steel-builtins/assets/plugins/agent-opencode.scm)
-before other background plugins. Offline hook commands with `--agent opencode`
-or `--agent yinz:agent-opencode` use the descriptor and JavaScript embedded in
-the Yinz binary. To use a local Scheme descriptor for hooks, pass its file path
-as `--agent`, including the installed `agent-opencode.scm` path. The hook adapter
-runs in OpenCode and handles event translation, parent-session filtering, and
-ordered reporting. Older installed hook files remain accepted until
-reinstallation. OpenCode supports launch, detection, restart, and lifecycle
-waits. It does not advertise reliable prompt submission yet.
-
 ## Test an agent plugin
 
 Use `yinz plugins test` with the [Scheme test harness](PLUGIN_TESTING.md).
@@ -1452,9 +1441,9 @@ For real-session checks:
 
 Agent controls and executable fixtures require the test's `RunCommands` grant.
 Fixtures do not need an installed agent, credentials, a model service, or network access.
-The [provider integration tests](../yinz-steel-builtins/assets/plugins/agent-opencode.integration.test.scm)
+The [provider integration tests](../yinz-steel-builtins/assets/plugins/external-agent.integration.test.scm)
 exercise registration, aliases, launch arguments, input bytes, custom Enter timing,
-turn correlation, and status-only capabilities. Host unit tests also cover
+and turn correlation. Host unit tests also cover
 validation, conflicting registrations, unload, restart refusal, input interruption,
 timeouts, and hook-file ownership.
 

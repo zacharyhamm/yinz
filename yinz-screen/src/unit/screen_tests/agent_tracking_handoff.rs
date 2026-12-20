@@ -388,7 +388,7 @@ fn setup_tracking(
     CapturedClientMessages,
     Receiver<(PtyWriteInstruction, ErrorContext)>,
 ) {
-    if kind == "opencode" {
+    if kind == "samplebot" {
         yinz_types::agent::provider::register(
             71009,
             yinz_types::agent::provider::AgentProvider {
@@ -663,7 +663,16 @@ fn warp_tracking_claude_background_and_waits_survive_transfer() {
 #[test]
 fn warp_tracking_preserves_provider_states_and_completion_correlation() {
     for kind in [
-        "claude", "codex", "agy", "muse", "pi", "opencode", "cursor", "qwen", "gemini", "aider",
+        "claude",
+        "codex",
+        "agy",
+        "muse",
+        "pi",
+        "samplebot",
+        "cursor",
+        "qwen",
+        "gemini",
+        "aider",
         "cline",
     ] {
         for state in ["busy", "idle", "waiting", "interrupted"] {
@@ -825,7 +834,7 @@ fn warp_tracking_keeps_overlapping_claude_turns_workers_and_background() {
 
 #[test]
 fn warp_tracking_rebases_consumed_draft_and_permission_revisions() {
-    for kind in ["claude", "codex", "agy", "muse", "pi", "opencode"] {
+    for kind in ["claude", "codex", "agy", "muse", "pi", "samplebot"] {
         for draft in [false, true] {
             let (mut source, _held1, _held2) = setup_tracking(kind);
             report_kind(&mut source, kind, hook("SessionStart"));
@@ -1178,7 +1187,7 @@ fn warp_tracking_finalizes_requests_and_retains_launch_and_submission_history() 
 
 #[test]
 fn warp_tracking_restores_before_a_completion_queued_before_creation() {
-    for kind in ["claude", "agy", "codex", "muse", "pi", "opencode"] {
+    for kind in ["claude", "agy", "codex", "muse", "pi", "samplebot"] {
         let (mut source, _held1, _held2) = setup_tracking(kind);
         report_kind(&mut source, kind, hook("SessionStart"));
         report_kind(&mut source, kind, hook("UserPromptSubmit"));
@@ -1303,7 +1312,7 @@ fn warp_tracking_rejects_an_incompatible_destination_before_release() {
 
 #[test]
 fn warp_tracking_keeps_unknown_input_unknown_without_a_lifecycle() {
-    for kind in ["claude", "codex", "agy", "muse", "pi", "opencode"] {
+    for kind in ["claude", "codex", "agy", "muse", "pi", "samplebot"] {
         for event in ["SessionStart", "UserPromptSubmit", "PreInvocation"] {
             let (mut source, _held1, _held2) = setup_tracking(kind);
             let HookOutcome::Reported(agent) = hook_outcome(kind, &hook("UserPromptSubmit")) else {

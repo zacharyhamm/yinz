@@ -1160,3 +1160,26 @@ async fn siri_abandons_a_recovery_that_keeps_failing() {
     assert_eq!(phone.say("cancel").await["speech"], "Okay.");
     assert_eq!(phone.backend.0.lock().unwrap().sends.len(), 1);
 }
+
+#[tokio::test]
+async fn retired_provider_siri_title_cannot_redirect_send() {
+    let mut phone = Phone::new();
+    {
+        let mut live = phone.backend.0.lock().unwrap();
+        live.agents.truncate(1);
+        live.agents[0]["ref"]["kind"] = json!("cursor");
+        live.agents[0]["title"] = json!("OpenCode cursor tools");
+        live.reply_on_send = true;
+    }
+    phone.say("Tell the OpenCode agent to run tests").await;
+    phone
+        .say("Tell the OpenCode agent in swamp to run tests")
+        .await;
+    phone.say("the OpenCode agent").await;
+    assert!(phone.backend.0.lock().unwrap().sends.is_empty());
+    phone.say("Tell the Cursor agent to run tests").await;
+    let live = phone.backend.0.lock().unwrap();
+    assert_eq!(live.sends.len(), 1);
+    assert_eq!(live.sends[0]["text"], "run tests");
+    assert_eq!(live.sends[0]["agent"]["session_id"], "agent-1");
+}

@@ -84,27 +84,12 @@ fn install_replaces_shipped_files_and_preserves_unrelated_files() {
         "database"
     );
     assert!(root.join("agent-opencode.test.scm").is_file());
-    assert_eq!(
-        builtin_path(data.path(), "agent-opencode").unwrap(),
-        root.join("agent-opencode.scm")
-    );
+    assert!(builtin_path(data.path(), "agent-opencode").is_err());
     assert!(builtin_path(data.path(), "../agent-opencode").is_err());
     assert_eq!(
         builtin_path(data.path(), "custom").unwrap_err().to_string(),
         "unknown builtin plugin 'custom'"
     );
-    let empty = tempfile::tempdir().unwrap();
-    let error = builtin_path(empty.path(), "agent-opencode")
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains(
-        &empty
-            .path()
-            .join("plugins/builtins/agent-opencode.scm")
-            .display()
-            .to_string()
-    ));
-    assert!(error.contains("reinstall"));
 }
 
 #[test]
@@ -165,7 +150,7 @@ fn steel_source_resolution_shares_the_builtin_session_generation() {
         "; old dependency"
     );
     assert_eq!(
-        std::fs::read_to_string(builtin_path(data.path(), "agent-opencode").unwrap()).unwrap(),
+        std::fs::read_to_string(crate::source_path(&entry).unwrap()).unwrap(),
         "; old entry"
     );
 }
@@ -187,4 +172,31 @@ fn fresh_install_omits_retired_status_bar_sources() {
     }
     assert!(root.join("status-bar.integration.test.scm").is_file());
     assert!(builtin_path(data.path(), "status-bar").is_err());
+}
+
+#[test]
+fn retired_provider_stale_install_has_no_builtin_authority() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("plugins/builtins");
+    install(&asset_dir(), data.path()).unwrap();
+    let stale = [
+        "agent-opencode.scm",
+        "agent-opencode.test.scm",
+        "agent-opencode.integration.test.scm",
+    ];
+    for file in stale {
+        assert!(!root.join(file).exists());
+        std::fs::write(root.join(file), "; user copy").unwrap();
+    }
+    install(&asset_dir(), data.path()).unwrap();
+    for file in stale {
+        assert_eq!(
+            std::fs::read_to_string(root.join(file)).unwrap(),
+            "; user copy"
+        );
+    }
+    assert!(builtin_path(data.path(), "agent-opencode")
+        .unwrap_err()
+        .to_string()
+        .contains("unknown builtin"));
 }

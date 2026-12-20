@@ -138,7 +138,7 @@ fn hidden_stopped_remote_and_other_panes_have_no_local_quota() {
     held.process.is_held = true;
     let mut remote = agent(3, "codex");
     remote.process.host = Some("builder".into());
-    let state = watched(vec![hidden, held, remote, agent(4, "opencode")]);
+    let state = watched(vec![hidden, held, remote, agent(4, "samplebot")]);
     let mut usage = Usage::default();
     assert!(usage.request(&state, Instant::now()).unwrap().is_empty());
     assert_eq!(usage.by_pane(&state), Default::default());

@@ -585,6 +585,8 @@ impl TerminalPaneOps for TerminalPane {
         run_command.agent_theme = None;
         // A resumed agent can move to another conversation while it runs; a rerun follows it.
         if let (Some(saved), Some(agent)) = (run_command.resume_agent.as_mut(), self.agent.as_ref())
+            && yinz_agent_runtime::launch::normalize_kind(&saved.kind)
+                == yinz_agent_runtime::launch::normalize_kind(&agent.kind)
             && agent
                 .session_id
                 .as_deref()
@@ -773,26 +775,29 @@ impl TerminalPaneOps for TerminalPane {
         if !self.was_an_agent || self.warp_pending {
             return Err("target must be an exited, held agent pane".into());
         }
-        self.restart_command_args()?;
-        let session_id = match session {
-            AgentRestartSession::Resume => Some(
-                self.last_agent_session_id
-                    .as_deref()
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or("agent pane has no remembered session id")?,
-            ),
-            AgentRestartSession::Fresh => None,
-        };
-        let args = yinz_agent_runtime::restart_with_prompt(
-            &command.command,
-            &command.args,
-            session_id,
-            prompt,
-        )?;
-        Ok(RunCommand {
-            resume_agent: None,
-            args,
-            ..command.clone()
+        yinz_agent_runtime::provider::with_current_snapshot(|| {
+            self.check_restart(command, false)?;
+            let session_id = match session {
+                AgentRestartSession::Resume => Some(
+                    self.last_agent_session_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or("agent pane has no remembered session id")?,
+                ),
+                AgentRestartSession::Fresh => None,
+            };
+            let args = yinz_agent_runtime::restart_with_prompt(
+                &command.command,
+                &command.args,
+                session_id,
+                prompt,
+            )
+            .map_err(|error| format!("Cannot restart agent: {error}"))?;
+            Ok(RunCommand {
+                resume_agent: None,
+                args,
+                ..command.clone()
+            })
         })
     }
     fn clear_agent_session_id(&mut self) {
@@ -2497,12 +2502,36 @@ impl TerminalPane {
         }
     }
 
+    fn check_restart(&self, command: &RunCommand, saved_retry: bool) -> Result<(), String> {
+        use yinz_agent_runtime::restart::{check_command, recorded_kind};
+        let kind = recorded_kind(
+            self.last_agent_kind
+                .as_deref()
+                .ok_or("Missing agent identity")?,
+        )?;
+        if let Some(saved) = &command.resume_agent {
+            if recorded_kind(&saved.kind)? != kind {
+                return Err("saved command and agent provider disagree".into());
+            }
+            if saved_retry {
+                return yinz_agent_runtime::restart::reconstruct_saved(kind, command).map(drop);
+            }
+        }
+        check_command(kind, &command.command, &command.args)
+    }
+
     fn restart_command_args(&self) -> Result<Option<Vec<String>>, String> {
         match self.is_held.as_ref() {
-            Some((_, false, command)) if self.was_an_agent && command.resume_agent.is_none() => {
-                yinz_agent_runtime::restart_args(&command.command, &command.args)
-                    .map(Some)
-                    .map_err(|error| format!("Cannot restart agent: {error}"))
+            Some((_, false, command)) if self.was_an_agent || command.resume_agent.is_some() => {
+                yinz_agent_runtime::provider::with_current_snapshot(|| {
+                    self.check_restart(command, true)?;
+                    if command.resume_agent.is_some() {
+                        return Ok(None);
+                    }
+                    yinz_agent_runtime::restart_args(&command.command, &command.args)
+                        .map(Some)
+                        .map_err(|error| format!("Cannot restart agent: {error}"))
+                })
             },
             _ => Ok(None),
         }

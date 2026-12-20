@@ -770,38 +770,41 @@ pub(super) fn execute(
             let cwd = agent_proto::launch::resume_directory(&h, &context.host_id, |_| {
                 sessions.is_abandoned(&h)
             })?;
-            let mut command = yinz_agent_runtime::launch::resume_command(
-                &h.kind,
-                &h.session_id,
-                None,
-                h.host.as_deref(),
-                h.bubblewrap.as_deref(),
-            )?;
-            // Native launches do not translate Wasm mount paths.
-            command.cwd = Some(cwd.into());
-            if !command.target.is_remote() {
-                if !Path::new(cwd).is_dir() {
-                    return Err("Recorded directory no longer exists".into());
-                }
-                yinz_agent_runtime::pi::prepare_command(
-                    &mut command,
-                    &context.paths.agent_environment(),
+            return yinz_agent_runtime::provider::with_current_snapshot(|| {
+                let kind = yinz_agent_runtime::restart::recorded_kind(&h.kind)?;
+                let mut command = yinz_agent_runtime::launch::resume_command(
+                    kind,
+                    &h.session_id,
+                    None,
+                    h.host.as_deref(),
+                    h.bubblewrap.as_deref(),
                 )?;
-            } else {
-                yinz_agent_runtime::pi::strip_extension(&mut command.args);
-            }
-            let spec = AgentSpawnSpec {
-                kind: Some(h.kind.clone()),
-                ..Default::default()
-            };
-            return launch(request, senders, data, spec, |_| {
-                Ok(PreparedAgent {
-                    git: Vec::new(),
-                    command,
-                    cwd: cwd.into(),
-                    branch: None,
-                    requested_branch: None,
-                    reused: false,
+                // Native launches do not translate Wasm mount paths.
+                command.cwd = Some(cwd.into());
+                if !command.target.is_remote() {
+                    if !Path::new(cwd).is_dir() {
+                        return Err("Recorded directory no longer exists".into());
+                    }
+                    yinz_agent_runtime::pi::prepare_command(
+                        &mut command,
+                        &context.paths.agent_environment(),
+                    )?;
+                } else {
+                    yinz_agent_runtime::pi::strip_extension(&mut command.args);
+                }
+                let spec = AgentSpawnSpec {
+                    kind: Some(kind.to_owned()),
+                    ..Default::default()
+                };
+                launch(request, senders, data, spec, |_, _| {
+                    Ok(PreparedAgent {
+                        git: Vec::new(),
+                        command,
+                        cwd: cwd.into(),
+                        branch: None,
+                        requested_branch: None,
+                        reused: false,
+                    })
                 })
             });
         },

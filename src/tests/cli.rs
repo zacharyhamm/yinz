@@ -80,14 +80,14 @@ fn cli_agent_hooks_parses_its_three_subcommands() {
         })) if agent == "codex"
     ));
 
-    let opencode =
-        try_parse_cli(["yinz", "hooks", "install", "--agent", "opencode"]).expect("parsed");
+    let samplebot =
+        try_parse_cli(["yinz", "hooks", "install", "--agent", "samplebot"]).expect("parsed");
     assert!(matches!(
-        opencode.command,
+        samplebot.command,
         Some(Command::Hooks(Hooks::Install {
             agent: Some(agent),
             ..
-        })) if agent == "opencode"
+        })) if agent == "samplebot"
     ));
 
     let muse = try_parse_cli(["yinz", "hooks", "install", "--agent", "muse"]).expect("parsed");

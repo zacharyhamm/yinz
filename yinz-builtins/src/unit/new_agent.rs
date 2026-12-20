@@ -861,6 +861,8 @@ fn provider_changes_reset_options_only_for_a_removed_agent() {
     assert_eq!(modal.text("permission_mode"), "skip");
     modal.event(Event::AgentProvidersChanged(vec![]));
     assert_eq!(modal.text("agent"), "Codex");
+    modal.press("create");
+    assert!(modal.error().unwrap().contains("Provider is unavailable"));
     assert_eq!(modal.text("effort"), AGENT_DEFAULT);
     assert_eq!(modal.text("permission_mode"), AGENT_DEFAULT);
 }
@@ -1171,4 +1173,108 @@ fn only_duplication_declares_no_pane() {
     assert!(!pane(DUPLICATE, "true"));
     assert!(pane(DUPLICATE, "false"));
     assert!(pane("fork_focused", "true"));
+}
+
+#[test]
+fn retired_provider_duplicate_canonical_kind() {
+    let mut source = source(None);
+    source["panes"][0]["detected"] = json!("opencode");
+    for providers in [
+        vec![],
+        vec![AgentProvider {
+            kind: "helper".into(),
+            executable: "elsewhere".into(),
+            aliases: vec!["opencode".into()],
+            ..Default::default()
+        }],
+        vec![AgentProvider {
+            kind: "helper".into(),
+            executable: "/opt/bin/opencode".into(),
+            ..Default::default()
+        }],
+    ] {
+        let mut duplicate = Modal::from_caller(DUPLICATE);
+        duplicate.reply(
+            PluginCommand::GetAgentProviders,
+            TypedReply::AgentProviders(providers),
+        );
+        duplicate.unit(said("Provider is unavailable"));
+        duplicate.expect_closed(None);
+        duplicate.snapshot(&source);
+    }
+    let mut duplicate = Modal::from_caller(DUPLICATE);
+    duplicate.reply(
+        PluginCommand::GetAgentProviders,
+        TypedReply::AgentProviders(vec![AgentProvider {
+            kind: "opencode".into(),
+            executable: "distinct".into(),
+            ..Default::default()
+        }]),
+    );
+    duplicate.reply(
+        open_near("opencode", "/work/topic", PaneTarget::Local),
+        opened(Some(12)),
+    );
+    duplicate.expect_closed(Some(12));
+    duplicate.snapshot(&source);
+    source["manual_kinds"] = json!({"7":"manual-tool"});
+    let mut manual = Modal::from_caller(DUPLICATE);
+    manual.reply(
+        open_near("manual-tool", "/work/topic", PaneTarget::Local),
+        opened(Some(12)),
+    );
+    manual.expect_closed(Some(12));
+    manual.snapshot(&source);
+}
+
+#[test]
+fn retired_provider_chooser_fork_refresh_and_retry() {
+    let mut modal = Modal::from_caller("fork_focused");
+    modal.snapshot(&source(Some("codex")));
+    let Event::AgentProvidersChanged(providers) = provider(&[], &[]) else {
+        unreachable!()
+    };
+    modal.event(Event::AgentProvidersChanged(providers.clone()));
+    modal.choose("agent", OFFERED.len() - 1);
+    modal.reply(
+        PluginCommand::GetAgentProviders,
+        TypedReply::AgentProviders(vec![]),
+    );
+    modal.press("fork");
+    assert!(modal.shows("Provider is unavailable"));
+    modal.reply(
+        PluginCommand::GetAgentProviders,
+        TypedReply::AgentProviders(providers),
+    );
+    modal.reply(
+        open_near("fixture-agent", "/work/topic", PaneTarget::Local),
+        opened(Some(12)),
+    );
+    modal.expect_closed(Some(12));
+    modal.press("fork");
+}
+
+#[test]
+fn retired_provider_modal_guest_error_preserves_input() {
+    let mut modal = Modal::open();
+    modal.event(provider(&[], &[]));
+    modal.choose("agent", OFFERED.len());
+    modal.enter("branch", "topic");
+    let request = || {
+        spawn(
+            AgentSpawnSpec {
+                kind: Some("Fixture-agent".into()),
+                ..spec("topic")
+            },
+            "/work",
+        )
+    };
+    modal.refuse(request(), "Provider is unavailable");
+    modal.press("create");
+    assert_eq!(modal.error().as_deref(), Some("Provider is unavailable"));
+    assert_eq!(modal.text("branch"), "topic");
+    modal.reply(request(), spawned(12));
+    modal.expect_closed(Some(12));
+    modal.expect_probes_stopped();
+    modal.press("create");
 }

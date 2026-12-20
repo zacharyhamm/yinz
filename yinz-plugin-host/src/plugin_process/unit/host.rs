@@ -409,7 +409,6 @@ fn expected_builtin_pane(name: &str) -> PaneDeclaration {
         | "link"
         | "context-menu"
         | "agent-policy"
-        | "agent-opencode"
         | "session-palette"
         | "layout-palette"
         | "plugin-palette"
@@ -537,6 +536,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
                 | "forms.scm" => PaneDeclaration::Always,
                 "data_helpers.scm"
                 | "agent-provider.scm"
+                | "secondary-agent.scm"
                 | "notification-policy.scm"
                 | "notification-history.scm"
                 | "palette-table.scm"
@@ -555,7 +555,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
         }
     }
     assert_eq!(
-        checked, 20,
+        checked, 21,
         "every fixture and example entry file was classified"
     );
 }
@@ -605,9 +605,9 @@ fn callback_context_preserves_and_restores_the_acting_client() {
 #[test]
 fn builtin_imports_come_from_the_retained_generation() {
     use std::fs;
-    use yinz_runtime::builtin_generation::{builtin_path, pin_session_generation};
+    use yinz_runtime::builtin_generation::{pin_session_generation, source_path};
 
-    const TAG: &str = "agent-opencode";
+    const TAG: &str = "probe";
     let data = tempfile::tempdir().unwrap();
     let data = data.path().canonicalize().unwrap();
     let plugins = data.join("plugins");
@@ -638,7 +638,7 @@ fn builtin_imports_come_from_the_retained_generation() {
         let mut env = env();
         env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(
             &yinz_types::input::layout::RunPlugin {
-                location: RunPluginLocation::Yinz(PluginTag::new(TAG)),
+                location: RunPluginLocation::File(entry.clone()),
                 ..Default::default()
             },
         )
@@ -692,7 +692,7 @@ fn builtin_imports_come_from_the_retained_generation() {
         );
     };
     check_retained(&mut running, &entry);
-    let retained = builtin_path(&data, TAG).unwrap().canonicalize().unwrap();
+    let retained = source_path(&entry).unwrap().canonicalize().unwrap();
     assert_ne!(retained, entry);
     let mut late = start(None).unwrap();
     check_retained(&mut late, &retained);

@@ -1,4 +1,4 @@
-//! Installation of hooks supplied by embedded OpenCode metadata, Scheme, or manifest JSON.
+//! Installation of hooks supplied by Scheme, or manifest JSON.
 use std::{
     io::Write,
     path::{Path, PathBuf},

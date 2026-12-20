@@ -1241,8 +1241,6 @@ pub fn report_agent_hook(
         })?;
         let json = String::from_utf8(read_native_hook(&mut std::io::stdin())?)
             .context("agent hook JSON is not UTF-8")?;
-        // Validated through the same reading the report itself uses, so an opencode event
-        // written in opencode's own shape is accepted here rather than only further on.
         let (event, _) = yinz_agent_runtime::hooks::parse_hook_event(&kind, json.clone())
             .context("invalid agent hook JSON")?;
         trace.event = event.hook_event_name().to_owned();

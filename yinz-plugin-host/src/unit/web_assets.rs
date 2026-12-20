@@ -97,9 +97,9 @@ fn builtin_assets_remain_in_the_retained_generation_after_exchange() {
             fs::create_dir_all(root.join(directory)).unwrap();
             fs::write(root.join(directory).join("app.js"), bytes).unwrap();
         }
-        fs::write(root.join("agent-opencode.scm"), bytes).unwrap();
+        fs::write(root.join("sample.scm"), bytes).unwrap();
     };
-    let source = root.join("agent-opencode.scm");
+    let source = root.join("sample.scm");
     let assert_assets = |expected: &[u8]| {
         // An SDK builtin has no source; a Scheme plugin publishes both kinds of directory.
         for (source, directory) in [
@@ -197,7 +197,7 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
     }
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
-    let source = root.join("agent-opencode.scm");
+    let source = root.join("sample.scm");
     let custom = root.join("static/private/custom.json");
     fs::create_dir_all(custom.parent().unwrap()).unwrap();
     fs::create_dir(root.join("static/public")).unwrap();

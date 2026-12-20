@@ -1,5 +1,84 @@
 use std::path::Path;
 
+pub fn reconstruct_saved(
+    kind: &str,
+    command: &yinz_types::input::command::RunCommand,
+) -> Result<bool, String> {
+    let command_kind = restart_program(&command.command, &command.args)
+        .ok()
+        .map(|(kind, _)| kind);
+    if command_kind
+        .as_deref()
+        .is_some_and(|detected| detected != kind)
+    {
+        return Err("saved command and agent provider disagree".into());
+    }
+    // A bare provider executable never received its launch defaults, which the resume
+    // below assumes the held command already has.
+    let bare_provider = command.args.is_empty()
+        && command.command.as_os_str() == crate::launch::binary_for(kind).as_str();
+    if command_kind.is_none() || bare_provider {
+        let shell = command.command.file_name().and_then(|name| name.to_str());
+        if !bare_provider
+            && !command.command.as_os_str().is_empty()
+            && !matches!(
+                shell,
+                Some(
+                    "sh" | "bash"
+                        | "zsh"
+                        | "fish"
+                        | "dash"
+                        | "ksh"
+                        | "nu"
+                        | "csh"
+                        | "tcsh"
+                        | "elvish"
+                        | "xonsh"
+                        | "pwsh"
+                )
+            )
+        {
+            return Err("unsupported saved agent command or wrapper".into());
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn recorded_kind(kind: &str) -> Result<&str, String> {
+    let kind = crate::launch::normalize_kind(kind);
+    crate::launch::OfferedProvider::from_live_agent(kind).ok_or("Provider is unavailable")?;
+    Ok(kind)
+}
+
+fn restart_program<'a>(
+    program: &'a Path,
+    args: &'a [String],
+) -> Result<(String, &'a [String]), String> {
+    let mut inner_program = program;
+    let mut inner_args = args;
+    loop {
+        let (next_program, next_args) =
+            crate::unwrapped_program_and_args(inner_program, inner_args)
+                .ok_or("unsupported agent wrapper for restart")?;
+        if next_program == inner_program && next_args.len() == inner_args.len() {
+            break;
+        }
+        inner_program = next_program;
+        inner_args = next_args;
+    }
+    let kind = crate::kind_from_program_and_args(inner_program, inner_args)
+        .ok_or("unsupported agent command for restart")?;
+    Ok((kind, inner_args))
+}
+
+pub fn check_command(kind: &str, program: &Path, args: &[String]) -> Result<(), String> {
+    if restart_program(program, args)?.0 != kind {
+        return Err("saved command and agent provider disagree".into());
+    }
+    Ok(())
+}
+
 /// Replace the prompt and session selectors inside the original command's wrappers.
 pub fn restart_with_prompt(
     program: &Path,
@@ -8,24 +87,11 @@ pub fn restart_with_prompt(
     prompt: Option<&str>,
 ) -> Result<Vec<String>, String> {
     // Use one provider revision for cleaning, defaults, resume and prompt grammar.
-    crate::provider::with_snapshot(&crate::provider::providers(), || {
+    crate::provider::with_current_snapshot(|| {
         use crate::launch::{prompt_args, shape_args, Spec};
         let resuming = session_id.is_some_and(|id| !id.trim().is_empty());
         let (cleaned, separator) = clean_restart_args(program, args, resuming, false)?;
-        let mut inner_program = program;
-        let mut inner_args = cleaned.as_slice();
-        loop {
-            let (next_program, next_args) =
-                crate::unwrapped_program_and_args(inner_program, inner_args)
-                    .ok_or("unsupported agent wrapper for restart")?;
-            if next_program == inner_program && next_args.len() == inner_args.len() {
-                break;
-            }
-            inner_program = next_program;
-            inner_args = next_args;
-        }
-        let kind = crate::kind_from_program_and_args(inner_program, inner_args)
-            .ok_or("unsupported agent command for restart")?;
+        let (kind, inner_args) = restart_program(program, &cleaned)?;
         let spec = Spec {
             kind: Some(kind.clone()),
             resume: session_id.map(str::to_owned),
@@ -698,7 +764,7 @@ pub fn restore_command(
     let Some(agent) = command.resume_agent.clone() else {
         return Ok(());
     };
-    let mut prepare = || -> Result<(), String> {
+    let prepare = || -> Result<(), String> {
         let session = agent
             .session_id
             .as_deref()
@@ -716,43 +782,10 @@ pub fn restore_command(
                 cwd.display()
             ));
         }
-        let command_kind =
-            yinz_types::agent::kind_from_program_and_args(&command.command, &command.args);
-        if command_kind
-            .as_deref()
-            .is_some_and(|kind| kind != crate::launch::normalize_kind(&agent.kind))
-        {
-            return Err("saved command and agent provider disagree".into());
-        }
-        // A bare provider executable never received its launch defaults, which the resume
-        // below assumes the held command already has.
-        let bare_provider = command.args.is_empty()
-            && command.command.as_os_str() == crate::launch::binary_for(&agent.kind).as_str();
-        if command_kind.is_none() || bare_provider {
-            let shell = command.command.file_name().and_then(|name| name.to_str());
-            if !bare_provider
-                && !command.command.as_os_str().is_empty()
-                && !matches!(
-                    shell,
-                    Some(
-                        "sh" | "bash"
-                            | "zsh"
-                            | "fish"
-                            | "dash"
-                            | "ksh"
-                            | "nu"
-                            | "csh"
-                            | "tcsh"
-                            | "elvish"
-                            | "xonsh"
-                            | "pwsh"
-                    )
-                )
-            {
-                return Err("unsupported saved agent command or wrapper".into());
-            }
+        let kind = recorded_kind(&agent.kind)?;
+        if reconstruct_saved(kind, command)? {
             let mut fresh = crate::launch::command_in_context(
-                &agent.kind,
+                kind,
                 command.cwd.clone(),
                 command.target.clone(),
             )?;
@@ -760,13 +793,14 @@ pub fn restore_command(
             command.command = fresh.path;
             command.args = fresh.args;
         }
+        check_command(kind, &command.command, &command.args)?;
         command.args = restart_with_prompt(&command.command, &command.args, Some(session), None)?;
         command.remote_default_shell = false;
         command.hold_on_start = false;
         command.hold_on_close = true;
         Ok(())
     };
-    prepare().map_err(|error| {
+    crate::provider::with_current_snapshot(prepare).map_err(|error| {
         format!(
             "Cannot resume {} session {} in {}: {error}",
             agent.kind,

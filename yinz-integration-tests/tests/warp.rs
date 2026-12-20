@@ -2426,11 +2426,6 @@ fn agent_tracking_survives_pi_warps() {
 }
 
 #[test]
-fn agent_tracking_survives_opencode_warps() {
-    exercise_agent_tracking_warps("opencode");
-}
-
-#[test]
 fn semantic_warp_preserves_fullscreen_prompt_redraws_for_panes_tabs_companions_and_rollback() {
     for transfer in ["pane", "tab", "hidden", "rollback"] {
         let ((sender, _shell), (receiver, _receiver_shell)) = sender_and_receiver();

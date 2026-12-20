@@ -146,7 +146,6 @@ builtin_cases! {
     installed_builtin_new_agent => "new-agent",
     installed_builtin_project_store => "project-store",
     installed_builtin_agent_policy => "agent-policy",
-    installed_builtin_agent_opencode => "agent-opencode",
     installed_builtin_agent_exit => "agent-exit",
     installed_builtin_quit_confirmation => "quit-confirmation",
     installed_builtin_session_palette => "session-palette",
@@ -187,7 +186,6 @@ fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
         "new-agent",
         "project-store",
         "agent-policy",
-        "agent-opencode",
         "agent-exit",
         "quit-confirmation",
         "session-palette",
@@ -216,7 +214,9 @@ fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
             if !entry.file_type().unwrap().is_file() {
                 return Err(format!("invalid driver for {tag}"));
             }
-            drivers.insert(tag.to_owned());
+            if tag != "external-agent" {
+                drivers.insert(tag.to_owned());
+            }
         }
     }
     for (what, actual) in [
@@ -452,11 +452,11 @@ fn installed_async_plugin_api_returns_results_and_cancels_while_input_continues(
 (yinz-declare-pane)
 (define status "starting") (define pending #f)
 (define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("AuthorPlugins")) (lambda (_)
+  (yinz-then (yinz-wait-for-permissions '("AuthorPlugins" "RunActionsAsUser")) (lambda (_)
     (yinz-command (hash "Subscribe" '("Key")))
-    (yinz-then (yinz-test-plugin "agent-opencode" (hash "kind" "unit" "filter" "OpenCode")) (lambda (report)
+    (yinz-then (yinz-test-plugin "shared-test" (hash "kind" "integration" "filter" "counts keys")) (lambda (report)
       (yinz-log (string-append "API_REPORT " (yinz-json-string report)))
-      (yinz-then (yinz-test-plugin "agent-opencode" (hash "kind" "unit" "filter" "NoSuchOpenCodeCase")) (lambda (miss)
+      (yinz-then (yinz-test-plugin "shared-test" (hash "kind" "integration" "filter" "NoSuchSharedCase")) (lambda (miss)
       (yinz-log (string-append "API_MISS " (yinz-json-string miss)))
       (set! pending (yinz-test-plugin "hanging.test.scm" (hash "kind" "unit")))
       (set! status "test running; press c to cancel") (yinz-request-render)
@@ -474,20 +474,20 @@ fn installed_async_plugin_api_returns_results_and_cancels_while_input_continues(
     std::fs::write(
         &path,
         r#"
-(test "async API agrees and stays responsive" (hash "grants" '("AuthorPlugins")) (lambda ()
+(test "async API agrees and stays responsive" (hash "grants" '("AuthorPlugins" "RunActionsAsUser")) (lambda ()
   (test-session "start") (test-session "load" (hash "path" "./caller.scm"))
   (test-wait-for-text "test running; press c")
   (define line (trim (car (split-many (car (reverse (split-many (test-session "logs") "API_REPORT "))) "\n"))))
   (define report (yinz-json-parse line))
   (assert-equal (length (hash-ref report "tests")) 1)
   (define result (car (hash-ref report "tests")))
-  (assert-equal (hash-ref result "kind") "unit") (assert-equal (hash-ref result "status") "passed")
-  (assert-equal (hash-ref result "name") "OpenCode registers its Scheme provider and hook adapter")
+  (assert-equal (hash-ref result "kind") "integration") (assert-equal (hash-ref result "status") "passed")
+  (assert-equal (hash-ref result "name") "shared-test counts keys in the installed SDK pane")
   (define miss (yinz-json-parse (trim (car (split-many (car (reverse (split-many (test-session "logs") "API_MISS "))) "\n")))))
   (assert-equal (length (hash-ref miss "tests")) 1)
   (define failed (car (hash-ref miss "tests")))
   (assert-equal (hash-ref failed "name") "discovery")
-  (assert-equal (hash-ref failed "kind") "unit")
+  (assert-equal (hash-ref failed "kind") "integration")
   (assert-equal (hash-ref failed "status") "failed")
   (assert-equal (hash-ref failed "error") "no matching tests")
   (test-session "key" "c") (test-wait-for-text "cancelled:")))
@@ -598,7 +598,7 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
         let config = root.path().join("config.kdl");
         std::fs::write(
             &config,
-            format!("plugins {{ agent-opencode location=\"{url}\"; }}\n"),
+            format!("plugins {{ shared-test location=\"{url}\"; }}\n"),
         )
         .unwrap();
         command.arg("--config").arg(config);
@@ -609,9 +609,11 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
         .args([
             "plugins",
             "test",
-            "agent-opencode",
+            "shared-test",
             "--kind",
-            "unit",
+            "integration",
+            "--filter",
+            "counts keys",
             "--json",
         ])
         .current_dir(root.path())
@@ -633,10 +635,7 @@ fn assert_installed_cli_runs_builtin_tests(with_manifest_alias: bool) {
         serde_json::from_slice(&result.stdout).unwrap();
     assert!(report.passed(), "{report:#?}");
     let names: Vec<_> = report.tests.iter().map(|test| test.name.as_str()).collect();
-    assert_eq!(
-        names,
-        ["OpenCode registers its Scheme provider and hook adapter"]
-    );
+    assert_eq!(names, ["shared-test counts keys in the installed SDK pane"]);
 }
 
 #[test]
@@ -1421,4 +1420,24 @@ workers "first" "second"
         .unwrap();
         api(&f, AUTHORIZED, "integration", "unknown plugin runner");
     }
+}
+
+#[test]
+fn installed_external_agent_provider() {
+    let data = installed_builtins();
+    let report = yinz_server::plugin_testing::run(
+        data.path(),
+        &data
+            .path()
+            .join("plugins/builtins/external-agent.integration.test.scm"),
+        &PluginTestOptions {
+            kind: PluginTestKind::Integration,
+            ..Default::default()
+        },
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(report.passed(), "{report:#?}");
+    assert_eq!(report.tests.len(), 1);
 }

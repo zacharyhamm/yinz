@@ -2383,16 +2383,16 @@ pub fn waiting_agent_bell_persists_until_the_reported_wait_ends() {
 }
 
 /// A pane the host opened for `agent_spawn` starts with the kind the planner resolved,
-/// before the process has said anything. opencode is one of those kinds, so the pane it
+/// before the process has said anything. samplebot is one of those kinds, so the pane it
 /// opens is an agent pane in the manifest from the first frame - which is what agent and
 /// agents read.
 #[test]
-pub fn a_spawned_opencode_pane_records_its_kind_before_it_has_said_anything() {
+pub fn a_spawned_samplebot_pane_records_its_kind_before_it_has_said_anything() {
     yinz_types::agent::provider::register(
         0,
         yinz_types::agent::provider::AgentProvider {
-            kind: "opencode".into(),
-            executable: "opencode".into(),
+            kind: "samplebot".into(),
+            executable: "samplebot".into(),
             ..Default::default()
         },
     )
@@ -2414,43 +2414,43 @@ pub fn a_spawned_opencode_pane_records_its_kind_before_it_has_said_anything() {
         })
     };
     // What the host writes: the program the planner chose, as the marker's value.
-    let agent = super::agent_from_run(Some(&run("opencode", "opencode")))
+    let agent = super::agent_from_run(Some(&run("samplebot", "samplebot")))
         .expect("a marked command pane starts with an agent record");
-    assert_eq!(agent.kind, "opencode");
+    assert_eq!(agent.kind, "samplebot");
     assert_eq!(agent.source, AgentSource::Spawned);
     assert_eq!(agent.state, AgentState::Busy);
     // The legacy `"true"` marker falls back to the program's name, which is the same kind.
-    let legacy = super::agent_from_run(Some(&run("true", "opencode")))
+    let legacy = super::agent_from_run(Some(&run("true", "samplebot")))
         .expect("the legacy marker still names the agent");
-    assert_eq!(legacy.kind, "opencode");
+    assert_eq!(legacy.kind, "samplebot");
     // The CLI launch marker identifies an agent without inventing a plugin owner.
     let direct = super::agent_from_run(Some(&super::Run::Command(RunCommand {
         command: PathBuf::from("env"),
         args: vec![
             format!("{}=1", yinz_types::agent::AGENT_PANE_ENV),
-            "opencode".into(),
+            "samplebot".into(),
         ],
         ..Default::default()
     })))
     .unwrap();
-    assert_eq!(direct.kind, "opencode");
+    assert_eq!(direct.kind, "samplebot");
     assert_eq!(direct.source, AgentSource::Spawned);
     // Existing layouts and ordinary command panes retain their previous unmarked behavior.
     assert!(super::agent_from_run(Some(&super::Run::Command(RunCommand {
-        command: PathBuf::from("opencode"),
+        command: PathBuf::from("samplebot"),
         ..Default::default()
     })))
     .is_none());
     assert!(super::agent_from_run(Some(&super::Run::Command(RunCommand {
         command: PathBuf::from("env"),
         args: vec![
-            "opencode".into(),
+            "samplebot".into(),
             format!("{}=1", yinz_types::agent::AGENT_PANE_ENV),
         ],
         ..Default::default()
     })))
     .is_none());
-    let mut unmarked_plugin = run("opencode", "opencode");
+    let mut unmarked_plugin = run("samplebot", "samplebot");
     if let super::Run::Command(command) = &mut unmarked_plugin {
         command.originating_plugin.as_mut().unwrap().context.clear();
     }
@@ -2467,15 +2467,15 @@ fn bubblewrap_launches_record_agents_before_output() {
     yinz_types::agent::provider::register(
         0,
         yinz_types::agent::provider::AgentProvider {
-            kind: "opencode".into(),
-            executable: "opencode".into(),
+            kind: "samplebot".into(),
+            executable: "samplebot".into(),
             ..Default::default()
         },
     )
     .unwrap();
     for (kind, inner) in [
         ("claude", vec!["claude"]),
-        ("opencode", vec!["opencode"]),
+        ("samplebot", vec!["samplebot"]),
         (
             "codex",
             vec![
@@ -4621,4 +4621,75 @@ fn web_terminal_has_update_reports_pending_snapshot_parts() {
         }
     }
     assert!(!pane.web_terminal_has_update(Some(&cursor)));
+}
+
+#[test]
+fn retired_provider_held_exact_kind() {
+    use yinz_types::agent::{
+        control::AgentRestartSession,
+        provider::{with_snapshot, AgentProvider},
+    };
+    let mut pane = agent_pane();
+    pane.set_agent_info(Some(
+        serde_json::from_value(
+            serde_json::json!({"kind":"opencode","session_id":"saved","state":"Busy"}),
+        )
+        .unwrap(),
+    ));
+    pane.record_agent_input(false);
+    let command = RunCommand {
+        command: "opencode".into(),
+        ..Default::default()
+    };
+    pane.hold(Some(7), false, command.clone());
+    let before = pane.is_held.clone();
+    let provider = |kind: &str, exe: &str, aliases: Vec<&str>| -> AgentProvider {
+        serde_json::from_value(serde_json::json!({
+            "kind":kind,"executable":exe,"aliases":aliases,
+            "launch":{"resume_args":["--session","{value}"],"prompt_args":["--prompt","{value}"]},
+            "restart":{"remove_values":["--session","--prompt"]}
+        }))
+        .unwrap()
+    };
+    for providers in [
+        vec![],
+        vec![provider("helper", "helper", vec!["opencode"])],
+        vec![provider("helper", "/opt/bin/opencode", vec![])],
+    ] {
+        with_snapshot(&providers, || {
+            assert!(pane
+                .restart_error()
+                .unwrap()
+                .contains("Provider is unavailable"));
+            for mode in [AgentRestartSession::Fresh, AgentRestartSession::Resume] {
+                assert!(pane.agent_restart_command(mode, Some("test")).is_err());
+            }
+            assert!(pane.rerun().is_none());
+            assert_eq!(pane.is_held, before);
+            assert_eq!(pane.last_agent_session_id(), Some("saved"));
+            assert_eq!(pane.agent_input_revision(), 1);
+        });
+    }
+    with_snapshot(&[provider("opencode", "opencode", vec![])], || {
+        let resume = pane
+            .agent_restart_command(AgentRestartSession::Resume, Some("test"))
+            .unwrap();
+        assert_eq!(resume.args, ["--session", "saved", "--prompt", "test"]);
+        assert!(pane
+            .agent_restart_command(AgentRestartSession::Fresh, None)
+            .unwrap()
+            .args
+            .is_empty());
+        pane.hold(
+            Some(7),
+            false,
+            RunCommand {
+                command: "env".into(),
+                args: vec!["env".into(), "claude".into()],
+                ..command.clone()
+            },
+        );
+        assert!(pane.restart_error().unwrap().contains("disagree"));
+    });
+    assert!(pane.respawn(Some(command), false).is_some());
 }

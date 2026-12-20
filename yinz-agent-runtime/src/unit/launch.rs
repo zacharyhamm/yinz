@@ -2,8 +2,8 @@ use super::*;
 use std::path::PathBuf;
 
 fn spec(kind: &str) -> Spec {
-    if kind == "opencode" {
-        crate::provider_fixture::register_opencode();
+    if kind == "samplebot" {
+        crate::provider_fixture::register_samplebot();
     }
     Spec {
         kind: Some(kind.to_owned()),
@@ -60,7 +60,7 @@ fn effort_is_translated_or_rejected() {
         .unwrap();
         assert_eq!(command.args, expected);
     }
-    for kind in ["opencode", "unknown"] {
+    for kind in ["samplebot", "unknown"] {
         assert!(plan(&Spec {
             effort: Some("high".into()),
             ..spec(kind)
@@ -220,7 +220,7 @@ fn the_model_flag_comes_before_the_prompt() {
 #[test]
 fn cursor_is_the_one_kind_that_is_not_its_own_program() {
     assert_eq!(binary_for("cursor"), "cursor-agent");
-    for kind in ["claude", "codex", "gemini", "aider", "opencode"] {
+    for kind in ["claude", "codex", "gemini", "aider", "samplebot"] {
         assert_eq!(binary_for(kind), kind);
     }
 }
@@ -574,19 +574,19 @@ fn cursor_only_knows_force() {
 }
 
 #[test]
-fn opencode_takes_its_prompt_as_a_flag_and_resumes_by_session() {
+fn samplebot_takes_its_prompt_as_a_flag_and_resumes_by_session() {
     // The whole TUI surface at once: a provider/model, `--auto`, a session to
-    // continue, and the prompt. The prompt is a flag because opencode's only
+    // continue, and the prompt. The prompt is a flag because samplebot's only
     // positional is a project path.
     let (command, _) = plan(&Spec {
         model: Some("anthropic/claude-sonnet-4".to_owned()),
         permission_mode: Some("auto".to_owned()),
         resume: Some("ses_123".to_owned()),
         prompt: Some("fix the parser".to_owned()),
-        ..without_hooks("opencode")
+        ..without_hooks("samplebot")
     })
     .unwrap();
-    assert_eq!(command.path, PathBuf::from("opencode"));
+    assert_eq!(command.path, PathBuf::from("samplebot"));
     assert_eq!(
         command.args,
         vec![
@@ -603,13 +603,13 @@ fn opencode_takes_its_prompt_as_a_flag_and_resumes_by_session() {
     let (command, _) = plan(&Spec {
         permission_mode: Some("skip".to_owned()),
         resume: Some("last".to_owned()),
-        ..without_hooks("opencode")
+        ..without_hooks("samplebot")
     })
     .unwrap();
     assert_eq!(command.args, vec!["--auto", "--continue"]);
     let refused = plan(&Spec {
         permission_mode: Some("plan".to_owned()),
-        ..spec("opencode")
+        ..spec("samplebot")
     })
     .unwrap_err();
     assert!(refused.contains("auto, skip"), "{refused}");

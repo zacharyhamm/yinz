@@ -458,7 +458,11 @@ impl Context<'_> {
                         rows.iter().filter(|a| matches(a)).cloned().collect()
                     },
                 };
-                if let [agent] = matches.as_slice() {
+                if let [agent] = matches.as_slice()
+                    && (ordinal(text).is_some()
+                        || !matches!(action, Action::Send(_))
+                        || matches_without_title(agent, text))
+                {
                     self.act(input, action, agent.clone()).await
                 } else if self.phone.dialogue.choice.is_none() {
                     // No list is awaiting an answer, so this is an unrecognized command.
@@ -530,7 +534,7 @@ impl Context<'_> {
                 ),
                 true,
             )),
-            [only] => {
+            [only] if !matches!(action, Action::Send(_)) || matches_without_title(only, target) => {
                 let agent = only.clone();
                 self.act(input, action, agent).await
             },

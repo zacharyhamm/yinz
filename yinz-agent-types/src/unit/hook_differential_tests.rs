@@ -40,11 +40,7 @@ const BUDGETS: [usize; 5] = [0, 16, 64, 512, PRUNED_INPUT_BUDGET];
 /// Every kind is read for every fixture, not only the fixture's provider, because many
 /// branches are kind-gated.
 fn kinds() -> Vec<&'static str> {
-    KINDS
-        .iter()
-        .copied()
-        .chain(["opencode", "custom"])
-        .collect()
+    KINDS.iter().copied().chain(["custom"]).collect()
 }
 
 /// The kinds `PromptObservation` tells apart: the five with built-in prompt support, and one

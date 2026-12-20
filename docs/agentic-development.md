@@ -129,6 +129,6 @@ redacted arguments, output, and errors. Search retained names or payload text wi
 `yinz agent history-search 'exec_command'`. Read the complete retained payload with
 `yinz agent run RUN_ID --from-revision REVISION --limit 1`. Normal pages set
 `tool.payload_omitted`, which differs from capture truncation. Upgrade all database-sharing
-Agent plugins and servers together for schema v4. Refresh Pi/OpenCode hooks on remote hosts too.
+Agent plugins and servers together for schema v4. Refresh Pi hooks on remote hosts too.
 See [the agent CLI guide](AGENT_CLI.md#durable-tool-history) for payload fields, limits, redaction caveats, provider gaps,
 and adapter refresh commands. No historical import is performed.

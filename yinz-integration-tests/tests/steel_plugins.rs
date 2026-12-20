@@ -479,12 +479,21 @@ fn background_live_configuration_reconciles_and_preserves_explicit_launches() {
     let directory = tempfile::tempdir().unwrap();
     let plugin = directory.path().join("configured.scm");
     fs::write(&plugin, "(void)").unwrap();
+    let data = directory.path().join("data");
+    let stale = data.join("plugins/builtins/agent-opencode.scm");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(&stale,r#"(define (load config) (yinz-agent-register-provider (hash "kind" "opencode" "executable" "opencode")))"#).unwrap();
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(data)
         .with_config_dir(directory.path().to_owned())
         .with_config("load_plugins clear-defaults=true {}")
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
         .start();
     let _terminal = yinz.expect_pty_spawn();
+    assert!(!lifecycle(&yinz, Op::List, &plugin, None)
+        .plugins
+        .iter()
+        .any(|p| p.location == "yinz:agent-opencode"));
     let configure = |kdl: String| {
         let (code, output) = yinz.run_cli_action_reporting(CliAction::Reconfigure {
             kdl: Some(kdl),
@@ -526,13 +535,10 @@ fn background_live_configuration_reconciles_and_preserves_explicit_launches() {
         lifecycle(&yinz, Op::Inspect, &plugin, None).plugins[0].id,
         id
     );
-    assert!(
-        lifecycle(&yinz, Op::List, &plugin, None)
-            .plugins
-            .iter()
-            .any(|plugin| plugin.location == "yinz:agent-opencode"),
-        "configuration removal preserves the host-required provider"
-    );
+    assert!(!lifecycle(&yinz, Op::List, &plugin, None)
+        .plugins
+        .iter()
+        .any(|plugin| plugin.location == "yinz:agent-opencode"));
     std::fs::write(directory.path().join("config.d"), "not a directory").unwrap();
     let (code, error) = yinz.run_cli_action_reporting(CliAction::Reconfigure {
         kdl: Some("mouse_mode false".into()),

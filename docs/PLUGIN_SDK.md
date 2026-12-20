@@ -518,10 +518,7 @@ Steel builtin locations resolve only to installed sources in `<data-dir>/plugins
 Root escapes, symlinks, special files,
 and unsupported extensions are rejected. These functions do not grant filesystem access.
 
-For offline hook commands, `yinz:agent-opencode` uses the descriptor embedded in
-the binary. Other Steel builtin selectors use their installed entries. Pass a
-Scheme file path to inspect that source explicitly. Live OpenCode registration
-uses the installed Scheme entry.
+Pass a Scheme file or manifest path to inspect its offline hook declarations.
 
 `(yinz-key-name bare-key)` returns names such as `"PageDown"`, `"Esc"`, `"F1"`, or a Unicode character.
 Pass the `"bare_key"` field of a key event. Malformed keys are rejected.

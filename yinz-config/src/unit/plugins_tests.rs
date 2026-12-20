@@ -364,7 +364,8 @@ fn builtin_resolution_config() {
     let config = Config::from_kdl(
         &format!(
             r#"plugins {{
-                scheme location="yinz:%61gent-opencode" {{ keep "base"; override "base"; }}
+                retired location="yinz:%61gent-opencode"
+                scheme location="yinz:%6cink" {{ keep "base"; override "base"; }}
                 repl-alias location="yinz:repl"
                 sdk location="yinz:%74est-fixture"
                 unbound location="yinz:test-fixture-unknown"
@@ -389,8 +390,8 @@ fn builtin_resolution_config() {
         PluginConfig::select_in(&target.get_run_plugin().unwrap(), [dir.path()])
     };
     let scheme = select("scheme").unwrap();
-    assert_eq!(scheme.location, builtin_plugin("agent-opencode").location);
-    assert_eq!(scheme.path, std::path::Path::new("agent-opencode"));
+    assert_eq!(scheme.location, builtin_plugin("link").location);
+    assert_eq!(scheme.path, std::path::Path::new("link"));
     assert_eq!(scheme.initial_cwd.as_deref(), Some(dir.path()));
     assert_eq!(
         scheme.initial_userspace_configuration.inner()["keep"],
@@ -406,8 +407,8 @@ fn builtin_resolution_config() {
         "unknown builtin repl"
     );
     assert_eq!(
-        lookup("agent-opencode").unwrap().destination,
-        Destination::Steel
+        select("retired").unwrap_err().to_string(),
+        "unknown builtin agent-opencode"
     );
     let explicit = select("explicit").unwrap();
     assert_eq!(

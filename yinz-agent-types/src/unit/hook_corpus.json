@@ -614,92 +614,6 @@
     }
   },
   {
-    "name": "opencode-pre-tool-use-translated",
-    "provider": "opencode",
-    "kind": "hookevent-shape",
-    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::opencode_events_are_read_at_the_seam_and_the_translated_event_is_what_travels_as_raw",
-    "flat": {
-      "hook_event_name": "PreToolUse",
-      "session_id": "ses_1",
-      "source": null,
-      "cwd": "/work",
-      "notification_type": null,
-      "tool_use_id": "call_1",
-      "tool_name": "Bash",
-      "tool_input": {
-        "command": "cargo build --release"
-      },
-      "last_assistant_message": null,
-      "message": null,
-      "permission_mode": null,
-      "prompt": null,
-      "agent_id": null
-    },
-    "hookevent_shape": true
-  },
-  {
-    "name": "opencode-session-start-translated",
-    "provider": "opencode",
-    "kind": "hookevent-shape",
-    "origin": "yinz-agent-types/src/opencode.rs::to_hook_event (session.created without an id)",
-    "flat": {
-      "hook_event_name": "SessionStart",
-      "session_id": "",
-      "source": "startup",
-      "cwd": null,
-      "notification_type": null,
-      "tool_use_id": null,
-      "tool_name": null,
-      "tool_input": null,
-      "last_assistant_message": null,
-      "message": null,
-      "permission_mode": null,
-      "prompt": null,
-      "agent_id": null
-    },
-    "hookevent_shape": true
-  },
-  {
-    "name": "opencode-message-display-translated",
-    "provider": "opencode",
-    "kind": "hookevent-shape",
-    "origin": "yinz-agent-types/src/opencode.rs::to_hook_event (assistant.message)",
-    "flat": {
-      "hook_event_name": "MessageDisplay",
-      "session_id": "ses_1",
-      "source": null,
-      "cwd": "/work",
-      "notification_type": null,
-      "tool_use_id": null,
-      "tool_name": null,
-      "tool_input": null,
-      "last_assistant_message": null,
-      "message": null,
-      "permission_mode": null,
-      "prompt": null,
-      "agent_id": null,
-      "message_id": "msg_1",
-      "turn_id": "msg_1",
-      "index": 0,
-      "final": true,
-      "delta": "all done"
-    },
-    "hookevent_shape": true
-  },
-  {
-    "name": "opencode-stop-wire",
-    "provider": "opencode",
-    "kind": "event",
-    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::opencode_events_are_read_at_the_seam_and_the_translated_event_is_what_travels_as_raw",
-    "flat": {
-      "hook_event_name": "Stop",
-      "session_id": "ses_1",
-      "cwd": "/work",
-      "last_assistant_message": "done",
-      "turn_id": "msg_1"
-    }
-  },
-  {
     "name": "muse-elicitation-translated",
     "provider": "muse",
     "kind": "hookevent-shape",
@@ -843,7 +757,7 @@
   },
   {
     "name": "alias-tool-call-id",
-    "provider": "opencode",
+    "provider": "custom",
     "kind": "alias",
     "origin": "yinz-agent-types/src/unit/hooks_tests.rs::tool_call_identity_accepts_both_provider_spellings_and_survives_pruning",
     "flat": {
@@ -857,7 +771,7 @@
   },
   {
     "name": "alias-tool-call-id-null",
-    "provider": "opencode",
+    "provider": "custom",
     "kind": "alias",
     "origin": "hooks.rs HookEvent::tool_use_id alias",
     "flat": {

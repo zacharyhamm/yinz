@@ -4,7 +4,7 @@
 //! `~/.gemini/config/hooks.json` (or `<workspace>/.agents/hooks.json`).
 //! The hook script forwards events to `yinz action agent-report --hook-json --kind agy`,
 //! and [`to_hook_event`] turns one forwarded payload into an [`AgentHook`], so the record,
-//! the broadcast, and the run history read `agy` identically to Claude Code, Codex, and OpenCode.
+//! the broadcast, and the run history read `agy` identically to Claude Code and Codex.
 
 use super::hook_model::{AgentHook, HookField};
 use serde_json::Value;

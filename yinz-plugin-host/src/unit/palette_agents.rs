@@ -3434,3 +3434,163 @@ fn palette_history_tool_search_hits_and_anchored_ranges_offer_latest() {
         }
     }
 }
+
+#[test]
+fn retired_provider_palette_duplicate() {
+    let (repo, data) = repository();
+    for action in [
+        AgentAction::Duplicate { kind: None },
+        AgentAction::Duplicate {
+            kind: Some("opencode".into()),
+        },
+        AgentAction::Current {
+            kind: "opencode".into(),
+        },
+    ] {
+        let mut req = request(repo.path(), action);
+        req.source.process.agent = Some(
+            serde_json::from_value(
+                serde_json::json!({"kind":"opencode","state":"Idle","cwd":req.source.process.cwd}),
+            )
+            .unwrap(),
+        );
+        let (reply, commands) = run(&req, &data);
+        assert!(
+            matches!(&reply,Ok(AgentReply::Launched(r)) if r.message.as_deref()==Some("Provider is unavailable")),
+            "{reply:?}"
+        );
+        assert!(commands.is_empty());
+    }
+}
+
+#[test]
+fn retired_provider_palette_project_removal() {
+    use yinz_types::agent::provider::{with_snapshot, AgentProvider};
+    let (repo, data) = repository();
+    let providers = [AgentProvider {
+        kind: "samplebot".into(),
+        executable: "different-program".into(),
+        ..Default::default()
+    }];
+    let start = request(
+        repo.path(),
+        AgentAction::Start {
+            kind: "samplebot".into(),
+            project: Some("project".into()),
+        },
+    );
+    let (mut create, existing) = with_snapshot(&providers, || {
+        let AgentReply::Choices { choices, .. } = run(&start, &data).0.unwrap() else {
+            panic!()
+        };
+        let new = request(repo.path(), choices[0].action.clone());
+        let AgentReply::Form { action, .. } = run(&new, &data).0.unwrap() else {
+            panic!()
+        };
+        (
+            request(repo.path(), action),
+            request(repo.path(), choices[1].action.clone()),
+        )
+    });
+    create.values = vec!["review".into()];
+    let state = || {
+        (
+            git(repo.path(), &["worktree", "list", "--porcelain"]),
+            git(repo.path(), &["show-ref"]),
+        )
+    };
+    let before = state();
+    for req in [&create, &existing] {
+        let (reply, commands) = run(req, &data);
+        assert!(
+            matches!(&reply,Ok(AgentReply::Launched(r)) if r.message.as_deref()==Some("Provider is unavailable")),
+            "{reply:?}"
+        );
+        assert!(commands.is_empty());
+        assert_eq!(before, state());
+        assert!(!repo.path().join("custom-checkouts/review").exists());
+    }
+    let (reply, commands) = with_snapshot(&providers, || run(&existing, &data));
+    assert_eq!(commands.len(), 1, "{reply:?}");
+    assert_eq!(commands[0].cwd.as_deref(), Some(repo.path()));
+    let (reply, commands) = with_snapshot(&providers, || run(&create, &data));
+    assert_eq!(commands.len(), 1, "{reply:?}");
+    assert!(commands[0].args.contains(&"different-program".to_owned()));
+}
+
+#[test]
+fn retired_provider_chooser_new_project() {
+    use yinz_types::agent::provider::{with_snapshot, AgentProvider};
+    let (repo, data) = repository();
+    let destination = repo.path().join("new-project");
+    let mut create = request(
+        repo.path(),
+        AgentAction::NewProject {
+            kind: "samplebot".into(),
+        },
+    );
+    let mut provider = AgentProvider {
+        kind: "helper".into(),
+        aliases: vec!["samplebot".into()],
+        executable: "distinct-worker".into(),
+        ..Default::default()
+    };
+    create.values = vec!["new-project".into(), destination.display().to_string()];
+    let (reply, commands) = with_snapshot(&[provider.clone()], || run(&create, &data));
+    assert!(
+        matches!(&reply,Ok(AgentReply::Launched(r)) if r.message.as_deref()==Some("Provider is unavailable")),
+        "{reply:?}"
+    );
+    assert!(commands.is_empty());
+    assert!(!destination.exists());
+    assert!(
+        !project_data::projects::from_rows(&agent_control::projects(&data).unwrap())
+            .contains_key("new-project")
+    );
+    provider.kind = "samplebot".into();
+    provider.aliases.clear();
+    let (reply, commands) = with_snapshot(&[provider], || run(&create, &data));
+    assert_eq!(commands.len(), 1, "{reply:?}");
+    assert!(
+        commands[0].command.ends_with("distinct-worker")
+            || commands[0].args.contains(&"distinct-worker".to_owned())
+    );
+}
+
+#[test]
+fn retired_provider_history_remains_readable_after_reopen() {
+    use yinz_bus::command_palette::{HistoryAction, HistoryReply};
+    let (temp, data) = repository();
+    let mut recorded = recorded_run(temp.path());
+    recorded.kind = "opencode".into();
+    recorded.id = "opencode:archived".into();
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &agent_proto::agents::rows::run_mutations(&recorded, REV_ABSENT),
+        )
+        .unwrap();
+    drop(data);
+    let data = DataAccess::sqlite(&temp.path().join("data"));
+    let execute = |action| run(&request(temp.path(), AgentAction::History(action)), &data);
+    let query = yinz_bus::command_palette::query::AgentQuery::parse(
+        "needle provider:opencode session:old-session",
+        yinz_bus::command_palette::query::ARCHIVE_FIELDS,
+    )
+    .unwrap();
+    let AgentReply::History(HistoryReply::Rows { rows, .. }) =
+        execute(HistoryAction::Search(query)).0.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 1);
+    let AgentReply::History(HistoryReply::Run { events, .. }) =
+        execute(rows[0].action.clone()).0.unwrap()
+    else {
+        panic!()
+    };
+    assert!(events[0].markdown.starts_with("needle"));
+    let (reply, commands) = execute(HistoryAction::Resume { id: recorded.id });
+    assert!(reply.unwrap_err().contains("Provider is unavailable"));
+    assert!(commands.is_empty());
+}

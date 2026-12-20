@@ -75,19 +75,6 @@ fn parse_provider_hook_event(
     kind: &str,
     mut json: String,
 ) -> serde_json::Result<(AgentHook, String)> {
-    // Compatibility with OpenCode hook files installed before TypeScript agent providers.
-    // Current adapters already emit the flat hook JSON.
-    if kind == "opencode" {
-        let value: serde_json::Value = serde_json::from_str(&json)?;
-        // Current provider adapters emit the flat hook JSON directly. Keep accepting v4 installed
-        // hook files until users reinstall them with `yinz hooks install`.
-        if value.get("hook_event_name").is_some() {
-            return Ok((serde_json::from_value(value)?, json));
-        }
-        let event = yinz_types::agent::opencode::to_hook_event(&value);
-        let translated = serde_json::to_string(&event)?;
-        return Ok((event, translated));
-    }
     if kind == "muse" {
         return parse_muse_hook_event(json);
     }
@@ -182,9 +169,7 @@ fn parse_provider_hook_event(
 /// notification kinds are mostly not waits - and neither `hook_state`, the daemon's
 /// feed, nor prompt observation can tell one agent's notification from another's.
 /// Renaming it to `Elicitation`, the unconditional wait, keeps one reading everywhere:
-/// the record, the feed and a waited prompt all see the wait. Translated on the way
-/// in like opencode's native events, for the same reason, rather than branched on
-/// in every reader.
+/// the record, the feed and a waited prompt all see the wait.
 fn parse_muse_hook_event(json: String) -> serde_json::Result<(AgentHook, String)> {
     let mut event = AgentHook::from_json(&json)?;
     if event.hook_event_name() != "Notification" {

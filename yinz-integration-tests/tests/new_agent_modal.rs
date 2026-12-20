@@ -947,3 +947,88 @@ fn fork_refuses_a_foreign_source_reference_even_when_the_terminal_id_exists() {
     type_into(&yinz, "claude 1", "still here");
     yinz.quit();
 }
+
+#[test]
+fn retired_provider_duplicate_runnable_stub() {
+    let agents = Agents::install();
+    agents.stub("opencode");
+    let yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(DUPLICATE_CONFIG)
+        .with_layout(agents.layout("opencode"))
+        .start_with_plugin_server(SHELL);
+    source_ready(&yinz, "opencode");
+    let events = yinz.stream_events(&["pane_update"]);
+    events.wait_for_event("PaneUpdate");
+    yinz.send_stdin(&keys::ctrl('d'));
+    yinz.wait_until("duplicate rejects an unregistered agent", |s| {
+        s.contains("Provider is unavailable")
+    });
+    wait_for_plugins(&yinz, "duplicate plugin closes", |plugins| {
+        !plugins
+            .iter()
+            .any(|p| p.location == "yinz:new-agent" && p.state == PluginState::Running)
+    });
+    type_into(&yinz, "opencode 1", "still focused");
+    assert_eq!(terminal_count(&yinz), 1);
+    assert_eq!(agents.count("opencode"), 1);
+    for (event, json) in events.streamed_events() {
+        if event == "PaneUpdate" {
+            assert!(!json.contains("terminal_1"), "{json}");
+        }
+    }
+}
+
+#[test]
+fn retired_provider_modal_external_executable() {
+    let agents = Agents::install();
+    agents.stub("samplebot");
+    agents.stub("actual-worker");
+    let file = agents.topic.join("provider.scm");
+    std::fs::write(&file,r#"
+(yinz-declare-pane)
+(define status "loading")
+(define (load configuration)
+ (yinz-then (yinz-wait-for-permissions '("RunCommands")) (lambda (_)
+ (yinz-agent-register-provider (hash "kind" "samplebot" "executable" "actual-worker" "launch" (hash "args" '("--sample"))))
+ (set! status "provider ready") (yinz-request-render))))
+(define (render rows cols) status)"#).unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(NEW_AGENT_CONFIG)
+        .with_layout(LayoutInfo::Stringified(format!(
+            "layout {{ pane {{ plugin location=\"file:{}\" {{ shared true; }}; }}; }}",
+            file.display()
+        )))
+        .start_with_plugin_server(SHELL);
+    let first = yinz.wait_until("provider permission or ready", |grid| {
+        grid.contains("Plugin permissions") || grid.contains("provider ready")
+    });
+    if first.contains("Plugin permissions") {
+        yinz.send_stdin(b"\t\r");
+        yinz.wait_until("registration", |grid| grid.contains("provider ready"));
+    }
+    yinz.send_stdin(&keys::ctrl('b'));
+    yinz.wait_until("modal", |s| s.contains("Create and switch branch"));
+    yinz.send_stdin(b"\t\r");
+    yinz.wait_until("chooser", |s| s.contains("Cursor"));
+    for _ in 0..6 {
+        yinz.send_stdin(b"\x1b[B");
+    }
+    yinz.wait_until("external provider", |s| s.contains("Samplebot"));
+    yinz.send_stdin(b"\r\t\t\t\t\t\r");
+    yinz.wait_until("no branch", |s| {
+        s.text
+            .lines()
+            .any(|l| l.contains("Create and switch branch") && l.contains("[ ]"))
+    });
+    yinz.send_stdin(b"\t\t\t\t\t\t\r");
+    yinz.wait_until("external executable", |s| {
+        s.contains("actual-worker 1 READY")
+    });
+    type_into(&yinz, "actual-worker 1", "focused");
+    assert_eq!(agents.count("samplebot"), 0);
+    assert!(agents
+        .launch("actual-worker", 1)
+        .args
+        .contains(&"--sample".into()));
+    yinz.quit();
+}

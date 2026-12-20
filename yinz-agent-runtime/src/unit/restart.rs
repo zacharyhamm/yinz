@@ -52,7 +52,7 @@ fn restart_replaces_prompt_and_session_inside_wrappers_preserving_flags() {
 
 #[test]
 fn restart_distinguishes_option_values_from_separators() {
-    crate::provider_fixture::register_opencode();
+    crate::provider_fixture::register_samplebot();
     for (kind, options, tail, retained, resume, prompt) in [
         (
             "claude",
@@ -71,7 +71,7 @@ fn restart_distinguishes_option_values_from_separators() {
             vec!["P"],
         ),
         (
-            "opencode",
+            "samplebot",
             vec!["-m", "--"],
             vec!["--prompt", "old task"],
             vec![],
@@ -79,7 +79,7 @@ fn restart_distinguishes_option_values_from_separators() {
             vec!["--prompt", "P"],
         ),
         (
-            "opencode",
+            "samplebot",
             vec!["-m", "--"],
             vec!["--prompt", "old task", "--", "-project"],
             vec!["--", "-project"],
@@ -297,7 +297,7 @@ fn codex_restart_validates_options_only_inside_managed_wrappers() {
 
 #[test]
 fn restart_uses_provider_resume_and_prompt_grammar() {
-    crate::provider_fixture::register_opencode();
+    crate::provider_fixture::register_samplebot();
     for (program, original, expected) in [
         (
             "codex",
@@ -317,12 +317,12 @@ fn restart_uses_provider_resume_and_prompt_grammar() {
             ],
         ),
         (
-            "opencode",
+            "samplebot",
             vec!["--prompt=task", "--", "-project"],
             vec!["--session", "sid", "--prompt", "P", "--", "-project"],
         ),
         (
-            "opencode",
+            "samplebot",
             vec!["--prompt=task", "-m", "X", "/project"],
             vec!["-m", "X", "/project", "--session", "sid", "--prompt", "P"],
         ),
@@ -366,8 +366,8 @@ fn restart_uses_provider_resume_and_prompt_grammar() {
 #[test]
 fn provider_restart_keeps_existing_defaults_once_and_positions_resume_first() {
     use crate::provider::{provider, register};
-    crate::provider_fixture::register_opencode();
-    let mut custom = (*provider("opencode").unwrap()).clone();
+    crate::provider_fixture::register_samplebot();
+    let mut custom = (*provider("samplebot").unwrap()).clone();
     custom.kind = "restart-fixture".into();
     custom.executable = "restart-fixture".into();
     custom.launch.args = strings(&["--auto"]);
@@ -457,12 +457,12 @@ fn strings(args: &[&str]) -> Vec<String> {
 
 #[test]
 fn restart_preserves_planned_options_and_environment_without_prompt_or_resume() {
-    crate::provider_fixture::register_opencode();
+    crate::provider_fixture::register_samplebot();
     for (kind, mode) in [
         ("claude", "skip"),
         ("codex", "full-auto"),
         ("cursor", "force"),
-        ("opencode", "auto"),
+        ("samplebot", "auto"),
         ("muse", "skip"),
         ("agy", "skip"),
         ("agy", "accept-edits"),
@@ -477,7 +477,7 @@ fn restart_preserves_planned_options_and_environment_without_prompt_or_resume() 
                 prompt: (kind != "muse" || resume.is_none()).then(|| "original work".into()),
                 resume: resume.map(str::to_owned),
                 env: [("SETTING".into(), "a b=c".into())].into(),
-                args: if kind == "opencode" {
+                args: if kind == "samplebot" {
                     strings(&["/project with spaces"])
                 } else {
                     vec![]
@@ -497,7 +497,7 @@ fn restart_preserves_planned_options_and_environment_without_prompt_or_resume() 
 
 #[test]
 fn restart_obeys_agent_argument_arity() {
-    crate::provider_fixture::register_opencode();
+    crate::provider_fixture::register_samplebot();
     for (program, input, expected) in [
         (
             "claude",
@@ -583,7 +583,7 @@ fn restart_obeys_agent_argument_arity() {
             vec!["--force", "--workspace", "/work"],
         ),
         (
-            "opencode",
+            "samplebot",
             vec![
                 "--prompt=work",
                 "-c",
@@ -798,7 +798,7 @@ fn restart_refuses_print_mode_including_env_wrappers() {
 
 #[test]
 fn restart_refuses_unknown_or_ambiguous_commands() {
-    crate::provider_fixture::register_opencode();
+    crate::provider_fixture::register_samplebot();
     for (program, input) in [
         ("gemini", vec!["work"]),
         ("sh", vec!["-c", "claude work"]),
@@ -807,8 +807,8 @@ fn restart_refuses_unknown_or_ambiguous_commands() {
         ("claude", vec!["--model"]),
         ("claude", vec!["--add-dir", "/work", "prompt"]),
         ("codex", vec!["exec", "work"]),
-        ("opencode", vec!["run", "work"]),
-        ("opencode", vec!["/one", "/two"]),
+        ("samplebot", vec!["run", "work"]),
+        ("samplebot", vec!["/one", "/two"]),
         ("claude", vec!["one", "two"]),
         ("muse", vec!["exec", "work"]),
         ("muse", vec!["--worktree", "create", "prompt"]),
@@ -912,8 +912,8 @@ fn resurrection_of_shell_agent_uses_provider_and_preserves_target() {
 fn resurrection_of_bare_provider_executable_restores_launch_defaults() {
     use crate::provider::{provider, register};
     use yinz_types::input::command::RunCommand;
-    crate::provider_fixture::register_opencode();
-    let mut custom = (*provider("opencode").unwrap()).clone();
+    crate::provider_fixture::register_samplebot();
+    let mut custom = (*provider("samplebot").unwrap()).clone();
     custom.kind = "resurrect-fixture".into();
     custom.executable = "resurrect-fixture".into();
     custom.launch.args = strings(&["--auto"]);
@@ -1017,4 +1017,58 @@ fn resurrection_of_builtins_prepares_reporting_before_resume() {
 /// An environment for resumes that never install the pi extension.
 fn test_env() -> crate::AgentEnvironment {
     crate::test_environment(Path::new("/nonexistent-yinz-test-root"))
+}
+
+#[test]
+fn retired_provider_saved_shell_exact_kind() {
+    use crate::provider::{provider, with_snapshot};
+    use yinz_types::input::command::RunCommand;
+    crate::provider_fixture::register_samplebot();
+    let mut exact = (*provider("samplebot").unwrap()).clone();
+    exact.kind = "opencode".into();
+    exact.executable = "/opt/bin/distinct".into();
+    exact.launch.args = strings(&["--auto"]);
+    let mut helper = exact.clone();
+    helper.kind = "helper".into();
+    helper.aliases = strings(&["opencode"]);
+    let mut basename = helper.clone();
+    basename.aliases.clear();
+    basename.executable = "/opt/bin/opencode".into();
+    let mut shell = RunCommand {
+        command: "/bin/sh".into(),
+        resume_agent: Some(
+            serde_json::from_value(serde_json::json!({
+                "kind":"opencode","state":"Exited","session_id":"saved","cwd":"."
+            }))
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let restore = |command: &mut RunCommand| crate::restart::restore_command(command, &test_env());
+    for providers in [vec![], vec![helper], vec![basename]] {
+        with_snapshot(&providers, || {
+            let mut cmd = shell.clone();
+            assert!(restore(&mut cmd)
+                .unwrap_err()
+                .contains("Provider is unavailable"));
+            assert_eq!(cmd.command, shell.command);
+            assert_eq!(cmd.resume_agent, shell.resume_agent);
+            if !providers.is_empty() {
+                assert_eq!(crate::kind_of("opencode").as_deref(), Some("helper"));
+                cmd.resume_agent.as_mut().unwrap().kind = "helper".into();
+                restore(&mut cmd).unwrap();
+            }
+        });
+    }
+    with_snapshot(&[exact], || {
+        restore(&mut shell).unwrap();
+        assert_eq!(shell.command, Path::new("/opt/bin/distinct"));
+        assert_eq!(shell.args, strings(&["--auto", "--session", "saved"]));
+        let before = shell.clone();
+        restore(&mut shell).unwrap();
+        assert_eq!(shell, before);
+    });
+    assert!(restore(&mut shell).is_err());
+    shell.resume_agent = None;
+    restore(&mut shell).unwrap();
 }

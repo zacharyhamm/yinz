@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Duration;
 use tokio::sync::oneshot;
+use yinz_agent_runtime::launch::OfferedProvider;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::pty::{ClientTabIndexOrPaneId, PtyInstruction};
 use yinz_bus::route::NotificationEnd;
@@ -23,7 +24,7 @@ use yinz_types::agent::{AgentLaunchResources, AgentSpawnSpec, SpawnedAgent};
 use yinz_types::command::{CommandToRun, GitCheckout, PaneTarget};
 use yinz_types::data::{DataError, NewPanePlacement, SpawnAgentResponse, AGENT_PANE_CONTEXT};
 use yinz_types::input::command::{RunCommand, RunCommandAction, TerminalAction};
-use yinz_types::input::layout::Run;
+use yinz_types::input::layout::{Run, RunPluginLocation};
 use yinz_types::internal_ids::SessionName;
 
 /// Start a coding agent near this plugin: the launch planner every agent launcher uses, the
@@ -59,8 +60,20 @@ pub(super) fn spawn_agent(
                 translate_plugin_path(env, path)
             }
         });
-        let kind =
-            yinz_agent_runtime::launch::kind_for_spec(&spec).unwrap_or_else(|| "true".into());
+        let selected = if env.builtin_sdk
+            && spec.command.is_none()
+            && matches!(&env.plugin_config.location, RunPluginLocation::Yinz(tag) if tag.to_string() == "new-agent")
+        {
+            spec.kind
+                .as_ref()
+                .map(|kind| kind.trim().to_ascii_lowercase())
+        } else {
+            None
+        };
+        let kind = selected
+            .clone()
+            .or_else(|| yinz_agent_runtime::launch::kind_for_spec(&spec))
+            .unwrap_or_else(|| "true".into());
         context.insert(AGENT_PANE_CONTEXT.to_owned(), kind);
         let origin = env.originating_plugin(context);
         let request = yinz_types::agent::launch::LaunchRequest {
@@ -76,8 +89,9 @@ pub(super) fn spawn_agent(
             new_project: None,
             metadata: Default::default(),
         };
+        let env = &*env;
         let paths = env.paths.clone();
-        let response = super::launch_transaction::launch_with_prepare(
+        let response = super::launch_transaction::launch_with_preflight(
             format!(
                 "{}.{}",
                 yinz_bus::agent_launch::server_instance(),
@@ -90,16 +104,35 @@ pub(super) fn spawn_agent(
             OpeningPromptPolicy::Allow,
             Some(origin),
             name,
-            Some(Box::new(|spec| {
-                prepare_agent(
-                    &paths,
-                    spec,
-                    source,
-                    cwd,
-                    &env.data_access,
-                    &env.server_session.current(),
-                )
-            })),
+            super::launch_transaction::LaunchSource::Cli,
+            |spec| {
+                let provider = selected
+                    .as_deref()
+                    .map(|kind| OfferedProvider::resolve(kind).ok_or("Provider is unavailable"))
+                    .transpose()?;
+                let placeholder = provider
+                    .as_ref()
+                    .map(|p| p.plan(spec).map(|pair| pair.0))
+                    .transpose()?;
+                Ok(super::launch_transaction::LaunchPreflight {
+                    placeholder,
+                    source_pane: None,
+                    prepare: Some(Box::new(move |spec| {
+                        prepare_agent_with_plan(
+                            &paths,
+                            spec,
+                            source,
+                            cwd,
+                            &env.data_access,
+                            &env.server_session.current(),
+                            |spec| match &provider {
+                                Some(p) => p.plan(spec),
+                                None => yinz_agent_runtime::launch::plan(spec),
+                            },
+                        )
+                    })),
+                })
+            },
         );
         if response.outcome == AgentOutcome::Ok {
             response
@@ -409,6 +442,7 @@ pub(super) fn spawn_agent_prepared(
     client_id: crate::ClientId,
     senders: &ThreadSenders,
     data: &DataAccess,
+    provider: Option<&OfferedProvider>,
     prepare: impl FnOnce(&mut AgentSpawnSpec) -> Result<PreparedAgent, AgentSpawnError>,
 ) -> Result<SpawnedAgent, AgentSpawnError> {
     let request = yinz_types::agent::launch::LaunchRequest {
@@ -434,11 +468,13 @@ pub(super) fn spawn_agent_prepared(
         None,
         None,
         super::launch_transaction::LaunchSource::Cli,
-        |_| {
+        |spec| {
             Ok(super::launch_transaction::LaunchPreflight {
                 source_pane,
+                placeholder: provider
+                    .map(|p| p.plan(spec).map(|pair| pair.0))
+                    .transpose()?,
                 prepare: Some(Box::new(prepare)),
-                ..Default::default()
             })
         },
     );
@@ -1539,4 +1575,16 @@ fn git_error(operation: &str, stderr: &[u8]) -> String {
     } else {
         format!("git could not {operation}: {detail}")
     }
+}
+
+pub(super) fn selected_control(
+    kind: &str,
+    launch: impl FnOnce() -> AgentResponse,
+) -> AgentResponse {
+    yinz_agent_runtime::provider::with_current_snapshot(|| {
+        if OfferedProvider::resolve(kind).is_none() {
+            return AgentSpawnError::from("Provider is unavailable").into_response();
+        }
+        launch()
+    })
 }

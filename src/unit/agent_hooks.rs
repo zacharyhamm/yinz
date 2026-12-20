@@ -667,49 +667,6 @@ fn installing_agy_hooks_rejects_settings_shapes_it_cannot_merge() {
     .is_err());
 }
 
-#[test]
-fn opencode_plugin_reports_in_order_and_tracks_turn_text() {
-    let temp = tempfile::tempdir().unwrap();
-    let plugin = temp.path().join("yinz.mjs");
-    let harness = temp.path().join("regressions.mjs");
-    std::fs::write(&plugin, opencode_plugin(Path::new("/test/yinz"))).unwrap();
-    std::fs::write(&harness, include_str!("opencode_plugin.mjs")).unwrap();
-    let token = yinz_server::pty_host::remote::broker::PANE_TOKEN_ENV;
-    for remote in [false, true] {
-        let mut command = Command::new("node");
-        command
-            .arg(&harness)
-            .arg(&plugin)
-            .env("YINZ_PANE_REF", "abcdef012345");
-        if remote {
-            command.env(token, "test-token");
-        } else {
-            command.env_remove(token);
-        }
-        let output = command
-            .output()
-            .expect("Node is required for the OpenCode plugin tests");
-        assert!(
-            output.status.success(),
-            "OpenCode plugin regression failed (remote={remote}):\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-}
-
-/// The binary path is a JavaScript string, not a shell word: a folder name with a space
-/// or a quote in it must not write a plugin opencode cannot parse.
-#[test]
-fn the_opencode_plugin_bakes_a_json_quoted_binary_path() {
-    let plugin = opencode_plugin(Path::new(r#"/opt/my "yinz"/yinz"#));
-    assert!(plugin.contains(&format!("yinz-opencode-plugin v{OPENCODE_PLUGIN_VERSION}")));
-    assert!(
-        plugin.contains(r#"const YINZ_BIN = "/opt/my \"yinz\"/yinz""#),
-        "{plugin}"
-    );
-}
-
 /// pi's wiring is one extension file in pi's own extension directory, and it is the
 /// very file a spawned pane is handed inline - so installing twice writes the same
 /// bytes, and uninstalling takes the file with it.
@@ -958,44 +915,7 @@ fn an_empty_codex_home_falls_back_to_home_rather_than_to_the_current_folder() {
     .is_err());
 }
 
-/// opencode's config root is the one that follows `XDG_CONFIG_HOME`, and its empty
-/// value is an unset one the same way `CODEX_HOME`'s is.
-#[test]
-fn opencode_honours_xdg_config_home_and_falls_back_to_dot_config() {
-    assert_eq!(
-        agent_root(
-            HookAgent::Opencode,
-            None,
-            None,
-            None,
-            Some(OsString::from("/xdg")),
-            || Ok(PathBuf::from("/home/me"))
-        )
-        .unwrap(),
-        PathBuf::from("/xdg/opencode")
-    );
-    assert_eq!(
-        agent_root(
-            HookAgent::Opencode,
-            None,
-            None,
-            None,
-            Some(OsString::new()),
-            || Ok(PathBuf::from("/home/me"))
-        )
-        .unwrap(),
-        PathBuf::from("/home/me/.config/opencode")
-    );
-    assert_eq!(
-        agent_root(HookAgent::Opencode, None, None, None, None, || Ok(
-            PathBuf::from("/home/me")
-        ))
-        .unwrap(),
-        PathBuf::from("/home/me/.config/opencode")
-    );
-}
-
-/// Muse's config root follows `XDG_CONFIG_HOME` the same way, under `muse`.
+/// Muse's config root follows `XDG_CONFIG_HOME`, under `muse`.
 #[test]
 fn muse_honours_xdg_config_home_and_falls_back_to_dot_config() {
     assert_eq!(
@@ -1060,7 +980,6 @@ fn user_commands_default_to_every_agent_but_project_commands_to_claude() {
         vec![
             HookAgent::Claude,
             HookAgent::Codex,
-            HookAgent::Opencode,
             HookAgent::Muse,
             HookAgent::Agy,
             HookAgent::Pi,
@@ -1075,7 +994,6 @@ fn user_commands_default_to_every_agent_but_project_commands_to_claude() {
         vec![HookAgent::Agy]
     );
     assert!(selected_agents(Some(HookAgent::Codex), true).is_err());
-    assert!(selected_agents(Some(HookAgent::Opencode), true).is_err());
     assert!(selected_agents(Some(HookAgent::Muse), true).is_err());
     assert!(selected_agents(Some(HookAgent::All), true).is_err());
 }

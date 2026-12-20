@@ -6,8 +6,8 @@
 //! thing that works for an agent which says nothing about itself, and it is a guess
 //! bought with about fifteen seconds and an HTTP round trip.
 //!
-//! Claude Code, Codex and opencode say. This command installs a small script (or, for
-//! opencode, a plugin) as an agent hook so that an agent running in a yinz pane reports
+//! This command installs hooks for supported agents
+//! so that an agent running in a yinz pane reports
 //! its own state, and the daemon stops guessing about that pane. Everything here is local
 //! file work: it writes a script and merges some entries into a settings file, and never
 //! needs a session.
@@ -43,10 +43,7 @@ const PI_EVENTS: &[&str] = yinz_agent_runtime::pi::PI_HOOK_EVENTS;
 
 /// The pi extension `install` writes, with this binary's own path baked in.
 ///
-/// pi is extended with a TypeScript module rather than a shell hook, so it is the
-/// second agent - beside opencode - whose wiring is one file the agent loads, and the
-/// file is the very one a spawned pane is handed inline: `yinz_agent_runtime::pi`
-/// renders it, so an installed copy and a spawned pane's copy cannot drift apart.
+/// Installed and inline extensions share the same renderer.
 fn pi_extension(yinz: &Path) -> String {
     yinz_agent_runtime::pi::render_pi_extension(yinz)
 }
@@ -62,27 +59,12 @@ fn pi_extension(yinz: &Path) -> String {
 /// on a machine installed before the change goes nowhere.
 const SCRIPT_VERSION: u32 = 16;
 
-/// The same discipline for the generated opencode plugin, which is one file rather than a
-/// script plus a settings block. Bumped whenever [`opencode_plugin`] changes.
-#[cfg(test)]
-const OPENCODE_PLUGIN_VERSION: u32 = 6;
-
 /// What marks an entry in the settings file as ours, and nothing else as ours.
 ///
 /// Matched against the entry's `command`, so a person who moved the script or wrapped
 /// it in something still has their entry replaced rather than duplicated.
 const MARKER: &str = "yinz-hook.sh";
-const OPENCODE_BUILTIN: &str = "yinz:agent-opencode";
-
-// Compatibility names select their provider once, before any hook operation.
-fn provider_location(agent: HookAgent) -> Option<&'static str> {
-    match agent {
-        HookAgent::Opencode => Some(OPENCODE_BUILTIN),
-        _ => None,
-    }
-}
-
-/// Select embedded OpenCode metadata, manifest JSON, or Scheme in a worker with no host authority.
+/// Inspect manifest JSON or Scheme in a worker with no host authority.
 /// The CLI, after explicit install/uninstall, performs only the declared file operations.
 fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<()> {
     if matches!(
@@ -110,12 +92,6 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
     let config =
         non_empty(std::env::var_os("XDG_CONFIG_HOME")).unwrap_or_else(|| home.join(".config"));
     let binary = std::env::current_exe().context("find this yinz binary")?;
-    let bundled_opencode = location == OPENCODE_BUILTIN;
-    if bundled_opencode && matches!(command, Hooks::Status { .. }) {
-        status_line(format_args!(
-            "OpenCode bundled hook ({OPENCODE_BUILTIN}). For a customized hook, pass the path to your agent-opencode.scm with --agent."
-        ))?;
-    }
     for hook in &provider.hooks {
         use yinz_agent_runtime::hook_files;
         let path = hook_files::path(hook, &home, &config);
@@ -127,25 +103,11 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
                     yinz_server::pty_host::remote::broker::PANE_TOKEN_ENV,
                 )?;
                 let existing = hook_files::read_owned(&path, &hook.marker)?;
-                if bundled_opencode {
-                    check_opencode_hook_conflict(&path, &hook.marker)?;
-                }
-                remove_legacy_opencode(&path, &hook.marker, *dry_run)?;
-                if bundled_opencode && existing.as_deref() == Some(content.as_str()) {
-                    println!("already current {}", path.display());
-                } else if *dry_run {
+                if *dry_run {
                     println!("would write {}:\n{content}", path.display());
                 } else {
-                    let backup = hook_files::install(&path, hook, &content, existing.as_deref())?;
-                    if let Some(backup) = backup.filter(|_| bundled_opencode) {
-                        println!(
-                            "wrote {} (previous hook saved to {})",
-                            path.display(),
-                            backup.display()
-                        );
-                    } else {
-                        println!("wrote {}", path.display());
-                    }
+                    hook_files::install(&path, hook, &content, existing.as_deref())?;
+                    println!("wrote {}", path.display());
                 }
             },
             Hooks::Uninstall { .. } => {
@@ -156,69 +118,7 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
                 };
                 println!("{outcome} {}", path.display());
             },
-            Hooks::Status { .. } => provider_status(&path, hook, &binary, bundled_opencode)?,
-        }
-    }
-    Ok(())
-}
-
-fn check_opencode_hook_conflict(path: &Path, marker: &str) -> Result<()> {
-    use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt};
-
-    let singular = path
-        .parent()
-        .context("OpenCode hook file has no directory")?;
-    let plural = singular.with_file_name("plugins");
-    let mut scanned_identity = None;
-    // shortcut: detect regular hooks with the bundled marker, extend if other adapters need detection.
-    for directory in [singular, plural.as_path()] {
-        let context = || format!("inspect OpenCode hook directory {}", directory.display());
-        let metadata = match fs::metadata(directory) {
-            Ok(metadata) if directory == plural && !metadata.is_dir() => continue,
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error).with_context(context),
-        };
-        let identity = (metadata.dev(), metadata.ino());
-        if scanned_identity == Some(identity) {
-            continue;
-        }
-        let entries = fs::read_dir(directory).with_context(context)?;
-        scanned_identity = Some(identity);
-        for entry in entries {
-            let other = entry.context("read OpenCode hook directory entry")?.path();
-            if other != path
-                && matches!(
-                    other.extension().and_then(|extension| extension.to_str()),
-                    Some("js" | "ts")
-                )
-                && yinz_agent_runtime::hook_files::read_owned(&other, marker)
-                    .is_ok_and(|text| text.is_some())
-            {
-                anyhow::bail!(
-                    "OpenCode already has a Yinz reporting hook at {}. Installing {} would enable a second reporting hook. To keep using your custom hook, pass the path to your agent-opencode.scm with --agent.",
-                    other.display(),
-                    path.display()
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-fn remove_legacy_opencode(path: &Path, marker: &str, dry_run: bool) -> Result<()> {
-    if marker != "yinz-opencode-plugin" {
-        return Ok(());
-    }
-    let legacy = path.with_file_name("hocus.js");
-    if std::fs::read_to_string(&legacy)
-        .ok()
-        .is_some_and(|source| source.contains("hocus-opencode-plugin"))
-    {
-        if dry_run {
-            println!("would remove {}", legacy.display());
-        } else {
-            std::fs::remove_file(&legacy).context("remove legacy managed opencode hook")?;
+            Hooks::Status { .. } => provider_status(&path, hook, &binary)?,
         }
     }
     Ok(())
@@ -234,7 +134,6 @@ fn provider_status(
     path: &Path,
     hook: &yinz_types::agent::provider::AgentHookArtifact,
     binary: &Path,
-    bundled_opencode: bool,
 ) -> Result<()> {
     use yinz_agent_runtime::hook_files;
     let expected = hook_files::render(
@@ -244,7 +143,6 @@ fn provider_status(
     )?;
     let status = match hook_files::read_owned(path, &hook.marker)? {
         Some(text) if text == expected => "current",
-        Some(_) if bundled_opencode => "outdated for bundled hook",
         Some(_) => "outdated; run install again",
         None => "missing",
     };
@@ -274,17 +172,11 @@ pub(crate) fn run(paths: &yinz_runtime::RuntimePaths, hooks: Hooks, data_dir: &P
         },
         None => None,
     };
-    if let Some(location) = selected.and_then(provider_location) {
-        return provider_command(&hooks, location, data_dir);
-    }
     let reporting = matches!(hooks, Hooks::Status { .. });
     let mut first = true;
     let result = for_each_agent(selected_agents(selected, project)?, |agent| {
         if reporting && !std::mem::take(&mut first) {
             status_line(format_args!(""))?;
-        }
-        if let Some(location) = provider_location(agent) {
-            return provider_command(&hooks, location, data_dir);
         }
         match &hooks {
             Hooks::Install {
@@ -326,7 +218,7 @@ pub(crate) fn run(paths: &yinz_runtime::RuntimePaths, hooks: Hooks, data_dir: &P
 /// Run a command once for each selected agent, keeping one agent's failure to itself.
 ///
 /// The agents are wired independently - an unparseable `~/.claude/settings.json` has nothing to
-/// say about Codex or opencode - and the default form of each of these commands does all of
+/// say about Codex - and the default form of each of these commands does all of
 /// them. Stopping at the first error would leave the rest untouched and unmentioned, which is
 /// the one thing a command that promises "every agent" must not do. Every failure is named
 /// where it happened, and the run still ends non-zero, so a setup script still notices.
@@ -353,7 +245,6 @@ fn agent_name(agent: HookAgent) -> &'static str {
     match agent {
         HookAgent::Claude => "Claude Code",
         HookAgent::Codex => "Codex",
-        HookAgent::Opencode => "opencode",
         HookAgent::Muse => "Muse",
         HookAgent::Agy => "Antigravity (agy)",
         HookAgent::Pi => "pi",
@@ -375,14 +266,12 @@ pub(crate) fn selected_agents(agent: Option<HookAgent>, project: bool) -> Result
     Ok(match agent {
         HookAgent::Claude => vec![HookAgent::Claude],
         HookAgent::Codex => vec![HookAgent::Codex],
-        HookAgent::Opencode => vec![HookAgent::Opencode],
         HookAgent::Muse => vec![HookAgent::Muse],
         HookAgent::Agy => vec![HookAgent::Agy],
         HookAgent::Pi => vec![HookAgent::Pi],
         HookAgent::All => vec![
             HookAgent::Claude,
             HookAgent::Codex,
-            HookAgent::Opencode,
             HookAgent::Muse,
             HookAgent::Agy,
             HookAgent::Pi,
@@ -517,9 +406,6 @@ finish "$1"
         HookAgent::Codex => unreachable!("Codex uses the session router above"),
         HookAgent::Muse => unreachable!("Muse uses the session router above"),
         HookAgent::Agy => unreachable!("Agy uses its own script generator above"),
-        HookAgent::Opencode => {
-            unreachable!("opencode runs a plugin, not a shell script; see `opencode_plugin`")
-        },
         HookAgent::Pi => {
             unreachable!("pi runs an extension, not a shell script; see `pi_extension`")
         },
@@ -579,17 +465,6 @@ fi
 exit 0
 "#
     )
-}
-
-#[cfg(test)]
-fn opencode_plugin(yinz: &Path) -> String {
-    let provider = yinz_runtime::builtins::opencode::provider().expect("valid OpenCode provider");
-    yinz_agent_runtime::hook_files::render(
-        &provider.hooks[0],
-        yinz,
-        yinz_server::pty_host::remote::broker::PANE_TOKEN_ENV,
-    )
-    .expect("hook template renders")
 }
 
 /// One handler entry, as both agents' settings spell it.
@@ -857,7 +732,6 @@ pub(crate) fn agent_root(
             HookAgent::Claude => "claude",
             HookAgent::Codex => "codex",
             HookAgent::Pi => "pi",
-            HookAgent::Opencode => "opencode",
             HookAgent::Muse => "muse",
             HookAgent::Agy => "agy",
             HookAgent::All => unreachable!("all is expanded before resolving files"),
@@ -891,14 +765,8 @@ impl Files {
     /// what a person at a shell wants and what a plugin - whose cwd is the server's, not the
     /// project's - cannot use.
     fn resolve(agent: HookAgent, project: bool, project_dir: Option<PathBuf>) -> Result<Files> {
-        anyhow::ensure!(
-            provider_location(agent).is_none(),
-            "provider hook paths come from its descriptor"
-        );
-        if matches!(
-            agent,
-            HookAgent::Codex | HookAgent::Opencode | HookAgent::Muse | HookAgent::Pi
-        ) && (project || project_dir.is_some())
+        if matches!(agent, HookAgent::Codex | HookAgent::Muse | HookAgent::Pi)
+            && (project || project_dir.is_some())
         {
             return Err(anyhow!("{} hooks are user-level only", agent_name(agent)));
         }
@@ -925,7 +793,6 @@ impl Files {
                 yinz_muse::hook_script_path(&root),
                 yinz_muse::settings_path(&root),
             ),
-            HookAgent::Opencode => unreachable!("provider paths are resolved from its descriptor"),
             // The extension is its own wiring, so settings() is never asked for it.
             HookAgent::Pi => {
                 let extension = root
@@ -977,7 +844,6 @@ impl Files {
         match self.agent {
             HookAgent::Claude => CLAUDE_EVENTS,
             HookAgent::Codex => CODEX_EVENTS,
-            HookAgent::Opencode => unreachable!("provider hooks are declared by its descriptor"),
             HookAgent::Muse => MUSE_EVENTS,
             HookAgent::Agy => AGY_EVENTS,
             HookAgent::Pi => PI_EVENTS,
@@ -993,7 +859,6 @@ impl Files {
         match self.agent {
             HookAgent::Claude => yinz_types::agent::CLAUDE_HOOK_TIMEOUT_SECONDS,
             HookAgent::Codex => yinz_types::agent::CODEX_HOOK_TIMEOUT_SECONDS,
-            HookAgent::Opencode => unreachable!("provider hooks are declared by its descriptor"),
             HookAgent::Muse => yinz_types::agent::MUSE_HOOK_TIMEOUT_SECONDS,
             HookAgent::Agy => yinz_types::agent::AGY_HOOK_TIMEOUT_SECONDS,
             // pi reports from its extension events, which have no hook timeout to wire:
@@ -1138,7 +1003,7 @@ fn write_generated(path: &Path, text: &str) -> Result<bool> {
 }
 
 /// pi's install: one extension file, and no settings merge, because the file *is* the
-/// wiring - the opencode shape, in pi's own extension directory.
+/// wiring in pi's extension directory.
 ///
 /// The file is the same one a spawned pane is handed inline, so a machine with both sees
 /// two copies in one pi process; the extension claims the process itself and the second

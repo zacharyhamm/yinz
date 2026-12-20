@@ -19,12 +19,12 @@ fn install_scheme(data: &Path, release: &str) {
     )
     .unwrap();
     fs::write(
-        tree.join("agent-opencode.scm"),
+        tree.join("generation-probe.scm"),
         format!(
             r#"
 (require "./generation-value.scm")
 (define (load config)
-  (yinz-log (string-append "entry-{release}/agent-opencode/" generation-value "/"
+  (yinz-log (string-append "entry-{release}/generation-probe/" generation-value "/"
                            (number->string (yinz-wall-clock-ms)))))
 (define (render rows columns) "")"#
         ),
@@ -347,7 +347,7 @@ fn load_scheme(fixture: &Fixture, session: &str, tag: &str, release: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis();
-    let url = format!("yinz:{tag}");
+    let url = format!("file:{}/plugins/builtins/{tag}.scm", fixture.data.display());
     cli(
         fixture,
         session,
@@ -501,18 +501,18 @@ fn exchange(rollback: bool) {
     if rollback {
         open().publish_prefix_for_test(1).unwrap();
         assert_refused(&peer_fixture(&a));
-        load_scheme(&a, "generation-a", "agent-opencode", "A");
+        load_scheme(&a, "generation-a", "generation-probe", "A");
         sdk(&a, "generation-a", false, "split");
         open().publish_prefix_for_test(2).unwrap();
     } else {
         open().publish().unwrap();
-        load_scheme(&a, "generation-a", "agent-opencode", "A");
+        load_scheme(&a, "generation-a", "generation-probe", "A");
     }
 
     let b_inventory = start(&b, "generation-b", &operation);
     assert_ne!(a_inventory.server_pid, b_inventory.server_pid);
     let attached_b = attach(&b, "generation-b");
-    load_scheme(&b, "generation-b", "agent-opencode", "B");
+    load_scheme(&b, "generation-b", "generation-probe", "B");
     let b_web = assert_web(&b, "generation-b", "B", None);
     #[cfg(target_os = "linux")]
     let published_b = fs::metadata(&b.binary).unwrap();
@@ -532,7 +532,7 @@ fn exchange(rollback: bool) {
     attached.wait_for("cleaned:");
     let reload = |fixture: &Fixture, session: &str, server, release: &str| {
         let before: BTreeSet<_> = steel_children(server).into_keys().collect();
-        load_scheme(fixture, session, "agent-opencode", release);
+        load_scheme(fixture, session, "generation-probe", release);
         wait_for("fresh replacement Steel worker", || {
             let mut fresh = steel_children(server);
             fresh.retain(|pid, _| !before.contains(pid));
@@ -575,7 +575,7 @@ fn exchange(rollback: bool) {
         let restored = peer_fixture(&a);
         let inventory = start(&restored, "restored-a", &operation);
         let attached_restored = attach(&restored, "restored-a");
-        load_scheme(&restored, "restored-a", "agent-opencode", "A");
+        load_scheme(&restored, "restored-a", "generation-probe", "A");
         drop(attached_restored);
         stop(&restored, "restored-a", &inventory);
     }

@@ -2228,3 +2228,73 @@ fn attachment_generation_stale_focus_and_departure_preserve_agent_escape() {
     assert!(bytes.lock().unwrap()[&terminal].starts_with(b"\x1b[O\x1b[I"));
     assert!(screen.core.tabs[&TabId::new(0)].has_pending_agent_escape(new, pane));
 }
+
+#[test]
+fn retired_provider_held_dispatch() {
+    use yinz_types::agent::{
+        control::{AgentOutcome, AgentRequest, AgentRestartSession},
+        provider::{with_snapshot, AgentProvider},
+    };
+    let (mut screen, _held) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
+    let (to_pty, pty) = channels::unbounded();
+    screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+    let tab = TabId::new(0);
+    new_tab(&mut screen, 2, tab);
+    let pane = PaneId::Terminal(TERMINAL_2);
+    let mut info = report(AgentState::Busy, Some("saved"));
+    info.kind = "opencode".into();
+    apply_pane_agent_report(&mut screen, pane, Some(info)).unwrap();
+    screen.core.tabs.get_mut(&tab).unwrap().hold_pane(
+        pane,
+        Some(0),
+        false,
+        RunCommand {
+            command: "opencode".into(),
+            hold_on_close: true,
+            ..Default::default()
+        },
+    );
+    let dispatched = || {
+        pty.try_iter()
+            .filter(|(i, _)| matches!(i,PtyInstruction::ReRunCommandInPane(id,_,_) if *id==pane))
+            .count()
+    };
+    dispatched();
+    let restart = |screen: &mut Screen, session| {
+        let (reply, receive) = std::sync::mpsc::channel();
+        screen.agent_control_with_reply(
+            AgentRequest::Restart {
+                pane_id: pane,
+                prompt: None,
+                session,
+            },
+            crate::screen::agent_control::Reply::Host(reply),
+        );
+        receive.recv().unwrap()
+    };
+    for session in [AgentRestartSession::Resume, AgentRestartSession::Fresh] {
+        let response = restart(&mut screen, session);
+        assert_ne!(response.outcome, AgentOutcome::Ok);
+        assert!(response
+            .message
+            .unwrap()
+            .contains("Provider is unavailable"));
+        assert_eq!(dispatched(), 0);
+        assert!(screen.get_pane_info(pane).unwrap().process.is_held);
+    }
+    let provider: AgentProvider = serde_json::from_value(serde_json::json!({
+        "kind":"opencode","executable":"opencode",
+        "launch":{"resume_args":["--session","{value}"]},
+        "restart":{"remove_values":["--session"]}
+    }))
+    .unwrap();
+    let response = with_snapshot(&[provider], || {
+        restart(&mut screen, AgentRestartSession::Resume)
+    });
+    assert_eq!(response.outcome, AgentOutcome::Ok, "{response:?}");
+    assert_eq!(
+        response.restarted.unwrap().session_id.as_deref(),
+        Some("saved")
+    );
+    assert_eq!(dispatched(), 1);
+}

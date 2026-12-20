@@ -471,8 +471,29 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 let target = env.plugin_id;
                 let client = env.client_id;
                 let generation = env.generation;
+                let selected = match &request {
+                    yinz_types::agent::control::AgentRequest::Spawn {
+                        spec,
+                        project: Some(_),
+                        ..
+                    } if env.builtin_sdk
+                        && spec.command.is_none()
+                        && matches!(
+                            &env.plugin_config.location,
+                            yinz_types::input::layout::RunPluginLocation::Yinz(tag)
+                                if tag.to_string() == "configuration"
+                        ) =>
+                    {
+                        spec.kind.clone()
+                    },
+                    _ => None,
+                };
                 get_tokio_runtime().spawn_blocking(move || {
-                    let response = control_agent(request, client, &senders, &data);
+                    let launch = || control_agent(request, client, &senders, &data);
+                    let response = match selected {
+                        Some(kind) => agent_launch::selected_control(&kind, launch),
+                        None => launch(),
+                    };
                     let mut payload = serde_json::json!({"id":id,"response":response});
                     if let Some(spawned) = &response.spawned {
                         payload["response"]["spawned"]["pane_id"] =

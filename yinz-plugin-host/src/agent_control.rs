@@ -67,6 +67,7 @@ pub(super) fn spawn_agent_for_control(
         client_id,
         senders,
         data_access,
+        None,
         |spec| {
             prepare_automation_agent(
                 &*session_paths(senders)?,

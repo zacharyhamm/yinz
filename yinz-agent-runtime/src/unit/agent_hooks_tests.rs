@@ -421,49 +421,6 @@ fn display_message_bursts_only_broadcast_events_and_preserve_pruned_batch_metada
     }
 }
 
-/// opencode's plugins forward opencode's own event shape, so the parse that every road uses
-/// reads it into the same `AgentHook` the other agents write - and keeps the translated event,
-/// not the native one, as `raw`, because the broker validates `raw` and the daemon re-parses it.
-#[test]
-fn opencode_events_are_read_at_the_seam_and_the_translated_event_is_what_travels_as_raw() {
-    let (event, raw) = parse_hook_event(
-        "opencode",
-        json!({
-            "type": "tool.execute.before",
-            "properties": {
-                "sessionID": "ses_1", "cwd": "/work", "callID": "call_1",
-                "tool": "bash", "args": {"command": "cargo build --release"},
-            },
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert_eq!(event.hook_event_name(), "PreToolUse");
-    assert_eq!(event.tool_name(), Some("Bash"));
-    assert_eq!(event.session_id(), "ses_1");
-    assert_eq!(event.cwd(), Some("/work"));
-    // `raw` is flat hook JSON, which is what the broker and agent-service require of it.
-    let raw_event: AgentHook = serde_json::from_str(&raw).unwrap();
-    assert_eq!(raw_event, event);
-    assert_eq!(raw_event.tool_name(), Some("Bash"));
-
-    let actions = hook_report_actions(
-        "opencode",
-        yinz_types::data::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(7)),
-        &event,
-        raw,
-    );
-    let [Action::SetPaneAgent { agent, .. }, Action::AgentEvent(broadcast)] = &actions[..] else {
-        panic!("a tool call sets the record and broadcasts: {actions:?}")
-    };
-    assert_eq!(
-        agent.as_ref().map(|agent| agent.kind.as_str()),
-        Some("opencode")
-    );
-    assert_eq!(broadcast.kind, "opencode");
-    assert_eq!(broadcast.state, Some(AgentState::Busy));
-}
-
 /// A Muse `Notification` fires when the agent needs approval, where Claude Code's
 /// notification kinds are mostly not waits. It is translated to the unconditional
 /// wait on the way in, so the record, the daemon's feed and a waited prompt all
@@ -798,7 +755,7 @@ fn agy_native_submissions_and_normalized_confirmations_round_trip() {
 
 #[test]
 fn tool_payload_survives_host_normalization_and_broadcast_pruning() {
-    for provider in ["claude", "codex", "muse", "pi", "opencode", "custom"] {
+    for provider in ["claude", "codex", "muse", "pi", "custom"] {
         let raw = json!({"hook_event_name":"PostToolUse", "session_id":"s", "tool_use_id":"c", "tool_name":"shell", "agent_id":"worker", "tool_response":{"text":"雪".repeat(200000), "password":"must-not-persist"}}).to_string();
         let (event, raw) = parse_hook_event(provider, raw).unwrap();
         let capture = event.tool_capture().cloned().unwrap();
@@ -917,7 +874,7 @@ fn supplied_tool_captures_are_bounded_and_sanitized_before_broadcast() {
     });
     hook.tool_mut().tool_capture = HookField::Set(capture.into());
 
-    for provider in ["claude", "codex", "muse", "pi", "opencode", "agy", "custom"] {
+    for provider in ["claude", "codex", "muse", "pi", "agy", "custom"] {
         let (event, raw) =
             parse_hook_event(provider, serde_json::to_string(&hook).unwrap()).unwrap();
         let capture = event.tool_capture().unwrap();
@@ -1231,4 +1188,20 @@ fn failed_question_diagnostic_is_archived_only_for_nonsecret_groups() {
             assert_eq!(normalized.contains(sentinel), !secret);
         }
     }
+}
+
+#[test]
+fn retired_provider_only_accepts_flat_reports() {
+    let raw = r#"{"hook_event_name":"Stop","session_id":"saved"}"#;
+    assert_eq!(
+        crate::hooks::parse_hook_event("opencode", raw.into())
+            .unwrap()
+            .1,
+        raw
+    );
+    assert!(crate::hooks::parse_hook_event(
+        "opencode",
+        r#"{"type":"session.created","properties":{}}"#.into()
+    )
+    .is_err());
 }
