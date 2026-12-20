@@ -1052,6 +1052,19 @@ fn applying_leaders_rebinds_all_modes_preserves_escape_enter_and_unrelated_actio
 }
 
 #[test]
+fn a_legacy_keyboard_cannot_apply_or_save_super_as_the_only_locked_exit() {
+    for action in ["Enter", "Ctrl a"] {
+        let mut pane = Pane::edit(stock());
+        pane.presses(&["Down", "SPACE", "Down", "Down", "SPACE"]);
+        pane.shows("Primary: Super Secondary: Alt");
+        let before = pane.test.commands().len();
+        pane.press(action);
+        pane.shows("Nothing changed. No key that your keyboard can send would leave Locked mode");
+        assert_eq!(pane.test.commands().len(), before);
+    }
+}
+
+#[test]
 fn saving_leaders_names_the_managed_file() {
     let mut pane = Pane::edit(stock());
     pane.presses(&["Down", "Down", "SPACE"]);
