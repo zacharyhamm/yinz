@@ -735,7 +735,7 @@ pub(super) fn dispatch(
                 && let Some(parent) = tab
                     .get_plugin_ids_including_suppressed()
                     .into_iter()
-                    .filter(|id| candidates.contains(id))
+                    .filter(|id| candidates.contains_key(id))
                     .min()
             {
                 screen
@@ -745,6 +745,7 @@ pub(super) fn dispatch(
                     .send_to_plugin(PluginInstruction::CompactToggle {
                         actor,
                         parent,
+                        load_id: candidates[&parent],
                         notification_end,
                     })
                     .context("route compact toggle to active bar")?;

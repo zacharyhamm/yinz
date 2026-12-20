@@ -1863,7 +1863,7 @@ mod admission {
             (
                 I::CompactToggle {
                     actor: CLIENT,
-                    candidates: vec![PLUGIN],
+                    candidates: [(PLUGIN, 1)].into(),
                     notification_end: None,
                 },
                 true,

@@ -1408,6 +1408,35 @@ impl PluginBridge {
             .collect()
     }
 
+    pub(crate) fn compact_candidate(&self, id: PluginId) -> Option<(PluginId, u64)> {
+        self.compact_parents.get(&id)?;
+        Some((id, *self.load_ids.get(&id)?))
+    }
+
+    pub(crate) fn compact_toggle(
+        &mut self,
+        parent: PluginId,
+        load_id: u64,
+        actor: ClientId,
+        shutdown: Sender<()>,
+        notification_end: Option<NotificationEnd>,
+    ) -> Result<()> {
+        // A reload can reuse the pane ID while Screen selects the active bar.
+        if !self.load_is_current(parent, load_id) {
+            return Ok(());
+        }
+        self.pipe_with_origin(
+            vec![(
+                Some(parent),
+                Some(actor),
+                PipeMessage::new(PipeSource::Keybind, "toggle_tooltip", &None, &None, true),
+            )],
+            shutdown,
+            notification_end,
+            Some(actor),
+        )
+    }
+
     pub(crate) fn compact_launch(
         &mut self,
         parent: PluginId,

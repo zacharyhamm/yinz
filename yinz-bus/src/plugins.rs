@@ -339,6 +339,7 @@ pub enum PluginInstruction {
     CompactToggle {
         actor: ClientId,
         parent: PluginId,
+        load_id: u64,
         notification_end: Option<NotificationEnd>,
     },
     KeybindPipe {

@@ -12809,6 +12809,33 @@ fn shared_reload_reselects_detached_owner_before_load() {
 }
 
 #[test]
+fn compact_tooltip_selection_cannot_cross_parent_reload() {
+    let mut test = TestBridge::new();
+    let actor = ClientId::new(1);
+    let parent = PluginId::new(1);
+    test.connect(&[actor]);
+    let bridge = &mut test.bridge;
+    bridge.compact_parents.insert(parent, run_plugin());
+    bridge.begin_plugin_load(parent);
+    let (_, selected) = bridge.compact_candidate(parent).unwrap();
+
+    let replacement = bridge.begin_plugin_load(parent);
+    bridge
+        .cached_events_for_pending_plugins
+        .insert(parent, vec![]);
+    let (shutdown, _rx) = tokio::sync::mpsc::channel(1);
+    bridge
+        .compact_toggle(parent, selected, actor, shutdown.clone(), None)
+        .unwrap();
+    assert!(bridge.cached_events_for_pending_plugins[&parent].is_empty());
+
+    bridge
+        .compact_toggle(parent, replacement, actor, shutdown, None)
+        .unwrap();
+    assert_eq!(bridge.cached_events_for_pending_plugins[&parent].len(), 1);
+}
+
+#[test]
 fn compact_tooltip_queued_pair_retires_only_its_own_id() {
     queued_compact_tooltip("toggle_persisted_tooltip", false);
 }

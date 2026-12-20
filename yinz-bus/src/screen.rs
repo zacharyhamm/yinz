@@ -859,7 +859,7 @@ pub enum ScreenInstruction {
     },
     CompactToggle {
         actor: ClientId,
-        candidates: Vec<PluginId>,
+        candidates: HashMap<PluginId, u64>,
         notification_end: Option<NotificationEnd>,
     },
     GetCurrentTabInfo {

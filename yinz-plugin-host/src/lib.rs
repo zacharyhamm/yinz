@@ -1544,17 +1544,15 @@ pub fn plugin_thread_main(
             PluginInstruction::CompactToggle {
                 actor,
                 parent,
+                load_id,
                 notification_end,
             } => {
-                plugin_bridge.pipe_with_origin(
-                    vec![(
-                        Some(parent),
-                        Some(actor),
-                        PipeMessage::new(PipeSource::Keybind, "toggle_tooltip", &None, &None, true),
-                    )],
+                plugin_bridge.compact_toggle(
+                    parent,
+                    load_id,
+                    actor,
                     shutdown_send.clone(),
                     notification_end,
-                    Some(actor),
                 )?;
             },
             PluginInstruction::KeybindPipe {
@@ -1650,7 +1648,7 @@ pub fn plugin_thread_main(
                             actor,
                             candidates: pipe_messages
                                 .into_iter()
-                                .filter_map(|(id, _, _)| id)
+                                .filter_map(|(id, _, _)| plugin_bridge.compact_candidate(id?))
                                 .collect(),
                             notification_end,
                         })
