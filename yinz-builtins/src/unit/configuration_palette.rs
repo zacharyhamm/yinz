@@ -896,6 +896,30 @@ fn actions_keep_the_chosen_order() {
 }
 
 #[test]
+fn oversized_binding_collision_leaves_the_draft_unchanged() {
+    let mut occupied = binding(&["Ctrl b"], &["WriteChars", "Quit"]);
+    occupied.children[0].arguments = vec![json!("x".repeat(DETAIL_CHARS))];
+    let mut state = snapshot(keymap(vec![occupied.clone()]));
+    state
+        .templates
+        .insert("keybinds/*".into(), vec![binding(&["Ctrl x"], &["Copy"])]);
+    let mut editor = Editor::open(state, "keybinds:0:normal");
+    editor.choose_all(&["children", "add", "template:0"]);
+    let error = editor
+        .try_submit(json!({"name": "bind", "arg:0": "Ctrl b"}))
+        .unwrap_err();
+    assert!(error.contains("too long"), "{error}");
+    editor.submit(json!({"name": "bind", "arg:0": "Ctrl y"}));
+    editor.approve();
+    editor.choose("save");
+    editor.apply(SESSION);
+    assert_eq!(
+        editor.state.clients["1"][0],
+        keymap(vec![occupied, binding(&["Ctrl y"], &["Copy"])])
+    );
+}
+
+#[test]
 fn bindings_name_existing_actions_and_move_only_the_claimed_chords() {
     let mut state = snapshot(keymap(vec![
         binding(&["Ctrl a"], &["Copy"]),
@@ -1272,6 +1296,32 @@ fn going_back_to_the_field_list_keeps_earlier_fields() {
     expected.properties.insert("key07".into(), json!("better"));
     expected.properties.insert("key08".into(), json!("second"));
     assert_eq!(node, expected);
+}
+
+#[test]
+fn back_to_a_new_action_corrects_it_and_add_can_repeat_it() {
+    let write = |text: &str| node("WriteChars", vec![json!(text)], vec![]);
+    let mut state = snapshot(section("context_menu", vec![section("First", vec![])]));
+    state
+        .templates
+        .insert("context_menu/*".into(), vec![write("")]);
+    let mut editor = Editor::open(state, "context_menu");
+    editor.choose_all(&["entry:0", "children"]);
+    let actions = editor.view.clone();
+    editor.choose_all(&["add", "template:0"]);
+    let form = editor.view.clone();
+    editor.submit(json!({"name": "WriteChars", "arg:0": "old"}));
+    editor.back(&form);
+    editor.submit(json!({"name": "WriteChars", "arg:0": "new"}));
+    editor.back(&actions);
+    editor.choose_all(&["add", "template:0"]);
+    editor.submit(json!({"name": "WriteChars", "arg:0": "again"}));
+    editor.choose("save");
+    editor.apply(SESSION);
+    assert_eq!(
+        editor.state.clients["1"][0].children[0].children,
+        [write("new"), write("again")]
+    );
 }
 
 #[test]

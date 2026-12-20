@@ -954,7 +954,7 @@ fn node_form(draft: &Shared, mut local: Local) -> Response {
     let (shared, kept, submitted) = (draft.clone(), page.clone(), typed.clone());
     let mut form = form(&title(&path), fields, move |_, request| {
         let node = submitted(request)?;
-        keep(&shared, node, &kept, false)
+        keep(&shared, node, &kept)
     });
     form.description = help.into();
     form.submit_label = "Keep in draft".into();
@@ -997,7 +997,7 @@ fn field_list(draft: &Shared, page: NodePage, title: &str, help: &'static str) -
                 let mut form = form(&name, vec![field.clone()], move |_, request| {
                     let values = request.values.unwrap_or_default();
                     let node = assign(&page.borrow().node, [&slot], &values)?;
-                    keep(&draft, node, &page, true)
+                    keep(&draft, node, &page)
                 });
                 form.description = help.into();
                 show(form)
@@ -1098,9 +1098,8 @@ enum Change {
 }
 
 /// Put a page's values into the draft, after asking about what they replace there.
-/// [`submit`] names the values they replace in other layers. With `listed`, the page stays open
-/// for more fields of the same entry.
-fn keep(draft: &Shared, typed: Node, page: &NodePage, listed: bool) -> Response {
+/// [`submit`] names the values they replace in other layers.
+fn keep(draft: &Shared, typed: Node, page: &NodePage) -> Response {
     let mut local = Local {
         node: typed.clone(),
         ..page.borrow().clone()
@@ -1139,17 +1138,14 @@ fn keep(draft: &Shared, typed: Node, page: &NodePage, listed: bool) -> Response 
     let finish = move || {
         let id = apply(&mut draft.borrow_mut(), &change)?;
         let mut page = page.borrow_mut();
-        if listed {
-            page.place = Place::At(id);
-        }
-        if let Place::At(id) = page.place {
-            page.node = typed.clone();
-            page.opened = typed.clone();
-            // The draft can spell a chord in another way than the user typed it.
-            let kept = draft.borrow().entry(id).map_err(message)?.node();
-            if chord && kept.arguments.len() == typed.arguments.len() {
-                page.opened.arguments = kept.arguments;
-            }
+        // Back can restore this form after an insert. Further edits belong to that entry.
+        page.place = Place::At(id);
+        page.node = typed.clone();
+        page.opened = typed.clone();
+        // The draft can spell a chord in another way than the user typed it.
+        let kept = draft.borrow().entry(id).map_err(message)?.node();
+        if chord && kept.arguments.len() == typed.arguments.len() {
+            page.opened.arguments = kept.arguments;
         }
         match place {
             Place::At(id) => entry_menu(&draft, id),
@@ -1174,6 +1170,11 @@ fn keep(draft: &Shared, typed: Node, page: &NodePage, listed: bool) -> Response 
     } else {
         format!("Replace {label}? Existing entry: {values}")
     };
+    if single_line(&question).chars().count() > DETAIL_CHARS {
+        return Err(message(
+            "The replacement details are too long to show. The draft is unchanged.",
+        ));
+    }
     show(confirm(&question, move |_| finish()))
 }
 
