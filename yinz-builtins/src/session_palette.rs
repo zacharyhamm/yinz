@@ -177,6 +177,8 @@ pub enum Intent {
 
 #[derive(Clone, Debug)]
 pub struct Selection {
+    // A discarded refresh can omit a row whose callback is still on screen.
+    _row_id: Rc<str>,
     picker: Rc<Picker>,
     target: Target,
 }
@@ -212,7 +214,8 @@ struct ActivePicker {
     last_scope: Rc<Scope>,
     pending: Option<(Invocation, bool)>,
     dispatched: bool,
-    ids: HashMap<RowKey, u64>,
+    ids: HashMap<RowKey, Rc<str>>,
+    next_run: u64,
     next_id: u64,
     /// The sessions that each machine reported when it last answered.
     discovered: Vec<Entry>,
@@ -255,11 +258,14 @@ impl ActivePicker {
                 .iter()
                 .map(|tab| tab.incarnation.clone())
                 .collect();
-            let run = previous.remove(&session.name).map_or(0, |old| {
-                // This plugin lives in the current session's server.
-                let same = session.is_current_session || !old.tabs.is_disjoint(&tabs);
-                old.run + u64::from(!same)
-            });
+            let run = match previous.remove(&session.name) {
+                Some(old) if session.is_current_session || !old.tabs.is_disjoint(&tabs) => old.run,
+                _ => {
+                    // A session may disappear and return while its old callbacks are still live.
+                    self.next_run += 1;
+                    self.next_run
+                },
+            };
             self.servers
                 .insert(session.name.clone(), Server { run, tabs });
         }
@@ -309,6 +315,7 @@ impl Pickers {
                 dispatched: false,
                 ids: HashMap::new(),
                 next_id: 0,
+                next_run: 0,
                 discovered: Vec::new(),
                 servers: HashMap::new(),
                 waiting: None,
@@ -435,9 +442,9 @@ impl Pickers {
             let key = slot.key();
             let id = previous.remove(key).unwrap_or_else(|| {
                 active.next_id += 1;
-                active.next_id
+                format!("row:{}", active.next_id).into()
             });
-            slot.insert(id);
+            let id = slot.insert(id);
             let full_label = single_line(&row.label);
             let label = labels.remove(&index).or_else(|| {
                 row.tab_number
@@ -468,22 +475,30 @@ impl Pickers {
                 || (display_label != full_label && matches_query(display_label, searched))
                 || matches_query(&label, &clip_line(searched, "", TEXT_BYTES))
             {
-                matches.push((format!("row:{id}"), label, description, status, row.target));
+                matches.push((id.clone(), label, description, status, row.target));
             }
         }
 
+        active.ids.extend(
+            previous
+                .into_iter()
+                .filter(|(_, id)| Rc::strong_count(id) > 1),
+        );
+
         let len = matches.len();
-        let selected = selected_id.and_then(|id| matches.iter().position(|row| row.0 == id));
+        let selected =
+            selected_id.and_then(|id| matches.iter().position(|row| row.0.as_ref() == id));
         let window = source.position.borrow_mut().window(query, len, selected);
         let mut choices: Vec<_> = matches
             .drain(window.clone())
-            .map(|(id, label, description, status, target)| Choice {
-                id,
+            .map(|(row_id, label, description, status, target)| Choice {
+                id: row_id.to_string(),
                 label: escape_literal(&label),
                 description: escape_literal(&clip_line(&description, "", TEXT_BYTES)),
                 status,
                 resolves: resolved.take(),
                 action: Action::Select(Selection {
+                    _row_id: row_id,
                     picker: source.picker.clone(),
                     target,
                 }),

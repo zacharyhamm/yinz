@@ -566,6 +566,7 @@ impl Screen {
                             a.handle.clone(),
                             None,
                             a.label.clone(),
+                            Some(a),
                         )
                     }),
                 View::Form {
@@ -575,11 +576,10 @@ impl Screen {
                     actions,
                     ..
                 } => values.map(|values| {
+                    let action = actions.iter().find(|a| a.handle == *id);
                     (
                         nested.provider.clone(),
-                        actions
-                            .iter()
-                            .find(|a| a.handle == *id)
+                        action
                             .map(|a| a.handle.clone())
                             .unwrap_or_else(|| handle.clone()),
                         Some(
@@ -590,6 +590,7 @@ impl Screen {
                                 .collect(),
                         ),
                         title.clone(),
+                        action,
                     )
                 }),
                 _ => None,
@@ -604,12 +605,30 @@ impl Screen {
                         .actions
                         .iter()
                         .find(|a| entry_id(provider, &a.id) == *id)
-                        .map(|a| (provider.clone(), a.handle.clone(), None, a.label.clone()))
+                        .map(|a| {
+                            (
+                                provider.clone(),
+                                a.handle.clone(),
+                                None,
+                                a.label.clone(),
+                                Some(a),
+                            )
+                        })
                 })
         };
-        let Some((provider, handle, values, label)) = activation else {
+        let Some((provider, handle, values, label, action)) = activation else {
             return state.widget.view() != 0;
         };
+        if let Some(action) = action.filter(|action| action.status) {
+            state
+                .widget
+                .set_error(plain_text(if action.description.trim().is_empty() {
+                    &action.label
+                } else {
+                    &action.description
+                }));
+            return true;
+        }
         if state.widget.busy()
             || self
                 .palette

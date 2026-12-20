@@ -1534,6 +1534,11 @@ fn a_restarted_session_has_new_pane_rows_and_a_moved_pane_keeps_its_row() {
     assert_ne!(page[0].id, held.id);
     let again = test.page("", observation(&restarted, None));
     assert_eq!(again[0].id, page[0].id);
+
+    test.page("", observation(&SessionListSnapshot::default(), None));
+    let returned = test.page_keeping("", Some(&held.id), observation(&restarted, None));
+    assert_ne!(returned[0].id, held.id);
+    assert_ne!(returned[0].id, page[0].id);
 }
 
 #[test]
@@ -1647,6 +1652,7 @@ fn a_kind_change_in_a_cancelled_result_does_not_affect_later_rows() {
     assert!(test.model.page(&cancelled, "same", None, saved()).is_err());
 
     let again = test.page_keeping("same", Some(&shown[0].id), running());
+    assert_eq!(again[0].id, shown[0].id);
     assert!(again.iter().all(|row| row.id != discarded[0].id));
     assert_eq!(
         test.resolve(&again[0], running()).unwrap(),

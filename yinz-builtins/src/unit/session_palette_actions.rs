@@ -1188,6 +1188,50 @@ fn a_saved_session_is_resurrected_by_the_client_or_else_by_the_server() {
 }
 
 #[test]
+fn discarded_refresh_keeps_the_restored_panes_callback_id() {
+    let mut current = session("current", true);
+    let mut plugin = pane(PLUGIN, "bar");
+    current
+        .panes
+        .panes
+        .values_mut()
+        .next()
+        .unwrap()
+        .push(plugin.clone());
+    let mut t = Test::with(snapshot(vec![current], &[]));
+    let panes = t.open("find-pane", "Find pane");
+    let description = "Tab 1 · Running · current · shell";
+    let shell = item("row:1", "[terminal_4] shell", description);
+    let rows = vec![shell.clone(), item("row:2", "[plugin_4] bar", description)];
+    t.lookup();
+    t.find(&panes, "", rows.clone());
+
+    // The highlight moves to the plugin while the request for the shell is in flight.
+    let shown = t.sessions.clone();
+    t.selected = Some("row:1".into());
+    plugin.focus.is_suppressed = true;
+    t.sessions.live_sessions[0]
+        .panes
+        .panes
+        .values_mut()
+        .next()
+        .unwrap()[1] = plugin;
+    t.lookup();
+    let discarded = t.find(&panes, "", vec![shell]);
+    t.message(Message::Release {
+        handles: vec![handle(&discarded, "row:1")],
+    });
+
+    t.selected = Some("row:2".into());
+    t.sessions = shown;
+    t.lookup();
+    let retry = t.find(&panes, "", rows);
+    t.lookup();
+    t.unit(C::FocusPluginPane(PluginId::new(4), true, false));
+    t.run(&retry, "row:2", &[], done("Focus requested"));
+}
+
+#[test]
 fn tabs_and_panes_are_focused_here_and_confirmed_in_another_session() {
     let mut t = Test::start();
     let (live, plugin) = (&mut t.sessions.live_sessions, pane(PLUGIN, "bar"));

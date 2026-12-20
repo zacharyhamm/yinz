@@ -10323,12 +10323,8 @@ impl SourceView {
         Self::open_with(screen, vec![], String::new())
     }
 
-    fn open_with(
-        mut screen: Screen,
-        actions: Vec<yinz_types::command_palette::Action>,
-        initial_query: String,
-    ) -> Self {
-        use yinz_types::command_palette::{Command, Message, Reply, View};
+    fn root(mut screen: Screen) -> Self {
+        use yinz_types::command_palette::Command;
         let to_server = screen_wired_to_server(&mut screen);
         let (sender, requests) = channels::unbounded();
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
@@ -10353,11 +10349,34 @@ impl SourceView {
         });
         view.screen.toggle_command_palette(CLIENT);
         view.discovered();
-        view.reply(&["unique-source"]);
-        view.screen
+        view
+    }
+
+    fn open_with(
+        screen: Screen,
+        actions: Vec<yinz_types::command_palette::Action>,
+        initial_query: String,
+    ) -> Self {
+        use yinz_types::command_palette::View;
+        let mut view = Self::root(screen);
+        view.open_nested(View::Actions {
+            title: "Switch session".into(),
+            description: String::new(),
+            initial_query,
+            source: Some("source".into()),
+            columns: vec![],
+            actions,
+        });
+        view
+    }
+
+    fn open_nested(&mut self, nested: yinz_types::command_palette::View) {
+        use yinz_types::command_palette::{Command, Message, Reply};
+        self.reply(&["unique-source"]);
+        self.screen
             .command_palette_handles_input(&None, b"unique-source", false, CLIENT);
-        view.key(BareKey::Enter);
-        let scope = view
+        self.key(BareKey::Enter);
+        let scope = self
             .messages()
             .into_iter()
             .find_map(|message| match message {
@@ -10365,20 +10384,10 @@ impl SourceView {
                 _ => None,
             })
             .expect("the provider's root action");
-        view.command(Command::Reply {
+        self.command(Command::Reply {
             scope,
-            result: Ok(Reply::View {
-                view: View::Actions {
-                    title: "Switch session".into(),
-                    description: String::new(),
-                    initial_query,
-                    source: Some("source".into()),
-                    columns: vec![],
-                    actions,
-                },
-            }),
+            result: Ok(Reply::View { view: nested }),
         });
-        view
     }
 
     fn command(&mut self, command: yinz_types::command_palette::Command) {
@@ -10826,6 +10835,46 @@ fn plugin_palette_refresh_keeps_a_highlight_moved_across_the_page_boundary() {
             assert_eq!(view.enter(), None);
         }
     }
+}
+
+#[test]
+fn plugin_palette_static_status_rows_explain_without_executing() {
+    use yinz_types::command_palette::View;
+    let mut root = SourceView::root(screen());
+    root.reply(&["status-host"]);
+    root.screen
+        .command_palette_handles_input(&None, b"status-host", false, CLIENT);
+
+    let mut nested = SourceView::root(screen());
+    nested.open_nested(View::Actions {
+        title: "Hosts".into(),
+        description: String::new(),
+        initial_query: String::new(),
+        source: None,
+        columns: vec![],
+        actions: vec![source_action("status-host", 0)],
+    });
+    for mut view in [root, nested] {
+        assert_eq!(view.highlighted().as_deref(), Some("status-host"));
+        assert_eq!(view.enter(), None);
+        let frame = view.paint();
+        assert!(frame.contains("status-host is not ready"), "{frame}");
+    }
+
+    let mut form = SourceView::root(screen());
+    form.open_nested(View::Form {
+        title: "Hosts".into(),
+        description: String::new(),
+        fields: vec![],
+        submit_label: "Connect".into(),
+        handle: "connect".into(),
+        actions: vec![source_action("status-host", 0)],
+        confirmation: false,
+    });
+    form.key(BareKey::Down);
+    assert_eq!(form.enter(), None);
+    let frame = form.paint();
+    assert!(frame.contains("status-host is not ready"), "{frame}");
 }
 
 #[test]
