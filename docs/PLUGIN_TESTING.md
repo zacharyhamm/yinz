@@ -975,8 +975,8 @@ redraw cases check actor isolation. Network discovery cancels obsolete
 requests and checks nested forms and completion after close. Modal readers, Scheme picker setup
 errors and Scheme-specific palette registration helpers retain their original drivers.
 The disposable session also exercises named worker retirement across reload,
-a crashing initializer, grant denial and an unresponsive unload. The keyboard test starts
-a headless terminal, sends a key to the manifest pane and checks server and
+a crashing initializer, grant denial and an unresponsive unload. The keyboard test waits for
+the shell and manifest pane to render, sends a key and checks server and
 runner retirement after a controlled failure. A separate client attaches to a
 disposable server, filters the palette for the Rust table example and opens
 the first record. It checks the rendered result after each selection. The

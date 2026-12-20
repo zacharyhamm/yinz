@@ -1548,26 +1548,22 @@ mod external_sessions {
             session.plugins("stop", &target)["plugins"][0]["state"],
             "stopped"
         );
-        assert!(fs::read_to_string(site.join("calls"))
-            .unwrap()
-            .lines()
-            .any(|line| line == format!("hanging unload {runner}")));
+        // The stopped state can precede completion of the runner's unload.
         retired_group(runner);
+        let log = fs::read_to_string(site.join("calls")).unwrap();
+        let marker = format!("hanging unload {runner}");
+        assert!(log.lines().any(|line| line == marker), "{log}");
     }
 
-    #[test]
-    fn external_fixture_real_session_palette() {
+    use yinz_ipc::ipc::{ClientToServerMsg as Client, IpcSenderWithContext};
+
+    fn attach(session: &Session) -> (IpcSenderWithContext<Client>, impl FnMut(&[&str]) + use<>) {
         use std::{io::Write, sync::Mutex};
         use yinz_integration_tests::{client_screen::ClientScreen, TERMINAL_SIZE};
-        use yinz_ipc::{
-            consts::ipc_connect,
-            ipc::{ClientToServerMsg as Client, IpcSenderWithContext, ServerToClientMsg as Server},
-        };
+        use yinz_ipc::{consts::ipc_connect, ipc::ServerToClientMsg as Server};
         use yinz_types::input::cli_assets::CliAssets;
 
-        let session = Session(tempfile::tempdir().unwrap());
         let dir = session.0.path();
-        fs::write(dir.join("config.kdl"), super::table_config(dir)).unwrap();
         session.start();
         let socket = dir
             .join(yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR.as_str())
@@ -1586,7 +1582,7 @@ mod external_sessions {
             })
             .unwrap();
         let screen = ClientScreen::new(Mutex::new(TERMINAL_SIZE).into());
-        let mut wait = |needles: &[&str]| {
+        let mut wait = move |needles: &[&str]| {
             let deadline = Instant::now() + yinz_integration_tests::default_timeout();
             loop {
                 let Some((message, _)) = receiver.recv_server_msg_until(deadline).msg() else {
@@ -1601,6 +1597,17 @@ mod external_sessions {
                 }
             }
         };
+        // Attachment is queued separately from key routing.
+        wait(&["SHELL READY>"]);
+        (sender, wait)
+    }
+
+    #[test]
+    fn external_fixture_real_session_palette() {
+        let session = Session(tempfile::tempdir().unwrap());
+        let dir = session.0.path();
+        fs::write(dir.join("config.kdl"), super::table_config(dir)).unwrap();
+        let (mut sender, mut wait) = attach(&session);
         let mut key = |name: &str, bytes: &[u8]| {
             sender
                 .send_client_msg(Client::Key {
@@ -1610,8 +1617,6 @@ mod external_sessions {
                 })
                 .unwrap();
         };
-        // Attachment is queued separately from key routing.
-        wait(&["SHELL READY>"]);
         key("Ctrl Alt p", b"\x1b\x10");
         wait(&["Do · Project:"]);
         for ch in "tableex".chars() {
@@ -1642,42 +1647,25 @@ mod external_sessions {
             "load_plugins clear-defaults=true {}\ndetachable_panes false\n",
         )
         .unwrap();
-        fs::write(
-            dir.join("layout.kdl"),
-            format!(
-                "layout {{ pane {{ plugin location=\"file:{}\"; }}; }}",
-                site.display()
-            ),
-        )
-        .unwrap();
-        let wait = |needle: &str| {
-            let deadline = Instant::now() + yinz_integration_tests::default_timeout();
-            loop {
-                let log = fs::read_to_string(site.join("calls")).unwrap_or_default();
-                if log.contains(needle) {
-                    break log;
-                }
-                assert!(Instant::now() < deadline, "{needle}: {log}");
-                std::thread::yield_now();
-            }
-        };
-        let mut client = session
-            .command()
-            .arg("--layout")
-            .arg(dir.join("layout.kdl"))
-            .args([
-                "terminal",
-                "rpc",
-                "--create",
-                "--headless",
-                "--duration-secs",
-                "60",
-            ])
-            .spawn()
-            .unwrap();
-        wait("render");
+        let (_sender, mut wait) = attach(&session);
+        session.run(&[
+            "--session",
+            "rpc",
+            "action",
+            "launch-plugin",
+            &format!("file:{}", site.display()),
+        ]);
+        wait(&["size demo;"]);
         session.run(&["--session", "rpc", "action", "send-keys", "x"]);
-        let log = wait("\"Char\":\"x\"");
+        let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+        let log = loop {
+            let log = fs::read_to_string(site.join("calls")).unwrap();
+            if log.contains("\"Char\":\"x\"") {
+                break log;
+            }
+            assert!(Instant::now() < deadline, "missing key event: {log}");
+            std::thread::yield_now();
+        };
         let (runner, server) = processes(&site);
         let failure = std::panic::catch_unwind(move || {
             let _session = session;
@@ -1689,7 +1677,6 @@ mod external_sessions {
             Some(&"controlled keyboard assertion")
         );
         retired_group(runner);
-        client.wait().unwrap();
         let deadline = Instant::now() + yinz_integration_tests::default_timeout();
         while nix::sys::signal::kill(server, None) != Err(Errno::ESRCH) {
             assert!(
