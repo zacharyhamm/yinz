@@ -101,11 +101,15 @@ impl Remaining {
             .collect();
         let current = info.name.clone();
         others.remove(&current);
-        let mut agents = live_agents(info);
+        let mut agents = live_agents(info, &mut sessions.adopted);
         for name in others {
             let info = read_session_state(&current, &name, paths.session_info_dir())
                 .with_context(|| format!("cannot tell which agents session {name} has"))?;
-            agents.extend(live_agents(info));
+            agents.extend(live_agents(info, &mut sessions.adopted));
+        }
+        // An adopted pane can share a conversation with a run owned by a third session.
+        if !sessions.adopted.is_empty() {
+            bail!("an adopted pane has not reported its conversation");
         }
         sessions.current.append(&mut sessions.previous);
         Ok(Self {
@@ -125,12 +129,20 @@ impl Remaining {
     }
 }
 
-fn live_agents(info: SessionInfo) -> Vec<AgentInfo> {
+fn live_agents(info: SessionInfo, adopted: &mut BTreeSet<(SessionName, u32)>) -> Vec<AgentInfo> {
     let panes = info.panes.panes.into_values().flatten();
     panes
         .filter(|pane| !pane.process.exited)
-        .filter_map(|pane| pane.process.agent)
-        .filter(|agent| agent.state != AgentState::Exited)
+        .filter_map(|pane| {
+            let agent = pane.process.agent?;
+            if let crate::PaneId::Terminal(id) = pane.id
+                && !adopted.is_empty()
+                && agent.history_run().is_some()
+            {
+                adopted.remove(&(info.name.clone(), id.get()));
+            }
+            (agent.state != AgentState::Exited).then_some(agent)
+        })
         .collect()
 }
 

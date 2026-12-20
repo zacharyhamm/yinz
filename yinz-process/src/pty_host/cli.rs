@@ -100,6 +100,7 @@ pub fn statuses(sockets: &Path) -> Result<Vec<HostStatus>> {
 pub struct ProcessSessions {
     pub current: BTreeSet<SessionName>,
     pub previous: BTreeSet<SessionName>,
+    pub adopted: BTreeSet<(SessionName, u32)>,
 }
 
 /// Fails when a supervisor does not answer, unlike [`statuses`]: the caller asks in order to
@@ -116,12 +117,14 @@ pub(crate) fn sessions_with_processes_in(dir: &Path) -> Result<ProcessSessions> 
         if let Some(name) = status.session_name
             && status.child_exit_status.is_none()
         {
+            let previous = status
+                .previous_sessions
+                .context("unknown previous pane owners")?;
+            if !previous.is_empty() {
+                sessions.adopted.insert((name.clone(), status.terminal_id));
+                sessions.previous.extend(previous);
+            }
             sessions.current.insert(name);
-            sessions.previous.extend(
-                status
-                    .previous_sessions
-                    .context("unknown previous pane owners")?,
-            );
         }
     }
     Ok(sessions)

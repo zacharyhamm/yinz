@@ -1718,8 +1718,11 @@ fn palette_history_resumes_a_stopped_sessions_run_only_when_no_agent_is_left_on_
     drop(supervisor);
 
     // Adoption changes the label before the next hook restores the agent record.
-    here(vec![PaneInfo::default()]);
-    for (previous, can_resume) in [(owner, false), ("unrelated", true)] {
+    let adopted = |pane: PaneInfo| PaneInfo {
+        id: PaneId::Terminal(TerminalId::new(7)),
+        ..pane
+    };
+    for previous in [owner, "other-source"] {
         let status = serde_json::json!({
             "host_id": "adopted", "session_name": "left-here", "terminal_id": 7,
             "command": "sleep", "cwd": null, "child_pid": 2, "host_pid": 1,
@@ -1727,7 +1730,18 @@ fn palette_history_resumes_a_stopped_sessions_run_only_when_no_agent_is_left_on_
             "previous_sessions": [previous], "child_exit_status": null,
         });
         let _adopted = Supervisor::start("adopted", Some(status));
-        check(can_resume, previous);
+        here(vec![adopted(PaneInfo::default())]);
+        check(false, "unknown adopted pane may share the conversation");
+        here(vec![adopted(on_the_run())]);
+        check(false, "adopted pane reports the same conversation");
+        here(vec![
+            adopted(pane("other", None, AgentState::Busy)),
+            PaneInfo::default(),
+        ]);
+        check(
+            previous != owner,
+            "adopted pane reports another conversation",
+        );
     }
 
     // This session.

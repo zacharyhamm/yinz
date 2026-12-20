@@ -1304,6 +1304,7 @@ fn an_orphan_counts_for_its_session_only_while_its_command_runs() {
     let running = sessions();
     assert_eq!(running.current, [SessionName::new("adopter")].into());
     assert_eq!(running.previous, [SessionName::new("crashed")].into());
+    assert_eq!(running.adopted, [(SessionName::new("adopter"), 9)].into());
     adopted.handle.release();
     drop(adopted.master);
     wait_until(
@@ -1315,7 +1316,7 @@ fn an_orphan_counts_for_its_session_only_while_its_command_runs() {
     wait_until(
         || {
             let running = sessions();
-            running.current.is_empty() && running.previous.is_empty()
+            running.current.is_empty() && running.previous.is_empty() && running.adopted.is_empty()
         },
         "the exited pane to stop counting for its session",
     );

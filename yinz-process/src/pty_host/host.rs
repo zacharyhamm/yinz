@@ -1069,8 +1069,7 @@ fn attach(
     status.terminal_id = terminal_id.get();
     // Adoption loses the pane's agent record. Keep the old owner visible to history
     // even across repeated transfers, falling back to unknown to bound the wire size.
-    if ctx.session_name != session_name
-        && let (Some(old), Some(previous)) = (&ctx.session_name, &mut status.previous_sessions)
+    if let (Some(old), Some(previous)) = (&ctx.session_name, &mut status.previous_sessions)
         && !previous.contains(old)
     {
         if previous.len() < 64 {
