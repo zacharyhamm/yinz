@@ -9030,6 +9030,20 @@ plugin_runners { sibling "R"; }"#,
         );
         assert_eq!(f.untouched(), before);
 
+        // Even removing every entry cannot cancel a peer's already routed Ctrl+g.
+        assert_eq!(f.expected(peer).mode, InputMode::Normal);
+        let entries = expected()
+            .keybinds
+            .into_iter()
+            .filter(|(_, keys)| keys.iter().any(|(k, _)| *k == key("Ctrl g")))
+            .map(|(mode, _)| (mode, key("Ctrl g")))
+            .collect();
+        assert_conflict(
+            f.guarded(CLIENT, (vec![], entries), true, expected()),
+            "another client",
+        );
+        assert_eq!(f.untouched(), before);
+
         // A peer's own unsaved exit survives the shared save.
         let alternative = (vec![exit("F6")], vec![]);
         assert_eq!(

@@ -2795,6 +2795,7 @@ impl SessionMetaData {
         rebind: yinz_bus::server_instruction::GuardedRebind,
     ) -> Result<Option<GuardedSave>, String> {
         use yinz_config::editor;
+        use yinz_types::input::keybinds::can_leave_locked;
 
         if let Some(reason) = self.expected_bindings_conflict(client_id, &rebind.expected) {
             return Err(reason.into());
@@ -2854,6 +2855,16 @@ impl SessionMetaData {
             let patches = editor::keybinding_patches(&changes)?;
             let saved = editor::apply(&staged.saved_config, &patches)?;
             if !peers.is_empty() && !changes.is_empty() {
+                fn bindings(
+                    keys: &Keybinds,
+                ) -> impl Iterator<Item = (InputMode, &KeyWithModifier, &[Action])>
+                {
+                    keys.0.iter().flat_map(|(&mode, keys)| {
+                        keys.iter()
+                            .map(move |(key, actions)| (mode, key, actions.as_slice()))
+                    })
+                }
+
                 // A save includes earlier unsaved edits and overlays those slots on each peer.
                 let mut preview = staged.clone();
                 preview.commit_saved_keybinds(saved.clone(), &changes);
@@ -2865,22 +2876,13 @@ impl SessionMetaData {
                         .copied()
                         .unwrap_or_else(|| staged.get_client_default_input_mode(&peer));
                     let kitty = self.keyboard_capability(peer);
-                    let safe =
-                        |config: &SessionConfiguration| {
-                            let bindings = config.get_client_keybinds(&peer).0.iter().flat_map(
-                                |(&mode, keys)| {
-                                    keys.iter()
-                                        .map(move |(key, actions)| (mode, key, actions.as_slice()))
-                                },
-                            );
-                            yinz_types::input::keybinds::can_leave_locked(
-                                bindings,
-                                live,
-                                kitty,
-                                Some(&name),
-                            )
-                        };
-                    if !safe(&preview) && safe(&staged) {
+                    let old = staged.get_client_keybinds(&peer);
+                    let new = bindings(preview.get_client_keybinds(&peer));
+                    // A peer can queue an entry during the write. Only post-save exits count.
+                    let pending = bindings(old).filter(|(mode, _, _)| *mode != InputMode::Locked);
+                    if !can_leave_locked(new.chain(pending), live, kitty, Some(&name))
+                        && can_leave_locked(bindings(old), live, kitty, Some(&name))
+                    {
                         return Err("another client would have no key to leave Locked mode".into());
                     }
                 }
