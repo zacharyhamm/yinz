@@ -10516,6 +10516,57 @@ fn source_action(id: &str, number: usize) -> yinz_types::command_palette::Action
 }
 
 #[test]
+fn session_palette_cancel_after_reconfirmation_returns_to_the_list() {
+    use yinz_types::command_palette::{Command, Message, Reply, View};
+
+    let mut view = SourceView::open(screen());
+    view.discovered();
+    view.reply(&["work"]);
+    view.paint();
+    let mut previous = None;
+    for handle in ["original", "changed", "changed-again"] {
+        if previous.is_some() {
+            view.key(BareKey::Down);
+        }
+        view.key(BareKey::Enter);
+        let scope = view
+            .messages()
+            .into_iter()
+            .find_map(|message| match message {
+                Message::Execute { scope, .. } => Some(scope),
+                _ => None,
+            })
+            .expect("submit the selected action");
+        view.command(Command::Reply {
+            scope,
+            result: Ok(Reply::View {
+                view: View::Form {
+                    title: handle.into(),
+                    description: String::new(),
+                    fields: vec![],
+                    submit_label: "Kill sessions".into(),
+                    handle: handle.into(),
+                    actions: vec![],
+                    confirmation: true,
+                },
+            }),
+        });
+        if let Some(old) = previous.replace(handle) {
+            assert!(view.messages().into_iter().any(|message| {
+                matches!(message, Message::Release { handles } if handles == [old])
+            }));
+        }
+        let frame = view.paint();
+        assert!(frame.contains(handle), "{frame}");
+    }
+    view.key(BareKey::Enter);
+    view.discovered();
+    view.reply(&["work"]);
+    let frame = view.paint();
+    assert!(frame.contains("› work"), "{frame}");
+}
+
+#[test]
 fn plugin_palette_refresh_executes_the_row_the_user_saw() {
     let mut view = SourceView::open(screen());
     assert_eq!(view.discovered(), None);

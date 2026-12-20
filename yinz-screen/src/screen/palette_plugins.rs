@@ -118,6 +118,16 @@ fn deliver(
         .non_fatal();
 }
 
+fn is_confirmation(view: &View) -> bool {
+    matches!(
+        view,
+        View::Form {
+            confirmation: true,
+            ..
+        }
+    )
+}
+
 impl CommandPaletteState {
     pub(super) fn cancel_requests(
         &mut self,
@@ -1149,6 +1159,27 @@ impl Screen {
                         | View::Form { title, .. }
                         | View::Text { title, .. } => title.clone(),
                     };
+                    // A renewed session confirmation supersedes the armed prompt.
+                    if is_confirmation(&view)
+                        && self
+                            .palette
+                            .palette_providers
+                            .providers
+                            .get(&pending.provider)
+                            .is_some_and(|provider| provider.id == "sessions")
+                        && let std::collections::btree_map::Entry::Occupied(entry) =
+                            state.plugins.views.entry(scope.view)
+                        && is_confirmation(&entry.get().display)
+                    {
+                        let old = entry.remove();
+                        state.widget.back();
+                        state.release(
+                            &self.core.bus.senders,
+                            client,
+                            &pending.provider,
+                            &Reply::View { view: old.display },
+                        );
+                    }
                     state.widget.push_view(id, title.clone());
                     state.widget.set_description(match &view {
                         View::Actions { description, .. } | View::Form { description, .. } => {
