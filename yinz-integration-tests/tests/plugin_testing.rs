@@ -481,53 +481,57 @@ fn assert_installed_cli_reports_no_builtin_tests(with_manifest_alias: bool) {
     .unwrap();
     let binary = root.path().join("yinz");
     std::fs::copy(yinz_server::plugin_testing::binary().unwrap(), &binary).unwrap();
-    let mut command = std::process::Command::new(binary);
+    let config = root.path().join("config.kdl");
     if with_manifest_alias {
         let manifest = root.path().join("plugin.kdl");
         std::fs::write(&manifest, "runner \"exec\"\ncommand \"./yinz\"\n").unwrap();
         let url = url::Url::from_file_path(&manifest).unwrap();
-        let config = root.path().join("config.kdl");
         std::fs::write(
             &config,
             format!("plugins {{ shared-test location=\"{url}\"; }}\n"),
         )
         .unwrap();
-        command.arg("--config").arg(config);
     }
-    let result = command
-        .arg("--data-dir")
-        .arg(root.path().join("data/yinz"))
-        .args([
-            "plugins",
-            "test",
-            "shared-test",
-            "--kind",
-            "integration",
-            "--filter",
-            "counts keys",
-            "--json",
-        ])
-        .current_dir(root.path())
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", root.path())
-        .env("XDG_CONFIG_HOME", root.path().join("config"))
-        .env("XDG_DATA_HOME", root.path().join("data"))
-        .env("XDG_CACHE_HOME", root.path().join("cache"))
-        .env("TMPDIR", root.path())
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    let output = format!(
-        "{}{}",
-        String::from_utf8_lossy(&result.stderr),
-        String::from_utf8_lossy(&result.stdout)
-    );
-    assert!(
-        output.contains("yinz:shared-test has no installed tests")
-            && output.contains("docs/PLUGIN_TESTING.md"),
-        "{output}"
-    );
+    for kind in ["unit", "integration", "all"] {
+        let mut command = std::process::Command::new(&binary);
+        if with_manifest_alias {
+            command.arg("--config").arg(&config);
+        }
+        let result = command
+            .arg("--data-dir")
+            .arg(root.path().join("data/yinz"))
+            .args([
+                "plugins",
+                "test",
+                "shared-test",
+                "--kind",
+                kind,
+                "--filter",
+                "counts keys",
+                "--json",
+            ])
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("TMPDIR", root.path())
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stderr),
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(
+            output.contains("yinz:shared-test has no installed tests")
+                && output.contains("docs/PLUGIN_TESTING.md"),
+            "{kind}: {output}"
+        );
+    }
 }
 
 #[test]

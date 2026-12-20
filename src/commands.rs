@@ -1620,10 +1620,12 @@ fn run_plugins(
             timeout_ms,
         };
         if let Some(name) = name.as_deref() {
-            let sdk_driver = options.kind != yinz_types::authoring::PluginTestKind::Unit
-                && yinz_builtins::lookup(name)
-                    .is_some_and(|builtin| builtin.destination == Destination::Sdk);
-            if !sdk_driver {
+            let sdk_builtin = yinz_builtins::lookup(name)
+                .is_some_and(|builtin| builtin.destination == Destination::Sdk);
+            if !sdk_builtin
+                || (options.kind == yinz_types::authoring::PluginTestKind::Unit
+                    && !yinz_builtins::BUILTIN_PLUGIN_NAMES.contains(&name))
+            {
                 offline.guard_sdk_source(name, "test")?;
             }
         }

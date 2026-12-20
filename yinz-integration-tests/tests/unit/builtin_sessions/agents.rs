@@ -103,6 +103,7 @@ pub(crate) fn agent_exit(data: &Path) {
                 "{markers}"
             );
             let status = std::process::Command::new("/usr/bin/git")
+                .env_clear()
                 .current_dir(root.join("repo"))
                 .args(["show-ref", "--verify", "--quiet", "refs/heads/topic"])
                 .status()
