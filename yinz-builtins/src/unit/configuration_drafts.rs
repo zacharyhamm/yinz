@@ -1031,6 +1031,7 @@ fn commit_falls_back_to_the_smallest_scope_that_every_layer_accepts() {
                 layer: Layer::Saved,
                 path: vec!["plugins".into(), "b".into()],
                 current: vec![],
+                effective: None,
                 section: false,
             }],
         };
@@ -1343,6 +1344,7 @@ fn resets_list_only_what_the_host_preview_changes() {
             layer: Layer::Saved,
             path: vec!["flag".into()],
             current: vec![flag(true)],
+            effective: None,
             section: false,
         }]
     );

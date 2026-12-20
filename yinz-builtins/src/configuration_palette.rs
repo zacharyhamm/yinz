@@ -356,7 +356,7 @@ fn review(draft: Draft) -> Result<Form, Error> {
         let values = left_out.iter().map(named_value);
         let values = joined(values, LEFT_OUT_LINES, LEFT_OUT_CHARS);
         let note = format!(
-            "\n{PERMANENT} writes only the edits in this draft, not these session changes:\n{values}"
+            "\n{PERMANENT} leaves out these session changes unless you confirm a wider save:\n{values}"
         );
         form.description = format!("{}{}", form.description, escape_literal(&note));
     }
@@ -411,7 +411,21 @@ fn replaced_values(replaces: &[Replacement]) -> Result<String, Error> {
             Layer::Saved => "saved configuration".into(),
             Layer::Client(id) => format!("client {id}"),
         };
-        let (path, value) = named_value(replacement);
+        let (path, mut value) = named_value(replacement);
+        if let Some(nodes) = &replacement.effective {
+            let result = describe_values(nodes, replacement.section);
+            let result = if result.is_empty() {
+                "present"
+            } else {
+                &result
+            };
+            let label = if replacement.layer == Layer::Saved {
+                "after saving"
+            } else {
+                "after applying"
+            };
+            value.push_str(&format!(" ({label}: {result})"));
+        }
         (format!("{path}, {layer}"), value)
     });
     let mut text = String::new();
@@ -431,13 +445,20 @@ fn replaced_values(replaces: &[Replacement]) -> Result<String, Error> {
 
 /// The entry and its current value, or `not set`.
 fn named_value(replacement: &Replacement) -> (String, String) {
-    let mut values: Vec<_> = match &replacement.current[..] {
+    (
+        title(&replacement.path),
+        describe_values(&replacement.current, replacement.section),
+    )
+}
+
+fn describe_values(nodes: &[Node], section: bool) -> String {
+    let mut values: Vec<_> = match nodes {
         [] => vec!["not set".to_owned()],
-        nodes if replacement.section => nodes.iter().map(section_value).collect(),
+        nodes if section => nodes.iter().map(section_value).collect(),
         nodes => nodes.iter().map(value).collect(),
     };
     values.retain(|value| !value.is_empty());
-    (title(&replacement.path), values.join("; "))
+    values.join("; ")
 }
 
 /// Values as lines of at most `chars` characters. The last line counts those that do not fit.

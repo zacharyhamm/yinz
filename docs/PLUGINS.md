@@ -727,8 +727,11 @@ Closing the palette discards the draft. Going back to an earlier page keeps what
 put in the draft.
 Saving a section permanently without changing it saves the values that the editor showed, so
 a change that you tried in the session can be kept. Once you edit the section, **Save
-permanently** writes only the edits in the draft. The form then names the session changes that
-it leaves out.
+permanently** writes only the edits in the draft unless you approve a wider save. The form
+names the session changes the draft leaves out. If saving requires the whole plugin list,
+the confirmation shows which plugins will also become permanent. If another file overrides
+a drafted shortcut and changes a client's binding, the confirmation shows the action that
+client will run.
 Clients and the saved configuration can hold different values. If applying a change would also
 add, replace, remove or reorder something that you did not edit, or overwrite a different value
 of something that you did, a confirmation names the entry, the client or saved configuration,

@@ -134,6 +134,9 @@ pub struct Replacement {
     pub path: Vec<String>,
     /// The layer's value before the edit. Empty if it is not set, longer than one if repeated.
     pub current: Vec<Node>,
+    /// Effective values to show when a shortcut differs from the draft or a plugin
+    /// save can include session changes omitted from the initial review.
+    pub effective: Option<Vec<Node>>,
     /// The edit changes the section's own values or the order of its entries. Entries with
     /// changed values have their own replacements.
     pub section: bool,
@@ -488,10 +491,14 @@ impl Comparison<'_> {
         if same(path, &values.observed, &values.after) {
             return;
         }
+        let binding = path.len() == 3 && holds_bindings(&path[..2]);
         let replacement = |section| Replacement {
             layer: self.layer.clone(),
             path: path.to_vec(),
             current: values.observed.iter().map(|&node| node.clone()).collect(),
+            effective: (self.draft.name == "load_plugins" && self.layer == Layer::Saved
+                || binding && !same(path, &values.after, &values.edited))
+            .then(|| values.after.iter().map(|&node| node.clone()).collect()),
             section,
         };
         if self.draft.setting().is_some() {
@@ -513,7 +520,6 @@ impl Comparison<'_> {
             }
             return;
         }
-        let binding = path.len() == 3 && holds_bindings(&path[..2]);
         if binding
             && values.opened.is_empty()
             && values.observed.is_empty()

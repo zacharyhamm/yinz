@@ -575,7 +575,7 @@ fn a_changed_section_names_the_session_values_that_a_permanent_save_leaves_out()
     editor.choose_all(&["entry:1", "edit"]);
     editor.submit(json!({"prop:location": "mine"}));
     editor.choose("save");
-    let note = "\nSave permanently writes only the edits in this draft, not these session changes:\nplugins / a: location=tried";
+    let note = "\nSave permanently leaves out these session changes unless you confirm a wider save:\nplugins / a: location=tried";
     let expected = format!("{}{}", section_help("plugins"), escape_literal(note));
     assert_eq!(editor.view["description"], expected);
     editor.apply(PERMANENT);
@@ -933,6 +933,70 @@ fn bindings_name_existing_actions_and_move_only_the_claimed_chords() {
         editor.view["title"],
         escape_literal("Replace binding Ctrl y? Existing actions: none")
     );
+}
+
+#[test]
+fn confirmation_shows_the_action_that_overrides_a_new_chord() {
+    let keep = binding(&["Ctrl a"], &["Copy"]);
+    let mut state = snapshot(keymap(vec![keep.clone()]));
+    let saved = keymap(vec![keep, binding(&["Alt q"], &["Quit"])]);
+    state.saved = vec![saved.clone()];
+    state
+        .templates
+        .insert("keybinds/*".into(), vec![binding(&["Ctrl x"], &["Copy"])]);
+    let mut editor = Editor::open(state, "keybinds:0:normal");
+    editor.choose_all(&["children", "add", "template:0"]);
+    editor.submit(json!({"name":"bind", "arg:0":"Alt q"}));
+    editor.approve();
+    editor.choose("save");
+    editor.preview = Some(snapshot(saved));
+    editor.apply(PERMANENT);
+    assert!(editor.writes.is_empty());
+    assert_eq!(
+        editor.view["description"],
+        escape_literal("keybinds / normal / Alt q, client 1: not set (after applying: Quit)")
+    );
+}
+
+#[test]
+fn wider_plugin_save_corrects_the_session_exclusion_before_approval() {
+    let mut state = snapshot(section(
+        "load_plugins",
+        vec![leaf("yinz:strider"), leaf("file:///b.scm")],
+    ));
+    state.saved[0].children.pop();
+    state
+        .templates
+        .insert("load_plugins".into(), vec![leaf("file:/a.scm")]);
+    let mut editor = Editor::open(state, "load_plugins");
+    editor.choose_all(&["add", "template:0"]);
+    editor.submit(json!({"name":"file:/a.scm"}));
+    editor.choose("save");
+    assert!(
+        editor.view["description"]
+            .as_str()
+            .unwrap()
+            .contains(&escape_literal("file:///b.scm")),
+        "{}",
+        editor.view
+    );
+    editor.respell = |section| {
+        for plugin in &mut section.children {
+            if plugin.name == "file:/a.scm" {
+                plugin.name = "file:///a.scm".into();
+            }
+        }
+    };
+    editor.apply(PERMANENT);
+    assert!(editor.writes.is_empty());
+    assert_eq!(
+        editor.view["description"],
+        escape_literal(
+            "load_plugins / file:///b.scm, saved configuration: not set (after saving: present)"
+        )
+    );
+    editor.approve();
+    assert_eq!(editor.written().patches[0].path, ["load_plugins"]);
 }
 
 #[test]
@@ -1620,6 +1684,7 @@ fn a_long_replacement_fits_without_clipping() {
         layer: Layer::Saved,
         path: vec!["plugins".into(), "alias".into()],
         current: vec![location("alias", &long)],
+        effective: None,
         section: false,
     };
     assert!(replaced_values(&[entry]).unwrap().ends_with(&long));

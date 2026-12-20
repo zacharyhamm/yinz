@@ -1701,6 +1701,10 @@ fn configuration_new_chord_reports_a_later_files_action() {
     draft.apply(change.unwrap(), false).unwrap();
     let commit = host.commit(&draft, Destination::Permanent);
     assert_eq!(
+        commit.replaces()[0].effective.as_ref().unwrap()[0].children[0].name,
+        "Quit"
+    );
+    assert_eq!(
         replaced(&commit),
         [(
             r#"keybinds/normal/bind:["Alt q"]"#.into(),
@@ -1712,14 +1716,27 @@ fn configuration_new_chord_reports_a_later_files_action() {
 #[test]
 fn configuration_file_plugin_reaches_running_clients() {
     let mut host = Host::new(r#"load_plugins { "yinz:strider"; }"#, "");
-    let mut draft = host.draft("load_plugins");
-    let root = draft.root().unwrap();
-    let plugin = serde_json::from_value(json!({"name":"file:/a.scm"})).unwrap();
-    let change = draft
-        .stage_insert(root.id(), root.children().len(), plugin)
-        .unwrap();
-    draft.apply(change, false).unwrap();
+    let add = |host: &Host, name: &str| {
+        let mut draft = host.draft("load_plugins");
+        let root = draft.root().unwrap();
+        let plugin = serde_json::from_value(json!({"name":name})).unwrap();
+        let change = draft
+            .stage_insert(root.id(), root.children().len(), plugin)
+            .unwrap();
+        draft.apply(change, false).unwrap();
+        draft
+    };
+    let session = add(&host, "file:///b.scm");
+    host.write(&host.commit(&session, Destination::Session).into_edit());
+    let draft = add(&host, "file:/a.scm");
     let commit = host.commit(&draft, Destination::Permanent);
+    let sibling = commit
+        .replaces()
+        .iter()
+        .find(|r| r.layer == Layer::Saved && r.path == ["load_plugins", "file:///b.scm"])
+        .unwrap();
+    assert!(sibling.current.is_empty());
+    assert_eq!(sibling.effective.as_ref().unwrap()[0].name, "file:///b.scm");
     host.write(&commit.into_edit());
     let state = host.inspect();
     for nodes in state.clients.values().chain([&state.saved]) {
