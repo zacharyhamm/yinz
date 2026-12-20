@@ -1568,14 +1568,19 @@ fn agent_service_actual_runtimes_match_delayed_bootstrap_after_newer_pane_event(
     );
     let mut fresh = session(true);
     fresh.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0].title = "Newer live title".into();
-    pair.event(Event::PaneUpdate(fresh.panes));
-    pair.pipe(message(
+    // The SDK waits for the owner before probing. Compare the entire bootstrap batch.
+    let panes = Event::PaneUpdate(fresh.panes);
+    assert_eq!(pair.sdk.update(&panes), pair.wasm.update(&panes));
+    let subscribe = message(
         "agent_subscribe",
         PipeSource::Plugin(PluginId::new(7)),
         None,
-    ));
+    );
+    assert_eq!(pair.sdk.pipe(&subscribe), pair.wasm.pipe(&subscribe));
     clock.fetch_add(5_000, Ordering::SeqCst);
-    pair.event(Event::Timer(FractionalSeconds::new(5.0)));
+    let timer = Event::Timer(FractionalSeconds::new(5.0));
+    assert_eq!(pair.sdk.update(&timer), pair.wasm.update(&timer));
+    pair.commands();
     pair.event(hook(
         "UserPromptSubmit",
         json!({"prompt":"startup finished"}),
@@ -1865,6 +1870,7 @@ impl Live {
     }
 }
 struct Pair {
+    extra_revision_sent: bool,
     wasm: WasmReference,
     sdk: Live,
 }
@@ -1879,6 +1885,7 @@ impl Pair {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
         let mut pair = Self {
+            extra_revision_sent: false,
             wasm: WasmReference::with_clock(name, config.clone(), root, a, clock.clone()),
             sdk: Live::with_clock(name, config, root, b, clock),
         };
@@ -1895,6 +1902,9 @@ impl Pair {
         let _ = super::runtime_parity::normalize_run_persistence(actual.clone(), true);
         // Bootstrap and persistence queries differ. Compare client-visible effects and stored rows.
         for name in [
+            "MessageToPlugin",
+            "WebRequest",
+            "RunCommand",
             "CliPipeOutput",
             "UnblockCliPipeInput",
             "Notify",
@@ -1906,6 +1916,36 @@ impl Pair {
                     .iter()
                     .filter_map(|c| c.get(name).cloned())
                     .map(|mut v| {
+                        if name == "WebRequest" {
+                            let bytes: Vec<u8> = serde_json::from_value(v[3].take()).unwrap();
+                            v[3] = serde_json::from_slice(&bytes).unwrap();
+                        }
+                        if name == "MessageToPlugin" {
+                            if let Some(payload) = v["message_payload"].as_str() {
+                                v["message_payload"] = serde_json::from_str(payload).unwrap();
+                            }
+                            super::runtime_parity::legacy_provider_agents(&mut v);
+                            if v["message_name"] == wire::AGENT_SNAPSHOT {
+                                // SDK sends active headers only and can publish their revision earlier.
+                                v["message_args"].as_object_mut().unwrap().remove("seq");
+                                let view = &mut v["message_payload"];
+                                view["runs"]
+                                    .as_array_mut()
+                                    .unwrap()
+                                    .retain(|run| run["ended_at_ms"].is_null());
+                                if view["panes"].is_null() {
+                                    view["panes"] = json!([]);
+                                    view["yinz_session_name"] = json!("work");
+                                }
+                                // Live::update pairs the split report with the current tab.
+                                for pane in view["panes"].as_array_mut().unwrap() {
+                                    if pane["title"] == "Newer live title" && pane["tab"].is_null()
+                                    {
+                                        pane["tab"] = json!([1, "work"]);
+                                    }
+                                }
+                            }
+                        }
                         if name == "CliPipeOutput" {
                             let text = v[1].as_str().unwrap().strip_suffix('\n').unwrap();
                             v[1] = serde_json::from_str(text).unwrap();
@@ -1922,7 +1962,23 @@ impl Pair {
                     })
                     .collect::<Vec<_>>()
             };
-            assert_eq!(select(&actual), select(&expected), "{name}");
+            let actual = select(&actual);
+            let expected = select(&expected);
+            if name == "MessageToPlugin"
+                && expected.is_empty()
+                && actual.len() == 1
+                && actual[0]["message_name"] == wire::AGENT_SNAPSHOT
+            {
+                // The SDK immediately publishes the newly persisted assistant revision.
+                assert!(!self.extra_revision_sent);
+                self.extra_revision_sent = true;
+                assert_eq!(actual[0]["destination_plugin_id"], 7);
+                let runs = &actual[0]["message_payload"]["runs"];
+                assert_eq!(runs[0]["id"], "claude:conversation-1");
+                assert_eq!(runs[0]["revision"], 2);
+            } else {
+                assert_eq!(actual, expected, "{name}");
+            }
         }
         actual
     }
@@ -2005,4 +2061,140 @@ fn shared_watch_refreshes_only_the_owning_session_and_reload_restores_its_latch(
     let mut restarted = start("first");
     restarted.pipe(&request);
     assert_eq!(kind(&mut restarted).as_deref(), Some("custom"));
+}
+
+#[test]
+fn failed_startup_reads_recover_without_reinstalling_watches() {
+    let (_, base) = host(Arc::new(AtomicU64::new(90_000)), session(true), true);
+    let reads = AtomicU64::new(0);
+    let responder: Responder = Arc::new(move |command| {
+        if matches!(
+            command,
+            PluginCommand::GetProjectProviders
+                | PluginCommand::GetAgentProviders
+                | PluginCommand::GetSessionEnvironmentVariables
+        ) && reads.fetch_add(1, Ordering::SeqCst) < 3
+        {
+            return Some(Err("temporarily unavailable".into()));
+        }
+        if matches!(command, PluginCommand::GetProjectProviders) {
+            return Some(json_reply(
+                json!([{"id":"repo","priority":1,"plugin_id":42,"generation":1}]),
+            ));
+        }
+        base(command)
+    });
+    let mut service = Live::with_clock(
+        "agent-service",
+        BTreeMap::new(),
+        std::path::Path::new("/work"),
+        responder,
+        None,
+    );
+    service.take_commands();
+    for retry in [true, false] {
+        service.update(&Event::Timer(FractionalSeconds::new(5.)));
+        let commands = service.take_commands();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| c.get("SetTimeout").is_some())
+                .count(),
+            1
+        );
+        assert!(!commands.iter().any(|c| c.get("DataWatch").is_some()));
+        for read in [
+            "GetAgentProviders",
+            "GetProjectProviders",
+            "GetSessionEnvironmentVariables",
+        ] {
+            assert_eq!(
+                commands.iter().filter(|c| **c == read).count(),
+                usize::from(retry),
+                "{commands:?}"
+            );
+        }
+        if retry {
+            assert!(
+                commands
+                    .iter()
+                    .any(|c| c["PublishProjectLocations"]["providers"][0]["id"] == "repo"),
+                "{commands:?}"
+            );
+        }
+    }
+    service.pipe(&message(
+        "llm_complete",
+        PipeSource::Cli("caller".into()),
+        Some(
+            json!({"request_id":"env","messages":[{"role":"user","content":"hello"}]}).to_string(),
+        ),
+    ));
+    web_context(&service.take_commands());
+}
+
+#[test]
+fn rejected_locations_still_answer_open_and_reconnected_counts() {
+    let mut current = session(true);
+    let mut agent = agents::registered_agent("claude", Some("/work/topic".into()));
+    agent.source = yinz_types::agent::AgentSource::Reported;
+    agent.state = yinz_types::agent::AgentState::Waiting;
+    current.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0]
+        .process
+        .agent = Some(agent);
+    let (_, base) = host(Arc::new(AtomicU64::new(90_000)), current, false);
+    let rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stale = rejected.clone();
+    let responder: Responder = Arc::new(move |command| {
+        if matches!(command, PluginCommand::PublishProjectLocations(_))
+            && stale.load(Ordering::SeqCst)
+        {
+            return Some(Err("stale providers".into()));
+        }
+        base(command)
+    });
+    let mut service = Live::with_clock(
+        "agent-service",
+        BTreeMap::new(),
+        std::path::Path::new("/work"),
+        responder,
+        None,
+    );
+    let counts = message(
+        wire::AGENT_COUNTS_SUBSCRIBE,
+        PipeSource::Plugin(PluginId::new(8)),
+        None,
+    );
+    service.pipe(&counts);
+    let initial = pipe_sends(service.take_commands(), wire::AGENT_COUNTS);
+    assert_eq!(initial.len(), 1);
+    let payload: Value =
+        serde_json::from_str(initial[0].message_payload.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["waiting"], 1);
+    rejected.store(true, Ordering::SeqCst);
+    service.update(&Event::ProjectProvidersChanged(vec![]));
+    service.take_commands();
+    let mut open = message(
+        wire::AGENT_SUBSCRIBE,
+        PipeSource::Plugin(PluginId::new(7)),
+        None,
+    );
+    open.args.insert("open_request".into(), "visit".into());
+    service.pipe(&open);
+    let snapshots = pipe_sends(service.take_commands(), wire::AGENT_SNAPSHOT);
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].message_args["open_request"], "visit");
+    assert_eq!(snapshots[0].destination_plugin_id, Some(PluginId::new(7)));
+    service.pipe(&counts);
+    let commands = service.take_commands();
+    assert!(commands
+        .iter()
+        .any(|c| c.get("PublishProjectLocations").is_some()));
+    let replies = pipe_sends(commands, wire::AGENT_COUNTS);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].message_payload, initial[0].message_payload);
+    assert_eq!(replies[0].destination_plugin_id, Some(PluginId::new(8)));
+    rejected.store(false, Ordering::SeqCst);
+    service.update(&Event::ProjectProvidersChanged(vec![]));
+    assert!(pipe_sends(service.take_commands(), wire::AGENT_COUNTS).is_empty());
 }

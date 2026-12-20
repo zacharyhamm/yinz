@@ -267,11 +267,11 @@ fn assignments_are_stored_for_one_owner_and_pruned_with_their_tab() {
     assert!(world.update().cleanup.is_empty());
     world.session.tabs.truncate(1);
     let effects = world.update();
-    world.db.apply(effects.cleanup).unwrap();
+    world.db.apply(effects.cleanup.mutations()).unwrap();
     assert_eq!(world.assigned(&mine), [(10, "web".to_owned(), 2)]);
     world.session.tabs = vec![tab(0, TabId::new(20), true)];
     let effects = world.update();
-    world.db.apply(effects.cleanup).unwrap();
+    world.db.apply(effects.cleanup.mutations()).unwrap();
     assert!(world.assigned(&mine).is_empty());
     for other in &others {
         assert_eq!(world.assigned(other).len(), 1);

@@ -529,6 +529,7 @@ impl Pty {
             .id_to_child_pid
             .keys()
             .copied()
+            .filter(|id| !self.reruns.contains_key(id))
             .filter(|id| {
                 self.pane_activity_flags
                     .get(id)
@@ -536,19 +537,22 @@ impl Pty {
                     .unwrap_or(false)
             })
             .collect();
-        let remote_ids: Vec<TerminalId> = self
+        let mut remote_ids: Vec<TerminalId> = self
             .bus
             .os_input
             .as_ref()
             .map(|os_input| os_input.remote_pane_ids())
             .unwrap_or_default();
 
+        // The worker installs the transport before we process its spawn completion.
+        remote_ids.retain(|id| !self.reruns.contains_key(id));
+
         // Theme discovery must continue while a local agent is silent. Do not
         // couple lifecycle observation to PTY output activity.
         let local_themes: Vec<_> = self
             .id_to_child_pid
             .iter()
-            .filter(|(id, _)| !remote_ids.contains(id))
+            .filter(|(id, _)| !remote_ids.contains(id) && !self.reruns.contains_key(id))
             .map(|(id, pid)| {
                 (
                     *id,
@@ -739,6 +743,9 @@ impl Pty {
         pane_id: PaneId,
     ) -> GetPaneRunningCommandResponse {
         match pane_id {
+            PaneId::Terminal(id) if self.reruns.contains_key(&id) => {
+                GetPaneRunningCommandResponse::Err(format!("terminal pane {id} is launching"))
+            },
             PaneId::Terminal(terminal_id) => {
                 // `agent-service` calls this directly to repair panes the
                 // activity-flag poll missed, so a remote pane has to answer it
@@ -801,6 +808,9 @@ impl Pty {
 
     pub(crate) fn get_pane_cwd(&self, pane_id: PaneId) -> GetPaneCwdResponse {
         match pane_id {
+            PaneId::Terminal(id) if self.reruns.contains_key(&id) => {
+                GetPaneCwdResponse::Err(format!("terminal pane {id} is launching"))
+            },
             PaneId::Terminal(terminal_id) => {
                 // A remote pane's cwd is a path on *its* machine. Reported as-is:
                 // rewriting it would be a lie, and the plugins that consume it
@@ -874,6 +884,9 @@ impl Pty {
             let PaneId::Terminal(terminal_id) = *pane_id else {
                 continue;
             };
+            if self.reruns.contains_key(&terminal_id) {
+                continue;
+            }
             if let Some(status) = os_input.remote_pane_status(terminal_id) {
                 // A remote pane that has reported nothing yet is absent, as a local one is.
                 let running_command = status.foreground_argv.or(status.shell_argv);

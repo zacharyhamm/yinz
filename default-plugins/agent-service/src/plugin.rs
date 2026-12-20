@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, time::Instant};
 use yinz_plugin_sdk::{Capabilities, Host as SdkHost, Plugin};
 use yinz_tile::prelude::*;
 use yinz_types::plugin_data::{FetchRequest, WatchMode};
+use yinz_types::project_provider::ProjectProvider;
 
 type Map = BTreeMap<String, String>;
 type Db<'a, 'b> = SdkBackend<'a, 'b>;
@@ -63,6 +64,9 @@ struct Service {
     completions: Completions,
     config: Map,
     env: Map,
+    need_env: bool,
+    need_agents: bool,
+    need_projects: bool,
     prefixes: BTreeMap<u32, String>,
     watches: BTreeMap<&'static str, DataWatchId>,
     requests: BTreeMap<String, (Instant, Identify)>,
@@ -104,28 +108,16 @@ impl Plugin for AgentService {
             arm(&db);
             return;
         };
-        let providers = match logged(&db, db.command(PluginCommand::GetAgentProviders)) {
-            Some(TypedReply::AgentProviders(v)) => v,
-            _ => vec![],
-        };
-        let projects = match logged(&db, db.command(PluginCommand::GetProjectProviders)) {
-            Some(TypedReply::ProjectProviders(v)) => v,
-            _ => vec![],
-        };
-        let env = match logged(
-            &db,
-            db.command(PluginCommand::GetSessionEnvironmentVariables),
-        ) {
-            Some(TypedReply::StringMap(v)) => v,
-            _ => Map::new(),
-        };
         let mut s = Service {
             clock: self.clock.clone(),
-            state: State::new(ids.host_id, providers),
+            need_agents: true,
+            need_projects: true,
+            need_env: true,
+            state: State::new(ids.host_id, vec![]),
             runs: Runs::default(),
-            probes: Probes::new(projects),
+            probes: Probes::default(),
             config,
-            env,
+            env: Map::new(),
             usage: Usage::default(),
             summaries: Summaries::default(),
             completions: Completions::default(),
@@ -178,7 +170,38 @@ impl Service {
         )
     }
 
+    fn project_providers(&mut self, db: &Db, v: Vec<ProjectProvider>) {
+        self.need_projects = false;
+        self.requests.clear();
+        let steps = self
+            .probes
+            .providers_changed(&self.state, v, Instant::now());
+        self.steps(db, steps);
+    }
+
     fn start(&mut self, db: &Db) {
+        if self.need_env
+            && let Some(TypedReply::StringMap(env)) = logged(
+                db,
+                db.command(PluginCommand::GetSessionEnvironmentVariables),
+            )
+        {
+            self.env = env;
+            self.need_env = false;
+        }
+        if self.need_agents
+            && let Some(TypedReply::AgentProviders(v)) =
+                logged(db, db.command(PluginCommand::GetAgentProviders))
+        {
+            self.need_agents = false;
+            self.state.replace_providers(v);
+        }
+        if self.need_projects
+            && let Some(TypedReply::ProjectProviders(v)) =
+                logged(db, db.command(PluginCommand::GetProjectProviders))
+        {
+            self.project_providers(db, v);
+        }
         if !self.defined {
             self.defined = logged(db, db.define_all(&store::shared_defs())).is_some();
         }
@@ -215,7 +238,7 @@ impl Service {
             self.apply(db, effects);
         }
     }
-    fn apply(&mut self, db: &Db, e: Effects) {
+    fn apply(&mut self, db: &Db, mut e: Effects) {
         for (id, change) in &e.panes {
             if matches!(change, PaneChange::Replaced) {
                 self.probes.replaced(&self.state, *id);
@@ -246,9 +269,10 @@ impl Service {
                 )],
             );
         }
-        if !e.cleanup.is_empty() {
-            logged(db, db.apply(e.cleanup.clone()));
-        }
+        logged(
+            db,
+            self.state.apply_cleanup(std::mem::take(&mut e.cleanup), db),
+        );
         if !self.state.owner().is_known() || self.state.is_settling() {
             return;
         }
@@ -318,8 +342,10 @@ impl Service {
         )
         .is_none()
         {
-            if let Some(request) = subscription {
-                self.state.register(request);
+            if let Some(request) = subscription
+                && let Some(messages) = logged(db, self.state.reply_to_subscription(request))
+            {
+                send(db, messages.into_iter().map(PluginCommand::MessageToPlugin));
             }
             return;
         }
@@ -387,15 +413,12 @@ impl Service {
                 e
             },
             Event::AgentProvidersChanged(v) => {
+                self.need_agents = false;
                 self.state.replace_providers(v);
                 Effects::default()
             },
             Event::ProjectProvidersChanged(v) => {
-                self.requests.clear();
-                let steps = self
-                    .probes
-                    .providers_changed(&self.state, v, Instant::now());
-                self.steps(db, steps);
+                self.project_providers(db, v);
                 Effects::default()
             },
             Event::PluginDataChanged { watch_id, .. }
@@ -566,6 +589,29 @@ impl Service {
             send(db, work(None));
         }
     }
+    fn cli_action(&mut self, r: wire::Mutation, caller: Option<PaneId>, db: &Db) -> Result<Value> {
+        match r.op.as_str() {
+            "agent_history_repair_snapshot" => {
+                let id = r.args["run_id"].as_str().context("missing run_id")?;
+                serde_json::to_value(self.runs.repair_snapshot(id, db)?)
+                    .context("encoding repair snapshot")
+            },
+            "agent_history_repair" => {
+                let request = serde_json::from_value(r.args).context("decoding repair request")?;
+                serde_json::to_value(self.runs.repair(request, self.now(), db)?)
+                    .context("encoding repair report")
+            },
+            _ => operation(
+                &mut self.state,
+                self.probes.repositories(),
+                &mut Turn(db),
+                db,
+                &r.op,
+                &r.args,
+                caller,
+            ),
+        }
+    }
     fn pipe(&mut self, m: PipeMessage, db: &Db) {
         let payload = m.payload.as_deref().unwrap_or_default();
         match m.name.as_str() {
@@ -574,16 +620,7 @@ impl Service {
                 match m.source {
                     PipeSource::Cli(pipe) => {
                         let result = request.map_err(|e| e.to_string()).and_then(|r| {
-                            operation(
-                                &mut self.state,
-                                self.probes.repositories(),
-                                &mut Turn(db),
-                                db,
-                                &r.op,
-                                &r.args,
-                                m.pane_id,
-                            )
-                            .map_err(|e| e.to_string())
+                            self.cli_action(r, m.pane_id, db).map_err(|e| e.to_string())
                         });
                         let reply = match result {
                             Ok(data) => json!({"ok":true,"data":data}),

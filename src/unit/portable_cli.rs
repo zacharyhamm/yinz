@@ -969,6 +969,46 @@ fn background_operations_data_revisions_and_waits_work_without_chat() {
             Some(&mutations.to_string()),
         )
     };
+    let latches = session.fetch(FetchRequest::entity("agent_latch").select(["host_id"]));
+    let Some(DataValue::Text(host)) = latches.get(&latches.rows[0], "host_id") else {
+        panic!("missing service owner")
+    };
+    let run = json!({"id":"claude:repair","pane_id":42,"host_id":host,"yinz_session_name":"portable-test","kind":"claude","session_id":"repair","cwd":"/repo","started_at_ms":1,"ended_at_ms":2,"revision":0,"entries":[]});
+    let archived = Mutation::put("agent_run")
+        .uid("claude:repair")
+        .expect_rev(yinz_types::plugin_data::REV_ABSENT)
+        .set("pane_id", 42_i64)
+        .set("session_id", "repair")
+        .set("host_id", host.clone())
+        .set("yinz_session_name", "portable-test")
+        .set("kind", "claude")
+        .set("active", false)
+        .set("started_at_ms", 1_i64)
+        .set("header", run.to_string())
+        .set("payload", run.to_string())
+        .build();
+    success(apply(json!([archived])));
+    let project = session.0.path().join("projects/-repo");
+    let workers = project.join("repair/subagents");
+    std::fs::create_dir_all(&workers).unwrap();
+    std::fs::write(project.join("repair.jsonl"), "").unwrap();
+    std::fs::write(workers.join("agent-w.jsonl"),json!({"sessionId":"repair","agentId":"w","isSidechain":true,"type":"assistant","uuid":"reply","timestamp":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"recovered"}]}}).to_string()).unwrap();
+    for (write, added) in [(false, 1), (true, 1), (true, 0)] {
+        let mut cmd = session.cmd(&["agent", "history-repair", "claude:repair"]);
+        if write {
+            cmd.arg("--apply");
+        }
+        let report = success(
+            cmd.env("CLAUDE_CONFIG_DIR", session.0.path())
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(report["repair"]["added"], added, "{report}");
+        if added == 1 {
+            assert_eq!(report["repair"]["applied"], write);
+            assert_eq!(report["repair"]["messages"][0]["text"], "recovered");
+        }
+    }
     success(apply(json!([guarded(rev)])));
     failure(apply(json!([guarded(rev)])), "revision");
     let fresh =

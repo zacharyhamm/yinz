@@ -2030,6 +2030,47 @@ fn remote_pane(
 }
 
 #[test]
+fn deferred_rerun_hides_new_transport_until_completion() {
+    let id = TerminalId::new(41);
+    let pane = PaneId::Terminal(id);
+    let (mut pty, os, _plugins, _screen) = remote_pane(
+        id,
+        RemoteStatus {
+            cwd: Some("/alpha".into()),
+            foreground_argv: Some(vec!["claude".into()]),
+            ..Default::default()
+        },
+    );
+    let (tx, rx) = channels::unbounded();
+    pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
+    pty.update_and_report_cwds();
+    pty.request_rerun(pane, ssh_command(), None).unwrap();
+    place_launches(&mut pty);
+    let (pending, spawned) = resolved_rerun(&rx);
+    os.set_remote_status(
+        id,
+        RemoteStatus {
+            cwd: Some("/beta".into()),
+            foreground_argv: Some(vec!["codex".into()]),
+            ..Default::default()
+        },
+    );
+    pty.update_and_report_cwds();
+    assert_eq!(pty.terminal_cwds[&id], PathBuf::from("/alpha"));
+    assert_eq!(pty.terminal_reported_commands[&id].0, ["claude"]);
+    assert!(matches!(pty.get_pane_cwd(pane), GetPaneCwdResponse::Err(_)));
+    assert!(matches!(
+        pty.get_pane_running_command(pane),
+        GetPaneRunningCommandResponse::Err(_)
+    ));
+    assert!(pty.get_panes_metadata(&[pane]).is_empty());
+    pty.handle_rerun_spawned(pending, spawned).unwrap();
+    pty.update_and_report_cwds();
+    assert_eq!(pty.terminal_cwds[&id], PathBuf::from("/beta"));
+    assert_eq!(pty.terminal_reported_commands[&id].0, ["codex"]);
+}
+
+#[test]
 fn remote_agent_hooks_queue_state_and_event_together() {
     let (pty, _, plugin_rx, screen_rx) = remote_pane(TerminalId::new(7), RemoteStatus::default());
     for kind in ["claude", "codex"] {

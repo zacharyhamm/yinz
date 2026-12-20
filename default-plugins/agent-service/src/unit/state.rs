@@ -1070,7 +1070,10 @@ fn metadata_limits_owner_transition_and_confirmed_cleanup_in_a_shared_store() {
     assert!(publish(&mut state).is_empty());
     let effects = state.settle_tabs(&remaining_tabs);
     assert!(effects.panes.contains(&(TERM, PaneChange::Closed)));
-    assert_eq!(db.apply(effects.cleanup).unwrap().per_mutation, [1, 1]);
+    assert_eq!(
+        db.apply(effects.cleanup.mutations()).unwrap().per_mutation,
+        [1, 1]
+    );
     for (owner, count) in [(&a, 0), (&other_host, 1), (&b, 1)] {
         for entity in ["agent_latch", ASSIGNMENT] {
             assert_eq!(
@@ -1144,7 +1147,10 @@ fn confirmed_close_deletes_owner_latch_after_failed_refresh() {
 
     let effects = settle(&mut state, vec![]);
     assert_eq!(effects.panes, [(TERM, PaneChange::Closed)]);
-    assert_eq!(db.apply(effects.cleanup).unwrap().per_mutation, [1]);
+    assert_eq!(
+        db.apply(effects.cleanup.mutations()).unwrap().per_mutation,
+        [1]
+    );
     db.impairment = None;
     state.refresh_metadata(&db).unwrap();
     assert!(state.snapshot().manual_kinds.is_empty());
@@ -1470,5 +1476,52 @@ fn process_serial_distinguishes_reruns_from_a_host_correction() {
         assert_eq!(s.all_panes().next().unwrap().cwd.as_deref(), Some("/same"));
         assert_eq!(payload(&publish(&mut s), AGENT_COUNTS)["total"], 0);
         assert!(settle(&mut s, vec![p]).panes.is_empty());
+    }
+}
+
+#[test]
+fn failed_cleanup_retries_on_identical_report_and_spares_reused_ids() {
+    for reuse in [false, true] {
+        let mut db = backend();
+        seed_projects(&db, [("repo", None)]);
+        let owner = Owner::new("h1".into(), "A".into());
+        db.apply(vec![
+            agents::rows::latch_mutation(&owner, TERM.get(), "claude"),
+            assignment(&owner, FIRST, 1),
+        ])
+        .unwrap();
+        let mut state = state();
+        let open = session(
+            "A",
+            report([(0, vec![pane(TERM, "shell", Some("sh"))])]),
+            vec![tab(0, FIRST, true)],
+        );
+        let closed = session(
+            "A",
+            report([(0, vec![])]),
+            vec![tab(0, TabId::new(99), true)],
+        );
+        state
+            .session_update(Some(open.clone()), None, &db)
+            .1
+            .unwrap();
+        let effects = state.session_update(Some(closed.clone()), None, &db).0;
+        db.refuses_writes = true;
+        assert!(state.apply_cleanup(effects.cleanup, &db).is_err());
+        state.refresh_metadata(&db).unwrap();
+        assert!(state.snapshot().manual_kinds.is_empty());
+        assert!(state.snapshot().tab_projects.is_empty());
+        db.refuses_writes = false;
+        let effects = state
+            .session_update(Some(if reuse { open } else { closed }), None, &db)
+            .0;
+        state.apply_cleanup(effects.cleanup, &db).unwrap();
+        for entity in [agents::rows::LATCH_ENTITY, ASSIGNMENT] {
+            assert_eq!(
+                db.count(&store::owned_rows_request(entity, &owner))
+                    .unwrap(),
+                u64::from(reuse)
+            );
+        }
     }
 }

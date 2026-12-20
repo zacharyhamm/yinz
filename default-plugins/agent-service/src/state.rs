@@ -42,8 +42,43 @@ pub enum PaneChange {
 #[derive(Debug, Default)]
 pub struct Effects {
     pub panes: Vec<(TerminalId, PaneChange)>,
-    pub cleanup: Vec<Mutation>,
+    pub cleanup: Cleanup,
     pub waiting: Vec<WaitingNotification>,
+}
+
+#[derive(Debug, Default)]
+pub struct Cleanup {
+    owner: Owner,
+    panes: Vec<u32>,
+    tabs: Vec<TabId>,
+}
+
+impl Cleanup {
+    pub fn is_empty(&self) -> bool {
+        self.panes.is_empty() && self.tabs.is_empty()
+    }
+
+    pub fn mutations(&self) -> Vec<Mutation> {
+        let mut writes = Vec::new();
+        if !self.panes.is_empty() {
+            writes.push(agents::rows::latch_delete_mutation(
+                &self.owner,
+                self.panes.iter().copied(),
+            ));
+        }
+        if !self.tabs.is_empty() {
+            writes.push(Mutation::delete(
+                ASSIGNMENT,
+                store::owned_by(&self.owner).and(Pred::is_in(
+                    "tab_id",
+                    self.tabs
+                        .iter()
+                        .filter_map(|id| i64::try_from(id.get()).ok()),
+                )),
+            ));
+        }
+        writes
+    }
 }
 
 /// Complete enrichment supplied by the caller for the current owner.
@@ -105,6 +140,7 @@ pub struct State {
     pending_manifest: Option<PaneManifest>,
     pub(crate) pending_observations: Vec<Observation>,
     tabs: BTreeSet<TabId>,
+    pending_cleanup: Vec<Cleanup>,
     focus_candidates: Option<BTreeSet<PaneId>>,
     bootstrapped: bool,
     // A delayed reply identifies terminals by number and cannot prove their incarnation.
@@ -146,6 +182,7 @@ impl State {
             pending_manifest: None,
             pending_observations: Vec::new(),
             tabs: BTreeSet::new(),
+            pending_cleanup: vec![],
             focus_candidates: None,
             bootstrapped: false,
             bootstrap_blocked: BTreeSet::new(),
@@ -395,6 +432,10 @@ impl State {
         if self.owner.yinz_session_name == name {
             return false;
         }
+        if self.owner.is_known() {
+            self.published_counts = None;
+            self.published_snapshot = None;
+        }
         self.owner.yinz_session_name = name.clone();
         self.view.yinz_session_name = name;
         self.view.manual_kinds.clear();
@@ -406,6 +447,7 @@ impl State {
         self.view.last_focused_agent = None;
         self.focus_candidates = None;
         self.counts = CountsReply::default();
+
         true
     }
 
@@ -463,25 +505,21 @@ impl State {
             }
         }
         if same_owner && self.owner.is_known() {
-            if !gone.is_empty() {
-                effects
-                    .cleanup
-                    .push(agents::rows::latch_delete_mutation(&self.owner, gone));
+            let tabs: Vec<_> = self.tabs.difference(&tab_ids).copied().collect();
+            for id in &tabs {
+                self.view.tab_projects.remove(id);
             }
-            let tabs_closed: Vec<_> = self.tabs.difference(&tab_ids).copied().collect();
-            if !tabs_closed.is_empty() {
-                for id in &tabs_closed {
-                    self.view.tab_projects.remove(id);
-                }
-                effects.cleanup.push(Mutation::delete(
-                    ASSIGNMENT,
-                    store::owned_by(&self.owner).and(Pred::is_in(
-                        "tab_id",
-                        tabs_closed
-                            .into_iter()
-                            .filter_map(|id| i64::try_from(id.get()).ok()),
-                    )),
-                ));
+            effects.cleanup = Cleanup {
+                owner: self.owner.clone(),
+                panes: gone,
+                tabs,
+            };
+        }
+        // A reused ID belongs to the new pane or tab, even if an earlier delete failed.
+        for batch in &mut self.pending_cleanup {
+            if batch.owner == self.owner {
+                batch.panes.retain(|id| !live.contains(id));
+                batch.tabs.retain(|id| !tab_ids.contains(id));
             }
         }
         self.tabs = tab_ids;
@@ -697,6 +735,28 @@ impl State {
         });
     }
 
+    pub(crate) fn apply_cleanup(&mut self, batch: Cleanup, backend: &impl Backend) -> Result<()> {
+        if !batch.is_empty() {
+            self.pending_cleanup.push(batch);
+        }
+        if self.is_settling() || self.pending_cleanup.is_empty() {
+            return Ok(());
+        }
+        let writes: Vec<_> = self
+            .pending_cleanup
+            .iter()
+            .flat_map(Cleanup::mutations)
+            .collect();
+        if !writes.is_empty() {
+            backend
+                .apply(writes)
+                .map_err(|e| anyhow!("{e}"))
+                .context("removing closed pane and tab metadata")?;
+        }
+        self.pending_cleanup.clear();
+        Ok(())
+    }
+
     /// Refresh both owner-scoped maps atomically. A failed same-owner refresh retains them.
     pub fn refresh_metadata(&mut self, backend: &impl Backend) -> Result<()> {
         if !self.owner.is_known() {
@@ -738,6 +798,16 @@ impl State {
             })
             .collect();
         self.view.manual_kinds = agents::rows::latches_from_rows(&latches);
+        for batch in &self.pending_cleanup {
+            if batch.owner == self.owner {
+                for id in &batch.panes {
+                    self.view.manual_kinds.remove(id);
+                }
+                for id in &batch.tabs {
+                    self.view.tab_projects.remove(id);
+                }
+            }
+        }
         self.update_classification();
         Ok(())
     }
@@ -815,8 +885,56 @@ impl State {
         });
     }
 
-    pub(crate) fn register(&mut self, request: Subscription<'_>) {
-        self.subscribers.register(request);
+    fn refresh_counts(&mut self) {
+        self.counts.counts = provider::with_snapshot(&self.providers, || {
+            AgentCounts::from_rows(&agents::strip_rows(
+                self.view.panes.as_deref().unwrap_or_default(),
+                &self.view.manual_kinds,
+                &self.view.activity,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &self.view.summaries,
+                &self.view.hooks,
+            ))
+        });
+    }
+
+    // Location publication failed. Answer only the requester from the last published view.
+    pub(crate) fn reply_to_subscription(
+        &mut self,
+        request: Subscription<'_>,
+    ) -> Result<Vec<MessageToPlugin>> {
+        let Some(id) = self.subscribers.register(request) else {
+            return Ok(vec![]);
+        };
+        Ok(vec![match request {
+            Subscription::Snapshot(open) => {
+                let published = self
+                    .published_snapshot
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .context("reading published snapshot")?;
+                self.snapshot_seq += 1;
+                service_api::snapshot(
+                    id,
+                    self.snapshot_seq,
+                    published.as_ref().unwrap_or(&self.view),
+                    open.open_request,
+                )?
+            },
+            Subscription::Counts(_) => {
+                if self.published_counts.is_none() {
+                    self.refresh_counts();
+                }
+                self.counts_seq += 1;
+                service_api::counts(
+                    id,
+                    self.counts_seq,
+                    self.published_counts.as_ref().unwrap_or(&self.counts),
+                )?
+            },
+        }])
     }
 
     /// Compare both streams after applying the complete enrichment. Explicit requests
@@ -845,17 +963,7 @@ impl State {
             self.counts.weekly_remaining_by_pane = enrichment.weekly_remaining_by_pane;
             self.counts.weekly_stale_by_pane = enrichment.weekly_stale_by_pane;
         }
-        self.counts.counts = provider::with_snapshot(&self.providers, || {
-            AgentCounts::from_rows(&agents::strip_rows(
-                self.view.panes.as_deref().unwrap_or_default(),
-                &self.view.manual_kinds,
-                &self.view.activity,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &self.view.summaries,
-                &self.view.hooks,
-            ))
-        });
+        self.refresh_counts();
         let payload = serde_json::to_string(&self.view).context("serializing service state")?;
         let snapshot_changed = !settling && self.published_snapshot.as_ref() != Some(&payload);
         let counts_changed = !settling && self.published_counts.as_ref() != Some(&self.counts);
