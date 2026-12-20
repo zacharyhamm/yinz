@@ -1332,6 +1332,51 @@ fn back_to_argument_corrects_the_same_action() {
 }
 
 #[test]
+fn back_to_argument_rejects_removed_or_shifted_bytes() {
+    for (before_keep, first, second) in [(false, 65, 66), (true, 66, 67), (false, 65, 65)] {
+        let mut state = snapshot(section("context_menu", vec![section("First", vec![])]));
+        let prefix = if before_keep { vec![json!(65)] } else { vec![] };
+        state
+            .templates
+            .insert("context_menu/*".into(), vec![node("Write", prefix, vec![])]);
+        let mut editor = Editor::open(state, "context_menu");
+        editor.choose_all(&["entry:0", "children"]);
+        let actions = editor.view.clone();
+        editor.choose_all(&["add", "template:0"]);
+        editor.act("add-argument", json!({}));
+        let argument = editor.view.clone();
+        editor.submit(json!({"type": "Number", "value": first.to_string()}));
+        editor.act("add-argument", json!({}));
+        editor.submit(json!({"type": "Number", "value": second.to_string()}));
+        if !before_keep {
+            editor.submit(json!({}));
+            editor.choose_all(&["entry:0", "edit"]);
+        }
+        editor.act("remove-value", json!({}));
+        editor.choose("arg:0");
+        editor.submit(json!({}));
+        editor.back(&argument);
+        let error = editor
+            .try_submit(json!({"type": "Number", "value": (second + 1).to_string()}))
+            .unwrap_err();
+        assert!(error.contains("open the fields"), "{error}");
+        assert!(editor.writes.is_empty());
+        editor.back(&actions);
+        editor.choose("save");
+        editor.apply(SESSION);
+        let expected = if before_keep {
+            vec![json!(first), json!(second)]
+        } else {
+            vec![json!(second)]
+        };
+        assert_eq!(
+            editor.state.clients["1"][0].children[0].children,
+            [node("Write", expected, vec![])]
+        );
+    }
+}
+
+#[test]
 fn bind_alias_shows_location_in_collision_and_layer_reviews() {
     let plugins = |url| section("plugins", vec![location("bind", url)]);
     let mut state = layers(

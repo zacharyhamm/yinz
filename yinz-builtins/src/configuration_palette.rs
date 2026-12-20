@@ -46,9 +46,24 @@ const THEME_SETTINGS: [&str; 6] = [
     "agent_theme_mapping",
 ];
 
+type ArgumentSlots = BTreeMap<usize, Rc<()>>;
+
 /// Every page of one open editor edits the same draft. Nothing is written until the user
 /// picks a destination. Never hold a borrow across a host call.
-type Shared = Rc<RefCell<Draft>>;
+struct EditorDraft {
+    model: RefCell<Draft>,
+    // An Argument page can only correct its own slot, even when adjacent values are equal.
+    arguments: RefCell<BTreeMap<NodeId, ArgumentSlots>>,
+}
+
+type Shared = Rc<EditorDraft>;
+
+fn shared_draft(draft: Draft) -> Shared {
+    Rc::new(EditorDraft {
+        model: RefCell::new(draft),
+        arguments: RefCell::default(),
+    })
+}
 
 /// Finds settings, sections and key bindings, and edits them through [`Draft`].
 #[derive(Default)]
@@ -272,7 +287,7 @@ fn open(
         Target::Section(name) => {
             let draft = Draft::open(fresh, client, name).map_err(message)?;
             let section = section_id(&draft)?;
-            entries(&Rc::new(RefCell::new(draft)), section)
+            entries(&shared_draft(draft), section)
         },
         Target::Position(name, indices) => {
             if fresh.revision != shown.revision {
@@ -284,7 +299,7 @@ fn open(
             let id = draft
                 .resolve_opening_position(shown, client, name, indices)
                 .map_err(message)?;
-            entry_menu(&Rc::new(RefCell::new(draft)), id)
+            entry_menu(&shared_draft(draft), id)
         },
     }
 }
@@ -641,7 +656,7 @@ fn parse_value(text: &str, old: &Value) -> Result<Value, Error> {
 
 /// The entries below a section or another entry.
 fn entries(draft: &Shared, parent: NodeId) -> Response {
-    let path = draft.borrow().path(parent).map_err(message)?;
+    let path = draft.model.borrow().path(parent).map_err(message)?;
     let shared = draft.clone();
     Ok(list(&title(&path), section_help(&path[0]), move |_, _| {
         let (add, reset) = (shared.clone(), shared.clone());
@@ -651,7 +666,7 @@ fn entries(draft: &Shared, parent: NodeId) -> Response {
                 Ok(templates(&add, parent))
             }),
             entry("reset", "Reset override…", move |_, _| {
-                let draft = reset.borrow();
+                let draft = reset.model.borrow();
                 let reset = draft.reset_only(parent).map_err(message)?;
                 let target = title(&reset.path(parent).map_err(message)?);
                 let mut form = review(reset)?;
@@ -665,7 +680,7 @@ fn entries(draft: &Shared, parent: NodeId) -> Response {
                 show(form)
             }),
         ];
-        let draft = shared.borrow();
+        let draft = shared.model.borrow();
         let children = draft.entry(parent).map_err(message)?.children();
         for (index, child) in children.iter().enumerate() {
             let node = child.node();
@@ -685,7 +700,7 @@ fn entries(draft: &Shared, parent: NodeId) -> Response {
 fn save(draft: &Shared) -> Entry {
     let draft = draft.clone();
     entry("save", "Review and apply draft…", move |_, _| {
-        show(review(draft.borrow().clone())?)
+        show(review(draft.model.borrow().clone())?)
     })
 }
 
@@ -693,7 +708,7 @@ fn templates(draft: &Shared, parent: NodeId) -> Outcome {
     let shared = draft.clone();
     list("Choose entry", "", move |_, _| {
         let found = {
-            let draft = shared.borrow();
+            let draft = shared.model.borrow();
             let name = draft.entry(parent).map_err(message)?.node().name;
             let path = draft.path(parent).map_err(message)?;
             let snapshot = draft.snapshot();
@@ -742,17 +757,17 @@ fn change_entry(
     id: NodeId,
     change: impl FnOnce(&mut Draft, NodeId) -> Result<(), Error>,
 ) -> Response {
-    let parent = draft.borrow().parent(id).map_err(message)?;
-    change(&mut draft.borrow_mut(), parent)?;
+    let parent = draft.model.borrow().parent(id).map_err(message)?;
+    change(&mut draft.model.borrow_mut(), parent)?;
     entries(draft, parent)
 }
 
 fn entry_menu(draft: &Shared, id: NodeId) -> Response {
-    let path = draft.borrow().path(id).map_err(message)?;
+    let path = draft.model.borrow().path(id).map_err(message)?;
     let shared = draft.clone();
     Ok(list(&title(&path), section_help(&path[0]), move |_, _| {
         // The entry can have been removed or renamed on another page.
-        let path = shared.borrow().path(id).map_err(message)?;
+        let path = shared.model.borrow().path(id).map_err(message)?;
         let run = |run: fn(&Shared, NodeId) -> Response| {
             let shared = shared.clone();
             move |_: &mut Host<'_>, _: Request| run(&shared, id)
@@ -784,7 +799,7 @@ fn entry_menu(draft: &Shared, id: NodeId) -> Response {
 }
 
 fn entry_state(draft: &Shared, id: NodeId) -> Response {
-    let draft = draft.borrow();
+    let draft = draft.model.borrow();
     let path = draft.path(id).map_err(message)?;
     Ok(Outcome::View(Page::Text {
         title: display(&title(&path)),
@@ -793,12 +808,12 @@ fn entry_state(draft: &Shared, id: NodeId) -> Response {
 }
 
 fn edit_entry(draft: &Shared, id: NodeId) -> Response {
-    let node = draft.borrow().entry(id).map_err(message)?.node();
+    let node = draft.model.borrow().entry(id).map_err(message)?.node();
     node_form(draft, Local::new(Place::At(id), node))
 }
 
 fn remove_entry(draft: &Shared, id: NodeId) -> Response {
-    let name = draft.borrow().entry(id).map_err(message)?.node().name;
+    let name = draft.model.borrow().entry(id).map_err(message)?.node().name;
     let draft = draft.clone();
     show(confirm(
         &format!("Remove {name} from this draft?"),
@@ -854,6 +869,8 @@ enum Slot {
 #[derive(Clone)]
 struct Local {
     place: Rc<Cell<Place>>,
+    added: ArgumentSlots,
+    removed_from: Option<usize>,
     node: Node,
     /// The values when the page opened or was last kept. Where `node` differs, this page
     /// changed them. Where the draft differs, another page did.
@@ -864,6 +881,8 @@ impl Local {
     fn new(place: Place, node: Node) -> Self {
         Self {
             place: Rc::new(Cell::new(place)),
+            added: BTreeMap::new(),
+            removed_from: None,
             opened: node.clone(),
             node,
         }
@@ -930,7 +949,7 @@ type NodePage = Rc<RefCell<Local>>;
 /// Edit one entry's own values.
 fn node_form(draft: &Shared, mut local: Local) -> Response {
     let path = {
-        let draft = draft.borrow();
+        let draft = draft.model.borrow();
         local.refresh(&draft)?;
         match local.place.get() {
             Place::At(id) => draft.path(id).map_err(message)?,
@@ -972,7 +991,7 @@ fn node_form(draft: &Shared, mut local: Local) -> Response {
                 node,
                 ..page.borrow().clone()
             };
-            local.refresh(&draft.borrow())?;
+            local.refresh(&draft.model.borrow())?;
             run(&draft, local)
         })
     };
@@ -993,7 +1012,7 @@ fn node_form(draft: &Shared, mut local: Local) -> Response {
 fn field_list(draft: &Shared, page: NodePage, title: &str, help: &'static str) -> Outcome {
     let draft = draft.clone();
     list(title, help, move |_, _| {
-        page.borrow_mut().refresh(&draft.borrow())?;
+        page.borrow_mut().refresh(&draft.model.borrow())?;
         let fields = node_fields(&page.borrow().node)?;
         let entries = fields.into_iter().map(|(slot, label, field)| {
             let id = field.id().to_owned();
@@ -1110,10 +1129,10 @@ fn keep(draft: &Shared, typed: Node, page: &NodePage) -> Response {
         node: typed.clone(),
         ..page.borrow().clone()
     };
-    local.refresh(&draft.borrow())?;
+    local.refresh(&draft.model.borrow())?;
     let (place, node) = (local.place.get(), local.node);
     let chord = is_chord_node(&node.name) && {
-        let draft = draft.borrow();
+        let draft = draft.model.borrow();
         let parent = match place {
             Place::Below(parent) => parent,
             Place::At(id) => draft.parent(id).map_err(message)?,
@@ -1127,7 +1146,7 @@ fn keep(draft: &Shared, typed: Node, page: &NodePage) -> Response {
         node.name.clone()
     };
     let (change, existing) = {
-        let draft = draft.borrow();
+        let draft = draft.model.borrow();
         let mut existing = vec![];
         let change = match place {
             Place::Below(parent) => {
@@ -1153,14 +1172,25 @@ fn keep(draft: &Shared, typed: Node, page: &NodePage) -> Response {
     };
     let (draft, page) = (draft.clone(), page.clone());
     let finish = move || {
-        let id = apply(&mut draft.borrow_mut(), &change)?;
+        let id = apply(&mut draft.model.borrow_mut(), &change)?;
         let mut page = page.borrow_mut();
+        let removed = page.removed_from.take();
+        if matches!(place, Place::Below(_)) {
+            draft
+                .arguments
+                .borrow_mut()
+                .insert(id, std::mem::take(&mut page.added));
+        } else if let Some(index) = removed
+            && let Some(slots) = draft.arguments.borrow_mut().get_mut(&id)
+        {
+            slots.retain(|&i, _| i < index);
+        }
         // Back can restore this form after an insert. Further edits belong to that entry.
         page.place.set(Place::At(id));
         page.node = typed.clone();
         page.opened = typed.clone();
         // The draft can spell a chord in another way than the user typed it.
-        let kept = draft.borrow().entry(id).map_err(message)?.node();
+        let kept = draft.model.borrow().entry(id).map_err(message)?.node();
         if chord && kept.arguments.len() == typed.arguments.len() {
             page.opened.arguments = kept.arguments;
         }
@@ -1216,12 +1246,20 @@ fn apply(draft: &mut Draft, change: &Change) -> Result<NodeId, Error> {
 fn add_argument(draft: &Shared, local: Local) -> Response {
     let draft = draft.clone();
     let opened = local.place.get();
+    let slot = Rc::new(());
     show(new_value("Argument", move |_, value| {
         let mut local = local.clone();
         // After an insert, Back edits this slot in the kept entry, including any later arguments.
         if let (Place::Below(_), Place::At(id)) = (opened, local.place.get()) {
             let index = local.node.arguments.len();
-            let kept = draft.borrow().entry(id).map_err(message)?.node();
+            let slots = draft.arguments.borrow();
+            let current = slots.get(&id).and_then(|slots| slots.get(&index));
+            if !current.is_some_and(|current| Rc::ptr_eq(current, &slot)) {
+                return Err(message(
+                    "The arguments changed. Go back and open the fields of this entry again.",
+                ));
+            }
+            let kept = draft.model.borrow().entry(id).map_err(message)?.node();
             local.opened = kept.clone();
             local.node = kept;
             let argument = local
@@ -1231,6 +1269,9 @@ fn add_argument(draft: &Shared, local: Local) -> Response {
                 .ok_or_else(|| message("The argument is no longer in this entry"))?;
             *argument = value;
         } else {
+            if matches!(opened, Place::Below(_)) {
+                local.added.insert(local.node.arguments.len(), slot.clone());
+            }
             local.node.arguments.push(value);
         }
         node_form(&draft, local)
@@ -1239,6 +1280,7 @@ fn add_argument(draft: &Shared, local: Local) -> Response {
 
 fn add_property(draft: &Shared, local: Local) -> Response {
     let known = draft
+        .model
         .borrow()
         .snapshot()
         .action_properties
@@ -1293,7 +1335,12 @@ fn remove_value(draft: &Shared, local: Local) -> Outcome {
             entry(&id, label, move |_, _| {
                 let mut local = local.clone();
                 match &slot {
-                    Slot::Argument(index) => drop(local.node.arguments.remove(*index)),
+                    Slot::Argument(index) => {
+                        local.node.arguments.remove(*index);
+                        local.added.retain(|&i, _| i < *index);
+                        local.removed_from =
+                            Some(local.removed_from.map_or(*index, |i| i.min(*index)));
+                    },
                     Slot::Property(name) => drop(local.node.properties.remove(name)),
                     Slot::Name => {},
                 }
