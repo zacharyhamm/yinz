@@ -702,3 +702,46 @@ fn tab_bar_rust_plugin_matches_recorded_startup_duplicates_and_cached_keybinds()
         }
     );
 }
+
+#[test]
+fn cutout_keeps_unicode_tiles_out_of_the_gap_without_wrapping() {
+    let mut bar = start("界");
+    for simple in [true, false] {
+        for rows in [1, 2] {
+            let mut tabs = tabs(&["界", JOINED_EMOJI, "last"], 1);
+            if rows == 2 {
+                for (i, tab) in tabs.iter_mut().enumerate() {
+                    tab.group = Some(TabGroupInfo {
+                        id: i as u32,
+                        name: tab.name.clone(),
+                    });
+                }
+            }
+            bar.update(CLIENT, Event::TabUpdate(tabs)).unwrap();
+            for cols in 1..=80 {
+                let mut mode = ModeInfo::default();
+                mode.capabilities.arrow_fonts = simple;
+                let start = cols / 3;
+                let end = start + 13;
+                mode.top_cutout = Some(yinz_types::data::CutoutColumns { start, end });
+                bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
+                let done = bar.render(CLIENT, rows, cols).unwrap();
+                let Ok(v1::Value::Frame(frame)) = done.value else {
+                    panic!("missing frame: {done:?}")
+                };
+                assert!(fits(&frame, rows, cols, &mode), "{rows}x{cols}: {frame:?}");
+                let drawn = cells(&frame, rows, cols, &mode);
+                assert!(
+                    drawn[0]
+                        .iter()
+                        .flat_map(|cell| std::iter::repeat_n(cell.character, cell.width()))
+                        .take(end)
+                        .skip(start)
+                        .all(|ch| ch == ' '),
+                    "{rows}x{cols}: {frame:?}"
+                );
+            }
+        }
+    }
+    bar.verify().unwrap();
+}

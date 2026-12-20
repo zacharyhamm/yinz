@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, ops::Range};
 use yinz_plugin_sdk::{
     types::{
         data::{
-            EventType, InputMode, KeybindsVec, ModeInfo, Mouse, PaletteColor, PaneFrameStyle,
-            StyledText, TabInfo,
+            CutoutColumns, EventType, InputMode, KeybindsVec, ModeInfo, Mouse, PaletteColor,
+            PaneFrameStyle, StyledText, TabInfo,
         },
         graphemes::strip_control_characters,
         input::actions::Action,
@@ -63,30 +63,82 @@ struct Frame {
     regions: Vec<Region>,
 }
 
-/// One row while it is drawn. `line.room()` decides what fits and `line.cols` places the regions.
+struct Part {
+    line: Line,
+    target: Option<Target>,
+    start: usize,
+}
+
 struct Row {
     index: usize,
-    line: Line,
-    regions: Vec<Region>,
+    parts: Vec<Part>,
+    len: usize,
+    cols: usize,
+    suffix: usize,
+    padding: Option<usize>,
 }
 
 impl Row {
     fn new(index: usize) -> Self {
         Self {
             index,
-            line: Line::default(),
-            regions: vec![],
+            parts: vec![],
+            len: 0,
+            cols: 0,
+            suffix: 0,
+            padding: None,
         }
     }
 
+    fn room(&self) -> usize {
+        self.len.max(self.cols)
+    }
+
+    fn add(&mut self, line: Line) {
+        self.push(line, None);
+    }
+
     fn target(&mut self, line: Line, target: Target) {
-        let start = self.line.cols;
-        self.line.add(line);
-        self.regions.push(Region {
-            row: self.index,
-            columns: start..self.line.cols,
+        self.push(line, Some(target));
+    }
+
+    fn push(&mut self, line: Line, target: Option<Target>) {
+        let start = self.cols;
+        self.cols += line.cols;
+        self.len += line.len;
+        self.parts.push(Part {
+            line,
             target,
+            start,
         });
+    }
+
+    // Flow tiles forward and pack controls backward. The space between them is flexible.
+    fn flow(&mut self, left: usize, right: usize, gap: CutoutColumns) -> usize {
+        if let Some(index) = self.padding.take() {
+            self.parts.remove(index);
+        }
+        let (tiles, controls) = self.parts.split_at_mut(self.suffix);
+        let mut cursor = left;
+        for part in tiles {
+            if cursor < gap.end && cursor + part.line.cols > gap.start {
+                cursor = gap.end;
+            }
+            part.start = cursor;
+            cursor += part.line.cols;
+        }
+        let mut end = right;
+        for part in controls.iter_mut().rev() {
+            if end > gap.start && end.saturating_sub(part.line.cols) < gap.end {
+                end = gap.start;
+            }
+            let Some(start) = end.checked_sub(part.line.cols) else {
+                return cursor + part.line.cols - end;
+            };
+            part.start = start;
+            end = start;
+        }
+        cursor.saturating_sub(end)
     }
 }
 
@@ -429,20 +481,72 @@ impl TabBar {
         }
         // The last column stays free.
         let cols = columns.saturating_sub(1);
-        let rows = if group_row {
-            vec![self.group_row(cols), self.tab_row(1, cols)]
-        } else {
-            vec![self.tab_row(0, cols)]
+        let layout = |width| {
+            if group_row {
+                self.group_row(width)
+            } else {
+                self.tab_row(0, width)
+            }
         };
         let mut frame = Frame::default();
-        for row in rows {
-            if row.index > 0 {
-                frame.output.push_str("\r\n");
-            }
-            frame.output.push_str(&row.line.ansi);
-            frame.regions.extend(row.regions);
+        let top = match self.mode.top_cutout.and_then(|gap| gap.within(0, cols)) {
+            None => layout(cols),
+            Some(gap) => Self::fit_row(cols, gap, layout),
+        };
+        self.draw(&mut frame, top);
+        if group_row {
+            frame.output.push_str("\r\n");
+            self.draw(&mut frame, self.tab_row(1, cols));
         }
         frame
+    }
+
+    fn fit_row(cols: usize, gap: CutoutColumns, layout: impl Fn(usize) -> Row) -> Row {
+        let mut budget = cols - (gap.end - gap.start);
+        for _ in 0..4 {
+            let mut row = layout(budget);
+            let overflow = row.flow(0, cols, gap);
+            if overflow == 0 {
+                return row;
+            }
+            budget = budget.saturating_sub(overflow);
+        }
+        // A whole tile can waste most of one side. Fit everything on the larger side.
+        let (left, right) = if gap.start >= cols - gap.end {
+            (0, gap.start)
+        } else {
+            (gap.end, cols)
+        };
+        let mut row = layout(right - left);
+        let overflow = row.flow(left, right, gap);
+        debug_assert_eq!(overflow, 0);
+        row
+    }
+
+    fn draw(&self, frame: &mut Frame, row: Row) {
+        let mut cursor = 0;
+        for part in row.parts {
+            if part.start > cursor {
+                frame
+                    .output
+                    .push_str(&self.padding(part.start - cursor).ansi);
+            }
+            frame.output.push_str(&part.line.ansi);
+            cursor = part.start + part.line.cols;
+            if let Some(target) = part.target.filter(|_| cursor > part.start) {
+                frame.regions.push(Region {
+                    row: row.index,
+                    columns: part.start..cursor,
+                    target,
+                });
+            }
+        }
+        frame.output.push_str(&self.fill().ansi);
+    }
+
+    fn padding(&self, count: usize) -> Line {
+        let background = self.background();
+        paint(&" ".repeat(count), Some(background), background, "")
     }
 
     fn group_row(&self, cols: usize) -> Row {
@@ -459,7 +563,7 @@ impl TabBar {
         let active_tile = |budget| tile(active, budget);
         let marker = sides.least_beside(active_tile(SHORTEST_NAME).room(), cols);
         self.prefix(&mut row, cols.saturating_sub(marker), &active_tile);
-        let room = cols.saturating_sub(row.line.room());
+        let room = cols.saturating_sub(row.room());
         let budget = room
             .saturating_sub(2 * self.edge_width() + 3)
             .clamp(MIN_NAME_BUDGET, GROUP_NAME_CAP);
@@ -483,7 +587,7 @@ impl TabBar {
         if !below_groups {
             self.prefix(&mut row, cols.saturating_sub(marker), &active_tile);
         }
-        let room = cols.saturating_sub(row.line.room());
+        let room = cols.saturating_sub(row.room());
         let budget = room
             .saturating_sub(4 * self.edge_width() + 5)
             .clamp(MIN_NAME_BUDGET, self.name_cap);
@@ -506,7 +610,7 @@ impl TabBar {
     ) -> Row {
         let count = tiles.len();
         let sides = self.sides(count, active, &|index| tiles[index].room());
-        let room = cols.saturating_sub(row.line.room());
+        let room = cols.saturating_sub(row.room());
         // What is left once every hidden tile has a marker. Without it, a marker is missing.
         let spare = room.checked_sub(tiles[active].room() + sides.both());
         let status = spare.filter(|_| row.index == 0).and_then(|spare| {
@@ -531,7 +635,8 @@ impl TabBar {
         if visible.right_marker {
             row.target(self.marker(count - tabs.end, false), target(tabs.end));
         }
-        row.line.add(self.fill());
+        row.add(self.fill());
+        row.suffix = row.parts.len();
 
         let highlighted = if self.mode.capabilities.arrow_fonts {
             count % 2 == 1
@@ -549,22 +654,15 @@ impl TabBar {
             background,
             false,
         );
-        let free = cols.saturating_sub(row.line.room() + status_width);
+        let free = cols.saturating_sub(row.room() + status_width);
         if spare.is_some() && free >= button.room() {
             row.target(button, plus);
         }
         if let Some(status) = status {
-            let padding = cols.saturating_sub(row.line.room() + status_width);
-            let background = self.background();
-            row.line.add(paint(
-                &" ".repeat(padding),
-                Some(background),
-                background,
-                "",
-            ));
-            row.line.add(status);
+            row.padding = Some(row.parts.len());
+            row.add(self.padding(cols.saturating_sub(row.room() + status_width)));
+            row.add(status);
         }
-        row.line.add(self.fill());
         row
     }
 
@@ -662,11 +760,11 @@ impl TabBar {
         if host.room() + shortest > cols {
             let name = ellipsize(hostname, cols.saturating_sub(shortest + 2));
             if !matches!(name.as_str(), "" | "…") {
-                row.line.add(label(&name));
+                row.add(label(&name));
             }
             return;
         }
-        row.line.add(host);
+        row.add(host);
         let Some(name) = self
             .mode
             .session_name
@@ -676,11 +774,11 @@ impl TabBar {
             return;
         };
         let name = strip_control_characters(name.as_str());
-        let room = cols.saturating_sub(row.line.room() + active_tile(MIN_NAME_BUDGET).room());
+        let room = cols.saturating_sub(row.room() + active_tile(MIN_NAME_BUDGET).room());
         if self.mode.host_fullscreen != Some(true) || self.mode.session_ancestry.is_empty() {
             let name = paint(&format!("({name}) "), colors.base, "1");
             if name.room() <= room {
-                row.line.add(name);
+                row.add(name);
             }
             return;
         }
@@ -696,8 +794,8 @@ impl TabBar {
         let end = paint(") ", colors.base, "1");
         if ancestors.room() + name.room() + end.room() <= room {
             row.target(ancestors, Target::HostSession);
-            row.line.add(name);
-            row.line.add(end);
+            row.add(name);
+            row.add(end);
         }
     }
 

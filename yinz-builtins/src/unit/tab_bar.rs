@@ -255,6 +255,13 @@ const NEW_TAB: PluginCommand = PluginCommand::NewTab {
     cwd: None,
 };
 
+// Fingerprints of the raw ANSI frames before cutout support.
+fn fingerprint(frame: &str) -> u64 {
+    frame.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 fn cutout(start: usize, end: usize) -> ModeInfo {
     let mut mode = mode(true);
     mode.session_name = Some(SessionName::from("s"));
@@ -269,9 +276,16 @@ fn tab_bar_flows_its_parts_around_a_top_row_cutout() {
     plain.top_cutout = None;
     bar.mode(&plain);
     let names = ["alpha", "bravo", "charlie", "delta", "echo"];
-    bar.tabs(&names.iter().enumerate().map(|(i, name)| tab(i, name, i == 0)).collect::<Vec<_>>());
+    bar.tabs(
+        &names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| tab(i, name, i == 0))
+            .collect::<Vec<_>>(),
+    );
     bar.hint(4, "HINT");
     let original = bar.raw(1, 100);
+    assert_eq!(fingerprint(&original), 17995623865387972878);
     assert_eq!(bar.render(1, 100)[0].find("HINT"), Some(95));
     bar.mode(&cutout(30, 50));
     let row = &bar.render(1, 100)[0];
@@ -318,6 +332,7 @@ fn top_row_cutout_applies_to_groups_only() {
         grouped(tab(1, "second", false), 1, "Other"),
     ]);
     let original = bar.raw(2, 100);
+    assert_eq!(fingerprint(&original), 6152978277530256148);
     bar.mode(&cutout(12, 30));
     let rows = bar.render(2, 100);
     assert!(rows[0][12..30].trim().is_empty());
@@ -1345,4 +1360,41 @@ fn tab_bar_strips_control_characters_and_survives_refused_commands() {
     let command = serde_json::json!({"NewTab": {"name": null, "cwd": null}});
     bar.0.expect_raw(command, Err("refused".into()));
     bar.event(Event::Mouse(Mouse::LeftClick(button.0 as isize, button.1)));
+}
+
+#[test]
+fn cutout_moves_breadcrumb_markers_and_controls_with_their_targets() {
+    let mut bar = Bar::new();
+    let mut tabs: Vec<_> = (0..6)
+        .map(|id| grouped(tab(id, "main", id == 5), id as u32, &format!("Project{id}")))
+        .collect();
+    tabs.push(grouped(tab(6, "other", false), 5, "Project5"));
+    bar.tabs(&tabs);
+    let mut info = nested(mode(false));
+    info.top_cutout = cutout(8, 22).top_cutout;
+    bar.mode(&info);
+    bar.event(Event::ActivePaneScroll(Some((2, 20))));
+    let rows = bar.render(2, 180);
+    assert!(rows[0].contains("[ SCROLL 2/20 ]"));
+    assert_eq!(bar.start(Target::HostSession), (0, 22));
+    bar.click((0, 22), PluginCommand::FocusHostSession);
+    bar.click(bar.start(Target::Tab(1)), switch(7));
+    let (_, plus) = bar.at(Target::NewGroup);
+    assert!(bar.hover((0, plus.end - 1)));
+    assert!(bar.hover((0, plus.end)));
+    bar.click_does_nothing((0, plus.end));
+    bar.event(Event::ActivePaneScroll(None));
+    info.top_cutout = cutout(6, 16).top_cutout;
+    bar.mode(&info);
+    let row = &bar.render(2, 40)[0];
+    assert!(row.contains("+5"), "{row}");
+    let (_, marker) = bar.at(Target::Group(4));
+    assert_eq!(marker.start, 16);
+    assert!(bar.hover((0, marker.start)));
+    assert!(bar.hover((0, 15)));
+    bar.click_does_nothing((0, 15));
+    bar.click((0, marker.end - 1), run(Action::SwitchTabGroup { id: 4 }));
+    tabs[5].active_swap_layout_name = Some("vertical".into());
+    bar.tabs(&tabs);
+    assert!(bar.render(2, 180)[0].contains("VERTICAL"));
 }
