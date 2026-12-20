@@ -132,9 +132,11 @@ pub(crate) fn denied(
         GetSessionEnvironmentVariables | GetPluginAliasConfiguration => {
             value(serde_json::json!({}))
         },
-        GetPluginIdsForUrl | GetPluginIdsForUrlWithConfiguration | GetDisconnectTargets => {
-            Err(anyhow!("Permission denied: ReadApplicationState"))
-        },
+        GetPluginIdsForUrl
+        | GetPluginIdsForUrlWithConfiguration
+        | GetSessionRun
+        | GetSavedGeneration
+        | GetDisconnectTargets => Err(anyhow!("Permission denied: ReadApplicationState")),
         GetPluginInfo => Err(anyhow!(
             "decode plugin info: EOF while parsing a value at line 1 column 0"
         )),
@@ -148,7 +150,12 @@ pub(crate) fn denied(
         GetSessionInventory | SwitchSessionDestination => Err(anyhow!(
             "decode session destination response: EOF while parsing a value at line 1 column 0"
         )),
-        KillSessionsAndReply | DeleteDeadSessionAndReply | DeleteAllDeadSessionsAndReply => {
+        DisconnectConfirmedClients
+        | KillConfirmedSessions
+        | DeleteConfirmedSession
+        | KillSessionsAndReply
+        | DeleteDeadSessionAndReply
+        | DeleteAllDeadSessionsAndReply => {
             Err(anyhow!("Permission denied: ChangeApplicationState"))
         },
         WarpPaneToSession | WarpPaneFromSession | WarpTabToSession | WarpTabFromSession

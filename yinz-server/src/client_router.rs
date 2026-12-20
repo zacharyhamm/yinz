@@ -1222,6 +1222,10 @@ pub(crate) fn route_thread_main(
                                 .send(ServerInstruction::KillSession)
                                 .with_context(err_context)?;
                         },
+                        ClientToServerMsg::QuerySessionRun => {
+                            let run = session_state.read().to_anyhow().context("read session run")?.run;
+                            os_input.send_to_client(client_id, ServerToClientMsg::SessionRun(run.to_string())).context("reply with session run")?;
+                        },
                         ClientToServerMsg::ConnStatus => {
                             // A liveness probe. Deliberately answered by the main
                             // loop and not here: the probe carries a receive

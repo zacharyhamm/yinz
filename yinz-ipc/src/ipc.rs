@@ -252,6 +252,7 @@ pub enum ClientToServerMsg {
         #[serde(default)]
         report_progress: bool,
     },
+    QuerySessionRun,
     ConnStatus,
     SubscribeToPaneRenders {
         pane_ids: Vec<PaneId>,
@@ -346,6 +347,7 @@ pub enum ServerToClientMsg {
     KillSessionComplete {
         error: Option<String>,
     },
+    SessionRun(String),
     KillSessionProgress,
     AgentReportAccepted {
         report_id: String,
@@ -1326,12 +1328,53 @@ pub fn recv_protobuf_server_to_client(
 pub async fn async_send_kill_and_await(path: &std::path::Path) -> io::Result<()> {
     use interprocess::local_socket::traits::tokio::Stream as _;
     use interprocess::local_socket::{prelude::*, GenericFilePath};
+    let stream =
+        interprocess::local_socket::tokio::Stream::connect(path.to_fs_name::<GenericFilePath>()?)
+            .await?;
+    kill_connected(stream).await
+}
+
+/// A run query and any subsequent kill must use the very same peer connection.
+pub async fn session_run(path: &std::path::Path, kill_if: Option<&str>) -> io::Result<String> {
+    use interprocess::local_socket::traits::tokio::Stream as _;
+    use interprocess::local_socket::{prelude::*, GenericFilePath};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream =
+        interprocess::local_socket::tokio::Stream::connect(path.to_fs_name::<GenericFilePath>()?)
+            .await?;
+    let query: ProtoClientToServerMsg = ClientToServerMsg::QuerySessionRun
+        .try_into()
+        .map_err(io::Error::other)?;
+    let body = query.encode_to_vec();
+    stream.write_all(&(body.len() as u32).to_le_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await?;
+    let len = stream.read_u32_le().await? as usize;
+    if len > MAX_IPC_FRAME_LEN {
+        return Err(io::Error::other("oversized session run response"));
+    }
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).await?;
+    let response = ProtoServerToClientMsg::decode(body.as_slice())?;
+    let ServerToClientMsg::SessionRun(run) =
+        ServerToClientMsg::try_from(response).map_err(io::Error::other)?
+    else {
+        return Err(io::Error::other("peer did not identify its run"));
+    };
+    if run.is_empty() {
+        return Err(io::Error::other("empty session run"));
+    }
+    if let Some(expected) = kill_if {
+        if expected != run {
+            return Err(io::Error::other("Session changed — confirm again"));
+        }
+        kill_connected(stream).await?;
+    }
+    Ok(run)
+}
 
-    let fs_name = path.to_fs_name::<GenericFilePath>()?;
-    let mut stream: interprocess::local_socket::tokio::Stream =
-        interprocess::local_socket::tokio::Stream::connect(fs_name).await?;
-
+async fn kill_connected(mut stream: interprocess::local_socket::tokio::Stream) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let proto_msg: ProtoClientToServerMsg =
         crate::ipc::ClientToServerMsg::KillSession
             .try_into()

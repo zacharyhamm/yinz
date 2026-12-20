@@ -1102,6 +1102,7 @@ fn flush_pending_mouse_updates(
 
 #[derive(Clone, Debug)]
 pub(crate) struct SessionState {
+    run: uuid::Uuid,
     clients: HashSet<ClientId>,
     provisional: HashMap<ClientId, yinz_bus::native_update::Transport>,
     provisional_wake: Option<channels::Sender<()>>,
@@ -1144,6 +1145,7 @@ pub(crate) struct SessionState {
 impl SessionState {
     pub fn new() -> Self {
         SessionState {
+            run: uuid::Uuid::new_v4(),
             clients: HashSet::new(),
             provisional: HashMap::new(),
             provisional_wake: None,
@@ -1808,6 +1810,7 @@ fn run_server(
             | ServerInstruction::AttachClient(_, _, _, client)
             | ServerInstruction::AttachWatcherClient(client, _)
             | ServerInstruction::SwitchSession(_, client, _)
+            | ServerInstruction::DisconnectConfirmedClients(client, ..)
             | ServerInstruction::DisconnectAllClientsExcept(client)
             | ServerInstruction::OpeningLayoutFailed {
                 client_id: client, ..
@@ -2681,15 +2684,31 @@ fn run_server(
                             .disconnect_targets(client_id),
                     );
                 },
-                ServerInstruction::DisconnectAllClientsExcept(client_id) => {
-                    if session_identity.owns_attachment(client_id) {
-                        update::native_attachment::Attachments::abort_peers(&session_state)?;
-                    }
+                ServerInstruction::DisconnectAllClientsExcept(client_id)
+                | ServerInstruction::DisconnectConfirmedClients(client_id, ..) => {
                     let client_ids = session_state
                         .read()
                         .to_anyhow()
                         .context("access server session state")?
                         .disconnect_targets(client_id);
+                    if let ServerInstruction::DisconnectConfirmedClients(_, expected, reply) =
+                        instruction
+                    {
+                        // The public wire carries numbers only. They are never reused within a run.
+                        let matches = client_ids
+                            .iter()
+                            .map(|id| id.get())
+                            .eq(expected.iter().map(|id| id.get()));
+                        if reply.send(client_ids.clone()).is_err()
+                            || !matches
+                            || client_ids.is_empty()
+                        {
+                            continue;
+                        }
+                    }
+                    if session_identity.owns_attachment(client_id) {
+                        update::native_attachment::Attachments::abort_peers(&session_state)?;
+                    }
                     for client_id in client_ids {
                         let _ = os_input.send_to_client(
                             client_id,

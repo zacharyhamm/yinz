@@ -1006,8 +1006,48 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             PluginCommand::MessageToPlugin(message) => message_to_plugin(env, message)?,
             PluginCommand::DisconnectOtherClients => disconnect_other_clients(env),
             PluginCommand::KillSessions(session_list) => kill_sessions(env, session_list),
+            PluginCommand::GetSessionRun(name) => {
+                return finish(sessions::session_run(env, name)).map_err(guest_error)
+            },
+            PluginCommand::GetSavedGeneration(name) => {
+                return finish(
+                    yinz_session::sessions::saved_generation(&env.paths, &name)
+                        .map(TypedReply::String)
+                        .context("Cannot identify saved session"),
+                )
+                .map_err(guest_error)
+            },
+            PluginCommand::KillConfirmedSessions(targets) => {
+                return finish(kill_sessions_and_reply(
+                    env,
+                    targets
+                        .into_iter()
+                        .map(|(name, run)| (name, Some(run)))
+                        .collect(),
+                ))
+                .map_err(guest_error)
+            },
+            PluginCommand::DeleteConfirmedSession(name, generation) => {
+                return finish(
+                    yinz_session::sessions::delete_confirmed_session(
+                        &env.paths,
+                        &name,
+                        &generation,
+                    )
+                    .map(|()| TypedReply::Boolean(true))
+                    .context("Cannot delete saved session"),
+                )
+                .map_err(guest_error)
+            },
+            PluginCommand::DisconnectConfirmedClients(ids) => {
+                return finish(get_disconnect_targets(env, Some(ids))).map_err(guest_error)
+            },
             PluginCommand::KillSessionsAndReply(session_list) => {
-                return finish(kill_sessions_and_reply(env, session_list)).map_err(guest_error)
+                return finish(kill_sessions_and_reply(
+                    env,
+                    session_list.into_iter().map(|name| (name, None)).collect(),
+                ))
+                .map_err(guest_error)
             },
             PluginCommand::DeleteDeadSessionAndReply(session_name) => {
                 return finish(delete_dead_session_and_reply(env, session_name))
@@ -1129,7 +1169,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::WatchFilesystem => env.watch_filesystem(),
             PluginCommand::GetDisconnectTargets => {
-                return finish(get_disconnect_targets(env)).map_err(guest_error)
+                return finish(get_disconnect_targets(env, None)).map_err(guest_error)
             },
             PluginCommand::GetSessionList => {
                 return finish(get_session_list(env)).map_err(guest_error)

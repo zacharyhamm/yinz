@@ -190,6 +190,7 @@ impl From<ServerToClientMsg> for ClientInstruction {
             | ServerToClientMsg::AgentReportAccepted { .. }
             | ServerToClientMsg::AgentReportRetry { .. }
             | ServerToClientMsg::KillSessionComplete { .. }
+            | ServerToClientMsg::SessionRun(_)
             | ServerToClientMsg::KillSessionProgress => ClientInstruction::UnblockInputThread,
             ServerToClientMsg::EventUpdate { .. } => ClientInstruction::UnblockInputThread,
         }

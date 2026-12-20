@@ -507,6 +507,13 @@ impl Test {
         self.host(C::GetPluginIds, T::PluginIds(ids));
     }
 
+    fn identities(&mut self, query: fn(SessionName) -> C, names: &[&str], id: &str) {
+        self.lookup();
+        for name in names {
+            self.host(query(SessionName::new(*name)), T::String(id.into()));
+        }
+    }
+
     fn targets(&mut self, clients: &[u32]) {
         let clients = clients.iter().copied().map(ClientId::new).collect();
         self.host(C::GetDisconnectTargets, T::Clients(clients));
@@ -1550,27 +1557,30 @@ fn killing_a_replacement_requires_fresh_confirmation() {
         let expected = kill_form("Kill sessions", "other");
         let form = if all {
             let roots = t.roots(false);
-            t.lookup();
+            t.identities(C::GetSessionRun, &["other"], "first");
             t.run(&roots, "kill-others", &[], expected)
         } else {
             let view = t.open("kill", "Kill session");
             t.lookup();
             let found = t.find(&view, "other", vec![named("other")]);
-            t.lookup();
+            t.identities(C::GetSessionRun, &["other"], "first");
             t.run(&found, r#"["other"]"#, &[], expected)
         };
-        t.sessions.live_sessions[1].tabs[0].incarnation = Some("replacement".into());
-        t.lookup();
+        // The replacement has not yet published new tab metadata.
+        t.identities(C::GetSessionRun, &["other"], "second");
         let changed = kill_form("Targets changed — confirm again", "other");
         let revised = t.run(&form, "", &[], changed);
-        t.lookup();
+        t.identities(C::GetSessionRun, &["other"], "second");
         t.host(
-            C::KillSessionsAndReply(vec![SessionName::new("other")]),
+            C::KillConfirmedSessions(vec![(SessionName::new("other"), "second".into())]),
             T::Boolean(true),
         );
         t.run(&revised, "", &[], Reply::Close);
-        t.sessions.live_sessions[1].tabs[0].incarnation = None;
         t.lookup();
+        t.refuse(
+            C::GetSessionRun("other".into()),
+            "Cannot verify session identity for kill",
+        );
         t.fails(&revised, "", &[], "Cannot verify session identity for kill");
     }
 }
@@ -1579,7 +1589,7 @@ fn killing_a_replacement_requires_fresh_confirmation() {
 fn killing_sessions_asks_again_when_the_targets_change() {
     let mut t = Test::start();
     let roots = t.roots(false);
-    t.lookup();
+    t.identities(C::GetSessionRun, &["other"], "run");
     let form = t.run(
         &roots,
         "kill-others",
@@ -1594,14 +1604,18 @@ fn killing_sessions_asks_again_when_the_targets_change() {
         ],
         &[],
     );
-    t.lookup();
+    t.identities(C::GetSessionRun, &["new", "added"], "run");
     let changed = "Targets changed — confirm again";
     let revised = t.run(&form, "", &[], kill_form(changed, "added, new"));
-    let kill = C::KillSessionsAndReply(["added", "new"].map(SessionName::new).into());
-    t.lookup();
+    let kill = C::KillConfirmedSessions(
+        ["added", "new"]
+            .map(|name| (SessionName::new(name), "run".into()))
+            .into(),
+    );
+    t.identities(C::GetSessionRun, &["new", "added"], "run");
     t.host(kill.clone(), T::Boolean(true));
     t.run(&revised, "", &[], Reply::Close);
-    t.lookup();
+    t.identities(C::GetSessionRun, &["new", "added"], "run");
     t.host(kill, T::Boolean(false));
     t.fails(&revised, "", &[], "Host did not complete the operation");
     t.sessions = snapshot(vec![session("current", true)], &[]);
@@ -1614,11 +1628,11 @@ fn killing_sessions_asks_again_when_the_targets_change() {
     let view = t.open("kill", "Kill session");
     t.lookup();
     let found = t.find(&view, "", vec![named("current")]);
-    t.lookup();
+    t.identities(C::GetSessionRun, &["current"], "run");
     let expected = kill_form("Kill sessions", "current");
     let form = t.run(&found, "[\"current\"]", &[], expected);
-    t.lookup();
-    let kill = C::KillSessionsAndReply(vec![SessionName::new("current")]);
+    t.identities(C::GetSessionRun, &["current"], "run");
+    let kill = C::KillConfirmedSessions(vec![(SessionName::new("current"), "run".into())]);
     t.host(kill, T::Boolean(true));
     t.run(&form, "", &[], Reply::Close);
 }
@@ -1629,17 +1643,28 @@ fn deleting_saved_sessions_leaves_running_and_new_ones_alone() {
     let running = vec![session("current", true), session("other", false)];
     t.sessions = snapshot(running.clone(), &["saved-b", "other", "saved-a"]);
     let roots = t.roots(false);
-    t.lookup();
+    t.identities(C::GetSavedGeneration, &["saved-a", "saved-b"], "generation");
     let title = "Delete saved sessions";
     let expected = delete_form(title, r"saved\-a, saved\-b");
     let form = t.run(&roots, "delete-all", &[], expected);
-    let delete = |name| C::DeleteDeadSessionAndReply(SessionName::new(name));
-    t.lookup();
+    t.identities(
+        C::GetSavedGeneration,
+        &["saved-a", "saved-b"],
+        "replacement",
+    );
+    t.run(
+        &form,
+        "",
+        &[],
+        delete_form("Targets changed — confirm again", r"saved\-a, saved\-b"),
+    );
+    let delete = |name| C::DeleteConfirmedSession(SessionName::new(name), "generation".into());
+    t.identities(C::GetSavedGeneration, &["saved-a", "saved-b"], "generation");
     t.host(delete("saved-a"), T::Boolean(true));
     t.host(delete("saved-b"), T::Boolean(true));
     t.run(&form, "", &[], Reply::Close);
     // The first failure stops the rest.
-    t.lookup();
+    t.identities(C::GetSavedGeneration, &["saved-a", "saved-b"], "generation");
     t.refuse(delete("saved-a"), "Permission denied");
     t.fails(&form, "", &[], "Permission denied");
 
@@ -1647,9 +1672,16 @@ fn deleting_saved_sessions_leaves_running_and_new_ones_alone() {
     t.lookup();
     let rows = ["saved-a", "saved-b"].map(named);
     let found = t.find(&view, "", rows.into());
-    t.lookup();
+    t.identities(C::GetSavedGeneration, &["saved-b"], "generation");
     let expected = delete_form(title, r"saved\-b");
     let form = t.run(&found, "[\"saved-b\"]", &[], expected);
+    t.identities(C::GetSavedGeneration, &["saved-b"], "replacement");
+    t.run(
+        &form,
+        "",
+        &[],
+        delete_form("Targets changed — confirm again", r"saved\-b"),
+    );
     t.sessions = snapshot(running, &["saved-a"]);
     t.lookup();
     t.fails(&form, "", &[], "No matching targets remain");
@@ -1665,17 +1697,20 @@ fn disconnecting_affects_only_the_clients_that_were_confirmed() {
     let roots = t.roots(false);
     t.targets(&[2]);
     let form = t.run(&roots, "disconnect", &[], confirmation(&title("2"), submit));
-    t.targets(&[3, 2]);
+    let check = |ids: &[u32]| {
+        C::DisconnectConfirmedClients(ids.iter().copied().map(ClientId::new).collect())
+    };
+    let both = || T::Clients(vec![ClientId::new(2), ClientId::new(3)]);
+    t.host(check(&[2]), both());
     let changed = format!("Clients changed — confirm again. {}", title("2, 3"));
     let revised = t.run(&form, "", &[], confirmation(&changed, submit));
-    for form in [&form, &revised] {
-        t.targets(&[]);
+    for (form, ids) in [(&form, vec![2]), (&revised, vec![2, 3])] {
+        t.host(check(&ids), T::Clients(vec![]));
         t.fails(form, "", &[], "No other clients are connected");
-        t.refuse(C::GetDisconnectTargets, "query failed");
+        t.refuse(check(&ids), "query failed");
         t.fails(form, "", &[], "query failed");
     }
-    t.targets(&[3, 2]);
-    t.unit(C::DisconnectOtherClients);
+    t.host(check(&[2, 3]), both());
     let expected = done("Client disconnection requested");
     t.run(&revised, "", &[], expected);
 

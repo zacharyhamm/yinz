@@ -1508,6 +1508,38 @@ async fn send_kill_reply(stream: &mut tokio::net::UnixStream, reply: ServerToCli
 
 #[cfg(unix)]
 #[tokio::test]
+async fn confirmed_kill_refuses_replacement_on_dispatch_connection() {
+    use prost::Message;
+    use tokio::io::AsyncReadExt;
+    let (_dir, name) = new_ipc();
+    let listener = tokio::net::UnixListener::bind(&name).unwrap();
+    let client =
+        tokio::spawn(async move { crate::ipc::session_run(&name, Some("original")).await });
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let len = stream.read_u32_le().await.unwrap();
+    let mut body = vec![0; len as usize];
+    stream.read_exact(&mut body).await.unwrap();
+    let query = crate::ipc::ProtoClientToServerMsg::decode(body.as_slice()).unwrap();
+    assert_eq!(
+        ClientToServerMsg::try_from(query).unwrap(),
+        ClientToServerMsg::QuerySessionRun
+    );
+    send_kill_reply(
+        &mut stream,
+        ServerToClientMsg::SessionRun("replacement".into()),
+    )
+    .await;
+    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    assert!(client
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("changed"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn kill_progress_extends_the_deadline_but_does_not_complete_shutdown() {
     use std::time::Duration;
     let (_dir, name) = new_ipc();

@@ -238,17 +238,18 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         | HideFloatingPanes
         | DeleteDeadSessionAndReply
         | DeleteAllDeadSessionsAndReply
+        | KillConfirmedSessions
+        | DeleteConfirmedSession
         | KillSessionsAndReply
         | DataUnwatch
         | FsWrite
         | FsRemove
         | FsCreateDir
         | FsRename => ReplyModel::Boolean,
-        GetYinzVersion | GetUserPluginDir | GetLayoutDir | GetLocalTime | GetPaneCwd
-        | DumpLayout | WarpPaneToSession | WarpPaneFromSession | WarpTabToSession
-        | WarpTabFromSession | AdoptOrphanedPane | ReadPluginLog | GenerateRandomName => {
-            ReplyModel::String
-        },
+        GetSessionRun | GetSavedGeneration | GetYinzVersion | GetUserPluginDir | GetLayoutDir
+        | GetLocalTime | GetPaneCwd | DumpLayout | WarpPaneToSession | WarpPaneFromSession
+        | WarpTabToSession | WarpTabFromSession | AdoptOrphanedPane | ReadPluginLog
+        | GenerateRandomName => ReplyModel::String,
         GetClientTimezone => ReplyModel::NullableString,
         GetPaneRunningCommand => ReplyModel::Strings,
         GetSessionEnvironmentVariables | GetPluginAliasConfiguration => ReplyModel::StringMap,
@@ -256,7 +257,7 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         GetLocalUtcOffset => ReplyModel::NullableSigned,
         DataCount => ReplyModel::Unsigned,
         CurrentSessionLastSavedTime => ReplyModel::NullableUnsigned,
-        GetDisconnectTargets => ReplyModel::Clients,
+        DisconnectConfirmedClients | GetDisconnectTargets => ReplyModel::Clients,
         GetPluginIdsForUrl | GetPluginIdsForUrlWithConfiguration => ReplyModel::Plugins,
         NewTab
         | NewTabUnfocused

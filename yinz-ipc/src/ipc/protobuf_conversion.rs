@@ -258,6 +258,7 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
             ClientToServerMsg::KillSession => {
                 client_to_server_msg::Message::KillSession(KillSessionMsg {})
             },
+            ClientToServerMsg::QuerySessionRun => client_to_server_msg::Message::QuerySessionRun(true),
             ClientToServerMsg::ConnStatus => {
                 client_to_server_msg::Message::ConnStatus(ConnStatusMsg {})
             },
@@ -552,6 +553,9 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
             Some(client_to_server_msg::Message::KillSession(_)) => {
                 Ok(ClientToServerMsg::KillSession)
             },
+            Some(client_to_server_msg::Message::QuerySessionRun(_)) => {
+                Ok(ClientToServerMsg::QuerySessionRun)
+            },
             Some(client_to_server_msg::Message::ConnStatus(_)) => Ok(ClientToServerMsg::ConnStatus),
             Some(client_to_server_msg::Message::SubscribeToPaneRenders(msg)) => {
                 let pane_ids: Result<Vec<PaneId>> =
@@ -757,6 +761,7 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
             ServerToClientMsg::KillSessionComplete { error } => {
                 server_to_client_msg::Message::KillSessionComplete(KillSessionCompleteMsg { error })
             },
+            ServerToClientMsg::SessionRun(run) => server_to_client_msg::Message::SessionRun(run),
             ServerToClientMsg::KillSessionProgress => {
                 server_to_client_msg::Message::KillSessionProgress(KillSessionProgressMsg {})
             },
@@ -984,6 +989,9 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
             },
             Some(server_to_client_msg::Message::KillSessionComplete(msg)) => {
                 Ok(ServerToClientMsg::KillSessionComplete { error: msg.error })
+            },
+            Some(server_to_client_msg::Message::SessionRun(run)) => {
+                Ok(ServerToClientMsg::SessionRun(run))
             },
             Some(server_to_client_msg::Message::KillSessionProgress(_)) => {
                 Ok(ServerToClientMsg::KillSessionProgress)

@@ -227,18 +227,38 @@ pub(super) fn kill_sessions(env: &PluginEnv, session_names: Vec<SessionName>) {
 // concurrently so killing many sessions does not multiply the wait.
 const KILL_WEDGE_TIMEOUT: Duration = Duration::from_millis(500);
 
+pub(super) fn session_run(env: &PluginEnv, name: SessionName) -> Result<TypedReply> {
+    yinz_session::sessions::validate_session_name(name.as_str()).map_err(anyhow::Error::msg)?;
+    let path = env.paths.socket_dir().join(name);
+    let run = get_tokio_runtime()
+        .block_on(async {
+            tokio::time::timeout(KILL_WEDGE_TIMEOUT, yinz_ipc::ipc::session_run(&path, None)).await
+        })
+        .context("Timed out identifying session")?
+        .context("Cannot verify session identity for kill")?;
+    Ok(TypedReply::String(run))
+}
+
 pub(super) fn kill_sessions_and_reply(
     env: &mut PluginEnv,
-    session_names: Vec<SessionName>,
+    session_names: Vec<(SessionName, Option<String>)>,
 ) -> Result<TypedReply> {
     use tokio::task::JoinSet;
+    for (name, _) in &session_names {
+        yinz_session::sessions::validate_session_name(name.as_str()).map_err(anyhow::Error::msg)?;
+    }
     let runtime = get_tokio_runtime();
     let result: Result<(), String> = runtime.block_on(async {
         let mut set: JoinSet<(SessionName, std::io::Result<()>)> = JoinSet::new();
-        for name in session_names {
+        for (name, run) in session_names {
             let path = env.paths.socket_dir().join(&name);
             set.spawn(async move {
-                let res = yinz_ipc::ipc::async_send_kill_and_await(&path).await;
+                let res = match run {
+                    Some(run) => yinz_ipc::ipc::session_run(&path, Some(&run))
+                        .await
+                        .map(drop),
+                    None => yinz_ipc::ipc::async_send_kill_and_await(&path).await,
+                };
                 (name, res)
             });
         }
@@ -647,14 +667,17 @@ pub(super) fn set_quit_notice(env: &PluginEnv, notice: Option<String>, guard: bo
     ));
 }
 
-pub(super) fn get_disconnect_targets(env: &mut PluginEnv) -> Result<TypedReply> {
+pub(super) fn get_disconnect_targets(
+    env: &mut PluginEnv,
+    expected: Option<Vec<yinz_types::data::ClientId>>,
+) -> Result<TypedReply> {
     let (sender, receiver) = crossbeam::channel::bounded(1);
     let result = env
         .senders
-        .send_to_server(ServerInstruction::GetDisconnectTargets(
-            env.client_id,
-            sender,
-        ))
+        .send_to_server(match expected {
+            Some(ids) => ServerInstruction::DisconnectConfirmedClients(env.client_id, ids, sender),
+            None => ServerInstruction::GetDisconnectTargets(env.client_id, sender),
+        })
         .context("send disconnect-target query")
         .and_then(|()| {
             receiver

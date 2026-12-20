@@ -399,6 +399,7 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::RenameSession
         | CommandType::Notify
         | CommandType::RenameTab
+        | CommandType::DisconnectConfirmedClients
         | CommandType::DisconnectOtherClients
         | CommandType::ShowPaneWithId
         | CommandType::HidePaneWithId
@@ -440,6 +441,8 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::EmbedMultiplePanes
         | CommandType::ReplacePaneWithExistingPane
         | CommandType::KillSessions
+        | CommandType::KillConfirmedSessions
+        | CommandType::DeleteConfirmedSession
         | CommandType::KillSessionsAndReply
         | CommandType::DeleteDeadSessionAndReply
         | CommandType::DeleteAllDeadSessionsAndReply
@@ -480,6 +483,8 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::GetPluginInfo
         | CommandType::GetPaneInfo
         | CommandType::GetTabInfo
+        | CommandType::GetSessionRun
+        | CommandType::GetSavedGeneration
         | CommandType::GetDisconnectTargets
         | CommandType::GetSessionInventory
         | CommandType::GetSessionList

@@ -2510,10 +2510,10 @@ fn session_palette_confirms_killing_others_and_deleting_their_saved_state() {
             && s.contains("Esc Back")
     });
     source.send_stdin(b"\x1b[B\r");
-    destination.wait_for_exit();
     source.wait_until("kill completed", |s| {
         !s.contains("Esc Close") && !s.contains("Esc Back") && !s.contains("Working…")
     });
+    destination.wait_for_exit();
     source.send_stdin(b"still running");
     source.wait_until("bulk kill excludes the current session", |s| {
         s.contains("$ still running")
@@ -2583,6 +2583,12 @@ fn session_palette_disconnect_targets_preserve_watchers() {
                     .is_some_and(|(targets, _)| targets.trim().parse::<u32>().is_ok())
             })
     });
+    let arrival = host.attach_client(TERMINAL_SIZE);
+    arrival.wait_until("new client connected", |s| s.contains("$"));
+    host.send_stdin(b"\x1b[B\r");
+    host.wait_until("changed membership requires renewed consent", |s| {
+        s.contains("Clients changed") && s.contains("Cancel")
+    });
     host.send_stdin(b"\x1b[B\r");
     host.wait_until("disconnect completed", |s| {
         !s.contains("Esc Back") && !s.contains("Esc Close")
@@ -2590,6 +2596,10 @@ fn session_palette_disconnect_targets_preserve_watchers() {
     client.wait_until_raw_output("ordinary client kicked", |bytes| {
         String::from_utf8_lossy(bytes).contains("Disconnected by host")
     });
+    arrival.wait_until_raw_output("new client kicked after confirmation", |bytes| {
+        String::from_utf8_lossy(bytes).contains("Disconnected by host")
+    });
+    arrival.quit();
     client.quit();
     host.send_stdin(b"watcher-survived\r");
     watcher.wait_until("watcher remains connected", |s| {

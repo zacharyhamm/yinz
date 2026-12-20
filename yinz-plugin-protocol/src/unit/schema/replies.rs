@@ -282,7 +282,7 @@ fn every_command_validates_both_granted_writers() {
             message(&envelope(Ok(value)), true, true, &name);
         }
     }
-    assert_eq!(visited.len(), 282);
+    assert_eq!(visited.len(), 287);
     assert_eq!(validators.len(), 57);
     let selected = CommandType::iter()
         .map(|cmd| format!("#/definitions/Reply{}", inventory::model_name(&cmd)))

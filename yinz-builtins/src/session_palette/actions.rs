@@ -8,7 +8,7 @@ use super::{
 use project_data::{projects, store};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,8 +19,8 @@ use yinz_plugin_sdk::{
     },
     types::{
         data::{
-            ConnectToSession, FetchRequest, LayoutInfo, NotificationInfo, PaneId, PaneInfo, Pred,
-            SessionInfo, SessionListSnapshot,
+            ClientId, ConnectToSession, FetchRequest, LayoutInfo, NotificationInfo, PaneId,
+            PaneInfo, Pred, SessionInfo, SessionListSnapshot,
         },
         internal_ids::SessionName,
     },
@@ -37,8 +37,7 @@ const DEFAULT_LAYOUT: &str = "Default";
 
 pub(super) type Model = Rc<RefCell<Pickers>>;
 type Collect = Rc<dyn Fn(&mut Host<'_>) -> Result<Vec<Entry>, Error>>;
-/// Only peers need tab incarnations. This plugin runs in the current server.
-type Targets = BTreeMap<SessionName, Option<HashSet<String>>>;
+type Targets = BTreeMap<SessionName, String>;
 type ReadTargets = Rc<dyn Fn(&mut Host<'_>) -> Result<Targets, Error>>;
 
 /// Switches, finds, creates and removes sessions, and lists this session's notifications.
@@ -132,7 +131,7 @@ fn root_actions(pickers: &Model) -> Vec<Choice> {
             delete(host, None)
         }),
         action("disconnect", "Disconnect other clients", |host, _| {
-            let targets = disconnect_targets(host)?;
+            let targets = disconnect_targets(host, PluginCommand::GetDisconnectTargets)?;
             disconnect(targets, false)
         }),
         action("details", "Session details…", |_, _| {
@@ -754,7 +753,7 @@ fn layout_label(layout: &LayoutInfo) -> String {
 struct Confirmation {
     consequences: &'static str,
     read: ReadTargets,
-    mutate: fn(&mut Host<'_>, Vec<SessionName>) -> Result<(), Error>,
+    mutate: fn(&mut Host<'_>, Targets) -> Result<(), Error>,
 }
 
 /// Kill the named session, or every session but this one.
@@ -770,27 +769,18 @@ fn kill(host: &mut Host<'_>, name: Option<SessionName>) -> Response {
                     Some(name) => session.name == *name,
                     None => !session.is_current_session,
                 });
-            let mut targets = Targets::new();
-            for session in included {
-                let tabs = if session.is_current_session {
-                    None
-                } else {
-                    let tabs: HashSet<_> = session
-                        .tabs
-                        .into_iter()
-                        .filter_map(|tab| tab.incarnation)
-                        .filter(|id| !id.is_empty())
-                        .collect();
-                    if tabs.is_empty() {
-                        return Err(message("Cannot verify session identity for kill"));
-                    }
-                    Some(tabs)
-                };
-                targets.insert(session.name, tabs);
-            }
-            Ok(targets)
+            identify(
+                host,
+                included.map(|session| session.name),
+                PluginCommand::GetSessionRun,
+            )
         }),
-        mutate: |host, targets| succeed(host, PluginCommand::KillSessionsAndReply(targets)),
+        mutate: |host, targets| {
+            succeed(
+                host,
+                PluginCommand::KillConfirmedSessions(targets.into_iter().collect()),
+            )
+        },
     };
     let targets = (confirmation.read)(host)?;
     confirm("Kill sessions", targets, Rc::new(confirmation))
@@ -803,16 +793,36 @@ fn delete(host: &mut Host<'_>, name: Option<SessionName>) -> Response {
         read: Rc::new(move |host| {
             let mut names = saved_names(&sessions(host)?);
             names.retain(|saved| name.as_ref().is_none_or(|name| saved == name));
-            Ok(names.into_iter().map(|name| (name, None)).collect())
+            identify(host, names, PluginCommand::GetSavedGeneration)
         }),
         mutate: |host, targets| {
-            targets
-                .into_iter()
-                .try_for_each(|name| succeed(host, PluginCommand::DeleteDeadSessionAndReply(name)))
+            targets.into_iter().try_for_each(|(name, generation)| {
+                succeed(
+                    host,
+                    PluginCommand::DeleteConfirmedSession(name, generation),
+                )
+            })
         },
     };
     let targets = (confirmation.read)(host)?;
     confirm("Delete saved sessions", targets, Rc::new(confirmation))
+}
+
+fn identify(
+    host: &mut Host<'_>,
+    names: impl IntoIterator<Item = SessionName>,
+    query: fn(SessionName) -> PluginCommand,
+) -> Result<Targets, Error> {
+    names
+        .into_iter()
+        .map(|name| {
+            let identity = host.call(query(name.clone()), |reply| match reply {
+                TypedReply::String(id) if !id.is_empty() => Some(id),
+                _ => None,
+            })?;
+            Ok((name, identity))
+        })
+        .collect()
 }
 
 fn confirm(title: &str, targets: Targets, confirmation: Rc<Confirmation>) -> Response {
@@ -830,36 +840,27 @@ fn confirm(title: &str, targets: Targets, confirmation: Rc<Confirmation>) -> Res
     );
     let mut form = form(&heading, vec![], title, move |host, _| {
         let now = (confirmation.read)(host)?;
-        let unchanged = now.len() == targets.len()
-            && targets
-                .iter()
-                .all(|(name, before)| match (before, now.get(name)) {
-                    (None, Some(None)) => true,
-                    (Some(old), Some(Some(new))) => !old.is_disjoint(new),
-                    _ => false,
-                });
-        if !unchanged {
+        if now != targets {
             let title = "Targets changed — confirm again";
             return confirm(title, now, confirmation.clone());
         }
-        (confirmation.mutate)(host, now.into_keys().collect())?;
+        (confirmation.mutate)(host, now)?;
         Ok(Outcome::Close)
     });
     form.confirmation = true;
     Ok(Outcome::View(Page::Form(form)))
 }
 
-fn disconnect_targets(host: &mut Host<'_>) -> Result<Vec<String>, Error> {
-    let clients = host.call(PluginCommand::GetDisconnectTargets, |reply| match reply {
+fn disconnect_targets(host: &mut Host<'_>, command: PluginCommand) -> Result<Vec<ClientId>, Error> {
+    let mut clients = host.call(command, |reply| match reply {
         TypedReply::Clients(clients) => Some(clients),
         _ => None,
     })?;
-    let mut clients: Vec<_> = clients.iter().map(ToString::to_string).collect();
     clients.sort();
     Ok(clients)
 }
 
-fn disconnect(targets: Vec<String>, changed: bool) -> Response {
+fn disconnect(targets: Vec<ClientId>, changed: bool) -> Response {
     if targets.is_empty() {
         return Err(message("No other clients are connected"));
     }
@@ -870,19 +871,24 @@ fn disconnect(targets: Vec<String>, changed: bool) -> Response {
         } else {
             ""
         },
-        targets.join(", ")
+        targets
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     let mut form = form(
         &title,
         vec![],
         "Disconnect other clients",
         move |host, _| {
-            let now = disconnect_targets(host)?;
+            let now = disconnect_targets(
+                host,
+                PluginCommand::DisconnectConfirmedClients(targets.clone()),
+            )?;
             if now != targets {
                 return disconnect(now, true);
             }
-            // Clients can still change before the host acts on this.
-            acknowledge(host, PluginCommand::DisconnectOtherClients)?;
             complete("Client disconnection requested")
         },
     );

@@ -7,9 +7,9 @@ use yinz_types::data::CommandType;
 const GROUPS: &[(&str,&str)] = &[
     ("Boolean","SetPaneMetadata:T RemovePaneMetadata:T SaveSession:U SaveLayout:O DeleteLayout:O
         RenameLayout:O EditLayout:O ShowFloatingPanes:O HideFloatingPanes:O
-        DeleteDeadSessionAndReply:N DeleteAllDeadSessionsAndReply:U KillSessionsAndReply:N
+        DeleteDeadSessionAndReply:N DeleteAllDeadSessionsAndReply:U KillSessionsAndReply:N KillConfirmedSessions:N DeleteConfirmedSession:T
         DataUnwatch:O FsWrite:O FsRemove:O FsCreateDir:O FsRename:O"),
-    ("String","GetYinzVersion:U GetUserPluginDir:U GetLayoutDir:U GetLocalTime:O GetPaneCwd:O DumpLayout:N
+    ("String","GetSessionRun:N GetSavedGeneration:N GetYinzVersion:U GetUserPluginDir:U GetLayoutDir:U GetLocalTime:O GetPaneCwd:O DumpLayout:N
         WarpPaneToSession:O WarpPaneFromSession:O WarpTabToSession:O WarpTabFromSession:O
         AdoptOrphanedPane:O ReadPluginLog:O GenerateRandomName:U"),
     ("NullableString","GetClientTimezone:O"),
@@ -19,7 +19,7 @@ const GROUPS: &[(&str,&str)] = &[
     ("NullableSigned","GetLocalUtcOffset:O"),
     ("Unsigned","DataCount:O"),
     ("NullableUnsigned","CurrentSessionLastSavedTime:U"),
-    ("Clients","GetDisconnectTargets:U"),
+    ("Clients","DisconnectConfirmedClients:N GetDisconnectTargets:U"),
     ("Plugins","GetPluginIdsForUrl:N GetPluginIdsForUrlWithConfiguration:O"),
     ("NullableTabId","NewTab:O NewTabUnfocused:O FocusOrCreateTab:N BreakPanesToNewTab:T
         BreakPanesToTabWithIndex:T BreakPanesToTabWithId:T"),
@@ -155,7 +155,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             );
         }
     }
-    ensure!(expected.len() == 282 && models.len() == 57);
+    ensure!(expected.len() == 287 && models.len() == 57);
     ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 161);
     ensure!(
         expected
@@ -164,7 +164,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             .count()
             == 29
     );
-    for (form, count) in [("U", 59), ("N", 99), ("T", 55), ("O", 69)] {
+    for (form, count) in [("U", 59), ("N", 103), ("T", 56), ("O", 69)] {
         ensure!(expected.values().filter(|(_, f)| *f == form).count() == count);
     }
     let defs = &document["definitions"];
@@ -183,7 +183,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             "wrong reply {name}"
         );
     }
-    ensure!(kinds.len() == 282 && lookup.len() == 282);
+    ensure!(kinds.len() == 287 && lookup.len() == 287);
     let union = defs["GrantedSuccess"]["anyOf"].as_array().unwrap();
     ensure!(
         union.len() == 57
@@ -239,7 +239,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
         }
     }
     ensure!(
-        seen.len() == 282
+        seen.len() == 287
             && seen == rows(guide, "CommandArgs")
             && seen == rows(guide, "CommandReplies")
     );

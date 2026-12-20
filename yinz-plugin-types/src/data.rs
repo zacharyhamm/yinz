@@ -3615,6 +3615,11 @@ pub enum PluginCommand {
     YinzUpdateStatus,
     GetSessionInventory(String),
     SwitchSessionDestination(crate::session_destination::SwitchRequest),
+    GetSessionRun(SessionName),
+    GetSavedGeneration(SessionName),
+    KillConfirmedSessions(Vec<(SessionName, String)>),
+    DeleteConfirmedSession(SessionName, String),
+    DisconnectConfirmedClients(Vec<ClientId>),
     GetDisconnectTargets,
     KillSessionsAndReply(Vec<SessionName>), // one or more session names; sends a response back
     DeleteDeadSessionAndReply(SessionName), // session name; sends a response back

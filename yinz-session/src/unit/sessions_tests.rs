@@ -295,6 +295,29 @@ fn force_delete_preserves_checkpoint_on_shutdown_failure() {
 }
 
 #[test]
+fn deletion_refuses_republished_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("checkpoint");
+    let socket = root.path().join("socket");
+    let publish = |layout: &str| {
+        yinz_runtime::session_checkpoint::write_checkpoint(
+            &folder,
+            "metadata",
+            &(layout.into(), Default::default()),
+        )
+        .unwrap()
+    };
+    publish("original");
+    let first = checkpoint_generation(&folder).unwrap();
+    publish("replacement");
+    assert!(delete_session_folder(&folder, &socket, false, Some(&first)).is_err());
+    let second = checkpoint_generation(&folder).unwrap();
+    assert_ne!(first, second);
+    delete_session_folder(&folder, &socket, false, Some(&second)).unwrap();
+    assert!(!folder.exists());
+}
+
+#[test]
 fn deletion_preserves_owned_sessions_even_without_a_socket() {
     use yinz_ipc::session_ownership::SessionOwnership;
     let root = tempfile::tempdir().unwrap();
@@ -303,18 +326,18 @@ fn deletion_preserves_owned_sessions_even_without_a_socket() {
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("layout"), "saved panes").unwrap();
     let owner = SessionOwnership::acquire(&socket).unwrap().unwrap();
-    assert!(delete_session_folder(&folder, &socket, false).is_err());
+    assert!(delete_session_folder(&folder, &socket, false, None).is_err());
     let listener = owner.bind().unwrap();
-    assert!(delete_session_folder(&folder, &socket, false).is_err());
+    assert!(delete_session_folder(&folder, &socket, false, None).is_err());
     owner.shutdown().unwrap();
-    assert!(delete_session_folder(&folder, &socket, false).is_err());
+    assert!(delete_session_folder(&folder, &socket, false, None).is_err());
     assert_eq!(
         fs::read_to_string(folder.join("layout")).unwrap(),
         "saved panes"
     );
     drop(listener);
     drop(owner);
-    delete_session_folder(&folder, &socket, false).unwrap();
+    delete_session_folder(&folder, &socket, false, None).unwrap();
     assert!(!folder.exists());
 }
 
@@ -326,7 +349,7 @@ fn deletion_preserves_servers_without_claims_and_replacements_after_shutdown() {
     let socket = root.path().join("socket");
     fs::create_dir(&folder).unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
-    assert!(delete_session_folder(&folder, &socket, false).is_err());
+    assert!(delete_session_folder(&folder, &socket, false, None).is_err());
     drop(listener);
     fs::remove_file(&socket).unwrap();
     let mut replacement = None;

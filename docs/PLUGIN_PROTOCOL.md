@@ -314,10 +314,12 @@ interface CommandArgs {
   DataWatch: { mode: Wire<"WatchMode">; request: Wire<"FetchRequest"> };
   DeleteAllDeadSessions: undefined;
   DeleteAllDeadSessionsAndReply: undefined;
+  DeleteConfirmedSession: [string, string];
   DeleteDeadSession: string;
   DeleteDeadSessionAndReply: string;
   DeleteLayout: { layout_name: string };
   Detach: undefined;
+  DisconnectConfirmedClients: Integer[];
   DisconnectOtherClients: undefined;
   DumpLayout: string;
   DumpSessionLayout: { tab_index: Integer | null };
@@ -363,9 +365,11 @@ interface CommandArgs {
   GetPluginIdsForUrlWithConfiguration: { configuration: Record<string, string>; url: string };
   GetPluginInfo: Integer | null;
   GetProjectProviders: undefined;
+  GetSavedGeneration: string;
   GetSessionEnvironmentVariables: undefined;
   GetSessionInventory: string;
   GetSessionList: undefined;
+  GetSessionRun: string;
   GetTabInfo: Integer;
   GetUserPluginDir: undefined;
   GetYinzVersion: undefined;
@@ -387,6 +391,7 @@ interface CommandArgs {
   /** Pass a theme name to load its fields; null returns searchable theme names. */
   InspectConfiguration: string | null;
   InterceptKeyPresses: undefined;
+  KillConfirmedSessions: [string, string][];
   KillSessions: string[];
   KillSessionsAndReply: string[];
   ListClients: undefined;
@@ -603,10 +608,12 @@ interface CommandReplies {
   DataWatch: Wire<"DataWatchHandle">;
   DeleteAllDeadSessions: null;
   DeleteAllDeadSessionsAndReply: boolean;
+  DeleteConfirmedSession: boolean;
   DeleteDeadSession: null;
   DeleteDeadSessionAndReply: boolean;
   DeleteLayout: boolean;
   Detach: null;
+  DisconnectConfirmedClients: Integer[];
   DisconnectOtherClients: null;
   DumpLayout: string;
   DumpSessionLayout: { layout: string; metadata: Wire<"LayoutMetadata"> | null }; // Wire<"DumpSessionLayout">
@@ -652,9 +659,11 @@ interface CommandReplies {
   GetPluginIdsForUrlWithConfiguration: Integer[];
   GetPluginInfo: Wire<"PluginInstanceInfo"> | null; // SDK PluginInfo
   GetProjectProviders: Wire<"ProjectProvider">[];
+  GetSavedGeneration: string;
   GetSessionEnvironmentVariables: Record<string, string>;
   GetSessionInventory: Wire<"Inventory">; // SDK SessionInventory
   GetSessionList: SessionListSnapshot; // Wire<"ReplySessionList">
+  GetSessionRun: string;
   GetTabInfo: TabInfo | null; // Wire<"ReplyTabInfo">
   GetUserPluginDir: string;
   GetYinzVersion: string;
@@ -674,6 +683,7 @@ interface CommandReplies {
   HttpRespond: null;
   InspectConfiguration: Wire<"ConfigurationSnapshot">;
   InterceptKeyPresses: null;
+  KillConfirmedSessions: boolean;
   KillSessions: null;
   KillSessionsAndReply: boolean;
   ListClients: null;

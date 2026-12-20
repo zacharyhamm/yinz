@@ -461,7 +461,7 @@ pub fn delete_session(paths: &RuntimePaths, name: &SessionName, force: bool) -> 
             yinz_ipc::ipc::kill_session_with_completion(&socket)
         })
     } else {
-        delete_session_folder(&folder, &socket, false)
+        delete_session_folder(&folder, &socket, false, None)
     }
 }
 
@@ -485,10 +485,59 @@ fn delete_session_after_shutdown(
             ));
         },
     }
-    delete_session_folder(folder, socket, true)
+    delete_session_folder(folder, socket, true, None)
 }
 
-fn delete_session_folder(folder: &Path, socket: &Path, wait_for_shutdown: bool) -> io::Result<()> {
+pub fn saved_generation(paths: &RuntimePaths, name: &SessionName) -> io::Result<String> {
+    validate_session_name(name.as_str()).map_err(io::Error::other)?;
+    checkpoint_generation(&paths.session_info_folder(name))
+}
+
+fn checkpoint_generation(folder: &Path) -> io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let checkpoint = SessionCheckpoint::read(folder).map_err(io::Error::other)?;
+    let layout = checkpoint.layout_path();
+    let metadata = fs::metadata(&layout)?;
+    // Publications replace the checkpoint directory. Legacy flat layouts can change in place.
+    let directory = layout
+        .parent()
+        .ok_or_else(|| io::Error::other("missing checkpoint directory"))?;
+    if directory == folder {
+        return Ok(format!(
+            "flat:{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        ));
+    }
+    directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("invalid checkpoint generation"))
+}
+
+pub fn delete_confirmed_session(
+    paths: &RuntimePaths,
+    name: &SessionName,
+    generation: &str,
+) -> io::Result<()> {
+    validate_session_name(name.as_str()).map_err(io::Error::other)?;
+    delete_session_folder(
+        &paths.session_info_folder(name),
+        &paths.socket_dir().join(name),
+        false,
+        Some(generation),
+    )
+}
+
+fn delete_session_folder(
+    folder: &Path,
+    socket: &Path,
+    wait_for_shutdown: bool,
+    expected: Option<&str>,
+) -> io::Result<()> {
     use yinz_ipc::session_ownership::SessionOwnership;
 
     // Retain the name claim through removal so startup and rename cannot reuse it midway.
@@ -512,6 +561,11 @@ fn delete_session_folder(folder: &Path, socket: &Path, wait_for_shutdown: bool) 
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
+            if let Some(expected) = expected
+                && checkpoint_generation(folder)? != expected
+            {
+                return Err(io::Error::other("Saved session changed — confirm again"));
+            }
             fs::remove_dir_all(folder)
         },
         Err(error) => Err(error),

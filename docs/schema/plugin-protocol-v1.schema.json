@@ -5613,6 +5613,9 @@
         "DeleteAllDeadSessionsAndReply": {
           "$ref": "#/definitions/ReplyBoolean"
         },
+        "DeleteConfirmedSession": {
+          "$ref": "#/definitions/ReplyBoolean"
+        },
         "DeleteDeadSession": {
           "$ref": "#/definitions/ReplyUnit"
         },
@@ -5624,6 +5627,9 @@
         },
         "Detach": {
           "$ref": "#/definitions/ReplyUnit"
+        },
+        "DisconnectConfirmedClients": {
+          "$ref": "#/definitions/ReplyClients"
         },
         "DisconnectOtherClients": {
           "$ref": "#/definitions/ReplyUnit"
@@ -5760,6 +5766,9 @@
         "GetProjectProviders": {
           "$ref": "#/definitions/ReplyProjectProviders"
         },
+        "GetSavedGeneration": {
+          "$ref": "#/definitions/ReplyString"
+        },
         "GetSessionEnvironmentVariables": {
           "$ref": "#/definitions/ReplyStringMap"
         },
@@ -5768,6 +5777,9 @@
         },
         "GetSessionList": {
           "$ref": "#/definitions/ReplySessionList"
+        },
+        "GetSessionRun": {
+          "$ref": "#/definitions/ReplyString"
         },
         "GetTabInfo": {
           "$ref": "#/definitions/ReplyTabInfo"
@@ -5825,6 +5837,9 @@
         },
         "InterceptKeyPresses": {
           "$ref": "#/definitions/ReplyUnit"
+        },
+        "KillConfirmedSessions": {
+          "$ref": "#/definitions/ReplyBoolean"
         },
         "KillSessions": {
           "$ref": "#/definitions/ReplyUnit"
@@ -19091,6 +19106,92 @@
           },
           "required": [
             "SwitchSessionDestination"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "GetSessionRun": {
+              "$ref": "#/definitions/SessionName"
+            }
+          },
+          "required": [
+            "GetSessionRun"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "GetSavedGeneration": {
+              "$ref": "#/definitions/SessionName"
+            }
+          },
+          "required": [
+            "GetSavedGeneration"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "KillConfirmedSessions": {
+              "items": {
+                "items": [
+                  {
+                    "$ref": "#/definitions/SessionName"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "KillConfirmedSessions"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "DeleteConfirmedSession": {
+              "items": [
+                {
+                  "$ref": "#/definitions/SessionName"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            }
+          },
+          "required": [
+            "DeleteConfirmedSession"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "DisconnectConfirmedClients": {
+              "items": {
+                "$ref": "#/definitions/ClientId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DisconnectConfirmedClients"
           ],
           "type": "object"
         },
