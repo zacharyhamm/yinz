@@ -783,17 +783,47 @@ fn a_repeated_folder_change_restarts_the_stale_check() {
 }
 
 #[test]
-fn a_search_of_a_stale_listing_cannot_open_its_names_after_the_rescan() {
-    let mut browser = Browser::open(&[]);
-    browser.key("Left", [change("/")]);
-    browser.event(changed("/"), [scan()]);
-    browser.event(listing(&["stale.txt"]), []);
+fn a_stale_search_cannot_open_or_answer_until_the_rescan() {
+    for picker in [false, true] {
+        let mut browser = Browser::open(&[]);
+        if picker {
+            let caller = PipeSource::Plugin(PluginId::new(9));
+            browser.pipe(filepicker(caller, &[("request", "abc")], true), []);
+        }
+        browser.key("Left", [change("/")]);
+        browser.event(changed("/"), [scan()]);
+        browser.type_text("txt");
+        browser.event(listing(&["stale.txt"]), []);
+        assert_eq!(browser.selected().as_deref(), Some("stale.txt"));
+        browser.event(listing(&["fresh.txt"]), [scan()]);
+        browser.shows("Refreshing /");
+        browser.key("Enter", []);
+        browser.event(click(4), []);
+        browser.event(listing(&["fresh.txt"]), []);
+        assert_eq!(browser.selected().as_deref(), Some("fresh.txt"));
+        assert!(!browser.screen().contains("Refreshing"));
+        if picker {
+            browser.key(
+                "Enter",
+                [result_message(9, "/fresh.txt"), PluginCommand::CloseSelf],
+            );
+        } else {
+            browser.key("Enter", [open_file("/fresh.txt", "/")]);
+        }
+    }
+}
+
+#[test]
+fn a_refused_rescan_keeps_stale_results_inactive() {
+    let mut browser = Browser::listed();
     browser.type_text("txt");
-    assert_eq!(browser.names(), ["stale.txt"]);
-    browser.event(listing(&["fresh.txt"]), [scan()]);
-    browser.event(listing(&["fresh.txt"]), []);
-    assert_eq!(browser.names(), ["fresh.txt"]);
-    browser.key("Enter", [open_file("/fresh.txt", "/")]);
+    browser.refuse(scan());
+    browser.event(listing(&["new.txt"]), []);
+    browser.shows("Refresh failed /work");
+    browser.key("Enter", []);
+    browser.key("Left", [change("/")]);
+    browser.enter("/", listing(&["work/"]));
+    browser.key("Enter", [open_terminal("/")]);
 }
 
 /// Every order in which up to four late answers and the folder's own answers can arrive.

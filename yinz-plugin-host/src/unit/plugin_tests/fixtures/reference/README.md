@@ -133,7 +133,8 @@ compare commands, update decisions and cells, with five differences:
   folder, so the replay delivers that event and expects its `ScanHostFolder`.
 - The `new.txt` listing in the hidden-files recording answers no scan. Listings do not name their
   folder, so an extra one can come from an earlier folder. The plugin reads the folder again, and
-  the replay expects one more `ScanHostFolder`.
+  the replay expects one more `ScanHostFolder`. Both renders while waiting show `Refreshing /work`
+  in place of the path and Enter hint because selection is disabled.
 - The original matched the pointer against a window two rows taller than the visible list. The
   plugin selects the row under the pointer, so the two renders after the recorded hover and click
   compare their three list rows with explicit expected rows.

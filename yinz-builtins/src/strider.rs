@@ -559,6 +559,9 @@ impl Strider {
 /// Opening and answering.
 impl Strider {
     fn open_selection(&mut self, host: &mut Host<'_>) {
+        if self.stale {
+            return;
+        }
         let selected = self.selection().and_then(|index| self.listed_entry(index));
         let selected = selected.map(|(entry, _)| (entry.path.clone(), entry.is_dir));
         match selected {
@@ -665,6 +668,16 @@ impl Strider {
     }
 
     fn render_path(&self, frame: &mut Frame) {
+        let path = one_line(&self.current);
+        if self.stale {
+            let status = if self.expected == 0 {
+                "Refresh failed"
+            } else {
+                "Refreshing"
+            };
+            frame.header(1, &format!("{status} {path}"), [(3, 0..status.len())]);
+            return;
+        }
         let tip = if self.picks_folder() {
             "Browse"
         } else if self.structured {
@@ -676,7 +689,6 @@ impl Strider {
         } else {
             "Open terminal here"
         };
-        let path = one_line(&self.current);
         let room_for_tip = frame.columns > PATH_LABEL + width(&path) + width(tip) + 13;
         let (path, action) = if room_for_tip {
             (path, format!(" ({ENTER} - {tip})"))

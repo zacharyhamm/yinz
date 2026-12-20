@@ -127,7 +127,7 @@ impl Replay {
         self.render_with_rows(rows, cols, &[]);
     }
 
-    /// Compare a render, with these list rows in place of the recorded ones.
+    /// Compare a render, with these rows in place of the recorded ones.
     fn render_with_rows(&mut self, rows: usize, cols: usize, replaced: &[(usize, String)]) {
         let recorded = self.recording.render(rows, cols);
         assert!(self.expect_recorded_commands().is_empty());
@@ -255,9 +255,14 @@ fn strider_rust_plugin_matches_recorded_hidden_files_live_search_and_scrolling()
     replay.key("x");
     replay.key("t");
     replay.unrequested_listing(files([("new.txt".into(), 14)]));
-    replay.render(20, 80);
+    let status = Text::new("Refreshing /work").color_range(3, 0..10);
+    let refreshing = [(
+        1,
+        serialize_text_with_coordinates(&status, 0, 1, None, None),
+    )];
+    replay.render_with_rows(20, 80, &refreshing);
     replay.key("Backspace");
-    replay.render(20, 80);
+    replay.render_with_rows(20, 80, &refreshing);
     replay.clear_search();
     replay.key("Ctrl c");
     replay.key("/");
