@@ -8,7 +8,7 @@ use super::{
 use project_data::{projects, store};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -37,8 +37,9 @@ const DEFAULT_LAYOUT: &str = "Default";
 
 pub(super) type Model = Rc<RefCell<Pickers>>;
 type Collect = Rc<dyn Fn(&mut Host<'_>) -> Result<Vec<Entry>, Error>>;
-/// Reads the names that an action would affect now.
-type Targets = Rc<dyn Fn(&mut Host<'_>) -> Result<Vec<SessionName>, Error>>;
+/// Only peers need tab incarnations. This plugin runs in the current server.
+type Targets = BTreeMap<SessionName, Option<HashSet<String>>>;
+type ReadTargets = Rc<dyn Fn(&mut Host<'_>) -> Result<Targets, Error>>;
 
 /// Switches, finds, creates and removes sessions, and lists this session's notifications.
 #[derive(Default)]
@@ -698,7 +699,8 @@ fn validate_name(host: &mut Host<'_>, name: &str) -> Result<(), Error> {
 
 /// Offer the session that already has this name.
 fn collision(sessions: &SessionListSnapshot, name: &str) -> Option<Outcome> {
-    let label = if live(sessions, name).is_some() {
+    let running = live(sessions, name).is_some();
+    let label = if running {
         "Switch to this session"
     } else if is_saved(sessions, name) {
         "Resurrect this session"
@@ -707,7 +709,7 @@ fn collision(sessions: &SessionListSnapshot, name: &str) -> Option<Outcome> {
     };
     let target = SessionName::new(name);
     let existing = action("existing", label, move |host, _| {
-        switch_by_name(host, &target)
+        switch_by_name(host, &target, running)
     });
     Some(Outcome::View(Page::Actions(ActionList {
         title: format!(
@@ -719,9 +721,14 @@ fn collision(sessions: &SessionListSnapshot, name: &str) -> Option<Outcome> {
     })))
 }
 
-fn switch_by_name(host: &mut Host<'_>, name: &SessionName) -> Response {
+fn switch_by_name(host: &mut Host<'_>, name: &SessionName, running: bool) -> Response {
     let sessions = sessions(host)?;
-    match live(&sessions, name.as_str()) {
+    let session = live(&sessions, name.as_str());
+    if session.is_some() != running {
+        return collision(&sessions, name.as_str())
+            .ok_or_else(|| message("Session no longer exists"));
+    }
+    match session {
         Some(session) if session.is_current_session => complete("Focus requested"),
         None if !is_saved(&sessions, name.as_str()) => Err(message("Session no longer exists")),
         _ => server_switch(
@@ -746,7 +753,7 @@ fn layout_label(layout: &LayoutInfo) -> String {
 
 struct Confirmation {
     consequences: &'static str,
-    read: Targets,
+    read: ReadTargets,
     mutate: fn(&mut Host<'_>, Vec<SessionName>) -> Result<(), Error>,
 }
 
@@ -755,10 +762,33 @@ fn kill(host: &mut Host<'_>, name: Option<SessionName>) -> Response {
     let confirmation = Confirmation {
         consequences: "Stops their processes and disconnects their clients",
         read: Rc::new(move |host| {
-            Ok(live_names(&sessions(host)?, |session| match &name {
-                Some(name) => session.name == *name,
-                None => !session.is_current_session,
-            }))
+            let sessions = sessions(host)?;
+            let included = sessions
+                .live_sessions
+                .into_iter()
+                .filter(|session| match &name {
+                    Some(name) => session.name == *name,
+                    None => !session.is_current_session,
+                });
+            let mut targets = Targets::new();
+            for session in included {
+                let tabs = if session.is_current_session {
+                    None
+                } else {
+                    let tabs: HashSet<_> = session
+                        .tabs
+                        .into_iter()
+                        .filter_map(|tab| tab.incarnation)
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    if tabs.is_empty() {
+                        return Err(message("Cannot verify session identity for kill"));
+                    }
+                    Some(tabs)
+                };
+                targets.insert(session.name, tabs);
+            }
+            Ok(targets)
         }),
         mutate: |host, targets| succeed(host, PluginCommand::KillSessionsAndReply(targets)),
     };
@@ -773,7 +803,7 @@ fn delete(host: &mut Host<'_>, name: Option<SessionName>) -> Response {
         read: Rc::new(move |host| {
             let mut names = saved_names(&sessions(host)?);
             names.retain(|saved| name.as_ref().is_none_or(|name| saved == name));
-            Ok(names)
+            Ok(names.into_iter().map(|name| (name, None)).collect())
         }),
         mutate: |host, targets| {
             targets
@@ -785,12 +815,12 @@ fn delete(host: &mut Host<'_>, name: Option<SessionName>) -> Response {
     confirm("Delete saved sessions", targets, Rc::new(confirmation))
 }
 
-fn confirm(title: &str, targets: Vec<SessionName>, confirmation: Rc<Confirmation>) -> Response {
+fn confirm(title: &str, targets: Targets, confirmation: Rc<Confirmation>) -> Response {
     if targets.is_empty() {
         return Err(message("No matching targets remain"));
     }
     let names: Vec<_> = targets
-        .iter()
+        .keys()
         .map(|name| escape_literal(&single_line(name.as_str())))
         .collect();
     let heading = format!(
@@ -800,11 +830,19 @@ fn confirm(title: &str, targets: Vec<SessionName>, confirmation: Rc<Confirmation
     );
     let mut form = form(&heading, vec![], title, move |host, _| {
         let now = (confirmation.read)(host)?;
-        if now != targets {
+        let unchanged = now.len() == targets.len()
+            && targets
+                .iter()
+                .all(|(name, before)| match (before, now.get(name)) {
+                    (None, Some(None)) => true,
+                    (Some(old), Some(Some(new))) => !old.is_disjoint(new),
+                    _ => false,
+                });
+        if !unchanged {
             let title = "Targets changed — confirm again";
             return confirm(title, now, confirmation.clone());
         }
-        (confirmation.mutate)(host, now)?;
+        (confirmation.mutate)(host, now.into_keys().collect())?;
         Ok(Outcome::Close)
     });
     form.confirmation = true;

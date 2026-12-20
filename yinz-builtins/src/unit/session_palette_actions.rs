@@ -1516,6 +1516,66 @@ fn saving_succeeds_only_when_the_host_says_so() {
 }
 
 #[test]
+fn collision_changes_require_selecting_the_new_offer() {
+    for rename in [false, true] {
+        let mut t = Test::start();
+        let roots = t.roots(false);
+        let form = if rename {
+            t.lookup();
+            t.run(&roots, "rename", &[], rename_view())
+        } else {
+            t.run(&roots, "new-session", &[], new_form())
+        };
+        t.limit(80);
+        t.lookup();
+        let switch = collision_view("other", "Switch to this session");
+        let found = t.run(&form, "", &[("name", "other")], switch.clone());
+        t.sessions = snapshot(vec![session("current", true)], &["other"]);
+        t.lookup();
+        let resurrect = collision_view("other", "Resurrect this session");
+        let saved = t.run(&found, "existing", &[], resurrect);
+        t.sessions = stocked();
+        t.lookup();
+        let running = t.run(&saved, "existing", &[], switch);
+        t.lookup();
+        t.unit(C::SwitchSession(connect("other")));
+        t.run(&running, "existing", &[], done("Session switch requested"));
+    }
+}
+
+#[test]
+fn killing_a_replacement_requires_fresh_confirmation() {
+    for all in [false, true] {
+        let mut t = Test::start();
+        let expected = kill_form("Kill sessions", "other");
+        let form = if all {
+            let roots = t.roots(false);
+            t.lookup();
+            t.run(&roots, "kill-others", &[], expected)
+        } else {
+            let view = t.open("kill", "Kill session");
+            t.lookup();
+            let found = t.find(&view, "other", vec![named("other")]);
+            t.lookup();
+            t.run(&found, r#"["other"]"#, &[], expected)
+        };
+        t.sessions.live_sessions[1].tabs[0].incarnation = Some("replacement".into());
+        t.lookup();
+        let changed = kill_form("Targets changed — confirm again", "other");
+        let revised = t.run(&form, "", &[], changed);
+        t.lookup();
+        t.host(
+            C::KillSessionsAndReply(vec![SessionName::new("other")]),
+            T::Boolean(true),
+        );
+        t.run(&revised, "", &[], Reply::Close);
+        t.sessions.live_sessions[1].tabs[0].incarnation = None;
+        t.lookup();
+        t.fails(&revised, "", &[], "Cannot verify session identity for kill");
+    }
+}
+
+#[test]
 fn killing_sessions_asks_again_when_the_targets_change() {
     let mut t = Test::start();
     let roots = t.roots(false);
