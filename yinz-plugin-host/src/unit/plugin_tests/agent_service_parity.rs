@@ -1830,11 +1830,19 @@ impl Live {
         clock: Option<Arc<AtomicU64>>,
     ) -> Self {
         assert_eq!(name, "agent-service");
+        Self::load(config, host, clock, parent())
+    }
+    fn load(
+        config: BTreeMap<String, String>,
+        host: Responder,
+        clock: Option<Arc<AtomicU64>>,
+        init: yinz_plugin_sdk::v1::Initialize,
+    ) -> Self {
         let mut plugin = Harness::start(
             clock
                 .map(agent_service::AgentService::with_clock)
                 .unwrap_or_default(),
-            parent(),
+            init,
         )
         .unwrap();
         plugin.respond_with(move |command| {
@@ -2197,4 +2205,56 @@ fn rejected_locations_still_answer_open_and_reconnected_counts() {
     rejected.store(false, Ordering::SeqCst);
     service.update(&Event::ProjectProvidersChanged(vec![]));
     assert!(pipe_sends(service.take_commands(), wire::AGENT_COUNTS).is_empty());
+}
+
+#[test]
+fn identify_reply_after_reload_only_accepts_the_current_call() {
+    let start = |generation| {
+        let (_, base) = host(Arc::new(AtomicU64::new(90_000)), session(true), true);
+        let responder: Responder = Arc::new(move |command| match command {
+            PluginCommand::GetProjectProviders => Some(json_reply(
+                json!([{"id":"repo","priority":1,"plugin_id":42,"generation":1}]),
+            )),
+            PluginCommand::ValidateProjectMatch(input) => {
+                assert_eq!(input["result"]["identity"], "topic");
+                Some(json_reply(
+                    json!({"root":"/work/topic","provider_identity":"repo:topic",
+                    "display_name":"Topic"}),
+                ))
+            },
+            _ => base(command),
+        });
+        let mut init = parent();
+        init.plugin.generation = generation;
+        let mut service = Live::load(BTreeMap::new(), responder, None, init);
+        let calls = pipe_sends(service.take_commands(), "yinz_rpc_call");
+        assert_eq!(calls.len(), 1);
+        let call: Value = serde_json::from_str(calls[0].message_payload.as_ref().unwrap()).unwrap();
+        (service, call["call_id"].clone())
+    };
+    let (_, retired) = start(1);
+    let (mut service, current) = start(2);
+    let reply = |id: Value, result: Value| {
+        message(
+            "yinz_rpc_reply",
+            PipeSource::Plugin(PluginId::new(42)),
+            Some(json!({"version":1,"call_id":id,"result":result}).to_string()),
+        )
+    };
+    service.pipe(&reply(retired, Value::Null));
+    assert!(!service
+        .take_commands()
+        .iter()
+        .any(|c| c.get("RunCommand").is_some()));
+    service.pipe(&reply(current, json!({"identity":"topic"})));
+    let commands = service.take_commands();
+    assert!(
+        commands
+            .iter()
+            .any(
+                |c| c["PublishProjectLocations"]["locations"]["/work/topic"]["display_name"]
+                    == "Topic"
+            ),
+        "{commands:?}"
+    );
 }

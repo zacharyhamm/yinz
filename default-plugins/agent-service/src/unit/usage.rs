@@ -180,8 +180,25 @@ fn recovery_with_the_same_percentage_republishes_the_counts() {
         (Err("unavailable".into()), true),
         (good(), false),
     ] {
-        let ids = asked(usage.request(&state, now).unwrap());
-        usage.finish(&ids["codex"], result, now);
+        let mut commands = Vec::new();
+        usage
+            .dispatch(&state, now, |cmd| {
+                commands.push(cmd);
+                result
+                    .as_ref()
+                    .map(|_| crate::TypedReply::Unit(()))
+                    .map_err(Clone::clone)
+            })
+            .unwrap();
+        assert_eq!(commands.len(), 1);
+        let ids = asked(commands);
+        if result.is_ok() {
+            usage.finish(&ids["codex"], result, now);
+        }
+        assert!(usage
+            .request(&state, now + INTERVAL - Duration::from_millis(1))
+            .unwrap()
+            .is_empty());
         let (weekly_remaining_by_pane, weekly_stale_by_pane) = usage.by_pane(&state);
         let enrichment = Enrichment {
             weekly_remaining_by_pane,

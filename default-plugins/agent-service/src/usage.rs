@@ -57,6 +57,23 @@ impl Usage {
         Ok(commands)
     }
 
+    pub(crate) fn dispatch(
+        &mut self,
+        state: &State,
+        now: Instant,
+        mut send: impl FnMut(PluginCommand) -> std::result::Result<crate::TypedReply, String>,
+    ) -> Result<()> {
+        for command in self.request(state, now)? {
+            if let PluginCommand::AgentControl { id, .. } = &command {
+                let id = id.clone();
+                if let Err(error) = send(command) {
+                    self.finish(&id, Err(error), now);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Accept the answer to one outstanding request. Other IDs are ignored.
     pub fn finish(&mut self, id: &str, result: std::result::Result<Value, String>, now: Instant) {
         let Some(quota) = self

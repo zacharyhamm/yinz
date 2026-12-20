@@ -69,6 +69,7 @@ struct Service {
     need_projects: bool,
     prefixes: BTreeMap<u32, String>,
     watches: BTreeMap<&'static str, DataWatchId>,
+    generation: u64,
     requests: BTreeMap<String, (Instant, Identify)>,
     restored: bool,
     defined: bool,
@@ -81,6 +82,7 @@ impl Plugin for AgentService {
     };
     fn load(&mut self, config: Map, host: &mut SdkHost<'_>) {
         use EventType::*;
+        let generation = host.context().plugin.generation;
         let db = SdkBackend::new(host);
         send(
             &db,
@@ -123,6 +125,7 @@ impl Plugin for AgentService {
             completions: Completions::default(),
             prefixes: Default::default(),
             watches: Default::default(),
+            generation,
             requests: Default::default(),
             restored: false,
             defined: false,
@@ -302,7 +305,7 @@ impl Service {
                     }
                 },
                 ProbeStep::Identify(q) => {
-                    let id = format!("identify-{}-{}", q.probe, q.attempt);
+                    let id = format!("identify-{}-{}-{}", self.generation, q.probe, q.attempt);
                     send(
                         db,
                         [message(
@@ -503,9 +506,15 @@ impl Service {
         }
         send(db, self.completions.tick());
         self.summaries.tick(&self.state, elapsed);
-        if let Some(cmd) = logged(db, self.usage.request(&self.state, now)) {
-            send(db, cmd);
-        }
+        logged(
+            db,
+            self.usage.dispatch(&self.state, now, |cmd| {
+                db.command(cmd).map_err(|error| {
+                    db.log(&format!("agent-service: {error}"));
+                    error.to_string()
+                })
+            }),
+        );
         let steps = self.probes.tick(&self.state, &mut Turn(db), now, elapsed);
         self.steps(db, steps);
         if self.state.is_settling() {
