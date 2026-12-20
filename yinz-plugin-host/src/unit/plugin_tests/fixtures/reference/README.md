@@ -213,3 +213,7 @@ project-store and agent-service captures. Ordinary timers and host replies keep
 their recorded inputs and effects. Replay ignores the former default Tab-mode
 `a` binding in captured keymap inputs. The source fingerprints remain those of
 the original captures.
+
+Compact bar recordings drive the bundled Rust SDK harness. The current layout
+fits tabs and markers within the viewport, so click destinations follow the
+visible regions. The original recordings predate the current Agents shortcuts.

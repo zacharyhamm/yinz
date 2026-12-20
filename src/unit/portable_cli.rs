@@ -4020,10 +4020,10 @@ fn builtin_sdk_inspection_lifecycle() {
     assert_eq!(cold["runtime"], "not loaded");
     assert_eq!(cold["plugins"], json!([]));
     // The server always starts agent-opencode, even with default plugins disabled.
-    let steel = status("compact-bar");
+    let sdk = status("compact-bar");
     assert!(
-        steel.contains("yinz:compact-bar declared runner: steel (not loaded)"),
-        "{steel}"
+        sdk.contains("yinz:compact-bar declared runner: sdk (not loaded)"),
+        "{sdk}"
     );
 
     let first_configuration = json!({"test-control": control,"label":"one"});

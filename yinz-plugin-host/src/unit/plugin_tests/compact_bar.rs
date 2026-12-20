@@ -1,7 +1,10 @@
-use super::bar_parity::{rgb_theme, shipped, Pair};
+use super::{
+    bar_parity::{rgb_theme, shipped, NOW},
+    reference_trace::Trace,
+};
 use serde_json::{json, Value};
 use strum::IntoEnumIterator;
-use yinz_runtime::builtins::compact_bar::{render_bar, Region, Target, TooltipLayout};
+use yinz_builtins::compact_bar::{render_bar, CompactBar, Region, Target, TooltipLayout};
 use yinz_terminal::panes::{grid::Grid, terminal_character::TerminalCharacter};
 use yinz_types::data::Event;
 use yinz_types::{
@@ -19,15 +22,252 @@ use yinz_types::{
     position::{Column, ColumnCount, RowCount},
 };
 
-fn pair(configuration: &[(&str, &str)], hostname: &str) -> Pair {
-    Pair::builtin(
-        "compact-bar",
-        configuration
-            .iter()
-            .map(|(key, value)| ((*key).into(), (*value).into()))
-            .collect(),
-        hostname,
-    )
+use yinz_plugin_sdk::{
+    testing::{parent, Harness},
+    v1, Actor, PluginCommand,
+};
+
+const CLIENT: Actor = Actor {
+    id: 1,
+    generation: None,
+};
+
+fn sdk(config: &[(&str, &str)], hostname: &str, client: u32) -> Harness<CompactBar> {
+    let mut bar = Harness::start(CompactBar::default(), parent()).unwrap();
+    respond_as(&mut bar, hostname, client);
+    assert!(
+        bar.load(
+            CLIENT,
+            config
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            false
+        )
+        .unwrap()
+        .loaded
+    );
+    bar
+}
+
+fn respond_as(bar: &mut Harness<CompactBar>, hostname: &str, client: u32) {
+    let ids = json!({"plugin_id":0,"yinz_pid":1,"initial_cwd":"/","client_id":client,"hostname":hostname,"host_id":"test"});
+    bar.respond_with(move |cmd| {
+        Ok(if matches!(cmd, PluginCommand::GetPluginIds) {
+            ids.clone()
+        } else {
+            Value::Null
+        })
+    });
+}
+
+fn frame(bar: &mut Harness<CompactBar>, rows: usize, cols: usize) -> String {
+    let Ok(v1::Value::Frame(output)) = bar.render(CLIENT, rows, cols).unwrap().value else {
+        panic!("missing SDK frame")
+    };
+    output
+}
+
+struct Replay {
+    trace: Trace,
+    bar: Harness<CompactBar>,
+    mode: ModeInfo,
+    cursor: usize,
+    regions: Vec<Region>,
+    tabs: Vec<TabInfo>,
+    hostname: String,
+    tooltip: bool,
+    key: Option<String>,
+    selected: bool,
+    feedback: bool,
+}
+
+fn replay(configuration: &[(&str, &str)], hostname: &str) -> Replay {
+    let config: std::collections::BTreeMap<_, _> = configuration.iter().copied().collect();
+    let cache = tempfile::tempdir().unwrap();
+    let mut replay = Replay {
+        trace: Trace::new(
+            "bars",
+            "compact-bar",
+            json!([config, hostname]),
+            cache.path(),
+        ),
+        bar: sdk(configuration, hostname, 0),
+        mode: ModeInfo::default(),
+        cursor: 0,
+        regions: vec![],
+        tabs: vec![],
+        hostname: hostname.into(),
+        tooltip: config.get("is_tooltip") == Some(&"true"),
+        key: config.get("tooltip").map(|s| s.to_string()),
+        selected: false,
+        feedback: false,
+    };
+    replay.check(json!(["load"]), None);
+    replay
+}
+
+impl Replay {
+    fn check(&mut self, input: Value, commands: Option<Vec<Value>>) -> Value {
+        let (result, _) = self.trace.replay(json!([input, NOW, 19800]), |_| {
+            panic!("unexpected host call")
+        });
+        let normalize = |mut cmds: Vec<Value>| {
+            for command in &mut cmds {
+                if let Some(Value::Array(events)) = command.get_mut("Subscribe") {
+                    events.sort_by_key(Value::to_string);
+                }
+            }
+            cmds
+        };
+        let mut expected = normalize(serde_json::from_value(result["commands"].clone()).unwrap());
+        let deno: Vec<(Value, u32)> =
+            serde_json::from_value(result["deno_commands"].clone()).unwrap();
+        assert_eq!(normalize(deno.into_iter().map(|c| c.0).collect()), expected);
+        // Current labels and grapheme widths change the preferred size in older recordings.
+        for cmd in &mut expected {
+            for path in [
+                "/ChangeFloatingPanesCoordinates/0/1",
+                "/MessageToPlugin/floating_pane_coordinates",
+            ] {
+                if let Some(coords) = cmd.pointer_mut(path) {
+                    let (rows, cols) = TooltipLayout::new(&self.mode).preferred_size();
+                    let height = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.active)
+                        .map_or(0, |t| t.display_area_rows.get());
+                    coords["width"]["Fixed"] = json!(cols + 4);
+                    coords["height"]["Fixed"] = json!(rows + 2);
+                    coords["y"]["Fixed"] = json!(height.saturating_sub(rows + 4));
+                }
+            }
+        }
+        let actual = normalize(
+            self.bar.commands()[self.cursor..]
+                .iter()
+                .map(|c| c.call.command.clone())
+                .collect(),
+        );
+        self.cursor = self.bar.commands().len();
+        assert_eq!(actual, commands.unwrap_or(expected), "{:?}", self.mode.mode);
+        if input[0] != "render" {
+            assert_eq!(result["deno"], result["wasm"]);
+        } else {
+            let cells = |text: &str| {
+                super::runtime_parity::cells(
+                    text,
+                    input[1].as_u64().unwrap() as usize,
+                    input[2].as_u64().unwrap() as usize,
+                    &self.mode,
+                )
+            };
+            assert_eq!(
+                cells(result["wasm"].as_str().unwrap()),
+                cells(result["deno"].as_str().unwrap())
+            );
+        }
+        result["wasm"].clone()
+    }
+
+    fn event(&mut self, event: Event) {
+        let mut commands = None;
+        match &event {
+            Event::InitialKeybinds(keys) if !keys.is_empty() => self.mode.keybinds = keys.clone(),
+            Event::ModeUpdate(mode) => {
+                let mut next = mode.clone();
+                if next.keybinds.is_empty() {
+                    next.keybinds = self.mode.keybinds.clone();
+                }
+                self.mode = next;
+            },
+            Event::TabUpdate(tabs) if tabs.iter().any(|t| t.active) => self.tabs = tabs.clone(),
+            Event::PaneUpdate(panes) => {
+                self.selected = panes
+                    .panes
+                    .values()
+                    .flatten()
+                    .any(|p| p.geometry.outer.x != p.geometry.content.x)
+            },
+            Event::CopyToClipboard(_) | Event::SystemClipboardFailure => self.feedback = true,
+            Event::InputReceived => self.feedback = false,
+            Event::Mouse(Mouse::LeftClick(0, col)) => {
+                commands = Some(
+                    self.regions
+                        .iter()
+                        .filter(|r| r.columns.contains(col))
+                        .filter_map(|r| match r.target {
+                            Target::HostSession => Some(json!("FocusHostSession")),
+                            Target::Tab(pos) => self
+                                .tabs
+                                .iter()
+                                .any(|t| !t.active && t.position == pos)
+                                .then(|| json!({"SwitchTabTo":pos.get()+1})),
+                        })
+                        .collect(),
+                );
+            },
+            Event::Mouse(_) if self.tabs.is_empty() => commands = Some(vec![]),
+            _ => {},
+        }
+        let input = json!(["update", event]);
+        let done = self.bar.update(CLIENT, event).unwrap();
+        assert_eq!(done.value, Ok(v1::Value::Unit));
+        assert_eq!(json!(done.render_requested), self.check(input, commands));
+    }
+
+    fn pipe(&mut self, message: PipeMessage) {
+        let input = json!(["pipe", message]);
+        let done = self.bar.pipe(CLIENT, message).unwrap();
+        assert_eq!(done.value, Ok(v1::Value::Unit));
+        assert_eq!(json!(done.render_requested), self.check(input, None));
+    }
+
+    fn render(&mut self, rows: usize, cols: usize) -> String {
+        let output = frame(&mut self.bar, rows, cols);
+        let recorded = self.check(json!(["render", rows, cols]), None);
+        self.regions.clear();
+        if rows == 0 || cols == 0 {
+            assert!(output.is_empty());
+            return output;
+        }
+        let arrows = !self.mode.capabilities.arrow_fonts;
+        let cells = compact_cells(&self.mode, arrows, rows, cols, &output);
+        // These viewports fit the recorded rows without the new clipping or fallback layout.
+        let table = matches!(
+            self.mode.mode,
+            InputMode::Pane
+                | InputMode::Tab
+                | InputMode::Scroll
+                | InputMode::Resize
+                | InputMode::Search
+                | InputMode::Session
+        );
+        if self.tooltip && table && rows >= 24 && cols >= 120
+            || self.feedback && cols >= 40
+            || !self.tooltip && cols >= 120 && self.tabs.len() == 5
+        {
+            let original =
+                super::runtime_parity::cells(recorded.as_str().unwrap(), rows, cols, &self.mode);
+            assert_eq!(cells[..rows], original, "{:?}", self.mode.mode);
+        }
+        if !self.tooltip && !self.feedback {
+            let expected = render_bar(
+                &self.mode,
+                &self.tabs,
+                &self.hostname,
+                self.key.as_deref(),
+                self.selected,
+                cols,
+            );
+            assert_eq!(output, expected.output);
+            self.regions = expected.regions;
+        }
+        if self.tooltip {
+            assert_eq!(output, TooltipLayout::new(&self.mode).render(rows, cols));
+        }
+        compact_line(&cells[0])
+    }
 }
 
 fn tabs(names: &[&str], active: usize) -> Vec<TabInfo> {
@@ -45,7 +285,7 @@ fn tabs(names: &[&str], active: usize) -> Vec<TabInfo> {
         .collect()
 }
 
-fn widths(pair: &mut Pair) {
+fn widths(pair: &mut Replay) {
     for cols in 0..=180 {
         pair.render(1, cols);
     }
@@ -104,7 +344,7 @@ fn compact_bar_wasm_deno_titles_overflow_and_modes() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "compact_bar_wasm_deno_titles_overflow_and_modes",
     );
-    let mut pair = pair(&[], "");
+    let mut pair = replay(&[], "");
     assert!(pair.render(1, 80).trim().is_empty());
     let names = [
         "",
@@ -145,7 +385,7 @@ fn compact_bar_wasm_deno_markers_nested_hints_and_themes() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "compact_bar_wasm_deno_markers_nested_hints_and_themes",
     );
-    let mut pair = pair(&[("tooltip", "Ctrl t")], "host-日本");
+    let mut pair = replay(&[("tooltip", "Ctrl t")], "host-日本");
     for simple in [false, true] {
         for dim in [0, 1, 2] {
             let mut info = shipped(InputMode::Normal);
@@ -200,7 +440,7 @@ fn compact_bar_wasm_deno_mouse_ranges_and_breadcrumbs() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "compact_bar_wasm_deno_mouse_ranges_and_breadcrumbs",
     );
-    let mut pair = pair(&[], "host");
+    let mut pair = replay(&[], "host");
     for simple in [false, true] {
         for nested in [false, true] {
             for hide_name in [false, true] {
@@ -245,7 +485,7 @@ fn compact_bar_wasm_deno_swap_layout_and_clipboard_lifetimes() {
         "compact_bar_wasm_deno_swap_layout_and_clipboard_lifetimes",
     );
     for tooltip in ["", "Ctrl t", "Alt 界"] {
-        let mut pair = pair(&[("tooltip", tooltip)], "");
+        let mut pair = replay(&[("tooltip", tooltip)], "");
         for mode in [InputMode::Normal, InputMode::Locked, InputMode::RenameTab] {
             for simple in [false, true] {
                 let mut info = shipped(mode);
@@ -292,7 +532,7 @@ fn compact_bar_wasm_deno_startup_duplicates_and_cached_keybinds() {
         "compact_bar_wasm_deno_startup_duplicates_and_cached_keybinds",
     );
     for configuration in [vec![], vec![("is_tooltip", "invalid")]] {
-        let mut pair = pair(&configuration, "host");
+        let mut pair = replay(&configuration, "host");
         for event in [
             Event::ModeUpdate(ModeInfo::default()),
             Event::InitialKeybinds(vec![]),
@@ -325,7 +565,7 @@ fn compact_bar_wasm_deno_tooltip_modes_and_dimensions() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "compact_bar_wasm_deno_tooltip_modes_and_dimensions",
     );
-    let mut pair = pair(&[("is_tooltip", "true")], "host");
+    let mut pair = replay(&[("is_tooltip", "true")], "host");
     // A persisted tooltip survives all mode transitions; commands still record repositioning.
     pair.pipe(message("toggle_persisted_tooltip", true, None));
     pair.event(Event::TabUpdate(tabs(&["main", "other"], 0)));
@@ -353,7 +593,7 @@ fn compact_bar_wasm_deno_tooltip_grouped_custom_keys() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "compact_bar_wasm_deno_tooltip_grouped_custom_keys",
     );
-    let mut pair = pair(&[("is_tooltip", "true")], "");
+    let mut pair = replay(&[("is_tooltip", "true")], "");
     pair.pipe(message("toggle_persisted_tooltip", true, None));
     for mode in [InputMode::Normal, InputMode::Pane, InputMode::Locked] {
         let action = if mode == InputMode::Pane {
@@ -428,7 +668,7 @@ fn compact_bar_wasm_deno_tooltip_action_wire_payloads() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "compact_bar_wasm_deno_tooltip_action_wire_payloads",
     );
-    let mut pair = pair(&[("is_tooltip", "true")], "");
+    let mut pair = replay(&[("is_tooltip", "true")], "");
     pair.pipe(message("toggle_persisted_tooltip", true, None));
     // Wasm's action protobuf omits these pane/launch fields. Key hints must still match
     // the reference when Deno receives the richer native event.
@@ -521,7 +761,7 @@ fn compact_bar_wasm_deno_tooltip_pipes_and_lifecycle() {
     let _reference_trace = crate::plugin_tests::reference_trace::Scenario::new(
         "compact_bar_wasm_deno_tooltip_pipes_and_lifecycle",
     );
-    let mut startup = pair(&[("is_tooltip", "true")], "");
+    let mut startup = replay(&[("is_tooltip", "true")], "");
     startup.event(Event::ModeUpdate(ModeInfo {
         mode: InputMode::Pane,
         ..Default::default()
@@ -534,7 +774,7 @@ fn compact_bar_wasm_deno_tooltip_pipes_and_lifecycle() {
     }));
     startup.render(24, 120);
 
-    let mut main = pair(&[("tooltip", "Ctrl t")], "");
+    let mut main = replay(&[("tooltip", "Ctrl t")], "");
     for active in [0, 1] {
         main.event(Event::TabUpdate(tabs(&["main", "other"], active)));
         for own_tab in [0, 1] {
@@ -562,7 +802,7 @@ fn compact_bar_wasm_deno_tooltip_pipes_and_lifecycle() {
         }
     }
     for persisted in [false, true] {
-        let mut tooltip = pair(&[("is_tooltip", "true"), ("tooltip", "Ctrl t")], "");
+        let mut tooltip = replay(&[("is_tooltip", "true"), ("tooltip", "Ctrl t")], "");
         tooltip.pipe(message("toggle_persisted_tooltip", false, None));
         tooltip.pipe(message("unrelated", true, None));
         if persisted {
@@ -594,36 +834,6 @@ fn compact_bar_wasm_deno_tooltip_pipes_and_lifecycle() {
         }
         tooltip.pipe(message("toggle_persisted_tooltip", true, None));
     }
-}
-
-fn compact_reference() -> yinz_steel::Runtime {
-    let mut runtime = yinz_steel::Runtime::new(|_, _, command| {
-        panic!("compact rendering unexpectedly called the host with {command:?}")
-    })
-    .unwrap();
-    let mut root = yinz_steel::modules::SourceRoot::file(
-        &yinz_steel_builtins::asset_dir().join("compact-bar.scm"),
-        None,
-    )
-    .unwrap();
-    runtime
-        .eval_with_source_root(
-            r#"(require "./bar/compact-render.scm")
-           (require "./bar/compact-tooltip.scm")"#,
-            &mut root,
-        )
-        .unwrap();
-    runtime
-}
-
-fn compact_eval(runtime: &mut yinz_steel::Runtime, input: Value, expression: &str) -> Value {
-    runtime
-        .eval(&format!(
-            "(define compact-input (yinz-json-parse {})) (define compact-result {expression})",
-            json!(input.to_string()),
-        ))
-        .unwrap();
-    runtime.value("compact-result").unwrap()
 }
 
 fn compact_cells(
@@ -715,8 +925,7 @@ fn compact_shipped(mode: InputMode) -> ModeInfo {
 }
 
 #[test]
-fn rust_compact_bar_matches_steel_cells_and_targets() {
-    let mut reference = compact_reference();
+fn rust_compact_bar_cells_and_targets() {
     let mut mode = compact_shipped(InputMode::Normal);
     mode.session_name = Some("child".into());
     mode.session_ancestry = vec!["root".into()];
@@ -735,42 +944,15 @@ fn rust_compact_bar_matches_steel_cells_and_targets() {
     for arrows in [false, true] {
         mode.update_arrow_fonts(arrows);
         for cols in [50 + usize::from(arrows) * 6, 160] {
-            let state = json!({
-                "hostname": "node", "modeInfo": mode, "tabs": tabs, "toggleKey": false, "tooltipActive": false,
-            });
-            let result = compact_eval(
-                &mut reference,
-                state,
-                &format!("(compact-render compact-input {cols})"),
-            );
             let rust = render_bar(&mode, &tabs, "node", None, false, cols);
-            let (mut rendered, mut expected, mut x) = (String::new(), Vec::new(), 0);
-            for part in result["parts"].as_array().unwrap() {
-                rendered.push_str(part["part"].as_str().unwrap());
-                let end = x + part["len"].as_u64().unwrap() as usize;
-                if let Some(index) = part["tab"].as_u64() {
-                    expected.push(Region {
-                        columns: x..end,
-                        target: Target::Tab(TabPosition::new(index as usize)),
-                    });
-                }
-                x = end;
+            assert_eq!(rust.regions[0].target, Target::HostSession);
+            let expected = if cols < 160 { 3 } else { 4 };
+            assert_eq!(rust.regions.len(), expected + 1);
+            for (region, tab) in rust.regions[1..].iter().zip(&tabs) {
+                assert_eq!(region.target, Target::Tab(tab.position));
             }
-            assert_eq!(x, cols);
-            let breadcrumb = result["breadcrumb"].as_array().unwrap();
-            let x = breadcrumb[0].as_u64().unwrap() as usize;
-            let end = breadcrumb[1].as_u64().unwrap() as usize;
-            expected.insert(
-                0,
-                Region {
-                    columns: x..end,
-                    target: Target::HostSession,
-                },
-            );
-            assert_eq!(rust.regions, expected, "targets at {cols} columns");
-            let steel = compact_cells(&mode, arrows, 1, cols, &rendered);
             let cells = compact_cells(&mode, arrows, 1, cols, &rust.output);
-            assert_eq!(cells, steel, "styled bar at {cols} columns");
+            assert!(compact_line(&cells[0]).contains("main"));
             if cols < 160 {
                 assert!(compact_line(&cells[0]).contains("← +1"));
                 assert!(compact_line(&cells[0]).contains("+2 →"));
@@ -780,44 +962,30 @@ fn rust_compact_bar_matches_steel_cells_and_targets() {
 }
 
 #[test]
-fn rust_compact_tooltip_matches_shipped_steel_shortcuts() {
-    let mut reference = compact_reference();
-    for input_mode in [
-        InputMode::Normal,
-        InputMode::Pane,
-        InputMode::Tab,
-        InputMode::Resize,
-        InputMode::Scroll,
-        InputMode::Search,
-        InputMode::Session,
+fn rust_compact_tooltip_shipped_shortcuts() {
+    for (input_mode, size) in [
+        (InputMode::Normal, (1, 150)),
+        (InputMode::Pane, (11, 72)),
+        (InputMode::Tab, (11, 43)),
+        (InputMode::Resize, (5, 57)),
+        (InputMode::Scroll, (7, 72)),
+        (InputMode::Search, (9, 58)),
+        (InputMode::Session, (5, 29)),
     ] {
         let mut mode = compact_shipped(input_mode);
         mode.update_arrow_fonts(true);
         let rust = TooltipLayout::new(&mode);
         let (height, width) = rust.preferred_size();
-        let preferred = compact_eval(
-            &mut reference,
-            json!(mode),
-            "(compact-dimensions compact-input)",
-        );
-        assert_eq!(preferred, json!([height, width]), "{input_mode:?}");
-        let (rows, cols) = (height + 4, width + 6);
-        let steel = compact_eval(
-            &mut reference,
-            json!(mode),
-            &format!("(compact-tooltip compact-input {rows} {cols})"),
-        );
-        assert_eq!(
-            compact_cells(&mode, true, rows, cols, &rust.render(rows, cols)),
-            compact_cells(&mode, true, rows, cols, steel.as_str().unwrap()),
-            "{input_mode:?} styled tooltip",
-        );
+        assert_eq!((height, width), size, "{input_mode:?}");
+        let cells = compact_cells(&mode, true, height, width, &rust.render(height, width));
+        assert!(cells[..height]
+            .iter()
+            .any(|row| !compact_line(row).trim().is_empty()));
     }
 }
 
 #[test]
-fn rust_compact_agent_launch_label_keeps_steel_payload_grouping() {
-    let mut reference = compact_reference();
+fn rust_compact_agent_launch_label_keeps_payload_grouping() {
     let launch = |cwd: bool, should_float| Action::LaunchPlugin {
         plugin: RunPluginOrAlias::Alias(PluginAlias::new(
             "new-agent",
@@ -848,15 +1016,6 @@ fn rust_compact_agent_launch_label_keeps_steel_payload_grouping() {
                 ],
             ),
         ],
-    );
-    let actions = compact_eval(
-        &mut reference,
-        json!(mode),
-        "(compact-actions compact-input)",
-    );
-    assert_eq!(
-        actions,
-        json!([["<a>/<b>", "Other action"], ["<o>", "Agents"]])
     );
     let rust = TooltipLayout::new(&mode);
     let (rows, cols) = rust.preferred_size();
@@ -1402,5 +1561,327 @@ fn rust_compact_tab_targets_survive_hostname_and_mode_label_resize() {
                 assert_eq!(compact_cell(&cells[0], host_width - 1).text(), "…");
             }
         }
+    }
+}
+
+#[test]
+fn compact_bar_resize_clicks() {
+    let mut bar = sdk(&[], "node", 1);
+    let mut mode = ModeInfo {
+        mode: InputMode::Locked,
+        host_fullscreen: Some(true),
+        session_name: Some("child".into()),
+        session_ancestry: vec!["very-long-ancestor-session-name".into()],
+        ..Default::default()
+    };
+    for arrows in [false, true] {
+        mode.update_arrow_fonts(arrows);
+        bar.update(CLIENT, Event::ModeUpdate(mode.clone())).unwrap();
+        for neighbor in ["b", "long-neighbor"] {
+            let mut tabs = tabs(&["界abcdefghi", neighbor], 0);
+            tabs[1].position = TabPosition::new(8);
+            bar.update(CLIENT, Event::TabUpdate(tabs)).unwrap();
+            let (wide, narrow, label) = if neighbor == "b" {
+                (56, 16, " b ")
+            } else {
+                (59, 19, " +1 → ")
+            };
+            let edges = usize::from(arrows) * 4;
+            for width in [wide, narrow, wide] {
+                let cols = width + edges;
+                let output = frame(&mut bar, 1, cols);
+                let cells = compact_cells(&mode, arrows, 1, cols, &output);
+                let line = compact_line(&cells[0]);
+                assert!(
+                    line.contains(" LOCKED ") && line.contains("界…") && line.contains(label),
+                    "{line:?}"
+                );
+                let next = cols - label.chars().count() - edges / 2;
+                assert_eq!(
+                    compact_cell(&cells[0], next + usize::from(arrows) + 1).character,
+                    label.chars().nth(1).unwrap()
+                );
+                if width == wide {
+                    assert!(
+                        line.starts_with("(very-long-ancestor-session-name ▸ ch…"),
+                        "{line}"
+                    );
+                    click(&mut bar, 0, Some(json!("FocusHostSession")));
+                    click(&mut bar, 34, Some(json!("FocusHostSession")));
+                    click(&mut bar, 35, None);
+                } else {
+                    assert!(!line.contains('▸'));
+                    click(&mut bar, 0, None);
+                }
+                click(&mut bar, next - 1, None);
+                click(&mut bar, next, Some(json!({"SwitchTabTo":9})));
+                click(&mut bar, cols - 1, Some(json!({"SwitchTabTo":9})));
+                click(&mut bar, cols, None);
+            }
+            assert!(frame(&mut bar, 0, wide + edges).is_empty());
+            click(&mut bar, 0, None);
+            click(&mut bar, wide + edges - 1, None);
+        }
+    }
+    bar.verify().unwrap();
+}
+
+fn click(bar: &mut Harness<CompactBar>, col: usize, expected: Option<Value>) {
+    let start = bar.commands().len();
+    bar.update(CLIENT, Event::Mouse(Mouse::LeftClick(0, col)))
+        .unwrap();
+    let actual: Vec<_> = bar.commands()[start..]
+        .iter()
+        .map(|c| c.call.command.clone())
+        .collect();
+    assert_eq!(
+        actual,
+        expected.into_iter().collect::<Vec<_>>(),
+        "column {col}"
+    );
+}
+
+#[test]
+fn compact_bar_invalid_updates_identity_wheel_and_feedback() {
+    let mut bar = sdk(&[], "", 1);
+    let mut list = tabs(&["main", "second"], 0);
+    list[0].position = TabPosition::new(7);
+    list[1].position = TabPosition::new(2);
+    bar.update(CLIENT, Event::TabUpdate(list.clone())).unwrap();
+    let line = frame(&mut bar, 1, 100);
+    let col = compact_cells(&ModeInfo::default(), true, 1, 100, &line)[0]
+        .iter()
+        .position(|cell| cell.character == 's')
+        .unwrap();
+    for invalid in [vec![], tabs(&["ignored"], 1)] {
+        assert!(
+            !bar.update(CLIENT, Event::TabUpdate(invalid))
+                .unwrap()
+                .render_requested
+        );
+        click(&mut bar, col, Some(json!({"SwitchTabTo":3})));
+    }
+    list[0].tab_id = TabId::new(44);
+    assert!(
+        bar.update(CLIENT, Event::TabUpdate(list))
+            .unwrap()
+            .render_requested
+    );
+    click(&mut bar, col, None);
+    for (mouse, n) in [(Mouse::ScrollUp(0), 3), (Mouse::ScrollDown(0), 8)] {
+        bar.update(CLIENT, Event::Mouse(mouse)).unwrap();
+        assert_eq!(
+            bar.commands().last().unwrap().call.command,
+            json!({"SwitchTabTo":n})
+        );
+    }
+    for (dest, text) in [
+        (CopyDestination::System, "Text copied to system clipboard"),
+        (
+            CopyDestination::Primary,
+            "Text copied to system primary selection",
+        ),
+        (CopyDestination::Command, "Text piped to external command"),
+    ] {
+        bar.update(CLIENT, Event::CopyToClipboard(dest)).unwrap();
+        bar.update(CLIENT, Event::SystemClipboardFailure).unwrap();
+        let output = frame(&mut bar, 1, 100);
+        assert_eq!(
+            compact_line(&compact_cells(&ModeInfo::default(), true, 1, 100, &output)[0]).trim(),
+            text
+        );
+        click(&mut bar, col, None);
+        assert!(
+            bar.update(CLIENT, Event::InputReceived)
+                .unwrap()
+                .render_requested
+        );
+        assert_eq!(frame(&mut bar, 1, 100), line);
+    }
+    bar.update(CLIENT, Event::SystemClipboardFailure).unwrap();
+    let output = frame(&mut bar, 1, 100);
+    assert!(
+        compact_line(&compact_cells(&ModeInfo::default(), true, 1, 100, &output)[0])
+            .starts_with(" Error using the system clipboard.")
+    );
+    bar.verify().unwrap();
+}
+
+#[test]
+fn compact_tooltip_immediate_open_and_dismiss() {
+    for first in ["legacy", "compact_open", "automatic"] {
+        let mut bar = sdk(&[("is_tooltip", "true")], "", 1);
+        let mut toggle = message("toggle_persisted_tooltip", true, None);
+        let mut open = toggle.clone();
+        if first == "automatic" {
+            open.name = "launch_tooltip_if_not_launched".into();
+            toggle.args.insert("compact_dismiss".into(), String::new());
+        } else if first == "compact_open" {
+            open.args.insert(first.into(), String::new());
+        }
+        let start = bar.commands().len();
+        bar.pipe(CLIENT, open).unwrap();
+        assert_eq!(bar.commands().len(), start);
+        bar.pipe(CLIENT, toggle).unwrap();
+        let closes = |bar: &Harness<CompactBar>| {
+            bar.commands()
+                .iter()
+                .filter(|c| c.call.command == "CloseSelf")
+                .count()
+        };
+        assert_eq!(closes(&bar), usize::from(first != "legacy"));
+        bar.update(CLIENT, Event::ModeUpdate(ModeInfo::default()))
+            .unwrap();
+        assert_eq!(
+            closes(&bar),
+            match first {
+                "automatic" => 2,
+                "legacy" => 0,
+                _ => 1,
+            }
+        );
+        bar.verify().unwrap();
+    }
+}
+
+#[test]
+fn compact_tooltip_shared_actor_eligibility_and_detach() {
+    let mut bar = sdk(&[("shared", " true "), ("tooltip", "Ctrl y")], "", 1);
+    let peer = Actor {
+        id: 2,
+        generation: None,
+    };
+    bar.update(CLIENT, Event::PaneUpdate(manifest(0, false)))
+        .unwrap();
+    for (actor, active) in [(peer.clone(), 0), (CLIENT, 1)] {
+        respond_as(&mut bar, "", actor.id);
+        for _ in 0..2 {
+            bar.pipe(actor.clone(), message("compact_attach", true, None))
+                .unwrap();
+        }
+        let mut tabs = tabs(&["main", "second"], active);
+        tabs[active].display_area_rows = RowCount::new(55 + active);
+        bar.update(actor.clone(), Event::TabUpdate(tabs)).unwrap();
+        bar.update(
+            actor.clone(),
+            Event::ModeUpdate(ModeInfo {
+                mode: if active == 0 {
+                    InputMode::Locked
+                } else {
+                    InputMode::Normal
+                },
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        if active == 1 {
+            bar.pipe(actor.clone(), message("toggle_tooltip", true, Some("1")))
+                .unwrap();
+        }
+    }
+    respond_as(&mut bar, "", 2);
+    for name in [
+        "toggle_tooltip",
+        "compact_detach",
+        "compact_attach",
+        "toggle_tooltip",
+    ] {
+        bar.pipe(peer.clone(), message(name, true, Some("2")))
+            .unwrap();
+    }
+    let commands = |name: &str| {
+        bar.commands()
+            .iter()
+            .filter_map(|c| c.call.command.get(name))
+            .collect::<Vec<_>>()
+    };
+    let bindings = commands("Reconfigure");
+    assert_eq!(bindings.len(), 3);
+    assert_eq!(bindings[1], bindings[2]);
+    assert!(bindings[1][0].as_str().unwrap().contains("payload \"2\""));
+    let messages = commands("MessageToPlugin");
+    assert_eq!(messages.len(), 1);
+    let msg = messages[0];
+    assert_eq!(msg["plugin_url"], "yinz:OWN_URL");
+    assert!(msg["destination_plugin_id"].is_null());
+    assert_eq!(msg["new_plugin_args"]["pane_title"], "Locked");
+    assert_eq!(msg["floating_pane_coordinates"]["y"], json!({"Fixed":48}));
+    assert_eq!(
+        msg["plugin_config"],
+        json!({"tooltip":"Ctrl y","shared":" true ","is_tooltip":"true"})
+    );
+    bar.verify().unwrap();
+}
+
+#[test]
+fn compact_bar_private_binding_targets_only_one_instance() {
+    let mut bars = [
+        sdk(&[("tooltip", "Ctrl y")], "", 1),
+        sdk(&[("tooltip", "Ctrl y")], "", 2),
+    ];
+    for (index, bar) in bars.iter_mut().enumerate() {
+        bar.update(CLIENT, Event::TabUpdate(tabs(&["main"], 0)))
+            .unwrap();
+        bar.update(CLIENT, Event::PaneUpdate(manifest(0, false)))
+            .unwrap();
+        for private in [false, true] {
+            bar.pipe(CLIENT, message("toggle_tooltip", private, Some("2")))
+                .unwrap();
+        }
+        let sent = bar
+            .commands()
+            .iter()
+            .filter(|c| c.call.command.get("MessageToPlugin").is_some())
+            .count();
+        assert_eq!(sent, index);
+        bar.verify().unwrap();
+    }
+}
+
+#[test]
+fn compact_tooltip_initial_keys_and_rename_fallback() {
+    for initial_first in [false, true] {
+        let mut bar = sdk(&[("is_tooltip", "true")], "", 1);
+        bar.pipe(CLIENT, message("toggle_persisted_tooltip", true, None))
+            .unwrap();
+        let bindings = compact_bindings(
+            InputMode::Pane,
+            [('f', vec![Action::ToggleFocusFullscreen])],
+        );
+        let mut events = [
+            Event::InitialKeybinds(bindings.keybinds),
+            Event::ModeUpdate(ModeInfo {
+                mode: InputMode::Pane,
+                ..Default::default()
+            }),
+        ];
+        if !initial_first {
+            events.reverse();
+        }
+        for event in events {
+            bar.update(CLIENT, event).unwrap();
+        }
+        for (mode, text) in [
+            (InputMode::Pane, "Toggle fullscreen"),
+            (InputMode::RenamePane, "Renaming pane..."),
+        ] {
+            let info = ModeInfo {
+                mode,
+                ..Default::default()
+            };
+            bar.update(CLIENT, Event::ModeUpdate(info.clone())).unwrap();
+            let output = frame(&mut bar, 10, 80);
+            assert!(
+                compact_cells(&info, true, 10, 80, &output)
+                    .iter()
+                    .any(|row| compact_line(row).contains(text)),
+                "{text}"
+            );
+        }
+        assert!(!bar.commands().iter().any(|c| c.call.command == "CloseSelf"));
+        bar.pipe(CLIENT, message("toggle_persisted_tooltip", true, None))
+            .unwrap();
+        assert_eq!(bar.commands().last().unwrap().call.command, "CloseSelf");
+        bar.verify().unwrap();
     }
 }

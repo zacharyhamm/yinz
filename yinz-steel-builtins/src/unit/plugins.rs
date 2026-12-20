@@ -267,3 +267,18 @@ fn builtin_harness_records_fs_write_and_web_request_bytevectors_as_legacy_bytes(
         ]
     );
 }
+
+#[test]
+fn shared_bar_defaults_match_mode_info() {
+    let (mut runtime, _) = plugin_with_source(
+        "agent-opencode",
+        r#"(require "./bar/default-mode.scm")"#,
+        json!({}),
+        BTreeMap::new(),
+        "",
+    );
+    assert_eq!(
+        runtime.invoke("bar-default-mode", vec![]).unwrap(),
+        json!(yinz_types::data::ModeInfo::default())
+    );
+}

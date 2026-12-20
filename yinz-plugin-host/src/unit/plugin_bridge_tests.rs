@@ -12873,6 +12873,11 @@ fn compact_tooltip_disconnect_before_placement() {
 
 fn queued_compact_tooltip(first: &str, disconnect: bool) {
     let mut test = TestBridge::new();
+    test.bridge.worker_image = Some(
+        crate::plugin_authoring::worker::pin_server_executable()
+            .unwrap()
+            .into_test_companion(),
+    );
     let (loader, actor) = (ClientId::new(1), ClientId::new(2));
     test.connect(&[loader, actor]);
     let mut run = RunPlugin {

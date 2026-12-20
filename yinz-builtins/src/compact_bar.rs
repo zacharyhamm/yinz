@@ -1,16 +1,25 @@
 //! Compact bar frames and tooltip layout for a client appearance and keymap.
 
-use std::{borrow::Cow, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+};
 
 use yinz_plugin_sdk::{
     types::{
-        data::{BareKey, InputMode, KeyWithModifier, ModeInfo, PaletteColor, TabInfo},
+        data::{
+            BareKey, ClientId, CopyDestination, EventType, InputMode, KeyWithModifier,
+            MessageToPlugin, ModeInfo, Mouse, NewPluginArgs, PaletteColor, PaneId, TabInfo,
+        },
+        geometry::{FloatingPaneCoordinates, PercentOrFixed::Fixed},
         graphemes::{clusters, strip_control_characters},
-        internal_ids::TabPosition,
+        internal_ids::{PluginId, TabNumber, TabPosition},
         multiplayer::ColorSlot,
         tab_bar::cell_width,
     },
     ui::{serialize_text, Text},
+    Capabilities, Event, Host, PipeMessage, Plugin, PluginCommand,
 };
 
 use crate::common_ui::{color_sgr_params, ColorTarget};
@@ -735,6 +744,400 @@ pub fn render_bar(
     BarFrame {
         output: row.text,
         regions,
+    }
+}
+
+#[derive(Default)]
+struct View {
+    mode: ModeInfo,
+    tabs: Vec<TabInfo>,
+    regions: Vec<Region>,
+    installed: bool,
+    copied: Option<CopyDestination>,
+    failed: bool,
+}
+
+impl View {
+    fn active(&self) -> Option<&TabInfo> {
+        self.tabs.iter().find(|tab| tab.active)
+    }
+
+    fn coordinates(&self) -> FloatingPaneCoordinates {
+        let (rows, cols) = TooltipLayout::new(&self.mode).preferred_size();
+        let height = self.active().map_or(0, |tab| tab.display_area_rows.get());
+        FloatingPaneCoordinates {
+            x: Some(Fixed(2)),
+            y: Some(Fixed(height.saturating_sub(rows + 4))),
+            width: Some(Fixed(cols + 4)),
+            height: Some(Fixed(rows + 2)),
+            pinned: Some(true),
+            borderless: Some(false),
+        }
+    }
+
+    fn launch(&self, config: &BTreeMap<String, String>, persist: bool, host: &mut Host<'_>) {
+        let mut message = MessageToPlugin::new(if persist {
+            "toggle_persisted_tooltip"
+        } else {
+            "launch_tooltip_if_not_launched"
+        })
+        .with_plugin_url("yinz:OWN_URL")
+        .with_plugin_config(config.clone());
+        message
+            .plugin_config
+            .insert("is_tooltip".into(), "true".into());
+        if persist {
+            message.message_args.insert("persist".into(), String::new());
+        }
+        message.new_plugin_args = Some(NewPluginArgs {
+            pane_title: Some(format!("{:?}", self.mode.mode)),
+            ..Default::default()
+        });
+        message.floating_pane_coordinates = Some(self.coordinates());
+        send(host, PluginCommand::MessageToPlugin(message));
+    }
+
+    fn mouse(&self, mouse: Mouse, host: &mut Host<'_>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.active) else {
+            return;
+        };
+        let target = match mouse {
+            Mouse::LeftClick(0, col) => self
+                .regions
+                .iter()
+                .find(|r| r.columns.contains(&col))
+                .map(|r| r.target)
+                .filter(|t| *t != Target::Tab(self.tabs[index].position)),
+            Mouse::ScrollUp(_) => Some(Target::Tab(
+                self.tabs[(index + 1).min(self.tabs.len() - 1)].position,
+            )),
+            Mouse::ScrollDown(_) => Some(Target::Tab(self.tabs[index.saturating_sub(1)].position)),
+            _ => None,
+        };
+        match target {
+            Some(Target::HostSession) => send(host, PluginCommand::FocusHostSession),
+            Some(Target::Tab(position)) => {
+                if let Ok(n) = u32::try_from(position.get())
+                    && let Some(n) = n.checked_add(1)
+                {
+                    send(host, PluginCommand::SwitchTabTo(TabNumber::new(n)));
+                }
+            },
+            None => {},
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct CompactBar {
+    id: PluginId,
+    client: ClientId,
+    hostname: String,
+    config: BTreeMap<String, String>,
+    views: HashMap<ClientId, View>,
+    own_tab: Option<TabPosition>,
+    selected: bool,
+    tooltip: bool,
+    first: bool,
+    persisted: bool,
+}
+
+fn send(host: &mut Host<'_>, command: PluginCommand) {
+    if let Err(error) = host.command(command) {
+        host.log(&error.to_string());
+    }
+}
+
+impl CompactBar {
+    fn shared(&self) -> bool {
+        !self.tooltip
+            && self.config.contains_key("tooltip")
+            && self
+                .config
+                .get("shared")
+                .is_some_and(|v| v.trim() == "true")
+    }
+
+    fn actor(&self, host: &mut Host<'_>) -> Option<ClientId> {
+        if !self.shared() {
+            return Some(self.client);
+        }
+        host.get_plugin_ids()
+            .map(|ids| ids.client_id)
+            .map_err(|e| host.log(&e.to_string()))
+            .ok()
+    }
+
+    fn install(&mut self, actor: ClientId, host: &mut Host<'_>) {
+        let Some(key) = self.config.get("tooltip") else {
+            return;
+        };
+        let view = self.views.entry(actor).or_default();
+        if view.installed {
+            return;
+        }
+        let key = serde_json::Value::String(key.clone());
+        let binding = format!(
+            r#"
+        keybinds {{
+            shared {{
+                bind {key} {{
+                  MessagePlugin "compact-bar" {{
+                      name "toggle_tooltip"
+                      tooltip {key}
+                      payload "{actor}"
+                  }}
+                }}
+            }}
+        }}
+    "#
+        );
+        match host.command(PluginCommand::Reconfigure(binding, false)) {
+            Ok(_) => view.installed = true,
+            Err(e) => host.log(&e.to_string()),
+        }
+    }
+}
+
+impl Plugin for CompactBar {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: true,
+        pipe: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, config: BTreeMap<String, String>, host: &mut Host<'_>) {
+        let ids = match host.get_plugin_ids() {
+            Ok(ids) => ids,
+            Err(e) => {
+                host.log(&e.to_string());
+                return;
+            },
+        };
+        self.id = ids.plugin_id;
+        self.client = ids.client_id;
+        self.hostname = ids.hostname;
+        self.config = config;
+        self.tooltip = self.config.get("is_tooltip").is_some_and(|v| v == "true");
+        self.first = self.tooltip;
+        send(host, PluginCommand::SetSelectable(false));
+        let mut events = vec![
+            EventType::TabUpdate,
+            EventType::ModeUpdate,
+            EventType::InitialKeybinds,
+        ];
+        if !self.tooltip {
+            events.extend([
+                EventType::PaneUpdate,
+                EventType::Mouse,
+                EventType::CopyToClipboard,
+                EventType::InputReceived,
+                EventType::SystemClipboardFailure,
+            ]);
+        }
+        send(host, PluginCommand::Subscribe(events.into_iter().collect()));
+        if !self.tooltip {
+            self.install(self.client, host);
+        }
+    }
+
+    fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
+        self.first = false;
+        if let Event::PaneUpdate(manifest) = event {
+            if self.tooltip || !self.config.contains_key("tooltip") {
+                return false;
+            }
+            self.own_tab = manifest
+                .panes
+                .iter()
+                .filter_map(|(tab, panes)| {
+                    panes
+                        .iter()
+                        .any(|p| p.id == PaneId::Plugin(self.id))
+                        .then_some(*tab)
+                })
+                .min();
+            let selected = manifest.panes.values().flatten().any(|p| {
+                p.process.plugin_url.as_deref() == Some("yinz:compact-bar")
+                    && p.geometry.outer.x != p.geometry.content.x
+            });
+            return std::mem::replace(&mut self.selected, selected) != selected;
+        }
+        let Some(actor) = self.actor(host) else {
+            return false;
+        };
+        let view = self.views.entry(actor).or_default();
+        let changed = match event {
+            Event::InitialKeybinds(keys) => {
+                if !keys.is_empty() {
+                    view.mode.keybinds = keys;
+                }
+                true
+            },
+            Event::TabUpdate(tabs) => {
+                let Some(tab) = tabs.iter().find(|t| t.active) else {
+                    return false;
+                };
+                if self.tooltip && view.active().map(|t| t.position) != Some(tab.position) {
+                    send(
+                        host,
+                        PluginCommand::BreakPanesToTabWithIndex(
+                            vec![PaneId::Plugin(self.id)],
+                            tab.position,
+                            false,
+                        ),
+                    );
+                }
+                if view.tabs == tabs {
+                    return false;
+                }
+                view.tabs = tabs;
+                true
+            },
+            Event::ModeUpdate(mut info) => {
+                if info.keybinds.is_empty() {
+                    info.keybinds = view.mode.keybinds.clone();
+                }
+                let mode = info.mode;
+                let previous = view.mode.mode;
+                let changed = view.mode != info;
+                let transient = mode != info.base_mode.unwrap_or(InputMode::Normal)
+                    && !matches!(
+                        mode,
+                        InputMode::Locked
+                            | InputMode::EnterSearch
+                            | InputMode::RenameTab
+                            | InputMode::RenamePane
+                            | InputMode::Prompt
+                            | InputMode::Tmux
+                            | InputMode::Select
+                    );
+                view.mode = info;
+                if self.tooltip {
+                    if !self.persisted && !transient {
+                        send(host, PluginCommand::CloseSelf);
+                    } else if self.persisted || previous != mode {
+                        send(
+                            host,
+                            PluginCommand::ChangeFloatingPanesCoordinates(vec![(
+                                PaneId::Plugin(self.id),
+                                view.coordinates(),
+                            )]),
+                        );
+                        send(
+                            host,
+                            PluginCommand::RenamePluginPane(self.id, format!("{mode:?}")),
+                        );
+                    }
+                } else if transient && self.config.contains_key("tooltip") {
+                    view.launch(&self.config, false, host);
+                }
+                changed
+            },
+            _ if self.tooltip => false,
+            Event::Mouse(mouse) => {
+                view.mouse(mouse, host);
+                false
+            },
+            Event::CopyToClipboard(dest) => view.copied.replace(dest) != Some(dest),
+            Event::SystemClipboardFailure => {
+                view.failed = true;
+                true
+            },
+            Event::InputReceived => {
+                let changed = view.copied.is_some() || view.failed;
+                view.failed = false;
+                view.copied = None;
+                changed
+            },
+            _ => false,
+        };
+        // Input may arrive before the replacement frame.
+        if changed {
+            view.regions.clear();
+        }
+        changed
+    }
+
+    fn pipe(&mut self, msg: PipeMessage, host: &mut Host<'_>) -> bool {
+        if !msg.is_private {
+            return false;
+        }
+        if self.tooltip {
+            if msg.name == "toggle_persisted_tooltip" {
+                if self.first && !msg.args.contains_key("compact_dismiss") {
+                    self.persisted = true;
+                    self.first = !msg.args.contains_key("compact_open");
+                } else {
+                    self.first = false;
+                    send(host, PluginCommand::CloseSelf);
+                }
+            }
+            return false;
+        }
+        if !self.config.contains_key("tooltip") {
+            return false;
+        }
+        if self.shared() && msg.name == "compact_detach" {
+            if let Some(id) = msg.payload.and_then(|s| s.parse().ok()) {
+                self.views.remove(&ClientId::new(id));
+            }
+            return false;
+        }
+        let Some(actor) = self.actor(host) else {
+            return false;
+        };
+        match msg.name.as_str() {
+            "compact_attach" if self.shared() => self.install(actor, host),
+            "toggle_tooltip" if msg.payload == Some(actor.to_string()) => {
+                if let Some(view) = self.views.get(&actor)
+                    && let Some(tab) = view.active()
+                    && self.own_tab == Some(tab.position)
+                {
+                    view.launch(&self.config, true, host);
+                }
+            },
+            _ => {},
+        }
+        false
+    }
+
+    fn render(&mut self, rows: usize, cols: usize, host: &mut Host<'_>) -> String {
+        let Some(actor) = self.actor(host) else {
+            return String::new();
+        };
+        let view = self.views.entry(actor).or_default();
+        view.regions.clear();
+        if rows == 0 || cols == 0 {
+            return String::new();
+        }
+        if self.tooltip {
+            return TooltipLayout::new(&view.mode).render(rows, cols);
+        }
+        if view.failed || view.copied.is_some() {
+            let text = match view.copied {
+                Some(CopyDestination::Command) => "Text piped to external command",
+                Some(CopyDestination::Primary) => "Text copied to system primary selection",
+                Some(CopyDestination::System) => "Text copied to system clipboard",
+                None => " Error using the system clipboard.",
+            };
+            return serialize_text(
+                &Text::new(clip(text, cols).into_owned())
+                    .opaque()
+                    .color_all(2),
+            ) + &crate::common_ui::fill_line(
+                view.mode.style.colors.text_unselected.background,
+            );
+        }
+        let frame = render_bar(
+            &view.mode,
+            &view.tabs,
+            &self.hostname,
+            self.config.get("tooltip").map(String::as_str),
+            self.selected,
+            cols,
+        );
+        view.regions = frame.regions;
+        frame.output
     }
 }
 

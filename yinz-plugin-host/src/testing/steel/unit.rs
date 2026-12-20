@@ -627,7 +627,6 @@ macro_rules! builtin_scheme_suites {
 builtin_scheme_suites! {
     Unit;
     scheme_builtin_agent_opencode_unit => "agent-opencode",
-    scheme_builtin_compact_bar_unit => "compact-bar",
 }
 builtin_scheme_suites! {
     Integration;

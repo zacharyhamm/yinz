@@ -1350,6 +1350,11 @@ fn source_lock_blocked(directory: &std::path::Path) -> bool {
 }
 
 fn write_generation(tree: &std::path::Path, name: &str, marker: &str) {
+    let declaration = if name == "agent-opencode.scm" {
+        ""
+    } else {
+        "(yinz-declare-pane)"
+    };
     std::fs::create_dir_all(tree).unwrap();
     std::fs::write(
         tree.join("value.scm"),
@@ -1360,7 +1365,7 @@ fn write_generation(tree: &std::path::Path, name: &str, marker: &str) {
         tree.join(name),
         format!(
             r#"
-        (yinz-declare-pane)
+        {declaration}
         (require "./value.scm")
         (define label (string-append "entry-{marker}/" dependency "/" (yinz-plugin-location)))
         (define parent-label (string-append "parent/" label))
@@ -1618,7 +1623,7 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
         let plugins = data_dir.join("plugins");
         let tree = plugins.join("builtins");
         let name = if case == "tag" {
-            "compact-bar.scm"
+            "agent-opencode.scm"
         } else {
             "probe.scm"
         };
@@ -1636,7 +1641,7 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
         }
         let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
             if case == "tag" {
-                "yinz:compact-bar"
+                "yinz:agent-opencode"
             } else {
                 "file:probe.scm"
             },
@@ -1701,7 +1706,7 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
             });
         }
         assert!(context.declare_pane(&test.bridge.senders).unwrap());
-        assert_eq!(context.prefetched_declaration, Some(true));
+        assert_eq!(context.prefetched_declaration, Some(case != "tag"));
         assert_eq!(context.prefetched_source.as_ref().unwrap().path, entry);
         assert_eq!(context.data_owner, owner);
         assert_eq!(context.plugin_config.location, config.location);

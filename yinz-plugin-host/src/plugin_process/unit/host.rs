@@ -447,6 +447,17 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
                 }
                 continue;
             }
+            if name == "agent-service" {
+                // Both installed consumers start the shared service in their session.
+                for consumer in ["new-agent", "context-menu"] {
+                    let source = std::fs::read_to_string(
+                        installed.join(format!("{consumer}.integration.test.scm")),
+                    )
+                    .unwrap();
+                    assert!(source.contains("yinz:agent-service"), "{consumer}");
+                }
+                continue;
+            }
             // The per-tag installed integration test exercises the SDK process.
             assert!(
                 driver.is_file() && !driver.is_symlink(),
@@ -596,7 +607,7 @@ fn builtin_imports_come_from_the_retained_generation() {
     use std::fs;
     use yinz_runtime::builtin_generation::{builtin_path, pin_session_generation};
 
-    const TAG: &str = "compact-bar";
+    const TAG: &str = "agent-opencode";
     let data = tempfile::tempdir().unwrap();
     let data = data.path().canonicalize().unwrap();
     let plugins = data.join("plugins");
@@ -607,8 +618,7 @@ fn builtin_imports_come_from_the_retained_generation() {
         fs::write(
             &entry,
             format!(
-                r#"(yinz-declare-pane)
-                (require "./unseen.scm")
+                r#"(require "./unseen.scm")
                 (define initial {value})
                 (define (render rows columns)
                   (string-append (number->string (+ initial unseen)) "|" (yinz-plugin-location)

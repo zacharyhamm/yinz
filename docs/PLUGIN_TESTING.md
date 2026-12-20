@@ -48,8 +48,9 @@ URL syntax: encode literal `#`, `?`, and `%` characters in filenames.
 
 Run any one case from the repository root. The inventory checks compare the
 case table with the required tags and installed drivers. Only source-backed
-builtins have Scheme entrypoints. The shared-test, status-bar and tab-bar drivers exercise
-bundled Rust SDK panes through their URLs. Status-bar and tab-bar unit tests are in
+builtins have Scheme entrypoints. The shared-test, compact-bar, status-bar and tab-bar drivers exercise
+bundled Rust SDK panes through their URLs. Compact-bar, status-bar and tab-bar unit tests are in
+`yinz-builtins/src/unit/compact_bar.rs`,
 `yinz-builtins/src/unit/status_bar.rs` and
 `yinz-builtins/src/unit/tab_bar.rs`. The session-palette, layout-palette, plugin-palette and
 configuration-palette drivers do the same for background palette providers.
@@ -69,7 +70,7 @@ installation. The last command builds the feature-only Rust fixture and stages
 its driver in a temporary installation.
 
 ```sh
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_compact_bar$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_compact_bar(_stale)?$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_shared_test$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_strider$/)' --no-tests fail
 cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_builtin_strider_stale$/)' --no-tests fail
@@ -880,7 +881,7 @@ help for that attachment and key. Shared parents use the callback client from `G
 handle the internal `compact_attach` and `compact_detach` pipes. Keep mode,
 keys, active tab and display rows per callback client.
 
-The Rust renderer in #798 must use `MessageToPlugin` with the original
+The bundled SDK plugin uses `MessageToPlugin` with the original
 `yinz:OWN_URL`, no destination ID, the copied configuration with
 `is_tooltip=true`, and either `launch_tooltip_if_not_launched` or
 `toggle_persisted_tooltip`. The host binds the child to the live attachment.

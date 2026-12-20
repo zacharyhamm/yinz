@@ -113,6 +113,11 @@ fn installed_builtin_status_bar_stale() {
 }
 
 #[test]
+fn installed_builtin_compact_bar_stale() {
+    run_builtin_with_stale_source("compact-bar");
+}
+
+#[test]
 fn installed_builtin_tab_bar_stale() {
     run_builtin_with_stale_source("tab-bar");
 }
@@ -154,6 +159,23 @@ builtin_cases! {
 }
 
 fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
+    for file in [
+        "compact-bar.scm",
+        "compact-bar.test.scm",
+        "bar/keys.scm",
+        "bar/style.scm",
+        "bar/compact-render.scm",
+        "bar/compact-tooltip.scm",
+    ] {
+        assert!(
+            !data
+                .join("plugins/builtins")
+                .join(file)
+                .try_exists()
+                .unwrap(),
+            "{file}"
+        );
+    }
     let required = BTreeSet::from([
         "compact-bar",
         "tab-bar",

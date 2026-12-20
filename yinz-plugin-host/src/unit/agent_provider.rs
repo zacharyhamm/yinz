@@ -18,10 +18,9 @@ fn inspection_reads_selected_installed_source_and_imports_again() {
     }
     for kind in ["first", "second"] {
         std::fs::write(root.join("provider.scm"), format!("(provide agent-provider) (define agent-provider (hash \"kind\" \"{kind}\" \"executable\" \"/usr/bin/true\"))")).unwrap();
-        for selector in [opencode.to_str().unwrap(), "yinz:compact-bar"] {
-            let provider = inspect_agent_provider(selector, data.path()).unwrap();
-            assert_eq!(provider.kind, kind);
-        }
+        let provider = inspect_agent_provider(opencode.to_str().unwrap(), data.path()).unwrap();
+        assert_eq!(provider.kind, kind);
+        assert!(inspect_agent_provider("yinz:compact-bar", data.path()).is_err());
         assert_eq!(
             inspect_agent_provider("yinz:agent-opencode", data.path()).unwrap(),
             embedded

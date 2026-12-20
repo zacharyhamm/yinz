@@ -75,14 +75,6 @@ mod tests;
 mod configuration_tests;
 
 #[cfg(test)]
-#[path = "unit/bars.rs"]
-mod bar_tests;
-
-#[cfg(test)]
-#[path = "unit/compact_bar.rs"]
-mod compact_bar_tests;
-
-#[cfg(test)]
 #[path = "unit/fixture.rs"]
 mod fixture_tests;
 

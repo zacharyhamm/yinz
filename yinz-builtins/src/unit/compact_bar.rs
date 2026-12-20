@@ -410,3 +410,67 @@ fn compact_tooltip_sizes_literals_and_tiny_viewports() {
         yinz_plugin_sdk::ui::serialize_table_with_coordinates(&table, 0, 0, None, Some(1),)
     );
 }
+
+#[test]
+fn compact_shared_key_labels_and_group_filter() {
+    use crate::bar_hints::{mode_bindings, own_key};
+    use yinz_plugin_sdk::types::internal_ids::TabNumber;
+    let key = KeyWithModifier::new;
+    assert_eq!(
+        key(BareKey::Char('A')),
+        key(BareKey::Char('a')).with_shift_modifier()
+    );
+    let left = key(BareKey::Left);
+    assert_eq!(
+        super::key_label(&left.clone().with_ctrl_modifier().with_shift_modifier()),
+        "Ctrl Shift ←"
+    );
+    assert_eq!(
+        own_key(vec![
+            key(BareKey::Char('a')).with_alt_modifier(),
+            key(BareKey::Right),
+            left.clone()
+        ]),
+        [left]
+    );
+    let mut mode = bindings(
+        InputMode::Tab,
+        &[
+            ('g', vec![Action::NewTabGroup]),
+            ('m', vec![Action::MovePaneToNextTabGroup]),
+            (
+                '2',
+                vec![Action::GoToTabInGroup {
+                    index: TabNumber::new(2),
+                }],
+            ),
+        ],
+    );
+    assert_eq!(mode_bindings(&mode, mode.mode).len(), 3);
+    mode.tab_groups = Some(false);
+    assert_eq!(mode_bindings(&mode, mode.mode), [&mode.keybinds[0].1[2]]);
+}
+
+#[test]
+fn compact_plugin_and_pipe_bindings() {
+    use yinz_plugin_sdk::types::input::layout::{PluginAlias, RunPluginOrAlias};
+    let launch = Action::LaunchPlugin {
+        plugin: RunPluginOrAlias::Alias(PluginAlias::new("configuration", &None, None)),
+        should_float: false,
+        should_open_in_place: false,
+        close_replaced_pane: false,
+        skip_cache: false,
+        cwd: None,
+        no_focus: false,
+        tab_id: None,
+    };
+    let pipe:Action=serde_json::from_value(serde_json::json!({"KeybindPipe":{"name":"fixture_message","launch_new":false,"skip_cache":false}})).unwrap();
+    let mode = bindings(
+        InputMode::Session,
+        &[('a', vec![launch]), ('b', vec![pipe.clone()])],
+    );
+    assert_eq!(rows(&mode), ["<a> Configuration"]);
+    let keys =
+        crate::bar_hints::action_keys(&crate::bar_hints::mode_bindings(&mode, mode.mode), &[pipe]);
+    assert_eq!(keys, [KeyWithModifier::new(BareKey::Char('b'))]);
+}

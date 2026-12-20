@@ -73,7 +73,11 @@ impl Builtin {
 }
 
 pub const BUILTINS: &[Builtin] = &[
-    Builtin::steel("compact-bar", PanePolicy::Always),
+    Builtin {
+        tag: "compact-bar",
+        destination: Destination::Sdk,
+        pane: PanePolicy::Always,
+    },
     Builtin {
         tag: "tab-bar",
         destination: Destination::Sdk,

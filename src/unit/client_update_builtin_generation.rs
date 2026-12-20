@@ -18,23 +18,18 @@ fn install_scheme(data: &Path, release: &str) {
         format!(r#"(provide generation-value) (define generation-value "import-{release}")"#),
     )
     .unwrap();
-    for tag in ["agent-opencode", "compact-bar"] {
-        let declaration = if tag == "compact-bar" {
-            "(yinz-declare-pane)"
-        } else {
-            ""
-        };
-        fs::write(
-            tree.join(format!("{tag}.scm")),
-            format!(
-                r#"{declaration}
+    fs::write(
+        tree.join("agent-opencode.scm"),
+        format!(
+            r#"
 (require "./generation-value.scm")
-(define (load config) (yinz-log (string-append "entry-{release}/{tag}/" generation-value)))
-(define (render rows columns) "")"#,
-            ),
-        )
-        .unwrap();
-    }
+(define (load config)
+  (yinz-log (string-append "entry-{release}/agent-opencode/" generation-value "/"
+                           (number->string (yinz-wall-clock-ms)))))
+(define (render rows columns) "")"#
+        ),
+    )
+    .unwrap();
 }
 
 fn retained_artifact(variable: &str) -> PathBuf {
@@ -314,7 +309,13 @@ fn cli(fixture: &Fixture, session: &str, args: &[&str]) {
     );
 }
 
-fn wait_for_guest(fixture: &Fixture, session: &str, target: &str, marker: &str) {
+fn wait_for_guest(
+    fixture: &Fixture,
+    session: &str,
+    target: &str,
+    marker: &str,
+    since: Option<u128>,
+) {
     wait_for(marker, || {
         let (status, stdout, _) = supervise(
             fixture
@@ -329,11 +330,23 @@ fn wait_for_guest(fixture: &Fixture, session: &str, target: &str, marker: &str) 
         }
         let record: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         let output = record["output"].as_str().unwrap_or_default();
-        (record["plugins"][0]["state"] == "running" && output.contains(marker)).then_some(())
+        let (_, suffix) = output.rsplit_once(marker)?;
+        // Reload can leave the previous worker's log visible.
+        if let Some(start) = since {
+            let stamp = suffix.split(|c: char| !c.is_ascii_digit()).next()?;
+            if stamp.parse::<u128>().ok()? < start {
+                return None;
+            }
+        }
+        (record["plugins"][0]["state"] == "running").then_some(())
     });
 }
 
 fn load_scheme(fixture: &Fixture, session: &str, tag: &str, release: &str) {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
     let url = format!("yinz:{tag}");
     cli(
         fixture,
@@ -344,7 +357,8 @@ fn load_scheme(fixture: &Fixture, session: &str, tag: &str, release: &str) {
         fixture,
         session,
         &url,
-        &format!("entry-{release}/{tag}/import-{release}"),
+        &format!("entry-{release}/{tag}/import-{release}/"),
+        Some(since),
     );
 }
 
@@ -368,6 +382,7 @@ fn sdk(fixture: &Fixture, session: &str, reload: bool, token: &str) {
         session,
         SDK_ALIAS,
         &format!("sdk-load {token} {SDK_URL}"),
+        None,
     );
 }
 
@@ -515,16 +530,19 @@ fn exchange(rollback: bool) {
 
     sdk(&a, "generation-a", true, "cleaned");
     attached.wait_for("cleaned:");
-    load_scheme(&a, "generation-a", "compact-bar", "A");
-    let before: BTreeSet<_> = steel_children(b_inventory.server_pid).into_keys().collect();
-    load_scheme(&b, "generation-b", "compact-bar", "B");
-    if rollback {
-        let (pid, path) = wait_for("fresh replacement Steel worker", || {
-            let mut fresh = steel_children(b_inventory.server_pid);
+    let reload = |fixture: &Fixture, session: &str, server, release: &str| {
+        let before: BTreeSet<_> = steel_children(server).into_keys().collect();
+        load_scheme(fixture, session, "agent-opencode", release);
+        wait_for("fresh replacement Steel worker", || {
+            let mut fresh = steel_children(server);
             fresh.retain(|pid, _| !before.contains(pid));
             assert!(fresh.len() <= 1, "{fresh:?}");
             fresh.into_iter().next()
-        });
+        })
+    };
+    reload(&a, "generation-a", a_inventory.server_pid, "A");
+    let (pid, path) = reload(&b, "generation-b", b_inventory.server_pid, "B");
+    if rollback {
         assert!(
             !path.as_os_str().is_empty(),
             "missing executable path for {pid:?}"

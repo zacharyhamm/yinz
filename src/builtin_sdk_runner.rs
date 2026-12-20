@@ -79,6 +79,9 @@ static RUNNERS: &[(&str, Runner)] = &[
     ("status-bar", || {
         yinz_plugin_sdk::run(yinz_builtins::status_bar::StatusBar::default())
     }),
+    ("compact-bar", || {
+        yinz_plugin_sdk::run(yinz_builtins::compact_bar::CompactBar::default())
+    }),
     ("tab-bar", || {
         yinz_plugin_sdk::run(yinz_builtins::tab_bar::TabBar::default())
     }),
