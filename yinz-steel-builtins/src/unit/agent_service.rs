@@ -1349,7 +1349,8 @@ fn summary_of_another_servers_run_is_written_only_after_it_ended() {
 
 #[test]
 fn unsaved_adoption_never_closes_a_run_whose_pane_returned_to_its_source() {
-    for local_entry in [false, true] {
+    for (local_entry, source_writes) in [(false, false), (true, false), (false, true), (true, true)]
+    {
         let mut runtime = run_service();
         runtime
             .invoke("own", vec![json!("host"), json!("destination")])
@@ -1377,14 +1378,19 @@ fn unsaved_adoption_never_closes_a_run_whose_pane_returned_to_its_source() {
             .unwrap();
         runtime.invoke("release", vec![json!(8)]).unwrap();
 
-        // The source has its pane back and commits the live run before the stale close.
-        let mut entries = vec![original, result_entry(2, "source")];
-        let live = handoff_run("host", "source", &entries);
-        runtime.invoke("set-store", vec![live, json!(11)]).unwrap();
+        let mut entries = vec![original];
+        if source_writes {
+            entries.push(result_entry(2, "source"));
+            let live = handoff_run("host", "source", &entries);
+            runtime.invoke("set-store", vec![live, json!(11)]).unwrap();
+        }
         runtime.invoke("persist-now", vec![]).unwrap();
 
         if local_entry {
-            entries.push(result_entry(3, "destination"));
+            entries.push(result_entry(
+                if source_writes { 3 } else { 2 },
+                "destination",
+            ));
         }
         let settled = runtime.invoke("snapshot", vec![]).unwrap();
         let stored = &settled["stored"];

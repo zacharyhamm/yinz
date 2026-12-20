@@ -280,9 +280,13 @@
   (define id (hash-ref run "id"))
   (define expected (as-map-get "run-revisions" id 0))
   (define released (as-map-get "released-runs" id #f))
-  ;; The base names the owner in the stored row. After an unsaved rename that is not our name.
-  (define stored-owner (if base
-      (hash "host_id" (hash-ref base "host_id") "yinz_session_name" (hash-ref base "yinz_session_name")) (as-owner)))
+  ;; A released adoption must conflict even if the live source has not written again.
+  (define adoption (as-map-get "adoptions" id #f))
+  (define stored-owner (cond
+      ((and adoption base (not (summary-open? base)))
+        (hash "host_id" (as-get "host") "yinz_session_name" adoption))
+      (base (hash "host_id" (hash-ref base "host_id") "yinz_session_name" (hash-ref base "yinz_session_name")))
+      (else (as-owner))))
   (define mutations (list (if (and released (> expected 0))
         (as-model "RunOwnedMutation" run stored-owner expected) (as-model "RunMutation" run expected))))
   (define previous (as-map-get "persisted" id 0))
