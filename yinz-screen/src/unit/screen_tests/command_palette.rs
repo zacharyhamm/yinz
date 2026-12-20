@@ -10470,15 +10470,18 @@ impl SourceView {
     }
 
     /// Choose the highlighted row, whose action fails with `error`.
-    fn fail(&mut self, error: &str) {
+    fn fail(&mut self, error: &str) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         use yinz_types::command_palette::{Command, Message};
         let _ = self.messages();
         self.key(BareKey::Enter);
-        let scope = self
-            .messages()
-            .into_iter()
-            .find_map(|message| match message {
-                Message::Execute { scope, .. } => Some(scope),
+        let (scope, request) = self
+            .requests
+            .try_iter()
+            .find_map(|(instruction, _)| match instruction {
+                PluginInstruction::PluginPalette(delivery) => match delivery.message {
+                    Message::Execute { scope, .. } => Some((scope, delivery.active.unwrap())),
+                    _ => None,
+                },
                 _ => None,
             })
             .expect("the row's action");
@@ -10487,6 +10490,7 @@ impl SourceView {
             scope,
             result: Err(error.into()),
         });
+        request
     }
 
     fn highlighted(&self) -> Option<String> {
@@ -10649,7 +10653,7 @@ fn plugin_palette_refresh_removes_only_the_error_it_resolves() {
         assert!(frame.contains("Check failed"), "{frame}");
     }
 
-    view.fail("SSH unavailable");
+    let request = view.fail("SSH unavailable");
     let frame = refresh(&mut view, Some("Still checking"));
     assert!(frame.contains("SSH unavailable"), "{frame}");
     let frame = answer(&mut view, resolved("Still checking", Some("Check failed")));
@@ -10658,10 +10662,36 @@ fn plugin_palette_refresh_removes_only_the_error_it_resolves() {
         view.screen
             .plugin_palette_instruction(Instruction::ErrorResolved {
                 client: CLIENT,
+                request: request.clone(),
                 error: error.into(),
             });
         let frame = view.paint();
         assert_eq!(frame.contains("SSH unavailable"), shown, "{frame}");
+    }
+}
+
+#[test]
+fn plugin_palette_late_save_keeps_the_retry_warning() {
+    use yinz_bus::command_palette::Instruction;
+    let mut view = SourceView::open(screen());
+    view.discovered();
+    view.reply(&["a"]);
+    view.paint();
+    let warning = "Session save was not confirmed in time";
+    let first = view.fail(warning);
+    assert!(view.paint().contains(warning));
+    let retry = view.fail(warning);
+    assert!(view.paint().contains(warning));
+    // A failed retry sends no correction. Only its own success could clear this warning.
+    for (request, shown) in [(first, true), (retry, false)] {
+        view.screen
+            .plugin_palette_instruction(Instruction::ErrorResolved {
+                client: CLIENT,
+                request,
+                error: warning.into(),
+            });
+        let frame = view.paint();
+        assert_eq!(frame.contains(warning), shown, "{frame}");
     }
 }
 

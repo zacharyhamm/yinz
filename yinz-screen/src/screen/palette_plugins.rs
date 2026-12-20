@@ -640,10 +640,14 @@ impl Screen {
                 }
                 false
             },
-            Instruction::ErrorResolved { client, error } => {
+            Instruction::ErrorResolved {
+                client,
+                request,
+                error,
+            } => {
                 let state = self.palette.command_palettes.get_mut(&client);
                 state.is_some_and(|state| {
-                    state.widget.resolve_error(&error, None);
+                    state.widget.resolve_execution_error(&error, &request);
                     true
                 })
             },
@@ -1276,7 +1280,7 @@ impl Screen {
                     self.refresh_plugin_palette(client, false);
                     return true;
                 },
-                Err(error) => state.widget.set_error(error),
+                Err(error) => state.widget.set_execution_error(error, pending.active),
                 Ok(reply) => {
                     state.release(&self.core.bus.senders, client, &pending.provider, &reply);
                     state

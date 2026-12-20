@@ -20,6 +20,7 @@ use nucleo_matcher::{
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
     Matcher, Utf32Str,
 };
+use std::sync::{atomic::AtomicBool, Arc};
 use yinz_types::keys::{BareKey, KeyModifier, KeyWithModifier};
 use yinz_types::pane_size::Viewport;
 use yinz_types::position::Position;
@@ -255,7 +256,7 @@ fn status_text(entry: &Entry) -> String {
 }
 
 enum PaletteError {
-    Message(String),
+    Message(String, Option<Arc<AtomicBool>>),
     /// What the status row `id` said when the user chose it.
     Status {
         id: String,
@@ -270,7 +271,7 @@ enum PaletteError {
 impl PaletteError {
     fn footer(&self, width: usize) -> String {
         match self {
-            Self::Message(message) | Self::Status { text: message, .. } => message.clone(),
+            Self::Message(message, _) | Self::Status { text: message, .. } => message.clone(),
             Self::Number { bounds, label } => {
                 // Never clip a bound into a different number when the palette shrinks.
                 if terminal_width(bounds) > width {
@@ -1417,13 +1418,26 @@ impl CommandPalette {
     /// Remove `message` if it is the error on screen, and show `replacement` instead. A different
     /// error stays.
     pub fn resolve_error(&mut self, message: &str, replacement: Option<String>) {
-        if matches!(&self.frame.error, Some(PaletteError::Message(shown)) if shown == message) {
-            self.frame.error = replacement.map(PaletteError::Message);
+        if matches!(&self.frame.error, Some(PaletteError::Message(shown, _)) if shown == message) {
+            self.frame.error = replacement.map(|text| PaletteError::Message(text, None));
         }
     }
 
     pub fn set_error(&mut self, error: String) {
-        self.frame.error = Some(PaletteError::Message(error));
+        self.frame.error = Some(PaletteError::Message(error, None));
+    }
+
+    pub fn set_execution_error(&mut self, error: String, request: Arc<AtomicBool>) {
+        self.frame.error = Some(PaletteError::Message(error, Some(request)));
+    }
+
+    pub fn resolve_execution_error(&mut self, message: &str, request: &Arc<AtomicBool>) {
+        if let Some(PaletteError::Message(shown, Some(origin))) = &self.frame.error
+            && shown == message
+            && Arc::ptr_eq(origin, request)
+        {
+            self.clear_error();
+        }
     }
 
     pub fn back(&mut self) -> Outcome {
@@ -2500,7 +2514,7 @@ impl CommandPalette {
                 layout.border,
                 input,
                 match error {
-                    Some(PaletteError::Message(message)) => Some(message),
+                    Some(PaletteError::Message(message, _)) => Some(message),
                     _ => None,
                 },
                 *busy || *pending,

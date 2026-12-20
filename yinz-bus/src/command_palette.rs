@@ -82,9 +82,10 @@ pub enum Instruction {
         client: ClientId,
         scope: Scope,
     },
-    /// What `error` told the user is no longer true.
+    /// Only the originating execution can retract its warning.
     ErrorResolved {
         client: ClientId,
+        request: Arc<AtomicBool>,
         error: String,
     },
     Timeout {

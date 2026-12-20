@@ -29,6 +29,7 @@ fn unconfirmed(request: Option<Arc<AtomicBool>>) -> (Screen, NotificationEnd) {
 fn a_late_save_takes_back_the_palettes_error_after_it_is_shown() {
     let request = Arc::new(AtomicBool::new(true));
     let (screen, mut completion) = unconfirmed(Some(request.clone()));
+    let (retry_screen, mut retry) = unconfirmed(Some(Arc::new(AtomicBool::new(false))));
     completion.confirm();
     drop(completion);
     // The plugin's reply has not reached the screen, so there is no error to take back yet.
@@ -38,25 +39,20 @@ fn a_late_save_takes_back_the_palettes_error_after_it_is_shown() {
     assert!(
         matches!(
             &resolved,
-            ScreenInstruction::CommandPalette(Instruction::ErrorResolved { error, .. })
-                if error == UNCONFIRMED
+            ScreenInstruction::CommandPalette(Instruction::ErrorResolved { error, request: origin, .. })
+                if error == UNCONFIRMED && Arc::ptr_eq(origin, &request)
         ),
         "{resolved:?}"
     );
     let (notice, _) = screen.recv_timeout(ANSWER).unwrap();
     assert!(
-        matches!(&notice, ScreenInstruction::Notify(text, ..) if text == "Session saved"),
+        matches!(&notice, ScreenInstruction::Notify(text, ..) if text == "Earlier session save completed"),
         "{notice:?}"
     );
-}
-
-#[test]
-fn a_save_that_fails_late_leaves_the_error() {
-    let (screen, mut completion) = unconfirmed(Some(Arc::new(AtomicBool::new(false))));
-    completion.set_error_message("No space left on device".into());
-    drop(completion);
+    retry.set_error_message("No space left on device".into());
+    drop(retry);
     assert_eq!(
-        screen.recv_timeout(ANSWER).unwrap_err(),
+        retry_screen.recv_timeout(ANSWER).unwrap_err(),
         channels::RecvTimeoutError::Disconnected
     );
 }

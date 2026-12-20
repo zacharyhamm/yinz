@@ -610,9 +610,13 @@ fn report_late_save(
             log::warn!("The palette did not handle the reply to a late session save");
         }
         for instruction in [
-            ScreenInstruction::CommandPalette(Instruction::ErrorResolved { client, error }),
+            ScreenInstruction::CommandPalette(Instruction::ErrorResolved {
+                client,
+                request,
+                error,
+            }),
             ScreenInstruction::Notify(
-                "Session saved".into(),
+                "Earlier session save completed".into(),
                 Some(PaneId::Plugin(plugin)),
                 None,
                 None,
