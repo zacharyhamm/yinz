@@ -1,7 +1,9 @@
 (require "./testing/common.scm")
+;; Wait for a layout's list row before typing. Its bare name can match a toast or pane title while
+;; the list is still opening, when the palette ignores typed text.
 (define (open-layout-actions)
   (s-key "Ctrl Alt p") (s-text "Layouts") (test-wait-for-text "› Layouts…") (s-key "Enter")
-  (test-wait-for-text "palette-layout") (s-text "palette-layout") (test-wait-for-text "› palette-layout") (s-key "Enter")
+  (test-wait-for-text "palette-layout — Custom") (s-text "palette-layout") (test-wait-for-text "› palette-layout") (s-key "Enter")
   (test-wait-for-text "Open layout in new tabs"))
 (test "layout palette saves edits applies and deletes a layout in a real session"
   (hash "grants" '("OpenFiles" "RunCommands" "OpenTerminalsOrPlugins")) (lambda ()
@@ -60,7 +62,7 @@
     (test-wait-for-text "already exists")
     (s-key "Ctrl Alt p") (test-wait-for "palette closes" (lambda () (not (string-contains? (s-screen) "Save imported layout"))))
     (s-key "Ctrl Alt p") (s-text "Layouts") (test-wait-for-text "› Layouts…") (s-key "Enter")
-    (test-wait-for-text "imported") (s-text "imported") (test-wait-for-text "› imported") (s-key "Enter")
+    (test-wait-for-text "imported — Custom") (s-text "imported") (test-wait-for-text "› imported") (s-key "Enter")
     (test-wait-for-text "Open layout in new tabs")
     (s-text "Delete layout") (test-wait-for-text "› Delete layout…") (s-key "Enter")
     (test-wait-for-text "Permanently removes this saved layout file")
@@ -70,5 +72,5 @@
         (not (string-contains? (s-screen) "Permanently removes this saved layout file"))))
     (s-key "Ctrl Alt p") (test-wait-for "palette closes" (lambda () (not (string-contains? (s-screen) "Delete layout"))))
     (s-key "Ctrl Alt p") (s-text "Layouts") (test-wait-for-text "› Layouts…") (s-key "Enter")
-    (test-wait-for-text "imported") (s-text "imported") (test-wait-for-text "› imported") (s-key "Enter")
+    (test-wait-for-text "imported — Custom") (s-text "imported") (test-wait-for-text "› imported") (s-key "Enter")
     (test-wait-for-text "Open layout in new tabs")))

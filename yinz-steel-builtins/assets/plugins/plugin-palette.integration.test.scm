@@ -9,15 +9,16 @@
   (test-wait-for "fixture panes listed" (lambda () (= count (length (fixture-panes)))))
   (fixture-panes))
 (define (listed? id) (t-any (lambda (pane) (= (hash-ref pane "id") id)) (fixture-panes)))
+(define (fixture-row? marker)
+  (t-any (lambda (line) (and (string-contains? line marker) (string-contains? line "palette-fixture.scm")))
+    (split-many (s-screen) "\n")))
 (define (select-fixture . query)
-  ;; The inventory arrives asynchronously; typing before it opens loses the search query.
-  (test-wait-for-text "palette-fixture.scm")
+  ;; The inventory arrives asynchronously; typing before it opens loses the search query. Wait for
+  ;; its row: the filename alone also matches the title of the fixture's pane behind the palette.
+  (test-wait-for "fixture plugin listed" (lambda () (fixture-row? "[plugin_")))
   (s-text (if (null? query) "palette-fixture.scm" (car query)))
   (test-wait-for "fixture plugin result selected"
-    (lambda () (t-any (lambda (line)
-          (and (string-contains? line (string-append "› " (if (null? query) "[plugin_" (car query))))
-            (string-contains? line "palette-fixture.scm")))
-        (split-many (s-screen) "\n"))))
+    (lambda () (fixture-row? (string-append "› " (if (null? query) "[plugin_" (car query))))))
   (s-key "Enter"))
 (test "plugin palette resolves relative files and plugin cwd after the shell changes directory" (lambda ()
     (define home (s-fixture (hash
