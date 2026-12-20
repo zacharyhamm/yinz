@@ -304,7 +304,9 @@ fn configuration_rust_pane_matches_recorded_leader_edits() {
     replay.viewports(MODIFIERS);
     replay.keys(&["Down", "Space"]);
     replay.viewports(&[
-        (60, &[11, 12, 13, 14, 15]),
+        (120, &[29]),
+        (100, &[29]),
+        (60, &[11, 12, 13, 14, 15, 19]),
         (34, &[0, 7, 8, 9, 10, 11]),
         (20, &[5]),
     ]);

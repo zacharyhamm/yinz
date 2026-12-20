@@ -378,17 +378,6 @@ pub(crate) struct Pair {
     _root: tempfile::TempDir,
 }
 impl Pair {
-    pub(crate) fn new(name: &str, configuration: BTreeMap<String, String>) -> Self {
-        Self::with_host(name, configuration, Arc::new(default_reply), None)
-    }
-    pub(crate) fn with_host(
-        name: &str,
-        configuration: BTreeMap<String, String>,
-        responder: Responder,
-        clock: Option<Arc<AtomicU64>>,
-    ) -> Self {
-        Self::with_hosts(name, configuration, responder.clone(), responder, clock)
-    }
     pub(crate) fn with_hosts(
         name: &str,
         configuration: BTreeMap<String, String>,
@@ -533,9 +522,6 @@ impl Pair {
         assert_eq!(actual, expected, "update decision for {event:?}");
         self.commands_for_event(matches!(event, Event::AgentEvent(_)))
     }
-    pub(crate) fn key(&mut self, key: &str) -> Vec<Value> {
-        self.event(Event::Key(key.parse().unwrap()))
-    }
     pub(crate) fn pipe(&mut self, message: PipeMessage) {
         let actual = self.steel.pipe(&message);
         let expected = self.wasm.pipe(&message);
@@ -551,11 +537,6 @@ impl Pair {
             &cells(&actual, rows, cols, &self.mode),
             &format!("{rows}x{cols}"),
         );
-    }
-    pub(crate) fn viewports(&mut self) {
-        for (rows, cols) in [(30, 120), (30, 100), (20, 60), (12, 34), (6, 20)] {
-            self.render(rows, cols);
-        }
     }
 }
 

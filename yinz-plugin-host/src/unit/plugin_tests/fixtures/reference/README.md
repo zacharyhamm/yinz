@@ -155,6 +155,7 @@ ownership. These are the only intended differences:
 - The pane refuses a leader that the keyboard cannot send, so the replay says that it can send
   exact chords.
 - With Alt Esc as the toggle of a keymap that has none in Select mode, the pane changes nothing.
+- During unlock capture, the footer explains how to replace the key or cancel with Esc.
 - It shows an applied leader at once and no leader for an empty keymap. The original showed the
   former leader in both cases.
 - A line that does not fit is clipped, has a shorter form, or wraps within the pane. The original
