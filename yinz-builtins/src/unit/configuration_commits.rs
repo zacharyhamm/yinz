@@ -2,8 +2,10 @@
 //! they did draft arrives, and nothing else is listed.
 //!
 //! It compares the layers value by value and shares no code with the comparison that it checks.
+//! The host is a model that stores every node as it is, which allows many drafts.
+//! `configuration_commits.rs` in `yinz-steel-builtins` checks fewer drafts with the real one.
 
-use super::super::tests::{layers, written};
+use super::super::tests::{layers, settled, written};
 use super::*;
 use serde_json::json;
 
@@ -344,12 +346,9 @@ fn check(
     case: &str,
 ) {
     let state = draft.snapshot();
-    let commit = match draft.commit(destination.clone()) {
-        Ok(Pending::Ready(commit)) => commit,
-        Ok(Pending::Preview(preview)) => {
-            let after = written(state, &preview.request());
-            preview.finish(&after).unwrap()
-        },
+    let pending = draft.commit(destination.clone());
+    let commit = match pending.and_then(|pending| settled(state, pending, written)) {
+        Ok(commit) => commit,
         Err(error) => {
             counts.refused += 1;
             panic!("{case}: {error}");

@@ -1,6 +1,6 @@
 use crate::{
     configuration_drafts::{
-        is_chord_node, key, startup_only, Draft, Layer, NodeId, Pending, PendingChange,
+        is_chord_node, key, startup_only, Commit, Draft, Layer, NodeId, Pending, PendingChange,
         Replacement, Scalar,
     },
     session_palette::single_line,
@@ -365,13 +365,7 @@ fn review(draft: Draft) -> Result<Form, Error> {
 }
 
 fn submit(host: &mut Host<'_>, draft: &Draft, destination: Destination) -> Response {
-    let commit = match draft.commit(destination).map_err(message)? {
-        Pending::Ready(commit) => commit,
-        Pending::Preview(preview) => {
-            let result = send(host, preview.request())?;
-            preview.finish(&result).map_err(message)?
-        },
-    };
+    let commit = prepare_commit(host, draft, destination)?;
     let replaces = replaced_values(commit.replaces());
     let edit = commit.into_edit();
     if replaces.is_empty() {
@@ -383,6 +377,25 @@ fn submit(host: &mut Host<'_>, draft: &Draft, destination: Destination) -> Respo
     );
     form.description = replaces;
     show(form)
+}
+
+/// Ask the host what the edit does until that is known. Nothing is written.
+fn prepare_commit(
+    host: &mut Host<'_>,
+    draft: &Draft,
+    destination: Destination,
+) -> Result<Commit, Error> {
+    let mut pending = draft.commit(destination).map_err(message)?;
+    loop {
+        let preview = match pending {
+            Pending::Ready(commit) => return Ok(commit),
+            Pending::Preview(preview) => preview,
+        };
+        pending = match send(host, preview.request()) {
+            Ok(result) => preview.finish(&result).map_err(message)?,
+            Err(error) => preview.refused().map_err(message)?.ok_or(error)?,
+        };
+    }
 }
 
 fn write(host: &mut Host<'_>, edit: Edit) -> Response {

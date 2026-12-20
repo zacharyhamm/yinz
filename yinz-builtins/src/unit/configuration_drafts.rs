@@ -893,24 +893,36 @@ pub(crate) fn written(state: &ConfigurationSnapshot, edit: &Edit) -> Configurati
 
 /// Finish a commit against the result that [`written`] gives.
 fn committed(draft: &Draft, destination: Destination) -> Commit {
-    match draft.commit(destination).unwrap() {
-        Pending::Ready(commit) => commit,
-        Pending::Preview(preview) => {
-            let request = preview.request();
-            assert!(request.preview);
-            let commit = preview
-                .finish(&written(draft.snapshot(), &request))
-                .unwrap();
-            assert_eq!(
-                commit.clone().into_edit(),
-                Edit {
-                    preview: false,
-                    ..request
-                }
-            );
-            commit
-        },
+    settled(
+        draft.snapshot(),
+        draft.commit(destination).unwrap(),
+        written,
+    )
+    .unwrap()
+}
+
+/// Answer every request of a commit with `host`.
+pub(crate) fn settled(
+    state: &ConfigurationSnapshot,
+    mut pending: Pending,
+    host: impl Fn(&ConfigurationSnapshot, &Edit) -> ConfigurationSnapshot,
+) -> Result<Commit> {
+    loop {
+        pending = match pending {
+            Pending::Ready(commit) => return Ok(commit),
+            Pending::Preview(preview) => {
+                let request = preview.request();
+                assert!(request.preview);
+                preview.finish(&host(state, &request))?
+            },
+        };
     }
+}
+
+/// Finish a commit whose edit leaves `after` behind.
+fn finished(preview: Preview, after: &ConfigurationSnapshot) -> Result<Commit> {
+    let pending = preview.finish(after)?;
+    settled(after, pending, written)
 }
 
 /// Every listed value as `path @ layer = names or values`.
@@ -1070,19 +1082,6 @@ fn wider_commits_keep_the_errors_that_are_not_about_layers() {
     );
     assert!(draft.commit(Destination::Permanent).is_ok());
 
-    // Chord spellings that the host cannot tell apart in a replay.
-    let state = layers(
-        keymap(vec![binding(&["Ctrl a"], &["Quit"])]),
-        keymap(vec![binding(&["ctrl a"], &["Quit"])]),
-        keymap(vec![binding(&["Ctrl a"], &["Quit"])]),
-    );
-    let mut draft = open_draft(&state, "keybinds");
-    let id = at(&draft, &[0, 0, 0]);
-    let change = draft.stage_replace(id, leaf("Copy")).unwrap();
-    draft.apply(change, true).unwrap();
-    let narrow = draft.edit(Destination::Session).unwrap_err().to_string();
-    refused(&draft, Destination::Session, &narrow);
-
     // A reset that overlaps the entry written by the same draft.
     let state = snapshot(section("plugins", vec![location("a", "1")]));
     let mut draft = open_draft(&state, "plugins");
@@ -1128,10 +1127,10 @@ fn commits_list_the_bindings_of_other_layers_that_they_replace() {
     let state = layers(keys("Quit"), grouped, keys("Quit"));
     let mut draft = open_draft(&state, "keybinds");
     draft.remove(at(&draft, &[0, 1])).unwrap();
-    if let Ok(Pending::Preview(preview)) = draft.commit(Destination::Session) {
-        let after = written(&state, &preview.request());
-        assert_eq!(preview.finish(&after).unwrap().replaces(), []);
-    }
+    // Only the whole section has a path for both spellings. Client 2 has another action for
+    // the chord that nobody edited.
+    let target = "keybinds/normal/bind:[\"ctrl a\"] @ 2 = [\"Quit\"]";
+    assert_eq!(listed(&draft, Destination::Session), [target]);
 }
 
 #[test]
@@ -1313,33 +1312,31 @@ fn resets_list_only_what_the_host_preview_changes() {
         let pending = preview(&reset(&state), destination.clone());
         assert_eq!(pending.request().reset, [["flag"]]);
         assert!(pending.request().patches.is_empty());
-        assert_eq!(pending.finish(&state).unwrap().replaces(), []);
+        assert_eq!(finished(pending, &state).unwrap().replaces(), []);
 
         // A session override hides a saved value, which the reset keeps.
         let state = setting_layers(false, false, true);
         let after = setting_layers(true, true, true);
         let pending = preview(&reset(&state), destination.clone());
-        assert_eq!(pending.finish(&after).unwrap().replaces(), []);
+        assert_eq!(finished(pending, &after).unwrap().replaces(), []);
 
         // Only client 2 had a value that nobody saw.
         let state = setting_layers(false, true, true);
         let after = setting_layers(false, false, true);
         let pending = preview(&reset(&state), destination.clone());
-        let commit = pending.finish(&after).unwrap();
+        let commit = finished(pending, &after).unwrap();
         assert_eq!(commit.replaces().len(), 1);
         assert_eq!(commit.replaces()[0].layer, Layer::Client("2".into()));
 
         let mut other = after.clone();
         other.revision = "another".into();
-        assert!(preview(&reset(&state), destination).finish(&other).is_err());
+        assert!(finished(preview(&reset(&state), destination), &other).is_err());
     }
     // The same override over a managed value, which a permanent reset removes.
     let state = setting_layers(false, false, true);
     let mut after = setting_layers(true, true, true);
     after.saved.clear();
-    let commit = preview(&reset(&state), Destination::Permanent)
-        .finish(&after)
-        .unwrap();
+    let commit = finished(preview(&reset(&state), Destination::Permanent), &after).unwrap();
     assert_eq!(
         commit.replaces(),
         [Replacement {
@@ -1364,7 +1361,7 @@ fn resetting_a_section_names_the_entries_it_changes() {
         let pending = preview(&draft, destination);
         assert!(pending.request().patches.is_empty());
         let after = layers(plugins("1"), plugins("1"), plugins("1"));
-        let commit = pending.finish(&after).unwrap();
+        let commit = finished(pending, &after).unwrap();
         assert_eq!(commit.replaces().len(), 1);
         assert_eq!(commit.replaces()[0].path, ["plugins", "b"]);
         assert_eq!(commit.replaces()[0].current, [location("b", "2")]);
@@ -1380,9 +1377,7 @@ fn permanent_patches_follow_the_preview_when_another_file_wins() {
     // A later file keeps its own value. The write changes neither the file nor client 2, and
     // client 1 gets that value instead of the drafted one.
     let after = layers(plugins("3"), plugins("2"), plugins("3"));
-    let commit = preview(&draft, Destination::Permanent)
-        .finish(&after)
-        .unwrap();
+    let commit = finished(preview(&draft, Destination::Permanent), &after).unwrap();
     let changed = |commit: &Commit| -> Vec<(Layer, Vec<Node>)> {
         let replaces = commit.replaces().iter();
         replaces
@@ -1391,9 +1386,11 @@ fn permanent_patches_follow_the_preview_when_another_file_wins() {
     };
     let client = |id: &str, value| (Layer::Client(id.into()), vec![location("a", value)]);
     assert_eq!(changed(&commit), [client("1", "1")]);
-    let commit = preview(&draft, Destination::Permanent)
-        .finish(&layers(plugins("3"), plugins("3"), plugins("3")))
-        .unwrap();
+    let commit = finished(
+        preview(&draft, Destination::Permanent),
+        &layers(plugins("3"), plugins("3"), plugins("3")),
+    )
+    .unwrap();
     assert_eq!(changed(&commit), [client("1", "1"), client("2", "2")]);
 }
 
@@ -1403,7 +1400,7 @@ fn a_setting_that_another_file_overrides_is_refused() {
     let mut draft = open_draft(&setting_layers(true, true, true), "flag");
     draft.set_scalar("Disabled").unwrap();
     let pending = preview(&draft, Destination::Permanent);
-    let error = pending.finish(&setting_layers(true, true, true));
+    let error = finished(pending, &setting_layers(true, true, true));
     let error = error.unwrap_err().to_string();
     assert!(error.contains("Nothing was saved"), "{error}");
     assert!(error.contains("flag"), "{error}");
@@ -2263,4 +2260,75 @@ fn unchanged_sections_save_their_order_and_their_absence() {
     let draft = open_draft(&state, "overlay_tab_plugins");
     let commit = committed(&draft, Destination::Permanent);
     assert!(commit.into_edit().patches.is_empty());
+}
+
+#[test]
+fn edits_of_entries_that_a_layer_repeats_write_the_entry_around_them() {
+    let action = |text: &str| node("WriteChars", vec![json!(text)], vec![]);
+    let menu = |actions: &[&str]| {
+        let actions = actions.iter().map(|text| action(text)).collect();
+        section("context_menu", vec![node("First", vec![], actions)])
+    };
+    let state = layers(menu(&["1"]), menu(&["1"]), menu(&["1", "2"]));
+    let mut draft = open_draft(&state, "context_menu");
+    let id = at(&draft, &[0, 0]);
+    draft.set_argument(id, 0, Scalar::Text, "ls").unwrap();
+    let commit = committed(&draft, Destination::Session);
+    assert_eq!(commit.replaces(), []);
+    let path = ["context_menu", "First", "WriteChars"];
+    assert_eq!(commit.into_edit().patches, [patch(&path, action("ls"))]);
+    assert_eq!(
+        listed(&draft, Destination::Permanent),
+        ["context_menu/First/WriteChars @ saved = [\"\\\"1\\\"\", \"\\\"2\\\"\"]"]
+    );
+    let commit = committed(&draft, Destination::Permanent);
+    assert_eq!(
+        commit.into_edit().patches,
+        [patch(&path[..1], menu(&["ls"]))]
+    );
+
+    // After a reload nothing tells which of the two actions the user edited.
+    let fresh = Rc::new(refreshed(menu(&["1", "2"])));
+    let rebased = draft.rebase(fresh).unwrap();
+    assert_eq!(rebased.root().unwrap().node(), menu(&["ls"]));
+    for destination in BOTH {
+        let found = listed(&rebased, destination);
+        assert!(
+            found[0].starts_with("context_menu/First/WriteChars @"),
+            "{found:?}"
+        );
+    }
+
+    // A reset cannot grow to the entry around it, so the error names that entry.
+    let mut draft = open_draft(&state, "context_menu");
+    draft.reset(at(&draft, &[0, 0]), true).unwrap();
+    let error = draft
+        .commit(Destination::Permanent)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "Reset First instead. WriteChars cannot be reset on its own."
+    );
+}
+
+#[test]
+fn values_inside_a_hook_that_a_layer_disables_write_the_whole_hook() {
+    let hooks = |plugin: &str, cwd: &str| {
+        let cwd = node("cwd", vec![json!(cwd)], vec![]);
+        let hook = node("agent_exit", vec![json!(plugin)], vec![cwd]);
+        section("hooks", vec![hook])
+    };
+    let disabled = section("hooks", vec![node("agent_exit", vec![json!("")], vec![])]);
+    let state = layers(hooks("x", "1"), hooks("x", "1"), disabled);
+    let mut draft = open_draft(&state, "hooks");
+    let id = at(&draft, &[0, 0]);
+    draft.set_argument(id, 0, Scalar::Text, "2").unwrap();
+    let commit = committed(&draft, Destination::Permanent);
+    assert_eq!(commit.replaces().len(), 1);
+    assert_eq!(commit.replaces()[0].layer, Layer::Saved);
+    let [patch] = &commit.into_edit().patches[..] else {
+        panic!("one hook was edited");
+    };
+    assert_eq!(patch.path, ["hooks", "agent_exit"]);
 }

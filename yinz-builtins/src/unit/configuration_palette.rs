@@ -2,6 +2,7 @@ use super::*;
 use crate::configuration_drafts::tests::{
     binding, keymap, layers, leaf, location, node, refreshed, section, snapshot, written,
 };
+use std::collections::VecDeque;
 use yinz_plugin_sdk::{
     palette::{Command, Context, Message, Reply, Scope},
     protocol,
@@ -26,7 +27,10 @@ struct Editor {
     state: ConfigurationSnapshot,
     /// Answers the next preview in place of [`written`].
     preview: Option<ConfigurationSnapshot>,
-    refusal: Option<String>,
+    /// Refuse the next edits with these errors.
+    refusals: VecDeque<String>,
+    /// How the host stores a node that it is given.
+    respell: fn(&mut Node),
     previews: Vec<Edit>,
     writes: Vec<Edit>,
     /// The view on screen, or the final reply.
@@ -43,7 +47,8 @@ impl Editor {
             script: vec![],
             state,
             preview: None,
-            refusal: None,
+            refusals: VecDeque::new(),
+            respell: |_| {},
             previews: vec![],
             writes: vec![],
             view: Value::Null,
@@ -95,19 +100,21 @@ impl Editor {
             };
         };
         let edit: Edit = serde_json::from_value(edit.clone()).unwrap();
-        if let Some(refusal) = self.refusal.take() {
+        if let Some(refusal) = self.refusals.pop_front() {
             return Err(refusal);
         }
         if edit.revision != self.state.revision {
             return Err("Configuration changed. Reload before applying your draft.".into());
         }
+        let mut result = written(&self.state, &edit);
+        let nodes = result.clients.values_mut().chain([&mut result.saved]);
+        nodes.flatten().for_each(self.respell);
         if edit.preview {
-            let result = self.preview.take();
-            let result = result.unwrap_or_else(|| written(&self.state, &edit));
+            let result = self.preview.take().unwrap_or(result);
             self.previews.push(edit);
             return snapshot(&result);
         }
-        self.state = written(&self.state, &edit);
+        self.state = result;
         self.state.revision.push('+');
         self.state.notice = "Applied".into();
         self.writes.push(edit);
@@ -655,7 +662,7 @@ fn resets_preview_their_effect_at_the_revision_of_the_form() {
     let mut editor = Editor::open(settings(false, false, true), "mouse_mode");
     editor.choose("reset");
     let form = editor.view.clone();
-    editor.refusal = Some("The disk is gone".into());
+    editor.refusals = ["The disk is gone".into()].into();
     let error = editor.try_submit(json!({"destination": PERMANENT}));
     assert_eq!(error.unwrap_err(), "The disk is gone");
     assert_eq!(editor.view, form);
@@ -1623,4 +1630,82 @@ fn many_long_replaced_values_still_fit_in_one_reply() {
     assert!(description.ends_with("more values"), "{description}");
     editor.approve();
     assert_eq!(editor.written().reset, [["plugins"]]);
+}
+
+/// A plugin alias with a nested working directory.
+fn alias(location: &str, cwd: &str) -> Node {
+    Node {
+        children: vec![node("cwd", vec![json!(cwd)], vec![])],
+        ..self::location("a", location)
+    }
+}
+
+/// Change the working directory of the only alias to `/new` and open the commit form.
+fn edit_alias(editor: &mut Editor) {
+    editor.choose("entry:0");
+    editor.choose("children");
+    editor.choose("entry:0");
+    editor.choose("edit");
+    editor.submit(json!({"name": "cwd", "arg:0": "/new"}));
+    editor.choose("save");
+}
+
+#[test]
+fn a_value_that_the_host_respells_is_saved_without_a_question() {
+    let plugins = |cwd: &str| section("plugins", vec![alias("x", cwd)]);
+    let respell: fn(&mut Node) = |section| {
+        let cwd = &mut section.children[0].children[0].arguments[0];
+        if cwd == "/new" {
+            *cwd = json!("/NEW");
+        }
+    };
+    for (destination, theirs) in [(SESSION, "/old"), (PERMANENT, "/old"), (PERMANENT, "/else")] {
+        let state = layers(plugins("/old"), plugins(theirs), plugins("/old"));
+        let mut editor = Editor::open(state, "plugins");
+        editor.respell = respell;
+        edit_alias(&mut editor);
+        editor.apply(destination);
+        assert_eq!(editor.view["type"], "complete", "{}", editor.view);
+        // The second request shows how the host stores the draft.
+        assert_eq!(editor.previews.len(), 2);
+        let form = &editor.previews[1];
+        assert_eq!(form.destination, Destination::Session);
+        assert_eq!(form.patches, [set(&["plugins"], Some(plugins("/new")))]);
+        assert_eq!(
+            editor.written().patches,
+            [set(
+                &["plugins", "a", "cwd"],
+                Some(node("cwd", vec![json!("/new")], vec![]))
+            )]
+        );
+        assert_eq!(editor.state.clients["2"], [plugins("/NEW")]);
+    }
+}
+
+#[test]
+fn an_edit_that_the_host_refuses_is_tried_as_a_whole_entry_and_section() {
+    let plugins = |cwd: &str| section("plugins", vec![alias("x", cwd)]);
+    let state = layers(plugins("/old"), plugins("/old"), plugins("/old"));
+    let open = |refusals: &[&str]| {
+        let mut editor = Editor::open(state.clone(), "plugins");
+        edit_alias(&mut editor);
+        editor.refusals = refusals.iter().map(|&text| text.to_owned()).collect();
+        editor
+    };
+    for (refusals, path) in [
+        (&["1"][..], &["plugins", "a"][..]),
+        (&["1", "2"], &["plugins"]),
+    ] {
+        let mut editor = open(refusals);
+        editor.apply(PERMANENT);
+        assert_eq!(editor.view["type"], "complete", "{}", editor.view);
+        assert_eq!(editor.written().patches[0].path, path);
+        assert_eq!(editor.state.saved, [plugins("/new")]);
+    }
+    let mut editor = open(&["1", "2", "3"]);
+    let form = editor.view.clone();
+    let error = editor.try_submit(json!({"destination": PERMANENT}));
+    assert_eq!(error.unwrap_err(), "3");
+    assert_eq!(editor.view, form);
+    assert!(editor.writes.is_empty());
 }

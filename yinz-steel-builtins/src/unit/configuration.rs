@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use serde_json::{json, Value};
 use yinz_builtins::configuration_drafts::{Commit, Draft, Layer, NodeId, Pending, Scalar};
@@ -532,11 +532,19 @@ fn configuration_draft_repairs_replace_session_only_chords() {
     }
 }
 
+/// What the files hold, the configuration they give, and what the host offers to edit in it.
+type Files = (editor::Disk, Config, ConfigurationSnapshot);
+
+/// The host after an edit, what it shows then, and what it would write to the managed file.
+type Staged = (Host, ConfigurationSnapshot, Option<(String, Config)>);
+
 /// A session with real configuration files that applies edits in the order the server does.
 struct Host {
     dir: tempfile::TempDir,
     clients: BTreeMap<String, Config>,
     overrides: Vec<Patch>,
+    /// The files and what they say. Reading them takes most of the time.
+    read: RefCell<Option<Rc<Files>>>,
 }
 
 impl Host {
@@ -548,6 +556,7 @@ impl Host {
             dir,
             clients: BTreeMap::new(),
             overrides: vec![],
+            read: RefCell::default(),
         };
         let saved = host.saved();
         let other = Config::from_kdl(second, Some(saved.clone())).unwrap();
@@ -559,19 +568,27 @@ impl Host {
         let directory = self.dir.path().join("config.d");
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join(name), text).unwrap();
+        self.read.take();
     }
 
-    fn disk(&self) -> editor::Disk {
-        editor::Disk::read(
-            Some(&self.dir.path().join("config.kdl")),
-            Some(self.dir.path()),
-            &yinz_runtime::ConfigSearch::empty(),
-        )
-        .unwrap()
+    fn read(&self) -> Rc<Files> {
+        let mut read = self.read.borrow_mut();
+        let read = read.get_or_insert_with(|| {
+            let disk = editor::Disk::read(
+                Some(&self.dir.path().join("config.kdl")),
+                Some(self.dir.path()),
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
+            let (_, saved, _) = disk.preview(&[], &[]).unwrap();
+            let shown = draft_snapshot(&saved, &saved, vec![]);
+            Rc::new((disk, saved, shown))
+        });
+        read.clone()
     }
 
     fn saved(&self) -> Config {
-        self.disk().preview(&[], &[]).unwrap().1
+        self.read().1.clone()
     }
 
     fn client(&self, id: &str) -> Config {
@@ -583,20 +600,33 @@ impl Host {
     }
 
     fn inspect_with(&self, saved: &Config) -> ConfigurationSnapshot {
-        let mut state = draft_snapshot(saved, saved, self.overrides.clone());
-        state.clients = self
-            .clients
-            .keys()
-            .map(|id| {
-                let nodes = editor::inspection_document(&self.client(id), None, true).unwrap();
-                (id.clone(), nodes)
-            })
-            .collect();
-        state
+        self.try_inspect_with(saved).unwrap()
     }
 
-    fn stage(&self, edit: &Edit) -> (Self, ConfigurationSnapshot, Option<(String, Config)>) {
-        let patches = editor::normalize_patches(&edit.patches).unwrap();
+    fn try_inspect_with(&self, saved: &Config) -> Result<ConfigurationSnapshot, String> {
+        let mut state = self.read().2.clone();
+        state.overrides.clone_from(&self.overrides);
+        state.saved = editor::inspection_document(saved, None, false)?;
+        state.clients = self
+            .clients
+            .iter()
+            .map(|(id, config)| {
+                let config = editor::apply(config, &self.overrides)?;
+                Ok((
+                    id.clone(),
+                    editor::inspection_document(&config, None, true)?,
+                ))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(state)
+    }
+
+    fn stage(&self, edit: &Edit) -> Staged {
+        self.try_stage(edit).unwrap()
+    }
+
+    fn try_stage(&self, edit: &Edit) -> Result<Staged, String> {
+        let patches = editor::normalize_patches(&edit.patches)?;
         let expanded = |path: &Vec<String>| editor::expand_binding_paths(path).unwrap();
         let reset: Vec<_> = edit.reset.iter().flat_map(expanded).collect();
         let patched = patches.iter().map(|patch| patch.path.clone());
@@ -605,6 +635,7 @@ impl Host {
             dir: tempfile::tempdir().unwrap(),
             clients: self.clients.clone(),
             overrides: self.overrides.clone(),
+            read: RefCell::new(Some(self.read())),
         };
         staged
             .overrides
@@ -621,11 +652,11 @@ impl Host {
         }
         if edit.destination == Destination::Session {
             staged.overrides.extend(patches);
-            let snapshot = staged.inspect_with(&self.saved());
-            return (staged, snapshot, None);
+            let snapshot = staged.try_inspect_with(&self.saved())?;
+            return Ok((staged, snapshot, None));
         }
-        let (fragment, saved, underlay) = self.disk().preview(&patches, &reset).unwrap();
-        let nodes = editor::document(&saved).unwrap();
+        let (fragment, saved, underlay) = self.read().0.preview(&patches, &reset)?;
+        let nodes = editor::document(&saved)?;
         let saved_patches: Vec<_> = touched
             .iter()
             .map(|path| Patch {
@@ -635,41 +666,50 @@ impl Host {
             })
             .collect();
         for config in staged.clients.values_mut() {
-            *config = editor::apply(config, &saved_patches).unwrap();
+            *config = editor::apply(config, &saved_patches)?;
         }
-        let snapshot = staged.inspect_with(&saved);
-        (staged, snapshot, Some((fragment, underlay)))
+        let snapshot = staged.try_inspect_with(&saved)?;
+        Ok((staged, snapshot, Some((fragment, underlay))))
     }
 
     fn write(&mut self, edit: &Edit) {
         let (staged, _, write) = self.stage(edit);
         if let Some((fragment, underlay)) = write {
-            let overlay = self.disk().overlay;
-            Config::try_write_editor_fragment(&overlay, &fragment, underlay, || Ok(())).unwrap();
+            let overlay = &self.read().0.overlay;
+            Config::try_write_editor_fragment(overlay, &fragment, underlay, || Ok(())).unwrap();
+            self.read.take();
         }
         self.clients = staged.clients;
         self.overrides = staged.overrides;
     }
 
-    /// Ask for the preview where the draft needs one, as the palette does.
+    /// Answer the requests of a commit, as the palette does.
     fn commit(&self, draft: &Draft, destination: Destination) -> Commit {
-        match draft.commit(destination).unwrap() {
-            Pending::Ready(commit) => {
-                // This edit was compared without a preview, so it has to mean the same.
-                let edit = commit.clone().into_edit();
-                let (_, after, _) = self.stage(&edit);
-                for nodes in after.clients.values() {
-                    for patch in &edit.patches {
-                        let found = editor::find_node(nodes, &patch.path);
-                        assert_eq!(found, patch.node.as_ref(), "{:?}", patch.path);
-                    }
-                }
-                commit
-            },
-            Pending::Preview(preview) => {
-                let (_, after, _) = self.stage(&preview.request());
-                preview.finish(&after).unwrap()
-            },
+        self.try_commit(draft, destination).unwrap()
+    }
+
+    fn try_commit(&self, draft: &Draft, destination: Destination) -> Result<Commit, String> {
+        self.settle(
+            draft
+                .commit(destination)
+                .map_err(|error| error.to_string())?,
+        )
+    }
+
+    fn settle(&self, mut pending: Pending) -> Result<Commit, String> {
+        let text = |error: &dyn std::fmt::Display| error.to_string();
+        loop {
+            let preview = match pending {
+                Pending::Ready(commit) => return Ok(commit),
+                Pending::Preview(preview) => preview,
+            };
+            pending = match self.try_stage(&preview.request()) {
+                Ok((_, after, _)) => preview.finish(&after).map_err(|error| text(&error))?,
+                Err(refusal) => {
+                    let next = preview.refused().map_err(|error| text(&error))?;
+                    next.ok_or(refusal)?
+                },
+            };
         }
     }
 
@@ -1262,7 +1302,7 @@ fn configuration_settings_are_saved_as_submitted_or_refused() {
             .unwrap();
         let (_, after, _) = host.stage(&all);
         for (name, preview) in pending {
-            let commit = preview.finish(&after).unwrap();
+            let commit = host.settle(preview.finish(&after).unwrap()).unwrap();
             assert_eq!(replaced(&commit), [], "{name}");
         }
     }
@@ -1274,11 +1314,7 @@ fn configuration_settings_are_saved_as_submitted_or_refused() {
     ] {
         let mut draft = overridden.draft(name);
         draft.set_scalar(input).unwrap();
-        let Pending::Preview(preview) = draft.commit(Destination::Permanent).unwrap() else {
-            panic!("a permanent write needs a preview");
-        };
-        let (_, after, _) = overridden.stage(&preview.request());
-        let result = preview.finish(&after);
+        let result = overridden.try_commit(&draft, Destination::Permanent);
         assert_eq!(result.is_err(), refused, "{name} {input}: {result:?}");
     }
 }
@@ -1359,7 +1395,7 @@ fn configuration_default_edits_and_resets_list_nothing() {
                 },
             };
             assert_eq!(pending.request().reset, [[setting.name.clone()]]);
-            let commit = pending.finish(&after).unwrap();
+            let commit = host.settle(pending.finish(&after).unwrap()).unwrap();
             assert_eq!(replaced(&commit), [], "{}", setting.name);
         }
     }
@@ -1567,3 +1603,164 @@ fn configuration_palette_lists_the_full_default_configuration() {
     let last = modes.children.last().unwrap();
     assert!(!query(&format!("keybinding {}", last.name), &snapshot).is_empty());
 }
+
+/// The host respells each of these values or leaves it out, because it is the default.
+#[test]
+fn configuration_lone_edits_in_another_spelling_ask_nothing() {
+    let host = Host::new("ui { pane_frames { rounded_corners true; }; }\n", "");
+    let asks_nothing = |draft: &Draft, case: &str| {
+        for destination in BOTH {
+            if destination == Destination::Session && draft.name() == "env" {
+                continue;
+            }
+            let commit = host.commit(draft, destination.clone());
+            assert_eq!(replaced(&commit), [], "{case} {destination:?}");
+            let (_, after, _) = host.stage(&commit.into_edit());
+            assert_ne!(after.clients, draft.snapshot().clients, "{case}");
+        }
+    };
+    let state = host.inspect();
+    let added = |section: &str, node: Node| {
+        let mut draft = host.draft(section);
+        let root = draft.root().unwrap();
+        let change = draft.stage_insert(root.id(), root.children().len(), node);
+        draft.apply(change.unwrap(), false).unwrap();
+        draft
+    };
+    let parsed = |value: Value| serde_json::from_value::<Node>(value).unwrap();
+    let alias = state.templates["plugins"][0].clone();
+    assert_eq!(alias.properties["location"], "file:/path/to/plugin.scm");
+    asks_nothing(&added("plugins", alias), "alias");
+    asks_nothing(
+        &added(
+            "overlay_tab_plugins",
+            parsed(json!({"name": "yinz:strider"})),
+        ),
+        "tab",
+    );
+    asks_nothing(
+        &added("env", parsed(json!({"name": "A", "arguments": [1]}))),
+        "env",
+    );
+    for action in ["SwitchToMode", "Resize"] {
+        let argument = if action == "Resize" {
+            "increase left"
+        } else {
+            "Locked"
+        };
+        let action = node(action, json!([argument]), vec![]);
+        let item = added(
+            "context_menu",
+            parsed(node("Mine", json!([]), vec![action])),
+        );
+        asks_nothing(&item, argument);
+    }
+
+    let mut draft = host.draft("ui");
+    let frames = draft.root().unwrap().children()[0].clone();
+    let corners = frames.children()[0].id();
+    draft
+        .set_argument(corners, 0, Scalar::Boolean, "Disabled")
+        .unwrap();
+    asks_nothing(&draft, "corners");
+
+    let mut draft = host.draft("background_opacity");
+    draft.set_scalar("42").unwrap();
+    asks_nothing(&draft, "opacity");
+}
+
+/// Each action that the palette offers for a binding, as it offers it.
+#[test]
+fn configuration_bindings_with_offered_actions_ask_nothing() {
+    let host = Host::new(
+        "keybinds clear-defaults=true { normal { bind \"Ctrl a\" { Copy; }; }; }",
+        "",
+    );
+    let locked = node("SwitchToMode", json!(["Locked"]), vec![]);
+    let left = node("Resize", json!(["increase left"]), vec![]);
+    let typed = [locked, left].map(|action| serde_json::from_value(action).unwrap());
+    let actions = host.inspect().actions;
+    assert!(actions.len() > 100);
+    let mut stored = 0;
+    for action in actions.iter().chain(&typed) {
+        let mut draft = host.draft("keybinds");
+        let modes = draft.root().unwrap().children();
+        let mode = modes
+            .iter()
+            .find(|mode| mode.node().name == "normal")
+            .unwrap()
+            .id();
+        let binding = node("bind", json!(["Alt q"]), vec![json!(action)]);
+        let change = draft.stage_insert(mode, 1, serde_json::from_value(binding).unwrap());
+        draft.apply(change.unwrap(), false).unwrap();
+        // The host cannot store every action as it is offered.
+        if let Ok(commit) = host.try_commit(&draft, Destination::Permanent) {
+            assert_eq!(replaced(&commit), [], "{action:?}");
+            stored += 1;
+        }
+    }
+    assert!(stored > 100, "{stored}");
+}
+
+const REPEATED: &str = "context_menu { First { WriteChars \"1\"; WriteChars \"2\"; }; }\n";
+
+/// Give the only action of the only menu item this text.
+fn set_text(draft: &mut Draft, text: &str) {
+    let action = draft.root().unwrap().children()[0].children()[0].id();
+    draft.set_argument(action, 0, Scalar::Text, text).unwrap();
+}
+
+#[test]
+fn configuration_commits_write_around_an_action_that_the_files_repeat() {
+    let texts = |nodes: &[Node]| -> Vec<_> {
+        let path = ["context_menu", "First"].map(str::to_owned);
+        let item = editor::find_node(nodes, &path).unwrap();
+        item.children
+            .iter()
+            .map(|action| action.arguments[0].clone())
+            .collect()
+    };
+    let mut host = Host::new(REPEATED, "");
+    let mut draft = host.draft("context_menu");
+    let second = draft.root().unwrap().children()[0].children()[1].id();
+    draft.remove(second).unwrap();
+    let edit = host.commit(&draft, Destination::Session).into_edit();
+    host.write(&edit);
+    let mut draft = host.draft("context_menu");
+    set_text(&mut draft, "ls");
+    let commit = host.commit(&draft, Destination::Permanent);
+    assert_eq!(commit.clone().into_edit().patches[0].path, ["context_menu"]);
+    let action = "context_menu/First/WriteChars".to_owned();
+    assert_eq!(replaced(&commit), [(action.clone(), Layer::Saved)]);
+    assert_eq!(commit.replaces()[0].current.len(), 2);
+    host.write(&commit.into_edit());
+    let state = host.inspect();
+    for nodes in state.clients.values().chain([&state.saved]) {
+        assert_eq!(texts(nodes), ["ls"]);
+    }
+
+    // The session hides the repeated action of client 2, so only the host knows about it.
+    let mut host = Host::new("context_menu { First { WriteChars \"1\"; }; }\n", REPEATED);
+    let root = ["context_menu".to_owned()];
+    host.overrides = vec![Patch {
+        node: editor::find_node(&host.inspect().saved, &root).cloned(),
+        path: root.into(),
+        reset: false,
+    }];
+    let mut draft = host.draft("context_menu");
+    set_text(&mut draft, "ls");
+    let Pending::Preview(preview) = draft.commit(Destination::Permanent).unwrap() else {
+        panic!("permanent edits require a preview");
+    };
+    let refusal = host.try_stage(&preview.request()).err().unwrap();
+    assert!(refusal.contains("ordered parent"), "{refusal}");
+    let commit = host.commit(&draft, Destination::Permanent);
+    assert_eq!(replaced(&commit), []);
+    host.write(&commit.into_edit());
+    for nodes in host.inspect().clients.values() {
+        assert_eq!(texts(nodes), ["ls"]);
+    }
+}
+
+#[path = "configuration_commits.rs"]
+mod commits;

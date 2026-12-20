@@ -852,6 +852,15 @@ impl Draft {
         self.scoped_edit(destination, Scope::Narrow)
     }
 
+    /// Whether a session cannot take an edit, because it has its effect at startup.
+    fn only_permanent(&self) -> bool {
+        let timing = match self.setting() {
+            Some(setting) => Some(&setting.timing),
+            None => self.snapshot.section_timing.get(&self.name),
+        };
+        self.name == "env" || timing.is_some_and(|timing| startup_only(timing))
+    }
+
     /// The section with this draft's changes, or `None` without one.
     fn current(&self) -> Option<Node> {
         let node = self.live.node();
@@ -879,17 +888,7 @@ impl Draft {
         }
 
         let permanent = destination == Destination::Permanent;
-        if !permanent
-            && (self.name == "env"
-                || self
-                    .setting()
-                    .is_some_and(|setting| startup_only(&setting.timing))
-                || self
-                    .snapshot
-                    .section_timing
-                    .get(&self.name)
-                    .is_some_and(|timing| startup_only(timing)))
-        {
+        if !permanent && self.only_permanent() {
             bail!("This configuration setting can only be saved permanently");
         }
         let before = self.original.as_ref().map(diff_node);
@@ -929,6 +928,10 @@ impl Draft {
                             .any(|document| document.as_ref() != after.as_ref())))
         {
             diff.emit(&path, before.as_ref(), after.as_ref(), true)?;
+        } else if scope == Scope::Section {
+            if after.is_some() && (before != after || !drafted.is_empty()) {
+                diff.emit(&path, before.as_ref(), after.as_ref(), true)?;
+            }
         } else {
             diff.compare(&path, before.as_ref(), after.as_ref())?;
         }
@@ -938,6 +941,7 @@ impl Draft {
         if scope != Scope::Narrow {
             diff.widen(before.as_ref(), after.as_ref())?;
         }
+        diff.check_targets(after.as_ref())?;
         let mut resets = BTreeSet::new();
         for &id in &self.resets {
             for mut path in expanded_paths(&self.reset_path(id)?)? {
@@ -1115,7 +1119,20 @@ fn lookup<'a>(
     Ok(node)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// Whether the host writes this hook without a plugin. It then drops everything inside it.
+fn unbound(root: Option<&Node>, path: &[String]) -> bool {
+    let hook = matches!(path, [root, _] if root == "hooks");
+    hook && entries_at(root, path)
+        .iter()
+        .all(|hook| hook.arguments.first().is_none_or(|plugin| plugin == ""))
+}
+
+/// Whether a layer has the entry at `path`, so that it can take a value the draft puts there.
+fn can_hold(root: Option<&Node>, after: Option<&Node>, path: &[String]) -> bool {
+    !entries_at(root, path).is_empty() && (!unbound(root, path) || unbound(after, path))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 enum Scope {
     /// Write only the drafted values. Refuse to carry others into a layer that differs.
     Narrow,
@@ -1123,6 +1140,16 @@ enum Scope {
     Drafted,
     /// Write whole entries or ordered sections without that check.
     Entry,
+    /// Write the whole section. No layer can repeat an entry on the way to it.
+    Section,
+}
+
+impl Scope {
+    /// The scopes to try after this one.
+    fn wider(self) -> impl Iterator<Item = Self> {
+        let scopes = [Self::Drafted, Self::Entry, Self::Section];
+        scopes.into_iter().filter(move |scope| *scope > self)
+    }
 }
 
 struct Diff<'a> {
@@ -1568,7 +1595,7 @@ impl Diff<'_> {
             while path.len() > 1
                 && self.documents[written..]
                     .iter()
-                    .any(|root| entries_at(root.as_ref(), &path[..path.len() - 1]).is_empty())
+                    .any(|root| !can_hold(root.as_ref(), after, &path[..path.len() - 1]))
             {
                 path.pop();
             }
@@ -1591,6 +1618,26 @@ impl Diff<'_> {
                 let old = lookup(before, &path, true)?;
                 let new = lookup(after, &path, true)?;
                 self.emit(&path, old, new, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The host finds an entry by its path, so a written layer must not repeat any part of it
+    /// and must have a place for the value.
+    fn check_targets(&self, after: Option<&Node>) -> Result<()> {
+        let written = usize::from(!self.permanent);
+        for Patch { path, node, .. } in &self.patches {
+            for root in self.documents[written..].iter().map(Option::as_ref) {
+                let mut ends = 2..=path.len();
+                if let Some(end) = ends.find(|&end| entries_at(root, &path[..end]).len() > 1) {
+                    let (part, parent) = (&path[end - 1], &path[end - 2]);
+                    bail!("{part} is repeated in {parent}, so it has no edit of its own");
+                }
+                let parent = &path[..path.len() - 1];
+                if node.is_some() && unbound(root, parent) && !can_hold(root, after, parent) {
+                    bail!("{parent:?} is disabled in another layer, so it cannot hold a value");
+                }
             }
         }
         Ok(())

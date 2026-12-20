@@ -128,10 +128,14 @@ impl Draft {
             .find(|&end| self.live.find(&path[..end]).is_some())
             .unwrap_or(1);
         if depth < path.len() && !entries_at(Some(&current), &path[..=depth]).is_empty() {
-            bail!(
-                "An entry this draft changes now appears more than once: {:?}",
-                &path[..=depth]
-            );
+            // The entry is now repeated, and nothing tells which one the user edited. Take the
+            // draft's version of everything around it. The commit lists what that replaces.
+            let around = source.live.find(&path[..depth]);
+            let around = around.context("Missing draft entry")?.node();
+            return match self.live.find(&path[..depth]) {
+                Some(found) if depth > 1 => self.overwrite(found.id, around),
+                _ => self.replace_section(around),
+            };
         }
         let Some(found) = self.live.find(&path[..depth]) else {
             bail!("The draft section is missing");
