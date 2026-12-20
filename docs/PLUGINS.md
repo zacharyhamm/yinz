@@ -732,7 +732,10 @@ it leaves out.
 Clients and the saved configuration can hold different values. If applying a change would also
 add, replace, remove or reorder something that you did not edit, or overwrite a different value
 of something that you did, a confirmation names the entry, the client or saved configuration,
-and its current value. Nothing is written before you confirm. A value that only differs in the
+and its current value. Nothing is written before you confirm. If the full list exceeds
+40,000 bytes before escaping, the editor refuses the write. Apply smaller changes instead.
+**Reset override…** applies only the named reset. Go back and save other draft edits first.
+A value that only differs in the
 field you edit is replaced without asking, unless it changed after you opened the editor.
 Setting a value that another file in the configuration directory overrides is refused.
 If the configuration changed after you opened the editor, the change is refused and the draft

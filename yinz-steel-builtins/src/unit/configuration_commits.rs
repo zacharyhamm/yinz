@@ -463,13 +463,10 @@ fn check(
         for fact in shown_facts.keys().chain(edited_facts.keys()) {
             let edited = edited_facts.get(fact);
             if shown_facts.get(fact) != edited {
-                // The host gives this plugin another name. It can be there already, or be
-                // missing from running clients after a permanent write, which looks for the
-                // typed name. They read it at the next start.
+                // The host gives this plugin another name. It can be there already.
                 let respelled = kind.root == "load_plugins"
                     && fact.0[1] == "file:///a.scm"
-                    && (old_facts.keys().any(|(path, _)| fact.0.starts_with(path))
-                        || layer != Layer::Saved && permanent);
+                    && old_facts.keys().any(|(path, _)| fact.0.starts_with(path));
                 // The host keeps this node only around a flag that is set.
                 let frames = fact.0 == ["ui", "pane_frames"];
                 let new = new_facts.get(fact);

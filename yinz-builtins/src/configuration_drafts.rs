@@ -9,7 +9,8 @@ use std::{
 mod commit;
 mod rebase;
 
-use commit::{entries_at, holds_bindings, same, within};
+pub(crate) use commit::entries_at;
+use commit::{holds_bindings, same, within};
 pub use commit::{Commit, Layer, Pending, Preview, Replacement};
 use serde_json::Value;
 use yinz_errors::prelude::*;
@@ -663,6 +664,10 @@ impl Draft {
             self.resets.remove(&id);
         }
         Ok(())
+    }
+
+    pub(crate) fn has_edits(&self) -> bool {
+        self.current() != self.original || !self.resets.is_empty()
     }
 
     /// Drop every other change and reset this opening entry.

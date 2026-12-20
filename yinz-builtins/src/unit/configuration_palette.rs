@@ -1614,7 +1614,19 @@ fn reapplied_sections_keep_entries_that_another_client_added() {
 }
 
 #[test]
-fn many_long_replaced_values_still_fit_in_one_reply() {
+fn a_long_replacement_fits_without_clipping() {
+    let long = "x".repeat(5_000);
+    let entry = Replacement {
+        layer: Layer::Saved,
+        path: vec!["plugins".into(), "alias".into()],
+        current: vec![location("alias", &long)],
+        section: false,
+    };
+    assert!(replaced_values(&[entry]).unwrap().ends_with(&long));
+}
+
+#[test]
+fn oversized_replacement_reviews_refuse_the_write() {
     let plugins = |value: &str| {
         let children = (0..30).map(|index| location(&format!("p{index:02}"), value));
         section("plugins", children.collect())
@@ -1624,12 +1636,56 @@ fn many_long_replaced_values_still_fit_in_one_reply() {
     let mut editor = Editor::open(state, "plugins");
     editor.choose("reset");
     editor.preview = Some(layers(plugins("one"), plugins("one"), plugins("one")));
+    let error = editor
+        .try_submit(json!({"destination": SESSION}))
+        .unwrap_err();
+    assert!(error.contains("Apply smaller changes"), "{error}");
+    assert!(editor.writes.is_empty());
+}
+
+#[test]
+fn current_values_numbers_repeated_actions_in_each_layer() {
+    let actions = ["1", "2"].map(|n| node("WriteChars", vec![json!(n)], vec![]));
+    let menu = section("context_menu", vec![section("First", actions.to_vec())]);
+    let mut editor = Editor::open(snapshot(menu), "context_menu");
+    editor.choose_all(&["entry:0", "children", "entry:1", "state"]);
+    let text = editor.view["text"].as_str().unwrap();
+    assert_eq!(
+        text.matches(&escape_literal(r#"1. ["1"]; 2. ["2"]"#))
+            .count(),
+        2,
+        "{text}"
+    );
+}
+
+#[test]
+fn nested_reset_warns_and_leaves_the_draft_available_on_back() {
+    let plugins = section(
+        "plugins",
+        vec![location("a", "old"), location("b", "other")],
+    );
+    let mut editor = Editor::open(snapshot(plugins), "plugins");
+    let list = editor.view.clone();
+    editor.choose_all(&["entry:0", "edit"]);
+    editor.submit(json!({"prop:location": "mine"}));
+    editor.back(&list);
+    editor.choose_all(&["entry:1", "children", "reset"]);
+    assert_eq!(editor.view["title"], escape_literal("Reset plugins / b"));
+    assert!(editor.view["description"]
+        .as_str()
+        .unwrap()
+        .contains("discards other draft edits"));
+    editor.back(&list);
+    editor.choose("save");
     editor.apply(SESSION);
-    let description = editor.view["description"].as_str().unwrap();
-    assert!(description.contains("plugins \\/ p00\\, client 2"));
-    assert!(description.ends_with("more values"), "{description}");
-    editor.approve();
-    assert_eq!(editor.written().reset, [["plugins"]]);
+    assert_eq!(
+        editor.written().patches[0]
+            .node
+            .as_ref()
+            .unwrap()
+            .properties["location"],
+        "mine"
+    );
 }
 
 /// A plugin alias with a nested working directory.

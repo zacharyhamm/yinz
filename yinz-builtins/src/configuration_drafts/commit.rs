@@ -67,6 +67,19 @@ impl Preview {
             let commit = self.draft.compare_layers(self.edit, Some(result), form)?;
             return Ok(Pending::Ready(commit));
         }
+        // A respelled plugin URL cannot reconcile clients at the typed leaf path.
+        if self.edit.destination == Destination::Permanent && self.draft.name == "load_plugins" {
+            let saved = projected(&reply.saved, &self.draft.name)?;
+            if self.edit.patches.iter().any(|patch| {
+                patch.path.len() == 2
+                    && patch.node.is_some()
+                    && entries_at(saved.as_ref(), &patch.path).is_empty()
+            }) {
+                return self
+                    .refused()?
+                    .context("Cannot apply the saved plugin to this session");
+            }
+        }
         let commit = self.compare_typed(reply);
         // The host can respell a value or leave out a default, so what looks undrafted can be
         // the user's own edit.
@@ -273,7 +286,6 @@ impl Draft {
         edited: Option<Node>,
     ) -> Result<Commit> {
         let project = |nodes: &[Node]| projected(nodes, &self.name);
-        let first = self.first();
         let opened = project(effective(&self.shown, &self.client))?;
         let path = [self.name.clone()];
         let mut replaces = vec![];
@@ -297,7 +309,7 @@ impl Draft {
                 );
             }
             let comparison = Comparison {
-                draft: first,
+                draft: self,
                 resets: &edit.reset,
                 layer,
             };
@@ -335,7 +347,7 @@ impl Draft {
         let session = after(effective(&self.snapshot, &self.client))?;
         let saved = after(&self.snapshot.saved)?;
         let comparison = Comparison {
-            draft: first,
+            draft: self,
             resets: &[],
             layer: Layer::Client(self.client.clone()),
         };
@@ -502,13 +514,12 @@ impl Comparison<'_> {
             return;
         }
         let binding = path.len() == 3 && holds_bindings(&path[..2]);
-        // A new chord is written as a unit. Its actions can receive fresh identifiers on
-        // every parse, so only the actual preview gives their stored form.
         if binding
-            && values.observed.is_empty()
             && values.opened.is_empty()
-            && values.edited.len() == 1
-            && values.after.len() == 1
+            && values.observed.is_empty()
+            && let ([after], [edited]) = (&values.after[..], &values.edited[..])
+            && after.children != edited.children
+            && self.same_unnamed_messages(path, after, edited)
         {
             return;
         }
@@ -522,6 +533,49 @@ impl Comparison<'_> {
         } else if !self.whole_drafted(path, values) {
             found.push(replacement(false));
         }
+    }
+
+    // Each parse assigns a fresh name to an unnamed message. A preexisting saved
+    // binding could supply an explicit name through a later file, so never mask it.
+    fn same_unnamed_messages(&self, path: &[String], after: &Node, edited: &Node) -> bool {
+        if !edited
+            .children
+            .iter()
+            .any(|a| matches!(a.name.as_str(), "MessagePlugin" | "MessagePluginId"))
+        {
+            return false;
+        }
+        let Ok(saved) = projected(&self.draft.snapshot.saved, "keybinds") else {
+            return false;
+        };
+        if !entries_at(saved.as_ref(), path).is_empty() {
+            return false;
+        }
+        let typed = self.draft.first().current().as_ref().map(diff_node);
+        let entries = entries_at(typed.as_ref(), path);
+        let [binding] = &entries[..] else {
+            return false;
+        };
+        let mut form = edited.clone();
+        for ((action, actual), input) in form
+            .children
+            .iter_mut()
+            .zip(&after.children)
+            .zip(&binding.children)
+        {
+            if (input.name == "MessagePluginId"
+                || input.name == "MessagePlugin" && input.arguments.is_empty())
+                && !input.children.iter().any(|child| child.name == "name")
+                && let Some(name) = action
+                    .children
+                    .iter_mut()
+                    .find(|child| child.name == "name")
+                && let Some(stored) = actual.children.iter().find(|child| child.name == "name")
+            {
+                name.arguments.clone_from(&stored.arguments);
+            }
+        }
+        same(path, &[after], &[&form])
     }
 
     fn compare_children(&self, path: &[String], values: &Values<'_>, found: &mut Vec<Replacement>) {
@@ -555,7 +609,7 @@ impl Comparison<'_> {
     /// the editor opened, unless the user put a different entry in this place.
     fn fields_drafted(&self, path: &[String], values: &Values<'_>) -> bool {
         let reset = self.reset_at(path);
-        let replaced = self.draft.replaced_at(path);
+        let replaced = self.draft.first().replaced_at(path);
         let none = empty_node("");
         let [observed, after, opened, edited, earlier] =
             values.sides().map(|nodes| *nodes.first().unwrap_or(&&none));
@@ -665,7 +719,7 @@ pub(super) fn within(path: &[String], outer: &[String]) -> bool {
 }
 
 /// Every entry at this path in a projected section.
-pub(super) fn entries_at<'a>(root: Option<&'a Node>, path: &[String]) -> Vec<&'a Node> {
+pub(crate) fn entries_at<'a>(root: Option<&'a Node>, path: &[String]) -> Vec<&'a Node> {
     let mut found: Vec<_> = root
         .into_iter()
         .filter(|root| path.first() == Some(&root.name))

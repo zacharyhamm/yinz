@@ -1669,6 +1669,66 @@ fn configuration_lone_edits_in_another_spelling_ask_nothing() {
     asks_nothing(&draft, "opacity");
 }
 
+#[test]
+fn configuration_new_chord_reports_a_later_files_action() {
+    let mut host = Host::new(
+        r#"keybinds clear-defaults=true { normal { bind "Ctrl a" { Copy; }; }; }"#,
+        "",
+    );
+    host.file(
+        "zz-local.kdl",
+        r#"keybinds { normal { bind "Alt q" { Quit; }; }; }"#,
+    );
+    let saved = host.saved();
+    host.clients = BTreeMap::from([("1".into(), saved)]);
+    let mut draft = host.draft("keybinds");
+    let mode = draft.entry(child(&draft, "normal")).unwrap();
+    let chord = mode
+        .children()
+        .iter()
+        .find(|n| n.node().children[0].name == "Quit")
+        .unwrap();
+    draft.remove(chord.id()).unwrap();
+    host.write(&host.commit(&draft, Destination::Session).into_edit());
+
+    let mut draft = host.draft("keybinds");
+    let binding = node("bind", json!(["Alt q"]), vec![json!({"name":"Copy"})]);
+    let change = draft.stage_insert(
+        child(&draft, "normal"),
+        1,
+        serde_json::from_value(binding).unwrap(),
+    );
+    draft.apply(change.unwrap(), false).unwrap();
+    let commit = host.commit(&draft, Destination::Permanent);
+    assert_eq!(
+        replaced(&commit),
+        [(
+            r#"keybinds/normal/bind:["Alt q"]"#.into(),
+            Layer::Client("1".into())
+        )]
+    );
+}
+
+#[test]
+fn configuration_file_plugin_reaches_running_clients() {
+    let mut host = Host::new(r#"load_plugins { "yinz:strider"; }"#, "");
+    let mut draft = host.draft("load_plugins");
+    let root = draft.root().unwrap();
+    let plugin = serde_json::from_value(json!({"name":"file:/a.scm"})).unwrap();
+    let change = draft
+        .stage_insert(root.id(), root.children().len(), plugin)
+        .unwrap();
+    draft.apply(change, false).unwrap();
+    let commit = host.commit(&draft, Destination::Permanent);
+    host.write(&commit.into_edit());
+    let state = host.inspect();
+    for nodes in state.clients.values().chain([&state.saved]) {
+        assert!(
+            editor::find_node(nodes, &["load_plugins".into(), "file:///a.scm".into()]).is_some()
+        );
+    }
+}
+
 /// Each action that the palette offers for a binding, as it offers it.
 #[test]
 fn configuration_bindings_with_offered_actions_ask_nothing() {

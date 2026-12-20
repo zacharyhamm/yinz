@@ -1,7 +1,7 @@
 use crate::{
     configuration_drafts::{
-        is_chord_node, key, startup_only, Commit, Draft, Layer, NodeId, Pending, PendingChange,
-        Replacement, Scalar,
+        entries_at, is_chord_node, key, startup_only, Commit, Draft, Layer, NodeId, Pending,
+        PendingChange, Replacement, Scalar,
     },
     session_palette::single_line,
 };
@@ -22,7 +22,6 @@ const RESULTS: usize = 100;
 /// More fields than this open from a list, one per page.
 const FORM_FIELDS: usize = 16;
 const LABEL_CHARS: usize = 180;
-const VALUE_CHARS: usize = 4_000;
 /// Escaping can grow each character to five bytes. This stays below the 256 KiB reply limit.
 const DETAIL_CHARS: usize = 40_000;
 
@@ -366,7 +365,7 @@ fn review(draft: Draft) -> Result<Form, Error> {
 
 fn submit(host: &mut Host<'_>, draft: &Draft, destination: Destination) -> Response {
     let commit = prepare_commit(host, draft, destination)?;
-    let replaces = replaced_values(commit.replaces());
+    let replaces = replaced_values(commit.replaces())?;
     let edit = commit.into_edit();
     if replaces.is_empty() {
         return write(host, edit);
@@ -406,7 +405,7 @@ fn write(host: &mut Host<'_>, edit: Edit) -> Response {
 }
 
 /// One line for each value, such as `keybinds / normal / Ctrl b, client 2: Detach`.
-fn replaced_values(replaces: &[Replacement]) -> String {
+fn replaced_values(replaces: &[Replacement]) -> Result<String, Error> {
     let lines = replaces.iter().map(|replacement| {
         let layer = match &replacement.layer {
             Layer::Saved => "saved configuration".into(),
@@ -415,7 +414,19 @@ fn replaced_values(replaces: &[Replacement]) -> String {
         let (path, value) = named_value(replacement);
         (format!("{path}, {layer}"), value)
     });
-    escape_literal(&joined(lines, usize::MAX, VALUE_CHARS))
+    let mut text = String::new();
+    for (name, value) in lines {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&single_line(&format!("{name}: {value}")));
+        if text.len() > DETAIL_CHARS {
+            return Err(message(
+                "Too many replacement details to show. Nothing was written. Apply smaller changes.",
+            ));
+        }
+    }
+    Ok(escape_literal(&text))
 }
 
 /// The entry and its current value, or `not set`.
@@ -613,8 +624,18 @@ fn entries(draft: &Shared, parent: NodeId) -> Response {
                 Ok(templates(&add, parent))
             }),
             entry("reset", "Reset override…", move |_, _| {
-                let reset = reset.borrow().reset_only(parent).map_err(message)?;
-                show(review(reset)?)
+                let draft = reset.borrow();
+                let reset = draft.reset_only(parent).map_err(message)?;
+                let target = title(&reset.path(parent).map_err(message)?);
+                let mut form = review(reset)?;
+                form.title = display(&format!("Reset {target}"));
+                if draft.has_edits() {
+                    form.description = format!(
+                        "Applying this reset discards other draft edits. Go back to save them first.\n{}",
+                        form.description
+                    );
+                }
+                show(form)
             }),
         ];
         let draft = shared.borrow();
@@ -1274,8 +1295,20 @@ fn new_value(
 /// What each layer holds at this path.
 fn layer_values(snapshot: &ConfigurationSnapshot, path: &[String]) -> String {
     let arguments = |nodes: &[Node]| {
-        let found = find(nodes, path);
-        found.map_or_else(|| json!("unset"), |node| json!(node.arguments))
+        let found: Vec<_> = nodes
+            .iter()
+            .flat_map(|node| entries_at(Some(node), path))
+            .collect();
+        match &found[..] {
+            [] => json!("unset").to_string(),
+            [node] => json!(node.arguments).to_string(),
+            _ => found
+                .iter()
+                .enumerate()
+                .map(|(i, node)| format!("{}. {}", i + 1, json!(node.arguments)))
+                .collect::<Vec<_>>()
+                .join("; "),
+        }
     };
     let mut lines = vec![format!("Saved: {}", arguments(&snapshot.saved))];
     let clients = snapshot.clients.iter();
@@ -1289,15 +1322,6 @@ fn layer_values(snapshot: &ConfigurationSnapshot, path: &[String]) -> String {
         .iter()
         .map(|line| clip_marked(&single_line(line), DETAIL_CHARS / 4));
     clip_marked(&text.collect::<Vec<_>>().join("\n"), DETAIL_CHARS)
-}
-
-fn find<'a>(nodes: &'a [Node], path: &[String]) -> Option<&'a Node> {
-    let (name, tail) = path.split_first()?;
-    let node = nodes.iter().find(|node| key(node) == *name)?;
-    if tail.is_empty() {
-        return Some(node);
-    }
-    find(&node.children, tail)
 }
 
 fn scalar(value: &Value) -> bool {
