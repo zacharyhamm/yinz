@@ -51,6 +51,21 @@ pub fn asset_dir() -> PathBuf {
 }
 
 pub fn install(data_dir: &Path) -> Result<()> {
+    install_from(&asset_dir(), data_dir)
+}
+
+fn install_from(assets: &Path, data_dir: &Path) -> Result<()> {
+    let web = assets.join("web");
+    let source = web.join("static");
+    for path in [&web, &source] {
+        let metadata = fs::symlink_metadata(path)
+            .with_context(|| format!("inspect builtin source {}", path.display()))?;
+        anyhow::ensure!(
+            metadata.is_dir(),
+            "builtin source must be a directory, not a symlink or file: {}",
+            path.display()
+        );
+    }
     let root = data_dir.join("plugins/builtins");
     for path in [data_dir.join("plugins"), root.clone(), root.join("web")] {
         anyhow::ensure!(
@@ -59,7 +74,7 @@ pub fn install(data_dir: &Path) -> Result<()> {
             path.display()
         );
     }
-    copy_tree(&asset_dir().join("web/static"), &root.join("web/static"))
+    copy_tree(&source, &root.join("web/static"))
 }
 
 pub fn copy_tree(source: &Path, destination: &Path) -> Result<()> {

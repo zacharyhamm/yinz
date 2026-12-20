@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn install_rejects_symlinked_web_source_directories() {
+    for component in ["web", "web/static"] {
+        let assets = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = assets.path().join(component);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let source = assets.path().join("web/static");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("app.js"), "unrelated").unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let installed = data.path().join("plugins/builtins/web/static/app.js");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, "keep").unwrap();
+
+        let error = install_from(assets.path(), data.path()).unwrap_err();
+        assert!(
+            error.to_string().ends_with(link.to_str().unwrap()),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(installed).unwrap(), "keep");
+    }
+}
+
+#[test]
 fn session_generation_keeps_missing_builtins_missing_after_publication() {
     let data = tempfile::tempdir().unwrap();
     fs::create_dir(data.path().join("plugins")).unwrap();
