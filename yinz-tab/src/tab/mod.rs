@@ -472,6 +472,11 @@ pub struct Tab {
     pane_frame_style: PaneFrameStyle,
     auto_layout: bool,
     tab_group_count: usize,
+    /// The rows that fit beside the display cutout of every client viewing this tab, as of the
+    /// last time one did.
+    rows_beside_cutout: usize,
+    /// The top rows each client was last told to draw beside its cutout.
+    client_top_rows: HashMap<ClientId, usize>,
     pending_vte_events: HashMap<TerminalId, Vec<VteBytes>>,
     /// The pane each client's left-button gesture started in, until that client releases. Keyed
     /// by client so one client's drag can neither move nor end another's. Tests read it through
@@ -744,6 +749,8 @@ impl Tab {
             pane_frame_style,
             auto_layout,
             tab_group_count: 1,
+            rows_beside_cutout: 1,
+            client_top_rows: HashMap::new(),
             pending_vte_events: HashMap::new(),
             connected_clients,
             selecting_with_mouse_in_pane: HashMap::new(),
@@ -1437,7 +1444,14 @@ impl Tab {
         if dy + pane.get_content_y() != 0 {
             return None;
         }
-        cutout.within(dx + pane.get_content_x(), pane.get_content_columns())
+        let rows = if pane.is_builtin_tab_bar() {
+            self.top_rows(client_id)
+        } else {
+            1
+        };
+        cutout
+            .within(dx + pane.get_content_x(), pane.get_content_columns())
+            .map(|columns| yinz_types::data::CutoutColumns { rows, ..columns })
     }
 
     /// Records where this tab starts in `client_id`'s terminal and, when that or a layout
@@ -1450,6 +1464,14 @@ impl Tab {
             return Ok(());
         }
         self.client_offsets.insert(client_id, offset);
+        // The frame says how many rows the window draws beside the cutout, and a change there
+        // need not change any pane. A window assumes one until told, so an arriving client
+        // repaints nobody else.
+        let top_rows = self.top_rows(client_id);
+        let told = self.client_top_rows.insert(client_id, top_rows);
+        if told.unwrap_or(1) != top_rows {
+            self.set_force_render();
+        }
         let has_cutout = self
             .mode_info
             .get(&client_id)
@@ -1511,6 +1533,7 @@ impl Tab {
         // `ModeInfo` on reattach, and one left behind per detach lived as long as the tab.
         self.mode_info.remove(&client_id);
         self.client_offsets.remove(&client_id);
+        self.client_top_rows.remove(&client_id);
         self.sent_top_cutouts
             .retain(|(client, _), _| *client != client_id);
         self.connected_clients.remove(&client_id);
@@ -2975,6 +2998,7 @@ impl Tab {
     }
     pub fn set_tab_group_count(&mut self, count: usize) -> Result<()> {
         self.tab_group_count = count;
+        self.update_rows_beside_cutout();
         self.sync_tab_bar_height()
     }
     pub fn resize_whole_tab_to(&mut self, display_area: Size) -> Result<()> {
@@ -3040,8 +3064,8 @@ impl Tab {
             let _ = self.relayout_tiled_panes(false);
         }
         // The screen's ResizeCache flushes once chrome and pane geometry have both settled.
-        let group_count = self.visible_tab_group_count();
-        self.tiled_panes.resize_tab_bar(group_count).non_fatal();
+        let bar_rows = self.tab_bar_rows();
+        self.tiled_panes.resize_tab_bar(bar_rows).non_fatal();
         self.set_should_clear_display_before_rendering();
         let caching_resizes = self
             .senders

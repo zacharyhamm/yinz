@@ -6,17 +6,21 @@ pub struct Presentation {
     pub terminal: Size,
     pub content: Size,
     pub background: PaletteColor,
+    /// Rows of `terminal` a native window added for the tab's top rows beside its display
+    /// cutout. Centring ignores them: the rows come from the tab starting at the window's top,
+    /// so moving the tab down for them would take them away again.
+    pub band_rows: usize,
 }
 
 impl Presentation {
     pub fn offset(self) -> (usize, usize) {
-        Self::centered_offset(self.terminal, self.content)
+        Self::centered_offset(self.terminal, self.content, self.band_rows)
     }
 
-    pub fn centered_offset(terminal: Size, content: Size) -> (usize, usize) {
+    pub fn centered_offset(terminal: Size, content: Size, band_rows: usize) -> (usize, usize) {
         (
             terminal.cols.saturating_sub(content.cols) / 2,
-            terminal.rows.saturating_sub(content.rows) / 2,
+            terminal.rows.saturating_sub(band_rows + content.rows) / 2,
         )
     }
 

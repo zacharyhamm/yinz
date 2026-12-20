@@ -25,6 +25,7 @@ const RECORD_KIND_SHIFT: u8 = 10;
 const GRAPHICS_KIND_TRANSFER_CHUNK: u8 = 11;
 const GRAPHICS_KIND_TRANSFER_CANCEL: u8 = 12;
 const RECORD_KIND_PANE_ASSOCIATIONS: u8 = 13;
+const RECORD_KIND_TOP_ROWS: u8 = 14;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
 const GEOMETRY_HEADER_LEN: usize = 8;
@@ -1544,6 +1545,17 @@ impl FrameBuilder {
         );
     }
 
+    /// How many of the grid's top rows a native window draws beside its display cutout.
+    /// A frame with geometry and no such record means one.
+    pub fn push_top_rows(&mut self, rows: u16) {
+        if rows == 0 {
+            return;
+        }
+        self.push_record(RECORD_KIND_TOP_ROWS, GRAPHICS_MEDIUM_INLINE, |out| {
+            out.extend_from_slice(&rows.to_le_bytes());
+        });
+    }
+
     pub fn push_scroll(&mut self, record: &ScrollRecord) {
         if record.is_empty() {
             return;
@@ -1612,6 +1624,7 @@ pub struct FrameView<'a> {
     buffer: &'a [u8],
     has_scroll_record: bool,
     associations: Vec<PaneAssociation>,
+    top_rows: Option<u16>,
 }
 
 /// Sequence of an already serialized frame, without decoding its variable-sized sections.
@@ -1698,6 +1711,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
     let mut at = graphics_offset;
     let mut has_scroll_record = false;
     let mut associations = None;
+    let mut top_rows = None;
     while at < graphics_end {
         let header_end = at
             .checked_add(GRAPHICS_RECORD_HEADER_LEN)
@@ -1724,6 +1738,15 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
             }
             associations =
                 Some(PaneAssociation::decode(payload).ok_or(DecodeError::BadGraphicsRecord)?);
+        } else if buffer[at] == RECORD_KIND_TOP_ROWS {
+            let rows = <[u8; 2]>::try_from(payload)
+                .map(u16::from_le_bytes)
+                .ok()
+                .filter(|rows| *rows > 0);
+            if rows.is_none() || top_rows.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
+                return Err(DecodeError::BadGraphicsRecord);
+            }
+            top_rows = rows;
         } else if !record_is_decodable(version, buffer[at], buffer[at + 1], payload) {
             return Err(DecodeError::BadGraphicsRecord);
         }
@@ -1758,6 +1781,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         buffer,
         has_scroll_record,
         associations: associations.unwrap_or_default(),
+        top_rows,
     };
     let mut clusters: Option<ClusterRecord> = None;
     let mut at = cells_offset;
@@ -1920,6 +1944,11 @@ impl<'a> FrameView<'a> {
 
     pub fn pane_associations(&self) -> &[PaneAssociation] {
         &self.associations
+    }
+
+    /// The grid's top rows that belong beside the window's display cutout, when the frame says.
+    pub fn top_rows(&self) -> Option<u16> {
+        self.top_rows
     }
 
     /// Includes records whose entries cancel when combined by `scroll`.

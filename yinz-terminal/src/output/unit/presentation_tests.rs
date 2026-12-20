@@ -5,6 +5,7 @@ fn presentation(cols: usize, rows: usize) -> Presentation {
         terminal: Size { cols, rows },
         content: Size { cols: 80, rows: 24 },
         background: PaletteColor::Rgb((12, 34, 56)),
+        band_rows: 0,
     }
 }
 

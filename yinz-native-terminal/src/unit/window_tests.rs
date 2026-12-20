@@ -12722,6 +12722,7 @@ fn notch_band_geometry_origins_and_pointer() {
             height: 64,
         },
         window_width: 2560,
+        session_rows: 1,
     };
     for balance in [false, true] {
         let layout = PaddingLayout {
@@ -12742,7 +12743,7 @@ fn notch_band_geometry_origins_and_pointer() {
         assert_eq!(origin.1, 64 - 30, "rows are not balanced vertically");
         let first = layout.band_origin(origin, metrics).unwrap();
         assert_eq!(first.origin, (origin.0, 17));
-        assert_eq!((first.height, first.row_height), (64, 30));
+        assert_eq!((first.height, first.rows_height), (64, 30));
 
         let size = crate::emulation::screen_buffer::TermSize {
             rows: geometry.grid.rows,
@@ -12750,11 +12751,45 @@ fn notch_band_geometry_origins_and_pointer() {
         };
         let x = f64::from(origin.0) + 5.0;
         for y in [0.0, 16.0, 17.0, 46.0, 63.9] {
-            assert_eq!(pointer_cell((x, y), origin, metrics, size).0, 0, "y = {y}");
+            let pointer = layout.grid_pointer((x, y), origin, metrics);
+            assert_eq!(pointer_cell(pointer, origin, metrics, size).0, 0, "y = {y}");
         }
         assert_eq!(pointer_cell((x, 64.0), origin, metrics, size).0, 1);
         assert_eq!(pointer_cell((x, 93.9), origin, metrics, size).0, 1);
         assert_eq!(pointer_cell((x, 94.0), origin, metrics, size).0, 2);
+    }
+    // Two 30 px rows fit in 64 px: they start 2 px down, and the third row at the band's edge.
+    let layout = PaddingLayout {
+        band: Some(notch::NotchBand {
+            session_rows: 2,
+            ..band
+        }),
+        ..PaddingLayout::default()
+    };
+    let geometry = Geometry::calculate(2560, 1664, layout, metrics).unwrap();
+    assert_eq!(geometry.grid.rows, 2 + (1664 - 64) / 30);
+    let origin = layout.origin(2560, 1664, geometry.grid, metrics);
+    assert_eq!(origin.1 + 2 * 30, 64);
+    let rows = layout.band_origin(origin, metrics).unwrap();
+    assert_eq!((rows.origin.1, rows.height, rows.rows_height), (2, 64, 60));
+    let size = crate::emulation::screen_buffer::TermSize {
+        rows: geometry.grid.rows,
+        cols: geometry.grid.cols,
+    };
+    for (y, row) in [
+        (0.0, 0),
+        (31.9, 0),
+        (32.0, 1),
+        (63.9, 1),
+        (64.0, 2),
+        (94.0, 3),
+    ] {
+        let pointer = layout.grid_pointer((5.0, y), origin, metrics);
+        assert_eq!(
+            pointer_cell(pointer, origin, metrics, size).0,
+            row,
+            "y = {y}"
+        );
     }
     // Cells taller than the notch make the band one cell high.
     let tall = padding_test_metrics(20, 80);

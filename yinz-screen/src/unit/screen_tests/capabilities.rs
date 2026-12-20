@@ -2418,7 +2418,11 @@ fn plugins_receive_the_top_row_cutout_in_their_own_columns() {
     for plugin in plugins {
         add_pane_to_tab(&mut screen, TabId::new(0), PaneId::Plugin(plugin), false);
     }
-    let cutout = CutoutColumns { start: 30, end: 50 };
+    let cutout = CutoutColumns {
+        start: 30,
+        end: 50,
+        rows: 1,
+    };
     let expected: BTreeMap<_, _> = {
         let tab = screen.get_active_tab(CLIENT_1).expect("TEST");
         plugins
@@ -2503,7 +2507,11 @@ fn plugins_hear_a_top_row_cutout_again_when_the_tab_moves_under_it() {
     }
     let other = ClientId::new(2);
     screen.add_client(other).expect("TEST");
-    let cutout = CutoutColumns { start: 60, end: 95 };
+    let cutout = CutoutColumns {
+        start: 60,
+        end: 95,
+        rows: 1,
+    };
     let expected = |screen: &Screen, dx: usize| -> BTreeMap<_, _> {
         let tab = screen.get_active_tab(CLIENT_1).expect("TEST");
         plugins
@@ -2564,15 +2572,27 @@ fn plugins_hear_a_top_row_cutout_again_when_the_tab_moves_under_it() {
 #[test]
 fn cutout_columns_translate_into_a_pane_or_miss_it() {
     use yinz_types::data::CutoutColumns;
-    let cutout = CutoutColumns { start: 30, end: 50 };
+    let cutout = CutoutColumns {
+        start: 30,
+        end: 50,
+        rows: 1,
+    };
     assert_eq!(cutout.within(0, 80), Some(cutout));
     assert_eq!(
         cutout.within(40, 40),
-        Some(CutoutColumns { start: 0, end: 10 })
+        Some(CutoutColumns {
+            start: 0,
+            end: 10,
+            rows: 1
+        })
     );
     assert_eq!(
         cutout.within(20, 20),
-        Some(CutoutColumns { start: 10, end: 20 })
+        Some(CutoutColumns {
+            start: 10,
+            end: 20,
+            rows: 1
+        })
     );
     assert_eq!(cutout.within(0, 30), None);
     assert_eq!(cutout.within(50, 30), None);

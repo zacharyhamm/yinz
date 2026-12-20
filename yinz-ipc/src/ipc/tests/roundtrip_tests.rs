@@ -857,7 +857,11 @@ fn test_client_messages() {
     });
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout { columns: None });
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
-        columns: Some(yinz_types::data::CutoutColumns { start: 55, end: 72 }),
+        columns: Some(yinz_types::data::CutoutColumns {
+            start: 55,
+            end: 72,
+            rows: 2
+        }),
     });
     test_client_roundtrip!(ClientToServerMsg::TerminalPixelDimensions {
         pixel_dimensions: PixelDimensions {
@@ -7097,13 +7101,27 @@ fn an_empty_top_row_cutout_is_rejected() {
         client_to_server_msg, ClientToServerMsg as ProtoClientToServerMsg, CutoutColumnsMsg,
         TopRowCutoutMsg,
     };
-    let message = ProtoClientToServerMsg {
-        message: Some(client_to_server_msg::Message::TopRowCutout(
-            TopRowCutoutMsg {
-                columns: Some(CutoutColumnsMsg { start: 9, end: 9 }),
-            },
-        )),
-        ..Default::default()
+    let decode = |start, end, rows| {
+        ClientToServerMsg::try_from(ProtoClientToServerMsg {
+            message: Some(client_to_server_msg::Message::TopRowCutout(
+                TopRowCutoutMsg {
+                    columns: Some(CutoutColumnsMsg { start, end, rows }),
+                },
+            )),
+            ..Default::default()
+        })
     };
-    assert!(ClientToServerMsg::try_from(message).is_err());
+    assert!(decode(9, 9, None).is_err());
+    assert!(decode(8, 9, Some(0)).is_err());
+    // A window from before the cutout had rows means one.
+    assert_eq!(
+        decode(8, 9, None).unwrap(),
+        ClientToServerMsg::TopRowCutout {
+            columns: Some(yinz_types::data::CutoutColumns {
+                start: 8,
+                end: 9,
+                rows: 1,
+            }),
+        }
+    );
 }

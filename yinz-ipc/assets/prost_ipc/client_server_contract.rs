@@ -3976,7 +3976,8 @@ pub struct TerminalPixelDimensionsMsg {
     pub pixel_dimensions: ::core::option::Option<PixelDimensions>,
 }
 /// The first-row columns a native window's display cutout (a camera notch)
-/// hides. Absent columns clear an earlier report.
+/// hides. Absent columns clear an earlier report. `rows` is how many whole rows
+/// fit beside the cutout; absent means one.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TopRowCutoutMsg {
@@ -3990,6 +3991,8 @@ pub struct CutoutColumnsMsg {
     pub start: u64,
     #[prost(uint64, tag="2")]
     pub end: u64,
+    #[prost(uint64, optional, tag="3")]
+    pub rows: ::core::option::Option<u64>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -15,6 +15,9 @@ pub const PANE_ASSOCIATIONS: u32 = 64;
 /// marks no frame content; an older server leaves it out, so the window never
 /// sends it a message it cannot decode.
 pub const DISPLAY_CUTOUT: u32 = 128;
+/// Frames may say how many top rows a native window draws beside its display cutout, and the
+/// server reads `CutoutColumns::rows`. Without it the window draws one row there.
+pub const TOP_ROWS: u32 = 256;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -23,7 +26,7 @@ pub const CHUNKED: u32 = 4;
 /// What a server selected before row shifts and scroll metadata were produced. The legacy
 /// boolean profile and older shipped readers reject scroll records, so they keep this set.
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
-const PRODUCED: u32 = LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT;
+const PRODUCED: u32 = LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT | TOP_ROWS;
 const READABLE: u32 = PRODUCED;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +133,9 @@ impl Offer {
         }
         if features & GEOMETRY == 0 || version < 4 {
             features &= !PANE_ASSOCIATIONS;
+        }
+        if features & GEOMETRY == 0 || features & DISPLAY_CUTOUT == 0 {
+            features &= !TOP_ROWS;
         }
         let mut media = if features & (KITTY | SIXEL) != 0 {
             INLINE

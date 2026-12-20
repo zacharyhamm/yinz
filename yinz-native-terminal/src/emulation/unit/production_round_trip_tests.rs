@@ -258,6 +258,7 @@ fn a_family_across_a_centered_clients_edge_blanks_the_visible_columns() {
         terminal: wide(16, 6),
         content: wide(12, 4),
         background: PaletteColor::EightBit(0),
+        band_rows: 0,
     };
     trip.presentation = Some(presentation);
     let (dx, dy) = presentation.offset();
@@ -273,6 +274,7 @@ fn a_family_across_the_edge_of_a_vertically_centered_client_blanks_the_visible_c
         terminal: wide(12, 6),
         content: wide(30, 4),
         background: PaletteColor::EightBit(0),
+        band_rows: 0,
     };
     trip.presentation = Some(presentation);
     let (dx, dy) = presentation.offset();
@@ -695,6 +697,7 @@ mod scene {
             terminal: Size { cols: 24, rows: 8 },
             content: scene.size,
             background: PaletteColor::EightBit(0),
+            band_rows: 0,
         };
         let (dx, dy) = presentation.offset();
         assert_eq!((dx, dy), (2, 1));
@@ -1114,6 +1117,7 @@ mod shifts {
             terminal: wide(16, 9),
             content: wide(12, 6),
             background: PaletteColor::EightBit(0),
+            band_rows: 0,
         };
         let mut trip = Shared::new(
             6,

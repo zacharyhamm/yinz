@@ -260,17 +260,27 @@ leftover (rounded down) goes before the grid, and an odd pixel goes after it.
 
 `notch_mode true` lays a fullscreen window out around a laptop camera notch. It
 applies only while the window is fullscreen and covers a whole panel with a known
-notch. The tab bar's row is then drawn vertically centred in a band as tall as
-the notch (or one cell, if cells are taller), so it sits beside the notch rather
-than under it. The rest of the grid starts below the band. The window tells the
-session which columns of that first row the notch hides, and the builtin tab bar
-lays its parts out around them: a part that would cross the notch moves to just
-after it, the new-tab button and the swap-layout, scroll and hint indicators stay
-right-aligned, and clicks over the notch do nothing. Other content in the first
-row, such as a terminal pane in a layout without a top bar, is simply hidden
-behind the notch. The band shows the first row's colours whatever
-`padding_color` says. Vertical `padding_balance` does not apply below the band,
-and `padding_top` gives way to it. Leaving fullscreen restores the normal layout.
+notch. The tab bar is then drawn vertically centred in a band as tall as the
+notch (or one cell, if cells are taller), so it sits beside the notch rather than
+under it. The rest of the grid starts below the band. The window tells the session
+which columns of the band the notch hides, and the builtin tab bar lays its parts
+out around them: a part that would cross the notch moves to just after it, the
+new-tab button and the swap-layout, scroll and hint indicators stay right-aligned,
+and clicks over the notch do nothing. Other content in the first row, such as a
+terminal pane in a layout without a top bar, is simply hidden behind the notch. The
+band shows its rows' colours whatever `padding_color` says. Vertical
+`padding_balance` does not apply below the band, and `padding_top` gives way to it.
+Leaving fullscreen restores the normal layout.
+
+When the font is small enough for two or more whole rows to fit in the band, the
+builtin tab bar fills them, up to four. The band never grows to make room. Tab names
+that do not fit on one line then wrap at spaces, before tabs collapse into a count,
+and only a name's last line is cut. With several tab groups, the group row takes the
+band's first row and the tabs the rest. The session's other windows show the same
+bar, so it stays at one row unless the rows fit beside the notch of every window
+viewing the tab. It also keeps any height other than the default `size=2` that a
+layout gives it. Sessions from before this keep one row in the band.
+
 `notch_mode` takes one plain boolean and defaults to `false`. Sessions from before
 notch mode never receive the cutout; their tab bar draws under the notch.
 

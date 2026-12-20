@@ -271,6 +271,7 @@ fn native_graphics_transmit_pixels_and_remove_stale_placements() {
                 rows: 20,
             },
             background: yinz_types::data::PaletteColor::EightBit(0),
+            band_rows: 0,
         };
         let (dx, dy) = presentation.offset();
         let mut output = Output {
@@ -349,6 +350,7 @@ fn native_presentation_centers_cells_cursor_geometry_and_repaints_gutters() {
             terminal: size,
             content: Size { cols: 8, rows: 4 },
             background: PaletteColor::Rgb((12, 34, 56)),
+            band_rows: 0,
         },
     )]);
     let mut states = HashMap::from([(client, NativeRenderState::default())]);
@@ -491,6 +493,7 @@ fn native_sixel_origin_uses_presentation_offset() {
                 terminal: size,
                 content: Size { cols: 10, rows: 4 },
                 background: yinz_types::data::PaletteColor::EightBit(0),
+                band_rows: 0,
             },
         )]),
     );
@@ -1360,6 +1363,7 @@ fn native_popups_share_the_presentation_offset() {
         terminal: Size { cols: 16, rows: 8 },
         content: Size { cols: 12, rows: 4 },
         background: PaletteColor::Rgb((0, 0, 0)),
+        band_rows: 0,
     };
     let (dx, dy) = presentation.offset();
     assert!(dx > 0 && dy > 0);
@@ -1641,6 +1645,7 @@ mod row_shifts {
                 terminal,
                 content: SIZE,
                 background: PaletteColor::Rgb((1, 2, 3)),
+                band_rows: 0,
             },
         )]);
         let (dx, dy) = presentations[&client].offset();
@@ -1719,6 +1724,7 @@ mod row_shifts {
                 terminal: SIZE,
                 content: Size { cols: 6, rows: 5 },
                 background: PaletteColor::Rgb((1, 2, 3)),
+                band_rows: 0,
             },
         )]);
         let frames = output.serialize_native(&mut states, &sizes, &presented);
@@ -1834,6 +1840,7 @@ mod row_shifts {
                 terminal,
                 content: SIZE,
                 background: PaletteColor::Rgb((1, 2, 3)),
+                band_rows: 0,
             },
         )]);
         let (dx, dy) = presentations[&client].offset();

@@ -1037,6 +1037,7 @@ pub struct Output {
     /// these: the images themselves stay in `client_kitty_chunks`.
     overlay_kitty_tags: HashMap<ClientId, Vec<OverlayKittyTag>>,
     native_scroll: HashMap<ClientId, Vec<NativePaneScroll>>,
+    native_top_rows: HashMap<ClientId, u16>,
     sixel_chunks: HashMap<ClientId, Vec<PaneSixels>>,
     client_kitty_chunks: HashMap<ClientId, HashMap<PaneId, Vec<KittyImageChunk>>>,
     client_rendered_kitty_panes: HashMap<ClientId, HashSet<PaneId>>,

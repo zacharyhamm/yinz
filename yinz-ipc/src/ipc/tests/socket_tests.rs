@@ -354,7 +354,11 @@ fn top_row_cutout_survives_the_attachment_envelope() {
     ));
     for message in [
         ClientToServerMsg::TopRowCutout {
-            columns: Some(yinz_types::data::CutoutColumns { start: 69, end: 91 }),
+            columns: Some(yinz_types::data::CutoutColumns {
+                start: 69,
+                end: 91,
+                rows: 2,
+            }),
         },
         ClientToServerMsg::TopRowCutout { columns: None },
     ] {

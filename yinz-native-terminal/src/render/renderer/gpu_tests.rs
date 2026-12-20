@@ -3078,7 +3078,7 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
                 band: Some(Band {
                     origin: (0, row_y),
                     height: band as u32,
-                    row_height: cell as u32,
+                    rows_height: cell as u32,
                 }),
                 ..Default::default()
             },
@@ -3101,11 +3101,36 @@ fn notch_band_draws_the_first_row_in_the_band_and_the_rest_below_it() {
         assert_eq!(pixel(&banded, band + cell - 1), blue);
         assert_eq!(pixel(&banded, band + cell), background, "third row");
 
+        // Two rows in the band sit together, centred, and the third starts below it.
+        let rows_y = (band - 2 * cell) / 2;
+        renderer.draw_retained(
+            &retained,
+            cache.atlases(),
+            (768, 384),
+            Frame {
+                origin: (0, band - 2 * cell),
+                band: Some(Band {
+                    origin: (0, rows_y),
+                    height: band as u32,
+                    rows_height: 2 * cell as u32,
+                }),
+                ..Default::default()
+            },
+        );
+        let two = read_framebuffer(renderer);
+        assert_eq!(pixel(&two, rows_y - 1), background, "above both rows");
+        assert_eq!(pixel(&two, rows_y), red);
+        assert_eq!(pixel(&two, rows_y + cell - 1), red);
+        assert_eq!(pixel(&two, rows_y + cell), blue, "second row in the band");
+        assert_eq!(pixel(&two, rows_y + 2 * cell - 1), blue);
+        assert_eq!(pixel(&two, band - 1), background, "its clipped slot");
+        assert_eq!(pixel(&two, band), background, "third row");
+
         // A notice starts below the band, where the notch cannot hide its first line.
         let frame_band = Band {
             origin: (0, row_y),
             height: band as u32,
-            row_height: cell as u32,
+            rows_height: cell as u32,
         };
         let notice = crate::render::scene::notice_scene(
             crate::render::scene::Notice::Text("notice"),

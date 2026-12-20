@@ -4,6 +4,7 @@ fn band(width: u32, height: u32, window_width: u32) -> NotchBand {
     NotchBand {
         notch: NotchGeometry { width, height },
         window_width,
+        session_rows: 1,
     }
 }
 
@@ -165,6 +166,35 @@ fn notch_band_is_at_least_one_cell_and_centres_the_first_row() {
     assert_eq!(notch.first_row_y(30), 17);
     assert_eq!(notch.height(80), 80);
     assert_eq!(notch.first_row_y(80), 0);
+}
+
+#[test]
+fn notch_band_holds_only_whole_rows_the_session_laid_out() {
+    let notch = |session_rows| NotchBand {
+        session_rows,
+        ..band(330, 64, 2560)
+    };
+    for (cell, capacity) in [
+        (80, 1),
+        (64, 1),
+        (35, 1),
+        (33, 1),
+        (32, 2),
+        (31, 2),
+        (21, 3),
+        (16, 4),
+    ] {
+        assert_eq!(notch(1).capacity(cell), capacity, "cell {cell}");
+        // The band never grows to make room for another row.
+        assert_eq!(notch(9).height(cell), cell.max(64), "cell {cell}");
+        assert_eq!(notch(9).rows(cell), capacity, "cell {cell}");
+        // Until the session answers, and when it lays out fewer, the rest stays one row.
+        assert_eq!(notch(1).rows(cell), 1, "cell {cell}");
+        assert_eq!(notch(0).rows(cell), 1, "cell {cell}");
+    }
+    assert_eq!(notch(2).rows_height(30), 60);
+    assert_eq!(notch(2).first_row_y(30), 2);
+    assert_eq!(notch(2).first_row_y(32), 0);
 }
 
 #[test]

@@ -178,6 +178,7 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
                     columns: columns.map(|columns| CutoutColumnsMsg {
                         start: columns.start as u64,
                         end: columns.end as u64,
+                        rows: Some(columns.rows as u64),
                     }),
                 })
             },
@@ -462,7 +463,12 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                         if start >= end {
                             return Err(anyhow!("empty top row cutout {start}..{end}"));
                         }
-                        Ok(yinz_types::data::CutoutColumns { start, end })
+                        let rows = usize::try_from(columns.rows.unwrap_or(1))
+                            .context("top row cutout rows do not fit")?;
+                        if rows == 0 {
+                            return Err(anyhow!("top row cutout without rows"));
+                        }
+                        Ok(yinz_types::data::CutoutColumns { start, end, rows })
                     })
                     .transpose()?;
                 Ok(ClientToServerMsg::TopRowCutout { columns })

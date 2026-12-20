@@ -65,7 +65,8 @@ message TerminalPixelDimensionsMsg {
 }
 
 // The first-row columns a native window's display cutout (a camera notch)
-// hides. Absent columns clear an earlier report.
+// hides. Absent columns clear an earlier report. `rows` is how many whole rows
+// fit beside the cutout; absent means one.
 message TopRowCutoutMsg {
   CutoutColumnsMsg columns = 1;
 }
@@ -73,6 +74,7 @@ message TopRowCutoutMsg {
 message CutoutColumnsMsg {
   uint64 start = 1;
   uint64 end = 2;
+  optional uint64 rows = 3;
 }
 
 message BackgroundColorMsg {

@@ -720,6 +720,7 @@ fn framed_pane_clips_graphics_before_sending_placement_deltas() {
         terminal: Size { cols: 50, rows: 14 },
         content: TAB,
         background: PaletteColor::EightBit(0),
+        band_rows: 0,
     });
     // The grid still produces chunks across the frame and into the neighboring pane.
     scene.panes[0].geometry = Some(PaneRect {
@@ -1163,6 +1164,7 @@ fn centered_and_cropped_recipients_offset_or_crop_anchors_without_rejecting_fram
         terminal: Size { cols: 50, rows: 14 },
         content: TAB,
         background: PaletteColor::EightBit(0),
+        band_rows: 0,
     });
     scene.attach(centered);
     scene.attach(Viewer::new(3, Size { cols: 30, rows: 6 }, inline()));
@@ -1243,6 +1245,7 @@ fn pending_reflow_clips_kitty_and_sixel_at_the_viewers_pixel_edge() {
             terminal: viewer.size,
             content: TAB,
             background: PaletteColor::EightBit(0),
+            band_rows: 0,
         });
         viewer.metrics = metrics(cell_width, 20);
         viewer.state.set_cell_size(cell_width, 20);
@@ -1285,6 +1288,7 @@ fn two_native_clients_of_different_sizes_show_one_image_at_their_own_offsets() {
         terminal: Size { cols: 60, rows: 20 },
         content: TAB,
         background: PaletteColor::EightBit(0),
+        band_rows: 0,
     });
     scene.attach(large);
     scene.feed(0, &kitty_image(1, 2, 3, 77));

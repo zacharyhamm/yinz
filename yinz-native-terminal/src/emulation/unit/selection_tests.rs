@@ -1557,3 +1557,53 @@ fn reopened_selection_restores_by_supervisor_and_unique_text() {
         assert_eq!(restored.range(), None);
     }
 }
+
+/// The frame that resizes the tab bar says how many rows the window draws beside its cutout.
+#[test]
+fn top_rows_follow_the_frames_geometry_and_need_their_feature() {
+    use yinz_types::{
+        render_negotiation::{Agreement, DISPLAY_CUTOUT, TOP_ROWS},
+        structured_render::{FrameBuilder, GeometryRecord},
+    };
+    let frame = |seq, geometry: bool, rows: Option<u16>| {
+        let mut builder = FrameBuilder::new(20, 4, seq);
+        builder.set_full_repaint(seq == 1);
+        if geometry {
+            builder.push_geometry(&GeometryRecord::default());
+        }
+        if let Some(rows) = rows {
+            builder.push_top_rows(rows);
+        }
+        builder.finish()
+    };
+    let negotiated = |features| {
+        let mut state = TerminalState::new(4, 20);
+        let defaults = Agreement::default();
+        state.negotiate(
+            Agreement {
+                features: defaults.features | features,
+                ..defaults
+            },
+            None,
+        );
+        state
+    };
+    let mut state = negotiated(DISPLAY_CUTOUT | TOP_ROWS);
+    assert_eq!(state.top_rows(), 1);
+    state.apply_frame(&frame(1, true, Some(2))).unwrap();
+    assert_eq!(state.top_rows(), 2);
+    // A frame without geometry says nothing about them; one with geometry and no count means one.
+    state.apply_frame(&frame(2, false, None)).unwrap();
+    assert_eq!(state.top_rows(), 2);
+    let applied = state.apply_frame(&frame(3, true, None)).unwrap();
+    assert_eq!(state.top_rows(), 1);
+    assert_eq!(
+        applied.damage,
+        crate::emulation::damage::Damage::Everything,
+        "every row moved"
+    );
+    // The count belongs to a frame's geometry, and to an agreement that selected it.
+    assert!(state.apply_frame(&frame(4, false, Some(2))).is_err());
+    let mut older = negotiated(DISPLAY_CUTOUT);
+    assert!(older.apply_frame(&frame(1, true, Some(2))).is_err());
+}

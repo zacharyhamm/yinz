@@ -112,6 +112,25 @@ pub fn is_ui_pane(pane: &(impl TiledGridPane + ?Sized)) -> bool {
     !pane.selectable() || (pane.borderless() && matches!(pane.pid(), PaneId::Plugin(_)))
 }
 
+/// How tall the builtin tab bar should be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabBarRows {
+    /// The rows its content needs: one for tabs, and one for tab groups when they show.
+    pub content: usize,
+    /// The rows that fit beside every viewer's display cutout, which a bar at the top fills.
+    pub beside_cutout: usize,
+}
+
+impl TabBarRows {
+    fn at(self, y: usize) -> usize {
+        if y == 0 {
+            self.content.max(self.beside_cutout)
+        } else {
+            self.content
+        }
+    }
+}
+
 pub struct TiledPanes {
     panes: BTreeMap<PaneId, Box<dyn Pane>>,
     context: PaneManagerContext,
@@ -130,7 +149,7 @@ pub struct TiledPanes {
     client_id_to_boundaries: HashMap<ClientId, Boundaries>,
     tombstones_before_increase: Option<(PaneId, Vec<HashMap<PaneId, PaneGeom>>)>,
     tombstones_before_decrease: Option<(PaneId, Vec<HashMap<PaneId, PaneGeom>>)>,
-    failed_tab_bar_resize: Option<(usize, Vec<(PaneId, PaneGeom)>)>,
+    failed_tab_bar_resize: Option<(TabBarRows, Vec<(PaneId, PaneGeom)>)>,
     agent_width_input: Vec<(PaneId, PaneGeom, usize, usize)>,
     agent_width_ui: Vec<PaneGeom>,
     agent_widths: HashMap<PaneId, (usize, usize)>,
@@ -1854,10 +1873,13 @@ impl TiledPanes {
         self.resize(display_area).non_fatal();
     }
 
-    fn tab_bar_resizes(&self, group_count: usize) -> impl Iterator<Item = (PaneId, PaneGeom)> + '_ {
-        let rows = if group_count > 1 { 2 } else { 1 };
+    fn tab_bar_resizes(
+        &self,
+        bar_rows: TabBarRows,
+    ) -> impl Iterator<Item = (PaneId, PaneGeom)> + '_ {
         self.panes.iter().filter_map(move |(id, pane)| {
             let mut geom = pane.position_and_size();
+            let rows = bar_rows.at(geom.y);
             let resize = pane.is_builtin_tab_bar()
                 && pane.configured_rows().constraint == Constraint::Fixed(2)
                 && !geom.is_stacked()
@@ -1867,13 +1889,13 @@ impl TiledPanes {
         })
     }
 
-    pub fn tab_bar_needs_resize(&self, group_count: usize) -> bool {
+    pub fn tab_bar_needs_resize(&self, rows: TabBarRows) -> bool {
         // A refused layout must not trigger another plugin resize on every render.
         if self
             .failed_tab_bar_resize
             .as_ref()
-            .is_some_and(|(count, geoms)| {
-                *count == group_count
+            .is_some_and(|(refused, geoms)| {
+                *refused == rows
                     && geoms.len() == self.panes.len()
                     && geoms.iter().all(|(id, geom)| {
                         self.panes
@@ -1884,12 +1906,12 @@ impl TiledPanes {
         {
             return false;
         }
-        self.tab_bar_resizes(group_count).next().is_some()
+        self.tab_bar_resizes(rows).next().is_some()
     }
 
-    pub fn resize_tab_bar(&mut self, group_count: usize) -> Result<()> {
+    pub fn resize_tab_bar(&mut self, rows: TabBarRows) -> Result<()> {
         self.failed_tab_bar_resize = None;
-        let changes: Vec<_> = self.tab_bar_resizes(group_count).collect();
+        let changes: Vec<_> = self.tab_bar_resizes(rows).collect();
         if changes.is_empty() {
             return Ok(());
         }
@@ -1919,9 +1941,9 @@ impl TiledPanes {
                     pane.set_geom(*geom);
                 }
             }
-            self.failed_tab_bar_resize = Some((group_count, previous));
+            self.failed_tab_bar_resize = Some((rows, previous));
         }
-        result.context("resize tab bar for tab groups")
+        result.context("resize tab bar")
     }
 
     pub fn resize(&mut self, new_screen_size: Size) -> Result<()> {

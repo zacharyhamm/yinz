@@ -3788,6 +3788,7 @@ mod clusters {
             terminal: Size { cols: 30, rows: 6 },
             content: Size { cols: 20, rows: 2 },
             background: PaletteColor::EightBit(0),
+            band_rows: 0,
         };
         let (dx, dy) = presentation.offset();
         assert!(dx > 0 && dy > 0);

@@ -10,7 +10,7 @@ fn render_negotiation_intersects_versions_features_and_media() {
     assert_eq!(
         selected,
         Agreement {
-            features: LEGACY | SHIFTS | SCROLL | DISPLAY_CUTOUT,
+            features: LEGACY | SHIFTS | SCROLL | DISPLAY_CUTOUT | TOP_ROWS,
             media: INLINE | CHUNKED,
             ..Agreement::default()
         }
@@ -21,8 +21,17 @@ fn render_negotiation_intersects_versions_features_and_media() {
     let older = offer
         .intersect(&[4], PRODUCED & !DISPLAY_CUTOUT, None, true)
         .unwrap();
-    assert_eq!(older.features & DISPLAY_CUTOUT, 0);
+    assert_eq!(older.features & (DISPLAY_CUTOUT | TOP_ROWS), 0);
     assert!(offer.accepts(&older, None));
+    // One that knows the cutout but not its rows keeps the window to one row beside it.
+    let one_row = offer
+        .intersect(&[4], PRODUCED & !TOP_ROWS, None, true)
+        .unwrap();
+    assert_eq!(
+        one_row.features & (DISPLAY_CUTOUT | TOP_ROWS),
+        DISPLAY_CUTOUT
+    );
+    assert!(offer.accepts(&one_row, None));
     let synthetic = offer
         .intersect(&[2, 3], SHIFTS | SCROLL | GEOMETRY, None, true)
         .unwrap();

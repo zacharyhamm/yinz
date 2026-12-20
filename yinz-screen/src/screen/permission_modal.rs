@@ -246,6 +246,7 @@ impl Screen {
                         cols: surface.cols,
                         rows: surface.rows,
                     },
+                    self.client_band_rows(client),
                 )
             });
         Some((surface, origin))

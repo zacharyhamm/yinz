@@ -1,7 +1,8 @@
-//! Notch mode: in fullscreen on a panel with a camera notch, the first grid row
-//! is drawn in the strip beside the notch and the rest of the grid starts below
-//! it. The columns of that first row under the notch form the top-row cutout,
-//! which the session passes to the tab bar so it lays its parts out around it.
+//! Notch mode: in fullscreen on a panel with a camera notch, the top grid rows
+//! are drawn in the strip beside the notch and the rest of the grid starts below
+//! it. The window reports how many whole rows fit there and which columns of them
+//! the notch hides. The session passes that to the tab bar, so it lays its parts
+//! out around the notch, and answers in each frame with how many rows the bar has.
 //!
 //! Asahi Linux shows the notch area when `appledrm.show_notch=1` and records the
 //! notch height in the display controller's device-tree node. The width is not
@@ -111,6 +112,8 @@ pub(crate) struct NotchBand {
     pub notch: NotchGeometry,
     /// The window width the notch is centred in.
     pub window_width: u32,
+    /// The top rows the session laid out for beside the notch, at least one.
+    pub session_rows: u32,
 }
 
 impl NotchBand {
@@ -119,9 +122,24 @@ impl NotchBand {
         self.notch.height.max(cell_height.max(1))
     }
 
-    /// The y of the first row inside the band, centring it on the band.
+    /// How many whole rows fit in the band.
+    pub(crate) fn capacity(self, cell_height: u32) -> u32 {
+        (self.height(cell_height) / cell_height.max(1)).max(1)
+    }
+
+    /// How many rows the band holds: those the session laid out for it, while they fit.
+    pub(crate) fn rows(self, cell_height: u32) -> u32 {
+        self.session_rows.clamp(1, self.capacity(cell_height))
+    }
+
+    /// The height of the band's rows together.
+    pub(crate) fn rows_height(self, cell_height: u32) -> u32 {
+        self.rows(cell_height) * cell_height.max(1)
+    }
+
+    /// The y of the first row inside the band, centring its rows on the band.
     pub(crate) fn first_row_y(self, cell_height: u32) -> u32 {
-        (self.height(cell_height) - cell_height.max(1)) / 2
+        (self.height(cell_height) - self.rows_height(cell_height)) / 2
     }
 
     /// The notch's horizontal pixel span `[left, right)` in the window.
@@ -131,7 +149,7 @@ impl NotchBand {
         (left, left + width)
     }
 
-    /// The grid columns of the first row that the notch covers, even partly,
+    /// The grid columns of the band's rows that the notch covers, even partly,
     /// for a grid whose left edge is at `grid_left` with `cols` columns of
     /// `cell_width` pixels. `None` when the notch misses the grid.
     pub(crate) fn cutout(

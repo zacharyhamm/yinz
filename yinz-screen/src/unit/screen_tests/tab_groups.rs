@@ -2006,3 +2006,151 @@ fn disabled_group_bar_serialization_retains_two_row_layout() {
         "{raw}"
     );
 }
+
+fn cutout(rows: usize) -> Option<yinz_types::data::CutoutColumns> {
+    Some(yinz_types::data::CutoutColumns {
+        start: 30,
+        end: 45,
+        rows,
+    })
+}
+
+/// The bar fills the rows that fit beside every viewer's display cutout, and only the windows
+/// that have one are told to draw them there.
+#[test]
+fn tab_bar_fills_the_rows_beside_every_viewers_cutout() {
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    let (sender, _receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    tab_with_bar(&mut screen, 0, 2, false);
+    let bar = PluginId::new(1);
+    let first = TabId::new(0);
+    let settle = |screen: &mut Screen| screen.sync_tab_bar_rows().unwrap();
+    let top_rows = |screen: &Screen, client| screen.core.tabs[&first].top_rows(client);
+    settle(&mut screen);
+    assert_bar_height(&screen, 0, 1);
+    assert_eq!(top_rows(&screen, CLIENT), 1);
+
+    screen.update_top_row_cutout(CLIENT, cutout(2)).unwrap();
+    settle(&mut screen);
+    assert_bar_height(&screen, 0, 2);
+    assert_eq!(top_rows(&screen, CLIENT), 2);
+    assert_eq!(
+        screen.core.tabs[&first].plugin_top_cutout(bar, CLIENT),
+        cutout(2)
+    );
+
+    // A viewer without a cutout shares the bar, so it goes back to one row.
+    let other = ClientId::new(2);
+    screen.add_client(other).unwrap();
+    settle(&mut screen);
+    assert_bar_height(&screen, 0, 1);
+    assert_eq!(top_rows(&screen, CLIENT), 1);
+    // With tab groups the bar has two rows anyway, and each window places them for itself.
+    screen
+        .core
+        .tabs
+        .get_mut(&first)
+        .unwrap()
+        .set_tab_group_count(2)
+        .unwrap();
+    assert_bar_height(&screen, 0, 2);
+    assert_eq!(top_rows(&screen, CLIENT), 2);
+    assert_eq!(top_rows(&screen, other), 1);
+    settle(&mut screen);
+    screen.update_top_row_cutout(other, cutout(3)).unwrap();
+    settle(&mut screen);
+    assert_bar_height(&screen, 0, 2);
+    screen.update_top_row_cutout(CLIENT, cutout(3)).unwrap();
+    settle(&mut screen);
+    assert_bar_height(&screen, 0, 3);
+
+    // A pane over the whole screen leaves no bar beside the cutout.
+    let tab = screen.core.tabs.get_mut(&first).unwrap();
+    tab.toggle_pane_no_ui_fullscreen(PaneId::Terminal(TerminalId::new(1)));
+    assert_eq!(tab.top_rows(CLIENT), 1);
+    tab.unset_fullscreen();
+
+    // Leaving fullscreen clears the cutout, and an absurd report cannot take the screen.
+    screen.update_top_row_cutout(other, cutout(1000)).unwrap();
+    screen.update_top_row_cutout(CLIENT, cutout(1000)).unwrap();
+    settle(&mut screen);
+    assert_bar_height(&screen, 0, 4);
+    screen.update_top_row_cutout(CLIENT, None).unwrap();
+    settle(&mut screen);
+    assert_bar_height(&screen, 0, 1);
+}
+
+/// Bars whose layout fixes another height keep it, and a tab nobody views keeps its panes.
+#[test]
+fn rows_beside_a_cutout_respect_fixed_bars_and_unviewed_tabs() {
+    for configured in [1, 3] {
+        let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+        let (sender, _receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+        tab_with_bar(&mut screen, 0, configured, false);
+        screen.update_top_row_cutout(CLIENT, cutout(2)).unwrap();
+        screen.sync_tab_bar_rows().unwrap();
+        assert_bar_height(&screen, 0, configured);
+        let tab = &screen.core.tabs[&TabId::new(0)];
+        assert_eq!(tab.top_rows(CLIENT), configured.min(2));
+    }
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    let (sender, _receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    tab_with_bar(&mut screen, 0, 2, false);
+    screen.update_top_row_cutout(CLIENT, cutout(2)).unwrap();
+    screen.sync_tab_bar_rows().unwrap();
+    tab_with_bar(&mut screen, 1, 2, false);
+    screen.sync_tab_bar_rows().unwrap();
+    assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(1));
+    assert_bar_height(&screen, 0, 2);
+    assert_bar_height(&screen, 1, 2);
+}
+
+/// A window adds the bar's extra rows beside its notch to its grid. With a shorter viewer those
+/// rows must not push the tab off the window's top row, which would take them away again.
+#[test]
+fn rows_a_window_adds_beside_its_cutout_do_not_move_the_tab() {
+    use yinz_types::render_negotiation::{Offer, Request};
+    let size = |rows| Size { cols: 80, rows };
+    // The other viewer is an ordinary terminal one row shorter, with tab groups giving the bar
+    // its second row, or a notch window that has not answered with its own added rows yet.
+    for (rows, groups, other_rows) in [(2, 2, 23), (3, 1, 24), (4, 1, 23)] {
+        let mut screen = create_non_mirrored_screen(size(24));
+        let (sender, _receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+        let _server = screen_wired_to_server(&mut screen);
+        tab_with_bar(&mut screen, 0, 2, false);
+        let other = ClientId::new(2);
+        screen.add_client(other).unwrap();
+        screen.set_client_size(other, size(other_rows)).unwrap();
+        screen
+            .negotiate_render(CLIENT, Request::Offer(Offer::reader(None)))
+            .unwrap();
+        screen.update_top_row_cutout(CLIENT, cutout(rows)).unwrap();
+        if groups == 1 {
+            screen.update_top_row_cutout(other, cutout(rows)).unwrap();
+        }
+        let mut told = Vec::new();
+        for _ in 0..6 {
+            let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
+            tab.set_tab_group_count(groups).unwrap();
+            screen.render_to_clients().unwrap();
+            told.push(screen.core.native_render_clients[&CLIENT].top_rows());
+            assert_eq!(screen.core.client_presentations[&CLIENT].1.offset(), (0, 0));
+            // The window answers each frame with the grid those rows leave it.
+            let answer = size(24 + told[told.len() - 1] - 1);
+            screen.set_client_size(CLIENT, answer).unwrap();
+        }
+        assert_eq!(told, [rows; 6], "{groups} groups");
+
+        // Without its cutout the window has no added rows, and centring counts all of them.
+        screen.update_top_row_cutout(CLIENT, None).unwrap();
+        screen
+            .set_client_size(CLIENT, size(other_rows + 4))
+            .unwrap();
+        screen.render_to_clients().unwrap();
+        assert_eq!(screen.core.client_presentations[&CLIENT].1.offset(), (0, 2));
+    }
+}

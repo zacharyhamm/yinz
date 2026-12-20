@@ -1802,7 +1802,7 @@ fn remembered_size(mode: StartupMode, path: &std::path::Path) -> Option<(u32, u3
 
 /// Physical padding for one scale: each side resolved by
 /// [`TerminalConfig::padding_sides`] and rounded on its own, plus balancing.
-/// With a notch `band`, the band replaces the top margin: the first row is
+/// With a notch `band`, the band replaces the top margin: its rows are
 /// centred in it and the remaining rows start below it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PaddingLayout {
@@ -1827,12 +1827,13 @@ impl PaddingLayout {
 
     fn rows(self, height: u32, metrics: crate::text::font::CellMetrics) -> u32 {
         let cell = metrics.height.max(1);
-        match self.band_height(metrics) {
+        match self.band {
             Some(band) => {
-                1 + height
-                    .saturating_sub(band)
-                    .saturating_sub(self.margins.bottom)
-                    / cell
+                band.rows(metrics.height)
+                    + height
+                        .saturating_sub(band.height(metrics.height))
+                        .saturating_sub(self.margins.bottom)
+                        / cell
             },
             None => height.saturating_sub(self.vertical()) / cell,
         }
@@ -1842,9 +1843,9 @@ impl PaddingLayout {
     /// adds half of the leftover room on each axis; integer division leaves
     /// an odd pixel on the right or bottom.
     ///
-    /// With a band this is the origin of every row but the first: it puts the
-    /// second row at the band's bottom edge, and rows are not balanced
-    /// vertically. [`Self::band_origin`] places the first row.
+    /// With a band this is the origin of every row below the band: it puts the
+    /// first of them at the band's bottom edge, and rows are not balanced
+    /// vertically. [`Self::band_origin`] places the band's rows.
     fn origin(
         self,
         width: u32,
@@ -1860,14 +1861,17 @@ impl PaddingLayout {
             y +=
                 room_y.saturating_sub((grid.rows as u32).saturating_mul(metrics.height.max(1))) / 2;
         }
-        match self.band_height(metrics) {
-            Some(band) => (x as i32, band as i32 - metrics.height.max(1) as i32),
+        match self.band {
+            Some(band) => (
+                x as i32,
+                band.height(metrics.height) as i32 - band.rows_height(metrics.height) as i32,
+            ),
             None => (x as i32, y as i32),
         }
     }
 
-    /// Where the first row is drawn in notch mode: [`Self::origin`]'s x, and
-    /// the y that centres the row in the band.
+    /// Where the band's rows are drawn in notch mode: [`Self::origin`]'s x, and
+    /// the y that centres them in the band.
     fn band_origin(
         self,
         origin: (i32, i32),
@@ -1877,8 +1881,29 @@ impl PaddingLayout {
         Some(crate::render::renderer::Band {
             origin: (origin.0, band.first_row_y(metrics.height) as i32),
             height: band.height(metrics.height),
-            row_height: metrics.height.max(1),
+            rows_height: band.rows_height(metrics.height),
         })
+    }
+
+    /// `pointer` moved to where [`pointer_cell`] finds the row drawn under it. The band's rows
+    /// are drawn apart from the rest of the grid, and the space around them belongs to them.
+    fn grid_pointer(
+        self,
+        pointer: (f64, f64),
+        origin: (i32, i32),
+        metrics: crate::text::font::CellMetrics,
+    ) -> (f64, f64) {
+        let Some(band) = self
+            .band
+            .filter(|band| pointer.1 < f64::from(band.height(metrics.height)))
+        else {
+            return pointer;
+        };
+        let cell = f64::from(metrics.height.max(1));
+        let row = ((pointer.1 - f64::from(band.first_row_y(metrics.height))) / cell)
+            .floor()
+            .clamp(0.0, f64::from(band.rows(metrics.height) - 1));
+        (pointer.0, f64::from(origin.1) + row * cell)
     }
 }
 
@@ -3233,7 +3258,7 @@ impl App {
         Ok(())
     }
 
-    /// Tells the session which first-row columns the notch hides, once it has
+    /// Tells the session which top-row columns the notch hides, once it has
     /// rendered and when the answer changes. Servers that did not select
     /// `DISPLAY_CUTOUT` are never told.
     fn sync_cutout(&mut self) -> Result<()> {
@@ -3253,7 +3278,8 @@ impl App {
         Ok(())
     }
 
-    /// The first-row columns the notch covers in the current window, if notch mode is active.
+    /// The top-row columns the notch covers in the current window, and how many rows fit
+    /// beside it, if notch mode is active.
     fn top_row_cutout(&self) -> Option<yinz_types::data::CutoutColumns> {
         let window = self.surfaces.as_ref()?.size();
         let layout = self.padding_layout();
@@ -3262,7 +3288,16 @@ impl App {
         let geometry = Geometry::calculate(window.0, window.1, layout, metrics)?;
         let origin = layout.origin(window.0, window.1, geometry.grid, metrics);
         let (start, end) = band.cutout(origin.0, metrics.width, geometry.grid.cols)?;
-        Some(yinz_types::data::CutoutColumns { start, end })
+        // A session that cannot answer with the rows it used gets the one it always had.
+        let rows = if self
+            .state
+            .negotiated(yinz_types::render_negotiation::TOP_ROWS)
+        {
+            band.capacity(metrics.height) as usize
+        } else {
+            1
+        };
+        Some(yinz_types::data::CutoutColumns { start, end, rows })
     }
     fn live_geometry(&self) -> Result<Option<Geometry>> {
         match &self.surfaces {
@@ -3308,6 +3343,7 @@ impl App {
         Some(notch::NotchBand {
             notch,
             window_width: size.width,
+            session_rows: self.state.top_rows().into(),
         })
     }
     /// The configured `opacity` and `opacity_mode`.
@@ -3389,9 +3425,14 @@ impl App {
                 .map(|surfaces| move |enabled| surfaces.window.set_blur(enabled)),
         )
     }
-    /// Notch mode's band fill for one frame: the first row's colours across the
-    /// whole band, so the bar reads as one strip beside the notch.
-    fn band_fill(&self, target: (u32, u32), origin: (i32, i32)) -> Vec<crate::render::scene::Rect> {
+    /// Notch mode's band fill for one frame: its rows' colours across the whole
+    /// `band`, so the bar reads as one strip beside the notch.
+    fn band_fill(
+        &self,
+        target: (u32, u32),
+        origin: (i32, i32),
+        band: Band,
+    ) -> Vec<crate::render::scene::Rect> {
         let metrics = self.cache.metrics();
         let grid_width = metrics.width.saturating_mul(self.state.size().cols as u32);
         let left = origin.0.max(0) as u32;
@@ -3406,6 +3447,7 @@ impl App {
                 right: target.0.saturating_sub(left.saturating_add(grid_width)),
                 bottom: 0,
             },
+            (band.rows_height / metrics.height.max(1)) as usize,
         )
     }
 
@@ -3455,10 +3497,13 @@ impl App {
         }
     }
     fn cell_at(&self, window: (u32, u32)) -> (usize, usize) {
+        let origin = self.content_origin(window);
+        let metrics = self.cache.metrics();
         pointer_cell(
-            self.pointer,
-            self.content_origin(window),
-            self.cache.metrics(),
+            self.padding_layout()
+                .grid_pointer(self.pointer, origin, metrics),
+            origin,
+            metrics,
             self.state.size(),
         )
     }
@@ -3472,7 +3517,7 @@ impl App {
         let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
         let origin = self.content_origin(window);
         let metrics = self.cache.metrics();
-        // In notch mode the whole band above the second row belongs to the first row.
+        // In notch mode the whole band belongs to the rows in it.
         if let Some(band) = self.padding_layout().band_height(metrics)
             && (0.0..f64::from(band)).contains(&self.pointer.1)
         {
@@ -4241,8 +4286,9 @@ impl App {
             .padding_layout()
             .band_origin(origin, self.cache.metrics());
         let mut margins = self.padding_margins(size, origin);
-        if band.is_some() {
-            margins.extend(self.band_fill(size, origin));
+        if let Some(band) = band {
+            crate::render::scene::clip_below_band(&mut margins, band.rows_height);
+            margins.extend(self.band_fill(size, origin, band));
         }
         let splash = self.splash_scene(
             Instant::now(),
@@ -4273,9 +4319,10 @@ impl App {
             );
             let (row, col) = self.state.cursor_position();
             let metrics = self.cache.metrics();
+            let row_top = row as u32 * metrics.height;
             let row_y = match band {
-                Some(band) if row == 0 => band.origin.1,
-                _ => origin.1 + (row as u32 * metrics.height) as i32,
+                Some(band) if row_top < band.rows_height => band.origin.1 + row_top as i32,
+                _ => origin.1 + row_top as i32,
             };
             surfaces.window.set_ime_cursor_area(
                 winit::dpi::PhysicalPosition::new(

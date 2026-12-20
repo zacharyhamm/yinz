@@ -52,6 +52,8 @@ pub struct NativeRenderState {
     presentation: Option<Presentation>,
     /// The geometry the last frame carried, after the presentation offset.
     last_geometry: Option<GeometryRecord>,
+    /// The top rows the last frame with geometry put beside the display cutout, when it said.
+    top_rows: Option<u16>,
     /// Full source pane content in tab coordinates and paint order, before viewport clipping.
     pane_content: Vec<(PaneId, CellRect)>,
     /// Each pane's scrollback viewing offset as of the last frame with geometry.
@@ -294,6 +296,12 @@ struct PopupCut<'a> {
 }
 
 impl NativeRenderState {
+    /// How many of the grid's top rows the window draws beside its display cutout, as of the
+    /// last frame that said. A window assumes one.
+    pub fn top_rows(&self) -> usize {
+        self.top_rows.unwrap_or(1).into()
+    }
+
     /// Cut this frame's Kitty chunks under the client's popups, in paint order. Pane chunks
     /// are cut by every popup at the session cell size they were built with. An overlay image
     /// is cut only by the popups painted after it, at its own cell size. A pane that did not
@@ -1106,6 +1114,13 @@ impl Output {
         self.native_scroll.insert(client, scroll);
     }
 
+    /// Record how many top rows `client`'s window draws beside its display cutout. Sent with
+    /// the geometry, and only when it is more than the one row a window assumes.
+    pub fn set_native_top_rows(&mut self, client: ClientId, rows: usize) {
+        self.native_top_rows
+            .insert(client, u16::try_from(rows).unwrap_or(u16::MAX));
+    }
+
     /// Record a screen overlay (toast, menu, palette, modal) that paints `rect` for `client`.
     /// Call in paint order, from the layout that produced the overlay's chunks, in the same
     /// tab coordinates as the panes. Native clients that negotiated geometry receive these
@@ -1473,6 +1488,13 @@ impl Output {
                     }
                 }
                 builder.push_geometry(&wire_geometry);
+                state.top_rows = self
+                    .native_top_rows
+                    .remove(client)
+                    .filter(|rows| *rows > 1 && state.agreement.features & caps::TOP_ROWS != 0);
+                if let Some(rows) = state.top_rows {
+                    builder.push_top_rows(rows);
+                }
                 builder.push_pane_associations(&associations);
                 if scroll.len() == pane_count {
                     // Hints index the geometry, so they mean nothing to a client whose geometry
@@ -1494,6 +1516,7 @@ impl Output {
                 }
                 state.last_geometry = Some(wire_geometry);
             } else if cleared {
+                state.top_rows = None;
                 state.last_geometry = None;
                 content_changed = !state.pane_content.is_empty();
                 state.pane_content.clear();

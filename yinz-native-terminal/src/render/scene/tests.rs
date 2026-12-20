@@ -1228,6 +1228,7 @@ fn notch_band_continues_the_first_row_across_the_band() {
         metrics,
         Transparency::OPAQUE,
         margins(),
+        1,
     );
     let (w, h) = (metrics.width as i32, metrics.height as i32);
     let red = color::test_helpers::indexed(1);
@@ -1249,6 +1250,77 @@ fn notch_band_continues_the_first_row_across_the_band() {
     );
     assert_eq!(painted(&rects, w, 0), None, "a default cell needs no fill");
     assert_eq!(painted(&rects, 3 * w, 0), None, "right of a default cell");
+}
+
+/// With two rows in the band, each keeps its own colours: the first reaches up to the window
+/// top and the second down to the band's bottom. They meet where the renderer draws them.
+#[test]
+fn notch_band_fills_around_each_of_its_rows() {
+    let state = edge_state();
+    let metrics = cache().metrics();
+    let top = 6;
+    let rects = band_rects(
+        &state,
+        &Paints::default(),
+        metrics,
+        Transparency::OPAQUE,
+        Margins { top, ..margins() },
+        2,
+    );
+    let (w, h) = (metrics.width as i32, metrics.height as i32);
+    let (red, blue) = (
+        color::test_helpers::indexed(1),
+        color::test_helpers::indexed(4),
+    );
+    // Drawn rows start half of `top` below the window top, so at -3 from the origin.
+    let (first, second) = (-3, h - 3);
+    assert_eq!(painted(&rects, 0, -6), Some(red), "window top");
+    assert_eq!(painted(&rects, 0, first), Some(red));
+    assert_eq!(painted(&rects, 0, second - 1), Some(red));
+    assert_eq!(painted(&rects, 0, second), None, "default cell below it");
+    assert_eq!(painted(&rects, 2 * w, second - 1), None);
+    assert_eq!(painted(&rects, 2 * w, second), Some(blue));
+    assert_eq!(painted(&rects, 2 * w, 2 * h - 1), Some(blue), "band bottom");
+    assert_eq!(
+        painted(&rects, 3 * w + 6, 2 * h - 1),
+        Some(blue),
+        "right edge"
+    );
+    assert_eq!(painted(&rects, 2 * w, 2 * h), None, "below the band");
+}
+
+/// Extended padding follows each row's slot at the grid origin. The band's rows are drawn
+/// higher than that, so there the first row's colour would reach into the second.
+#[test]
+fn extended_padding_leaves_the_notch_band_to_its_rows() {
+    let state = edge_state();
+    let metrics = cache().metrics();
+    let h = metrics.height as i32;
+    let margins = Margins {
+        top: 6,
+        ..margins()
+    };
+    let mut rects = padding_rects(
+        &state,
+        &Paints::default(),
+        metrics,
+        Transparency::OPAQUE,
+        margins,
+    );
+    let red = color::test_helpers::indexed(1);
+    assert_eq!(
+        painted(&rects, -5, h - 1),
+        Some(red),
+        "beside the first row"
+    );
+    clip_below_band(&mut rects, 2 * metrics.height);
+    assert!(rects.iter().all(|rect| rect.y >= 2 * h), "{rects:?}");
+    let blue = color::test_helpers::indexed(4);
+    assert_eq!(
+        painted(&rects, 2 * metrics.width as i32, 2 * h),
+        Some(blue),
+        "padding below the grid stays"
+    );
 }
 
 #[test]

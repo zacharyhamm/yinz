@@ -273,7 +273,24 @@ impl Screen {
             tab.update_input_modes()
                 .context("failed to push the top row cutout to plugins")?;
         }
-        Ok(())
+        // The rows that fit beside it size the tab bar, which each frame settles.
+        self.render()
+    }
+
+    /// The rows `client`'s window added to its grid for the tab's top rows beside its display
+    /// cutout: all but the first of those its last frame named. A window that no longer reports
+    /// a cutout took them away before it heard otherwise.
+    pub(super) fn client_band_rows(&self, client: ClientId) -> usize {
+        let fitting = self
+            .core
+            .mode_info
+            .get(&client)
+            .and_then(|mode_info| mode_info.top_cutout)
+            .map_or(1, |cutout| cutout.rows);
+        self.core
+            .native_render_clients
+            .get(&client)
+            .map_or(0, |state| state.top_rows().min(fitting).saturating_sub(1))
     }
 
     pub fn update_sixel_support(&mut self, client_id: ClientId, supported: bool) -> Result<()> {

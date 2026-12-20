@@ -251,6 +251,7 @@ pub struct TerminalState {
     geometry: GeometryRecord,
     negotiation_generation: u64,
     pane_associations: Vec<structured_render::PaneAssociation>,
+    top_rows: u16,
     geometry_stamp: u64,
     shared_media: bool,
     live: Option<(caps::Agreement, Option<Arc<MediaRoot>>)>,
@@ -281,6 +282,7 @@ impl TerminalState {
             geometry: GeometryRecord::default(),
             negotiation_generation: 0,
             pane_associations: Vec::new(),
+            top_rows: 1,
             geometry_stamp: 0,
             shared_media: true,
             live: None,
@@ -295,12 +297,18 @@ impl TerminalState {
         self.live = Some((agreement, root));
         self.applied_seq = None;
         self.pane_associations.clear();
+        self.top_rows = 1;
         // A new attachment starts its own transfers; nothing of the last one completes.
         self.transfers = Transfers::default();
     }
 
     pub fn set_shared_media(&mut self, allowed: bool) {
         self.shared_media = allowed;
+    }
+
+    /// How many of the grid's top rows the session laid out for beside the display cutout.
+    pub(crate) fn top_rows(&self) -> u16 {
+        self.top_rows
     }
 
     pub fn geometry(&self) -> &GeometryRecord {
@@ -398,6 +406,8 @@ impl TerminalState {
             // Scroll records carry no cells; the window's animation consumer reads them.
             if view.has_scroll_record() && features & caps::SCROLL == 0
                 || !view.pane_associations().is_empty() && features & caps::PANE_ASSOCIATIONS == 0
+                || view.top_rows().is_some()
+                    && (features & caps::TOP_ROWS == 0 || geometry.is_none())
                 || geometry.is_some() && features & caps::GEOMETRY == 0
                 || features & caps::LINKS == 0
                     && (!view.links().entries.is_empty()
@@ -487,6 +497,11 @@ impl TerminalState {
             );
         }
         let mut everything = applied.cleared || applied.reshaped;
+        if self.live.is_some() && (geometry.is_some() || applied.cleared) {
+            let top_rows = view.top_rows().unwrap_or(1);
+            everything |= top_rows != self.top_rows;
+            self.top_rows = top_rows;
+        }
         if let Some(geometry) = geometry
             .or_else(|| (self.live.is_some() && applied.cleared).then(GeometryRecord::default))
         {

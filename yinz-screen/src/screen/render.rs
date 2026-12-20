@@ -281,6 +281,7 @@ impl Screen {
                         terminal,
                         content: tab.size(),
                         background: self.core.style.pane_surround(),
+                        band_rows: self.client_band_rows(*client),
                     },
                 ))
             })
@@ -689,6 +690,7 @@ impl Screen {
                                 != 0,
                         );
                         output.set_native_geometry(*client, geometry, scroll);
+                        output.set_native_top_rows(*client, tab.top_rows(*client));
                     }
                 }
                 let presentations = self
@@ -985,6 +987,7 @@ impl Screen {
                         .map(|tab| tab.size())
                         .unwrap_or(watcher_state.size()),
                     background: self.core.style.pane_surround(),
+                    band_rows: 0,
                 };
                 watcher_render_output.insert(*watcher_id, presentation.present(followed_output));
             }
