@@ -793,7 +793,7 @@ fn manifest_runner_cleanup_attempts_and_replacement() {
         }
         let log = calls(&root);
         assert_eq!(
-            log.matches("unload").count(),
+            log.lines().filter(|line| *line == "unload").count(),
             usize::from(!interrupt),
             "{log}"
         );

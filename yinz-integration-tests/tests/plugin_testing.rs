@@ -1350,6 +1350,7 @@ mod external_sessions {
                 .arg("--config")
                 .arg(dir.join("config.kdl"))
                 .env("SHELL", "/bin/sh")
+                .env("PS1", "SHELL READY> ")
                 .stdin(Stdio::null());
             for key in [
                 "HOME",
@@ -1609,7 +1610,10 @@ mod external_sessions {
                 })
                 .unwrap();
         };
+        // Attachment is queued separately from key routing.
+        wait(&["SHELL READY>"]);
         key("Ctrl Alt p", b"\x1b\x10");
+        wait(&["Do · Project:"]);
         for ch in "tableex".chars() {
             key(&ch.to_string(), &[ch as u8]);
         }
