@@ -65,7 +65,6 @@ impl NewAgent {
             job: Job::New,
             panel: None,
             path_edited: false,
-            reselect: false,
             error: None,
             note: None,
             requested_size: None,
@@ -99,9 +98,7 @@ impl Plugin for NewAgent {
         match event {
             Event::AgentProvidersChanged(providers) => {
                 state.launcher.providers = providers;
-                let selected = state.kind();
                 state.refresh_agents();
-                state.reselect |= selected != state.kind();
                 true
             },
             Event::PaneUpdate(manifest) => {
@@ -296,7 +293,6 @@ struct State {
     /// The overlay group to hide before focusing the launched pane.
     panel: Option<PaneId>,
     path_edited: bool,
-    reselect: bool,
     error: Option<String>,
     note: Option<String>,
     requested_size: Option<(usize, usize, usize)>,
@@ -458,7 +454,13 @@ impl State {
 
     fn refresh_agents(&mut self) {
         let selected = self.text("agent");
-        self.offer("agent", self.launcher.offered(), false);
+        if let Some(select) = self.dialog.form_mut().select_by_id_mut("agent") {
+            select.set_options(self.launcher.offered());
+            // A replacement provider needs an explicit choice, even after another refresh.
+            if select.selected_option() != Some(selected.as_str()) {
+                select.clear_selection();
+            }
+        }
         self.refresh_launch(selected != self.text("agent"));
     }
 
@@ -639,7 +641,7 @@ impl State {
     ) -> bool {
         match event {
             FormEvent::ButtonPressed(_) => {
-                if self.reselect {
+                if self.dialog.form().text("agent").is_empty() {
                     self.error = Some("Provider is unavailable. Choose an agent.".into());
                     return true;
                 }
@@ -681,10 +683,7 @@ impl State {
         self.error = missing.then(|| NOT_AN_AGENT.to_owned());
         match id {
             "path" => self.path_edited = true,
-            "agent" => {
-                self.reselect = false;
-                self.refresh_launch(true)
-            },
+            "agent" => self.refresh_launch(true),
             "project" => {
                 self.fill_worktree();
                 self.probe_git(shared, host);
@@ -752,8 +751,9 @@ impl State {
             Source::Waiting => Err(Error::Message("still reading the focused pane".into())),
             Source::Missing => Err(Error::Message(NOT_AN_AGENT.into())),
             Source::Ready(pane) => {
-                let command = self.launcher.selected_beside(pane, &self.kind(), host)?;
-                open_beside(caller, command, host)
+                let kind = self.kind();
+                let command = self.launcher.selected_beside(pane, &kind, host)?;
+                open_beside(caller, &kind, command, host)
             },
         }
     }
@@ -771,13 +771,13 @@ impl State {
             let launched = found
                 .ok_or_else(|| Error::Message(NOT_AN_AGENT.into()))
                 .and_then(|((kind, origin), pane)| {
-                    if origin == "manual" {
+                    let command = if origin == "manual" {
                         self.launcher.beside(&pane, &kind)
                     } else {
                         self.launcher.selected_beside(&pane, &kind, host)
-                    }
-                })
-                .and_then(|command| open_beside(caller, command, host));
+                    }?;
+                    open_beside(caller, &kind, command, host)
+                });
             match launched {
                 Ok(pane) => self.finish(Some(pane), host),
                 Err(error) => {
@@ -797,6 +797,7 @@ impl State {
         // A fork usually hands the work to a different agent.
         if let Some(other) = OFFERED.iter().find(|offered| **offered != kind)
             && let Some(select) = self.dialog.form_mut().select_by_id_mut("agent")
+            && select.selected_option().is_some()
         {
             select.select_option(&capitalized(other));
         }
@@ -1116,11 +1117,14 @@ fn find_source(caller: &Caller, snapshot: &Snapshot, host: &mut Host<'_>) -> Opt
 
 fn open_beside(
     caller: &Caller,
+    kind: &str,
     command: CommandToRun,
     host: &mut Host<'_>,
 ) -> Result<TerminalId, Error> {
+    // Cursor's executable is cursor-agent. Inference would record the executable as the kind.
+    let marker = if kind == "cursor" { kind } else { "true" };
     let context = BTreeMap::from([
-        (AGENT_PANE_CONTEXT.into(), "true".into()),
+        (AGENT_PANE_CONTEXT.into(), marker.into()),
         ("agent_agent_host_cwd".into(), "true".into()),
         (
             "agent_source_pane".into(),

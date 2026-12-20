@@ -29,6 +29,8 @@ const CLIENT: Actor = Actor {
     generation: None,
 };
 
+const VIEWPORTS: [(usize, usize); 5] = [(30, 120), (30, 100), (20, 60), (12, 34), (6, 20)];
+
 type Calls = Arc<Mutex<Vec<(PluginCommand, Result<Value, String>)>>>;
 
 struct Replay {
@@ -218,7 +220,7 @@ impl Replay {
         commands
     }
 
-    fn render(&mut self, rows: usize, cols: usize) {
+    fn render(&mut self, rows: usize, cols: usize, removed: bool) {
         let recorded = self.recording.render(rows, cols);
         {
             // The plugin sends only the final cursor with each frame.
@@ -237,12 +239,25 @@ impl Replay {
             panic!("missing frame: {done:?}")
         };
         let cells = |frame: &str| cells(frame, rows, cols, &ModeInfo::default());
-        assert_same_cells(&cells(&recorded), &cells(&frame), &format!("{rows}x{cols}"));
+        let mut expected = cells(&recorded);
+        let actual = cells(&frame);
+        if removed {
+            // The recording automatically chose Codex. Only the cleared agent row differs.
+            for (old, new) in expected.iter_mut().zip(&actual) {
+                let [before, after] = [&*old, new]
+                    .map(|row| row.iter().map(|cell| cell.character).collect::<String>());
+                if before.trim() == "Agent: Codex ▾" {
+                    assert_eq!(after, before.replace("Codex ▾", " ▾     "));
+                    old.clone_from(new);
+                }
+            }
+        }
+        assert_same_cells(&expected, &actual, &format!("{rows}x{cols}"));
     }
 
     fn viewports(&mut self) {
-        for (rows, cols) in [(30, 120), (30, 100), (20, 60), (12, 34), (6, 20)] {
-            self.render(rows, cols);
+        for (rows, cols) in VIEWPORTS {
+            self.render(rows, cols, false);
         }
     }
 }
@@ -369,7 +384,7 @@ fn new_agent_rust_plugin_matches_recorded_navigation_suggestions_and_submit() {
     );
     for _ in 0..12 {
         replay.key("Tab");
-        replay.render(25, 60);
+        replay.render(25, 60, false);
     }
     replay.key("Enter");
     replay.viewports();
@@ -496,7 +511,9 @@ fn new_agent_rust_plugin_matches_recorded_provider_refresh_and_launch_errors() {
     ));
     replay.viewports();
     replay.event(Event::AgentProvidersChanged(vec![]));
-    replay.viewports();
+    for (rows, cols) in VIEWPORTS {
+        replay.render(rows, cols, true);
+    }
     // The old form submitted the first provider after removal. Require a new choice.
     let enter = Event::Key("Enter".parse().unwrap());
     replay.recording.update(&enter);
@@ -506,7 +523,7 @@ fn new_agent_rust_plugin_matches_recorded_provider_refresh_and_launch_errors() {
     ));
     replay.plugin.update(CLIENT, enter).unwrap();
     replay.plugin.verify().unwrap();
-    for (rows, cols) in [(30, 120), (30, 100), (20, 60), (12, 34), (6, 20)] {
+    for (rows, cols) in VIEWPORTS {
         replay.recording.render(rows, cols);
     }
 }

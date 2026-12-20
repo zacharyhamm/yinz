@@ -16,6 +16,7 @@ use yinz_integration_tests::{
     keys, wait_for_plugins, LayoutInfo, TestRunner, TestSession, TERMINAL_SIZE,
 };
 use yinz_types::cli::PluginState;
+use yinz_types::data::Event;
 
 /// The modal as the shipped config opens it, minus every background plugin: a floating
 /// plugin pane that sizes itself to the dialog, with the mouse on.
@@ -949,6 +950,60 @@ fn fork_refuses_a_foreign_source_reference_even_when_the_terminal_id_exists() {
 }
 
 #[test]
+fn cursor_beside_duplicate_and_held_rerun_without_reports() {
+    let agents = Agents::install();
+    agents.stub("cursor-agent");
+    let config = shortcut_config("fork_focused true;").replace(
+        "normal {",
+        r#"normal {
+    bind "Ctrl d" { LaunchPlugin "yinz:new-agent" { duplicate_focused true; }; }"#,
+    );
+    // Leave room for the ready line after three successive splits.
+    let mut size = TERMINAL_SIZE;
+    size.cols = 240;
+    let mut yinz = TestRunner::new(size)
+        .with_config(&config)
+        .with_layout(agents.layout("claude"))
+        .start_with_plugin_server(SHELL);
+    source_ready(&yinz, "claude");
+    yinz.send_stdin(&keys::ctrl('b'));
+    yinz.wait_until("fork picker", |s| s.contains("forking claude in topic"));
+    yinz.send_stdin(&keys::ENTER);
+    yinz.send_stdin(b"cursor");
+    yinz.wait_until("Cursor option", |s| s.contains("Cursor"));
+    yinz.send_stdin(&keys::ENTER);
+    yinz.send_stdin(&keys::TAB);
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("Cursor fork", |s| s.contains("cursor-agent 1 READY"));
+    for n in 2..=3 {
+        yinz.send_stdin(&keys::ctrl('d'));
+        let ready = format!("cursor-agent {n} READY");
+        yinz.wait_until(&ready, |s| s.contains(&ready));
+    }
+    let events = yinz.stream_events(&["pane_update"]);
+    events.wait_for_event("PaneUpdate");
+    yinz.send_stdin(&keys::ctrl('c'));
+    events.wait_for_event_matching("PaneUpdate", |json| {
+        reported_terminals(json).any(|pane| pane.process.is_held)
+    });
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("Cursor reruns", |s| s.contains("cursor-agent 4 READY"));
+    assert_eq!(terminal_count(&yinz), 4);
+    yinz.quit();
+}
+
+fn reported_terminals(json: &str) -> impl Iterator<Item = yinz_types::data::PaneInfo> {
+    let Event::PaneUpdate(manifest) = serde_json::from_str(json).unwrap() else {
+        panic!("expected pane update: {json}");
+    };
+    manifest
+        .panes
+        .into_values()
+        .flatten()
+        .filter(|pane| !pane.is_plugin())
+}
+
+#[test]
 fn retired_provider_duplicate_runnable_stub() {
     let agents = Agents::install();
     agents.stub("opencode");
@@ -957,6 +1012,7 @@ fn retired_provider_duplicate_runnable_stub() {
         .with_layout(agents.layout("opencode"))
         .start_with_plugin_server(SHELL);
     source_ready(&yinz, "opencode");
+    let source = list_panes(&yinz)[0].pane_info.id;
     let events = yinz.stream_events(&["pane_update"]);
     events.wait_for_event("PaneUpdate");
     yinz.send_stdin(&keys::ctrl('d'));
@@ -971,9 +1027,18 @@ fn retired_provider_duplicate_runnable_stub() {
     type_into(&yinz, "opencode 1", "still focused");
     assert_eq!(terminal_count(&yinz), 1);
     assert_eq!(agents.count("opencode"), 1);
+    let (code, output) = yinz.run_cli_action_reporting(CliAction::RenamePane {
+        name: "REJECTION SETTLED".into(),
+        pane_id: Some(source.to_string()),
+    });
+    assert_eq!(code, 0, "{output}");
+    events.wait_for_event_matching("PaneUpdate", |json| {
+        reported_terminals(json).any(|pane| pane.id == source && pane.title == "REJECTION SETTLED")
+    });
     for (event, json) in events.streamed_events() {
         if event == "PaneUpdate" {
-            assert!(!json.contains("terminal_1"), "{json}");
+            let ids: Vec<_> = reported_terminals(&json).map(|pane| pane.id).collect();
+            assert_eq!(ids, [source], "{json}");
         }
     }
 }

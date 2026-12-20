@@ -441,7 +441,10 @@ fn source(command: Option<&str>) -> Json {
 /// Opening `kind` beside terminal 7, in its folder.
 fn open_near(kind: &str, cwd: &str, target: PaneTarget) -> PluginCommand {
     let context = [
-        ("agent_pane", "true"),
+        (
+            "agent_pane",
+            if kind == "cursor" { "cursor" } else { "true" },
+        ),
         ("agent_agent_host_cwd", "true"),
         ("agent_source_pane", "terminal_7"),
         ("agent_source_pane_ref", PANE_REF),
@@ -860,11 +863,46 @@ fn provider_changes_reset_options_only_for_a_removed_agent() {
     assert_eq!(modal.text("effort"), "high");
     assert_eq!(modal.text("permission_mode"), "skip");
     modal.event(Event::AgentProvidersChanged(vec![]));
-    assert_eq!(modal.text("agent"), "Codex");
+    assert_eq!(modal.text("agent"), "");
     modal.press("create");
     assert!(modal.error().unwrap().contains("Provider is unavailable"));
     assert_eq!(modal.text("effort"), AGENT_DEFAULT);
     assert_eq!(modal.text("permission_mode"), AGENT_DEFAULT);
+}
+
+#[test]
+fn confirm_first_agent_after_removal_preserves_prompt() {
+    let prompt = "Keep this\nwhole prompt";
+    for mouse in [false, true] {
+        let mut modal = Modal::start(&[("caller_cwd", "/work"), ("initial_prompt", prompt)], &[]);
+        modal.enter("branch", "topic");
+        modal.event(provider(&[], &[]));
+        modal.choose("agent", OFFERED.len());
+        modal.event(Event::AgentProvidersChanged(vec![]));
+        modal.event(Event::AgentProvidersChanged(vec![]));
+        modal.press("create");
+        assert!(modal.error().unwrap().contains("Provider is unavailable"));
+        if mouse {
+            modal.focus_on("agent");
+            modal.key("Enter");
+            let (line, column) = modal.find("Codex");
+            modal.mouse(Mouse::LeftClick(line as isize, column));
+            modal.draw();
+            modal.mouse(Mouse::Release(line as isize, column));
+        } else {
+            modal.choose("agent", 0);
+        }
+        assert_eq!(modal.text("agent"), "Codex");
+        assert_eq!(modal.text("prompt"), prompt);
+        let request = AgentSpawnSpec {
+            prompt: Some(prompt.into()),
+            ..spec("topic")
+        };
+        modal.reply(spawn(request, "/work"), spawned(11));
+        modal.expect_closed(Some(11));
+        modal.expect_probes_stopped();
+        modal.press("create");
+    }
 }
 
 #[test]
@@ -1225,6 +1263,17 @@ fn retired_provider_duplicate_canonical_kind() {
     );
     manual.expect_closed(Some(12));
     manual.snapshot(&source);
+}
+
+#[test]
+fn late_fork_source_does_not_replace_a_removed_choice() {
+    let mut modal = Modal::from_caller("fork_focused");
+    modal.event(provider(&[], &[]));
+    modal.choose("agent", OFFERED.len());
+    modal.event(Event::AgentProvidersChanged(vec![]));
+    modal.snapshot(&source(Some("claude")));
+    modal.press("fork");
+    assert!(modal.error().unwrap().contains("Provider is unavailable"));
 }
 
 #[test]
