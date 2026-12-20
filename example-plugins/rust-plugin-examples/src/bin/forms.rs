@@ -8,7 +8,7 @@ use yinz_plugin_sdk::{
 struct Editor(Form);
 
 fn subscribe() -> PluginCommand {
-    PluginCommand::Subscribe([EventType::Key, EventType::Mouse].into())
+    PluginCommand::Subscribe([EventType::Key, EventType::Mouse, EventType::PastedText].into())
 }
 
 impl Plugin for Editor {
@@ -24,7 +24,10 @@ impl Plugin for Editor {
     }
 
     fn update(&mut self, event: Event, _: &mut Host<'_>) -> bool {
-        form_event(&mut self.0, &event).should_render()
+        match event {
+            Event::PastedText(text) => self.0.insert_pasted_text(&text).is_some(),
+            _ => form_event(&mut self.0, &event).should_render(),
+        }
     }
 
     fn render(&mut self, rows: usize, columns: usize, host: &mut Host<'_>) -> String {

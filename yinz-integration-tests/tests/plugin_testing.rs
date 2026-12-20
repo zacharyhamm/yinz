@@ -1385,7 +1385,14 @@ mod external_sessions {
     }
     impl Drop for Session {
         fn drop(&mut self) {
-            let _ = self.command().args(["kill-session", "rpc"]).output();
+            let result = self.command().args(["kill-session", "rpc"]).output();
+            if !matches!(&result, Ok(output) if output.status.success()) {
+                if std::thread::panicking() {
+                    eprintln!("kill-session failed: {result:?}");
+                } else {
+                    panic!("kill-session failed: {result:?}");
+                }
+            }
         }
     }
     impl Session {
@@ -1426,6 +1433,30 @@ mod external_sessions {
         }
     }
 
+    fn processes(site: &Path) -> (Pid, Pid) {
+        let log = fs::read_to_string(site.join("calls")).unwrap();
+        let (runner, server) = log
+            .lines()
+            .find_map(|line| line.strip_prefix("process "))
+            .unwrap()
+            .split_once(' ')
+            .unwrap();
+        let runner = Pid::from_raw(runner.parse().unwrap());
+        let server = Pid::from_raw(server.parse().unwrap());
+        assert!(runner.as_raw() > 1 && server.as_raw() > 1);
+        assert_eq!(killpg(runner, None), Ok(()));
+        assert_eq!(nix::sys::signal::kill(server, None), Ok(()));
+        (runner, server)
+    }
+
+    fn retired_group(pid: Pid) {
+        let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+        while killpg(pid, None) != Err(Errno::ESRCH) {
+            assert!(Instant::now() < deadline, "still running: {pid}");
+            std::thread::yield_now();
+        }
+    }
+
     fn retired_workers(dir: &Path) {
         let mut names = Vec::new();
         for entry in fs::read_dir(dir).unwrap() {
@@ -1450,11 +1481,7 @@ mod external_sessions {
             names.push(name.to_owned());
             let pid = Pid::from_raw(pid.parse().unwrap());
             assert!(pid.as_raw() > 1);
-            let deadline = Instant::now() + yinz_integration_tests::default_timeout();
-            while killpg(pid, None) != Err(Errno::ESRCH) {
-                assert!(Instant::now() < deadline, "still running: {log}");
-                std::thread::yield_now();
-            }
+            retired_group(pid);
         }
         names.sort();
         assert_eq!(names, ["first", "first", "second", "second"]);
@@ -1511,6 +1538,7 @@ mod external_sessions {
         write("hang", "");
         session.plugins("reload", &target);
         session.wait(id, "running");
+        let (runner, _) = processes(&site);
         assert_eq!(
             session.plugins("stop", &target)["plugins"][0]["state"],
             "stopped"
@@ -1518,7 +1546,84 @@ mod external_sessions {
         assert!(fs::read_to_string(site.join("calls"))
             .unwrap()
             .lines()
-            .any(|line| line == "unload"));
+            .any(|line| line == format!("hanging unload {runner}")));
+        retired_group(runner);
+    }
+
+    #[test]
+    fn external_fixture_real_session_keyboard_and_assertion_cleanup() {
+        let session = Session(tempfile::tempdir().unwrap());
+        let dir = session.0.path();
+        let site = dir.join("keyboard");
+        fs::create_dir(&site).unwrap();
+        let binary = std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap();
+        yinz_test_support::copy_executable(Path::new(&binary), &site.join("peer"));
+        fs::write(
+            site.join("plugin.kdl"),
+            "runner \"exec\"\ncommand \"./peer\" \"manifest-keyboard\" \"demo\"\npane\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("config.kdl"),
+            "load_plugins clear-defaults=true {}\ndetachable_panes false\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("layout.kdl"),
+            format!(
+                "layout {{ pane {{ plugin location=\"file:{}\"; }}; }}",
+                site.display()
+            ),
+        )
+        .unwrap();
+        let wait = |needle: &str| {
+            let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+            loop {
+                let log = fs::read_to_string(site.join("calls")).unwrap_or_default();
+                if log.contains(needle) {
+                    break log;
+                }
+                assert!(Instant::now() < deadline, "{needle}: {log}");
+                std::thread::yield_now();
+            }
+        };
+        let mut client = session
+            .command()
+            .arg("--layout")
+            .arg(dir.join("layout.kdl"))
+            .args([
+                "terminal",
+                "rpc",
+                "--create",
+                "--headless",
+                "--duration-secs",
+                "60",
+            ])
+            .spawn()
+            .unwrap();
+        wait("render");
+        session.run(&["--session", "rpc", "action", "send-keys", "x"]);
+        let log = wait("\"Char\":\"x\"");
+        let (runner, server) = processes(&site);
+        let failure = std::panic::catch_unwind(move || {
+            let _session = session;
+            assert!(log.contains("missing key"), "controlled keyboard assertion");
+        })
+        .unwrap_err();
+        assert_eq!(
+            failure.downcast_ref::<&str>(),
+            Some(&"controlled keyboard assertion")
+        );
+        retired_group(runner);
+        client.wait().unwrap();
+        let deadline = Instant::now() + yinz_integration_tests::default_timeout();
+        while nix::sys::signal::kill(server, None) != Err(Errno::ESRCH) {
+            assert!(
+                Instant::now() < deadline,
+                "server {server} survived failure"
+            );
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -1596,7 +1701,8 @@ fn external_fixture_forms_markdown_and_keyboard() {
         )))
         .start();
     session.wait_until("Markdown field label", |grid| grid.contains("Name"));
-    session.send_stdin(b"Zoe");
+    session.send_stdin(b"Z");
+    session.send_stdin(b"\x1b[200~oe\x1b[201~");
     session.wait_until("form input", |grid| grid.contains("Zoe"));
     session.quit();
 }

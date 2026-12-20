@@ -4,7 +4,7 @@
 //! job, its own wasm `render()` per attached client and its own full re-parse on the screen
 //! thread. The plugin thread now merges the `Update`s waiting on its bus and the wasm bridge
 //! delivers a plugin its whole share of the batch in one job, rendering once at the end. Every
-//! event is still delivered, in order, with its count - the tests here read them back off a Scheme
+//! event is still delivered, in order, with its count - the tests here read them back off an SDK
 //! plugin that logs each one and renders the log.
 
 #[cfg(test)]
@@ -26,55 +26,6 @@ const PIPE: &str = "batch_pipe";
 const UNBLOCK: char = 'u';
 const BLOCK: char = 'b';
 const RAISE: char = 'e';
-
-/// Logs one line per event, tagged with the client it was delivered for, and renders the log.
-/// Mouse and key events need no permission, and a test counting renders asks for none: the
-/// render a permission answer forces would muddy the count. The pipe test asks for
-/// `read_cli_pipes` and waits for the grant before it starts.
-fn logger_source(permissions: &[&str]) -> String {
-    let permissions = permissions
-        .iter()
-        .map(|permission| format!("{permission:?}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        r#"
-(yinz-declare-pane)
-(define lines '())
-(define (log text) (set! lines (append lines (list text))))
-(define (load config)
-  (yinz-command (hash "Subscribe" '("Mouse" "Key" "PermissionRequestResult")))
-  (unless (null? '({permissions})) (yinz-command (hash "RequestPluginPermissions" '({permissions}))))
-  (log "ready"))
-(define (update raw)
-  (define client (number->string (hash-ref (yinz-command "GetPluginIds") "client_id")))
-  (cond
-    ((and (hash? raw) (hash-contains? raw "PermissionRequestResult")) (log "granted") #t)
-    ((and (hash? raw) (hash-contains? raw "Mouse"))
-      (define event (hash-ref raw "Mouse"))
-      (define kind (car (hash-keys->list event)))
-      (define position (hash-ref event kind))
-      (define at (if (list? position) (string-join (map number->string position) ",") (number->string position)))
-      (log (string-append kind " " at " client=" client)) #t)
-    ((and (hash? raw) (hash-contains? raw "Key"))
-      (define bare (hash-ref (hash-ref raw "Key") "bare_key"))
-      (define key (if (hash? bare) (hash-ref bare "Char") bare))
-      (log (string-append "key " key " client=" client))
-      (cond ((equal? key "u") (yinz-command (hash "UnblockCliPipeInput" "batch_pipe")) #f)
-        ((equal? key "b") (yinz-command (hash "BlockCliPipeInput" "batch_pipe")) #f)
-        ((equal? key "e") (error "boom"))
-        (else #t)))
-    (else #f)))
-(define (pipe message)
-  (log (string-append "pipe " (hash-ref message "name")))
-  (yinz-command (hash "BlockCliPipeInput" "batch_pipe")) #t)
-(define (render rows cols)
-  (string-append "size " (number->string rows) "x" (number->string cols)
-    " client=" (number->string (hash-ref (yinz-command "GetPluginIds") "client_id"))
-    "\n" (string-join lines "\n")))
-"#
-    )
-}
 
 struct Harness {
     to_plugin: SenderWithContext<PluginInstruction>,
@@ -147,13 +98,13 @@ impl Harness {
         }
     }
 
-    fn load_logger(&self, configuration: &[(&str, &str)], permissions: &[&str]) {
-        self.load_source(&logger_source(permissions), configuration, permissions);
+    fn load_logger(&self, configuration: &[(&str, &str)], grants: &str) {
+        let declarations = format!("pane\n{grants}");
+        let path = yinz_test_support::stage_sdk_peer(self.dir.path(), "batch", &declarations);
+        self.load(&path, configuration);
     }
 
-    fn load_source(&self, source: &str, configuration: &[(&str, &str)], permissions: &[&str]) {
-        let path = self.dir.path().join("logger.scm");
-        std::fs::write(&path, source).unwrap();
+    fn load(&self, path: &std::path::Path, configuration: &[(&str, &str)]) {
         let url = format!("file:{}", path.display());
         let mut run_plugin =
             yinz_runtime::plugin_location::run_plugin_or_alias_from_url(&url, &None, None, None)
@@ -184,9 +135,6 @@ impl Harness {
                 overlay_placement: None,
             })));
         self.wait_for("ready");
-        if !permissions.is_empty() {
-            self.wait_for("granted");
-        }
     }
 
     fn add_client(&self, client_id: ClientId) {
@@ -295,7 +243,7 @@ fn logged_after_ready(frame: &str) -> Vec<&str> {
 #[serial(plugin_tests)]
 pub fn a_batch_of_scrolls_renders_once() {
     let harness = Harness::new();
-    harness.load_logger(&[], &[]);
+    harness.load_logger(&[], "");
 
     harness.update((0..20).map(|_| (ClientId::new(1), scroll_up(3))).collect());
 
@@ -330,7 +278,7 @@ pub fn a_batch_of_scrolls_renders_once() {
 #[serial(plugin_tests)]
 pub fn a_shared_plugin_sees_each_event_under_its_acting_client() {
     let harness = Harness::new();
-    harness.load_logger(&[("shared", "true")], &[]);
+    harness.load_logger(&[("shared", "true")], "");
     harness.add_client(crate::ClientId::new(2));
 
     harness.update(vec![
@@ -383,7 +331,7 @@ pub fn a_shared_plugin_renders_every_client_at_one_size() {
     let harness = Harness::new();
     let w = harness.teardown.as_ref().unwrap().witness();
     w.watch(&[Cmd::GetPluginIds]);
-    harness.load_logger(&[("shared", "true")], &[]);
+    harness.load_logger(&[("shared", "true")], "");
     harness.add_client(crate::ClientId::new(2));
 
     harness.update(vec![(crate::ClientId::new(1), scroll_up(3))]);
@@ -430,7 +378,7 @@ pub fn a_batch_that_renders_nothing_still_unblocks_cli_pipes() {
     let harness = Harness::new();
     let w = harness.teardown.as_ref().unwrap().witness();
     w.watch(&[Cmd::BlockCliPipeInput, Cmd::UnblockCliPipeInput]);
-    harness.load_logger(&[], &["ReadCliPipes"]);
+    harness.load_logger(&[], r#"permissions "ReadCliPipes""#);
 
     harness.cli_pipe("hold");
     harness.wait_for("pipe hold");
@@ -472,7 +420,7 @@ pub fn a_batch_that_renders_nothing_still_unblocks_cli_pipes() {
 #[serial(plugin_tests)]
 pub fn an_error_mid_batch_still_delivers_the_unblocks_before_it() {
     let harness = Harness::new();
-    harness.load_logger(&[], &["ReadCliPipes"]);
+    harness.load_logger(&[], r#"permissions "ReadCliPipes""#);
 
     harness.cli_pipe("hold");
     harness.wait_for("pipe hold");
@@ -497,7 +445,7 @@ pub fn an_error_mid_batch_still_delivers_the_unblocks_before_it() {
 #[serial(plugin_tests)]
 pub fn the_last_change_to_a_pipe_in_a_batch_wins() {
     let harness = Harness::new();
-    harness.load_logger(&[], &["ReadCliPipes"]);
+    harness.load_logger(&[], r#"permissions "ReadCliPipes""#);
 
     harness.cli_pipe("hold");
     harness.wait_for("pipe hold");
@@ -535,7 +483,7 @@ fn unblocks_of(log: &[ServerInstruction], pipe: &str) -> bool {
 #[serial(plugin_tests)]
 pub fn hovers_in_a_batch_keep_only_the_last() {
     let harness = Harness::new();
-    harness.load_logger(&[], &[]);
+    harness.load_logger(&[], "");
 
     let mut batch: Vec<(ClientId, Event)> = (1..=5)
         .map(|n| (ClientId::new(1), Event::Mouse(Mouse::Hover(n, n as usize))))
@@ -1080,7 +1028,9 @@ pub fn coalescing_hovers_keeps_positions_before_wheel_events() {
 #[serial(plugin_tests)]
 fn asynchronous_pipe_hold_releases_after_guest_render_output_without_screen_acknowledgements() {
     let harness = Harness::new();
-    harness.load_source(
+    let path = harness.dir.path().join("async.scm");
+    std::fs::write(
+        &path,
         r#"
 (yinz-declare-pane)
 (define stream #f)
@@ -1102,9 +1052,10 @@ fn asynchronous_pipe_hold_releases_after_guest_render_output_without_screen_ackn
         (if ready "ready granted" "starting"))))
     (if ready "ready granted" "starting")))
 "#,
-        &[],
-        &["ReadCliPipes"],
-    );
+    )
+    .unwrap();
+    harness.load(&path, &[]);
+    harness.wait_for("granted");
     harness.cli_pipe("async");
     harness.server.wait_until("asynchronous hold completes", rv::remaining(WAIT), |log| {
         log.iter().any(|instruction| matches!(instruction, ServerInstruction::UnblockCliPipeInput(pipe) if pipe == PIPE)).then_some(())
@@ -1128,7 +1079,7 @@ pub(super) fn submission_failure(unwind: bool) {
     let mut h = Harness::new();
     let w = h.teardown.as_ref().unwrap().witness();
     w.inject(rv::Fault::Model, Cmd::GetPluginIds, |o| o.at("Render"));
-    h.load_logger(&[], &[]);
+    h.load_logger(&[], "");
     let owner = &mut h.teardown.as_mut().unwrap().owner;
     let audit = rv::Audit::default();
     owner.audit = Some(audit.clone());

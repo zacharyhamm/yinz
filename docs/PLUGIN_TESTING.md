@@ -943,7 +943,9 @@ receive YINZ_TEST_EXAMPLES. Neither variable is required by installed plugins.
 
 | Previous input | Replacement and assertion layer |
 | --- | --- |
-| fixture-plugin-for-tests and shared command scripts | Host plugin_tests stage the SDK commands peer. The layout-writer peer checks refusal of ungranted saves and renames. The probe replaces fixture.scm, fixture_spawn_agent and fixture_with_permissions for configuration, load, batching and PTY dispatch. commands.json maps keys to v1 commands. Render, events, layout, watch, worker, pipe and grant assertions run across process boundaries. Protocol faults stay in v1_runner. |
+| fixture-plugin-for-tests and shared command scripts | Host plugin_tests stage the SDK commands peer. The layout-writer peer checks refusal of ungranted saves and renames. The probe replaces fixture.scm, fixture_spawn_agent and fixture_with_permissions for configuration, load and PTY dispatch. commands.json maps keys to v1 commands. Render, events, layout, watch, worker, pipe and grant assertions run across process boundaries. Protocol faults stay in v1_runner. |
+| Batch logger and agent exit reentry | SDK batch and reentry peers check actor identity, render counts, pipe ordering across failure and payload delivery during load and disconnect. The asynchronous render promise remains a Steel evaluator control. |
+| Claude permission observer | The SDK permission-observer uses a fixed ReadApplicationState grant to count PaneUpdate and AgentEvent transitions independently. |
 | Scheme RPC service and implicit caller | external_fixture_real_session_rpc starts a disposable binary with two manifest peers, checks CLI blocking, source ID, stored rows, errors and reply size. Reload checks persisted rows. Root projects tests send unauthorized writes from the caller. |
 | CLI recipient, watcher and last-pane guard | cli, headless_plugins and last_pane exercise EOF, foreground focus, shared repaint after detach, reload, multipane child loss and guarded shell replacement. |
 | a_scheme_harness_spawns_an_agent_waits_on_it_prompts_it_and_sees_it_exit | external_fixture_agent_harness checks the reported terminal, exact paste, exit and reload. Its denied case omits RunCommands. The original covers Scheme helpers and interactive grants. |
@@ -971,8 +973,10 @@ redraw cases check actor isolation. Network discovery cancels obsolete
 requests and checks nested forms and completion after close. Modal readers, Scheme picker setup
 errors and Scheme-specific palette registration helpers retain their original drivers.
 The disposable session also exercises named worker retirement across reload,
-a crashing initializer, grant denial and an unresponsive unload. Keyboard
-and palette tests use the whole-app test harness. The installed test-session
+a crashing initializer, grant denial and an unresponsive unload. The keyboard test starts
+a headless terminal, sends a key to the manifest pane and checks server and
+runner retirement after a controlled failure. The whole-app harness covers
+bracketed paste and palette actions. The installed test-session
 adapter separately checks literal dollar signs and assertion cleanup.
 
 ### Focused migration checks

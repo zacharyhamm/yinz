@@ -12,44 +12,6 @@ use std::{
 };
 use yinz_test_support::Watched;
 
-const PLUGIN: &str = r#"
-(yinz-declare-pane)
-(define ready #f) (define pw 0) (define ew 0) (define pr 0) (define er 0)
-(define nf 0) (define sc 0)
-(define pane-waiting #f) (define event-waiting #f)
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState"))
-    (lambda (_) (yinz-command (hash "Subscribe" '("PaneUpdate" "AgentEvent")))
-      (set! ready #t) (yinz-request-render))))
-(define (update event)
-  (when (hash? event)
-    (when (hash-contains? event "PaneUpdate")
-      (define groups (hash-ref (hash-ref event "PaneUpdate") "panes"))
-      (for-each (lambda (key)
-        (for-each (lambda (pane)
-          (define agent (hash-ref pane "agent"))
-          (when (and (hash? agent) (equal? (hash-ref agent "kind") "claude"))
-            (define waiting (equal? (hash-ref agent "state") "Waiting"))
-            (when (and waiting (not pane-waiting)) (set! pw (+ pw 1)))
-            (when (and pane-waiting (not waiting)) (set! pr (+ pr 1)))
-            (set! pane-waiting waiting))) (hash-ref groups key))) (hash-keys->list groups)))
-    (when (hash-contains? event "AgentEvent")
-      (define hook (hash-ref event "AgentEvent"))
-      (when (and (equal? (hash-ref hook "hook") "Notification")
-                 (equal? (hash-ref hook "state") "Waiting")) (set! nf (+ nf 1)))
-      (when (equal? (hash-ref hook "hook") "ClaudePermissionStatus")
-        (set! sc (+ sc 1))
-        (define waiting (equal? (hash-ref hook "state") "Waiting"))
-        (when (and waiting (not event-waiting)) (set! ew (+ ew 1)))
-        (when (and event-waiting (not waiting)) (set! er (+ er 1)))
-        (set! event-waiting waiting))))
-  #t)
-(define (render rows columns)
-  (if ready (string-append "PERMISSION PW=" (number->string pw) " EW=" (number->string ew)
-      " PR=" (number->string pr) " ER=" (number->string er)
-      " NF=" (number->string nf) " SC=" (number->string sc) ";") "Waiting for permissions"))
-"#;
-
 fn direct_children() -> std::collections::BTreeSet<i32> {
     let mut children = std::collections::BTreeSet::new();
     for task in fs::read_dir("/proc/self/task").unwrap() {
@@ -89,7 +51,7 @@ impl Drop for Processes {
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            // Existing supervised Scheme workers belong to the server and must be reaped
+            // Existing supervised plugin processes belong to the server and must be reaped
             // by their owners. Only this fixture launches processes after the plugin-ready
             // barrier. Its short-lived native reporters orphan their detached observers here.
             let children = direct_children()
@@ -190,8 +152,12 @@ fn claude_permission_latency_parent_and_background_worker_reach_all_consumers() 
         .unwrap()
         .success());
     let dir = tempfile::tempdir().unwrap();
-    let plugin = dir.path().join("permission-observer.scm");
-    fs::write(&plugin, PLUGIN).unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(
+        dir.path(),
+        "permission-observer",
+        r#"pane
+permissions "ReadApplicationState""#,
+    );
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config_dir(dir.path().to_owned())
         .with_config("load_plugins clear-defaults=true {}")
@@ -200,10 +166,6 @@ fn claude_permission_latency_parent_and_background_worker_reach_all_consumers() 
         ))).start();
     let agent = yinz.expect_pty_spawn();
     let pane = PaneId::Terminal(agent.terminal_id());
-    yinz.wait_until("permission observer plugin asks for access", |s| {
-        s.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("plugin subscribed before any registry publication", |s| {
         s.contains("PERMISSION PW=0 EW=0 PR=0 ER=0")
     });

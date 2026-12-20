@@ -5,6 +5,7 @@ mod external;
 mod finder;
 mod network;
 mod notifications;
+mod observers;
 mod peers;
 mod site;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -319,6 +320,11 @@ mod native {
     }
     pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         match env::args().nth(1).as_deref() {
+            Some("batch") => return Ok(run(super::observers::Batch::default())?),
+            Some("reentry") => return Ok(run(super::observers::Reentry::default())?),
+            Some("permission-observer") => {
+                return Ok(run(super::observers::Permission::default())?)
+            },
             Some("agent-harness") => return Ok(run(super::external::Agent::default())?),
             Some(mode @ ("site" | "sections" | "annotations" | "publisher" | "custom")) => {
                 return Ok(run(super::site::Site {

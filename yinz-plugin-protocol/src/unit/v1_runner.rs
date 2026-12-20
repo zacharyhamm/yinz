@@ -752,6 +752,13 @@ fn manifest(
         init.plugin.id, init.plugin.generation
     )?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if matches!(mode, "manifest-hang" | "manifest-keyboard") {
+        assert_eq!(unsafe { libc::getpgrp() }, std::process::id() as i32);
+        writeln!(log, "process {} {}", std::process::id(), unsafe {
+            libc::getppid()
+        })?;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _member = if session_test {
         use std::{
             io::BufRead,
@@ -1195,6 +1202,7 @@ fn manifest(
                     gate("closing")?;
                 }
                 if mode == "manifest-hang" {
+                    writeln!(log, "hanging unload {}", std::process::id())?;
                     input.read_exact(&mut [0])?;
                     return Ok(());
                 }

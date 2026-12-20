@@ -1048,29 +1048,7 @@ fn agent_exit_reentry_reaches_a_shared_instance_after_origin_disconnects() {
 
 fn agent_exit_reentry(wait_for_load: bool, disconnect_origin: bool, shared: bool) {
     let root = tempdir().unwrap();
-    let source = root.path().join("reentry.scm");
-    std::fs::write(
-        &source,
-        r#"
-        (yinz-declare-pane)
-        (define text "loaded")
-        (define count 0)
-        (define (load config)
-          (define payload-config (hash-remove config "shared"))
-          (yinz-on-event "Hook"
-            (lambda (event)
-              (define payload (hash-ref event "payload"))
-              (define code (hash-ref payload "agent_exit_code"))
-              (set! count (+ count 1))
-              (set! text (string-append
-                (hash-ref event "point") ":" (number->string count) ":" code ":"
-                (if (equal? payload (hash-insert payload-config "agent_exit_code" code))
-                    "payload-ok" "payload-mismatch")))
-              #t)))
-        (define (render rows cols) text)
-        "#,
-    )
-    .unwrap();
+    let source = yinz_test_support::stage_sdk_peer(root.path(), "reentry", "pane");
     let mut hook =
         yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", source.display()))
             .unwrap();
