@@ -949,6 +949,7 @@ receive YINZ_TEST_EXAMPLES. Neither variable is required by installed plugins.
 | Scheme RPC service and implicit caller | external_fixture_real_session_rpc starts a disposable binary with two manifest peers, checks CLI blocking, source ID, stored rows, errors and reply size. Reload checks persisted rows. Root projects tests send unauthorized writes from the caller. |
 | CLI recipient, watcher and last-pane guard | cli, headless_plugins and last_pane exercise EOF, foreground focus, shared repaint after detach, reload, multipane child loss and guarded shell replacement. |
 | a_scheme_harness_spawns_an_agent_waits_on_it_prompts_it_and_sees_it_exit | external_fixture_agent_harness checks the reported terminal, exact paste, exit and reload. Its denied case omits RunCommands. The original covers Scheme helpers and interactive grants. |
+| `agent-provider.scm` and `secondary-agent.scm` | `installed_external_agent_provider` retains both to test Scheme provider registration, removal and terminal control. The first provider observes the second appear and disappear before the driver launches the terminal. |
 | observe.scm, timezone pane/provider, image and one-shot panes | agent_service tests same-host and other-host replacement. client_timezone checks attached and disconnected clients and palette execution. kitty_graphics checks terminal bytes. |
 | clock, capabilities, forms, notification-policy, marker-project, palette-table and agent-waiting | rust-clock and rust-plugin-examples use Harness. Whole-app tests stage the programs for keyboard, hook, policy and provider behavior. The old forms input stays in yinz-steel-builtins/fixtures for evaluator parity. |
 | Transport, web-app, web-custom, web-sections, web-annotations | Host transport and restored publication tests stage manifest peers. HTTP tests use custom-web, native AgentView replies, remote duplication, authenticated sections and annotation redaction. SDK site tests cover filtering, order, escaping and duplicate replies. Browser sections use the same staged frontend. |
@@ -966,7 +967,7 @@ leave the site unpublished. They restore the file at the same URL and check
 public recovery, pages and static assets. The reload case checks the original
 bearer and push subscription after recovery.
 
-### Outstanding migration work
+### Client and session coverage
 
 The file finder now uses Rust peers for consecutive picks, cancellation,
 background handoff, reader selection and URL queries. Shared palette and
@@ -990,6 +991,8 @@ real-session and xtask checks passed, as did the configuration inventory,
 Steel fixture controls and formatting check. Run individual cases with
 
     cargo x test -p rust-plugin-examples
+    cargo x test -p yinz-plugin-host -E 'test(plugin_fixtures_and_examples)' --no-tests fail
+    cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/external_fixture_|installed_external_agent_provider|builtin_inventory/)' --no-tests fail
     cargo x test -p yinz-plugin-host -E 'test(/manifest_runner::|plugin_tests::|web_transport_|web_startup_|external_fixture_/)'
     cargo x integration-test -j 16 -E 'test(/external_fixture_|web_sections_|web_agents_|web_sdk_|web_custom_|web_startup_/)'
 
