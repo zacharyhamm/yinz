@@ -1,4 +1,4 @@
-//! Pixel regressions use Mesa's headless EGL device on Linux.
+//! Pixel regressions use headless EGL devices on Linux.
 use super::*;
 use crate::render::atlas::GlyphAtlas;
 use crate::render::scene::test_helpers::Scene;
@@ -6,30 +6,51 @@ use crate::text::font::CellChange;
 use glutin::prelude::*;
 use std::num::NonZeroU32;
 
+fn first_usable_device<T>(attempts: impl Iterator<Item = Result<T>>) -> T {
+    let mut failures = Vec::new();
+    for (index, attempt) in attempts.enumerate() {
+        match attempt {
+            Ok(value) => return value,
+            Err(error) => failures.push(format!("EGL device {index}: {error:#}")),
+        }
+    }
+    assert!(!failures.is_empty(), "No EGL devices enumerated");
+    panic!("No usable EGL device:\n{}", failures.join("\n"));
+}
+
 fn with_renderer(test: impl FnOnce(&mut Renderer)) {
+    use anyhow::Context;
     use glutin::api::egl::{device::Device, display::Display};
-    let device = Device::query_devices().unwrap().next().expect("EGL device");
-    let display = unsafe { Display::with_device(&device, None).unwrap() };
-    let template = glutin::config::ConfigTemplateBuilder::new()
-        .with_surface_type(glutin::config::ConfigSurfaceTypes::PBUFFER)
-        .with_api(glutin::config::Api::GLES3)
-        .build();
-    let config = unsafe { display.find_configs(template).unwrap().next().unwrap() };
-    let attributes = glutin::context::ContextAttributesBuilder::new()
-        .with_context_api(glutin::context::ContextApi::Gles(Some(
-            glutin::context::Version::new(3, 0),
-        )))
-        .build(None);
-    let context = unsafe { display.create_context(&config, &attributes).unwrap() };
-    let attributes =
-        glutin::surface::SurfaceAttributesBuilder::<glutin::surface::PbufferSurface>::new()
-            .build(NonZeroU32::new(768).unwrap(), NonZeroU32::new(384).unwrap());
-    let surface = unsafe {
-        display
-            .create_pbuffer_surface(&config, &attributes)
-            .unwrap()
-    };
-    let context = context.make_current(&surface).unwrap();
+
+    let devices = Device::query_devices().expect("enumerate EGL devices");
+    let (display, context, _surface) = first_usable_device(devices.map(|device| {
+        let display = unsafe { Display::with_device(&device, None) }
+            .with_context(|| format!("initialize display ({:?})", device.name()))?;
+        let template = glutin::config::ConfigTemplateBuilder::new()
+            .with_surface_type(glutin::config::ConfigSurfaceTypes::PBUFFER)
+            .with_api(glutin::config::Api::GLES3)
+            .build();
+        let config = unsafe { display.find_configs(template) }
+            .context("query EGL configs")?
+            .next()
+            .context("no GLES 3 pbuffer config")?;
+        let attributes = glutin::context::ContextAttributesBuilder::new()
+            .with_context_api(glutin::context::ContextApi::Gles(Some(
+                glutin::context::Version::new(3, 0),
+            )))
+            .build(None);
+        let context = unsafe { display.create_context(&config, &attributes) }
+            .context("create GLES 3 context")?;
+        let attributes =
+            glutin::surface::SurfaceAttributesBuilder::<glutin::surface::PbufferSurface>::new()
+                .build(NonZeroU32::new(768).unwrap(), NonZeroU32::new(384).unwrap());
+        let surface = unsafe { display.create_pbuffer_surface(&config, &attributes) }
+            .context("create pbuffer")?;
+        let context = context
+            .make_current(&surface)
+            .context("make context current")?;
+        Ok((display, context, surface))
+    }));
     let gl = unsafe {
         glow::Context::from_loader_function(|name| {
             display.get_proc_address(&std::ffi::CString::new(name).unwrap())
@@ -39,6 +60,33 @@ fn with_renderer(test: impl FnOnce(&mut Renderer)) {
     test(&mut renderer);
     drop(renderer);
     drop(context);
+}
+
+#[test]
+fn device_selection_stops_at_first_success() {
+    for usable in [0, 1] {
+        let selected = first_usable_device((0..3).map(|index| {
+            assert!(index <= usable);
+            if index == usable {
+                Ok(index)
+            } else {
+                Err(anyhow!("display unavailable"))
+            }
+        }));
+        assert_eq!(selected, usable);
+    }
+}
+
+#[test]
+#[should_panic(expected = "EGL device 0: display unavailable\nEGL device 1: no config")]
+fn device_selection_reports_all_failures() {
+    first_usable_device::<()>(
+        [
+            Err(anyhow!("display unavailable")),
+            Err(anyhow!("no config")),
+        ]
+        .into_iter(),
+    );
 }
 
 fn scene(z: i32, color: [u8; 4]) -> Scene {
