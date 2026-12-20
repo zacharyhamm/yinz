@@ -315,12 +315,21 @@ struct PersistentBindings {
 
 impl PersistentBindings {
     fn context(session: &Session) -> serde_json::Value {
-        serde_json::from_slice(
-            &session
-                .success(&["--session", NAME, "action", "context", "--pane-id", "0"])
-                .stdout,
-        )
-        .unwrap()
+        // Pane visibility can precede delivery of the manifest to agent-service.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let out = session.run(&["--session", NAME, "action", "context", "--pane-id", "0"]);
+            if out.status.success() {
+                return serde_json::from_slice(&out.stdout).unwrap();
+            }
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                error.trim()
+                    == "agent-service has not caught up with the current session; try again"
+                    && Instant::now() < deadline,
+                "context failed: {error}"
+            );
+        }
     }
 
     fn rows(

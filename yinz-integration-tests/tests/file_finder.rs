@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use yinz_cli::args::CliAction;
-use yinz_integration_tests::{keys, TestRunner, TestSession, PROMPT, TERMINAL_SIZE};
+use yinz_integration_tests::{keys, TestRunner, TestSession, TERMINAL_SIZE};
 use yinz_types::{
     data::{LayoutInfo, PaneId, PaneListEntry},
     internal_ids::TerminalId,

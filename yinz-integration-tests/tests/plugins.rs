@@ -3,19 +3,16 @@
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{TestRunner, TERMINAL_SIZE};
 
-fn load_background_plugin_config() -> String {
-    let plugin_path = yinz_integration_tests::test_env::fixture_plugin_path();
-    format!(
-        "plugins {{\n  permission-requester location=\"file:{}\"\n}}\nload_plugins clear-defaults=true {{\n  \"permission-requester\"\n}}\n",
-        plugin_path.display()
-    )
-}
-
 #[test]
 fn load_plugins_in_background_on_startup() {
-    let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config(&load_background_plugin_config())
-        .start();
+    let plugin_path = yinz_integration_tests::test_env::fixture_plugin_path()
+        .canonicalize()
+        .unwrap();
+    let plugin_url = format!("file:{}", plugin_path.display());
+    let config = format!(
+        "plugins {{\n  permission-requester location=\"{plugin_url}\"\n}}\nload_plugins clear-defaults=true {{\n  \"permission-requester\"\n}}\n",
+    );
+    let mut yinz = TestRunner::new(TERMINAL_SIZE).with_config(&config).start();
     let terminal = yinz.expect_pty_spawn();
     terminal.output(b"$ ");
 
@@ -35,10 +32,11 @@ fn load_plugins_in_background_on_startup() {
         json: true,
     });
     let panes: Vec<serde_json::Value> = serde_json::from_str(&panes).unwrap();
+    // Background and layout plugins can receive IDs in either order.
     let background = panes
         .iter()
-        .find(|pane| pane["is_plugin"] == true && pane["id"] == 1)
-        .unwrap();
+        .find(|pane| pane["is_plugin"] == true && pane["plugin_url"] == plugin_url)
+        .expect("permission requester in the pane list");
     assert_eq!(background["is_suppressed"], true);
     assert_eq!(
         panes

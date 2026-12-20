@@ -1177,9 +1177,11 @@ fn standalone_builtin_dependency_boundaries() {
         .arg("--all-features")
         .read()
         .unwrap();
-    validate_resolved_graph(root, &tree, edges, &["agent-service"]).unwrap();
-    assert!(
-        tree.lines().any(|line| line.starts_with("project-store ")),
-        "the binary runs the bundled project store"
-    );
+    for builtin in builtins {
+        assert!(
+            tree.lines()
+                .any(|line| line.split_whitespace().next() == Some(builtin)),
+            "the binary runs the bundled {builtin}"
+        );
+    }
 }

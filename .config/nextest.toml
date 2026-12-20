@@ -248,6 +248,13 @@ slow-timeout = { period = "60s", terminate-after = 9 }
 filter = 'binary(session_recreation) & test(=remote_startup::remote_creation_and_resurrection_preserve_or_default_term)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# Concurrent executable staging and checkpoint syncs can block the server past the
+# ten-second shutdown progress deadline. Keep that real IPC deadline in both tests.
+[[profile.unit.overrides]]
+filter = 'test(=live_update::tests::client_update_real::full_update_coordinator_preserves_two_clients_focus_input_and_terminal_processes) + test(=native_update_tests::native_update_provisional_destination_ipc)'
+threads-required = "num-test-threads"
+priority = 100
+
 # The coordinator fixtures own their worker cleanup and can wait 180 seconds
 # after startup for migration. Allow them to reap the worker and report errors.
 [[profile.unit.overrides]]
