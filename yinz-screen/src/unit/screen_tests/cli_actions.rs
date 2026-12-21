@@ -1835,36 +1835,33 @@ pub fn send_cli_toggle_pane_embed_or_float() {
         server_receiver
     );
     let toggle_pane_embed_or_floating = CliAction::TogglePaneEmbedOrFloating { pane_id: None };
-    // first time to float
-    send_cli_action_to_server(
-        &session_metadata,
-        toggle_pane_embed_or_floating.clone(),
-        client_id,
-    );
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    // second time to embed
-    send_cli_action_to_server(
-        &session_metadata,
-        toggle_pane_embed_or_floating.clone(),
-        client_id,
-    );
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    mock_screen.teardown(vec![server_instruction, screen_thread]);
-    let snapshots = take_snapshots_and_cursor_coordinates_from_render_events(
-        received_server_instructions.lock().iter(),
+    let initial = wait_for_settled_render(
+        &received_server_instructions,
         size,
+        "pane 1 tiled on the left",
+        |frame| frame.contains("┐┌ [1] Pane #2"),
     );
-    let _snapshot_count = snapshots.len();
-    let last_three_snapshots = snapshots.clone().into_iter().rev().take(3).rev(); // we do this to
-                                                                                  // prevent extra
-                                                                                  // renders from
-                                                                                  // throwing us
-                                                                                  // off
-    for (_cursor_coordinates, snapshot) in last_three_snapshots.clone() {
-        eprintln!("{}", snapshot);
-    }
-    for (_cursor_coordinates, snapshot) in last_three_snapshots {
-        assert_snapshot!(snapshot.to_string());
+    send_cli_action_to_server(
+        &session_metadata,
+        toggle_pane_embed_or_floating.clone(),
+        client_id,
+    );
+    let floating = wait_for_settled_render(
+        &received_server_instructions,
+        size,
+        "pane 1 floating above pane 2",
+        |frame| frame.contains("PIN [ ]"),
+    );
+    send_cli_action_to_server(&session_metadata, toggle_pane_embed_or_floating, client_id);
+    let embedded = wait_for_settled_render(
+        &received_server_instructions,
+        size,
+        "pane 1 tiled on the right",
+        |frame| frame.contains("┐┌ 👇 [0] Pane #1"),
+    );
+    mock_screen.teardown(vec![server_instruction, screen_thread]);
+    for snapshot in [initial, floating, embedded] {
+        assert_snapshot!(snapshot);
     }
 }
 
