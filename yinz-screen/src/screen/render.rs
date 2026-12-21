@@ -759,10 +759,8 @@ impl Screen {
                     &presentations,
                 );
                 for client in grids {
-                    if !self.core.native_render_clients[&client].grid_bound()
-                        && let Ok(tab) = self.get_active_tab_mut(client)
-                    {
-                        tab.interrupt_mouse_gesture(client);
+                    if !self.core.native_render_clients[&client].grid_bound() {
+                        self.interrupt_grid_gesture(client);
                     }
                 }
                 if !native_frames.is_empty() {

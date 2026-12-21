@@ -415,8 +415,12 @@ impl GlyphCache {
         self.flushes += 1;
     }
 
-    pub(crate) fn compact_metrics(&self, options: &crate::text::font::FontOptions) -> CellMetrics {
-        self.fonts.compact_metrics(&options.cell)
+    pub(crate) fn compact_metrics(
+        &self,
+        size: f32,
+        options: &crate::text::font::FontOptions,
+    ) -> CellMetrics {
+        self.fonts.compact_metrics(size, &options.cell)
     }
     pub fn metrics(&self) -> CellMetrics {
         self.fonts.metrics()

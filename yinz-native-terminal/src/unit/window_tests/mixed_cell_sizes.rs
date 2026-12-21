@@ -323,7 +323,8 @@ fn pane_grid_active_stack_compact_measurement_follows_scale_and_reset() {
         let mut settings = embedded_settings();
         settings.font_size = Some(12.0);
         let options = effective_font_options(&settings, 1.0, scale);
-        let measured = cache(12.0, scale).compact_metrics(&options);
+        let measured = cache(12.0, scale)
+            .compact_metrics(super::compact_raster_size(&settings, 1.0, scale), &options);
         let expected = cache(9.6, scale).metrics();
         assert_eq!(
             (measured.width, measured.height),

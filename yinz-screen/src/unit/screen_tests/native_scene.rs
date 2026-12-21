@@ -1344,41 +1344,11 @@ fn native_graphics_ansi_receives_pane_images_after_reporting() {
 fn pane_grid_fallback_target_and_user_input_follow_live_replacement() {
     use yinz_types::{mouse::MouseEvent, position::Position, structured_render::PaneMouse};
     let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
-    screen.set_client_size(NATIVE, SIZE).unwrap();
     let (tx, plugins) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
-    let mut offer = Offer::reader(None);
-    offer.features |= caps::PANE_GRIDS;
-    screen
-        .negotiate_render(NATIVE, Request::Offer(offer))
-        .unwrap();
+    enable_grid(&mut screen, NATIVE);
     let repaint = |s: &mut Screen| {
-        s.force_client_repaint(NATIVE);
-        s.render_to_clients().unwrap();
-        rx.try_iter()
-            .filter_map(|(msg, _)| {
-                let ServerInstruction::RenderFrames(frames) = msg else {
-                    return None;
-                };
-                let v = decode(frames.get(&NATIVE)?).unwrap();
-                let geometry = v.geometry()?;
-                let (index, rect) = geometry.panes.iter().enumerate().min_by_key(|(_, r)| r.x)?;
-                let g = v.pane_grids?;
-                let event = MouseEvent::new_left_press_event(Position::new(
-                    rect.content_y().into(),
-                    rect.content_x(),
-                ));
-                Some(PaneMouse {
-                    epoch: g.metrics.epoch,
-                    revision: 0,
-                    token: g.panes[index].token,
-                    dx: 0,
-                    dy: 0,
-                    event,
-                })
-            })
-            .last()
-            .unwrap()
+        grid_frame(s, &rx, NATIVE)(MouseEvent::new_left_press_event(Position::new(5, 5)))
     };
     let notifications = || {
         plugins
@@ -1427,4 +1397,175 @@ fn pane_grid_fallback_target_and_user_input_follow_live_replacement() {
     screen.negotiate_render(NATIVE, Request::Withdraw).unwrap();
     screen.pane_mouse(NATIVE, fresh);
     assert!(notifications().is_empty());
+}
+
+fn enable_grid(screen: &mut Screen, client: ClientId) {
+    screen.set_client_size(client, SIZE).unwrap();
+    let mut offer = Offer::reader(None);
+    offer.features |= caps::PANE_GRIDS;
+    screen
+        .negotiate_render(client, Request::Offer(offer))
+        .unwrap();
+}
+
+fn grid_frame(
+    screen: &mut Screen,
+    rx: &channels::Receiver<(ServerInstruction, ErrorContext)>,
+    client: ClientId,
+) -> impl Fn(MouseEvent) -> yinz_types::structured_render::PaneMouse + use<> {
+    screen.force_client_repaint(client);
+    screen.render_to_clients().unwrap();
+    let (geometry, grids) = rx
+        .try_iter()
+        .filter_map(|(msg, _)| {
+            let ServerInstruction::RenderFrames(frames) = msg else {
+                return None;
+            };
+            let v = decode(frames.get(&client)?).unwrap();
+            Some((v.geometry()?, v.pane_grids?))
+        })
+        .last()
+        .unwrap();
+    move |event| yinz_types::structured_render::PaneMouse {
+        epoch: grids.metrics.epoch,
+        revision: grids.metrics.revision,
+        token: grids.target(
+            &geometry,
+            event.position.column() as u16,
+            event.position.line() as u16,
+        ),
+        dx: 0,
+        dy: 0,
+        event,
+    }
+}
+
+#[test]
+fn pane_grid_resize_owner_and_stale_release() {
+    for repaint in [false, true] {
+        let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+        screen.add_client(SECOND_NATIVE).unwrap();
+        tab(&mut screen).set_pane_frames(yinz_types::input::options::PaneFrameStyle::Full);
+        enable_grid(&mut screen, NATIVE);
+        enable_grid(&mut screen, SECOND_NATIVE);
+        let a = grid_frame(&mut screen, &rx, NATIVE);
+        let b = grid_frame(&mut screen, &rx, SECOND_NATIVE);
+        let border = Position::new(6, 39);
+        let dest = Position::new(6, 51);
+        let press = a(MouseEvent::new_left_press_with_ctrl_event(border));
+        screen.pane_mouse(NATIVE, press);
+        assert!(tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        let (tx, plugins) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let before = tab(&mut screen).native_geometry(NATIVE);
+        screen.pane_mouse(SECOND_NATIVE, b(MouseEvent::new_buttonless_motion(dest)));
+        screen.pane_mouse(SECOND_NATIVE, b(MouseEvent::new_left_release_event(dest)));
+        assert!(!plugins
+            .try_iter()
+            .any(|(msg, _)| matches!(msg, PluginInstruction::UserInput { .. })));
+        assert!(tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        assert_eq!(before, tab(&mut screen).native_geometry(NATIVE));
+        screen.pane_mouse(NATIVE, a(MouseEvent::new_left_motion_with_ctrl_event(dest)));
+        let resized = tab(&mut screen).native_geometry(NATIVE);
+        assert_ne!(before, resized);
+        if repaint {
+            let _ = grid_frame(&mut screen, &rx, NATIVE);
+        }
+        screen.pane_mouse(
+            NATIVE,
+            a(MouseEvent::new_left_release_with_ctrl_event(dest)),
+        );
+        assert!(!tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        let fresh = grid_frame(&mut screen, &rx, NATIVE);
+        screen.pane_mouse(NATIVE, fresh(MouseEvent::new_buttonless_motion(border)));
+        assert_eq!(resized, tab(&mut screen).native_geometry(NATIVE));
+        let edge = resized.panes.iter().min_by_key(|r| r.x).unwrap().cols - 1;
+        screen.pane_mouse(
+            NATIVE,
+            fresh(MouseEvent::new_left_press_with_ctrl_event(Position::new(
+                6, edge,
+            ))),
+        );
+        assert!(tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        screen.pane_mouse(
+            NATIVE,
+            a(MouseEvent::new_left_release_with_ctrl_event(dest)),
+        );
+        assert!(tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        screen.negotiate_render(NATIVE, Request::Withdraw).unwrap();
+        assert!(!tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+    }
+}
+
+#[test]
+fn pane_grid_click_through_release_after_focus_change() {
+    let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+    enable_grid(&mut screen, NATIVE);
+    let t = tab(&mut screen);
+    t.update_focus_follows_mouse(false);
+    t.update_mouse_click_through(true);
+    t.focus_pane_with_id(terminal(1), false, false, NATIVE)
+        .unwrap();
+    for (x, id) in [(60, 2), (10, 1)] {
+        let frame = grid_frame(&mut screen, &rx, NATIVE);
+        let point = Position::new(5, x);
+        screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_press_event(point)));
+        assert_eq!(
+            tab(&mut screen).selecting_with_mouse_in_pane().get(&NATIVE),
+            Some(&terminal(id))
+        );
+        screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_release_event(point)));
+        assert!(tab(&mut screen).selecting_with_mouse_in_pane().is_empty());
+    }
+}
+
+#[test]
+fn pane_grid_toast_passes_selection_and_activation_does_not_capture_next_input() {
+    for activate in [false, true] {
+        let mut screen = create_non_mirrored_screen(SIZE);
+        let rx = screen_wired_to_server(&mut screen);
+        let (tx, writes) = channels::unbounded();
+        screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+        new_tab(&mut screen, 1, TabId::new(0));
+        if activate {
+            print(&mut screen, 1, "\x1b[?1002h\x1b[?1006h");
+            new_tab(&mut screen, 2, TabId::new(1));
+        }
+        enable_grid(&mut screen, NATIVE);
+        let now = Instant::now();
+        open_popup(&mut screen, Popup::Toast, now);
+        if activate {
+            screen.notices.notifications[0].pane_id = Some(terminal(1));
+        }
+        let frame = grid_frame(&mut screen, &rx, NATIVE);
+        let point = Position::new(2, 74);
+        let press = frame(MouseEvent::new_left_press_event(point));
+        assert_eq!(press.token, 0);
+        screen.pane_mouse(NATIVE, press);
+        if activate {
+            assert_eq!(screen.get_active_pane_id(&NATIVE), Some(terminal(1)));
+            assert!(screen.notices.notification_mouse_captures.contains(&NATIVE));
+        } else {
+            assert_eq!(
+                tab(&mut screen).selecting_with_mouse_in_pane().get(&NATIVE),
+                Some(&terminal(1))
+            );
+        }
+        screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_release_event(point)));
+        assert!(tab(&mut screen).selecting_with_mouse_in_pane().is_empty());
+        assert!(!screen.notices.notification_mouse_captures.contains(&NATIVE));
+        if !activate {
+            print(&mut screen, 1, "\x1b[?1002h\x1b[?1006h");
+        }
+        let frame = grid_frame(&mut screen, &rx, NATIVE);
+        let point = if activate { Position::new(7, 7) } else { point };
+        writes.try_iter().for_each(drop);
+        for event in [
+            MouseEvent::new_scroll_up_event(point),
+            MouseEvent::new_left_press_event(point),
+        ] {
+            screen.pane_mouse(NATIVE, frame(event));
+            assert!(writes.try_iter().any(|(msg,_)|matches!(msg,PtyWriteInstruction::Write(_,id,_) if id == crate::TerminalId::new(1))));
+        }
+    }
 }

@@ -73,6 +73,7 @@ fn migration_finishes_mouse_resize_at_applied_geometry() {
     let id = PaneId::Terminal(TerminalId::new(1));
     let geom = tab.get_pane_with_id(id).unwrap().position_and_size();
     tab.pane_being_resized_with_mouse = Some(PaneResizeState {
+        client_id: ClientId::new(1),
         pane_id: id,
         edge: yinz_panes::pane::PaneEdge::Right,
         start_position: yinz_types::position::Position::new(0, 0),

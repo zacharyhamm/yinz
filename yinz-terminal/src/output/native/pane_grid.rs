@@ -19,7 +19,6 @@ pub(super) struct GridState {
 pub struct PaneHit {
     pub target: Option<PaneId>,
     pub local: Option<(u16, u16)>,
-    pub popup: bool,
 }
 
 impl NativeRenderState {
@@ -95,21 +94,16 @@ impl NativeRenderState {
             return None;
         }
         let local = grids.local(&s.geometry, m)?;
-        let target = grids
+        // Popups follow panes in paint order and force outer-only content. Bind the
+        // pane underneath in case the screen surface passes this event through.
+        let target = s
+            .geometry
             .panes
             .iter()
-            .position(|p| p.token == m.token)
+            .rposition(|r| !r.popup() && r.contains(x as u16, y as u16))
             .and_then(|i| s.visible.get(i))
             .copied();
-        let popup = m.token == 0
-            && s.geometry
-                .pane_at(x as u16, y as u16)
-                .is_some_and(PaneRect::popup);
-        Some(PaneHit {
-            target,
-            local,
-            popup,
-        })
+        Some(PaneHit { target, local })
     }
 }
 impl GridState {

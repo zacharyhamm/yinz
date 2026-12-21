@@ -11,6 +11,7 @@ use crate::ui::damage::CellRect;
 #[derive(PartialEq, Eq)]
 pub(super) struct GridSurfaces {
     tab: Option<yinz_types::internal_ids::TabId>,
+    headers: std::collections::HashMap<crate::panes::PaneId, Vec<crate::panes::PaneId>>,
     notifications: Vec<CellRect>,
     browser: bool,
     menu: Option<Vec<CellRect>>,
@@ -45,6 +46,10 @@ impl Screen {
         let surface = self.client_surface(client);
         GridSurfaces {
             tab: self.core.active_tab_ids.get(&client).copied(),
+            headers: self
+                .get_active_tab(client)
+                .map(|tab| tab.grid_stack_headers())
+                .unwrap_or_default(),
             notifications: surface
                 .map(|s| self.notification_occlusion_rects(s, now, client))
                 .unwrap_or_default(),
@@ -55,37 +60,40 @@ impl Screen {
             permission: self.permissions.permission_modal_open(client),
         }
     }
-    pub(super) fn pane_mouse(
+    pub(super) fn interrupt_grid_gesture(&mut self, client: ClientId) {
+        self.core.grid_press_epochs.remove(&client);
+        self.notices.notification_mouse_captures.remove(&client);
+        if let Ok(tab) = self.get_active_tab_mut(client) {
+            tab.interrupt_mouse_gesture(client);
+        }
+    }
+
+    fn grid_hit(
         &mut self,
         client: ClientId,
         m: yinz_types::structured_render::PaneMouse,
-    ) {
-        let Some(state) = self.core.native_render_clients.get(&client) else {
-            return;
-        };
+    ) -> Option<crate::output::PaneHit> {
+        let state = self.core.native_render_clients.get(&client)?;
         if self.core.grid_surfaces.get(&client)
             != Some(&self.grid_surfaces(client, self.frame_now()))
         {
-            return;
+            return None;
         }
-        let Ok(tab) = self.get_active_tab(client) else {
-            return;
-        };
+        let tab = self.get_active_tab(client).ok()?;
+        if tab.resize_owned_by_other(client) {
+            return None;
+        }
         let (geometry, scroll) = tab.native_geometry_with_scroll(client, false);
-        let Some(size) = self.core.client_sizes.get(&client).copied() else {
-            return;
-        };
+        let size = *self.core.client_sizes.get(&client)?;
         let presentation = self.core.client_presentations.get(&client).map(|(_, p)| *p);
-        let Some(hit) = state.pane_hit(
+        let hit = state.pane_hit(
             m,
             &geometry,
             &scroll,
             size,
             presentation,
             self.cell_pixel_size(client),
-        ) else {
-            return;
-        };
+        )?;
         let (x, y) = presentation.map_or((0, 0), |p| p.offset());
         let point = m.event.position.relative_to(y, x);
         let outside = m.event.position.column() < x
@@ -94,12 +102,44 @@ impl Screen {
                 point.column() >= p.content.cols || point.line() >= p.content.rows as isize
             });
         if !outside
-            && !hit.popup
             && !self
                 .get_active_tab_mut(client)
                 .is_ok_and(|tab| tab.matches_grid_target(&point, hit.target))
         {
+            return None;
+        }
+        Some(hit)
+    }
+
+    pub(super) fn pane_mouse(
+        &mut self,
+        client: ClientId,
+        m: yinz_types::structured_render::PaneMouse,
+    ) {
+        let release = m.event.left && m.event.event_type == MouseEventType::Release;
+        let Some(hit) = self.grid_hit(client, m) else {
+            // A drag can invalidate its own layout. Never replay the release on a new target
+            // or let an older gesture cancel a press from a newer frame.
+            if release
+                && self
+                    .core
+                    .grid_press_epochs
+                    .get(&client)
+                    .is_some_and(|&start| m.epoch >= start)
+                && self
+                    .core
+                    .native_render_clients
+                    .get(&client)
+                    .is_some_and(|state| m.epoch <= state.seq)
+            {
+                self.interrupt_grid_gesture(client);
+            }
             return;
+        };
+        if release {
+            self.core.grid_press_epochs.remove(&client);
+        } else if m.event.left && m.event.event_type == MouseEventType::Press {
+            self.core.grid_press_epochs.insert(client, m.epoch);
         }
         self.core
             .bus
@@ -112,17 +152,16 @@ impl Screen {
             })
             .context("notify plugins of native mouse")
             .non_fatal();
-        self.route_mouse(m.event, client, hit.target.zip(hit.local), hit.popup)
+        self.route_mouse(m.event, client, hit.target.zip(hit.local))
     }
     pub fn handle_mouse_event(&mut self, event: MouseEvent, client_id: ClientId) {
-        self.route_mouse(event, client_id, None, false)
+        self.route_mouse(event, client_id, None)
     }
     fn route_mouse(
         &mut self,
         mut event: MouseEvent,
         client_id: ClientId,
         local: Option<(crate::panes::PaneId, (u16, u16))>,
-        popup: bool,
     ) {
         let is_bare_motion = event.event_type == MouseEventType::Motion
             && !event.left
@@ -160,9 +199,6 @@ impl Screen {
             {
                 tab.interrupt_mouse_gesture(client_id);
             }
-            return;
-        }
-        if popup {
             return;
         }
         if outside && event.event_type == MouseEventType::Press {

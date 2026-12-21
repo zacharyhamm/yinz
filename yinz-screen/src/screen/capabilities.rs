@@ -401,10 +401,8 @@ impl Screen {
                 }
             },
             Request::Withdraw => {
-                if self.core.grid_surfaces.remove(&client).is_some()
-                    && let Ok(tab) = self.get_active_tab_mut(client)
-                {
-                    tab.interrupt_mouse_gesture(client);
+                if self.core.grid_surfaces.remove(&client).is_some() {
+                    self.interrupt_grid_gesture(client);
                 }
                 if let Some(mut state) = self.core.native_render_clients.remove(&client) {
                     // Started transfers stay leased until ACK of the Withdrawn high mark or

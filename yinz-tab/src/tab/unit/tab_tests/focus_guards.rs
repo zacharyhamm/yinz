@@ -295,6 +295,7 @@ fn fixed_tiled_neighbor_keeps_resize_drag_active_until_release() {
         pane.set_geom(geom);
         let before = tab.tiled_panes.get_pane(left).unwrap().position_and_size();
         tab.pane_being_resized_with_mouse = Some(PaneResizeState {
+            client_id: client,
             pane_id: left,
             edge: PaneEdge::Right,
             start_position: Position::new(5, 59),

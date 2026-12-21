@@ -1163,6 +1163,10 @@ fn font_features(settings: &TerminalConfig) -> Vec<crate::text::font::FontFeatur
         .collect()
 }
 
+fn compact_raster_size(settings: &TerminalConfig, zoom: f32, scale: f64) -> f32 {
+    points_to_pixels(settings.font_size.unwrap_or(12.0) * 0.8) * zoom * scale as f32
+}
+
 // Store the physical options actually used by the cache, after all scaling.
 pub(crate) fn effective_font_options(
     settings: &TerminalConfig,
@@ -3266,7 +3270,10 @@ impl App {
         };
         let echo = grids.metrics;
         let normal = self.cache.metrics();
-        let compact = self.cache.compact_metrics(&self.active_fonts);
+        let compact = self.cache.compact_metrics(
+            compact_raster_size(&self.settings, self.zoom, self.scale),
+            &self.active_fonts,
+        );
         let size = |m: crate::text::font::CellMetrics| {
             (m.width.min(4096) as u16, m.height.min(4096) as u16)
         };

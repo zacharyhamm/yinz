@@ -10,7 +10,7 @@ use crate::panes::PaneId;
 use crate::plugins::PluginInstruction;
 use crate::ClientId;
 use crate::ServerInstruction;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str;
 use yinz_panes::pane::Pane;
 use yinz_runtime::errors::prelude::*;
@@ -257,7 +257,20 @@ impl Tab {
     ) -> Result<MouseEffect> {
         self.handle_grid_mouse(event, client_id, passthrough_pane_id, None)
     }
+    pub fn resize_owned_by_other(&self, client: ClientId) -> bool {
+        self.pane_being_resized_with_mouse
+            .is_some_and(|state| state.client_id != client)
+    }
+
+    pub fn grid_stack_headers(&self) -> HashMap<PaneId, Vec<PaneId>> {
+        self.stack_lists
+            .values()
+            .map(|list| (list.visible, list.members.clone()))
+            .collect()
+    }
+
     pub fn matches_grid_target(&mut self, point: &Position, target: Option<PaneId>) -> bool {
+        let target = target.map(|id| self.stack_list_member_at_point(id, point));
         MouseHandler::get_pane_at(self, point, false)
             .is_ok_and(|hit| hit.map(|p| p.pid()) == target)
     }
@@ -268,6 +281,9 @@ impl Tab {
         passthrough_pane_id: Option<PaneId>,
         local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
+        if self.resize_owned_by_other(client_id) {
+            return Ok(MouseEffect::default());
+        }
         // A drag belongs to the pane it started in, across a pane-tab bar as across a toast.
         // The bar would otherwise take its motion and release, and the release with it would
         // leave the drag open.
@@ -286,6 +302,9 @@ impl Tab {
     /// does not keep growing over new lines. Nothing is copied and the pane's program hears
     /// nothing: the release went elsewhere, and this tab never saw it.
     pub fn interrupt_mouse_gesture(&mut self, client_id: ClientId) {
+        if !self.resize_owned_by_other(client_id) {
+            self.pane_being_resized_with_mouse = None;
+        }
         let Some(pane_id) = self.selecting_with_mouse_in_pane.remove(&client_id) else {
             return;
         };

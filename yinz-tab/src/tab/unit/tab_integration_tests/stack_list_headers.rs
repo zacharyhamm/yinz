@@ -725,3 +725,31 @@ fn refused_embed_preserves_fullscreen_and_floating_list_membership() {
     assert_eq!(after.visible, list.visible);
     assert!(tab.floating_panes.panes_contain(&list.visible));
 }
+
+#[test]
+fn pane_grid_stack_header_binding_tracks_member_order() {
+    use yinz_types::{mouse::MouseEvent, position::Position};
+    for floating in [false, true] {
+        let mut tab = stack_tab(Size { cols: 80, rows: 24 }, floating, PaneFrameStyle::Full);
+        let headers = tab.grid_stack_headers();
+        let (&visible, members) = headers.iter().next().unwrap();
+        let rect = tab.get_pane_with_id(visible).unwrap().current_geom();
+        let point = |rank| Position::new((rect.y + rank) as i32, (rect.x + 2) as u16);
+        for rank in 0..members.len() {
+            assert!(tab.matches_grid_target(&point(rank), Some(visible)));
+        }
+        let hidden: Vec<_> = (0..members.len())
+            .filter(|&rank| members[rank] != visible)
+            .collect();
+        tab.stack_lists
+            .values_mut()
+            .next()
+            .unwrap()
+            .members
+            .swap(hidden[0], hidden[1]);
+        assert_ne!(headers, tab.grid_stack_headers());
+        let event = MouseEvent::new_left_press_event(point(hidden[0]));
+        tab.handle_grid_mouse(&event, CLIENT, None, None).unwrap();
+        assert_eq!(tab.get_active_pane_id(CLIENT), Some(members[hidden[1]]));
+    }
+}

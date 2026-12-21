@@ -372,6 +372,7 @@ pub enum ResizeDragTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaneResizeState {
+    pub client_id: ClientId,
     pub pane_id: PaneId,
     pub edge: PaneEdge,
     pub start_position: Position,
@@ -823,7 +824,7 @@ impl MouseHandler {
         pane_id: PaneId,
         edge: PaneEdge,
         position: Position,
-        _client_id: ClientId,
+        client_id: ClientId,
     ) -> Result<()> {
         let err_context = || format!("failed to start pane resize for pane {pane_id:?}");
 
@@ -847,6 +848,7 @@ impl MouseHandler {
         };
 
         tab.pane_being_resized_with_mouse = Some(PaneResizeState {
+            client_id,
             pane_id,
             edge,
             start_position: position,

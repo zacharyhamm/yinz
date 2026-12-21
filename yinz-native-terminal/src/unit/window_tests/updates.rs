@@ -2623,5 +2623,12 @@ fn pane_grid_metrics_resend_on_stale_epoch_and_stop_on_echo() {
             apply(&mut app, 3, PaneMetrics { epoch: 3, ..m });
         }
     }
+    app.settings.font_size = Some(384.0);
+    app.update_fonts(4.0, 4.0);
+    app.sync_pane_metrics().unwrap();
+    let ClientToServerMsg::PaneMetrics(clamped) = peer.receive() else {
+        panic!("missing clamped metrics")
+    };
+    assert_eq!(clamped.compact, clamped.normal);
     assert!(sent_mouse(&mut app, &mut peer).is_empty());
 }
