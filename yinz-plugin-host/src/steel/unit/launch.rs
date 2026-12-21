@@ -8,7 +8,10 @@ pub(crate) fn check(launch: &Launch, expected: Option<&Arc<PinnedExecutable>>) {
     };
     match (pin, expected) {
         (Some(pin), Some(expected)) => assert!(Arc::ptr_eq(pin, expected)),
-        (None, None) => assert_eq!(binary, &worker::server_executable().unwrap()),
+        (None, None) => assert_eq!(
+            binary,
+            &PathBuf::from(std::env::var_os("YINZ_STEEL_REFERENCE").unwrap())
+        ),
         _ => panic!("lost server pin"),
     }
     let prepared = launch.prepare().unwrap();

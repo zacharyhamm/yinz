@@ -1629,7 +1629,7 @@ fn configuration_lone_edits_in_another_spelling_ask_nothing() {
     };
     let parsed = |value: Value| serde_json::from_value::<Node>(value).unwrap();
     let alias = state.templates["plugins"][0].clone();
-    assert_eq!(alias.properties["location"], "file:/path/to/plugin.scm");
+    assert_eq!(alias.properties["location"], "file:/path/to/plugin.kdl");
     asks_nothing(&added("plugins", alias), "alias");
     asks_nothing(
         &added(
@@ -1726,23 +1726,28 @@ fn configuration_file_plugin_reaches_running_clients() {
         draft.apply(change, false).unwrap();
         draft
     };
-    let session = add(&host, "file:///b.scm");
+    let session = add(&host, "file:///b/plugin.kdl");
     host.write(&host.commit(&session, Destination::Session).into_edit());
-    let draft = add(&host, "file:/a.scm");
+    let draft = add(&host, "file:/a/plugin.kdl");
     let commit = host.commit(&draft, Destination::Permanent);
     let sibling = commit
         .replaces()
         .iter()
-        .find(|r| r.layer == Layer::Saved && r.path == ["load_plugins", "file:///b.scm"])
+        .find(|r| r.layer == Layer::Saved && r.path == ["load_plugins", "file:///b/plugin.kdl"])
         .unwrap();
     assert!(sibling.current.is_empty());
-    assert_eq!(sibling.effective.as_ref().unwrap()[0].name, "file:///b.scm");
+    assert_eq!(
+        sibling.effective.as_ref().unwrap()[0].name,
+        "file:///b/plugin.kdl"
+    );
     host.write(&commit.into_edit());
     let state = host.inspect();
     for nodes in state.clients.values().chain([&state.saved]) {
-        assert!(
-            editor::find_node(nodes, &["load_plugins".into(), "file:///a.scm".into()]).is_some()
-        );
+        assert!(editor::find_node(
+            nodes,
+            &["load_plugins".into(), "file:///a/plugin.kdl".into()]
+        )
+        .is_some());
     }
 }
 

@@ -126,6 +126,7 @@ fn server_client_contract() {
             // invocations below are hand-written values; without this, adding a variant to
             // either enum and forgetting to test it is silent.
             for marker in [
+                ClientToServerMsg::RetiredPlugin("legacy plugin".into()),
                 ClientToServerMsg::RetiredArrangePanesByProject,
                 ClientToServerMsg::RefusedNativeUpdate,
             ] {
@@ -7138,15 +7139,25 @@ fn legacy_scheme_git_alias_preserves_absence_and_rejects_present_invalid_runs() 
             is_cli_client: true,
         };
         let bytes = Proto::try_from(msg).unwrap().encode_to_vec();
-        ClientToServerMsg::try_from(Proto::decode(bytes.as_slice()).unwrap())
+        crate::ipc::convert_client_message(Proto::decode(bytes.as_slice()).unwrap(), &bytes)
     };
     for entry in ["src/main.scm", ""] {
-        let error = wire(Some(RunPlugin {
+        let result = wire(Some(RunPlugin {
             location: git(entry),
             ..Default::default()
-        }))
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("plugin.kdl"), "{error:#}");
+        }));
+        if entry.is_empty() {
+            let error = result.unwrap_err();
+            assert!(format!("{error:#}").contains("plugin.kdl"), "{error:#}");
+        } else {
+            let ClientToServerMsg::RetiredPlugin(reason) = result.unwrap() else {
+                panic!("retired alias must never reach action dispatch")
+            };
+            assert!(
+                reason.contains(entry) && reason.contains("plugin.kdl"),
+                "{reason}"
+            );
+        }
     }
     for run in [
         None,

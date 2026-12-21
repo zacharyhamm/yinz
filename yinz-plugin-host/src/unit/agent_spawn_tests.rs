@@ -190,6 +190,15 @@ fn agent_spawn_registration_failure_retains_created_pane_and_checkout() {
         .contains("launch registration was not acknowledged"));
 }
 
+fn provider_manifest(root: &std::path::Path) -> yinz_config::plugins::PluginConfig {
+    let path = root.join("plugin.kdl");
+    std::fs::write(&path, "runner \"exec\"\ncommand \"demo\"\n").unwrap();
+    let run =
+        yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", path.display()))
+            .unwrap();
+    yinz_config::plugins::PluginConfig::from_run_plugin(&run).unwrap()
+}
+
 #[test]
 fn agent_provider_registration_is_permissioned_owned_and_released() {
     use yinz_types::agent::provider::{provider, AgentProvider};
@@ -219,15 +228,26 @@ fn agent_provider_registration_is_permissioned_owned_and_released() {
         &mut first,
         PluginCommand::RegisterAgentProvider(definition.clone()),
     );
-    assert!(response.unwrap_err().to_string().contains("Scheme"));
+    assert!(response
+        .unwrap_err()
+        .to_string()
+        .contains("builtin or manifest plugin instance"));
     first.generation = Some(41);
-    first.resolved_source_path = Some("fixture.js".into());
-    let response = run_plugin_command(
-        &mut first,
-        PluginCommand::RegisterAgentProvider(definition.clone()),
-    );
-    assert!(response.unwrap_err().to_string().contains("Scheme"));
-    first.resolved_source_path = Some("fixture.scm".into());
+    for extension in ["js", "scm", "ss", "sld"] {
+        first.resolved_source_path = Some(format!("fixture.{extension}").into());
+        let response = run_plugin_command(
+            &mut first,
+            PluginCommand::RegisterAgentProvider(definition.clone()),
+        );
+        assert!(response
+            .unwrap_err()
+            .to_string()
+            .contains("builtin or manifest plugin instance"));
+    }
+    first.resolved_source_path = None;
+    let root = tempfile::tempdir().unwrap();
+    first.plugin_config = provider_manifest(root.path());
+    second.plugin_config = first.plugin_config.clone();
     let response = run_plugin_command(
         &mut first,
         PluginCommand::RegisterAgentProvider(definition.clone()),
@@ -271,20 +291,6 @@ fn agent_provider_registration_is_permissioned_owned_and_released() {
         "old instance cleanup cannot clear its replacement"
     );
     second.clear_agent_providers();
-    for extension in ["scm", "ss", "sld"] {
-        second.resolved_source_path = Some(format!("fixture.{extension}").into());
-        let response = run_plugin_command(
-            &mut second,
-            PluginCommand::RegisterAgentProvider(definition.clone()),
-        );
-        assert!(response
-            .unwrap()
-            .expect_json()
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::to_value(&definition).unwrap()));
-        second.clear_agent_providers();
-    }
     second
         .unavailable
         .store(true, std::sync::atomic::Ordering::Release);
@@ -324,7 +330,7 @@ fn agent_placement_timeout_preserves_known_tab_and_checkout_without_cancelling_t
 }
 
 #[test]
-fn project_provider_registration_requires_permissions_shared_scheme_and_owned_generation() {
+fn project_provider_registration_requires_permissions_shared_manifest_and_owned_generation() {
     use yinz_types::project_provider::{providers, ProjectProvider};
     let mut env = crate::test_env::test_env();
 
@@ -347,9 +353,13 @@ fn project_provider_registration_requires_permissions_shared_scheme_and_owned_ge
         &mut env,
         PluginCommand::RegisterProjectProvider(definition.clone()),
     );
-    assert!(response.unwrap_err().to_string().contains("Scheme"));
+    assert!(response
+        .unwrap_err()
+        .to_string()
+        .contains("builtin or manifest plugin instance"));
     env.generation = Some(51);
-    env.resolved_source_path = Some("fixture.scm".into());
+    let root = tempfile::tempdir().unwrap();
+    env.plugin_config = provider_manifest(root.path());
     let response = run_plugin_command(
         &mut env,
         PluginCommand::RegisterProjectProvider(definition.clone()),

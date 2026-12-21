@@ -11,12 +11,7 @@ fn reload_matches_symlinked_plugin_directory_and_missing_paths() {
     let canonical = plugins.join("main.scm");
     let symlinked = linked.join("main.scm");
     std::fs::write(&canonical, "(void)").unwrap();
-    let run = yinz_runtime::plugin_location::run_plugin_from_url(&format!(
-        "file:{}",
-        cwd.join("main.scm").display()
-    ))
-    .unwrap();
-    let config = PluginConfig::from_run_plugin(&run).unwrap();
+    let config = crate::steel::preparation::reference_config(cwd.join("main.scm"));
     let id = PluginId::new(7);
     let mut map = PluginMap::default();
     for resolved in [&canonical, &symlinked] {
@@ -35,13 +30,13 @@ fn reload_matches_symlinked_plugin_directory_and_missing_paths() {
         );
         assert_eq!(
             map.update_reloaded_file_location(id),
-            Some(run.location.clone())
+            Some(config.location.clone())
         );
         let reloaded = map.reload_metadata(id).unwrap();
         assert_eq!(reloaded.config.path, config.path);
         assert_eq!(reloaded.resolved_source_path.as_ref(), Some(resolved));
         for location in [
-            run.location.clone(),
+            config.location.clone(),
             RunPluginLocation::File(canonical.clone()),
             RunPluginLocation::File(symlinked.clone()),
         ] {
@@ -67,7 +62,7 @@ fn reload_matches_symlinked_plugin_directory_and_missing_paths() {
         }
     }
     std::fs::remove_file(&canonical).unwrap();
-    for location in [run.location, RunPluginLocation::File(symlinked)] {
+    for location in [config.location, RunPluginLocation::File(symlinked)] {
         assert_eq!(
             map.all_plugin_ids_for_plugin_location(
                 &location,

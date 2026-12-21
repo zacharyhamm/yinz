@@ -109,6 +109,7 @@ fn six_layout_commands_start_with_their_content_size_in_new_and_overridden_tabs(
 #[test]
 fn single_floating_in_place_held_and_resized_reruns_start_with_current_geometry() {
     let session = Session::new();
+    session.wait_for_agent_service();
     for options in [
         vec!["--direction", "right"],
         vec!["--floating", "--width", "50", "--height", "12"],

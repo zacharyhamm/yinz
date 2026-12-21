@@ -685,6 +685,32 @@ impl Session {
         }
         session
     }
+    fn wait_for_agent_service(&self) {
+        // Pane output can precede delivery of the initial session and pane snapshots.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let out = self.run(
+                &[
+                    "action",
+                    "context",
+                    "--pane-id",
+                    self.1.strip_prefix("terminal_").unwrap(),
+                ],
+                None,
+            );
+            if out.status.success() {
+                assert!(success(out)["pane"].is_object());
+                return;
+            }
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                error.trim()
+                    == "agent-service has not caught up with the current session; try again"
+                    && std::time::Instant::now() < deadline,
+                "context failed: {error}"
+            );
+        }
+    }
     fn cmd(&self, args: &[&str]) -> Command {
         let mut cmd = command(self.0.path());
         cmd.args([
@@ -789,6 +815,7 @@ fn close_pane_by_ref_targets_only_the_named_supervisor() {
         },
         false,
     );
+    session.wait_for_agent_service();
     let before = success(
         command(session.0.path())
             .args(["pty-host", "list", "--json"])
@@ -829,6 +856,7 @@ fn background_operations_data_revisions_and_waits_work_without_chat() {
         },
         false,
     );
+    session.wait_for_agent_service();
     let pane = session.1.as_str();
     let id = pane.strip_prefix("terminal_").unwrap();
     let context = success(session.run(&["action", "context"], None));
@@ -1137,6 +1165,7 @@ fn background_operations_data_revisions_and_waits_work_without_chat() {
         )
         .status
         .success());
+    session.wait_for_agent_service();
     assert_eq!(
         success(session.run(&["action", "context", "--pane-id", id], None))["project"],
         "renamed"

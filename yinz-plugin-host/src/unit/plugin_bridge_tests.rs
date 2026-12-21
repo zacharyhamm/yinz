@@ -8818,7 +8818,10 @@ fn busy_handlers(prompt: bool) {
     if prompt {
         test.bridge
             .grant_permissions_to_location(
-                Url::from_file_path(&source).unwrap().as_str(),
+                yinz_runtime::plugin_location::location_url(&crate::steel::preparation::fixture(
+                    &source,
+                ))
+                .as_str(),
                 vec![PermissionType::ReadApplicationState],
                 shutdown.clone(),
             )

@@ -3,14 +3,11 @@ use yinz_types::input::layout::PluginUserConfiguration;
 
 #[test]
 fn reload_metadata_lookup_needs_no_guest_and_deduplicates_clients() {
-    use super::{ClientId, PluginConfig, PluginId, PluginMap, RunPluginLocation};
+    use super::{ClientId, PluginId, PluginMap, RunPluginLocation};
     let mut map = PluginMap::default();
     for (id, extension) in [(7, "scm"), (8, "ss"), (9, "sld")] {
-        let run = yinz_runtime::plugin_location::run_plugin_from_url(&format!(
-            "file:/cwd/plugin.{extension}"
-        ))
-        .unwrap();
-        let config = PluginConfig::from_run_plugin(&run).unwrap();
+        let config =
+            crate::steel::preparation::reference_config(format!("/cwd/plugin.{extension}").into());
         let resolved = std::path::PathBuf::from(format!("/plugins/plugin.{extension}"));
         // No runtime assets: every lookup below must be served from cached metadata.
         for client in [1, 2] {
@@ -41,13 +38,13 @@ fn reload_metadata_lookup_needs_no_guest_and_deduplicates_clients() {
             map.run_plugin_of_plugin_id(PluginId::new(id))
                 .unwrap()
                 .location,
-            run.location
+            config.location
         );
         assert_eq!(
             map.run_plugin_of_plugin_id(PluginId::new(id))
                 .unwrap()
                 .declared_path,
-            run.declared_path
+            Some(config.path.clone())
         );
         assert_eq!(
             map.plugin_config_of_plugin_id(PluginId::new(id)),

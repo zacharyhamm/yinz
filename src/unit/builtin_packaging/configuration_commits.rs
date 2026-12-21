@@ -68,7 +68,7 @@ const OVERLAY_TABS: Kind = Kind {
         "yinz:strider",
         "yinz:tab-bar",
         "yinz:configuration",
-        "file:/a.scm",
+        "file:/a/plugin.kdl",
     ],
     fields: &["", "label=\"1\"", "label=\"2\""],
     nested: &[],
@@ -88,7 +88,10 @@ const CONTEXT_MENU: Kind = Kind {
 const PLUGINS: Kind = Kind {
     root: "plugins",
     names: &["a", "b", "c"],
-    fields: &["location=\"yinz:strider\"", "location=\"file:/a.scm\""],
+    fields: &[
+        "location=\"yinz:strider\"",
+        "location=\"file:/a/plugin.kdl\"",
+    ],
     nested: SETTINGS,
     ordered: false,
     nested_ordered: false,
@@ -96,7 +99,7 @@ const PLUGINS: Kind = Kind {
 
 const LOAD_PLUGINS: Kind = Kind {
     root: "load_plugins",
-    names: &["yinz:strider", "yinz:tab-bar", "file:/a.scm"],
+    names: &["yinz:strider", "yinz:tab-bar", "file:/a/plugin.kdl"],
     fields: &[""],
     nested: SETTINGS,
     ordered: false,
@@ -106,7 +109,7 @@ const LOAD_PLUGINS: Kind = Kind {
 const HOOKS: Kind = Kind {
     root: "hooks",
     names: &["agent_exit", "pane_exit", "session_start"],
-    fields: &["\"\"", "\"yinz:strider\"", "\"file:/a.scm\""],
+    fields: &["\"\"", "\"yinz:strider\"", "\"file:/a/plugin.kdl\""],
     nested: SETTINGS,
     ordered: false,
     nested_ordered: false,
@@ -465,7 +468,7 @@ fn check(
             if shown_facts.get(fact) != edited {
                 // The host gives this plugin another name. It can be there already.
                 let respelled = kind.root == "load_plugins"
-                    && fact.0[1] == "file:///a.scm"
+                    && fact.0[1] == "file:///a/plugin.kdl"
                     && old_facts.keys().any(|(path, _)| fact.0.starts_with(path));
                 // The host keeps this node only around a flag that is set.
                 let frames = fact.0 == ["ui", "pane_frames"];

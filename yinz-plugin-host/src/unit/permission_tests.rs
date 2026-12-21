@@ -1771,7 +1771,7 @@ fn override_layout_checks_run_permissions_before_dispatch() {
         ),
         (r#"pane edit="notes.txt";"#, PermissionType::OpenFiles),
         (
-            r#"pane { plugin location="file:test.scm"; };"#,
+            r#"pane { plugin location="file:plugin.kdl"; };"#,
             PermissionType::OpenTerminalsOrPlugins,
         ),
     ] {

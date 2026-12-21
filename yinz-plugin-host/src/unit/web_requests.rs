@@ -62,7 +62,7 @@ impl Drop for Restart {
 
 fn restart(fault: Option<rv::Fault>) {
     use std::{path::PathBuf, sync::Arc, time::Duration};
-    use yinz_types::input::layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias};
+    use yinz_types::input::layout::{RunPlugin, RunPluginOrAlias};
     let owner = rv::Owner::new();
     let data = tempfile::tempdir().unwrap();
     yinz_runtime::builtin_generation::install(data.path()).unwrap();
@@ -113,7 +113,7 @@ fn restart(fault: Option<rv::Fault>) {
     let mut requests = WebRequests::new(
         Some(WebPluginParams {
             plugin: RunPluginOrAlias::RunPlugin(RunPlugin {
-                location: RunPluginLocation::File(source),
+                location: crate::steel::preparation::fixture(&source),
                 ..Default::default()
             }),
             site,

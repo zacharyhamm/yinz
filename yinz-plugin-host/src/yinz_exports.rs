@@ -314,7 +314,8 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                         Err("project provider plugin is no longer available".to_owned())
                     },
                     None => Err(
-                        "project providers require a Scheme or manifest plugin instance".to_owned(),
+                        "project providers require a builtin or manifest plugin instance"
+                            .to_owned(),
                     ),
                     Some(_) if !env.plugin_config.is_shared() => Err(
                         "project provider plugins require shared true in their configuration"
@@ -384,7 +385,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                         Err("agent provider plugin is no longer available".to_owned())
                     },
                     None => Err(
-                        "agent providers require a Scheme or manifest plugin instance".to_owned(),
+                        "agent providers require a builtin or manifest plugin instance".to_owned(),
                     ),
                     Some(_) if !env.plugin_config.is_shared() => Err(
                         "agent provider plugins require shared true in their configuration"

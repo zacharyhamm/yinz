@@ -531,118 +531,31 @@ fn callback_context_preserves_and_restores_the_acting_client() {
 }
 
 #[test]
-fn builtin_imports_come_from_the_retained_generation() {
-    use std::fs;
+fn retained_builtin_generation_excludes_scheme_sources() {
     use yinz_runtime::builtin_generation::{pin_session_generation, source_path};
 
-    const TAG: &str = "probe";
     let data = tempfile::tempdir().unwrap();
-    let data = data.path().canonicalize().unwrap();
-    let plugins = data.join("plugins");
-    let tree = plugins.join("builtins");
-    let entry = tree.join(format!("{TAG}.scm"));
-    let install = |value| {
-        fs::create_dir_all(&tree).unwrap();
-        fs::write(
-            &entry,
-            format!(
-                r#"(require "./unseen.scm")
-                (define initial {value})
-                (define (render rows columns)
-                  (string-append (number->string (+ initial unseen)) "|" (yinz-plugin-location)
-                    "|" (yinz-plugin-resolve "./unseen.scm") "|"
-                    (with-handler (lambda (e) (error-object-message e))
-                      (yinz-plugin-resolve "./replacement.scm"))))"#
-            ),
-        )
-        .unwrap();
-        fs::write(
-            tree.join("unseen.scm"),
-            format!("(provide unseen) (define unseen {value})"),
-        )
-        .unwrap();
-    };
-    let start = |source: Option<&str>| {
-        let mut env = env();
-        env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(
-            &yinz_types::input::layout::RunPlugin {
-                location: RunPluginLocation::File(entry.clone()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let selected =
-            crate::steel::preparation::script_source(&env.plugin_config, None, &data).unwrap();
-        env.resolved_source_path = Some(selected.path.clone());
-        let source = source.unwrap_or(&selected.source);
-        PluginProcess::new(source, &selected.path, env, Arc::default())
-    };
-    let frame = |plugin: &mut PluginProcess| -> Vec<String> {
-        String::from_utf8(plugin.render(3, 200).unwrap())
-            .unwrap()
-            .split('|')
-            .map(str::to_owned)
-            .collect()
-    };
-    let url = |path: &Path| url::Url::from_file_path(path).unwrap().to_string();
-    let replacement = r#"(require "./replacement.scm") (define value replacement)"#;
-    install(20);
-    let old = pin_session_generation(&data).unwrap();
-    let mut running = start(None).unwrap();
-    {
-        let publisher = fs::File::open(&plugins).unwrap();
-        publisher.try_lock().unwrap();
-        let backup = plugins.join("backup");
-        fs::rename(&tree, &backup).unwrap();
-        install(100);
-        fs::write(
-            tree.join("replacement.scm"),
-            "(provide replacement) (define replacement 1)",
-        )
-        .unwrap();
-        fs::remove_dir_all(backup).unwrap();
-    }
-    // The resolver holds its own source identity. Check it against the same
-    // generation as imports, including a target only the replacement has.
-    let check_retained = |plugin: &mut PluginProcess, entry: &Path| {
-        let frame = frame(plugin);
-        assert_eq!(
-            frame[..3],
-            [
-                "40".to_owned(),
-                url(entry),
-                url(&entry.with_file_name("unseen.scm"))
-            ]
-        );
-        assert!(
-            frame[3].contains("pinned plugin target is unavailable"),
-            "{frame:?}"
-        );
-    };
-    check_retained(&mut running, &entry);
-    let retained = source_path(&entry).unwrap().canonicalize().unwrap();
-    assert_ne!(retained, entry);
-    let mut late = start(None).unwrap();
-    check_retained(&mut late, &retained);
-    let error = format!("{:#}", start(Some(replacement)).err().unwrap());
-    assert!(error.contains("pinned module is unavailable"), "{error}");
-    late.dispose_with_cleanup(true);
-    running.dispose_with_cleanup(true);
-    drop(old);
-
-    let _new = pin_session_generation(&data).unwrap();
-    let mut fresh = start(None).unwrap();
+    let root = data.path().canonicalize().unwrap();
+    let tree = root.join("plugins/builtins");
+    std::fs::create_dir_all(tree.join("web/static")).unwrap();
+    let asset = tree.join("web/static/app.js");
+    std::fs::write(&asset, "old").unwrap();
+    let stale = tree.join("probe.scm");
+    std::fs::write(&stale, "(error \"stale\")").unwrap();
+    let _generation = pin_session_generation(&root).unwrap();
+    let backup = root.join("backup");
+    std::fs::rename(&tree, &backup).unwrap();
+    std::fs::create_dir_all(tree.join("web/static")).unwrap();
+    std::fs::write(&asset, "new").unwrap();
     assert_eq!(
-        frame(&mut fresh),
-        [
-            "200".to_owned(),
-            url(&entry),
-            url(&tree.join("unseen.scm")),
-            url(&tree.join("replacement.scm"))
-        ]
+        std::fs::read_to_string(source_path(&asset).unwrap()).unwrap(),
+        "old"
     );
-    fresh.dispose_with_cleanup(true);
-    start(Some(replacement)).unwrap().dispose_with_cleanup(true);
+    assert!(!source_path(&stale).unwrap().exists());
+    assert_eq!(
+        std::fs::read_to_string(backup.join("probe.scm")).unwrap(),
+        "(error \"stale\")"
+    );
 }
 
 #[test]
@@ -2281,8 +2194,8 @@ fn granted_floating_plugin_decline_returns_bare_null() {
     assert_eq!(next_command_outcome(&mut plugin), Value::Null);
     assert!(rx.try_recv().is_err());
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("reader.scm");
-    std::fs::write(&path, "(yinz-declare-pane)").unwrap();
+    let path = root.path().join("plugin.kdl");
+    std::fs::write(&path, "runner \"exec\"\ncommand \"demo\"\npane\n").unwrap();
     command["OpenPluginPaneFloating"]["plugin_url"] = json!(format!("file:{}", path.display()));
     let result = screen_call(&mut env, command, |request| {
         let ScreenInstruction::NewFloatingPluginPane(request) = request else {
@@ -2470,7 +2383,7 @@ fn missing_readback(create: bool) {
         ]
         .into(),
     );
-    let child = json!({"Plugin":{"url":"file:/reader.scm","configuration":{}}});
+    let child = json!({"Plugin":{"url":"yinz:strider","configuration":{}}});
     let command = if create {
         json!({"CreateMultipane":{"children":[{"Existing":{"Terminal":7}},child],"placement":{"kind":"Dismissible","coordinates":{"x":{"Fixed":3},"y":{"Fixed":4},"width":{"Fixed":90},"height":{"Fixed":18}}},"split":{"direction":"LeftRight","ratio":5000},"focus":null}})
     } else {
