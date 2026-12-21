@@ -176,6 +176,11 @@ pub fn run_plugin_from_url_unresolved(
     parse_location(location, cwd, false)
 }
 
+fn file_path(raw: &str, decoded: &str) -> PathBuf {
+    // Relative file locations are literal paths, including percent signs.
+    PathBuf::from(if raw.starts_with('/') { decoded } else { raw })
+}
+
 fn parse_location(
     location: &str,
     cwd: Option<PathBuf>,
@@ -213,12 +218,7 @@ fn parse_location(
             // Preserve the relative spelling for the user-plugin-directory fallback.
             let (_, raw_path) = location.split_once(':').expect("a valid URL has a scheme");
             let is_relative = !raw_path.starts_with(['/', '~']);
-            let path = if raw_path.starts_with('/') {
-                PathBuf::from(decoded_path.as_str())
-            } else {
-                // Relative file locations are literal paths, including percent signs.
-                PathBuf::from(raw_path)
-            };
+            let path = file_path(raw_path, &decoded_path);
             let path = if resolve {
                 expand_plugin_path(path)
             } else {
@@ -340,26 +340,17 @@ pub fn resolve_repository_path(
             "repo must not be empty".into(),
         ));
     }
-    if plugin.repo.starts_with("file:") {
-        if Url::parse(&plugin.repo)
-            .map_err(invalid_url)?
-            .host_str()
-            .is_some_and(|host| host != "localhost")
-        {
+    if let Some(raw) = plugin.repo.strip_prefix("file:") {
+        let url = Url::parse(&plugin.repo).map_err(invalid_url)?;
+        if url.host_str().is_some_and(|host| host != "localhost") {
             return Err(PluginsConfigError::InvalidRepository(
                 "file URLs must refer to the local machine".into(),
             ));
         }
-        let parsed = run_plugin_from_url_with_cwd(&plugin.repo, Some(base.to_owned()))?;
-        if let Some(path) = parsed.declared_path {
-            // Parsing validates before the active config directory is known.
-            let path = if base.as_os_str().is_empty() {
-                parsed.relative_path.unwrap_or(path)
-            } else {
-                path
-            };
-            plugin.repo = path.to_string_lossy().into_owned();
-        }
+        // Only the entrypoint selects a plugin. The repository can have any suffix.
+        let decoded = percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy();
+        let path = expand_plugin_path(file_path(raw, &decoded));
+        plugin.repo = base.join(path).to_string_lossy().into_owned();
     } else if plugin.is_local() {
         let path = expand_plugin_path(PathBuf::from(&plugin.repo));
         plugin.repo = base.join(path).to_string_lossy().into_owned();

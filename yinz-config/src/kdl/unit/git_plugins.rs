@@ -267,3 +267,25 @@ fn legacy_scheme_repository_requires_manifest() {
             .contains("plugin.kdl"));
     }
 }
+
+#[test]
+fn file_repository_suffix_does_not_select_the_entrypoint() {
+    for repo in [
+        "/tmp/tools.scm",
+        "file:/tmp/tools.scm",
+        "file:/tmp/tools%2Escm",
+    ] {
+        let parse = |entry: &str| {
+            Config::from_kdl(
+                &format!(r#"plugins {{ panel repo="{repo}" entrypoint="{entry}"; }}"#),
+                None,
+            )
+        };
+        let config = parse("plugin.kdl").unwrap();
+        let RunPluginLocation::Git(source) = &config.plugins.aliases["panel"].location else {
+            panic!("Git alias")
+        };
+        assert_eq!(source.repo, "/tmp/tools.scm");
+        assert!(parse("main.scm").is_err());
+    }
+}

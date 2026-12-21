@@ -34,6 +34,16 @@ fn manifest_location_search_and_validation() {
 
         assert!(resolve(cwd.join(name).to_str().unwrap()).is_err());
     }
+    let retired = site.join("old.scm");
+    fs::create_dir(&retired).unwrap();
+    fs::write(retired.join("plugin.kdl"), valid).unwrap();
+    fs::write(retired.join("launch"), "ok").unwrap();
+    symlink(&retired, user.join("panel")).unwrap();
+    assert!(resolve("panel")
+        .unwrap_err()
+        .to_string()
+        .contains("old.scm"));
+    resolve("panel/plugin.kdl").unwrap();
     fs::create_dir(user.join("tools.v1")).unwrap();
     assert!(resolve("tools.v1").is_err());
     let higher = user.join("tools.v1/plugin.kdl");

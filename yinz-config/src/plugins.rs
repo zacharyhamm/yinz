@@ -21,6 +21,15 @@ pub struct ManifestSelection {
     pub runner: Option<String>,
 }
 
+/// Check a directory selector before the implicit manifest hides its resolved leaf.
+pub fn directory_manifest(path: &Path) -> Result<PathBuf> {
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("resolve plugin directory {}", path.display()))?;
+    yinz_runtime::plugin_location::validate_path(&root)?;
+    Ok(path.join(MANIFEST_NAME))
+}
+
 impl ManifestSelection {
     pub fn identity(&self) -> PathBuf {
         self.root.join(MANIFEST_NAME)
@@ -285,7 +294,7 @@ impl PluginConfig {
             let selected = if kind == PluginEntry::Manifest && !meta.is_dir() {
                 path
             } else if meta.is_dir() || (meta.is_symlink() && path.is_dir()) {
-                let selected = path.join(MANIFEST_NAME);
+                let selected = directory_manifest(&path)?;
                 if let Err(error) = fs::symlink_metadata(&selected) {
                     if error.kind() == std::io::ErrorKind::NotFound {
                         return Err(error).context(MissingDirectoryManifest(selected));

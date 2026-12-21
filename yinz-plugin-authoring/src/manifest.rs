@@ -64,11 +64,11 @@ pub fn file(path: &Path) -> Result<PathBuf> {
     } else {
         path.is_dir()
     };
-    Ok(if directory {
-        path.join(MANIFEST_NAME)
+    if directory {
+        yinz_config::plugins::directory_manifest(path)
     } else {
-        path.to_owned()
-    })
+        Ok(path.to_owned())
+    }
 }
 
 pub fn runner(manifest: &PluginManifest) -> &str {

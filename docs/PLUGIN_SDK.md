@@ -298,3 +298,60 @@ script consumption. For expected failure inspect `Finished.value` and use
 checkout use `cargo x test -p rust-clock` for the Harness.
 
 See [plugin tests](PLUGIN_TESTING.md) for session coverage.
+
+## Adding a section
+
+A custom web wrapper can add a page at `#/s/lab` while keeping Agents first.
+Use a v1 manifest with `RunCommands`. In the wrapper's Rust runner, serve the
+app assets at `/static/` and register the section before publishing the pages.
+This helper adds one section to an app configuration that has none.
+
+```rust
+use yinz_plugin_sdk::{json, Error, Host, Json};
+
+fn add_lab(host: &mut Host<'_>, config: &mut Json) -> Result<(), Error> {
+    host.raw_json(json!({"HttpAssets": {
+        "prefix": "/static/plugins/lab/", "directory": "sections"
+    }}))?;
+    config["sections"] = json!([{
+        "id": "lab", "label": "Lab", "module": "/static/plugins/lab/main.js"
+    }]);
+    Ok(())
+}
+```
+
+Create `sections/main.js` relative to the manifest directory.
+The app calls the module's named export when the user opens the section.
+
+```js
+export function mount(element, ctx) {
+  element.textContent = "Lab";
+}
+```
+
+Serialize the complete configuration into
+`<script type="application/json" id="yinz-config">…</script>` before the module
+script on both `/` and `/login`. Escape literal `<` in the JSON as `\u003c` so
+a value cannot end the script. Publish each HTML page with `HttpPublish` as in
+[the Rust site fixture](../yinz-plugin-sdk/src/unit/site.rs).
+
+The app accepts up to eight sections. Use a unique ID matching
+`^[a-z][a-z0-9-]{0,31}$`, a nonblank label of up to 32 characters without
+controls, and a same-origin `.js` path under `/static/plugins/<folder>/` of
+at most 256 characters. See [web navigation](WEB.md#what-the-app-offers) for
+how users reach a section.
+
+## Pane metadata
+
+Each terminal or plugin pane carries a shared map of string keys to JSON
+values. Choose a qualified key such as `swamp.issue`. With
+`ReadApplicationState`, read `metadata` through `GetPaneInfo` or `PaneUpdate`.
+Plugins with `ChangeApplicationState` can set or remove entries. A managed
+agent launch can supply initial entries. Metadata follows the pane across
+moves and session restore.
+
+The whole map, including keys and punctuation, must fit in **64 KiB** of
+compact JSON per pane. Each entry value can be **32 levels** deep. Its
+outermost value counts as level one and each array element or object value
+adds a level. The session budget is **4 MiB** across panes. A write that
+exceeds a limit fails and leaves the previous entries intact.

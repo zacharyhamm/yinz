@@ -135,3 +135,18 @@ fn manifest_check_command_search() {
     .contains("Permission denied"));
     assert!(executable(dir, "true", None).is_ok());
 }
+
+#[test]
+fn directory_link_checks_only_the_selected_leaf() {
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("panel");
+    let retired = root.path().join("old.scm");
+    fs::create_dir(&retired).unwrap();
+    symlink(&retired, &link).unwrap();
+    assert!(file(&link).unwrap_err().to_string().contains("old.scm"));
+    let manifest = link.join("plugin.kdl");
+    assert_eq!(file(&manifest).unwrap(), manifest);
+    let supported = root.path().join("supported");
+    symlink(root.path(), &supported).unwrap();
+    assert_eq!(file(&supported).unwrap(), supported.join("plugin.kdl"));
+}
