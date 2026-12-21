@@ -64,15 +64,9 @@ impl Screen {
         if !self.core.native_render_clients.contains_key(&client) {
             return size;
         }
-        let reported = self
-            .core
-            .reported_band_rows
-            .get(&client)
-            .copied()
-            .unwrap_or(0);
         let rows = size
             .rows
-            .saturating_sub(reported)
+            .saturating_sub(self.reported_band_rows(client))
             .saturating_add(self.band_rows_for(client, tab.top_rows(client)))
             .max(1);
         Size { rows, ..size }

@@ -266,6 +266,13 @@ impl Screen {
         }
         mode_info.top_cutout = columns;
         let mode_info = mode_info.clone();
+        // A window sends the size it measured with this cutout just before it, so that size
+        // holds the rows this cutout leaves beside it: none once it leaves fullscreen, and no
+        // more than now fit after its font changes. It sends no other size to correct them.
+        if self.core.reported_band_rows.contains_key(&client_id) {
+            let band_rows = self.client_band_rows(client_id);
+            self.core.reported_band_rows.insert(client_id, band_rows);
+        }
         for tab in self.core.tabs.values_mut() {
             tab.change_mode_info(mode_info.clone(), client_id);
         }
@@ -275,6 +282,16 @@ impl Screen {
         }
         // The rows that fit beside it size the tab bar, which each frame settles.
         self.render()
+    }
+
+    /// The rows `client`'s last reported size added beside its display cutout. Centring within
+    /// that size leaves them out until the window answers with another.
+    pub(super) fn reported_band_rows(&self, client: ClientId) -> usize {
+        self.core
+            .reported_band_rows
+            .get(&client)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The rows `client`'s window added to its grid for the tab's top rows beside its display

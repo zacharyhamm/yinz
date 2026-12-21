@@ -2261,3 +2261,59 @@ fn only_notch_windows_add_rows_for_a_tab() {
     assert_eq!(rows_until_the_window_answers(screen), [24, 24, 24]);
     assert_eq!(screen.core.client_sizes[&CLIENT].rows, 24);
 }
+
+/// A window leaving fullscreen sends its new size before it clears its cutout. That size has
+/// no rows beside a notch, so the tab still fills all of it.
+#[test]
+fn a_window_leaving_its_notch_resizes_before_it_clears_the_cutout() {
+    let mut window = notch_window_with_tabs([1, 2], None);
+    let screen = &mut window.screen;
+    assert_eq!(rows_until_the_window_answers(screen), [25, 25, 25]);
+    screen
+        .set_client_size(CLIENT, Size { cols: 80, rows: 20 })
+        .unwrap();
+    screen.render_to_clients().unwrap();
+    screen.update_top_row_cutout(CLIENT, None).unwrap();
+    screen.render_to_clients().unwrap();
+    let tab = screen.core.active_tab_ids[&CLIENT];
+    assert_eq!(screen.core.tabs[&tab].get_display_area().rows, 20);
+    assert_eq!(screen.core.client_presentations[&CLIENT].1.offset(), (0, 0));
+}
+
+/// Until a window answers a frame that took rows from beside its notch, the size it last
+/// reported still holds them, so a frame in between keeps the tab at the window's top.
+#[test]
+fn a_tab_stays_at_the_top_until_the_window_answers_for_fewer_rows() {
+    use yinz_types::render_negotiation::{Offer, Request};
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    let (sender, _plugins): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    let _server = screen_wired_to_server(&mut screen);
+    tab_with_bar(&mut screen, 0, 2, false);
+    tab_with_bar(&mut screen, 1, 1, false);
+    screen
+        .negotiate_render(CLIENT, Request::Offer(Offer::reader(None)))
+        .unwrap();
+    screen.update_top_row_cutout(CLIENT, cutout(3)).unwrap();
+    screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+    for _ in 0..2 {
+        screen.render_to_clients().unwrap();
+        let told = screen.core.native_render_clients[&CLIENT].top_rows();
+        let answer = Size {
+            cols: 80,
+            rows: 24 + told - 1,
+        };
+        screen.set_client_size(CLIENT, answer).unwrap();
+    }
+    assert_eq!(screen.core.client_sizes[&CLIENT].rows, 26);
+    screen.go_to_tab(TabNumber::new(2), CLIENT).unwrap();
+    for frame in 0..2 {
+        screen.render_to_clients().unwrap();
+        assert_eq!(
+            screen.core.client_presentations[&CLIENT].1.offset(),
+            (0, 0),
+            "frame {frame}"
+        );
+    }
+    assert_eq!(screen.core.native_render_clients[&CLIENT].top_rows(), 1);
+}

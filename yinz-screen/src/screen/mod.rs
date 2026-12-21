@@ -785,7 +785,8 @@ struct ScreenCore {
     focus_before_web_mutation: HashMap<ClientId, (Option<PaneId>, bool)>,
     client_sizes: HashMap<ClientId, Size>,
     /// The rows each client's last reported size had added beside its display cutout, as
-    /// [`Screen::client_band_rows`] gave them when that size arrived.
+    /// [`Screen::client_band_rows`] gave them when that size or the cutout report after it
+    /// arrived.
     reported_band_rows: HashMap<ClientId, usize>,
     /// Last sequence on a legacy attachment that toggled back to ANSI.
     paused_legacy_sequences: HashMap<ClientId, u64>,

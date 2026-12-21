@@ -281,7 +281,7 @@ impl Screen {
                         terminal,
                         content: tab.size(),
                         background: self.core.style.pane_surround(),
-                        band_rows: self.client_band_rows(*client),
+                        band_rows: self.reported_band_rows(*client),
                     },
                 ))
             })
