@@ -1339,3 +1339,92 @@ fn native_graphics_ansi_receives_pane_images_after_reporting() {
     assert_eq!(viewer.placements.len(), 1);
     assert!(!viewer.sixels.is_empty());
 }
+
+#[test]
+fn pane_grid_fallback_target_and_user_input_follow_live_replacement() {
+    use yinz_types::{mouse::MouseEvent, position::Position, structured_render::PaneMouse};
+    let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+    screen.set_client_size(NATIVE, SIZE).unwrap();
+    let (tx, plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let mut offer = Offer::reader(None);
+    offer.features |= caps::PANE_GRIDS;
+    screen
+        .negotiate_render(NATIVE, Request::Offer(offer))
+        .unwrap();
+    let repaint = |s: &mut Screen| {
+        s.force_client_repaint(NATIVE);
+        s.render_to_clients().unwrap();
+        rx.try_iter()
+            .filter_map(|(msg, _)| {
+                let ServerInstruction::RenderFrames(frames) = msg else {
+                    return None;
+                };
+                let v = decode(frames.get(&NATIVE)?).unwrap();
+                let geometry = v.geometry()?;
+                let (index, rect) = geometry.panes.iter().enumerate().min_by_key(|(_, r)| r.x)?;
+                let g = v.pane_grids?;
+                let event = MouseEvent::new_left_press_event(Position::new(
+                    rect.content_y().into(),
+                    rect.content_x(),
+                ));
+                Some(PaneMouse {
+                    epoch: g.metrics.epoch,
+                    revision: 0,
+                    token: g.panes[index].token,
+                    dx: 0,
+                    dy: 0,
+                    event,
+                })
+            })
+            .last()
+            .unwrap()
+    };
+    let notifications = || {
+        plugins
+            .try_iter()
+            .filter_map(|(i, _)| match i {
+                PluginInstruction::UserInput {
+                    client_id: NATIVE,
+                    action: Action::MouseEvent { event },
+                    terminal_id: None,
+                    cli_client_id: None,
+                } => Some(event),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let a = repaint(&mut screen);
+    screen.pane_mouse(NATIVE, PaneMouse { token: 0, ..a });
+    assert!(notifications().is_empty());
+    assert!(screen.replace_pane(
+        terminal(8),
+        None,
+        None,
+        None,
+        yinz_bus::pty::ReplacedPane::Suppress,
+        ClientTabIndexOrPaneId::PaneId(terminal(1)),
+        &mut None
+    ));
+    screen.pane_mouse(NATIVE, a);
+    let b = repaint(&mut screen);
+    assert_eq!(a.event, b.event);
+    assert_ne!(a.token, b.token);
+    screen.pane_mouse(NATIVE, a);
+    assert!(notifications().is_empty());
+    screen.pane_mouse(NATIVE, b);
+    assert_eq!(notifications(), [b.event]);
+    let motion = MouseEvent::new_buttonless_motion(b.event.position);
+    let fresh = repaint(&mut screen);
+    screen.pane_mouse(
+        NATIVE,
+        PaneMouse {
+            event: motion,
+            ..fresh
+        },
+    );
+    assert_eq!(notifications(), [motion]);
+    screen.negotiate_render(NATIVE, Request::Withdraw).unwrap();
+    screen.pane_mouse(NATIVE, fresh);
+    assert!(notifications().is_empty());
+}

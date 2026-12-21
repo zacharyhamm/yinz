@@ -285,6 +285,9 @@ impl ScreenBuffer {
             .map(|(row, _)| row)
     }
 
+    pub(super) fn has_link(&self, id: u8) -> bool {
+        self.links.contains_key(&id)
+    }
     pub fn link_at(&self, row: usize, col: usize) -> Option<&str> {
         let id = self.cell(row, col).link;
         if id == LINK_NONE {

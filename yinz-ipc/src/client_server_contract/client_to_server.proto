@@ -7,6 +7,8 @@ message ClientToServerMsg {
   reserved 14, 15, 21, 26;
   optional bytes attachment_generation = 46;
   oneof message {
+    PaneMetricsMsg pane_metrics = 52;
+    PaneMouseMsg pane_mouse = 53;
     bool query_session_run = 51;
     TopRowCutoutMsg top_row_cutout = 49;
     string native_transition_json = 48;
@@ -239,4 +241,21 @@ message NativeMediaProofMsg {
   string root = 1;
   string basename = 2;
   bytes challenge = 3;
+}
+
+message PaneMetricsMsg {
+  uint64 epoch = 1;
+  uint64 revision = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 compact_width = 5;
+  uint32 compact_height = 6;
+}
+message PaneMouseMsg {
+  uint64 epoch = 1;
+  uint64 revision = 2;
+  uint64 token = 3;
+  uint32 dx = 4;
+  uint32 dy = 5;
+  MouseEvent event = 6;
 }

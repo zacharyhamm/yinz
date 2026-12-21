@@ -459,6 +459,8 @@ pub enum ScreenInstruction {
     RecomputeTabSize(ClientId, Size),
     TerminalPixelDimensions(ClientId, PixelDimensions),
     /// The first-row columns the client's display cutout hides, if any.
+    PaneMetrics(ClientId, yinz_types::structured_render::PaneMetrics),
+    PaneMouse(ClientId, yinz_types::structured_render::PaneMouse),
     TopRowCutout(ClientId, Option<yinz_types::data::CutoutColumns>),
     TerminalBackgroundColor(ClientId, String),
     TerminalForegroundColor(ClientId, String),

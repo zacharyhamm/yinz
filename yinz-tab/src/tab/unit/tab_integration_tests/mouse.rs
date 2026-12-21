@@ -4810,3 +4810,55 @@ fn hiding_a_tab_clears_plugin_hover_once_per_client() {
     tab.handle_mouse_event(&motion, client).unwrap();
     assert!(plugin_mouse_events(&rx).is_empty());
 }
+
+#[test]
+fn pane_grid_plugin_receives_distinct_positions_for_one_outer_cell() {
+    let client = ClientId::new(1);
+    let (mut tab, rx) =
+        create_new_tab_with_plugin_receiver(Size { cols: 80, rows: 24 }, ModeInfo::default());
+    let id = add_test_plugin(&mut tab, client, true);
+    let pane = tab.get_pane_with_id(id).unwrap();
+    let point = Position::new(pane.get_content_y() as i32, pane.get_content_x() as u16);
+    for x in [0, 1] {
+        tab.handle_grid_mouse(
+            &MouseEvent::new_right_press_event(point),
+            client,
+            None,
+            Some((id, (x, 0))),
+        )
+        .unwrap();
+    }
+    use yinz_types::data::Mouse;
+    assert_eq!(
+        plugin_mouse_events(&rx)
+            .into_iter()
+            .map(|(_, _, e)| e)
+            .collect::<Vec<_>>(),
+        [Mouse::RightClick(0, 0), Mouse::RightClick(0, 1)]
+    );
+}
+
+#[test]
+fn pane_grid_terminal_distinguishes_two_hits_within_an_outer_cell() {
+    let mut bus = MockPtyInstructionBus::new();
+    let mut tab = create_new_tab_with_mock_pty_writer(
+        Size { cols: 80, rows: 24 },
+        ModeInfo::default(),
+        bus.pty_write_sender(),
+    );
+    bus.start();
+    let id = crate::TerminalId::new(1);
+    tab.handle_pty_bytes(id, b"\x1b[?1002h\x1b[?1006h".to_vec())
+        .unwrap();
+    for x in [0, 1] {
+        tab.handle_grid_mouse(
+            &MouseEvent::new_alt_scroll_up_event(Position::new(1, 1)),
+            ClientId::new(1),
+            None,
+            Some((PaneId::Terminal(id), (x, 0))),
+        )
+        .unwrap();
+    }
+    bus.exit();
+    assert_eq!(bus.clone_output(), ["\x1b[<72;1;1M", "\x1b[<72;2;1M"]);
+}

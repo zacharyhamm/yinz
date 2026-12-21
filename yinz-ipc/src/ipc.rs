@@ -197,6 +197,8 @@ pub enum ClientToServerMsg {
     TerminalPixelDimensions {
         pixel_dimensions: PixelDimensions,
     },
+    PaneMetrics(yinz_types::structured_render::PaneMetrics),
+    PaneMouse(yinz_types::structured_render::PaneMouse),
     /// The first-row columns a native window's display cutout hides, or `None`
     /// once it no longer covers any. Sent only to servers that select
     /// `render_negotiation::DISPLAY_CUTOUT`.
@@ -529,6 +531,7 @@ pub struct InvalidOfferEcho;
 struct SocketNegotiation {
     server_owner: OnceLock<AttachmentGeneration>,
     advertised: std::sync::atomic::AtomicBool,
+    pane_grids: std::sync::atomic::AtomicBool,
     received_offer: OnceLock<bool>,
     viewer_advertisement: OnceLock<Option<AttachmentGeneration>>,
 }
@@ -601,6 +604,9 @@ impl<T: Serialize> IpcSenderWithContext<T> {
         self.send_message_with_deadline(&proto_msg, Some(deadline))
     }
 
+    pub fn tagged_viewer(&self) -> bool {
+        matches!(self.negotiation.viewer_advertisement.get(), Some(Some(_)))
+    }
     fn client_envelope(&mut self, msg: ClientToServerMsg) -> Result<ProtoClientToServerMsg> {
         let offer = matches!(
             &msg,
@@ -618,6 +624,19 @@ impl<T: Serialize> IpcSenderWithContext<T> {
 
     fn server_envelope(&mut self, msg: ServerToClientMsg) -> ProtoServerToClientMsg {
         use crate::client_server_contract::client_server_contract::server_to_client_msg::Message;
+        use yinz_types::render_negotiation::{Decision, PANE_GRIDS};
+        if let ServerToClientMsg::NativeRenderResult(decision) = &msg {
+            let enabled = match decision {
+                Decision::Selected(a) => Some(a.features & PANE_GRIDS != 0),
+                Decision::Withdrawn(_) => Some(false),
+                Decision::Rejected(_) => None,
+            };
+            if let Some(enabled) = enabled {
+                self.negotiation
+                    .pane_grids
+                    .store(enabled, std::sync::atomic::Ordering::Release);
+            }
+        }
         let mut envelope: ProtoServerToClientMsg = msg.into();
         if let Some(owner) = self.negotiation.server_owner.get() {
             match &mut envelope.message {
@@ -1001,7 +1020,17 @@ where
                     ));
                 }
                 let Some(owner) = negotiation.server_owner.get() else {
-                    return convert_client_message(decode_protobuf(bytes)?, bytes).map(Some);
+                    let mut msg = convert_client_message(decode_protobuf(bytes)?, bytes)?;
+                    match &mut msg {
+                        ClientToServerMsg::PaneMetrics(_) | ClientToServerMsg::PaneMouse(_) => {
+                            return Ok(None)
+                        },
+                        ClientToServerMsg::NativeRenderRequest(Request::Offer(o)) => {
+                            o.features &= !yinz_types::render_negotiation::PANE_GRIDS
+                        },
+                        _ => {},
+                    }
+                    return Ok(Some(msg));
                 };
                 let envelope = Envelope::inspect(bytes, Direction::Client)?;
                 let tag = match generation(envelope.owner) {
@@ -1021,12 +1050,32 @@ where
                 {
                     return Ok(None);
                 }
-                let msg = convert_client_message(decode_protobuf(bytes)?, bytes)?;
+                let mut msg = convert_client_message(decode_protobuf(bytes)?, bytes)?;
+                if let ClientToServerMsg::NativeRenderRequest(Request::Offer(offer)) = &mut msg
+                    && (!*negotiation.received_offer.get_or_init(|| tag.is_some()) || tag.is_none())
+                {
+                    offer.features &= !yinz_types::render_negotiation::PANE_GRIDS;
+                }
+                let grids = negotiation
+                    .pane_grids
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if grids
+                    && matches!(
+                        msg,
+                        ClientToServerMsg::Action {
+                            action: yinz_types::input::actions::Action::MouseEvent { .. },
+                            ..
+                        }
+                    )
+                {
+                    return Ok(None);
+                }
                 if matches!(
-                    &msg,
-                    ClientToServerMsg::NativeRenderRequest(Request::Offer(_))
-                ) {
-                    negotiation.received_offer.get_or_init(|| tag.is_some());
+                    msg,
+                    ClientToServerMsg::PaneMetrics(_) | ClientToServerMsg::PaneMouse(_)
+                ) && (!grids || tag.is_none() || negotiation.received_offer.get() != Some(&true))
+                {
+                    return Ok(None);
                 }
                 Ok(Some(msg))
             },

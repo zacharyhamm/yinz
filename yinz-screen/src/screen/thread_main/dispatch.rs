@@ -1094,6 +1094,19 @@ pub(super) fn dispatch(
         ScreenInstruction::RecomputeTabSize(client_id, new_size) => {
             layout::recompute_tab_size(screen, client_id, new_size)?
         },
+        ScreenInstruction::PaneMetrics(client, m) => {
+            let cell = screen.cell_pixel_size(client);
+            if screen
+                .core
+                .native_render_clients
+                .get_mut(&client)
+                .is_some_and(|s| s.accept_metrics(m, cell))
+            {
+                screen.force_client_repaint(client);
+                screen.render()?;
+            }
+        },
+        ScreenInstruction::PaneMouse(client, m) => screen.pane_mouse(client, m),
         ScreenInstruction::TopRowCutout(client_id, columns) => {
             screen.update_top_row_cutout(client_id, columns)?;
         },

@@ -150,7 +150,7 @@ impl Tab {
         lines: usize,
         client_id: ClientId,
     ) -> Result<MouseEffect> {
-        MouseHandler::handle_scrollwheel_up(self, point, lines, client_id)
+        MouseHandler::handle_scrollwheel_up(self, point, lines, client_id, None)
     }
 
     pub fn handle_scrollwheel_down(
@@ -159,7 +159,7 @@ impl Tab {
         lines: usize,
         client_id: ClientId,
     ) -> Result<MouseEffect> {
-        MouseHandler::handle_scrollwheel_down(self, point, lines, client_id)
+        MouseHandler::handle_scrollwheel_down(self, point, lines, client_id, None)
     }
 
     pub(super) fn get_pane_id_at(
@@ -255,6 +255,19 @@ impl Tab {
         client_id: ClientId,
         passthrough_pane_id: Option<PaneId>,
     ) -> Result<MouseEffect> {
+        self.handle_grid_mouse(event, client_id, passthrough_pane_id, None)
+    }
+    pub fn matches_grid_target(&mut self, point: &Position, target: Option<PaneId>) -> bool {
+        MouseHandler::get_pane_at(self, point, false)
+            .is_ok_and(|hit| hit.map(|p| p.pid()) == target)
+    }
+    pub fn handle_grid_mouse(
+        &mut self,
+        event: &MouseEvent,
+        client_id: ClientId,
+        passthrough_pane_id: Option<PaneId>,
+        local: Option<(PaneId, (u16, u16))>,
+    ) -> Result<MouseEffect> {
         // A drag belongs to the pane it started in, across a pane-tab bar as across a toast.
         // The bar would otherwise take its motion and release, and the release with it would
         // leave the drag open.
@@ -262,7 +275,7 @@ impl Tab {
         if !dragging && self.pane_tabs_mouse(event, client_id)? {
             return Ok(MouseEffect::state_changed());
         }
-        MouseHandler::handle_mouse_event(self, event, client_id, passthrough_pane_id)
+        MouseHandler::handle_mouse_event(self, event, client_id, local, passthrough_pane_id)
     }
 
     /// End the drag `client_id` started in this tab, whose release will never arrive here:

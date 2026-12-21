@@ -3861,7 +3861,7 @@ impl ThemeHue {
 pub struct ClientToServerMsg {
     #[prost(bytes="vec", optional, tag="46")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="client_to_server_msg::Message", tags="51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
+    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
     pub message: ::core::option::Option<client_to_server_msg::Message>,
 }
 /// Nested message and enum types in `ClientToServerMsg`.
@@ -3869,6 +3869,10 @@ pub mod client_to_server_msg {
     #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Message {
+        #[prost(message, tag="52")]
+        PaneMetrics(super::PaneMetricsMsg),
+        #[prost(message, tag="53")]
+        PaneMouse(super::PaneMouseMsg),
         #[prost(bool, tag="51")]
         QuerySessionRun(bool),
         #[prost(message, tag="49")]
@@ -4255,6 +4259,38 @@ pub struct NativeMediaProofMsg {
     pub basename: ::prost::alloc::string::String,
     #[prost(bytes="vec", tag="3")]
     pub challenge: ::prost::alloc::vec::Vec<u8>,
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PaneMetricsMsg {
+    #[prost(uint64, tag="1")]
+    pub epoch: u64,
+    #[prost(uint64, tag="2")]
+    pub revision: u64,
+    #[prost(uint32, tag="3")]
+    pub width: u32,
+    #[prost(uint32, tag="4")]
+    pub height: u32,
+    #[prost(uint32, tag="5")]
+    pub compact_width: u32,
+    #[prost(uint32, tag="6")]
+    pub compact_height: u32,
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PaneMouseMsg {
+    #[prost(uint64, tag="1")]
+    pub epoch: u64,
+    #[prost(uint64, tag="2")]
+    pub revision: u64,
+    #[prost(uint64, tag="3")]
+    pub token: u64,
+    #[prost(uint32, tag="4")]
+    pub dx: u32,
+    #[prost(uint32, tag="5")]
+    pub dy: u32,
+    #[prost(message, optional, tag="6")]
+    pub event: ::core::option::Option<MouseEvent>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

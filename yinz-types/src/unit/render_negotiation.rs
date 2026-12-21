@@ -222,3 +222,18 @@ fn render_negotiation_legacy_profile_excludes_shifts_and_scroll() {
     assert_eq!(legacy.features & (SHIFTS | SCROLL), 0);
     assert!(Offer::reader(None).accepts(&legacy, None));
 }
+
+#[test]
+fn pane_grid_requires_explicit_v4_geometry() {
+    let mut offer = Offer::reader(None);
+    let legacy = offer.clone();
+    offer.features |= PANE_GRIDS;
+    let mut agreement = offer.select(None).unwrap();
+    assert_ne!(agreement.features & PANE_GRIDS, 0);
+    assert!(!legacy.accepts(&agreement, None));
+    assert!(offer.accepts(&legacy.select(None).unwrap(), None));
+    agreement.version = 3;
+    assert!(!offer.accepts(&agreement, None));
+    offer.features = PANE_GRIDS;
+    assert_eq!(offer.select(None).unwrap().features, 0);
+}

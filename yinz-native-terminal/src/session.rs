@@ -761,6 +761,7 @@ pub(crate) const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) enum Handshake {
     #[default]
     Opening,
+    GraphicalOpening,
     CaptureOpening,
     Offered(caps::Offer, Option<Probe>),
     Selected(caps::Agreement, Option<Arc<MediaRoot>>),
@@ -769,7 +770,7 @@ pub(crate) enum Handshake {
 impl Handshake {
     pub fn timeout(&self, endpoint: &Endpoint, name: &str) -> anyhow::Error {
         match self {
-            Self::Opening | Self::CaptureOpening => anyhow!(
+            Self::Opening | Self::GraphicalOpening | Self::CaptureOpening => anyhow!(
                 "session {name:?} did not answer its native attachment within {}s; its server may \
                  be busy or wedged, or too old to advertise native negotiation; retry, or {}",
                 OPENING_TIMEOUT.as_secs(),
@@ -804,7 +805,7 @@ impl Handshake {
                 native_render_revision,
                 ..
             } => {
-                if !matches!(self, Self::Opening | Self::CaptureOpening) {
+                if !matches!(self, Self::Opening | Self::GraphicalOpening | Self::CaptureOpening) {
                     return Err(refused(anyhow!("duplicate Connected from {name:?}")));
                 }
                 let Some(revision) = native_render_revision else {
@@ -821,6 +822,9 @@ impl Handshake {
                 let mut tx = sender
                     .lock()
                     .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;
+                if !matches!(self, Self::Opening) && tx.tagged_viewer() {
+                    offer.features |= caps::PANE_GRIDS;
+                }
                 tx.send_client_msg_until(
                     ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer.clone())),
                     write_deadline(deadline, write_timeout),

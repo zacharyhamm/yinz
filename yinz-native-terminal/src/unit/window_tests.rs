@@ -12785,3 +12785,64 @@ fn notch_band_geometry_origins_and_pointer() {
         1664 / 30
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
+    use yinz_types::render_negotiation as caps;
+    for (tagged, mut handshake, expected) in [
+        (false, session::Handshake::GraphicalOpening, false),
+        (true, session::Handshake::Opening, false),
+        (true, session::Handshake::GraphicalOpening, true),
+        (true, session::Handshake::CaptureOpening, true),
+    ] {
+        let (sender, mut peer) = switch_peer();
+        if tagged {
+            peer.bind_server_attachment(caps::AttachmentGeneration([7; 16]))
+                .unwrap();
+        }
+        let mut server = peer.get_sender::<ServerToClientMsg>().unwrap();
+        let mut reader = sender
+            .0
+            .lock()
+            .unwrap()
+            .get_receiver::<ServerToClientMsg>()
+            .unwrap();
+        server
+            .send_server_msg(advertisement(Some(caps::REVISION)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let endpoint = session::Endpoint::Forwarded(Some("old".into()));
+        let mut receive = || {
+            let message = reader
+                .recv_native_server_msg(Some(deadline))
+                .msg()
+                .unwrap()
+                .0;
+            handshake
+                .control(&message, &endpoint, "work", &sender.0, deadline, None)
+                .unwrap()
+        };
+        assert!(receive());
+        let ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(mut offer)) = peer
+            .recv_attachment_request(Some(deadline))
+            .unwrap()
+            .msg()
+            .unwrap()
+            .0
+        else {
+            panic!("missing offer")
+        };
+        assert_eq!(offer.features & caps::PANE_GRIDS != 0, expected);
+        offer.features &= !caps::PANE_GRIDS;
+        server
+            .send_server_msg(ServerToClientMsg::NativeRenderResult(
+                caps::Decision::Selected(offer.select(None).unwrap()),
+            ))
+            .unwrap();
+        assert!(receive());
+        let mut state = crate::emulation::terminal::TerminalState::new(1, 1);
+        handshake.begin_frames(&mut state).unwrap();
+        assert!(!state.negotiated(caps::PANE_GRIDS));
+    }
+}

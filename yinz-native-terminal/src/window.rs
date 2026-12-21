@@ -1750,6 +1750,7 @@ impl OpeningGeometry {
 }
 
 struct ConnectionGeometry {
+    pane_metrics: Option<yinz_types::structured_render::PaneMetrics>,
     seed: Size,
     first_frame_deadline: Instant,
     received_frame: bool,
@@ -1761,6 +1762,7 @@ struct ConnectionGeometry {
 impl ConnectionGeometry {
     fn new(seed: Size, now: Instant) -> Self {
         Self {
+            pane_metrics: None,
             seed,
             first_frame_deadline: now + FIRST_FRAME_TIMEOUT,
             received_frame: false,
@@ -2064,6 +2066,8 @@ impl Geometry {
 /// and wheel directions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReportedMouse {
+    epoch: u64,
+    local: Option<(u16, u16)>,
     position: Position,
     left: bool,
     right: bool,
@@ -2076,6 +2080,8 @@ struct ReportedMouse {
 impl ReportedMouse {
     fn of(event: &MouseEvent) -> Self {
         Self {
+            epoch: 0,
+            local: None,
             position: event.position,
             left: event.left,
             right: event.right,
@@ -3140,6 +3146,8 @@ impl App {
             )
         {
             session::Handshake::CaptureOpening
+        } else if self.args.record.is_none() && self.args.duration_secs.is_none() {
+            session::Handshake::GraphicalOpening
         } else {
             session::Handshake::Opening
         }
@@ -3229,10 +3237,59 @@ impl App {
             self.connection_geometry.reported = Some(geometry);
         }
         self.sync_cutout()?;
+        self.sync_pane_metrics()?;
         self.pacer.schedule();
         Ok(())
     }
 
+    fn sync_pane_metrics(&mut self) -> Result<()> {
+        let Some(grids) = &self.state.pane_grids else {
+            if self
+                .state
+                .negotiated(yinz_types::render_negotiation::PANE_GRIDS)
+            {
+                self.last_mouse = None;
+                for (held, button) in [
+                    (self.buttons.0, MouseButton::Left),
+                    (self.buttons.1, MouseButton::Right),
+                    (self.buttons.2, MouseButton::Middle),
+                ] {
+                    if held {
+                        self.buttons_pressed_before_repaint.insert(button);
+                    }
+                }
+                self.buttons = Default::default();
+                self.local_left_press = false;
+                self.selection.cancel_drag();
+            }
+            return Ok(());
+        };
+        let echo = grids.metrics;
+        let normal = self.cache.metrics();
+        let compact = self.cache.compact_metrics(&self.active_fonts);
+        let size = |m: crate::text::font::CellMetrics| {
+            (m.width.min(4096) as u16, m.height.min(4096) as u16)
+        };
+        let last = self.connection_geometry.pane_metrics.unwrap_or_default();
+        let mut m = yinz_types::structured_render::PaneMetrics {
+            epoch: echo.epoch,
+            revision: last.revision.max(echo.revision),
+            normal: size(normal),
+            compact: size(compact),
+        };
+        if m == echo || m == last {
+            return Ok(());
+        }
+        m.revision = m
+            .revision
+            .checked_add(1)
+            .context("pane metric revision exhausted")?;
+        self.send(ClientToServerMsg::PaneMetrics(m))?;
+        if self.lost.borrow().is_none() && !self.opening_writes.pending() && self.sender.is_some() {
+            self.connection_geometry.pane_metrics = Some(m);
+        }
+        Ok(())
+    }
     /// Tells the session which first-row columns the notch hides, once it has
     /// rendered and when the answer changes. Servers that did not select
     /// `DISPLAY_CUTOUT` are never told.
@@ -3502,7 +3559,39 @@ impl App {
             ctrl: self.modifiers.control_key(),
             position: Position::new(row as i32, col as u16),
         };
-        let reported = ReportedMouse::of(&event);
+        let mut reported = ReportedMouse::of(&event);
+        let precise = if self
+            .state
+            .negotiated(yinz_types::render_negotiation::PANE_GRIDS)
+        {
+            let Some(g) = &self.state.pane_grids else {
+                self.last_mouse = None;
+                return Ok(());
+            };
+            let origin = self.content_origin(self.surfaces.as_ref().map_or((0, 0), Surfaces::size));
+            let cell = self.cache.metrics();
+            let offset = |v: f64, o: i32, i: usize, w: u32| {
+                ((v - f64::from(o)) as usize)
+                    .saturating_sub(i * w as usize)
+                    .min(w as usize - 1) as u16
+            };
+            let m = yinz_types::structured_render::PaneMouse {
+                epoch: g.metrics.epoch,
+                revision: g.metrics.revision,
+                token: g.target(self.state.geometry(), col as u16, row as u16),
+                dx: offset(self.pointer.0, origin.0, col, cell.width),
+                dy: offset(self.pointer.1, origin.1, row, cell.height),
+                event,
+            };
+            let Some(hit) = g.local(self.state.geometry(), m) else {
+                return Ok(());
+            };
+            reported.epoch = m.epoch;
+            reported.local = hit;
+            Some(m)
+        } else {
+            None
+        };
         // Every position past the grid clamps to an edge cell, but the server auto-scrolls a
         // drag selection one step per held-button motion beyond the pane, with no timer of its
         // own. Dropping those motions as repeats would stall the scroll after one step.
@@ -3510,7 +3599,11 @@ impl App {
         if kind == MouseEventType::Motion && !edge_drag && self.last_mouse == Some(reported) {
             return Ok(());
         }
-        self.action(Action::MouseEvent { event })?;
+        if let Some(m) = precise {
+            self.send(ClientToServerMsg::PaneMouse(m))?
+        } else {
+            self.action(Action::MouseEvent { event })?;
+        }
         // A press holds its cell until the pointer leaves it, as in xterm. The server clears
         // hover on presses and pane-consumed scrolls and restores it only from a later motion,
         // so a release or wheel step lets the next motion through even in the same cell.
@@ -3777,6 +3870,7 @@ impl App {
             }
         }
         // Recording and the ACK can block. Start the sweep when the frame is ready.
+        self.sync_pane_metrics()?;
         self.present_frame(applied, now());
         self.indexed_startup = None;
         Ok(())
@@ -4142,6 +4236,7 @@ impl App {
         self.present_frame(first.applied, Instant::now());
         // The new attachment starts without a cutout.
         self.sync_cutout()?;
+        self.sync_pane_metrics()?;
         if pending.reload {
             self.reload()?;
         }
@@ -4490,6 +4585,11 @@ impl App {
                 if button == MouseButton::Left && (pressed || !pane_ready) {
                     self.selection.cancel_drag();
                 }
+                let pane_ready = pane_ready
+                    && (!self
+                        .state
+                        .negotiated(yinz_types::render_negotiation::PANE_GRIDS)
+                        || self.state.pane_grids.is_some());
                 if !pane_ready && pressed {
                     self.buttons_pressed_before_repaint.insert(button);
                     return Ok(());

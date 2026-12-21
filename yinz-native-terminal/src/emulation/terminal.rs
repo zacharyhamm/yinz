@@ -250,6 +250,7 @@ pub struct TerminalState {
     assembly: NotificationAssembly,
     geometry: GeometryRecord,
     negotiation_generation: u64,
+    pub(crate) pane_grids: Option<structured_render::PaneGrids>,
     pane_associations: Vec<structured_render::PaneAssociation>,
     geometry_stamp: u64,
     shared_media: bool,
@@ -280,6 +281,7 @@ impl TerminalState {
             assembly: NotificationAssembly::default(),
             geometry: GeometryRecord::default(),
             negotiation_generation: 0,
+            pane_grids: None,
             pane_associations: Vec::new(),
             geometry_stamp: 0,
             shared_media: true,
@@ -294,6 +296,7 @@ impl TerminalState {
         self.negotiation_generation = self.negotiation_generation.wrapping_add(1);
         self.live = Some((agreement, root));
         self.applied_seq = None;
+        self.pane_grids = None;
         self.pane_associations.clear();
         // A new attachment starts its own transfers; nothing of the last one completes.
         self.transfers = Transfers::default();
@@ -360,6 +363,13 @@ impl TerminalState {
         let h = view.header();
         let records = view.graphics();
         let geometry = view.geometry();
+        if view.pane_grids.is_some() && !self.negotiated(caps::PANE_GRIDS) {
+            return Err(FrameError::Protocol(
+                h.seq,
+                "unnegotiated pane grids".into(),
+            ));
+        }
+        let mut grids = view.pane_grids.clone();
         let mut staged = None;
         if let Some((agreement, root)) = &self.live {
             let invalid = |reason: &str| FrameError::Protocol(h.seq, reason.to_owned());
@@ -379,6 +389,54 @@ impl TerminalState {
                 }
             } else if !h.full_repaint() {
                 return Err(invalid("first frame requires a full repaint"));
+            }
+            if let Some(next) = &mut grids {
+                let invalid =
+                    || FrameError::Protocol(h.seq, "invalid pane grid base or feature".into());
+                let base = self.pane_grids.as_ref();
+                if let Some(old) = base
+                    && (next.metrics.epoch < old.metrics.epoch
+                        || next.metrics.revision < old.metrics.revision
+                        || next.metrics.revision == old.metrics.revision
+                            && (next.metrics.normal != old.metrics.normal
+                                || next.metrics.compact != old.metrics.compact)
+                        || next.metrics.epoch == old.metrics.epoch
+                            && (next.metrics != old.metrics
+                                || geometry.as_ref() != Some(&self.geometry)
+                                || next.panes.iter().zip(&old.panes).any(|(p, b)| {
+                                    p.token != b.token || p.size != b.size || p.compact != b.compact
+                                })))
+                {
+                    return Err(invalid());
+                }
+                let mut bytes = structured_render::MAX_CLUSTER_RECORD_LEN;
+                let links = view.links();
+                let mut known = [false; 256];
+                for e in links.entries {
+                    known[e.id as usize] = true;
+                }
+                for (i, p) in next.panes.iter_mut().enumerate() {
+                    if p.cells.is_empty() && p.size != (0, 0) {
+                        let old = base
+                            .filter(|b| {
+                                !h.full_repaint() && !h.clear() && next.metrics == b.metrics
+                            })
+                            .and_then(|b| b.panes.get(i))
+                            .ok_or_else(invalid)?;
+                        *p = old.clone();
+                    }
+                    for e in &p.clusters.entries {
+                        bytes = bytes.checked_sub(6 + e.text.len()).ok_or_else(invalid)?
+                    }
+                    if p.cells.iter().any(|c| {
+                        c.link != 0
+                            && (!self.negotiated(caps::LINKS)
+                                || !known[c.link as usize]
+                                    && (h.full_repaint() || !self.screen.has_link(c.link)))
+                    }) {
+                        return Err(invalid());
+                    }
+                }
             }
             let features = agreement.features;
             let shifts = view.shifts();
@@ -460,6 +518,7 @@ impl TerminalState {
                 seq: view.header().seq,
                 error,
             })?;
+        self.pane_grids = grids;
         if applied.cleared {
             self.graphics.clear();
             self.sixels.clear();

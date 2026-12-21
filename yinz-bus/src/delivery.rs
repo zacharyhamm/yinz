@@ -153,6 +153,8 @@ impl ScreenInstruction {
             | Self::RequestRepaint(..)
             | Self::RecomputeTabSize(..)
             | Self::TerminalPixelDimensions(..)
+            | Self::PaneMetrics(..)
+            | Self::PaneMouse(..)
             | Self::TopRowCutout(..)
             | Self::TerminalBackgroundColor(..)
             | Self::TerminalForegroundColor(..)

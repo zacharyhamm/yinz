@@ -6,6 +6,17 @@ use crate::ClientId;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use {yinz_types::data::Event, yinz_types::data::EventType};
 
+use crate::ui::damage::CellRect;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct GridSurfaces {
+    tab: Option<yinz_types::internal_ids::TabId>,
+    notifications: Vec<CellRect>,
+    browser: bool,
+    menu: Option<Vec<CellRect>>,
+    palette: bool,
+    permission: bool,
+}
 impl Screen {
     /// Copy this client's selection.
     pub(super) fn copy_selection(&mut self, client_id: ClientId) -> Result<()> {
@@ -30,7 +41,89 @@ impl Screen {
                 .send_to_plugin(PluginInstruction::Update(plugin_updates));
         }
     }
-    pub fn handle_mouse_event(&mut self, mut event: MouseEvent, client_id: ClientId) {
+    pub(super) fn grid_surfaces(&self, client: ClientId, now: std::time::Instant) -> GridSurfaces {
+        let surface = self.client_surface(client);
+        GridSurfaces {
+            tab: self.core.active_tab_ids.get(&client).copied(),
+            notifications: surface
+                .map(|s| self.notification_occlusion_rects(s, now, client))
+                .unwrap_or_default(),
+            browser: self.notification_browser_is_visible(client),
+            menu: surface
+                .and_then(|s| self.menus.context_menu_cell_rect(client, s).map(|(_, r)| r)),
+            palette: self.palette.command_palette_is_open(client),
+            permission: self.permissions.permission_modal_open(client),
+        }
+    }
+    pub(super) fn pane_mouse(
+        &mut self,
+        client: ClientId,
+        m: yinz_types::structured_render::PaneMouse,
+    ) {
+        let Some(state) = self.core.native_render_clients.get(&client) else {
+            return;
+        };
+        if self.core.grid_surfaces.get(&client)
+            != Some(&self.grid_surfaces(client, self.frame_now()))
+        {
+            return;
+        }
+        let Ok(tab) = self.get_active_tab(client) else {
+            return;
+        };
+        let (geometry, scroll) = tab.native_geometry_with_scroll(client, false);
+        let Some(size) = self.core.client_sizes.get(&client).copied() else {
+            return;
+        };
+        let presentation = self.core.client_presentations.get(&client).map(|(_, p)| *p);
+        let Some(hit) = state.pane_hit(
+            m,
+            &geometry,
+            &scroll,
+            size,
+            presentation,
+            self.cell_pixel_size(client),
+        ) else {
+            return;
+        };
+        let (x, y) = presentation.map_or((0, 0), |p| p.offset());
+        let point = m.event.position.relative_to(y, x);
+        let outside = m.event.position.column() < x
+            || m.event.position.line() < y as isize
+            || presentation.is_some_and(|p| {
+                point.column() >= p.content.cols || point.line() >= p.content.rows as isize
+            });
+        if !outside
+            && !hit.popup
+            && !self
+                .get_active_tab_mut(client)
+                .is_ok_and(|tab| tab.matches_grid_target(&point, hit.target))
+        {
+            return;
+        }
+        self.core
+            .bus
+            .senders
+            .send_to_plugin(PluginInstruction::UserInput {
+                client_id: client,
+                action: yinz_types::input::actions::Action::MouseEvent { event: m.event },
+                terminal_id: None,
+                cli_client_id: None,
+            })
+            .context("notify plugins of native mouse")
+            .non_fatal();
+        self.route_mouse(m.event, client, hit.target.zip(hit.local), hit.popup)
+    }
+    pub fn handle_mouse_event(&mut self, event: MouseEvent, client_id: ClientId) {
+        self.route_mouse(event, client_id, None, false)
+    }
+    fn route_mouse(
+        &mut self,
+        mut event: MouseEvent,
+        client_id: ClientId,
+        local: Option<(crate::panes::PaneId, (u16, u16))>,
+        popup: bool,
+    ) {
         let is_bare_motion = event.event_type == MouseEventType::Motion
             && !event.left
             && !event.right
@@ -69,6 +162,9 @@ impl Screen {
             }
             return;
         }
+        if popup {
+            return;
+        }
         if outside && event.event_type == MouseEventType::Press {
             return;
         }
@@ -88,9 +184,10 @@ impl Screen {
         // belongs to the guest too, rather than to the host's pane-grouping gestures.
         let passthrough_pane_id = active_pane_id_before
             .filter(|pane_id| self.should_route_keys_to_pane(client_id, *pane_id));
-        match self.get_active_tab_mut(client_id).and_then(|tab| {
-            tab.handle_mouse_event_with_passthrough(&event, client_id, passthrough_pane_id)
-        }) {
+        match self
+            .get_active_tab_mut(client_id)
+            .and_then(|tab| tab.handle_grid_mouse(&event, client_id, passthrough_pane_id, local))
+        {
             Ok(mouse_effect) => {
                 let mut should_render = false;
                 if let Some(context) = mouse_effect.open_context_menu.clone() {

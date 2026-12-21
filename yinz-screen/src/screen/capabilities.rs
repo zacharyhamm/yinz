@@ -401,6 +401,11 @@ impl Screen {
                 }
             },
             Request::Withdraw => {
+                if self.core.grid_surfaces.remove(&client).is_some()
+                    && let Ok(tab) = self.get_active_tab_mut(client)
+                {
+                    tab.interrupt_mouse_gesture(client);
+                }
                 if let Some(mut state) = self.core.native_render_clients.remove(&client) {
                     // Started transfers stay leased until ACK of the Withdrawn high mark or
                     // removal; unstarted ones are released now.
@@ -452,7 +457,15 @@ impl Screen {
             client,
             seq,
         );
-        if self.retry_deferred_panes(deferred) {
+        let retry = self
+            .core
+            .native_render_clients
+            .get_mut(&client)
+            .is_some_and(|s| s.retry_grid(seq));
+        if retry {
+            self.force_client_repaint(client)
+        }
+        if self.retry_deferred_panes(deferred) || retry {
             self.render().context("retry deferred native images")?;
         } else if was_full && !self.native_window_is_full(client) {
             self.resume_deferred_render();

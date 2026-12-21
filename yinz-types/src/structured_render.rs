@@ -24,6 +24,9 @@ const RECORD_KIND_SHIFT: u8 = 10;
 // Chunk and cancel records appear only on attachments that agreed chunked media.
 const GRAPHICS_KIND_TRANSFER_CHUNK: u8 = 11;
 const GRAPHICS_KIND_TRANSFER_CANCEL: u8 = 12;
+mod pane_grid;
+pub use pane_grid::*;
+const PANE_GRIDS: u8 = 14;
 const RECORD_KIND_PANE_ASSOCIATIONS: u8 = 13;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
@@ -1611,6 +1614,7 @@ pub struct FrameView<'a> {
     header: FrameHeader,
     buffer: &'a [u8],
     has_scroll_record: bool,
+    pub pane_grids: Option<PaneGrids>,
     associations: Vec<PaneAssociation>,
 }
 
@@ -1697,6 +1701,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
 
     let mut at = graphics_offset;
     let mut has_scroll_record = false;
+    let mut pane_grids = None;
     let mut associations = None;
     while at < graphics_end {
         let header_end = at
@@ -1718,7 +1723,12 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
             return Err(DecodeError::BadGraphicsRecord);
         }
         let payload = &buffer[header_end..payload_end];
-        if buffer[at] == RECORD_KIND_PANE_ASSOCIATIONS {
+        if buffer[at] == PANE_GRIDS {
+            if version != 4 || pane_grids.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
+                return Err(DecodeError::BadGraphicsRecord);
+            }
+            pane_grids = Some(PaneGrids::decode(payload).ok_or(DecodeError::BadGraphicsRecord)?);
+        } else if buffer[at] == RECORD_KIND_PANE_ASSOCIATIONS {
             if version < 4 || associations.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
                 return Err(DecodeError::BadGraphicsRecord);
             }
@@ -1757,6 +1767,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         header,
         buffer,
         has_scroll_record,
+        pane_grids,
         associations: associations.unwrap_or_default(),
     };
     let mut clusters: Option<ClusterRecord> = None;
@@ -1775,6 +1786,13 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         at += CELL_LEN;
     }
 
+    if let Some(grids) = &view.pane_grids
+        && !view
+            .geometry()
+            .is_some_and(|g| grids.fits(&g, view.header.cols, view.header.rows))
+    {
+        return Err(DecodeError::BadGraphicsRecord);
+    }
     Ok(view)
 }
 
@@ -2005,6 +2023,11 @@ impl<'a> FrameView<'a> {
     pub fn cell(&self, at: usize) -> WireCell {
         let mut chunk = [0u8; CELL_LEN];
         chunk.copy_from_slice(&self.buffer[at..at + CELL_LEN]);
+        WireCell::from_bytes(&chunk)
+    }
+}
+impl WireCell {
+    fn from_bytes(chunk: &[u8]) -> Self {
         WireCell {
             ch: u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
             fg: u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),

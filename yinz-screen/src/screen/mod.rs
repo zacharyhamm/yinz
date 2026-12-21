@@ -788,6 +788,7 @@ struct ScreenCore {
     paused_legacy_sequences: HashMap<ClientId, u64>,
     retired_native_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
     sixel_probe_answers: HashMap<ClientId, bool>,
+    grid_surfaces: HashMap<ClientId, mouse::GridSurfaces>,
     native_render_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
     client_presentations: HashMap<ClientId, (TabId, crate::output::Presentation)>,
     /// The last session minimum, used to create tabs when no client contributes a size at all:
@@ -1581,6 +1582,7 @@ impl Screen {
                 paused_legacy_sequences: HashMap::new(),
                 retired_native_clients: HashMap::new(),
                 sixel_probe_answers: HashMap::new(),
+                grid_surfaces: HashMap::new(),
                 native_render_clients: HashMap::new(),
                 client_presentations: HashMap::new(),
                 last_surface_size: client_attributes.size,

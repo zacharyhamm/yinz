@@ -1331,9 +1331,11 @@ fn attachment_generation_refusal_and_replacement_have_independent_frame_one() {
                 next_native(&mut reader),
                 Some(ServerToClientMsg::Connected { .. })
             ));
+            let mut offer = Offer::reader(None);
+            offer.features |= yinz_types::render_negotiation::PANE_GRIDS;
             sender
                 .send_client_msg(ClientToServerMsg::NativeRenderRequest(Request::Offer(
-                    Offer::reader(None),
+                    offer,
                 )))
                 .unwrap();
             let ServerInstruction::NativeRenderRequest(owner, Request::Offer(offer)) = next()
@@ -1421,6 +1423,20 @@ fn attachment_generation_refusal_and_replacement_have_independent_frame_one() {
         assert_eq!(usage(&retired, old), held);
         assert_eq!(old.get(), new.get());
         assert_ne!(old, new);
+        let m = yinz_types::structured_render::PaneMouse {
+            epoch: 1,
+            revision: 0,
+            token: 2,
+            dx: 1,
+            dy: 1,
+            event: yinz_types::mouse::MouseEvent::new(),
+        };
+        sender
+            .send_client_msg(ClientToServerMsg::PaneMouse(m))
+            .unwrap();
+        assert!(
+            matches!(threads.screen_receiver.recv_timeout(ROUTER_TEST_TIMEOUT).unwrap().0,ScreenInstruction::PaneMouse(id,event) if id==new&&event==m)
+        );
         let before = os.native_drain(old).unwrap();
         let ack = |expected, seq| {
             assert!(
@@ -1441,6 +1457,10 @@ fn attachment_generation_refusal_and_replacement_have_independent_frame_one() {
             .unwrap();
         ack(old, 2);
         assert!(threads.screen_receiver.try_recv().is_err());
+        assert!(!threads
+            .plugin_receiver
+            .try_iter()
+            .any(|(msg, _)| matches!(msg, PluginInstruction::UserInput { .. })));
         assert_eq!(os.native_drain(old), Some(before));
         assert!(old_path.exists() && new_path.exists());
         assert_eq!(usage(&active, new), held);

@@ -710,6 +710,27 @@ impl Screen {
                 if trace_attach {
                     log::info!("attach trace: render output serialization begin");
                 }
+                let grids: Vec<_> = self
+                    .core
+                    .native_render_clients
+                    .iter()
+                    .filter_map(|(&client, state)| {
+                        (state.agreement.features & yinz_types::render_negotiation::PANE_GRIDS != 0)
+                            .then_some(client)
+                    })
+                    .collect();
+                for &client in &grids {
+                    let surfaces = self.grid_surfaces(client, now);
+                    if self
+                        .core
+                        .grid_surfaces
+                        .insert(client, surfaces)
+                        .is_some_and(|old| old != self.core.grid_surfaces[&client])
+                        && let Some(state) = self.core.native_render_clients.get_mut(&client)
+                    {
+                        state.revoke_grid();
+                    }
+                }
                 for (client, render) in &self.core.native_render_clients {
                     if let Some(tab) = self
                         .core
@@ -737,6 +758,13 @@ impl Screen {
                     &self.core.client_sizes,
                     &presentations,
                 );
+                for client in grids {
+                    if !self.core.native_render_clients[&client].grid_bound()
+                        && let Ok(tab) = self.get_active_tab_mut(client)
+                    {
+                        tab.interrupt_mouse_gesture(client);
+                    }
+                }
                 if !native_frames.is_empty() {
                     self.core
                         .bus

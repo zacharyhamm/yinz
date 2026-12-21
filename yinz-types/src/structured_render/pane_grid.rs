@@ -1,0 +1,286 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+
+pub const MAX_GRID_CELLS: usize = 512 * 1024;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneMetrics {
+    pub epoch: u64,
+    pub revision: u64,
+    pub normal: (u16, u16),
+    pub compact: (u16, u16),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneMouse {
+    pub epoch: u64,
+    pub revision: u64,
+    pub token: u64,
+    pub dx: u16,
+    pub dy: u16,
+    pub event: crate::mouse::MouseEvent,
+}
+impl PaneMetrics {
+    pub fn valid(self) -> bool {
+        self.epoch != 0
+            && self.revision != 0
+            && [self.normal.0, self.normal.1, self.compact.0, self.compact.1]
+                .into_iter()
+                .all(|v| (1..=4096).contains(&v))
+    }
+    pub fn capacity(self, r: &PaneRect, compact: bool) -> Option<(u16, u16)> {
+        if !self.valid()
+            || compact
+                && (self.compact == self.normal
+                    || self.compact.0 > self.normal.0
+                    || self.compact.1 > self.normal.1)
+        {
+            return None;
+        }
+        let (w, h) = if compact { self.compact } else { self.normal };
+        let axis =
+            |n: u16, a: u16, b: u16| (u32::from(n) * u32::from(a) / u32::from(b)).min(4096) as u16;
+        let size = (
+            axis(r.content_cols(), self.normal.0, w),
+            axis(r.content_rows(), self.normal.1, h),
+        );
+        (size.0 > 0 && size.1 > 0).then_some(size)
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaneGrid {
+    pub token: u64,
+    pub compact: bool,
+    /// Zero dimensions mean outer routing. Empty cells with dimensions reuse a complete base.
+    pub size: (u16, u16),
+    pub cursor: Option<CursorState>,
+    pub cells: Vec<WireCell>,
+    pub clusters: ClusterRecord,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaneGrids {
+    pub metrics: PaneMetrics,
+    /// Indexed exactly like GeometryRecord, with token zero reserved for popups.
+    pub panes: Vec<PaneGrid>,
+}
+impl PaneGrids {
+    pub fn discard_cells(&mut self) {
+        for p in &mut self.panes {
+            *p = PaneGrid {
+                token: p.token,
+                ..Default::default()
+            };
+        }
+    }
+
+    pub fn target(&self, g: &GeometryRecord, x: u16, y: u16) -> u64 {
+        g.panes
+            .iter()
+            .rposition(|p| p.contains(x, y))
+            .and_then(|i| self.panes.get(i))
+            .map_or(0, |p| p.token)
+    }
+    pub fn local(&self, g: &GeometryRecord, m: PaneMouse) -> Option<Option<(u16, u16)>> {
+        let x = u16::try_from(m.event.position.column()).ok()?;
+        let y = u16::try_from(m.event.position.line()).ok()?;
+        let a = self.metrics;
+        if m.epoch != a.epoch
+            || m.revision != a.revision
+            || m.token != self.target(g, x, y)
+            || (a.revision != 0 && (m.dx >= a.normal.0 || m.dy >= a.normal.1))
+        {
+            return None;
+        }
+        if m.token == 0 {
+            return Some(None);
+        }
+        let i = self.panes.iter().position(|p| p.token == m.token)?;
+        let r = g.panes.get(i)?;
+        let p = &self.panes[i];
+        if p.size == (0, 0) || !r.content_contains(x, y) {
+            return Some(None);
+        }
+        if !a.valid() {
+            return None;
+        }
+        let cell = if p.compact { a.compact } else { a.normal };
+        let axis = |n: u16, d: u16, w: u16, b: u16| {
+            (u32::from(n) * u32::from(w) + u32::from(d)) / u32::from(b)
+        };
+        let col = axis(x - r.content_x(), m.dx, a.normal.0, cell.0);
+        let row = axis(y - r.content_y(), m.dy, a.normal.1, cell.1);
+        (col < u32::from(p.size.0) && row < u32::from(p.size.1))
+            .then_some(Some((col as u16, row as u16)))
+    }
+    pub(super) fn fits(&self, g: &GeometryRecord, cols: u16, rows: u16) -> bool {
+        self.panes.len() == g.panes.len()
+            && self.panes.iter().zip(&g.panes).all(|(p, r)| {
+                r.cols > 0
+                    && r.rows > 0
+                    && r.x.checked_add(r.cols).is_some_and(|v| v <= cols)
+                    && r.y.checked_add(r.rows).is_some_and(|v| v <= rows)
+                    && (p.token == 0) == r.popup()
+                    && (p.size == (0, 0)
+                        || p.token != 0 && self.metrics.capacity(r, p.compact) == Some(p.size))
+            })
+    }
+    fn encode(&self, out: &mut Vec<u8>) {
+        let a = self.metrics;
+        put_u64(out, a.epoch);
+        put_u64(out, a.revision);
+        for n in [a.normal.0, a.normal.1, a.compact.0, a.compact.1] {
+            out.extend(n.to_le_bytes())
+        }
+        put_u32(out, self.panes.len() as u32);
+        for p in &self.panes {
+            put_u64(out, p.token);
+            let c = p.cursor.unwrap_or_default();
+            for n in [p.size.0, p.size.1, c.x, c.y] {
+                out.extend(n.to_le_bytes())
+            }
+            out.extend([
+                p.compact as u8,
+                p.cursor.is_some() as u8,
+                c.shape,
+                (!p.cells.is_empty()) as u8,
+            ]);
+            if !p.cells.is_empty() {
+                let at = out.len();
+                put_u32(out, 0);
+                p.clusters.encode_payload(out);
+                let len = (out.len() - at - 4) as u32;
+                out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+                for c in &p.cells {
+                    out.extend(c.to_bytes())
+                }
+            }
+        }
+    }
+    pub(super) fn decode(mut data: &[u8]) -> Option<Self> {
+        if data.len() > MAX_BYTES {
+            return None;
+        }
+        let word = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+        let (h, rest) = data.split_at_checked(28)?;
+        data = rest;
+        let metrics = PaneMetrics {
+            epoch: take_u64(h, 0)?,
+            revision: take_u64(h, 8)?,
+            normal: (word(h, 16), word(h, 18)),
+            compact: (word(h, 20), word(h, 22)),
+        };
+        if !metrics.valid()
+            && (metrics.epoch == 0
+                || metrics
+                    != (PaneMetrics {
+                        epoch: metrics.epoch,
+                        ..Default::default()
+                    }))
+        {
+            return None;
+        }
+        let count = take_u32(h, 24)? as usize;
+        if count > 4096 || count * 20 > data.len() {
+            return None;
+        }
+        let mut panes = Vec::with_capacity(count);
+        let mut tokens = std::collections::HashSet::new();
+        let mut left = MAX_GRID_CELLS;
+        let mut cluster_budget = MAX_CLUSTER_RECORD_LEN;
+        for _ in 0..count {
+            let (h, rest) = data.split_at_checked(20)?;
+            data = rest;
+            let token = take_u64(h, 0)?;
+            if token != 0 && !tokens.insert(token) || h[16] > 1 || h[17] > 1 || h[19] > 1 {
+                return None;
+            }
+            let mut p = PaneGrid {
+                token,
+                size: (word(h, 8), word(h, 10)),
+                compact: h[16] != 0,
+                ..Default::default()
+            };
+            let (w, r) = p.size;
+            if w > 4096
+                || r > 4096
+                || (w == 0) != (r == 0)
+                || w == 0 && (p.compact || h[19] != 0)
+                || h[17] > h[19]
+            {
+                return None;
+            }
+            let n = usize::from(w) * usize::from(r);
+            left = left.checked_sub(n)?;
+            if h[17] != 0 {
+                let c = CursorState {
+                    x: word(h, 12),
+                    y: word(h, 14),
+                    visible: true,
+                    shape: h[18],
+                };
+                if c.x >= w || c.y >= r || c.shape_kind() > CURSOR_SHAPE_DEFAULT {
+                    return None;
+                }
+                p.cursor = Some(c);
+            }
+            if h[19] != 0 {
+                let len = take_u32(data, 0)? as usize;
+                let (table, rest) = data[4..].split_at_checked(len)?;
+                cluster_budget =
+                    cluster_budget.checked_sub(len.checked_sub(CLUSTERS_HEADER_LEN)?)?;
+                p.clusters = ClusterRecord::decode(table)?;
+                if len
+                    != CLUSTERS_HEADER_LEN
+                        + p.clusters
+                            .entries
+                            .iter()
+                            .map(|e| CLUSTER_ENTRY_HEADER_LEN + e.text.len())
+                            .sum::<usize>()
+                {
+                    return None;
+                }
+                let (raw, rest) = rest.split_at_checked(n * CELL_LEN)?;
+                data = rest;
+                for b in raw.as_chunks::<CELL_LEN>().0 {
+                    let c = WireCell::from_bytes(b);
+                    if c.ch >= CLUSTER_CH_BASE {
+                        p.clusters
+                            .entries
+                            .binary_search_by_key(&c.cluster_id()?, |e| e.id)
+                            .ok()?;
+                    } else {
+                        char::from_u32(c.ch)?;
+                    }
+                    p.cells.push(c)
+                }
+            }
+            panes.push(p)
+        }
+        data.is_empty().then_some(Self { metrics, panes })
+    }
+}
+impl FrameBuilder {
+    pub fn push_pane_grids(&mut self, grids: &PaneGrids) {
+        self.push_record(PANE_GRIDS, GRAPHICS_MEDIUM_INLINE, |out| grids.encode(out))
+    }
+}
+
+impl PaneGrids {
+    /// Add after finalizing all mandatory records. Reserve space for the tagged IPC envelope.
+    pub fn append(&self, frame: &mut Vec<u8>) -> bool {
+        let mut b = FrameBuilder::new(0, 0, 0);
+        b.push_pane_grids(self);
+        let len = b.graphics.len();
+        if len > MAX_BYTES || frame.len() + len > 64 * 1024 * 1024 - 1024 {
+            return false;
+        }
+        let graphics = take_u32(frame, 36).unwrap_or_default() as usize;
+        let sideband = take_u32(frame, 40).unwrap_or_default() as usize;
+        if sideband < HEADER_LEN || sideband > frame.len() || graphics > sideband {
+            return false;
+        }
+        frame.splice(sideband..sideband, b.graphics);
+        frame[36..40].copy_from_slice(&((graphics + len) as u32).to_le_bytes());
+        frame[40..44].copy_from_slice(&((sideband + len) as u32).to_le_bytes());
+        true
+    }
+}

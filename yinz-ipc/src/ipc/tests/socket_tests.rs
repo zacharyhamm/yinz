@@ -1680,8 +1680,11 @@ fn attachment_generation_admits_the_envelope_before_decoding_the_client_payload(
     let mut tx = rx.get_sender::<ServerToClientMsg>().unwrap();
     let connected = ProtoServerToClientMsg::decode(&[0x22, 2, 0x48, 1][..]).unwrap();
     tx.send_server_msg(connected.try_into().unwrap()).unwrap();
+    let mut request = Offer::reader(None);
+    request.features |= yinz_types::render_negotiation::PANE_GRIDS;
+    let agreement = request.select(None).unwrap();
     let mut offer = ProtoClientToServerMsg::try_from(ClientToServerMsg::NativeRenderRequest(
-        Request::Offer(Offer::reader(None)),
+        Request::Offer(request),
     ))
     .unwrap();
     offer.attachment_generation = Some(owner.0.to_vec());
@@ -1691,6 +1694,40 @@ fn attachment_generation_admits_the_envelope_before_decoding_the_client_payload(
         IpcRecv::Msg(ClientToServerMsg::NativeRenderRequest(Request::Offer(_)), _)
     ));
 
+    tx.send_server_msg(ServerToClientMsg::NativeRenderResult(
+        yinz_types::render_negotiation::Decision::Selected(agreement),
+    ))
+    .unwrap();
+    let report = yinz_types::structured_render::PaneMetrics {
+        epoch: 1,
+        revision: 1,
+        normal: (8, 20),
+        compact: (6, 16),
+    };
+    let mut metrics =
+        ProtoClientToServerMsg::try_from(ClientToServerMsg::PaneMetrics(report)).unwrap();
+    for tag in [None, Some(vec![2; 16]), Some(owner.0.to_vec())] {
+        metrics.attachment_generation = tag;
+        write_raw_client_frame(&mut peer, &metrics.encode_to_vec());
+    }
+    assert!(
+        matches!(rx.recv_attachment_request(None).unwrap(),IpcRecv::Msg(ClientToServerMsg::PaneMetrics(m),_) if m==report)
+    );
+    let invalid = ProtoClientToServerMsg::try_from(ClientToServerMsg::PaneMetrics(
+        yinz_types::structured_render::PaneMetrics {
+            compact: (0, 16),
+            ..report
+        },
+    ))
+    .unwrap();
+    for other in [invalid.encode_to_vec(), vec![0xaa, 3, 0]] {
+        write_raw_client_frame(&mut peer, &[metrics.encode_to_vec(), other].concat());
+        assert!(matches!(
+            rx.recv_attachment_request(None).unwrap(),
+            IpcRecv::Malformed
+        ));
+    }
+    assert!(ClientToServerMsg::try_from(invalid).is_err());
     // A valid extent containing an incomplete nested varint. Inspect both field orders.
     let invalid_ack = [0xda, 2, 1, 0x80];
     let foreign = [&[0xf2, 2, 16][..], &[2; 16]].concat();

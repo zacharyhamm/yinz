@@ -2366,3 +2366,64 @@ mod frame_window {
         assert!(resumed.is_full());
     }
 }
+
+#[test]
+fn pane_grid_roster_tracks_replacement_partial_writes_and_reuse() {
+    use yinz_types::{render_negotiation as caps, structured_render::*};
+    let client = ClientId::new(1);
+    let mut state = NativeRenderState::default();
+    state.agreement.features |= caps::PANE_GRIDS;
+    let mut states = HashMap::from([(client, state)]);
+    let render = |states: &mut HashMap<ClientId, NativeRenderState>, id, x, ch: Option<char>| {
+        let mut output = Output::default();
+        set_image_pane(
+            &mut output,
+            client,
+            PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(id)),
+            4,
+            1,
+        );
+        output.client_character_chunks.insert(
+            client,
+            ch.map(|c| CharacterChunk::new(vec![TerminalCharacter::new(c)], x, 0))
+                .into_iter()
+                .collect(),
+        );
+        let frames = output.serialize_native(states, &HashMap::new(), &HashMap::new());
+        decode(&frames[&client]).unwrap().pane_grids.unwrap()
+    };
+    let a = render(&mut states, 1, 0, None);
+    assert!(a.panes[0].cells.is_empty());
+    let b = render(&mut states, 2, 0, None);
+    assert_ne!(a.panes[0].token, b.panes[0].token);
+    let mut report = PaneMetrics {
+        epoch: a.metrics.epoch,
+        revision: 1,
+        normal: (8, 20),
+        compact: (6, 16),
+    };
+    let cell = Some(SizeInPixels {
+        width: 8,
+        height: 20,
+    });
+    let state = states.get_mut(&client).unwrap();
+    assert!(!state.accept_metrics(report, cell));
+    report.epoch = b.metrics.epoch;
+    assert!(state.accept_metrics(report, cell));
+    assert!(!state.accept_metrics(report, cell));
+    let first = render(&mut states, 2, 0, Some('A'));
+    assert_eq!(first.panes[0].cells.len(), 4);
+    let second = render(&mut states, 2, 1, Some('B'));
+    assert_eq!(second.metrics, first.metrics);
+    assert_eq!(
+        second.panes[0]
+            .cells
+            .iter()
+            .map(WireCell::character)
+            .collect::<String>(),
+        "AB  "
+    );
+    let unchanged = render(&mut states, 2, 1, None);
+    assert_eq!(unchanged.panes[0].size, (4, 1));
+    assert!(unchanged.panes[0].cells.is_empty());
+}

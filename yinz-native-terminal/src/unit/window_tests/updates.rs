@@ -2514,3 +2514,114 @@ fn reloading_copy_clipboard_changes_the_middle_click_target() {
         assert_eq!(app.middle_click_target, expected, "{text:?}");
     }
 }
+
+#[test]
+fn pane_grid_motion_distinguishes_compact_hits_and_revokes_fallback() {
+    use yinz_types::{render_negotiation as caps, structured_render::*};
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    let mut offer = caps::Offer::reader(None);
+    offer.features |= caps::PANE_GRIDS;
+    app.state.negotiate(offer.select(None).unwrap(), None);
+    let geometry = GeometryRecord {
+        panes: vec![PaneRect {
+            cols: 3,
+            rows: 1,
+            ..Default::default()
+        }],
+    };
+    let mut grids = PaneGrids {
+        metrics: PaneMetrics {
+            epoch: 1,
+            revision: 1,
+            normal: (8, 20),
+            compact: (6, 16),
+        },
+        panes: vec![PaneGrid {
+            token: 7,
+            size: (4, 1),
+            compact: true,
+            cells: vec![WireCell::BLANK; 4],
+            ..Default::default()
+        }],
+    };
+    let frame = |seq, g: Option<&PaneGrids>| {
+        let mut b = FrameBuilder::new(3, 1, seq);
+        b.set_full_repaint(seq == 1);
+        b.push_geometry(&geometry);
+        if let Some(g) = g {
+            b.push_pane_grids(g)
+        }
+        b.finish()
+    };
+    app.state.apply_frame(&frame(1, Some(&grids))).unwrap();
+    for x in [4., 5., 6.] {
+        point_at_pixel(&mut app, x, 0.);
+    }
+    for dx in [4, 6] {
+        let ClientToServerMsg::PaneMouse(m) = peer.receive() else {
+            panic!("expected precise motion")
+        };
+        assert_eq!((m.dx, m.token, m.event.position), (dx, 7, at(0, 0)));
+    }
+    grids.metrics.epoch = 2;
+    grids.panes[0] = PaneGrid {
+        token: 8,
+        ..Default::default()
+    };
+    app.state.apply_frame(&frame(2, Some(&grids))).unwrap();
+    point_at_pixel(&mut app, 7., 0.);
+    assert!(matches!(
+        peer.receive(),
+        ClientToServerMsg::PaneMouse(PaneMouse {
+            epoch: 2,
+            token: 8,
+            ..
+        })
+    ));
+    grids.panes[0].size = (4, 1);
+    grids.panes[0].compact = true;
+    assert!(app.state.apply_frame(&frame(3, Some(&grids))).is_err());
+    app.state.apply_frame(&frame(3, None)).unwrap();
+    point_at_pixel(&mut app, 0., 0.);
+    assert!(sent_mouse(&mut app, &mut peer).is_empty());
+}
+
+#[test]
+fn pane_grid_metrics_resend_on_stale_epoch_and_stop_on_echo() {
+    use yinz_types::{render_negotiation as caps, structured_render::*};
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    let mut offer = caps::Offer::reader(None);
+    offer.features |= caps::PANE_GRIDS;
+    app.state.negotiate(offer.select(None).unwrap(), None);
+    let apply = |app: &mut App, seq, metrics| {
+        let mut b = FrameBuilder::new(3, 1, seq);
+        b.set_full_repaint(seq == 1);
+        b.push_geometry(&GeometryRecord::default());
+        b.push_pane_grids(&PaneGrids {
+            metrics,
+            panes: vec![],
+        });
+        app.state.apply_frame(&b.finish()).unwrap();
+        app.sync_pane_metrics().unwrap();
+    };
+    for epoch in 1..=2 {
+        apply(
+            &mut app,
+            epoch,
+            PaneMetrics {
+                epoch,
+                ..Default::default()
+            },
+        );
+        let ClientToServerMsg::PaneMetrics(m) = peer.receive() else {
+            panic!("missing metrics")
+        };
+        assert_eq!((m.epoch, m.revision), (epoch, epoch));
+        assert!(m.valid());
+        app.sync_pane_metrics().unwrap();
+        if epoch == 2 {
+            apply(&mut app, 3, PaneMetrics { epoch: 3, ..m });
+        }
+    }
+    assert!(sent_mouse(&mut app, &mut peer).is_empty());
+}

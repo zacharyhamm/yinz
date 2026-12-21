@@ -1135,6 +1135,24 @@ pub(crate) fn route_thread_main(
                             )
                             .with_context(err_context)?;
                         },
+                        ClientToServerMsg::PaneMetrics(value) => {
+                            send_to_screen_or_retry_queue!(
+                                senders,
+                                ScreenInstruction::PaneMetrics(client_id, value),
+                                instruction,
+                                retry_queue
+                            )
+                            .with_context(err_context)?;
+                        },
+                        ClientToServerMsg::PaneMouse(value) => {
+                            send_to_screen_or_retry_queue!(
+                                senders,
+                                ScreenInstruction::PaneMouse(client_id, value),
+                                instruction,
+                                retry_queue
+                            )
+                            .with_context(err_context)?;
+                        },
                         ClientToServerMsg::TopRowCutout { columns } => {
                             send_to_screen_or_retry_queue!(
                                 senders,

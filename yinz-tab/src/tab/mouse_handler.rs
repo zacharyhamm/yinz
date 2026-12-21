@@ -597,11 +597,18 @@ impl Tab {
 
 pub struct MouseHandler;
 
+fn content_position(local: Option<(PaneId, (u16, u16))>, id: PaneId, outer: Position) -> Position {
+    match local {
+        Some((target, (x, y))) if target == id => Position::new(y.into(), x),
+        _ => outer,
+    }
+}
 impl MouseHandler {
     pub fn handle_mouse_event(
         tab: &mut Tab,
         event: &MouseEvent,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
         passthrough_pane_id: Option<PaneId>,
     ) -> Result<MouseEffect> {
         if let Some(effect) = Self::intercept_guest_modal_mouse_event(tab, event, client_id)? {
@@ -609,7 +616,7 @@ impl MouseHandler {
         }
         let context = Self::gather_mouse_event_context(tab, event, client_id, passthrough_pane_id)?;
         let action = Self::determine_mouse_action(event, &context)?;
-        Self::execute_mouse_action(tab, action, event, client_id)
+        Self::execute_mouse_action(tab, action, event, client_id, local)
     }
 
     fn intercept_guest_modal_mouse_event(
@@ -1051,6 +1058,7 @@ impl MouseHandler {
         action: MouseAction,
         event: &MouseEvent,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         let err_context =
             || format!("failed to execute mouse action {action:?} for client {client_id}");
@@ -1121,12 +1129,18 @@ impl MouseHandler {
             MouseAction::FocusPane {
                 pane_id: _,
                 position,
-            } => Self::execute_focus_pane(tab, position, client_id),
+            } => Self::execute_focus_pane(tab, position, client_id, local),
             MouseAction::FocusPaneAndClickThrough {
                 pane_id: _,
                 position,
                 event: click_event,
-            } => Self::execute_focus_pane_and_click_through(tab, position, click_event, client_id),
+            } => Self::execute_focus_pane_and_click_through(
+                tab,
+                position,
+                click_event,
+                client_id,
+                local,
+            ),
             MouseAction::ShowFloatingPanesAndFocus { pane_id: _ } => {
                 Self::focus_pane_at(tab, &event.position, client_id).with_context(err_context)?;
                 Ok(MouseEffect::state_changed())
@@ -1137,7 +1151,8 @@ impl MouseHandler {
                 let pane = tab
                     .get_pane_with_id_mut(pane_id)
                     .ok_or_else(|| anyhow!("Failed to find pane {pane_id:?}"))?;
-                let relative_position = pane.relative_position(&position);
+                let relative_position =
+                    content_position(local, pane_id, pane.relative_position(&position));
 
                 let mut leave_clipboard_message = false;
                 pane.set_selection_options(osc133_command_selection, &word_separators);
@@ -1165,7 +1180,11 @@ impl MouseHandler {
                     && let Some(pane_with_selection) =
                         tab.get_pane_with_id_mut(pane_id_with_selection)
                 {
-                    let relative_position = pane_with_selection.relative_position(&position);
+                    let relative_position = content_position(
+                        local,
+                        pane_id_with_selection,
+                        pane_with_selection.relative_position(&position),
+                    );
                     pane_with_selection.update_selection(&relative_position, client_id);
                     send_plugin_mouse(
                         &**pane_with_selection,
@@ -1176,7 +1195,7 @@ impl MouseHandler {
                 Ok(MouseEffect::default())
             },
             MouseAction::EndSelection { position } => {
-                Self::execute_end_selection(tab, position, client_id)
+                Self::execute_end_selection(tab, position, client_id, local)
             },
             MouseAction::StartMovingFloatingPane { position } => {
                 Self::execute_move_floating_pane(tab, position)
@@ -1213,11 +1232,11 @@ impl MouseHandler {
                 Ok(MouseEffect::state_changed())
             },
             MouseAction::ScrollUp { pane_id: _, lines } => {
-                Self::handle_scrollwheel_up(tab, &event.position, lines, client_id)
+                Self::handle_scrollwheel_up(tab, &event.position, lines, client_id, local)
                     .with_context(err_context)
             },
             MouseAction::ScrollDown { pane_id: _, lines } => {
-                Self::handle_scrollwheel_down(tab, &event.position, lines, client_id)
+                Self::handle_scrollwheel_down(tab, &event.position, lines, client_id, local)
                     .with_context(err_context)
             },
             MouseAction::ScrollLeft { pane_id, cols } => {
@@ -1253,21 +1272,21 @@ impl MouseHandler {
                     .with_context(err_context)
             },
             MouseAction::ScrollToPreviousPrompt { pane_id } => {
-                Self::handle_prompt_jump(tab, pane_id, true, event, client_id)
+                Self::handle_prompt_jump(tab, pane_id, true, event, client_id, local)
                     .with_context(err_context)
             },
             MouseAction::ScrollToNextPrompt { pane_id } => {
-                Self::handle_prompt_jump(tab, pane_id, false, event, client_id)
+                Self::handle_prompt_jump(tab, pane_id, false, event, client_id, local)
                     .with_context(err_context)
             },
             MouseAction::UpdateHover { pane_id, position } => {
-                Self::execute_update_hover(tab, pane_id, position, client_id)
+                Self::execute_update_hover(tab, pane_id, position, client_id, local)
             },
             MouseAction::FocusOnHover { pane_id, position } => {
-                Self::execute_focus_on_hover(tab, pane_id, position, client_id)
+                Self::execute_focus_on_hover(tab, pane_id, position, client_id, local)
             },
             MouseAction::SendToTerminal { pane_id, event } => {
-                Self::execute_send_to_terminal(tab, pane_id, event, client_id)
+                Self::execute_send_to_terminal(tab, pane_id, event, client_id, local)
             },
             MouseAction::FrameIntercepted { pane_id: _ } => {
                 tab.set_force_render();
@@ -1394,6 +1413,7 @@ impl MouseHandler {
         tab: &mut Tab,
         position: Position,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         let err_context = || "failed to focus pane";
         let clicked_unselectable_pane_id =
@@ -1408,7 +1428,11 @@ impl MouseHandler {
         let osc133_command_selection = tab.osc133_command_selection;
         let word_separators = tab.word_separators.clone();
         if let Some(pane_at_position) = Self::unselectable_pane_at_position(tab, &position) {
-            let relative_position = pane_at_position.relative_position(&position);
+            let relative_position = content_position(
+                local,
+                pane_at_position.pid(),
+                pane_at_position.relative_position(&position),
+            );
             pane_at_position.set_selection_options(osc133_command_selection, &word_separators);
             pane_at_position.start_selection(&relative_position, client_id);
             send_plugin_mouse(
@@ -1452,6 +1476,7 @@ impl MouseHandler {
         position: Position,
         click_event: MouseEvent,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         let err_context = || "failed to focus pane and click through";
 
@@ -1465,7 +1490,11 @@ impl MouseHandler {
         let osc133_command_selection = tab.osc133_command_selection;
         let word_separators = tab.word_separators.clone();
         if let Some(pane_at_position) = Self::unselectable_pane_at_position(tab, &position) {
-            let relative_position = pane_at_position.relative_position(&position);
+            let relative_position = content_position(
+                local,
+                pane_at_position.pid(),
+                pane_at_position.relative_position(&position),
+            );
             pane_at_position.set_selection_options(osc133_command_selection, &word_separators);
             pane_at_position.start_selection(&relative_position, client_id);
             send_plugin_mouse(
@@ -1491,7 +1520,11 @@ impl MouseHandler {
             .is_some_and(|term| term.terminal_emulator_wants_mouse());
 
         if terminal_wants_mouse {
-            let relative_position = pane.relative_position(&click_event.position);
+            let relative_position = content_position(
+                local,
+                pane.pid(),
+                pane.relative_position(&click_event.position),
+            );
             let mut event_for_pane = click_event;
             event_for_pane.position = relative_position;
             if let Some(mouse_event) = pane
@@ -1506,7 +1539,8 @@ impl MouseHandler {
             }
         } else {
             if let Some(pane) = tab.get_pane_with_id_mut(active_pane_id) {
-                let relative_position = pane.relative_position(&position);
+                let relative_position =
+                    content_position(local, pane.pid(), pane.relative_position(&position));
                 pane.set_selection_options(osc133_command_selection, &word_separators);
                 pane.start_selection(&relative_position, client_id);
                 send_plugin_mouse(
@@ -1528,6 +1562,7 @@ impl MouseHandler {
         tab: &mut Tab,
         position: Position,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         let err_context = || "failed to end selection";
         let mut leave_clipboard_message = false;
@@ -1540,7 +1575,11 @@ impl MouseHandler {
             .remove(&client_id)
             .and_then(|p_id| tab.get_pane_with_id_mut(p_id))
         {
-            let mut relative_position = pane_with_selection.relative_position(&position);
+            let mut relative_position = content_position(
+                local,
+                pane_with_selection.pid(),
+                pane_with_selection.relative_position(&position),
+            );
 
             relative_position.change_column(
                 (relative_position.column()).min(pane_with_selection.get_content_columns()),
@@ -1562,7 +1601,11 @@ impl MouseHandler {
                 Self::write_to_pane(tab, mouse_event.into_bytes(), pane_id, client_id)
                     .with_context(err_context)?;
             } else {
-                let relative_position = pane_with_selection.relative_position(&position);
+                let relative_position = content_position(
+                    local,
+                    pane_with_selection.pid(),
+                    pane_with_selection.relative_position(&position),
+                );
                 pane_with_selection.end_selection(&relative_position, client_id);
                 send_plugin_mouse(
                     &**pane_with_selection,
@@ -1668,6 +1711,7 @@ impl MouseHandler {
         pane_id: PaneId,
         position: Position,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         let err_context = || format!("failed to focus pane on hover for client {client_id}");
 
@@ -1676,7 +1720,13 @@ impl MouseHandler {
             .map(|p| p.selectable())
             .unwrap_or(false);
         if !is_selectable {
-            return Self::execute_update_hover(tab, Some(pane_id), Some(position), client_id);
+            return Self::execute_update_hover(
+                tab,
+                Some(pane_id),
+                Some(position),
+                client_id,
+                local,
+            );
         }
 
         let floating_visible = tab.floating_panes.panes_are_visible();
@@ -1687,7 +1737,13 @@ impl MouseHandler {
         let is_on_top =
             tab.floating_panes.get_pane(pane_id).is_some() || tab.pane_is_overlay(pane_id);
         if floating_visible && !is_on_top {
-            return Self::execute_update_hover(tab, Some(pane_id), Some(position), client_id);
+            return Self::execute_update_hover(
+                tab,
+                Some(pane_id),
+                Some(position),
+                client_id,
+                local,
+            );
         }
 
         let is_stacked_one_liner = tab
@@ -1695,16 +1751,34 @@ impl MouseHandler {
             .map(|p| p.current_geom().is_collapsed_in_stack())
             .unwrap_or(false);
         if is_stacked_one_liner {
-            return Self::execute_update_hover(tab, Some(pane_id), Some(position), client_id);
+            return Self::execute_update_hover(
+                tab,
+                Some(pane_id),
+                Some(position),
+                client_id,
+                local,
+            );
         }
 
         if tab.pane_is_hidden_stack_list_member(&pane_id) {
-            return Self::execute_update_hover(tab, Some(pane_id), Some(position), client_id);
+            return Self::execute_update_hover(
+                tab,
+                Some(pane_id),
+                Some(position),
+                client_id,
+                local,
+            );
         }
 
         let active_pane_id = tab.get_active_pane_id(client_id);
         if active_pane_id == Some(pane_id) {
-            return Self::execute_update_hover(tab, Some(pane_id), Some(position), client_id);
+            return Self::execute_update_hover(
+                tab,
+                Some(pane_id),
+                Some(position),
+                client_id,
+                local,
+            );
         }
 
         Self::focus_pane_at(tab, &position, client_id).with_context(err_context)?;
@@ -1719,6 +1793,7 @@ impl MouseHandler {
         pane_id: Option<PaneId>,
         position: Option<Position>,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         let previous_hover_pane_id = tab.mouse_hover_pane_id.get(&client_id).copied();
 
@@ -1729,7 +1804,7 @@ impl MouseHandler {
         });
         let plugin_id = plugin.map(|pane| pane.pid());
         if let (Some(pane), Some(position)) = (plugin, position) {
-            let relative = pane.relative_position(&position);
+            let relative = content_position(local, pane.pid(), pane.relative_position(&position));
             send_plugin_mouse(
                 pane,
                 Mouse::Hover(relative.line(), relative.column()),
@@ -1782,6 +1857,7 @@ impl MouseHandler {
         pane_id: PaneId,
         event: MouseEvent,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         let err_context = || format!("failed to send to terminal for pane {pane_id:?}");
         let mut should_render = false;
@@ -1792,7 +1868,8 @@ impl MouseHandler {
             let pane = tab
                 .get_pane_with_id(pane_id)
                 .ok_or_else(|| anyhow!("Failed to find pane {pane_id:?}"))?;
-            let relative_position = pane.relative_position(&event.position);
+            let relative_position =
+                content_position(local, pane_id, pane.relative_position(&event.position));
             let mut event_for_pane = event;
             event_for_pane.position = relative_position;
             // Off its content a plugin hears only motion, so its hover can follow the pointer
@@ -1843,7 +1920,8 @@ impl MouseHandler {
                     .terminal()
                     .is_some_and(|term| term.terminal_emulator_wants_mouse())
             {
-                let relative = pane.relative_position(&event.position);
+                let relative =
+                    content_position(local, pane_id, pane.relative_position(&event.position));
                 if pane
                     .terminal_mut()
                     .is_some_and(|term| term.set_hover_position(Some(relative)))
@@ -2422,6 +2500,7 @@ impl MouseHandler {
         point: &Position,
         lines: usize,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         let err_context = || {
             format!("failed to handle scrollwheel up at position {point:?} for client {client_id}")
@@ -2431,7 +2510,8 @@ impl MouseHandler {
             // the pane under the cursor has already been resolved, overlays and all - write to it
             // by id rather than resolving the position a second time
             let pane_id = pane.pid();
-            let relative_position = pane.relative_position(point);
+            let relative_position =
+                content_position(local, pane.pid(), pane.relative_position(point));
             if pane.plugin_control().is_some() {
                 return tab.send_plugin_scroll(
                     pane_id,
@@ -2471,6 +2551,7 @@ impl MouseHandler {
         point: &Position,
         lines: usize,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         let err_context = || {
             format!(
@@ -2480,7 +2561,8 @@ impl MouseHandler {
 
         if let Some(pane) = Self::get_pane_at(tab, point, false).with_context(err_context)? {
             let pane_id = pane.pid();
-            let relative_position = pane.relative_position(point);
+            let relative_position =
+                content_position(local, pane.pid(), pane.relative_position(point));
             if pane.plugin_control().is_some() {
                 return tab.send_plugin_scroll(
                     pane_id,
@@ -2529,13 +2611,15 @@ impl MouseHandler {
         to_previous_prompt: bool,
         event: &MouseEvent,
         client_id: ClientId,
+        local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
         let err_context =
             || format!("failed to jump to prompt in pane {pane_id:?} for client {client_id}");
 
         let report_for_pane = tab.get_pane_with_id(pane_id).and_then(|pane| {
             let mut event_for_pane = *event;
-            event_for_pane.position = pane.relative_position(&event.position);
+            event_for_pane.position =
+                content_position(local, pane.pid(), pane.relative_position(&event.position));
             pane.terminal()
                 .and_then(|term| term.mouse_event(&event_for_pane, client_id))
         });

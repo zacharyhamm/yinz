@@ -1587,3 +1587,106 @@ fn oversized_link_uris_are_omitted_without_corrupting_the_record() {
     let frame = builder.finish();
     assert_eq!(decode(&frame).unwrap().links().entries, record.entries[2..]);
 }
+
+#[test]
+fn pane_grid_compact_capacity_cluster_and_precise_hits() {
+    let metrics = PaneMetrics {
+        epoch: 2,
+        revision: 1,
+        normal: (8, 20),
+        compact: (6, 16),
+    };
+    let mut rect = PaneRect {
+        cols: 82,
+        rows: 26,
+        top: 1,
+        bottom: 1,
+        left: 1,
+        right: 1,
+        ..Default::default()
+    };
+    assert_eq!(metrics.capacity(&rect, false), Some((80, 24)));
+    assert_eq!(metrics.capacity(&rect, true), Some((106, 30)));
+    rect.cols = 2;
+    assert_eq!(metrics.capacity(&rect, true), None);
+    let geometry = GeometryRecord {
+        panes: vec![PaneRect {
+            cols: 2,
+            rows: 1,
+            ..Default::default()
+        }],
+    };
+    let mut table = ClusterInterner::default();
+    let c = WireCell {
+        ch: table.intern("界\u{301}").unwrap(),
+        width: 2,
+        link: 1,
+        attrs: ATTR_BOLD,
+        ..Default::default()
+    };
+    let mut grids = PaneGrids {
+        metrics,
+        panes: vec![PaneGrid {
+            token: 7,
+            size: (2, 1),
+            compact: true,
+            cells: vec![
+                c,
+                WireCell {
+                    width: 0,
+                    ..Default::default()
+                },
+            ],
+            clusters: table.take(),
+            ..Default::default()
+        }],
+    };
+    let encode = |g: &PaneGrids| {
+        let mut b = FrameBuilder::new(2, 1, 1);
+        b.push_geometry(&geometry);
+        b.push_links(&LinkRecord {
+            entries: vec![LinkEntry {
+                id: 1,
+                uri: "link".into(),
+            }],
+        });
+        b.push_pane_grids(g);
+        b.finish()
+    };
+    assert_eq!(
+        decode(&encode(&grids)).unwrap().pane_grids.as_ref(),
+        Some(&grids)
+    );
+    let hit = |dx| {
+        grids.local(
+            &geometry,
+            PaneMouse {
+                epoch: 2,
+                revision: 1,
+                token: 7,
+                dx,
+                dy: 0,
+                event: crate::mouse::MouseEvent::new_left_press_event(
+                    crate::position::Position::new(0, 0),
+                ),
+            },
+        )
+    };
+    assert_eq!(hit(5), Some(Some((0, 0))));
+    assert_eq!(hit(6), Some(Some((1, 0))));
+    assert_eq!(hit(8), None);
+    let mut bytes = encode(&grids);
+    bytes.pop();
+    assert!(decode(&bytes).is_err());
+    grids.panes[0].cursor = Some(CursorState {
+        x: 2,
+        ..Default::default()
+    });
+    assert!(decode(&encode(&grids)).is_err());
+    grids.panes[0].cursor = None;
+    grids.panes[0].size = (4097, 1);
+    assert!(decode(&encode(&grids)).is_err());
+    grids.panes[0].size = (2, 1);
+    grids.panes[0].clusters.entries.clear();
+    assert!(decode(&encode(&grids)).is_err());
+}

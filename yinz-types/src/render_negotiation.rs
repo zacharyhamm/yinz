@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::internal_ids::AttachmentGeneration;
 
 pub const REVISION: u32 = 1;
+pub const PANE_GRIDS: u32 = 256;
 pub const GEOMETRY: u32 = 1;
 pub const LINKS: u32 = 2;
 pub const KITTY: u32 = 4;
@@ -24,7 +25,7 @@ pub const CHUNKED: u32 = 4;
 /// boolean profile and older shipped readers reject scroll records, so they keep this set.
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
 const PRODUCED: u32 = LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS | DISPLAY_CUTOUT;
-const READABLE: u32 = PRODUCED;
+const READABLE: u32 = PRODUCED | PANE_GRIDS;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -79,7 +80,7 @@ impl Offer {
     pub fn reader(proof: Option<MediaProof>) -> Self {
         Self {
             versions: vec![4, 3, 2],
-            features: READABLE & !PANE_ASSOCIATIONS,
+            features: PRODUCED & !PANE_ASSOCIATIONS,
             media: INLINE | CHUNKED | if proof.is_some() { SHARED } else { 0 },
             proof,
         }
@@ -88,7 +89,7 @@ impl Offer {
     pub fn select(&self, response: Option<Vec<u8>>) -> Result<Agreement, String> {
         self.intersect(
             &[crate::structured_render::WIRE_VERSION.into()],
-            PRODUCED,
+            READABLE,
             response,
             true,
         )
@@ -129,7 +130,7 @@ impl Offer {
             features &= !SCROLL;
         }
         if features & GEOMETRY == 0 || version < 4 {
-            features &= !PANE_ASSOCIATIONS;
+            features &= !(PANE_ASSOCIATIONS | PANE_GRIDS);
         }
         let mut media = if features & (KITTY | SIXEL) != 0 {
             INLINE

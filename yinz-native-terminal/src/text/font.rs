@@ -598,6 +598,16 @@ impl FontStack {
         }
     }
 
+    pub(crate) fn compact_metrics(&self, cell: &CellAdjust) -> CellMetrics {
+        let regular = self.primary[0].0;
+        derive_metrics(
+            &self.faces[regular],
+            &self.coords[regular],
+            (self.size * 0.8).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+            cell,
+        )
+        .0
+    }
     pub fn metrics(&self) -> CellMetrics {
         self.metrics
     }

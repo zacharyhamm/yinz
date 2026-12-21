@@ -75,12 +75,20 @@ fn start_server(image_count: u8) -> NativeFixture {
 pub(super) fn start_images(mode: &str) -> NativeFixture {
     let fixture = NativeFixture::new();
     let path = fixture.fixture.path();
+    // Resolve version-manager shims before the fixture isolates HOME.
+    let python = std::process::Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .unwrap();
+    assert!(python.status.success(), "{python:?}");
+    let python = String::from_utf8(python.stdout).unwrap();
     let script = path.join("images.py");
     fs::write(&script, include_str!("images.py")).unwrap();
     fs::write(
         &fixture.layout,
         format!(
-            "layout {{ pane command=\"python3\" {{ args \"{}\" \"{mode}\"; }}; }}",
+            "layout {{ pane command={:?} {{ args \"{}\" \"{mode}\"; }}; }}",
+            python.trim(),
             script.display()
         ),
     )
@@ -3286,4 +3294,108 @@ fn render_negotiation_composes_graphics_for_two_native_sizes_and_ansi() {
     });
     assert!(replaced.contains("\u{1b}_Ga=p"), "{replaced:?}");
     ansi.finish();
+}
+
+#[test]
+fn pane_grid_tagged_metric_echo_and_reconnect() {
+    let fixture = start_server(1);
+    let (mut stream, tag) = advertised_attachment(&fixture);
+    let mut offer = caps::Offer::reader(None);
+    offer.features |= caps::PANE_GRIDS;
+    send_tagged(
+        &mut stream,
+        &tag,
+        Client::NativeRenderRequest(caps::Request::Offer(offer.clone())),
+    );
+    let mut state = TerminalState::new(40, 120);
+    let mut sent = 0;
+    let deadline = Instant::now() + BUDGET;
+    let mouse = loop {
+        assert!(Instant::now() < deadline, "waiting for metric echo");
+        match server_message(&read_packet(&mut stream)) {
+            Server::NativeRenderResult(caps::Decision::Selected(a)) => {
+                assert_ne!(a.features & caps::PANE_GRIDS, 0);
+                state.negotiate(a, None)
+            },
+            Server::RenderFrame { frame } => {
+                let view = decode(&frame).unwrap();
+                let seq = state.apply_frame(&frame).unwrap().seq;
+                send_tagged(&mut stream, &tag, Client::RenderFrameAck { seq });
+                let Some(g) = view.pane_grids else { continue };
+                if g.metrics.revision != 0 {
+                    let pane = g.panes.iter().find(|p| !p.cells.is_empty()).unwrap();
+                    break Client::PaneMouse(yinz_types::structured_render::PaneMouse {
+                        epoch: g.metrics.epoch,
+                        revision: g.metrics.revision,
+                        token: pane.token,
+                        dx: 1,
+                        dy: 2,
+                        event: yinz_types::mouse::MouseEvent::new_buttonless_motion(
+                            yinz_types::position::Position::new(2, 2),
+                        ),
+                    });
+                }
+                if sent == 0 {
+                    send_tagged(
+                        &mut stream,
+                        &tag,
+                        Client::TerminalPixelDimensions {
+                            pixel_dimensions: PixelDimensions {
+                                character_cell_size: Some(SizeInPixels {
+                                    width: 8,
+                                    height: 16,
+                                }),
+                                ..Default::default()
+                            },
+                        },
+                    )
+                }
+                sent += 1;
+                send_tagged(
+                    &mut stream,
+                    &tag,
+                    Client::PaneMetrics(yinz_types::structured_render::PaneMetrics {
+                        epoch: g.metrics.epoch,
+                        revision: sent,
+                        normal: (8, 16),
+                        compact: (6, 13),
+                    }),
+                );
+            },
+            Server::Exit { exit_reason } => panic!("{exit_reason:?}"),
+            _ => {},
+        }
+    };
+    send_tagged(&mut stream, &tag, mouse.clone());
+    drop(stream);
+    let (mut replacement, owner) = advertised_attachment(&fixture);
+    assert_ne!(owner, tag);
+    send_tagged(&mut replacement, &tag, mouse);
+    send_tagged(
+        &mut replacement,
+        &tag,
+        Client::NativeRenderRequest(caps::Request::Withdraw),
+    );
+    select_tagged(&mut replacement, &owner, offer.clone(), None);
+    let (mut legacy, _) = advertised_attachment(&fixture);
+    send(
+        &mut legacy,
+        Client::NativeRenderRequest(caps::Request::Offer(offer)),
+    );
+    let mut selected = false;
+    loop {
+        match server_message(&read_packet(&mut legacy)) {
+            Server::NativeRenderResult(caps::Decision::Selected(a)) => {
+                assert_eq!(a.features & caps::PANE_GRIDS, 0);
+                selected = true;
+            },
+            Server::RenderFrame { frame } => {
+                assert!(selected);
+                assert!(decode(&frame).unwrap().pane_grids.is_none());
+                break;
+            },
+            Server::Exit { exit_reason } => panic!("{exit_reason:?}"),
+            _ => {},
+        }
+    }
 }

@@ -1518,8 +1518,10 @@ in base cells gave these measurements after frame insets. macOS uses
 
 The last compact cell had visible mask coverage and mapped back to itself.
 The neighboring text and divider stayed fixed. Returning to scale 1 restored
-the original pixels and hits. These are synthetic pane grids. Today's wire
-frame and window hit testing use one grid.
+the original pixels and hits. The feasibility tests use synthetic pane grids.
+The live server sends normal-size content. Compact transport and hit testing
+can also consume a supplied compact grid. Shell resizing, pan and mixed-size
+GPU drawing remain separate work.
 
 Keep frames, dividers and overlays in base cells. Bound effective raster
 sizes to 4–512 px. Use `derive_metrics`, which rounds the M advance and
@@ -1532,11 +1534,40 @@ drawing and hits.
 
 Each scene can use its own `GlyphCache` with its own shaping and raster
 entries. The test translates and clips glyph masks on the CPU. The GPU
-renderer currently has one mask and color atlas pair. Before changing IPC,
+renderer currently has one mask and color atlas pair. For mixed-size drawing,
 allow pane batches with a pixel origin, a scissor intersecting occupied
 cells with content, and atlas bindings matching the effective font and
 size. Raster keys alone omit size. Rebuild affected caches and invalidate
 retained rows, clips and hit geometry when metrics change.
+
+#### Negotiated pane grids (#924)
+
+A graphical window can offer `PANE_GRIDS` (bit 256) with geometry on
+revision 1, frame v4, after the server advertises an attachment generation.
+The offer and subsequent messages echo that generation. Older peers and
+headless or recording clients continue with the outer grid alone.
+
+Record 14 carries a geometry epoch, metric revision and measured normal
+and compact pixel sizes. Revision zero means the window has yet to report
+measurements. Each entry corresponds to the same index in this frame's
+geometry. Its opaque token identifies a pane on this attachment. Zero
+identifies a screen popup or a mouse target outside panes. Changed panes
+carry complete rows of WireCells, a pane cluster table, frame link IDs,
+the selected size, dimensions and an optional local cursor. Nonzero
+dimensions without cells reuse a base in the same epoch. Zero dimensions
+discard that base and keep outer routing.
+
+Each axis is limited to 4096. A record can describe 4096 rectangles,
+524288 cells and 1 MiB of cluster data, within a 16 MiB record limit.
+The server keeps the outer frame intact and reserves 1 KiB of the 64 MiB
+IPC limit for framing. Overlay, image or budget fallback can leave only
+the target roster. Without a binding, the window suppresses mouse input
+until a fresh roster arrives. A budget miss permits one ACK-driven repaint.
+
+A negotiated mouse message carries the outer event, pixel offsets,
+epoch, revision and target token. Screen checks the live layout before
+notifying plugins of the original outer action. Only pane delivery uses
+the selected cell size. A stale event is discarded without a legacy retry.
 
 #### Shared geometry and input
 

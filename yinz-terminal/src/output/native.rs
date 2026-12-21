@@ -9,6 +9,9 @@ use yinz_runtime::native_media::{
 use yinz_types::render_negotiation as caps;
 use yinz_types::{data::PaletteColor, structured_render::*};
 
+pub use pane_grid::PaneHit;
+mod pane_grid;
+
 /// A client with this many frames it has not acknowledged gets no more until it does.
 pub(super) const MAX_UNACKED_FRAMES: usize = 4;
 
@@ -18,6 +21,7 @@ pub(super) const MAX_UNACKED_FRAME_BYTES: usize = 32 * 1024;
 
 #[derive(Default)]
 pub struct NativeRenderState {
+    grid: pane_grid::GridState,
     pub agreement: caps::Agreement,
     pub negotiated: bool,
     root: Option<MediaRoot>,
@@ -802,6 +806,7 @@ impl NativeRenderState {
     /// client. Started transfers keep their leases until ACK(`high`) or removal, because
     /// the client may hold a partial assembly; unstarted ones are dropped at once.
     pub fn retain_prefix(&mut self, high: u64) {
+        self.grid = Default::default();
         self.seq = self.seq.min(high);
         let media = std::mem::take(&mut self.media);
         self.media = media
@@ -1451,6 +1456,8 @@ impl Output {
                 |x: usize, y: usize| x < usize::from(cols) && y < usize::from(rows);
             // A client without tab geometry this frame keeps the absent-geometry meaning, so
             // popups alone never stand in for the scene.
+            let grids = state.agreement.features & caps::PANE_GRIDS != 0;
+            let mut has_geometry = false;
             let mut content_changed = false;
             if let Some(geometry) = self
                 .native_geometry
@@ -1460,6 +1467,10 @@ impl Output {
                 // Scroll hints index the panes, which come before the popups.
                 let pane_count = geometry.panes.len();
                 let scroll = self.native_scroll.remove(client).unwrap_or_default();
+                if grids {
+                    state.grid.source(&geometry, &scroll, size, presentation);
+                    has_geometry = true;
+                }
                 let content: Vec<_> = geometry
                     .panes
                     .iter()
@@ -1505,6 +1516,9 @@ impl Output {
                         wire_geometry.panes.push(rect);
                     }
                 }
+                if grids {
+                    state.grid.visible = visible_scroll.iter().map(|s| s.pane).collect();
+                }
                 builder.push_geometry(&wire_geometry);
                 builder.push_pane_associations(&associations);
                 if scroll.len() == pane_count {
@@ -1542,6 +1556,7 @@ impl Output {
             }
             builder.set_cursor(cursor);
             self.post_vte_instructions.remove(client);
+            let mut has_sixel = false;
             // Sixel already has cropped slices, occluded by floating panes, at this stage. The
             // popups cut them here; a Sixel the frame does not re-send is cut by the client
             // under the popup's written cells.
@@ -1567,6 +1582,7 @@ impl Output {
                 let mut store = self.sixel_image_store.borrow_mut();
                 for chunk in without_repeats(visible, same_sixel_chunk) {
                     if let Some(record) = sixel_record(&mut store, chunk, (dx, dy)) {
+                        has_sixel = true;
                         builder.extend_graphics(&[record]);
                     }
                 }
@@ -1641,7 +1657,17 @@ impl Output {
                 }
             }
             builder.extend_graphics(&records);
-            let frame = builder.finish();
+            let mut frame = builder.finish();
+            if grids {
+                state.grid.write(
+                    &mut frame,
+                    state.last_geometry.as_ref().filter(|_| has_geometry),
+                    state.seq,
+                    !records.is_empty()
+                        || state.retained_kitty.values().any(|p| !p.chunks.is_empty())
+                        || has_sixel,
+                );
+            }
             state.record_frame(frame.len());
             frames.insert(*client, frame);
         }

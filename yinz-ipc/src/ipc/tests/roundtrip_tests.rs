@@ -118,6 +118,7 @@ fn server_client_contract() {
         .stack_size(ROUNDTRIP_TEST_STACK_SIZE)
         .spawn(|| {
             test_client_messages();
+            pane_grid_reports_and_mouse_roundtrip();
             test_server_messages();
             test_native_update_messages();
 
@@ -7213,4 +7214,25 @@ fn legacy_scheme_git_alias_preserves_absence_and_rejects_present_invalid_runs() 
             run.as_ref().map(|r| &r.configuration)
         );
     }
+}
+
+#[test]
+fn pane_grid_reports_and_mouse_roundtrip() {
+    use yinz_types::structured_render::{PaneMetrics, PaneMouse};
+    test_client_roundtrip!(ClientToServerMsg::PaneMetrics(PaneMetrics {
+        epoch: 4,
+        revision: 2,
+        normal: (8, 20),
+        compact: (6, 16)
+    }));
+    test_client_roundtrip!(ClientToServerMsg::PaneMouse(PaneMouse {
+        epoch: 4,
+        revision: 2,
+        token: 9,
+        dx: 6,
+        dy: 2,
+        event: yinz_types::mouse::MouseEvent::new_left_press_event(
+            yinz_types::position::Position::new(1, 2)
+        )
+    }));
 }

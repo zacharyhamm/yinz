@@ -71,7 +71,9 @@ use {
     crate::client_server_contract::client_server_contract::UnblockCliPipeInputMsg,
     crate::client_server_contract::client_server_contract::UnblockInputThreadMsg,
     crate::client_server_contract::client_server_contract::WarpPlacement as ProtobufWarpPlacement,
-    crate::client_server_contract::client_server_contract::{CutoutColumnsMsg, TopRowCutoutMsg},
+    crate::client_server_contract::client_server_contract::{
+        CutoutColumnsMsg, PaneMetricsMsg, PaneMouseMsg, TopRowCutoutMsg,
+    },
     crate::ipc::ClientToServerMsg,
     crate::ipc::ColorRegister,
     crate::ipc::ExitReason,
@@ -171,6 +173,26 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
             ClientToServerMsg::TerminalPixelDimensions { pixel_dimensions } => {
                 client_to_server_msg::Message::TerminalPixelDimensions(TerminalPixelDimensionsMsg {
                     pixel_dimensions: Some(pixel_dimensions.into()),
+                })
+            },
+            ClientToServerMsg::PaneMetrics(m) => {
+                client_to_server_msg::Message::PaneMetrics(PaneMetricsMsg {
+                    epoch: m.epoch,
+                    revision: m.revision,
+                    width: m.normal.0.into(),
+                    height: m.normal.1.into(),
+                    compact_width: m.compact.0.into(),
+                    compact_height: m.compact.1.into(),
+                })
+            },
+            ClientToServerMsg::PaneMouse(m) => {
+                client_to_server_msg::Message::PaneMouse(PaneMouseMsg {
+                    epoch: m.epoch,
+                    revision: m.revision,
+                    token: m.token,
+                    dx: m.dx.into(),
+                    dy: m.dy.into(),
+                    event: Some(m.event.try_into().context("encode pane mouse")?),
                 })
             },
             ClientToServerMsg::TopRowCutout { columns } => {
@@ -450,6 +472,42 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                         .ok_or_else(|| anyhow!("Missing pixel_dimensions"))?
                         .try_into()?,
                 })
+            },
+            Some(client_to_server_msg::Message::PaneMetrics(m)) => {
+                let report = yinz_types::structured_render::PaneMetrics {
+                    epoch: m.epoch,
+                    revision: m.revision,
+                    normal: (
+                        m.width.try_into().context("pane width")?,
+                        m.height.try_into().context("pane height")?,
+                    ),
+                    compact: (
+                        m.compact_width.try_into().context("pane compact_width")?,
+                        m.compact_height.try_into().context("pane compact_height")?,
+                    ),
+                };
+                anyhow::ensure!(report.valid(), "invalid pane measurements");
+                Ok(ClientToServerMsg::PaneMetrics(report))
+            },
+            Some(client_to_server_msg::Message::PaneMouse(m)) => {
+                anyhow::ensure!(
+                    m.epoch != 0 && m.dx < 4096 && m.dy < 4096,
+                    "invalid pane mouse"
+                );
+                Ok(ClientToServerMsg::PaneMouse(
+                    yinz_types::structured_render::PaneMouse {
+                        epoch: m.epoch,
+                        revision: m.revision,
+                        token: m.token,
+                        dx: m.dx as u16,
+                        dy: m.dy as u16,
+                        event: m
+                            .event
+                            .context("missing pane mouse")?
+                            .try_into()
+                            .context("decode pane mouse")?,
+                    },
+                ))
             },
             Some(client_to_server_msg::Message::TopRowCutout(cutout)) => {
                 let columns = cutout
