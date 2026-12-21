@@ -216,7 +216,11 @@ fn lazy_plugin_load_failures_reach_cli_with_an_attached_ui() {
     assert_eq!(status, 2, "{diagnostic}");
     assert!(diagnostic.contains("COLD_PIPE_LOAD"), "{diagnostic}");
     assert_eq!(std::fs::read_to_string(entered).unwrap(), "COLD_PIPE_LOAD");
-    yinz.send_stdin(b"x");
+    let input = b"after-cold-pipe-failure";
+    yinz.send_stdin(input);
+    terminal.wait_for_stdin("terminal received input after Load failure", |bytes| {
+        bytes.ends_with(input)
+    });
     terminal.output(b"UI STILL LIVE\r\n");
     yinz.wait_until("UI responsive after Load failure", |grid| {
         grid.contains("UI STILL LIVE")
