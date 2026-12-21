@@ -8,6 +8,11 @@ make = "xtask deprecated"
 [build]
 target-dir = "target"
 
+[env]
+# Always compile the bundled AWS-LC. Otherwise aws-lc-sys links a system copy when it finds one
+# through OPENSSL_DIR or pkg-config, and the build depends on the host.
+AWS_LC_SYS_USE_SYSTEM = "0"
+
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 

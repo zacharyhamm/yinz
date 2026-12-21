@@ -158,6 +158,7 @@ first attempt.
 | Path | Purpose |
 |---|---|
 | `yinz-web/` | Native HTTP/1 listener, request policy, frozen sites and private password storage |
+| `yinz-tunnel/` | QUIC server and client endpoints that pin each other's one-time certificate; no workspace dependencies and not linked by the product yet |
 | `yinz-server/` | Session bootstrap, client routing, server thread |
 | `yinz-screen/` | Screen thread: tabs, focus, overlays, rendering to clients |
 | `yinz-pty/` | Pty thread: spawning and supervising pane processes |

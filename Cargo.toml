@@ -167,6 +167,7 @@ members = [
     "yinz-tile-utils",
     "yinz-test-support",
     "yinz-web",
+    "yinz-tunnel",
     "xtask",
     ".",
 ]
@@ -308,6 +309,12 @@ argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "pa
 getrandom = { version = "0.4.3", default-features = false }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 zeroize = { version = "1.8", features = ["alloc"] }
+# The QUIC tunnel (`yinz-tunnel`). aws-lc-rs is the only rustls crypto provider: rustls deprecated
+# its ring provider, which has no post-quantum key exchange. The full minimum versions matter,
+# because the resolver honours the vendored vte's old `rust-version` and picks older releases.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 
 [profile.dev]
 debug = "line-tables-only"

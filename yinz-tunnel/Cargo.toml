@@ -1,0 +1,21 @@
+[package]
+name = "yinz-tunnel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mutually pinned QUIC endpoints for Yinz's remote connections"
+
+[lints]
+workspace = true
+
+# No workspace crates: the local relay and the remote helper live in different crates and both
+# link this one.
+[dependencies]
+anyhow = { workspace = true }
+quinn = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
