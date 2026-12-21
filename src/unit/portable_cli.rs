@@ -16,6 +16,12 @@ fn integer(value: Option<&DataValue>) -> i64 {
     }
 }
 fn command(dir: &Path) -> Command {
+    let mut cmd = isolated_command(dir);
+    cmd.arg("--data-dir").arg(dir.join("yinz"));
+    cmd
+}
+
+fn isolated_command(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_yinz"));
     for key in [
         "HOME",
@@ -30,9 +36,7 @@ fn command(dir: &Path) -> Command {
     for key in ["YINZ", "YINZ_SESSION_NAME", "YINZ_PANE_ID", "YINZ_PANE_REF"] {
         cmd.env_remove(key);
     }
-    cmd.arg("--data-dir")
-        .arg(dir.join("yinz"))
-        .current_dir(dir)
+    cmd.current_dir(dir)
         .env("SHELL", "/bin/sh")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -4641,4 +4645,132 @@ fn refuse_nested_plugin(git: bool) {
         assert_ne!(typed, pane);
         session.rendered(&typed, "typed v1");
     }
+}
+
+#[test]
+fn legacy_scheme_dumped_examples_require_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let dump = output_text(
+        command(dir.path())
+            .args(["setup", "--dump-config"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!dump.contains(".scm"));
+    let examples = dump
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("// "))
+        .filter(|line| line.contains(" repo="))
+        .collect::<Vec<_>>();
+    assert_eq!(examples.len(), 2);
+    yinz_config::config::Config::from_kdl(
+        &format!("plugins {{\n{}\n}}", examples.join("\n")),
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
+fn legacy_scheme_repository_discovery_and_batch_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.kdl");
+    let run = |args: &[&str]| {
+        command(dir.path())
+            .arg("--config")
+            .arg(&config)
+            .arg("plugins")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&config, r#"plugins { beta repo="./missing"; }"#).unwrap();
+    for verb in ["list", "dir"] {
+        let out = run(&[verb]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("omitted") && error.contains("plugin.kdl"),
+            "{error}"
+        );
+        failure(out, "beta");
+    }
+    assert!(success(run(&["docs", "guide"]))["content"]
+        .as_str()
+        .unwrap()
+        .contains("Migrating from Steel"));
+    std::fs::write(
+        &config,
+        r#"plugins {
+        first repo="./missing" entrypoint="plugin.kdl"
+        "old.scm" repo="./other" entrypoint="plugin.kdl"
+    }"#,
+    )
+    .unwrap();
+    for verb in ["install", "update", "status"] {
+        failure(run(&[verb, "first", "old.scm"]), "old.scm");
+    }
+    assert!(run(&["list"]).status.success());
+    let url = "git://plugin?repo=https%3A%2F%2Fexample.com%2Fp.git&entrypoint=plugin.kdl&branch=release.scm";
+    let out = run(&["check", "--json", url]);
+    assert!(!out.status.success());
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(report.contains("repository is not installed"), "{report}");
+}
+
+#[test]
+fn legacy_scheme_remote_plugin_start() {
+    let session = Session::with_setup(|dir| {
+        std::fs::write(
+            dir.join("config.kdl"),
+            r#"plugins {
+            "old.scm" location="yinz:agent-policy"
+            corrected location="yinz:agent-policy"
+        }"#,
+        )
+        .unwrap();
+    });
+    let dir = session.0.path();
+
+    yinz_test_support::write_warm_script(
+        &dir.join("ssh"),
+        r#"
+        for arg do remote=$arg; done
+        yinz() { "$YINZ_TEST_BINARY" "$@"; }
+        eval "$remote"
+    "#,
+    );
+    let launch = |name: &str| {
+        isolated_command(dir)
+            .args([
+                "--session",
+                "portable-test",
+                "--remote",
+                "fixture",
+                "plugins",
+                "start",
+                name,
+                "--json",
+            ])
+            .env("PATH", dir)
+            .env("YINZ_CONFIG_DIR", dir)
+            .env("YINZ_TEST_BINARY", env!("CARGO_BIN_EXE_yinz"))
+            .output()
+            .unwrap()
+    };
+    for name in ["old.scm", "file:old.scm"] {
+        let out = launch(name);
+        assert!(!out.status.success());
+        let report = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            report.contains("old.scm") && report.contains("plugin.kdl"),
+            "{report} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        success(launch("corrected"))["plugins"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }

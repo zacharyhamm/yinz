@@ -554,7 +554,7 @@ impl PluginBridge {
             .target
             .as_deref()
             .context("plugin target is required")?;
-        yinz_runtime::plugin_location::validate_path(std::path::Path::new(target))?;
+        yinz_runtime::plugin_location::validate_selector(target)?;
         for run in request.candidates.iter().chain(request.fallback.iter()) {
             yinz_runtime::plugin_location::validate_run(run)?;
         }

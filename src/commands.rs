@@ -1523,31 +1523,22 @@ fn run_plugins(
     };
     let (config, choice) = if let Some((config, choice)) = selection {
         (Some(config), Some(choice))
-    } else if matches!(
-        command,
-        PluginsCli::Install { .. }
-            | PluginsCli::Update { .. }
-            | PluginsCli::Status { .. }
-            | PluginsCli::Reload { .. }
-            | PluginsCli::Start { .. }
-            | PluginsCli::Stop { .. }
-            | PluginsCli::Check { .. }
-    ) {
+    } else if matches!(command, PluginsCli::Docs { .. }) {
+        (None, None)
+    } else {
         yinz_config::config::Config::validate_plugin_overlays(
             opts.config.as_deref(),
             opts.config_dir.as_deref(),
             paths.config(),
         )
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        .map_err(|error| anyhow::anyhow!(error.diagnostic_message()))?;
         (
             Some(
                 yinz_cli::setup::load_config(opts, paths)
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+                    .map_err(|error| anyhow::anyhow!(error.diagnostic_message()))?,
             ),
             None,
         )
-    } else {
-        (yinz_cli::setup::load_config(opts, paths).ok(), None)
     };
     let (user_dir, site_dir) = plugin_search_dirs(
         paths.config(),
@@ -1667,6 +1658,9 @@ fn run_plugins(
             let config = config
                 .as_ref()
                 .context("repository commands require configuration")?;
+            for name in &aliases {
+                yinz_runtime::plugin_location::validate_selector(name)?;
+            }
             let repositories = config
                 .plugins
                 .aliases
@@ -2218,7 +2212,7 @@ fn plugin_lifecycle_request(
     use yinz_types::input::layout::{RunPlugin, RunPluginLocation};
     let inspect = operation == yinz_types::cli::PluginOperation::Inspect;
     let fallback = if let Some(target) = target.filter(|target| !plugin_id_target(target)) {
-        yinz_runtime::plugin_location::validate_path(Path::new(target))?;
+        yinz_runtime::plugin_location::validate_selector(target)?;
         let cwd = std::env::current_dir().context("resolve plugin working directory")?;
         let mut run = if let Some(run) =
             config.and_then(|config| config.plugins.aliases.get(target))

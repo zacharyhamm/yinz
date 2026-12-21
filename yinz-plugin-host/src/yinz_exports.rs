@@ -547,6 +547,13 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             PluginCommand::PaneTabs(mut command) => {
                 if let yinz_types::pane_tabs::PaneTabsCommand::Mount { layout, .. } = &mut command {
                     let aliases = env.plugin_aliases.lock().unwrap();
+                    for descriptor in &layout.tabs {
+                        yinz_runtime::plugin_location::validate_pane_tab(
+                            &descriptor.location,
+                            &aliases,
+                        )
+                        .map_err(guest_error)?;
+                    }
                     for descriptor in &mut layout.tabs {
                         descriptor.populate_plugin_alias(&aliases);
                     }

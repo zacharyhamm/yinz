@@ -17,6 +17,15 @@ pub fn validate_binding(
     validate_request(&candidate)
 }
 
+pub fn validate_pane_tab(name: &str, aliases: &PluginAliases) -> Result<(), PluginsConfigError> {
+    validate_selector(name)?;
+    if let Some(run) = aliases.aliases.get(name) {
+        validate_run(run)?;
+        validate_selector(&run.location_for_serialization())?;
+    }
+    Ok(())
+}
+
 fn slot(
     run: Option<&Run>,
     tabs: Option<&PaneTabsLayout>,
@@ -27,14 +36,7 @@ fn slot(
     }
     if let Some(tabs) = tabs {
         for tab in &tabs.tabs {
-            validate_path(Path::new(&tab.location))?;
-            if let Some(run) = aliases.aliases.get(&tab.location) {
-                validate_run(run)?;
-            } else if let Err(error @ PluginsConfigError::UnsupportedSchemePlugin(_)) =
-                run_plugin_from_url(&tab.location)
-            {
-                return Err(error);
-            }
+            validate_pane_tab(&tab.location, aliases)?;
         }
     }
     Ok(())

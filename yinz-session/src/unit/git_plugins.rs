@@ -57,10 +57,28 @@ fn git_plugins_survive_saved_layouts() {
 
 #[test]
 fn legacy_scheme_saved_layout_refuses_retired_locations() {
+    use yinz_runtime::{
+        session_checkpoint::{write_checkpoint, SessionCheckpoint},
+        PathInputs, RuntimePaths,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap();
+    let name = "legacy".into();
+    let folder = paths.session_info_folder(&name);
     for location in ["file:/old.scm", "file:old.ss", "file:old.sld"] {
         let raw = format!("layout {{ pane {{ plugin location=\"{location}\"; }}; }}");
-        let error = yinz_config::kdl::layout::from_kdl(&raw, None, None, None).unwrap_err();
-        let message = format!("{error:?}");
+        write_checkpoint(&folder, "metadata", &(raw.clone(), Default::default())).unwrap();
+        let file = SessionCheckpoint::read(&folder).unwrap().layout_path();
+        let message = crate::sessions::resurrection_layout(&paths, &name).unwrap_err();
+        assert_eq!(
+            SessionCheckpoint::read(&folder).unwrap().layout_path(),
+            file
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), raw.as_bytes());
+        std::fs::write(file, raw.replace(location, "yinz:status-bar")).unwrap();
+        assert!(crate::sessions::resurrection_layout(&paths, &name)
+            .unwrap()
+            .is_some());
         assert!(
             message.contains("old.") && message.contains("plugin.kdl"),
             "{message}"

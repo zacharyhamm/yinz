@@ -68,12 +68,20 @@ impl Config {
         self.overlay_tab_plugins.clone().unwrap_or_default()
     }
 
-    fn overlay_targets(&self, aliases: &PluginAliases) -> Vec<PaneTabDescriptor> {
+    fn overlay_targets(&self, aliases: &PluginAliases) -> Result<Vec<PaneTabDescriptor>, String> {
         let mut tabs = self.overlay_tab_plugin_declarations();
         for tab in &mut tabs {
+            yinz_runtime::plugin_location::validate_pane_tab(&tab.location, aliases).map_err(
+                |error| {
+                    format!(
+                        "Invalid overlay_tab_plugins entry {:?}: {error}",
+                        tab.location
+                    )
+                },
+            )?;
             tab.populate_plugin_alias(aliases);
         }
-        tabs
+        Ok(tabs)
     }
 
     /// Keep the incoming, validated targets only for the collision caused by
@@ -90,12 +98,12 @@ impl Config {
         }
         let mut aliases = self.plugins.clone();
         aliases.merge(shared.clone());
-        let conflict = self.overlay_targets(&aliases);
+        let conflict = self.overlay_targets(&aliases)?;
         if self.validate_overlay_targets(conflict.clone()).is_err() {
             // A saved client may already have displaced tabs whose aliases are
             // no longer shared. Compare the incoming effective locations before
             // URL normalization and keep live settings for unchanged locations.
-            let mut targets = self.effective_overlay_targets();
+            let mut targets = self.effective_overlay_targets()?;
             let mut displaced = Vec::new();
             for (index, (target, merged)) in targets.iter_mut().zip(&conflict).enumerate() {
                 if target.location == merged.location {
@@ -133,15 +141,17 @@ impl Config {
     pub fn discard_obsolete_attachment_tabs(&mut self) {
         if self.overlay_tab_fallback.is_some()
             && self
-                .attachment_fallback(&self.overlay_targets(&self.plugins))
+                .overlay_targets(&self.plugins)
+                .ok()
+                .and_then(|tabs| self.attachment_fallback(&tabs))
                 .is_none()
         {
             self.overlay_tab_fallback = None;
         }
     }
 
-    fn effective_overlay_targets(&self) -> Vec<PaneTabDescriptor> {
-        let mut targets = self.overlay_targets(&self.plugins);
+    fn effective_overlay_targets(&self) -> Result<Vec<PaneTabDescriptor>, String> {
+        let mut targets = self.overlay_targets(&self.plugins)?;
         if let Some(fallback) = self.attachment_fallback(&targets) {
             // A resolved URL can itself be an alias name. Validate the targets
             // directly, without looking them up in the alias table again.
@@ -149,11 +159,11 @@ impl Config {
                 targets[index].clone_from(target);
             }
         }
-        targets
+        Ok(targets)
     }
 
     pub fn resolved_overlay_tab_plugins(&self) -> Result<Vec<PaneTabDescriptor>, String> {
-        self.validate_overlay_targets(self.effective_overlay_targets())
+        self.validate_overlay_targets(self.effective_overlay_targets()?)
     }
 
     /// A standalone update snapshot has no attachment context. Encode only
@@ -162,7 +172,11 @@ impl Config {
         if self.overlay_tab_fallback.is_none() {
             return Ok(None);
         }
-        let Some(fallback) = self.attachment_fallback(&self.overlay_targets(&self.plugins)) else {
+        let Some(fallback) = self.attachment_fallback(
+            &self
+                .overlay_targets(&self.plugins)
+                .map_err(|error| ConfigError::Std(error.into()))?,
+        ) else {
             return Ok(None);
         };
         let mut snapshot = self.clone();

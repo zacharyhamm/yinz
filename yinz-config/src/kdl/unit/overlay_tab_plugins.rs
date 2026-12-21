@@ -266,3 +266,20 @@ overlay_tab_plugins { "file:missing.wasm"; panel; }"#,
     assert_eq!(tabs[0].location, "file:missing.wasm");
     assert_eq!(tabs[1].location, "file:missing.wasm/plugin.kdl");
 }
+
+#[test]
+fn legacy_scheme_overlay_cannot_bind_a_matching_alias() {
+    let error = Config::from_kdl(
+        r#"
+        plugins { "old.scm" location="yinz:strider"; }
+        overlay_tab_plugins { "old.scm"; }
+    "#,
+        None,
+    )
+    .unwrap_err()
+    .diagnostic_message();
+    assert!(
+        error.contains("old.scm") && error.contains("plugin.kdl"),
+        "{error}"
+    );
+}

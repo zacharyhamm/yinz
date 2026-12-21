@@ -25,6 +25,9 @@ pub fn validate_git_plugin(plugin: &GitPlugin) -> Result<(), &'static str> {
             return Err("invalid SSH Git remote");
         }
     }
+    if plugin_entry(&plugin.entrypoint) == PluginEntry::Steel {
+        return Err(INVALID_ENTRYPOINT);
+    }
     if plugin.entrypoint.as_os_str().is_empty()
         || plugin
             .entrypoint
@@ -32,7 +35,9 @@ pub fn validate_git_plugin(plugin: &GitPlugin) -> Result<(), &'static str> {
             .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
         || !matches!(plugin_entry(&plugin.entrypoint), PluginEntry::Manifest)
     {
-        return Err(INVALID_ENTRYPOINT);
+        return Err(
+            "Specify a relative plugin.kdl path inside the repository, such as tools/plugin.kdl",
+        );
     }
     if let Some(revision) = &plugin.revision {
         if plugin.is_local() {

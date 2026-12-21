@@ -3516,3 +3516,56 @@ fn web_agents_annotations_http() {
     session.quit();
     records.empty();
 }
+
+#[test]
+fn legacy_scheme_web_url_refusal() {
+    let dir = private_data();
+    set(dir.path());
+    let script = dir.path().join("old.scm");
+    let source = b"(error \"unexpected web execution\")";
+    std::fs::write(&script, source).unwrap();
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_config(&format!(
+            "web {{ enabled true; port 0; plugin \"file:{}\"; }}",
+            script.display()
+        ))
+        .start();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&session);
+    terminal.output(b"WEB REFUSED TERMINAL READY\r\n");
+    session.wait_until("terminal usable after web refusal", |g| {
+        g.contains("WEB REFUSED TERMINAL READY")
+    });
+    let log = std::fs::read_to_string(yinz_integration_tests::test_env::log_file_path()).unwrap();
+    for expected in ["resolve web plugin", "old.scm", "Scheme", "plugin.kdl"] {
+        assert!(log.contains(expected), "{log}");
+    }
+    assert!(!log.contains("unexpected web execution"));
+    let running = yinz_client::store_client::plugin_request(
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &session.session_name().into(),
+        ),
+        yinz_types::cli::PluginRequest {
+            operation: yinz_types::cli::PluginOperation::List,
+            target: None,
+            configuration: None,
+            fallback: None,
+            candidates: vec![],
+            caller: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        running
+            .plugins
+            .iter()
+            .all(|p| !matches!(p.location.as_str(), "web" | "yinz:web")
+                && !p.location.contains("old.scm")),
+        "{running:?}"
+    );
+    let listeners = dir.path().join("web/listeners");
+    assert!(!listeners.exists() || std::fs::read_dir(listeners).unwrap().next().is_none());
+    session.quit();
+    assert_eq!(std::fs::read(script).unwrap(), source);
+}

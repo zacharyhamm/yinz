@@ -24,6 +24,26 @@ pub fn validate_path(path: &Path) -> Result<(), PluginsConfigError> {
     Ok(())
 }
 
+pub fn is_git_descriptor(name: &str) -> bool {
+    name.get(..4)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("git:"))
+}
+
+/// Check the original selector before an alias can hide a retired entrypoint.
+pub fn validate_selector(name: &str) -> Result<(), PluginsConfigError> {
+    if is_git_descriptor(name) {
+        return git_location(name).map(|_| ());
+    }
+    validate_path(Path::new(name))?;
+    if name.contains(':')
+        && let Err(error @ PluginsConfigError::UnsupportedSchemePlugin(_)) =
+            run_plugin_from_url(name)
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn git_location(descriptor: &str) -> Result<RunPluginLocation, PluginsConfigError> {
     let invalid = |reason: &'static str| PluginsConfigError::InvalidRepository(reason.into());
     let plugin = git_plugin::parse_descriptor(descriptor).map_err(invalid)?;
@@ -157,7 +177,7 @@ fn parse_location(
     cwd: Option<PathBuf>,
     resolve: bool,
 ) -> Result<RunPlugin, PluginsConfigError> {
-    if !location.starts_with("git:") {
+    if !is_git_descriptor(location) {
         validate_path(Path::new(location))?;
     }
     let url = Url::parse(location);
@@ -340,15 +360,7 @@ pub fn resolve_repository_path(
         let path = expand_plugin_path(PathBuf::from(&plugin.repo));
         plugin.repo = base.join(path).to_string_lossy().into_owned();
     }
-    validate_git_plugin(plugin).map_err(|error| {
-        let message = match error {
-            git_plugin::INVALID_ENTRYPOINT => format!(
-                "{error}. For a manifest, use a relative path ending in plugin.kdl, such as tools/plugin.kdl"
-            ),
-            other => other.to_owned(),
-        };
-        PluginsConfigError::InvalidRepository(message)
-    })
+    validate_git_plugin(plugin).map_err(|error| PluginsConfigError::InvalidRepository(error.into()))
 }
 
 #[cfg(test)]

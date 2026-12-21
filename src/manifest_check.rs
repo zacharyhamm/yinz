@@ -62,7 +62,10 @@ impl Targets<'_> {
                 .config
                 .and_then(|config| config.plugins.aliases.get(name));
             let url;
-            let run = if alias.is_none() && name.starts_with("file:") {
+            let run = if alias.is_none()
+                && (name.starts_with("file:")
+                    || yinz_runtime::plugin_location::is_git_descriptor(name))
+            {
                 url = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
                     name,
                     Some(std::env::current_dir().context("resolve plugin working directory")?),
@@ -167,7 +170,7 @@ impl Targets<'_> {
         if file.is_none()
             && let Some(name) = name
         {
-            if let Err(error) = yinz_runtime::plugin_location::validate_path(Path::new(name)) {
+            if let Err(error) = yinz_runtime::plugin_location::validate_selector(name) {
                 return print_report(&manifest::failure(error.to_string()), json, None, None)
                     .map(|_| true);
             }

@@ -5552,6 +5552,35 @@ fn lifecycle_request(
 }
 
 #[test]
+fn legacy_scheme_receiving_host_checks_target_and_typed_fallback() {
+    use yinz_types::cli::PluginOperation;
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    let url = "git://plugin?repo=https%3A%2F%2Fexample.com%2Fp.git&entrypoint=plugin.kdl&tag=v1.ss";
+    let run = yinz_runtime::plugin_location::run_plugin_from_url(url).unwrap();
+    let mut request = lifecycle_request(PluginOperation::Inspect, &run);
+    request.target = Some(url.into());
+    assert!(test
+        .bridge
+        .plugin_request(request, client)
+        .unwrap()
+        .plugins
+        .is_empty());
+    for (target, path) in [("old.scm", "plugin.kdl"), ("panel", "old.scm")] {
+        let mut start = lifecycle_request(
+            PluginOperation::Start,
+            &RunPlugin {
+                location: RunPluginLocation::File(path.into()),
+                ..Default::default()
+            },
+        );
+        start.target = Some(target.into());
+        let error = test.bridge.plugin_request(start, client).unwrap_err();
+        assert!(error.to_string().contains("old.scm"), "{error:#}");
+    }
+}
+
+#[test]
 fn deferred_lifecycle_reload_keeps_empty_configuration_exact() {
     use yinz_types::cli::PluginOperation as Op;
     for outcome in ["loaded", "failed", "stopped"] {

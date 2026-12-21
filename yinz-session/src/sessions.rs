@@ -644,12 +644,12 @@ pub fn resurrection_layout(
             log::error!(
                 "Failed to parse resurrection layout file {}: {}",
                 layout_file_name.display(),
-                e
+                e.diagnostic_message()
             );
             Err(format!(
                 "Failed to parse resurrection layout file {}: {}.",
                 layout_file_name.display(),
-                e
+                e.diagnostic_message()
             ))
         },
     }

@@ -91,6 +91,7 @@ pub fn from_kdl(kdl_plugin_aliases: &KdlNode) -> Result<PluginAliases, ConfigErr
                 ));
             }
             let run_plugin = if let Some(repo) = repo {
+                let omitted = entrypoint.is_none();
                 let mut plugin = GitPlugin {
                     repo,
                     entrypoint: entrypoint
@@ -104,7 +105,15 @@ pub fn from_kdl(kdl_plugin_aliases: &KdlNode) -> Result<PluginAliases, ConfigErr
                 yinz_runtime::plugin_location::resolve_repository_path(
                     &mut plugin,
                     std::path::Path::new(""),
-                )?;
+                )
+                .map_err(|error| {
+                    let entry = if omitted {
+                        "omitted entrypoint (implicit main.scm)".to_owned()
+                    } else {
+                        format!("entrypoint {:?}", plugin.entrypoint)
+                    };
+                    ConfigError::Std(format!("alias {alias_name}, {entry}: {error}").into())
+                })?;
                 RunPlugin {
                     location: RunPluginLocation::Git(plugin),
                     ..Default::default()

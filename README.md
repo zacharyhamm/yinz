@@ -27,9 +27,9 @@ session color baseline, whichever client is attached:
 Yinz is pretty fast! It runs `notcurses-demo` pretty well, which causes upstream
 zellij to panic.
 
-Yinz is plugin driven. Plugins are written in scheme using a fork of "steel". It
-has a vim approach to plugins, just point it at a git repository (local or
-remote): [Load Scheme plugins from Git repositories](docs/GIT_PLUGINS.md)
+Build plugins with the [Rust SDK](docs/PLUGIN_SDK.md) or a protocol v1 runner.
+To [load a plugin from a local or remote Git repository](docs/GIT_PLUGINS.md),
+set its entrypoint to the relative path of its `plugin.kdl` manifest.
 
 Yinz has good remote support. Use something like tailscale to make your remote
 server accessible over the internet. Build yinz on the remote (we have no

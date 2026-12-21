@@ -230,6 +230,12 @@ fn manifest_location_aliases() {
         )
         .unwrap_err()
         .to_string();
+        assert!(
+            error.contains("alias panel")
+                && error.contains(&format!("{name:?}"))
+                && !error.contains("Scheme"),
+            "{error}"
+        );
         assert!(error.contains("relative plugin.kdl"), "{name}: {error}");
         assert!(error.contains("tools/plugin.kdl"), "{name}: {error}");
     }

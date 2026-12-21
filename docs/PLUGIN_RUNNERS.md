@@ -735,10 +735,10 @@ Spawn contract:
 
 | Item | Rule | Status |
 |---|---|---|
-| argv | configured runner: its command and arguments, followed by the plugin entry path. `exec`: the manifest command and its arguments. `steel`: the server binary with the worker argument, as today. | **Decision** |
+| argv | configured runner: its command and arguments, followed by the plugin entry path. `exec`: the manifest command and its arguments. | **Decision** |
 | environment | The server's environment, inherited without clearing, for every kind. | **Decision** |
 | Yinz-specific variables | Ordinary runners receive `YINZ_PLUGIN_ID` and `YINZ_PLUGIN_RUNNER`. | **Decision** |
-| working directory | `exec` and configured runners use the selected manifest directory, also the base for relative manifest paths. `steel` inherits the server's working directory. | **Decision** |
+| working directory | `exec` and configured runners use the selected manifest directory, also the base for relative manifest paths. | **Decision** |
 | stdio | stdin and stdout carry frames; stderr carries diagnostics. | **Decision** |
 | descriptors | For `exec` and configured runners the host closes every inherited descriptor above 2 at spawn. | **Decision** |
 
@@ -1439,12 +1439,8 @@ filesystem, stable Rust, the configured linker, `protoc`, nextest, Python
 3.9 or newer and cached locked dependencies. The strict attachment check
 needs native mount evidence on all three paths.
 
-Use this worktree's own real `target/` directory. For initial setup or
-if `target/debug/yinz` is missing, run the
-[guarded build](#verifying-steel-after-ready) example with `--exec-xtask`
-from the worktree root. It checks locked offline metadata and both IPC
-contracts before starting xtask. If a check fails, stop without
-regenerating files.
+Use this worktree's own real `target/` directory. Run `cargo x build`
+from the worktree root to build `target/debug/yinz`.
 
 Load the preflight definition once in the same shell, then run
 each labeled command separately from the worktree root. Each checks

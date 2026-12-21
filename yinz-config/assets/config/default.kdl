@@ -302,7 +302,7 @@ keybinds {
     }
 }
 
-// Custom public v1 commands for future loads. The source loader still selects Steel.
+// Custom public v1 commands for future loads.
 // Reload replaces whole definitions by name. Running processes keep their settings.
 // steel and exec are reserved. Arguments are literal. env overlays server values.
 // plugin_runners {
@@ -317,9 +317,9 @@ keybinds {
 // Plugin aliases - can be used to change the implementation of Yinz
 // declarations are refreshed on config reload
 plugins {
-    // Repository Scheme plugins install on first use. Update with `yinz plugins update`.
-    // my-panel repo="https://github.com/example/yinz-panel.git" branch="main"
-    // local-tools repo="~/src/yinz-tools" entrypoint="src/main.scm" { greeting "Hello"; }
+    // Repository manifest plugins install on first use. Update with `yinz plugins update`.
+    // my-panel repo="https://github.com/example/yinz-panel.git" branch="main" entrypoint="plugin.kdl"
+    // local-tools repo="~/src/yinz-tools" entrypoint="src/plugin.kdl" { greeting "Hello"; }
     tab-bar location="yinz:tab-bar"
     status-bar location="yinz:status-bar"
     strider location="yinz:strider"
@@ -369,7 +369,7 @@ plugins {
     // survive. Quotes, spaces, commas, Unicode and percent signs are literal. NUL is invalid.
     //
     // Readers receive the raw absolute selected path as a message payload. Configure
-    // reader settings in a normal plugin alias, e.g. pdf-reader location="file:/.../main.scm".
+    // reader settings in a normal plugin alias, e.g. pdf-reader location="file:/.../plugin.kdl".
     // Destinations accept aliases, yinz: URLs, absolute paths and absolute local file: URLs.
     // Raw paths are file-URL encoded; URLs are decoded once by the host. Thus a raw %2C
     // filename differs from URL %2C (a comma). Escape literal # and ? in URLs; raw paths
@@ -467,7 +467,7 @@ load_plugins {
     "plugin-palette"
     "configuration-palette"
     "yinz:link"
-    // "file:/path/to/my-plugin.scm"     // see docs/PLUGINS.md
+    // "file:/path/to/my-plugin/plugin.kdl"     // see docs/PLUGINS.md
 }
 
 // Hook points a plugin can own: a moment in the session's life. Each takes one plugin url,
@@ -476,7 +476,7 @@ load_plugins {
 //
 // hooks {
 //     agent_exit "yinz:agent-exit"            // opened in place of an exited agent pane
-//     agent_waiting "file:my-policy.scm"       // headless: a plugin in the plugin folder
+//     agent_waiting "file:my-policy/plugin.kdl"       // headless: a plugin in the plugin folder
 //     context_menu "yinz:context-menu"        // answers right-clicks, with context_menu_on_right_click true
 // }
 

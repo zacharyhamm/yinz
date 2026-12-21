@@ -99,7 +99,7 @@ pub fn resolve_log_target(
     aliases: &PluginAliases,
     cwd: &Path,
 ) -> Result<LogTarget> {
-    yinz_runtime::plugin_location::validate_path(Path::new(name))?;
+    yinz_runtime::plugin_location::validate_selector(name)?;
     let roots = [dir, site].into_iter().flatten();
     if let Some(plugin) = aliases.aliases.get(name) {
         return Ok(match &plugin.location {

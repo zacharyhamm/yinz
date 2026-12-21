@@ -298,3 +298,29 @@ fn manifest_location_descriptors() {
         );
     }
 }
+
+#[test]
+fn legacy_scheme_selector_checks_the_entrypoint_only() {
+    for extension in ["scm", "ss", "sld"] {
+        let mut plugin = git(
+            "https://example.com/p.git",
+            "plugin.kdl",
+            Some(GitRevision::Branch(format!("release.{extension}"))),
+        );
+        let descriptor = plugin.descriptor();
+        validate_pane_tab(&descriptor, &PluginAliases::default()).unwrap();
+        run_plugin_from_url(&descriptor).unwrap();
+        plugin.entrypoint = format!("old.{extension}").into();
+        plugin.revision = Some(GitRevision::Tag("valid".into()));
+        assert!(validate_selector(&plugin.descriptor()).is_err());
+        let mut aliases = PluginAliases::default();
+        aliases.aliases.insert(
+            "panel".into(),
+            RunPlugin {
+                location: RunPluginLocation::Git(plugin),
+                ..Default::default()
+            },
+        );
+        assert!(validate_pane_tab("panel", &aliases).is_err());
+    }
+}

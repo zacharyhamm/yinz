@@ -1,7 +1,7 @@
 # Yinz
 
-Rust Cargo workspace with a client/server split over IPC and Scheme plugins
-running on embedded Steel. Configuration uses KDL.
+Rust Cargo workspace with a client/server split over IPC and manifest plugins
+using protocol v1. Configuration uses KDL.
 
 ## Build and test
 
@@ -168,11 +168,11 @@ first attempt.
 | `yinz-bus/` | Thread instructions, senders, OS API contract, background jobs |
 | `yinz-server-os/` | OS API backend: ptys, supervisors, remote panes, client writers |
 | `yinz-routing/` | Action dispatch and completion waits |
-| `yinz-plugin-host/` | Runner registry, manifest and Steel preparation, supervised plugin processes, host commands, events, pipes and jobs |
-| `yinz-steel/` | Shared runner client, confined Steel evaluator and Scheme SDK |
+| `yinz-plugin-host/` | Runner registry, manifest preparation, supervised plugin processes, host commands, events, pipes and jobs |
+| `yinz-steel/` | Shared runner client, private Steel test infrastructure |
 | `yinz-plugin-protocol/` | Engine-free public v1 messages, framing, sessions, command, event and reply codecs and schema |
 | `yinz-plugin-sdk/` | Rust parent and named worker hooks, public v1 stdio runner and in-memory testing host |
-| `yinz-plugin-authoring/` | Engine-free manifest and Scheme checks, Scheme edits; compilation-worker protocol and client |
+| `yinz-plugin-authoring/` | Manifest checks, repository installation and plugin logs |
 | `yinz-process/` | Pane supervisors, local/remote protocols, SSH |
 | `yinz-codex/` | Codex conversation-to-pane binding for `yinz agent codex` |
 | `yinz-terminal/` | Terminal emulation (`Grid`) and output serialization; drives the graphics engine and emits host queries |

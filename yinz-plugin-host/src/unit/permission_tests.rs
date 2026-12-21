@@ -1450,8 +1450,8 @@ fn a_message_to_another_plugin_needs_a_permission_but_a_message_to_self_does_not
 #[test]
 fn pane_tabs_mount_requires_application_state_and_plugin_launch_permissions() {
     use yinz_types::pane_tabs::*;
-    let env = crate::test_env::test_env();
-    let command = PluginCommand::PaneTabs(PaneTabsCommand::Mount {
+    let mut env = crate::test_env::test_env();
+    let mut command = PluginCommand::PaneTabs(PaneTabsCommand::Mount {
         pane_id: PaneId::Plugin(PluginId::new(1)),
         existing: 0,
         layout: PaneTabsLayout {
@@ -1491,6 +1491,16 @@ fn pane_tabs_mount_requires_application_state_and_plugin_launch_permissions() {
         *env.permissions.lock().unwrap() = Some(permissions.into_iter().collect());
         assert_eq!(check_command_permission(&env, &command), expected);
     }
+    let PluginCommand::PaneTabs(PaneTabsCommand::Mount { layout, .. }) = &mut command else {
+        unreachable!()
+    };
+    layout.tabs[0].location = "old.scm".into();
+    env.plugin_aliases.lock().unwrap().aliases.insert(
+        "old.scm".into(),
+        yinz_runtime::plugin_location::run_plugin_from_url("yinz:strider").unwrap(),
+    );
+    let error = run_plugin_command(&mut env, command).expect_err("retired mount");
+    assert!(error.to_string().contains("old.scm"), "{error:#}");
 }
 
 #[test]
