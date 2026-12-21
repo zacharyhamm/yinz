@@ -740,6 +740,12 @@ impl Screen {
             .iter()
             .map(|id| (*id, self.get_active_pane_id(id)))
             .collect();
+        // Draining the tab forgets the terminal and coordinates of each press.
+        for &id in &affected {
+            if self.core.grid_press_epochs.contains_key(&id) {
+                self.interrupt_grid_gesture(id);
+            }
+        }
         let clients = source
             .and_then(|source| self.core.tabs.get_mut(&source))
             .map(|tab| {
@@ -1578,6 +1584,16 @@ impl Screen {
             .unwrap_or_default();
         for pane in closing_panes {
             self.retain_closed_agent(pane, std::time::Instant::now());
+        }
+        let departing: Vec<_> = self
+            .core
+            .grid_press_epochs
+            .keys()
+            .copied()
+            .filter(|id| self.core.active_tab_ids.get(id) == Some(&tab_id))
+            .collect();
+        for id in departing {
+            self.interrupt_grid_gesture(id);
         }
         let mut tab_to_close = self.core.tabs.remove(&tab_id).with_context(err_context)?;
         // Revoke tab-bound reservations before PTY cleanup can record a generic pane closure.

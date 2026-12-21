@@ -1347,7 +1347,11 @@ fn native_graphics_ansi_receives_pane_images_after_reporting() {
 #[test]
 fn pane_grid_fallback_target_and_user_input_follow_live_replacement() {
     use yinz_types::{mouse::MouseEvent, position::Position, structured_render::PaneMouse};
-    let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+    let mut screen = create_non_mirrored_screen(SIZE);
+    let rx = screen_wired_to_server(&mut screen);
+    let (tx, writes) = channels::unbounded();
+    screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+    apply_test_layout(&mut screen, side_by_side(), 2);
     let (tx, plugins) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
     enable_grid(&mut screen, NATIVE);
@@ -1381,13 +1385,25 @@ fn pane_grid_fallback_target_and_user_input_follow_live_replacement() {
         &mut None
     ));
     screen.pane_mouse(NATIVE, a);
+    print(&mut screen, 8, "\x1b[?1002h\x1b[?1006h");
     let b = repaint(&mut screen);
     assert_eq!(a.event, b.event);
     assert_ne!(a.token, b.token);
     screen.pane_mouse(NATIVE, a);
     assert!(notifications().is_empty());
+    writes.try_iter().for_each(drop);
+    let next = Position::new(5, 6);
+    for event in [
+        MouseEvent::new_left_motion_event(next),
+        MouseEvent::new_left_release_event(next),
+    ] {
+        screen.pane_mouse(NATIVE, PaneMouse { event, ..b });
+    }
+    assert!(notifications().is_empty());
+    assert!(writes.try_iter().next().is_none());
     screen.pane_mouse(NATIVE, b);
     assert_eq!(notifications(), [b.event]);
+    assert!(writes.try_iter().any(|(msg, _)| matches!(msg, PtyWriteInstruction::Write(_, id, _) if id == crate::TerminalId::new(8))));
     let motion = MouseEvent::new_buttonless_motion(b.event.position);
     let fresh = repaint(&mut screen);
     screen.pane_mouse(
@@ -1731,6 +1747,36 @@ fn assert_terminal_release(
 }
 
 #[test]
+fn pane_grid_tab_switch_finishes_press_only_on_source() {
+    let mut screen = create_non_mirrored_screen(SIZE);
+    let rx = screen_wired_to_server(&mut screen);
+    let (tx, writes) = channels::unbounded();
+    screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+    for (index, id) in [1, 2].into_iter().enumerate() {
+        new_tab(&mut screen, id, TabId::new(index));
+        print(&mut screen, id, "\x1b[?1002h\x1b[?1006h");
+    }
+    enable_grid(&mut screen, NATIVE);
+    let source = grid_frame(&mut screen, &rx, NATIVE);
+    writes.try_iter().for_each(drop);
+    let point = Position::new(5, 5);
+    screen.pane_mouse(NATIVE, source(MouseEvent::new_left_press_event(point)));
+    screen.switch_tab_prev(None, false, NATIVE).unwrap();
+    assert_eq!(screen.get_active_pane_id(&NATIVE), Some(terminal(1)));
+    let destination = grid_frame(&mut screen, &rx, NATIVE);
+    let (tx, plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    screen.pane_mouse(
+        NATIVE,
+        destination(MouseEvent::new_left_release_event(point)),
+    );
+    assert_terminal_release(&writes, 2, 0, 2);
+    assert!(plugins
+        .try_iter()
+        .all(|(msg, _)| !matches!(msg, PluginInstruction::UserInput { .. })));
+}
+
+#[test]
 fn pane_grid_interrupted_terminal_release_stays_at_the_press() {
     for (peer_drag, repaint) in [(false, false), (false, true), (true, false)] {
         let mut screen = create_non_mirrored_screen(SIZE);
@@ -1878,6 +1924,28 @@ fn pane_grid_right_release_before_and_after_zoom_echo() {
             .try_iter()
             .all(|(msg, _)| !matches!(msg, PtyWriteInstruction::Write(..))));
     }
+}
+
+#[test]
+fn pane_grid_rejected_release_offset_cancels_selection() {
+    let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+    enable_grid(&mut screen, NATIVE);
+    tab(&mut screen).update_mouse_click_through(true);
+    screen.update_pixel_dimensions(NATIVE, grid_dimensions(8));
+    let point = Position::new(5, 5);
+    let press = MouseEvent::new_left_press_event(point);
+    let frame = grid_frame(&mut screen, &rx, NATIVE);
+    accept_grid_metrics(&mut screen, frame(press).epoch, 1, 8);
+    let frame = grid_frame(&mut screen, &rx, NATIVE);
+    screen.pane_mouse(NATIVE, frame(press));
+    assert!(tab(&mut screen)
+        .selecting_with_mouse_in_pane()
+        .contains_key(&NATIVE));
+    let mut release = frame(MouseEvent::new_left_release_event(point));
+    release.dy = 16;
+    screen.pane_mouse(NATIVE, release);
+    assert!(tab(&mut screen).selecting_with_mouse_in_pane().is_empty());
+    assert!(!screen.core.grid_press_epochs.contains_key(&NATIVE));
 }
 
 #[test]

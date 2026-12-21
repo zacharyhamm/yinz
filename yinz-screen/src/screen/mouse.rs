@@ -158,6 +158,18 @@ impl Screen {
         client: ClientId,
         m: yinz_types::structured_render::PaneMouse,
     ) {
+        if m.event.event_type == MouseEventType::Motion {
+            let presses = self.core.grid_press_epochs.get(&client);
+            for (held, button) in [
+                (m.event.left, MouseButton::Left),
+                (m.event.middle, MouseButton::Middle),
+                (m.event.right, MouseButton::Right),
+            ] {
+                if held && !presses.is_some_and(|p| p.contains_key(&button)) {
+                    return;
+                }
+            }
+        }
         let button = MouseButton::transition(&m.event);
         let release = m.event.event_type == MouseEventType::Release;
         if release
@@ -182,13 +194,6 @@ impl Screen {
             }
             return;
         };
-        if !release && let Some(button) = button {
-            self.core
-                .grid_press_epochs
-                .entry(client)
-                .or_default()
-                .insert(button, m.epoch);
-        }
         self.core
             .bus
             .senders
@@ -200,7 +205,22 @@ impl Screen {
             })
             .context("notify plugins of native mouse")
             .non_fatal();
-        self.route_mouse(m.event, client, hit.target.zip(hit.local))
+        self.route_mouse(m.event, client, hit.target.zip(hit.local));
+        // A notification press can switch tabs before it takes screen capture.
+        if !release
+            && let Some(button) = button
+            && self
+                .core
+                .native_render_clients
+                .get(&client)
+                .is_some_and(|s| s.grid_bound())
+        {
+            self.core
+                .grid_press_epochs
+                .entry(client)
+                .or_default()
+                .insert(button, m.epoch);
+        }
     }
     pub fn handle_mouse_event(&mut self, event: MouseEvent, client_id: ClientId) {
         self.route_mouse(event, client_id, None)

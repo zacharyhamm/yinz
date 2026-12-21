@@ -2575,8 +2575,15 @@ fn pane_grid_motion_distinguishes_compact_hits_and_revokes_fallback() {
     };
     assert!(press.event.left && !press.event.right);
     assert_eq!(app.buttons, (true, true, false));
+    point_at_pixel(&mut app, 6., 16.);
     left_button(&mut app, ElementState::Released);
-    assert!(matches!(peer.receive(), ClientToServerMsg::PaneMouse(_)));
+    let ClientToServerMsg::PaneMouse(release) = peer.receive() else {
+        panic!("expected bound release in padding")
+    };
+    assert_eq!(release.event.event_type, MouseEventType::Release);
+    assert!(release.event.left);
+    assert_eq!((release.epoch, release.token, release.dy), (1, 7, 16));
+    assert_eq!(grids.local(&geometry, release), None);
     app.buttons.1 = false;
     grids.metrics.epoch = 2;
     grids.panes[0] = PaneGrid {

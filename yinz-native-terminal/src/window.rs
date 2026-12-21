@@ -3599,11 +3599,13 @@ impl App {
                 dy: offset(self.pointer.1, origin.1, row, cell.height),
                 event,
             };
-            let Some(hit) = g.local(self.state.geometry(), m) else {
-                return Ok(());
+            // A release in compact padding still has to cancel the server's capture.
+            reported.local = match g.local(self.state.geometry(), m) {
+                Some(hit) => hit,
+                None if kind == MouseEventType::Release => None,
+                None => return Ok(()),
             };
             reported.epoch = m.epoch;
-            reported.local = hit;
             Some(m)
         } else {
             None
