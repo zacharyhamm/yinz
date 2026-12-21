@@ -784,6 +784,9 @@ struct ScreenCore {
     /// Active pane and its scroll state before a web move or close, until the client settles.
     focus_before_web_mutation: HashMap<ClientId, (Option<PaneId>, bool)>,
     client_sizes: HashMap<ClientId, Size>,
+    /// The rows each client's last reported size had added beside its display cutout, as
+    /// [`Screen::client_band_rows`] gave them when that size arrived.
+    reported_band_rows: HashMap<ClientId, usize>,
     /// Last sequence on a legacy attachment that toggled back to ANSI.
     paused_legacy_sequences: HashMap<ClientId, u64>,
     retired_native_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
@@ -1578,6 +1581,7 @@ impl Screen {
                 active_tab_ids: BTreeMap::new(),
                 focus_before_web_mutation: HashMap::new(),
                 client_sizes: HashMap::new(),
+                reported_band_rows: HashMap::new(),
                 paused_legacy_sequences: HashMap::new(),
                 retired_native_clients: HashMap::new(),
                 sixel_probe_answers: HashMap::new(),

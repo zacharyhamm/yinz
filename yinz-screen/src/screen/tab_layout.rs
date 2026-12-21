@@ -565,10 +565,14 @@ impl Screen {
         Ok(())
     }
 
-    /// Only interactive clients viewing this tab contribute to its bounds.
+    /// Only interactive clients viewing this tab contribute to its bounds, each at the size its
+    /// window will have for this tab's top rows (see [`Screen::client_size_for_tab`]).
     /// Without a contributing viewer, the tab retains its current geometry.
     pub(super) fn tab_surface_size(&self, tab_id: TabId) -> Option<Size> {
-        self.min_client_size(|client_id| self.core.active_tab_ids.get(client_id) == Some(&tab_id))
+        self.min_client_size_by(
+            |client_id| self.core.active_tab_ids.get(client_id) == Some(&tab_id),
+            |client_id, size| self.client_size_for_tab(client_id, tab_id, size),
+        )
     }
 
     /// Reflow tabs against their viewers and remember a fallback size for creating detached tabs.
@@ -631,9 +635,14 @@ impl Screen {
             return Ok(());
         }
         let everyone_moves = self.core.session_is_mirrored;
-        let Some(tab_size) = self.min_client_size(|id| {
-            everyone_moves || *id == client_id || self.core.active_tab_ids.get(id) == Some(&tab_id)
-        }) else {
+        let Some(tab_size) = self.min_client_size_by(
+            |id| {
+                everyone_moves
+                    || *id == client_id
+                    || self.core.active_tab_ids.get(id) == Some(&tab_id)
+            },
+            |id, size| self.client_size_for_tab(id, tab_id, size),
+        ) else {
             return Ok(());
         };
         self.reflow_tab_to(tab_id, tab_size)

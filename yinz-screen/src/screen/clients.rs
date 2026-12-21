@@ -94,6 +94,7 @@ impl Screen {
         self.core.active_tab_ids.remove(&client_id);
         self.core.tab_history.remove(&client_id);
         self.core.client_sizes.remove(&client_id);
+        self.core.reported_band_rows.remove(&client_id);
         self.core.native_render_clients.remove(&client_id);
         self.core.paused_legacy_sequences.remove(&client_id);
         self.core.retired_native_clients.remove(&client_id);
@@ -378,6 +379,7 @@ impl Screen {
             self.push_sixel_host_support_to_tabs();
         }
         self.core.client_sizes.remove(&client_id);
+        self.core.reported_band_rows.remove(&client_id);
         self.core.native_render_clients.remove(&client_id);
         self.core.paused_legacy_sequences.remove(&client_id);
         self.core.retired_native_clients.remove(&client_id);

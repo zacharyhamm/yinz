@@ -2154,3 +2154,110 @@ fn rows_a_window_adds_beside_its_cutout_do_not_move_the_tab() {
         assert_eq!(screen.core.client_presentations[&CLIENT].1.offset(), (0, 2));
     }
 }
+
+/// A screen with the channels its frames and plugin updates go to.
+struct NotchWindow {
+    screen: Screen,
+    _server: channels::Receiver<(ServerInstruction, ErrorContext)>,
+    _plugins: channels::Receiver<(PluginInstruction, ErrorContext)>,
+}
+
+/// A notch window on tab 1, with bars of `bars[i]` rows on tab `i`, two rows beside its notch
+/// and `other` (with its rows) as a second, ordinary viewer that has the same cutout.
+fn notch_window_with_tabs(bars: [usize; 2], other: Option<usize>) -> NotchWindow {
+    use yinz_types::render_negotiation::{Offer, Request};
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    let (sender, plugins): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    let server = screen_wired_to_server(&mut screen);
+    tab_with_bar(&mut screen, 0, bars[0], false);
+    tab_with_bar(&mut screen, 1, bars[1], false);
+    if let Some(rows) = other {
+        let other = ClientId::new(2);
+        screen.add_client(other).unwrap();
+        screen
+            .set_client_size(other, Size { cols: 80, rows })
+            .unwrap();
+        screen.update_top_row_cutout(other, cutout(2)).unwrap();
+    }
+    screen
+        .negotiate_render(CLIENT, Request::Offer(Offer::reader(None)))
+        .unwrap();
+    screen.update_top_row_cutout(CLIENT, cutout(2)).unwrap();
+    NotchWindow {
+        screen,
+        _server: server,
+        _plugins: plugins,
+    }
+}
+
+/// The rows `CLIENT`'s tab had after each frame, with the window answering each frame with
+/// the grid the top rows it was told leave it: 24 rows and one for each extra top row.
+fn rows_until_the_window_answers(screen: &mut Screen) -> Vec<usize> {
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        screen.render_to_clients().unwrap();
+        let tab = screen.core.active_tab_ids[&CLIENT];
+        seen.push(screen.core.tabs[&tab].get_display_area().rows);
+        let told = screen.core.native_render_clients[&CLIENT].top_rows();
+        let answer = Size {
+            cols: 80,
+            rows: 24 + told - 1,
+        };
+        screen.set_client_size(CLIENT, answer).unwrap();
+    }
+    seen
+}
+
+/// A tab is laid out for the rows its own top rows give the window, not those the tab it
+/// replaced left there, so its panes get the window's answer as their only size.
+#[test]
+fn switching_tabs_lays_each_out_for_its_own_rows_beside_the_notch() {
+    let mut window = notch_window_with_tabs([2, 1], None);
+    let screen = &mut window.screen;
+    assert_eq!(rows_until_the_window_answers(screen), [24, 24, 24]);
+    screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+    assert_eq!(rows_until_the_window_answers(screen), [25, 25, 25]);
+    screen.go_to_tab(TabNumber::new(2), CLIENT).unwrap();
+    assert_eq!(rows_until_the_window_answers(screen), [24, 24, 24]);
+}
+
+/// A pane over the whole screen takes the bar's extra rows away in the frame that shows it,
+/// and leaving it gives them back the same way.
+#[test]
+fn fullscreen_over_the_bar_lays_the_tab_out_once() {
+    let mut window = notch_window_with_tabs([1, 2], None);
+    let screen = &mut window.screen;
+    assert_eq!(rows_until_the_window_answers(screen), [25, 25, 25]);
+    let terminal = PaneId::Terminal(TerminalId::new(2));
+    let tab = screen.core.tabs.get_mut(&TabId::new(1)).unwrap();
+    tab.toggle_pane_no_ui_fullscreen(terminal);
+    assert_eq!(rows_until_the_window_answers(screen), [24, 24, 24]);
+    let tab = screen.core.tabs.get_mut(&TabId::new(1)).unwrap();
+    tab.toggle_pane_no_ui_fullscreen(terminal);
+    assert_eq!(rows_until_the_window_answers(screen), [25, 25, 25]);
+}
+
+/// An ordinary terminal adds no rows beside its cutout, so only the notch window's size moves
+/// with the tab, and the tab still fits the smaller of the two.
+#[test]
+fn only_notch_windows_add_rows_for_a_tab() {
+    let mut window = notch_window_with_tabs([1, 2], Some(24));
+    let screen = &mut window.screen;
+    // Both viewers start at the top, so the bar keeps its two rows beside the notch.
+    assert_eq!(rows_until_the_window_answers(screen), [24, 24, 24]);
+    let tab = TabId::new(1);
+    assert_eq!(screen.core.tabs[&tab].top_rows(CLIENT), 2);
+    let other = ClientId::new(2);
+    let reported = screen.core.client_sizes[&other];
+    assert_eq!(screen.client_size_for_tab(other, tab, reported), reported);
+    assert_eq!(
+        screen
+            .client_size_for_tab(CLIENT, tab, screen.core.client_sizes[&CLIENT])
+            .rows,
+        25
+    );
+    screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+    assert_eq!(rows_until_the_window_answers(screen), [24, 24, 24]);
+    assert_eq!(screen.core.client_sizes[&CLIENT].rows, 24);
+}

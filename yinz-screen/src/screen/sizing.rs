@@ -9,6 +9,10 @@ use yinz_types::pane_size::Size;
 impl Screen {
     pub fn set_client_size(&mut self, client_id: ClientId, size: Size) -> Result<()> {
         self.core.client_sizes.insert(client_id, size);
+        // A window answers the top rows it was last told with this size, so those are the rows
+        // it holds. One told after it sent this size answers with another resize.
+        let band_rows = self.client_band_rows(client_id);
+        self.core.reported_band_rows.insert(client_id, band_rows);
         self.permission_surfaces_changed();
         if self.update_pixel_dimensions(client_id, PixelDimensions::default()) {
             self.resize_pty_all_panes()
@@ -23,17 +27,55 @@ impl Screen {
 
     /// The smallest bounds among the connected interactive clients `counts` selects.
     pub(super) fn min_client_size(&self, counts: impl Fn(&ClientId) -> bool) -> Option<Size> {
+        self.min_client_size_by(counts, |_, size| size)
+    }
+
+    /// The smallest bounds among the clients `counts` selects, each size first passed through
+    /// `size_of`.
+    pub(super) fn min_client_size_by(
+        &self,
+        counts: impl Fn(&ClientId) -> bool,
+        size_of: impl Fn(ClientId, Size) -> Size,
+    ) -> Option<Size> {
         let connected = self.core.connected_clients.borrow();
         connected
             .iter()
             .filter(|client_id| self.core.bus.senders.session.owns_attachment(**client_id))
             .filter(|client_id| !self.core.watcher_clients.contains_key(client_id))
             .filter(|client_id| counts(client_id))
-            .filter_map(|client_id| self.core.client_sizes.get(client_id).copied())
+            .filter_map(|client_id| {
+                let size = self.core.client_sizes.get(client_id).copied()?;
+                Some(size_of(*client_id, size))
+            })
             .reduce(|acc, size| Size {
                 rows: acc.rows.min(size.rows),
                 cols: acc.cols.min(size.cols),
             })
+    }
+
+    /// `size`, the grid `client` last reported, as it will be once `client`'s window shows tab
+    /// `tab_id`: without the rows it added beside its cutout for the tab it reported for, and
+    /// with those `tab_id`'s top rows will have it add. Laying a tab out at this size before
+    /// the window answers is what spares its panes a resize for each.
+    pub(super) fn client_size_for_tab(&self, client: ClientId, tab_id: TabId, size: Size) -> Size {
+        let Some(tab) = self.core.tabs.get(&tab_id) else {
+            return size;
+        };
+        if !self.core.native_render_clients.contains_key(&client) {
+            return size;
+        }
+        let reported = self
+            .core
+            .reported_band_rows
+            .get(&client)
+            .copied()
+            .unwrap_or(0);
+        let rows = size
+            .rows
+            .saturating_sub(reported)
+            .saturating_add(self.band_rows_for(client, tab.top_rows(client)))
+            .max(1);
+        Size { rows, ..size }
     }
 
     pub(super) fn surface_size(&self) -> Size {

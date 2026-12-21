@@ -281,16 +281,25 @@ impl Screen {
     /// cutout: all but the first of those its last frame named. A window that no longer reports
     /// a cutout took them away before it heard otherwise.
     pub(super) fn client_band_rows(&self, client: ClientId) -> usize {
+        self.core
+            .native_render_clients
+            .get(&client)
+            .map_or(0, |state| self.band_rows_for(client, state.top_rows()))
+    }
+
+    /// The rows `client`'s window adds to its grid when told a tab has `top_rows` top rows:
+    /// all but the first of those that fit beside its cutout. Only native windows add any.
+    pub(super) fn band_rows_for(&self, client: ClientId, top_rows: usize) -> usize {
+        if !self.core.native_render_clients.contains_key(&client) {
+            return 0;
+        }
         let fitting = self
             .core
             .mode_info
             .get(&client)
             .and_then(|mode_info| mode_info.top_cutout)
             .map_or(1, |cutout| cutout.rows);
-        self.core
-            .native_render_clients
-            .get(&client)
-            .map_or(0, |state| state.top_rows().min(fitting).saturating_sub(1))
+        top_rows.min(fitting).saturating_sub(1)
     }
 
     pub fn update_sixel_support(&mut self, client_id: ClientId, supported: bool) -> Result<()> {
