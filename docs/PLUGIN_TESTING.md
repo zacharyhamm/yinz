@@ -51,7 +51,7 @@ Register each new Rust function in `builtin_cases!` in
 
 ```sh
 cargo x test -- -p yinz --features builtin-sdk-fixture --test portable_cli -E 'test(/^builtin_sdk_inspection_/) + test(/^shared_test_/)' --no-tests fail
-cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^installed_external_agent_provider$/)' --no-tests fail
+cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/^external_sessions::external_fixture_real_session_provider_events$/)' --no-tests fail
 ```
 
 ### Builtin web app
@@ -390,7 +390,7 @@ Run a tag with `cargo x integration-test -- --test plugin_testing -j 16 -E 'test
 | `strider` 1 | strider browses, searches, follows the pointer and opens a terminal | R | Unicode tree, search clear, double click after resize, open terminal in empty folder |
 | `tab_bar` 1 | tab bar follows renames, tab switches and groups and remains unselectable | - | Rename and switch groups, hide other group tabs, bars unselectable |
 
-The 17 `_stale` selectors repeat every row except context_menu and shared_test after reinstall. The ten former host wrappers repeated agent-policy, context-menu, all three bars, session/layout/plugin/configuration palettes and agent-exit. The portable CLI covers shared clients and departures. The legacy external provider and 24 Scheme web cases retain their source fixtures. The Rust session and HTTP tests below stage SDK peers for provider events and custom web routes. Add new SDK cases to the registration and this map together.
+The 17 `_stale` selectors repeat every row except context_menu and shared_test after reinstall. The ten former host wrappers repeated agent-policy, context-menu, all three bars, session/layout/plugin/configuration palettes and agent-exit. The portable CLI covers shared clients and departures. The Rust session and HTTP tests below stage SDK peers for provider events and custom web routes. Add new SDK cases to the registration and this map together.
 
 ## External plugin coverage
 
@@ -414,7 +414,7 @@ receive YINZ_TEST_EXAMPLES. Neither variable is required by installed plugins.
 | Scheme RPC service and implicit caller | external_fixture_real_session_rpc starts a disposable binary with two manifest peers, checks CLI blocking, source ID, stored rows, errors and reply size. Reload checks persisted rows. Root projects tests send unauthorized writes from the caller. |
 | CLI recipient, watcher and last-pane guard | cli, headless_plugins and last_pane exercise EOF, foreground focus, shared repaint after detach, reload, multipane child loss and guarded shell replacement. |
 | a_scheme_harness_spawns_an_agent_waits_on_it_prompts_it_and_sees_it_exit | external_fixture_agent_harness checks the reported terminal, exact paste, exit and reload. Its denied case omits RunCommands. The original covers Scheme helpers and interactive grants. |
-| `agent-provider.scm` and `secondary-agent.scm` | `external_fixture_real_session_provider_events` stages two shared SDK plugins and checks both `AgentProvidersChanged` snapshots and the final `GetAgentProviders` reply. `installed_external_agent_provider` separately exercises the Scheme helpers and terminal control. |
+| `agent-provider.scm` and `secondary-agent.scm` | `external_fixture_real_session_provider_events` stages two shared SDK plugins and checks both `AgentProvidersChanged` snapshots and the final `GetAgentProviders` reply. |
 | observe.scm, timezone pane/provider, image and one-shot panes | agent_service tests same-host and other-host replacement. client_timezone checks attached and disconnected clients and palette execution. kitty_graphics checks terminal bytes. |
 | clock, capabilities, forms, notification-policy, marker-project, palette-table and agent-waiting | rust-clock and rust-plugin-examples use Harness. Whole-app tests stage the programs for keyboard, hook, policy and provider behavior. The old forms input stays in yinz-steel/fixtures for evaluator parity. |
 | Transport, web-app, web-custom, web-sections, web-annotations | Host transport and restored publication tests stage manifest peers. HTTP tests use custom-web, native AgentView replies, remote duplication, authenticated sections and annotation redaction. SDK site tests cover filtering, order, escaping and duplicate replies. Browser sections use the same staged frontend. |
@@ -449,7 +449,7 @@ Run individual cases with
 
     cargo x test -p rust-plugin-examples
     cargo x test -p yinz-plugin-host -E 'test(plugin_fixtures_and_examples)' --no-tests fail
-    cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/external_fixture_|installed_external_agent_provider|builtin_inventory/)' --no-tests fail
+    cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/external_fixture_|builtin_inventory/)' --no-tests fail
     cargo x test -p yinz-plugin-host -E 'test(/manifest_runner::|plugin_tests::|web_transport_|web_startup_|external_fixture_/)'
     cargo x integration-test -j 16 -E 'test(/external_fixture_|web_sections_|web_agents_|web_sdk_|web_custom_|web_startup_/)'
 

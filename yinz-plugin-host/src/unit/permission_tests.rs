@@ -2888,3 +2888,67 @@ fn manifest_location_synchronous_grant_uses_selected_identity() {
         .unwrap()
         .contains(&PermissionType::ReadFiles));
 }
+
+#[test]
+fn retired_plugin_tests_refuse_once_for_the_requesting_instance() {
+    use yinz_runtime::channels::{unbounded, SenderWithContext};
+    use yinz_types::data::Event;
+
+    let mut env = crate::test_env::test_env();
+    env.generation = Some(42);
+    env.client_id = crate::ClientId::new(7);
+    let (sender, events) = unbounded();
+    env.senders.to_plugin = Some(SenderWithContext::new(sender));
+    let test = |id: &str| PluginCommand::TestPlugin {
+        name: "peer".into(),
+        options: Default::default(),
+        request_id: id.into(),
+    };
+    let long = "x".repeat(257);
+    for (command, id, reason) in [
+        (test("start"), "start", "plugin.kdl"),
+        (
+            PluginCommand::CancelPluginTest("unknown".into()),
+            "unknown",
+            "plugin.kdl",
+        ),
+        (test(""), "", "1 to 256 bytes"),
+        (
+            PluginCommand::CancelPluginTest(long.clone()),
+            long.as_str(),
+            "1 to 256 bytes",
+        ),
+    ] {
+        *env.permissions.lock().unwrap() = None;
+        assert_eq!(
+            check_command_permission(&env, &command),
+            (
+                PermissionStatus::Denied,
+                Some(PermissionType::AuthorPlugins)
+            )
+        );
+        run_plugin_command(&mut env, command.clone()).unwrap();
+        assert!(events.is_empty());
+
+        *env.permissions.lock().unwrap() = Some(HashSet::from([PermissionType::AuthorPlugins]));
+        run_plugin_command(&mut env, command).unwrap();
+        let crate::PluginInstruction::PluginEvent(
+            plugin,
+            client,
+            generation,
+            Event::CustomMessage(key, payload),
+        ) = events.try_recv().unwrap().0
+        else {
+            panic!("expected a test refusal")
+        };
+        assert_eq!(
+            (plugin, client, Some(generation)),
+            (env.plugin_id, env.client_id, env.generation)
+        );
+        assert_eq!(key, format!("__yinz_plugin_test:{id}"));
+        let result: Result<yinz_types::authoring::PluginTestReport, String> =
+            serde_json::from_str(&payload).unwrap();
+        assert!(result.unwrap_err().contains(reason));
+        assert!(events.is_empty());
+    }
+}

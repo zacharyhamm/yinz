@@ -31,13 +31,17 @@ pub fn is_git_descriptor(name: &str) -> bool {
 
 /// Check the original selector before an alias can hide a retired entrypoint.
 pub fn validate_selector(name: &str) -> Result<(), PluginsConfigError> {
+    check_selector(name, true)
+}
+
+fn check_selector(name: &str, resolve: bool) -> Result<(), PluginsConfigError> {
     if is_git_descriptor(name) {
         return git_location(name).map(|_| ());
     }
     validate_path(Path::new(name))?;
     if name.contains(':')
         && let Err(error @ PluginsConfigError::UnsupportedSchemePlugin(_)) =
-            run_plugin_from_url(name)
+            parse_location(name, None, resolve)
     {
         return Err(error);
     }
@@ -67,7 +71,7 @@ pub fn validate_request(request: &RunPluginOrAlias) -> Result<(), PluginsConfigE
     match request {
         RunPluginOrAlias::RunPlugin(run) => validate_run(run),
         RunPluginOrAlias::Alias(alias) => {
-            validate_path(Path::new(&alias.name))?;
+            check_selector(&alias.name, false)?;
             if let Some(run) = &alias.run_plugin {
                 validate_run(run)?;
             }

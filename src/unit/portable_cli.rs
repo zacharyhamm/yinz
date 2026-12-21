@@ -3103,7 +3103,7 @@ fn builtin_sdk_inspection_offline() {
     let scheme = "(define value 1)\n";
     let config = root.join("config.kdl");
     let aliases = format!(
-        "user_plugin_dir {managed:?}\nplugins {{ sdk location=\"yinz:%74est-fixture\"; scheme location=\"file:{0}\"; }}\n",
+        "user_plugin_dir {managed:?}\nplugins {{ sdk location=\"yinz:%74est-fixture\"; \"old.scm\" location=\"yinz:test-fixture\"; scheme location=\"file:{0}\"; }}\n",
         source.display(),
     );
     fs::write(&config, &aliases).unwrap();
@@ -3259,6 +3259,7 @@ fn builtin_sdk_inspection_offline() {
     fs::write(log_dir.join("yinz.log"), format!(
         "old test-fixture.scm\n{builtin_line}{file_line}{nested_line}{unrelated} unrelated history\n"
     )).unwrap();
+    failure(run(&["log", "old.scm", "--json"]), "plugin.kdl");
     for (target, expected) in [
         ("test-fixture", &builtin_line),
         ("sdk", &builtin_line),

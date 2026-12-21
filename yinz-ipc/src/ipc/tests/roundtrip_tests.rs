@@ -7120,11 +7120,11 @@ fn legacy_scheme_git_alias_preserves_absence_and_rejects_present_invalid_runs() 
             revision: Some(GitRevision::Branch("main".into())),
         })
     };
-    let wire = |run_plugin| {
+    let wire = |name: &str, run_plugin| {
         let msg = ClientToServerMsg::Action {
             action: Action::NewTiledPluginPane {
                 plugin: RunPluginOrAlias::Alias(PluginAlias {
-                    name: "peer".into(),
+                    name: name.into(),
                     run_plugin,
                     ..Default::default()
                 }),
@@ -7141,11 +7141,29 @@ fn legacy_scheme_git_alias_preserves_absence_and_rejects_present_invalid_runs() 
         let bytes = Proto::try_from(msg).unwrap().encode_to_vec();
         crate::ipc::convert_client_message(Proto::decode(bytes.as_slice()).unwrap(), &bytes)
     };
+    for name in ["file:/tmp/old%2Escm", "git://plugin?repo=%2Ftmp%2Ftools"] {
+        let ClientToServerMsg::RetiredPlugin(reason) = wire(name, None).unwrap() else {
+            panic!("retired selector reached dispatch: {name}")
+        };
+        assert!(reason.contains("plugin.kdl"), "{reason}");
+    }
+    for name in [
+        "git:tools",
+        "git://plugin?repo=https%3A%2F%2Fexample.com%2Fp.git&entrypoint=plugin.kdl&branch=release.scm",
+    ] {
+        assert!(matches!(
+            wire(name, None).unwrap(),
+            ClientToServerMsg::Action { .. }
+        ));
+    }
     for entry in ["src/main.scm", ""] {
-        let result = wire(Some(RunPlugin {
-            location: git(entry),
-            ..Default::default()
-        }));
+        let result = wire(
+            "peer",
+            Some(RunPlugin {
+                location: git(entry),
+                ..Default::default()
+            }),
+        );
         if entry.is_empty() {
             let error = result.unwrap_err();
             assert!(format!("{error:#}").contains("plugin.kdl"), "{error:#}");
@@ -7178,7 +7196,7 @@ fn legacy_scheme_git_alias_preserves_absence_and_rejects_present_invalid_runs() 
                     ..
                 },
             ..
-        } = wire(run.clone()).unwrap()
+        } = wire("peer", run.clone()).unwrap()
         else {
             panic!("lost alias")
         };

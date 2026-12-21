@@ -1852,6 +1852,7 @@ fn run_plugins(
             configuration_json,
             json,
         } => {
+            yinz_runtime::plugin_location::validate_selector(&name)?;
             let mut inspector = PluginInspector::select(paths, opts);
             let status = inspector.inspect(
                 &name,
