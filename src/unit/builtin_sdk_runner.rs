@@ -60,13 +60,12 @@ fn builtin_sdk_runner_default_cli() -> Result<()> {
     assert!(listing.status.success(), "{listing:?}");
     let listing: serde_json::Value = serde_json::from_slice(&listing.stdout)?;
     let builtins = listing["builtins"].as_array().unwrap();
-    assert!(builtins.iter().any(|row| row["location"] == "yinz:strider"));
-    assert!(builtins.iter().all(|row| {
-        row["location"] != "yinz:test-fixture"
-            && row["location"] != "yinz:test-fixture-unknown"
-            && row["location"] != "yinz:repl"
-    }));
+    assert_eq!(builtins.len(), yinz_builtins::BUILTINS.len());
     for builtin in yinz_builtins::BUILTINS {
+        assert!(builtins.contains(&serde_json::json!({
+            "location": format!("yinz:{}", builtin.tag),
+            "runner_kind": "sdk",
+        })));
         // The check fails when this executable has no factory for a registered SDK builtin.
         let check = command(root)
             .args(["plugins", "check", &format!("yinz:{}", builtin.tag)])

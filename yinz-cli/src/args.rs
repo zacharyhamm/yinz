@@ -15,6 +15,8 @@ use {
 };
 use {yinz_types::data::InputMode, yinz_types::data::UnblockCondition};
 
+const SKIP_PLUGIN_CACHE_HELP: &str = "Compatibility no-op. Rebuild and restage external plugins or use the manifest build command. Rebuild Yinz for builtins.";
+
 const fn ansi(color: AnsiColor) -> Style {
     Style::new().fg_color(Some(Color::Ansi(color)))
 }
@@ -1529,8 +1531,7 @@ pub enum Sessions {
         #[clap(long, requires("in_place"))]
         close_replaced_pane: bool,
 
-        /// Skip the memory and HD cache and force recompile of the plugin (good for development)
-        #[clap(short, long)]
+        #[clap(short, long, help = SKIP_PLUGIN_CACHE_HELP)]
         skip_plugin_cache: bool,
         /// The x coordinates if the pane is floating as a bare integer (eg. 1) or percent (eg. 10%)
         #[clap(short, long, requires("floating"))]
@@ -2007,7 +2008,7 @@ pub enum CliAction {
         #[clap(long, value_name = "JSON", value_parser = parse_configuration_json, conflicts_with = "configuration")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         configuration_json: Option<PluginUserConfiguration>,
-        #[clap(long, value_parser)]
+        #[clap(long, value_parser, help = SKIP_PLUGIN_CACHE_HELP)]
         skip_plugin_cache: bool,
         /// The x coordinates if the pane is floating as a bare integer (eg. 1) or percent (eg. 10%)
         #[clap(short, long, requires("floating"))]
@@ -2490,7 +2491,7 @@ pub enum CliAction {
         #[clap(long, value_name = "JSON", value_parser = parse_configuration_json, conflicts_with = "configuration")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         configuration_json: Option<PluginUserConfiguration>,
-        #[clap(short, long, value_parser)]
+        #[clap(short, long, value_parser, help = SKIP_PLUGIN_CACHE_HELP)]
         skip_plugin_cache: bool,
         /// Target a specific tab by ID
         #[clap(long, value_parser, conflicts_with("in_place"))]
@@ -2523,7 +2524,7 @@ pub enum CliAction {
         #[clap(long, value_name = "JSON", value_parser = parse_configuration_json, conflicts_with = "configuration")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         configuration_json: Option<PluginUserConfiguration>,
-        #[clap(short, long, value_parser)]
+        #[clap(short, long, value_parser, help = SKIP_PLUGIN_CACHE_HELP)]
         skip_plugin_cache: bool,
         #[clap(
             long,
@@ -2648,8 +2649,7 @@ tail -f /tmp/my-live-logfile | yinz action pipe --name logs --plugin file:/path/
         /// Launch a new plugin even if one is already running
         #[clap(short('l'), long, display_order(5))]
         force_launch_plugin: bool,
-        /// If launching a new plugin, skip cache and force-compile the plugin
-        #[clap(short('s'), long, display_order(6))]
+        #[clap(short('s'), long, display_order(6), help = SKIP_PLUGIN_CACHE_HELP)]
         skip_plugin_cache: bool,
         /// If launching a plugin that declares a pane, should it be floating or not, defaults
         /// to floating

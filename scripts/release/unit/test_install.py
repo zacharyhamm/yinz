@@ -47,12 +47,16 @@ class InstallTests(unittest.TestCase):
         (self.plugins / "agent-opencode.scm").write_text("stale")
         plugin.write_text("old plugin")
         self.assertEqual((plugin.parent / "vendor/LICENSE-htm.txt").read_text(), "license")
-        unrelated = plugin.parent / "user.scm"
-        unrelated.write_text("keep me")
+        builtins = self.data_dir / "plugins/builtins"
+        preserved = [builtins / "web.scm", builtins / "user.ss", builtins / "user.sld",
+                     plugin.parent / "user.scm", plugin.parent / "notes.txt"]
+        for path in preserved:
+            path.write_bytes(path.name.encode() + b"\r\n")
         self.explicit()
         self.assertFalse((self.data_dir / "plugins/builtins/agent-opencode.scm").exists())
         self.assertEqual(plugin.read_text(), "new plugin")
-        self.assertEqual(unrelated.read_text(), "keep me")
+        for path in preserved:
+            self.assertEqual(path.read_bytes(), path.name.encode() + b"\r\n")
         self.assertEqual((self.bin_dir / "yinz").read_bytes(), self.binary.read_bytes())
         self.assertTrue(os.access(self.bin_dir / "yinz", os.X_OK))
 

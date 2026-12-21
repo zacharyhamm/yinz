@@ -12,7 +12,16 @@ Run these commands from the repository root. The Rust tests in
 `yinz-integration-tests/tests/unit/builtin_sessions/` install the shipped assets
 and exercise SDK plugins through disposable servers. Stale cases reinstall over
 invalid Scheme entrypoints and drivers. The inventory compares the executed cases
-with the production registry. Agent-service runs through new-agent and context-menu.
+with the production registry and rejects nested `.scm`, `.ss` and `.sld` files
+in a clean installation. Use the following commands to check registry identity,
+factory availability and the locked dependency inventory.
+
+```sh
+cargo x test -p yinz-builtins -p yinz -E 'test(/registry_lookup_is_exact|builtin_sdk_runner_default_cli/)' --no-tests fail
+cargo x test -p xtask -E 'test(/workspace_excludes_retired_engine|retired_engine_inventory/)' --no-tests fail
+```
+
+Agent-service runs through new-agent and context-menu.
 See [the scenario map](#installed-sdk-scenario-map) for individual cases.
 
 Run the native selection separately from external suites.

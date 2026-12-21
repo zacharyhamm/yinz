@@ -1370,7 +1370,7 @@ fn plugin_runners_invalid_layer() {
         if bad.starts_with("steel") {
             assert!(error
                 .error_message
-                .contains("Select a v1 runner in plugin.kdl"));
+                .contains("Steel is retired. Remove or rename the steel key in plugin_runners, then update affected plugin.kdl files to use exec or a configured v1 runner"));
         }
         assert!(
             error.offset.is_some_and(|v| v > 0) && error.len.is_some_and(|v| v > 0),

@@ -252,6 +252,12 @@ One SQLite `plugin-data.db` serves all local servers using the same data directo
 
 ## Plugins, hooks, and skills
 
+The 21 builtin SDK factories ship in the binary. Rebuild Yinz for code changes
+and install web static assets separately. External plugins run as v1 processes
+declared in `plugin.kdl`. See [migration](docs/PLUGINS.md#migrating-from-steel)
+and [per-plugin checks](docs/PLUGIN_TESTING.md#installed-builtin-coverage).
+Keep historical trace keys stable when editing replay tests.
+
 - Before changing the plugin runtime or SDK, read
   [its local instructions](yinz-plugin-host/src/plugin_process/CLAUDE.md).
 - For Kitty graphics conformance, read

@@ -14,7 +14,7 @@ use yinz_types::{
 };
 
 #[test]
-fn shared_test_actual_wasm_steel_acting_clients_render_sweeps_and_actions() {
+fn shared_test_sdk_acting_clients_render_sweeps_and_actions() {
     let _reference_trace = super::reference_trace::Scenario::new(
         "shared_test_actual_wasm_steel_acting_clients_render_sweeps_and_actions",
     );

@@ -86,12 +86,37 @@ The listener binds to loopback. For access from a phone, expose it to your
 tailnet with Tailscale Serve, never Funnel. Setup, security policy, the builtin
 app's behavior and `yinz web status` are documented in [WEB.md](docs/WEB.md).
 
+## Unreleased changes
+
+Yinz now runs all 21 builtins through Rust SDK factories compiled into the
+binary. Use `yinz plugins list` to see their `yinz:` locations.
+
+| Pane policy | Builtin tags |
+| --- | --- |
+| Always | `agent-exit`, `configuration`, `multiple-select`, `quit-confirmation`, `shared-test`, `strider`, `compact-bar`, `tab-bar`, `status-bar` |
+| Unless `duplicate_focused="true"` | `new-agent` |
+| Headless | `context-menu`, `agent-policy`, `layout-palette`, `plugin-palette`, `link`, `file-finder`, `agent-service`, `project-store`, `session-palette`, `configuration-palette`, `web` |
+
+Rebuild Yinz to change builtin code. The web frontend still needs the
+[separately installed static files](#install). External plugins run as
+protocol v1 processes selected by a manifest.
+
 ## Migrating from Steel
+
+Yinz no longer includes the Steel engine, `yinz:repl`, or the local or remote
+`yinz repl` command. For `yinz:agent-opencode` and old provider hooks, follow
+[OpenCode cleanup](docs/AGENT_CLI.md#cleaning-up-an-older-opencode-installation).
 
 External Scheme plugins and the Steel SDK have been retired. Yinz leaves
 `.scm`, `.ss` and `.sld` files in place and ignores them during discovery.
 An explicit script reference fails even if a manifest has the same name.
-Keep your original files until you have verified the replacement.
+Back up your plugins and configuration on each host before editing.
+Remove or rename the reserved `steel` key in `plugin_runners` first.
+Then update affected manifests to use `runner "exec"` with a v1 executable
+or a [trusted configured runner](docs/PLUGIN_RUNNERS.md#configured-runner-example).
+Renaming a runner alone cannot convert Scheme code. See the
+[SDK migration table](docs/PLUGIN_SDK.md#porting-scheme-plugins) and
+[Rust clock](docs/PLUGINS.md#rust-clock) for a working example.
 
 Port the plugin to the Rust SDK or a public v1 runner. Declare its command,
 pane, workers, permissions and any agent provider JSON in `plugin.kdl`.
@@ -135,7 +160,9 @@ custom data directory, launch with `yinz --data-dir /path/to/data`. Install the
 entire archive: copying only the binary, including via cargo-binstall, does not
 install the web frontend.
 
-To build from this checkout, run:
+For a source build, install stable Rust and `protoc`. For development tests,
+install `cargo-nextest` and see the [plugin test guide](docs/PLUGIN_TESTING.md).
+Build and install from this checkout with the following command.
 
 ```sh
 cargo x install "$HOME/.local/bin/yinz"
@@ -158,7 +185,7 @@ cargo x install "$HOME/.local/bin/yinz" --low-memory
 ```
 
 Reinstalling replaces shipped web assets, including local edits. It preserves
-unrelated files and user plugins. The sources are installed before the binary.
+unrelated files and user plugins. The web assets are installed before the binary.
 Copying only the binary does not produce a complete installation. There is no
 embedded fallback or automatic runtime installation.
 

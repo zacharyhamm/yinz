@@ -698,6 +698,10 @@ their boundaries. The optional single `env` block takes unique nonempty names
 without `=`, each with one string value. An empty value is valid. NUL,
 annotations, properties and other children are invalid.
 
+When upgrading, remove or rename any `steel` key in the global block before
+editing manifests. Replace the script with a v1 program and select `exec`,
+or port it to a trusted configured runner and set its entrypoint.
+
 Defaults define no custom runners. The main file, site and user `config.d`
 files (sorted within each directory), then layout settings layer by name.
 A later definition replaces the entire command including its environment.

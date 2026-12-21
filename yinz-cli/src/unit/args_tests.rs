@@ -682,6 +682,37 @@ fn plugin_launch_help_explains_early_build_acknowledgement() {
 }
 
 #[test]
+fn skip_plugin_cache_help_and_parsing() {
+    for mut args in [
+        vec!["yinz", "plugin"],
+        vec!["yinz", "action", "new-pane"],
+        vec!["yinz", "action", "launch-plugin"],
+        vec!["yinz", "action", "launch-or-focus-plugin"],
+        vec!["yinz", "action", "pipe"],
+    ] {
+        args.push("--help");
+        let help = try_parse_cli(&args).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = help
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("--skip-plugin-cache Compatibility no-op. Rebuild and restage external plugins or use the manifest build command. Rebuild Yinz for builtins."), "{text}");
+        args.pop();
+        let command = *args.last().unwrap();
+        args.push("--skip-plugin-cache");
+        match command {
+            "plugin" => args.push("--"),
+            "new-pane" | "pipe" => args.push("--plugin"),
+            _ => {},
+        }
+        args.push("yinz:strider");
+        try_parse_cli(args).unwrap();
+    }
+}
+
+#[test]
 fn repl_is_not_a_command() {
     for args in [
         &["yinz", "repl"][..],

@@ -19,3 +19,6 @@ xshell = { version = "0.2.7", default-features = false }
 [[test]]
 name = "plugin_schema_cli"
 path = "src/unit/plugin_schema_cli.rs"
+
+[dev-dependencies]
+toml = "0.9"

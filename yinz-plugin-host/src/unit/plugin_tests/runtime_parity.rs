@@ -97,7 +97,7 @@ impl WasmReference {
             .trace
             .replay(input, |command| (self.responder)(command));
         if rendering {
-            // Steel publishes only the final cursor with the accepted frame.
+            // The SDK publishes only the final cursor with the accepted frame.
             let mut cursor = None;
             commands.retain(|command| {
                 if command.get("ShowCursor").is_some() {

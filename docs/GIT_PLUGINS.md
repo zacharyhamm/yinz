@@ -6,6 +6,10 @@ in `yinz plugins docs guide`. For session-free tests use the [Rust SDK
 Harness](PLUGIN_SDK.md#rust-sdk) in `yinz plugins docs sdk`. Run [manifest integration tests](PLUGIN_TESTING.md#external-plugin-coverage)
 with a local fixture as described in `yinz plugins docs testing`.
 
+When migrating a Git alias, commit the port and its manifest to the selected
+revision and change the entrypoint from the old script to the repository-relative
+manifest path. Review the executable and build command before loading it.
+
 Declare repository plugins in the `plugins` block of your configuration:
 
 ```kdl

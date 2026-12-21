@@ -6716,6 +6716,7 @@ dependencies = [
  "prost-build",
  "serde_json",
  "tempfile",
+ "toml",
  "which",
  "xflags",
  "xshell",

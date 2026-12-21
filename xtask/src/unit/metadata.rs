@@ -1138,28 +1138,188 @@ fn workspace_excludes_retired_engine() {
     .read()
     .unwrap();
     let graph: Value = serde_json::from_str(&metadata).unwrap();
-    let check = |text: &str| {
-        for name in [
-            "yinz-steel",
-            "yinz_steel",
-            "steel-core",
-            "steel_core",
-            "steel-parser",
-            "steel-derive",
-            "steel-gen",
-            "steel-quickscope",
-            "zacharyhamm/steel",
-            "steel_history",
-        ] {
-            assert!(!text.contains(name), "retired dependency or target {name}");
-        }
-    };
-    check(&metadata);
-    check(&fs::read_to_string(root.join("Cargo.lock")).unwrap());
+    check_inventory(&graph).unwrap();
+    let lock: Value =
+        toml::from_str(&fs::read_to_string(root.join("Cargo.lock")).unwrap()).unwrap();
+    for package in lock["package"].as_array().unwrap() {
+        check_identity(package).unwrap();
+    }
     for pkg in graph["packages"].as_array().unwrap() {
         if pkg["source"].is_null() {
-            check(&fs::read_to_string(pkg["manifest_path"].as_str().unwrap()).unwrap());
+            let path = pkg["manifest_path"].as_str().unwrap();
+            check_manifest(&fs::read_to_string(path).unwrap()).unwrap();
         }
     }
     assert!(!root.join("yinz-steel").exists());
+}
+
+fn check_name(name: &str) -> anyhow::Result<()> {
+    let normalized = name.to_ascii_lowercase().replace('_', "-");
+    let retired = [
+        "yinz-steel",
+        "steel-core",
+        "steel-engine",
+        "steel-cli",
+        "steel-parser",
+        "steel-derive",
+        "steel-gen",
+        "steel-quickscope",
+        "steel-history",
+        "steel-sdk",
+        "steel-runner",
+        "steel-compiler",
+        "steel-repl",
+        "steel-interpreter",
+        "steel-language-server",
+        "steel-doc",
+        "steel-bytecode",
+        "steel-ffi",
+        "cargo-steel",
+    ];
+    anyhow::ensure!(
+        normalized != "steel"
+            && !retired.iter().any(|base| normalized
+                .strip_prefix(base)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))),
+        "retired dependency or target {name}"
+    );
+    Ok(())
+}
+
+fn check_source(source: &str) -> anyhow::Result<()> {
+    let repo = source
+        .split(['?', '#'])
+        .next()
+        .unwrap()
+        .trim_end_matches('/');
+    if !repo.contains("://") || repo.contains("file://") {
+        return Ok(());
+    }
+    check_name(repo.rsplit('/').next().unwrap().trim_end_matches(".git"))
+}
+
+fn check_identity(item: &Value) -> anyhow::Result<()> {
+    for field in ["name", "rename", "package"] {
+        if let Some(name) = item[field].as_str() {
+            check_name(name)?;
+        }
+    }
+    for field in ["source", "git"] {
+        if let Some(source) = item[field].as_str() {
+            check_source(source)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_inventory(graph: &Value) -> anyhow::Result<()> {
+    for pkg in graph["packages"].as_array().unwrap() {
+        check_identity(pkg)?;
+        for dep in pkg["dependencies"].as_array().unwrap() {
+            check_identity(dep)?;
+        }
+        for target in pkg["targets"].as_array().unwrap() {
+            for kind in target["kind"].as_array().unwrap() {
+                check_name(kind.as_str().unwrap())?;
+            }
+            check_identity(target).with_context(|| format!("target kind {}", target["kind"]))?;
+        }
+    }
+    for node in graph["resolve"]["nodes"].as_array().unwrap() {
+        for edge in node["deps"].as_array().unwrap() {
+            check_identity(edge)?;
+        }
+    }
+    Ok(())
+}
+
+// Cargo omits unused workspace dependencies and patches from its resolved graph.
+fn check_manifest(text: &str) -> anyhow::Result<()> {
+    fn declarations(table: &Value) -> anyhow::Result<()> {
+        if let Some(deps) = table.as_object() {
+            for (alias, spec) in deps {
+                check_name(alias)?;
+                check_identity(spec)?;
+            }
+        }
+        Ok(())
+    }
+    let manifest: Value = toml::from_str(text)?;
+    declarations(&manifest["workspace"]["dependencies"])?;
+    if let Some(patches) = manifest["patch"].as_object() {
+        for (source, deps) in patches {
+            check_source(source)?;
+            declarations(deps)?;
+        }
+    }
+    for scope in std::iter::once(&manifest).chain(
+        manifest["target"]
+            .as_object()
+            .into_iter()
+            .flat_map(|targets| targets.values()),
+    ) {
+        for field in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            declarations(&scope[field])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retired_engine_inventory() {
+    let path = "/example/yinz-steel";
+    let clean = json!({
+        "packages": [{"name":"steelworks", "manifest_path":path, "id":path,
+            "dependencies":[{"name":"tools","path":path}],
+            "targets":[{"name":"tools","kind":["lib"],"src_path":path}]}],
+        "resolve":{"nodes":[{"id":path,"deps":[{"name":"tools","pkg":path}]}]}
+    });
+    check_inventory(&clean).unwrap();
+    for (pointer, bad) in [
+        ("/packages/0/name", "steel-core"),
+        (
+            "/packages/0/source",
+            "git+https://github.com/mattwparas/steel.git#abc",
+        ),
+        ("/packages/0/dependencies/0/name", "steel_parser"),
+        ("/packages/0/dependencies/0/rename", "yinz_steel_sdk"),
+        (
+            "/packages/0/dependencies/0/source",
+            "https://github.com/zacharyhamm/steel?branch=main",
+        ),
+        ("/resolve/nodes/0/deps/0/name", "steel_history"),
+    ] {
+        let mut graph = clean.clone();
+        let (parent, field) = pointer.rsplit_once('/').unwrap();
+        graph.pointer_mut(parent).unwrap()[field] = json!(bad);
+        assert!(check_inventory(&graph).is_err(), "{pointer}");
+    }
+    let mut graph = clean.clone();
+    graph["packages"][0]["targets"][0]["kind"] = json!(["steel_runner"]);
+    assert!(check_inventory(&graph).is_err());
+    for kind in ["bin", "example", "test", "bench"] {
+        let mut graph = clean.clone();
+        graph["packages"][0]["targets"][0] = json!({"kind":[kind],"name":"steel-compiler"});
+        assert!(check_inventory(&graph).is_err(), "{kind}");
+    }
+    check_manifest("# steel-core\n[dependencies]\ntools = {path='/example/yinz-steel'}").unwrap();
+    assert!(check_manifest(
+        "[dependencies]\ntools = {package='steel-core', version='1', optional=true}"
+    )
+    .is_err());
+    assert!(check_manifest("[workspace.dependencies]\nsteel_sdk = '1'").is_err());
+    assert!(check_manifest(
+        "[patch.crates-io]\ntools = {git='https://github.com/zacharyhamm/steel'}"
+    )
+    .is_err());
+    for section in [
+        "workspace.dependencies",
+        "patch.crates-io",
+        "target.'cfg(unix)'.dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+    ] {
+        let text = format!("[{section}]\ntools = {{ package='steel_runner', version='1' }}");
+        assert!(check_manifest(&text).is_err(), "{section}");
+    }
 }

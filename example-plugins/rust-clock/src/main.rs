@@ -1,3 +1,5 @@
+//! Stage the binary beside plugin.kdl after each build. The fixed probe uses RunCommands.
+
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
     run,

@@ -74,7 +74,7 @@ pub(crate) fn parse(doc: &KdlDocument) -> Result<PluginRunners, ConfigError> {
         if name == "steel" {
             return Err(invalid(
                 node,
-                "Steel is retired. Select a v1 runner in plugin.kdl",
+                "Steel is retired. Remove or rename the steel key in plugin_runners, then update affected plugin.kdl files to use exec or a configured v1 runner",
             ));
         }
         if name.is_empty() || name.contains('\0') || name == "exec" {

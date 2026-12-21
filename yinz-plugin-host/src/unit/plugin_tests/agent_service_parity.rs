@@ -119,7 +119,7 @@ fn pair_configured(
 ) -> (Pair, Arc<AtomicU64>, Arc<DataHost>, Arc<DataHost>) {
     let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
     let (wasm, wh) = host(clock.clone(), session.clone(), configured);
-    let (steel, sh) = host(clock.clone(), session.clone(), configured);
+    let (sdk, sh) = host(clock.clone(), session.clone(), configured);
     (
         Pair::with_hosts(
             "agent-service",
@@ -130,7 +130,7 @@ fn pair_configured(
         ),
         clock,
         wasm,
-        steel,
+        sdk,
     )
 }
 fn message(name: &str, source: PipeSource, payload: Option<String>) -> PipeMessage {
@@ -176,7 +176,7 @@ pub(super) fn deliver(
 }
 
 #[test]
-fn agent_service_api_round_trips_with_scheme() {
+fn agent_service_api_round_trips_with_sdk() {
     use service_api::{AgentCounts, ReplySequence, Subscribers, Subscription};
     use yinz_types::agent::{AgentSource, AgentState};
 
@@ -239,12 +239,12 @@ fn agent_service_api_round_trips_with_scheme() {
     );
     let hellos = pipe_sends(service.take_commands(), wire::AGENT_HELLO);
     assert_eq!(hellos, [service_api::hello()]);
-    let scheme_hello = deliver(&hellos[0], source.clone(), None);
+    let sdk_hello = deliver(&hellos[0], source.clone(), None);
     let mut counts_sequence = ReplySequence::default();
     counts_sequence.select(service_api::service_from_sessions(std::slice::from_ref(
         &session,
     )));
-    assert!(counts_sequence.accept_hello(&scheme_hello));
+    assert!(counts_sequence.accept_hello(&sdk_hello));
 
     let mut snapshots = ReplySequence::default();
     snapshots.select(Some(service_id));
@@ -747,10 +747,10 @@ fn hook(name: &str, extra: Value) -> Event {
         raw: raw.to_string(),
     })
 }
-fn stored_equal(wasm: &DataHost, steel: &DataHost) {
-    compare_rows(wasm, steel, false);
+fn stored_equal(wasm: &DataHost, sdk: &DataHost) {
+    compare_rows(wasm, sdk, false);
 }
-fn compare_rows(wasm: &DataHost, steel: &DataHost, repeated_summary: bool) {
+fn compare_rows(wasm: &DataHost, sdk: &DataHost, repeated_summary: bool) {
     for entity in [
         "agent_run",
         "agent_run_entry",
@@ -796,7 +796,7 @@ fn compare_rows(wasm: &DataHost, steel: &DataHost, repeated_summary: bool) {
             }
             rows
         };
-        let actual = without_ids(steel);
+        let actual = without_ids(sdk);
         let mut expected = without_ids(wasm);
         // The archived web reply repeats the live summary. Runs::edit skips the unchanged header.
         if repeated_summary && entity == "agent_run" {
@@ -815,7 +815,7 @@ fn agent_service_actual_runtimes_match_hooks_prose_deduplication_and_persistence
     let _reference_trace = super::reference_trace::Scenario::new(
         "agent_service_actual_runtimes_match_hooks_prose_deduplication_and_persistence",
     );
-    let (mut pair, clock, wasm, steel) = pair_with_session(session(true));
+    let (mut pair, clock, wasm, sdk) = pair_with_session(session(true));
     pair.pipe(message(
         "agent_subscribe",
         PipeSource::Plugin(PluginId::new(7)),
@@ -855,7 +855,7 @@ fn agent_service_actual_runtimes_match_hooks_prose_deduplication_and_persistence
     ] {
         clock.fetch_add(100, Ordering::SeqCst);
         pair.event(hook(name, extra));
-        stored_equal(&wasm, &steel);
+        stored_equal(&wasm, &sdk);
     }
 }
 
@@ -864,7 +864,7 @@ fn agent_service_actual_runtimes_match_operation_authorization_and_registration(
     let _reference_trace = super::reference_trace::Scenario::new(
         "agent_service_actual_runtimes_match_operation_authorization_and_registration",
     );
-    let (mut pair, _, wasm, steel) = pair_with_session(session(true));
+    let (mut pair, _, wasm, sdk) = pair_with_session(session(true));
     for (source, payload) in [
         (
             PipeSource::Plugin(PluginId::new(8)),
@@ -912,10 +912,10 @@ fn agent_service_actual_runtimes_match_operation_authorization_and_registration(
         } else {
             pair.pipe(message);
         }
-        stored_equal(&wasm, &steel);
+        stored_equal(&wasm, &sdk);
     }
     let expected = wasm.changed();
-    let actual = steel.changed();
+    let actual = sdk.changed();
     assert_eq!(actual, expected);
     for event in expected {
         pair.event(event);
@@ -1024,7 +1024,7 @@ fn agent_service_actual_runtimes_match_live_and_archived_summary_replies() {
         "agent_service_actual_runtimes_match_live_and_archived_summary_replies",
     );
     for configured in [false, true] {
-        let (mut pair, clock, wasm, steel) = pair_configured(session(true), configured);
+        let (mut pair, clock, wasm, sdk) = pair_configured(session(true), configured);
         pair.pipe(message(
             "agent_subscribe",
             PipeSource::Plugin(PluginId::new(7)),
@@ -1066,7 +1066,7 @@ fn agent_service_actual_runtimes_match_live_and_archived_summary_replies() {
                 context,
             ));
         }
-        stored_equal(&wasm, &steel);
+        stored_equal(&wasm, &sdk);
         clock.fetch_add(100, Ordering::SeqCst);
         let commands = pair.event(hook("SessionEnd", json!({})));
         if configured {
@@ -1078,7 +1078,7 @@ fn agent_service_actual_runtimes_match_live_and_archived_summary_replies() {
                 context,
             ));
         }
-        compare_rows(&wasm, &steel, configured);
+        compare_rows(&wasm, &sdk, configured);
         let commands = pipe_commands(
             &mut pair,
             message(
@@ -1096,7 +1096,7 @@ fn agent_service_actual_runtimes_match_live_and_archived_summary_replies() {
                 context,
             ));
         }
-        compare_rows(&wasm, &steel, configured);
+        compare_rows(&wasm, &sdk, configured);
     }
 }
 fn summary_body() -> Vec<u8> {
@@ -1181,9 +1181,9 @@ fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership()
     );
     let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
     let wasm = DataHost::with_clock("agent-service-parity", clock.clone());
-    let steel = DataHost::with_clock("agent-service-parity", clock.clone());
+    let sdk = DataHost::with_clock("agent-service-parity", clock.clone());
     let mut run:agent_proto::agents::AgentRun=serde_json::from_value(json!({"id":"claude:conversation-1","pane_id":10,"yinz_session_name":"work","kind":"claude","session_id":"conversation-1","cwd":"/work/topic","started_at_ms":1000,"revision":1,"entries":[{"revision":1,"kind":"prompt","text":"Earlier work","created_at_ms":1000}]})).unwrap();
-    for data in [&wasm, &steel] {
+    for data in [&wasm, &sdk] {
         seed(data);
         data.apply(
             "shared:yinz",
@@ -1194,7 +1194,7 @@ fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership()
         "agent-service",
         BTreeMap::new(),
         service_host(&wasm, session(true), false),
-        service_host(&steel, session(true), false),
+        service_host(&sdk, session(true), false),
         Some(clock.clone()),
     );
     pair.pipe(message(
@@ -1206,7 +1206,7 @@ fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership()
         "UserPromptSubmit",
         json!({"prompt":"Continue after reload"}),
     ));
-    stored_equal(&wasm, &steel);
+    stored_equal(&wasm, &sdk);
     let rows = wasm.fetch(&FetchRequest {
         namespace: Some("shared:yinz".into()),
         ..agent_proto::agents::rows::run_by_id_request(&run.id)
@@ -1219,7 +1219,7 @@ fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership()
     run.host_id = "other-host".into();
     run.yinz_session_name = "other-session".into();
     run.pane_id = 88;
-    for data in [&wasm, &steel] {
+    for data in [&wasm, &sdk] {
         data.apply(
             "shared:yinz",
             &[agent_proto::agents::rows::run_mutation(
@@ -1231,7 +1231,7 @@ fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership()
     let event = Event::PaneUpdate(PaneManifest::default());
     assert_eq!(pair.sdk.update(&event), pair.wasm.update(&event));
     pair.commands();
-    stored_equal(&wasm, &steel);
+    stored_equal(&wasm, &sdk);
     let rows = wasm.fetch(&FetchRequest {
         namespace: Some("shared:yinz".into()),
         ..agent_proto::agents::rows::run_by_id_request(&run.id)
@@ -1375,7 +1375,7 @@ fn agent_service_actual_runtimes_match_tool_capture_partial_messages_and_context
     let _reference_trace = super::reference_trace::Scenario::new(
         "agent_service_actual_runtimes_match_tool_capture_partial_messages_and_context_clear",
     );
-    let (mut pair, clock, wasm, steel) = pair_with_session(session(true));
+    let (mut pair, clock, wasm, sdk) = pair_with_session(session(true));
     let mut tool:yinz_types::agent::AgentHook=serde_json::from_value(json!({"hook_event_name":"PreToolUse","session_id":"conversation-1","tool_name":"Bash","tool_use_id":"secret-call","tool_input":{"command":"echo token","password":"must-be-redacted"}})).unwrap();
     tool.tool_mut().tool_capture = (yinz_types::agent::tool_capture::prepare("claude", &tool))
         .map(Into::into)
@@ -1414,7 +1414,7 @@ fn agent_service_actual_runtimes_match_tool_capture_partial_messages_and_context
     ] {
         clock.fetch_add(100, Ordering::SeqCst);
         pair.event(hook(name, extra));
-        stored_equal(&wasm, &steel);
+        stored_equal(&wasm, &sdk);
     }
 }
 
@@ -1442,10 +1442,10 @@ fn agent_service_actual_runtimes_match_project_and_pane_operations() {
     );
     let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
     let wasm = DataHost::with_clock("agent-service-parity", clock.clone());
-    let steel = DataHost::with_clock("agent-service-parity", clock.clone());
+    let sdk = DataHost::with_clock("agent-service-parity", clock.clone());
     let project: agent_proto::projects::Project =
         serde_json::from_value(json!({"name":"project","root":"/work/topic"})).unwrap();
-    for data in [&wasm, &steel] {
+    for data in [&wasm, &sdk] {
         seed(data);
         data.apply(
             "shared:yinz",
@@ -1480,7 +1480,7 @@ fn agent_service_actual_runtimes_match_project_and_pane_operations() {
         "agent-service",
         BTreeMap::new(),
         service_host(&wasm, session.clone(), false),
-        service_host(&steel, session, false),
+        service_host(&sdk, session, false),
         Some(clock),
     );
     for (op, args) in [
@@ -1510,7 +1510,7 @@ fn agent_service_actual_runtimes_match_project_and_pane_operations() {
         ("pane_unpin", json!({"pane_id":"terminal_12"})),
     ] {
         action(&mut pair, op, args);
-        stored_equal(&wasm, &steel);
+        stored_equal(&wasm, &sdk);
     }
     // The SDK only prunes on a paired pane and tab report.
     pair.sdk
@@ -1518,7 +1518,7 @@ fn agent_service_actual_runtimes_match_project_and_pane_operations() {
         .update(actor(), Event::PaneUpdate(PaneManifest::default()))
         .unwrap();
     pair.event(Event::TabUpdate(vec![]));
-    stored_equal(&wasm, &steel);
+    stored_equal(&wasm, &sdk);
 }
 #[test]
 fn agent_service_actual_runtimes_match_remote_repository_refresh() {
@@ -1558,7 +1558,7 @@ fn agent_service_actual_runtimes_match_delayed_bootstrap_after_newer_pane_event(
         (data, responder)
     };
     let (wasm, wh) = make();
-    let (steel, sh) = make();
+    let (sdk, sh) = make();
     let mut pair = Pair::with_hosts(
         "agent-service",
         BTreeMap::new(),
@@ -1585,7 +1585,7 @@ fn agent_service_actual_runtimes_match_delayed_bootstrap_after_newer_pane_event(
         "UserPromptSubmit",
         json!({"prompt":"startup finished"}),
     ));
-    stored_equal(&wasm, &steel);
+    stored_equal(&wasm, &sdk);
 }
 
 #[test]

@@ -68,7 +68,7 @@ fn components(draw: impl Fn(usize, usize) -> String, expected: &str) {
 }
 
 #[test]
-fn sdk_ui_widgets_table_and_styled_text_match_steel_and_tile() {
+fn sdk_ui_widgets_table_and_styled_text_match_tile() {
     let table = tile::Table::new()
         .add_row(vec!["a", "b"])
         .add_row(vec!["c", "d"]);

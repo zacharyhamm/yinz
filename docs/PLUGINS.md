@@ -114,7 +114,13 @@ Starting B separately can leave both installations running.
 External Scheme plugins and the Steel SDK have been retired. Yinz leaves
 `.scm`, `.ss` and `.sld` files in place and ignores them during discovery.
 An explicit script reference fails even if a manifest has the same name.
-Keep your original files until you have verified the replacement.
+Back up your plugins and configuration on each host before editing.
+Remove or rename the reserved `steel` key in `plugin_runners` first.
+Then update affected manifests to use `runner "exec"` with a v1 executable
+or a [trusted configured runner](PLUGIN_RUNNERS.md#configured-runner-example).
+Renaming a runner alone cannot convert Scheme code. See the
+[SDK migration table](PLUGIN_SDK.md#porting-scheme-plugins) and
+[Rust clock](PLUGINS.md#rust-clock) for a working example.
 
 Port the plugin to the Rust SDK or a public v1 runner. Declare its command,
 pane, workers, permissions and any agent provider JSON in `plugin.kdl`.
@@ -125,6 +131,11 @@ inputs and remote launch commands on each host. Git aliases need an explicit
 `entrypoint="plugin.kdl"` or a relative path such as `src/plugin.kdl`.
 For web customization, set the builtin web alias title or configure
 `web { plugin "…" }` with a manifest that publishes the site.
+
+Remove `yinz:repl` from layouts and replace local and remote `yinz repl`
+scripts with your language’s own tooling. See the
+[OpenCode cleanup instructions](AGENT_CLI.md#cleaning-up-an-older-opencode-installation)
+for obsolete provider entries and hooks.
 
 ## Panes are declared
 
@@ -525,7 +536,10 @@ result arrives.
 From the repository root in a Yinz session, build and stage the example.
 The manifest shows the Cargo build command. Cargo places the binary in the
 workspace target directory, while `./rust-clock` must be inside the manifest
-directory. Copy both files together before launching.
+directory. Copy both files together before launching. The build command runs
+again on launch and reload but does not copy the binary. Keep the stage under
+the workspace so Cargo can find the package. The compatibility flag
+`--skip-plugin-cache` has no effect.
 
 ```sh
 stage="$PWD/target/clock-pane"

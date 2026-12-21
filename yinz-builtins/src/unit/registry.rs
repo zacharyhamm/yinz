@@ -4,7 +4,9 @@ use super::*;
 fn registry_lookup_is_exact() {
     assert!(lookup("agent-opencode").is_none());
     assert_eq!(BUILTINS.len(), 21);
+    let mut tags = std::collections::BTreeSet::new();
     for builtin in BUILTINS {
+        assert!(tags.insert(builtin.tag), "duplicate {}", builtin.tag);
         assert_eq!(lookup(builtin.tag), Some(builtin));
         match builtin.tag {
             "agent-exit" | "configuration" | "multiple-select" | "quit-confirmation"

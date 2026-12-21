@@ -231,7 +231,13 @@ for a fallback or bind a fresh task with `Frame::Pending` and call
 fallback for that attachment and size or `Unchanged`. Resize supersedes
 pending work except an open picker. Save its selection for a fresh render.
 
-| Steel | Rust |
+### Porting Scheme plugins
+
+Move initialization to `Plugin::load` and event handling to `Plugin::update`.
+Declare host permissions in the manifest and test the port with the Harness
+before launching it. See the [clock staging steps](PLUGINS.md#rust-clock).
+
+| Retired Steel API | Rust SDK |
 |---|---|
 | `yinz-declare-pane` | Manifest `pane` plus `render: true` in `CAPABILITIES` |
 | `yinz-command` | `Host::command` or `Host::raw_json` |

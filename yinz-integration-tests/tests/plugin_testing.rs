@@ -82,7 +82,10 @@ fn validate_inventory(data: &Path, cases: &[&str]) -> Result<(), String> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 check(&path)?
-            } else if path.extension().is_some_and(|ext| ext == "scm") {
+            } else if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("scm" | "ss" | "sld")
+            ) {
                 return Err(format!("unexpected source {path:?}"));
             }
         }
@@ -105,13 +108,14 @@ fn builtin_inventory_rejects_invalid_cases_and_sources() {
         cases.push(extra);
         assert!(validate_inventory(data.path(), &cases).is_err());
     }
-    std::fs::write(
-        data.path()
-            .join("plugins/builtins/web/stale.integration.test.scm"),
-        "",
-    )
-    .unwrap();
-    assert!(validate_inventory(data.path(), CASE_TAGS).is_err());
+    for ext in ["scm", "ss", "sld"] {
+        let path = data
+            .path()
+            .join(format!("plugins/builtins/web/stale.integration.test.{ext}"));
+        std::fs::write(&path, "").unwrap();
+        assert!(validate_inventory(data.path(), CASE_TAGS).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]

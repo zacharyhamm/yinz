@@ -49,7 +49,13 @@ class CrossPackageTests(unittest.TestCase):
             self.assertEqual(archive.extractfile("yinz").read(), b"target executable fixture")
             self.assertEqual(archive.extractfile("plugins/builtins/web/static/app.js").read(), b"app")
             self.assertEqual(archive.extractfile("plugins/builtins/web/static/vendor/LICENSE-htm.txt").read(), b"license")
-            self.assertFalse(any(name.endswith(".scm") or "opencode" in name for name in archive.getnames()))
+            self.assertCountEqual(archive.getnames(), [
+                "yinz", "install.sh", "LICENSE", "README.md", "DEPENDENCIES.txt",
+                "plugins", "plugins/builtins", "plugins/builtins/web",
+                "plugins/builtins/web/static", "plugins/builtins/web/static/app.js",
+                "plugins/builtins/web/static/vendor",
+                "plugins/builtins/web/static/vendor/LICENSE-htm.txt",
+            ])
 
     def test_rejects_wrong_architecture_before_packaging(self):
         with patch.object(package, "run", return_value="ELF 64-bit x86-64"):

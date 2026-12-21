@@ -157,7 +157,7 @@ fn invalid_form_reaches_host_intact_for_handle_release() {
 }
 
 #[test]
-fn fields_match_steel_wire_values() {
+fn fields_match_v1_wire_values() {
     let wire = |field: Result<Field, String>| json!(field.unwrap());
     assert_eq!(
         wire(text("a", "A", Input::default())),
@@ -277,7 +277,7 @@ fn constructors_validate_before_returning_fields() {
 }
 
 #[test]
-fn display_text_matches_steel() {
+fn display_text_matches_v1() {
     assert_eq!(
         escape_literal(" # 雪\n\n\t*&amp;[]"),
         r"&#32;\# 雪&#10;&#10;&#9;\*\&amp\;\[\]"
