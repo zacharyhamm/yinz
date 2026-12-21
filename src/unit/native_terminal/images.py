@@ -32,6 +32,23 @@ def transmit(n, width, height, params=""):
         sys.stdout.buffer.write(f"\033_G{head}q=2,m={more};".encode() + payload[start:start+4096] + b"\033\\")
     sys.stdout.buffer.flush()
 
+if sys.argv[1] == "mouse":
+    import tty
+    tty.setraw(0)
+    os.write(1, b"\033[?1000h\033[?1006hMOUSE-READY")
+    presses = 0
+    report = bytearray()
+    while True:
+        byte = os.read(0, 1)
+        if not byte:
+            sys.exit()
+        report.extend(byte)
+        if byte == b"M":
+            presses += 1
+            os.write(1, f"\r\nPRESS-{presses}:".encode() + report[3:])
+        if byte in (b"M", b"m"):
+            report.clear()
+
 wait_for(sized)
 print("PIXELS-READY", flush=True)
 if sys.argv[1] == "replace":

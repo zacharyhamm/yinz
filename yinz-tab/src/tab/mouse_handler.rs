@@ -1650,6 +1650,9 @@ impl MouseHandler {
     /// layer and has no slot in a swap layout, so moving one damages nothing.
     fn execute_move_overlay(tab: &mut Tab, position: Position) -> Result<MouseEffect> {
         if tab.overlay_panes.move_pane_with_mouse(position) {
+            // Native input checks render geometry even before the next repaint.
+            tab.update_agent_pane_widths()
+                .context("refresh moved overlay geometry")?;
             tab.set_force_render();
             Ok(MouseEffect::state_changed())
         } else {
@@ -1662,6 +1665,8 @@ impl MouseHandler {
     /// for the reason `execute_move_overlay` gives.
     fn execute_drag_overlay_seam(tab: &mut Tab, position: Position) -> Result<MouseEffect> {
         if tab.overlay_panes.drag_seam_to(&position) {
+            tab.update_agent_pane_widths()
+                .context("refresh split overlay geometry")?;
             tab.set_force_render();
             Ok(MouseEffect::state_changed())
         } else {

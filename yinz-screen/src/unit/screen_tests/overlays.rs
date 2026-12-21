@@ -149,7 +149,7 @@ fn an_overlay_popup_still_renders_when_another_floating_pane_is_open() {
 
 /// Where the plugin popups in these tests are placed. Fixed on both axes, so a drag is visible as
 /// a difference in the resolved geometry.
-fn popup_coordinates() -> FloatingPaneCoordinates {
+pub(super) fn popup_coordinates() -> FloatingPaneCoordinates {
     FloatingPaneCoordinates {
         x: Some(PercentOrFixed::Fixed(2)),
         y: Some(PercentOrFixed::Fixed(2)),

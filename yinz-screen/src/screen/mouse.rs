@@ -82,9 +82,9 @@ impl Screen {
             return None;
         }
         let tab = self.get_active_tab(client).ok()?;
-        // A peer can still click a screen surface or pane-tab bar during a resize.
-        let peer_resize = tab.resize_owned_by_other(client);
-        if peer_resize && !(m.event.left && m.event.event_type == MouseEventType::Press) {
+        // A peer can still click a screen surface or pane-tab bar during a layout drag.
+        let peer_drag = tab.layout_drag_owned_by_other(client);
+        if peer_drag && !(m.event.left && m.event.event_type == MouseEventType::Press) {
             return None;
         }
         let (geometry, scroll) = tab.native_geometry_with_scroll(client, false);
@@ -105,7 +105,7 @@ impl Screen {
             || presentation.is_some_and(|p| {
                 point.column() >= p.content.cols || point.line() >= p.content.rows as isize
             });
-        if peer_resize && m.token != 0 {
+        if peer_drag && m.token != 0 {
             let id = hit.target?;
             tab.pane_tabs_of(id)?;
             let pane = tab.get_pane_with_id(id)?;

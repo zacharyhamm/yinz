@@ -65,6 +65,10 @@ impl Screen {
             .client_cell_pixel_sizes
             .insert(client_id, cell_size);
         if previous_client_cell_size != cell_size && self.connected_clients_contains(&client_id) {
+            // A release measured with the new cell may not fit the last echoed grid.
+            if self.core.grid_press_epochs.contains_key(&client_id) {
+                self.interrupt_grid_gesture(client_id);
+            }
             self.report_cell_pixel_size(None, client_id);
         }
         *self.core.character_cell_size.borrow() != previous_character_cell_size

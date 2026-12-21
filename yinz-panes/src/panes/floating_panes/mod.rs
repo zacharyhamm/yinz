@@ -1711,6 +1711,9 @@ impl FloatingPanes {
         }
         self.pane_being_moved_with_mouse = Some((pane_id, last_position, last_position));
     }
+    pub fn cancel_mouse_drag(&mut self) {
+        self.pane_being_moved_with_mouse = None;
+    }
     pub fn pane_is_being_moved_with_mouse(&self) -> bool {
         self.pane_being_moved_with_mouse.is_some()
     }

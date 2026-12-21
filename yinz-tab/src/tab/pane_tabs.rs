@@ -1031,7 +1031,7 @@ impl Tab {
             let content_available = selected.pane_id() == Some(pane_id)
                 && !matches!(selected.state, PaneTabLoadState::Failed(_));
             if content_available
-                && !self.resize_owned_by_other(client)
+                && !self.layout_drag_owned_by_other(client)
                 && event.event_type == yinz_types::mouse::MouseEventType::Press
                 && (event.left || event.right || event.middle)
                 && !pane.position_is_on_frame(&event.position)

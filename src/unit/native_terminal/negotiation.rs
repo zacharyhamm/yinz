@@ -3302,85 +3302,115 @@ fn render_negotiation_composes_graphics_for_two_native_sizes_and_ansi() {
 
 #[test]
 fn pane_grid_tagged_metric_echo_and_reconnect() {
-    let fixture = start_server(1);
-    let (mut stream, tag) = advertised_attachment(&fixture);
+    use yinz_types::{mouse::MouseEvent, position::Position};
+    let fixture = start_images("mouse");
     let mut offer = caps::Offer::reader(None);
     offer.features |= caps::PANE_GRIDS;
-    send_tagged(
-        &mut stream,
-        &tag,
-        Client::NativeRenderRequest(caps::Request::Offer(offer.clone())),
-    );
-    let mut state = TerminalState::new(40, 120);
-    let mut sent = 0;
-    let deadline = Instant::now() + BUDGET;
-    let mouse = loop {
-        assert!(Instant::now() < deadline, "waiting for metric echo");
-        match server_message(&read_packet(&mut stream)) {
-            Server::NativeRenderResult(caps::Decision::Selected(a)) => {
-                assert_ne!(a.features & caps::PANE_GRIDS, 0);
-                state.negotiate(a, None)
-            },
-            Server::RenderFrame { frame } => {
-                let view = decode(&frame).unwrap();
-                let seq = state.apply_frame(&frame).unwrap().seq;
-                send_tagged(&mut stream, &tag, Client::RenderFrameAck { seq });
-                let Some(g) = view.pane_grids else { continue };
-                if g.metrics.revision != 0 {
-                    let pane = g.panes.iter().find(|p| !p.cells.is_empty()).unwrap();
-                    break Client::PaneMouse(yinz_types::structured_render::PaneMouse {
-                        epoch: g.metrics.epoch,
-                        revision: g.metrics.revision,
-                        token: pane.token,
-                        dx: 1,
-                        dy: 2,
-                        event: yinz_types::mouse::MouseEvent::new_buttonless_motion(
-                            yinz_types::position::Position::new(2, 2),
-                        ),
-                    });
-                }
-                if sent == 0 {
+    let mut previous: Option<Vec<u8>> = None;
+    for count in 1..=2 {
+        let (mut stream, tag) = advertised_attachment(&fixture);
+        send_tagged(
+            &mut stream,
+            &tag,
+            Client::NativeRenderRequest(caps::Request::Offer(offer.clone())),
+        );
+        let mut state = TerminalState::new(40, 120);
+        let mut sent = 0;
+        let deadline = Instant::now() + BUDGET;
+        let mut mouse = loop {
+            assert!(Instant::now() < deadline, "waiting for metric echo");
+            match server_message(&read_packet(&mut stream)) {
+                Server::NativeRenderResult(caps::Decision::Selected(a)) => {
+                    assert_ne!(a.features & caps::PANE_GRIDS, 0);
+                    state.negotiate(a, None)
+                },
+                Server::RenderFrame { frame } => {
+                    let view = decode(&frame).unwrap();
+                    let seq = state.apply_frame(&frame).unwrap().seq;
+                    send_tagged(&mut stream, &tag, Client::RenderFrameAck { seq });
+                    let Some(g) = view.pane_grids else { continue };
+                    if g.metrics.revision != 0 {
+                        if !shows(&state, "MOUSE-READY") {
+                            continue;
+                        }
+                        let index = g.panes.iter().position(|p| p.size != (0, 0)).unwrap();
+                        let pane = &g.panes[index];
+                        let rect = state.geometry().panes[index];
+                        break yinz_types::structured_render::PaneMouse {
+                            epoch: g.metrics.epoch,
+                            revision: g.metrics.revision,
+                            token: pane.token,
+                            dx: 1,
+                            dy: 2,
+                            event: MouseEvent::new_left_press_event(Position::new(
+                                i32::from(rect.content_y()) + 2,
+                                rect.content_x() + 2,
+                            )),
+                        };
+                    }
+                    if sent == 0 {
+                        send_tagged(
+                            &mut stream,
+                            &tag,
+                            Client::TerminalPixelDimensions {
+                                pixel_dimensions: PixelDimensions {
+                                    character_cell_size: Some(SizeInPixels {
+                                        width: 8,
+                                        height: 16,
+                                    }),
+                                    ..Default::default()
+                                },
+                            },
+                        )
+                    }
+                    sent += 1;
                     send_tagged(
                         &mut stream,
                         &tag,
-                        Client::TerminalPixelDimensions {
-                            pixel_dimensions: PixelDimensions {
-                                character_cell_size: Some(SizeInPixels {
-                                    width: 8,
-                                    height: 16,
-                                }),
-                                ..Default::default()
-                            },
-                        },
-                    )
-                }
-                sent += 1;
-                send_tagged(
-                    &mut stream,
-                    &tag,
-                    Client::PaneMetrics(yinz_types::structured_render::PaneMetrics {
-                        epoch: g.metrics.epoch,
-                        revision: sent,
-                        normal: (8, 16),
-                        compact: (6, 13),
-                    }),
-                );
-            },
-            Server::Exit { exit_reason } => panic!("{exit_reason:?}"),
-            _ => {},
+                        Client::PaneMetrics(yinz_types::structured_render::PaneMetrics {
+                            epoch: g.metrics.epoch,
+                            revision: sent,
+                            normal: (8, 16),
+                            compact: (6, 13),
+                        }),
+                    );
+                },
+                Server::Exit { exit_reason } => panic!("{exit_reason:?}"),
+                _ => {},
+            }
+        };
+        if let Some(old) = previous {
+            assert_ne!(tag, old);
+            // Same current binding, different attachment and column. A leaked press changes the count.
+            send_tagged(&mut stream, &old, Client::PaneMouse(mouse));
+            send_tagged(
+                &mut stream,
+                &old,
+                Client::NativeRenderRequest(caps::Request::Withdraw),
+            );
         }
-    };
-    send_tagged(&mut stream, &tag, mouse.clone());
-    drop(stream);
-    let (mut replacement, owner) = advertised_attachment(&fixture);
-    assert_ne!(owner, tag);
-    send_tagged(&mut replacement, &tag, mouse);
-    send_tagged(
-        &mut replacement,
-        &tag,
-        Client::NativeRenderRequest(caps::Request::Withdraw),
-    );
-    select_tagged(&mut replacement, &owner, offer.clone(), None);
+        let point = mouse.event.position;
+        mouse.event = MouseEvent::new_left_press_event(Position::new(
+            point.line() as i32,
+            point.column() as u16 + 1,
+        ));
+        send_tagged(&mut stream, &tag, Client::PaneMouse(mouse));
+        mouse.event = MouseEvent::new_left_release_event(mouse.event.position);
+        send_tagged(&mut stream, &tag, Client::PaneMouse(mouse));
+        while !shows(&state, &format!("PRESS-{count}:0;4;3M")) {
+            assert!(Instant::now() < deadline, "waiting for pane mouse delivery");
+            match server_message(&read_packet(&mut stream)) {
+                Server::RenderFrame { frame } => {
+                    let seq = state.apply_frame(&frame).unwrap().seq;
+                    send_tagged(&mut stream, &tag, Client::RenderFrameAck { seq });
+                    assert!(!shows(&state, "0;3;3M"), "foreign press reached the pane");
+                },
+                Server::Exit { exit_reason } => panic!("{exit_reason:?}"),
+                _ => {},
+            }
+        }
+        previous = Some(tag);
+    }
     let (mut legacy, _) = advertised_attachment(&fixture);
     send(
         &mut legacy,

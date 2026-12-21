@@ -74,6 +74,26 @@ fn fullscreen_overlay_divider_drags_with_complete_borders_under_title_only_frame
             )
             .unwrap();
             assert!(tab.overlay_panes.seam_is_being_dragged());
+            let peer = ClientId::new(2);
+            assert!(tab.layout_drag_owned_by_other(peer));
+            tab.handle_mouse_event(
+                &MouseEvent::new_left_release_event(Position::new(5, 10)),
+                peer,
+            )
+            .unwrap();
+            tab.interrupt_mouse_gesture(peer);
+            assert!(tab.overlay_panes.seam_is_being_dragged());
+            tab.interrupt_mouse_gesture(client_id);
+            assert!(!tab.overlay_panes.seam_is_being_dragged());
+            tab.handle_mouse_event(
+                &event(MouseEvent::new_left_press_event(Position::new(
+                    5,
+                    grab_column,
+                ))),
+                client_id,
+            )
+            .unwrap();
+            assert!(tab.overlay_panes.seam_is_being_dragged());
             for (column, expected_cols) in [(grab_column + 16, 54), (grab_column - 16, 22)] {
                 let effect = tab
                     .handle_mouse_event(

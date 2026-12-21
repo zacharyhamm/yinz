@@ -1454,7 +1454,7 @@ fn pane_grid_resize_owner_and_stale_release() {
         let dest = Position::new(6, 51);
         let press = a(MouseEvent::new_left_press_with_ctrl_event(border));
         screen.pane_mouse(NATIVE, press);
-        assert!(tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        assert!(tab(&mut screen).layout_drag_owned_by_other(SECOND_NATIVE));
         let (tx, plugins) = channels::unbounded();
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
         let before = tab(&mut screen).native_geometry(NATIVE);
@@ -1464,7 +1464,7 @@ fn pane_grid_resize_owner_and_stale_release() {
         assert!(!plugins
             .try_iter()
             .any(|(msg, _)| matches!(msg, PluginInstruction::UserInput { .. })));
-        assert!(tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        assert!(tab(&mut screen).layout_drag_owned_by_other(SECOND_NATIVE));
         assert_eq!(before, tab(&mut screen).native_geometry(NATIVE));
         screen.pane_mouse(NATIVE, a(MouseEvent::new_left_motion_with_ctrl_event(dest)));
         let resized = tab(&mut screen).native_geometry(NATIVE);
@@ -1476,7 +1476,7 @@ fn pane_grid_resize_owner_and_stale_release() {
             NATIVE,
             a(MouseEvent::new_left_release_with_ctrl_event(dest)),
         );
-        assert!(!tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        assert!(!tab(&mut screen).layout_drag_owned_by_other(SECOND_NATIVE));
         let fresh = grid_frame(&mut screen, &rx, NATIVE);
         screen.pane_mouse(NATIVE, fresh(MouseEvent::new_buttonless_motion(border)));
         assert_eq!(resized, tab(&mut screen).native_geometry(NATIVE));
@@ -1487,14 +1487,14 @@ fn pane_grid_resize_owner_and_stale_release() {
                 6, edge,
             ))),
         );
-        assert!(tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        assert!(tab(&mut screen).layout_drag_owned_by_other(SECOND_NATIVE));
         screen.pane_mouse(
             NATIVE,
             a(MouseEvent::new_left_release_with_ctrl_event(dest)),
         );
-        assert!(tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        assert!(tab(&mut screen).layout_drag_owned_by_other(SECOND_NATIVE));
         screen.negotiate_render(NATIVE, Request::Withdraw).unwrap();
-        assert!(!tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
+        assert!(!tab(&mut screen).layout_drag_owned_by_other(SECOND_NATIVE));
     }
 }
 
@@ -1530,11 +1530,15 @@ fn pane_grid_peer_resize_allows_pane_tab_click() {
         if negotiated {
             enable_grid(&mut screen, NATIVE);
         }
-        screen.handle_mouse_event(
-            MouseEvent::new_left_press_with_ctrl_event(Position::new(6, 39)),
+        enable_grid(&mut screen, SECOND_NATIVE);
+        let owner = grid_frame(&mut screen, &rx, SECOND_NATIVE);
+        screen.pane_mouse(
             SECOND_NATIVE,
+            owner(MouseEvent::new_left_press_with_ctrl_event(Position::new(
+                6, 39,
+            ))),
         );
-        assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+        assert!(tab(&mut screen).layout_drag_owned_by_other(NATIVE));
         if negotiated {
             let frame = grid_frame(&mut screen, &rx, NATIVE);
             screen.pane_mouse(NATIVE, frame(click));
@@ -1542,7 +1546,13 @@ fn pane_grid_peer_resize_allows_pane_tab_click() {
             screen.handle_mouse_event(click, NATIVE);
         }
         assert_eq!(tab(&mut screen).pane_tabs_info(info.id).unwrap().active, 1);
-        assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+        assert!(tab(&mut screen).layout_drag_owned_by_other(NATIVE));
+        let owner = grid_frame(&mut screen, &rx, SECOND_NATIVE);
+        screen.pane_mouse(
+            SECOND_NATIVE,
+            owner(MouseEvent::new_left_release_event(click.position)),
+        );
+        assert!(!tab(&mut screen).layout_drag_owned_by_other(NATIVE));
     }
 }
 
@@ -1560,7 +1570,7 @@ fn pane_grid_palette_releases_capture_during_peer_resize() {
             6, 39,
         ))),
     );
-    assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+    assert!(tab(&mut screen).layout_drag_owned_by_other(NATIVE));
 
     for close_first in [false, true] {
         screen.toggle_command_palette(NATIVE);
@@ -1579,7 +1589,7 @@ fn pane_grid_palette_releases_capture_during_peer_resize() {
             screen.toggle_command_palette(NATIVE);
         }
         assert!(!screen.palette.palette_captures_mouse(NATIVE));
-        assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+        assert!(tab(&mut screen).layout_drag_owned_by_other(NATIVE));
     }
 }
 
@@ -1597,7 +1607,7 @@ fn pane_grid_toast_activates_during_peer_resize() {
             6, 39,
         ))),
     );
-    assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+    assert!(tab(&mut screen).layout_drag_owned_by_other(NATIVE));
 
     let target = if screen.get_active_pane_id(&NATIVE) == Some(terminal(1)) {
         terminal(2)
@@ -1613,7 +1623,7 @@ fn pane_grid_toast_activates_during_peer_resize() {
     assert!(screen.notices.notification_mouse_captures.contains(&NATIVE));
     screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_release_event(point)));
     assert!(!screen.notices.notification_mouse_captures.contains(&NATIVE));
-    assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+    assert!(tab(&mut screen).layout_drag_owned_by_other(NATIVE));
 }
 
 #[test]
@@ -1685,6 +1695,134 @@ fn pane_grid_toast_passes_selection_and_activation_does_not_capture_next_input()
         ] {
             screen.pane_mouse(NATIVE, frame(event));
             assert!(writes.try_iter().any(|(msg,_)|matches!(msg,PtyWriteInstruction::Write(_,id,_) if id == crate::TerminalId::new(1))));
+        }
+    }
+}
+
+#[test]
+fn pane_grid_zoom_cancels_selection_before_echo() {
+    let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+    enable_grid(&mut screen, NATIVE);
+    tab(&mut screen).update_mouse_click_through(true);
+    let dimensions = |width| PixelDimensions {
+        character_cell_size: Some(SizeInPixels { width, height: 16 }),
+        ..Default::default()
+    };
+    let accept = |screen: &mut Screen, epoch, revision, width: u16| {
+        assert!(screen
+            .core
+            .native_render_clients
+            .get_mut(&NATIVE)
+            .unwrap()
+            .accept_metrics(
+                yinz_types::structured_render::PaneMetrics {
+                    epoch,
+                    revision,
+                    normal: (width, 16),
+                    compact: (width - 2, 13)
+                },
+                dimensions(width.into()).character_cell_size,
+            ));
+    };
+    screen.update_pixel_dimensions(NATIVE, dimensions(8));
+    let frame = grid_frame(&mut screen, &rx, NATIVE);
+    let press = MouseEvent::new_left_press_event(Position::new(5, 5));
+    accept(&mut screen, frame(press).epoch, 1, 8);
+    let frame = grid_frame(&mut screen, &rx, NATIVE);
+    screen.pane_mouse(NATIVE, frame(press));
+    assert_eq!(
+        tab(&mut screen).selecting_with_mouse_in_pane().get(&NATIVE),
+        Some(&terminal(1))
+    );
+    screen.update_pixel_dimensions(NATIVE, dimensions(9));
+    // No button-up arrives: dx 8 cannot be represented against the old echo.
+    assert!(tab(&mut screen).selecting_with_mouse_in_pane().is_empty());
+    accept(&mut screen, frame(press).epoch, 2, 9);
+    let fresh = grid_frame(&mut screen, &rx, NATIVE);
+    screen.pane_mouse(
+        NATIVE,
+        fresh(MouseEvent::new_left_press_event(Position::new(5, 60))),
+    );
+    assert_eq!(
+        tab(&mut screen).selecting_with_mouse_in_pane().get(&NATIVE),
+        Some(&terminal(2))
+    );
+}
+
+#[test]
+fn pane_grid_move_owner_and_interruption() {
+    for kind in ["floating", "overlay"] {
+        for end in ["before", "after", "withdraw"] {
+            let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+            screen.add_client(SECOND_NATIVE).unwrap();
+            tab(&mut screen).set_pane_frames(yinz_types::input::options::PaneFrameStyle::Full);
+            let id = if kind == "floating" {
+                tab(&mut screen)
+                    .new_floating_pane(terminal(3), None, None, false, true, None, None)
+                    .unwrap();
+                terminal(3)
+            } else {
+                super::overlays::open_overlay_plugin(
+                    &mut screen,
+                    yinz_types::internal_ids::PluginId::new(7),
+                    TabId::new(0),
+                    super::overlays::popup_coordinates(),
+                )
+                .1
+            };
+            for client in [NATIVE, SECOND_NATIVE] {
+                enable_grid(&mut screen, client);
+            }
+            let (x, y, _, _) = pane_bounds(&mut screen, id);
+            let start = Position::new(y as i32, x + 3);
+            let dest = Position::new(y as i32, x + 4);
+            let far = Position::new(y as i32 + 2, x + 10);
+            let a = grid_frame(&mut screen, &rx, NATIVE);
+            let b = grid_frame(&mut screen, &rx, SECOND_NATIVE);
+            screen.pane_mouse(NATIVE, a(MouseEvent::new_left_press_event(start)));
+            assert!(
+                tab(&mut screen).layout_drag_owned_by_other(SECOND_NATIVE),
+                "{kind}"
+            );
+            let before = tab(&mut screen).native_geometry(NATIVE);
+            let (tx, plugins) = channels::unbounded();
+            screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+            for event in [
+                MouseEvent::new_left_press_event(far),
+                MouseEvent::new_left_motion_event(far),
+                MouseEvent::new_left_release_event(far),
+            ] {
+                screen.pane_mouse(SECOND_NATIVE, b(event));
+            }
+            assert!(!plugins
+                .try_iter()
+                .any(|(msg, _)| matches!(msg, PluginInstruction::UserInput { .. })));
+            assert_eq!(before, tab(&mut screen).native_geometry(NATIVE));
+            screen.pane_mouse(NATIVE, a(MouseEvent::new_left_motion_event(dest)));
+            assert!(
+                plugins
+                    .try_iter()
+                    .any(|(msg, _)| matches!(msg, PluginInstruction::UserInput { .. })),
+                "motion rejected {kind}"
+            );
+            let moved = tab(&mut screen).native_geometry(NATIVE);
+            assert_ne!(before, moved, "{kind}");
+            if end == "withdraw" {
+                screen.negotiate_render(NATIVE, Request::Withdraw).unwrap();
+            } else {
+                if end == "after" {
+                    let _ = grid_frame(&mut screen, &rx, NATIVE);
+                }
+                screen.pane_mouse(NATIVE, a(MouseEvent::new_left_release_event(far)));
+            }
+            assert!(!tab(&mut screen).layout_drag_owned_by_other(SECOND_NATIVE));
+            assert_eq!(moved, tab(&mut screen).native_geometry(NATIVE));
+            let fresh = grid_frame(&mut screen, &rx, SECOND_NATIVE);
+            screen.pane_mouse(SECOND_NATIVE, fresh(MouseEvent::new_left_press_event(dest)));
+            assert!(
+                tab(&mut screen).layout_drag_owned_by_other(NATIVE),
+                "{kind} {end}"
+            );
         }
     }
 }

@@ -3284,6 +3284,14 @@ impl App {
             normal: size(normal),
             compact: size(compact),
         };
+        // Screen cancels the capture on the cell-size report. Do not release on a new target.
+        if last.revision != 0 && last.normal != m.normal && self.buttons.0 && !self.local_left_press
+        {
+            self.buttons.0 = false;
+            self.buttons_pressed_before_repaint
+                .insert(MouseButton::Left);
+            self.last_mouse = None;
+        }
         if m == echo || m == last {
             return Ok(());
         }

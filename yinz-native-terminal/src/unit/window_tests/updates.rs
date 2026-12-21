@@ -2623,9 +2623,13 @@ fn pane_grid_metrics_resend_on_stale_epoch_and_stop_on_echo() {
             apply(&mut app, 3, PaneMetrics { epoch: 3, ..m });
         }
     }
+    left_button(&mut app, ElementState::Pressed);
+    assert!(matches!(peer.receive(), ClientToServerMsg::PaneMouse(_)));
     app.settings.font_size = Some(384.0);
     app.update_fonts(4.0, 4.0);
     app.sync_pane_metrics().unwrap();
+    assert!(!app.buttons.0);
+    left_button(&mut app, ElementState::Released);
     let ClientToServerMsg::PaneMetrics(clamped) = peer.receive() else {
         panic!("missing clamped metrics")
     };
