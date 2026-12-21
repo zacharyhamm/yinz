@@ -16,7 +16,7 @@ fn screen_with_plugins() -> (Screen, PluginReceiver) {
     (screen, rx)
 }
 
-fn strip(active: usize) -> PaneTabsLayout {
+pub(super) fn strip(active: usize) -> PaneTabsLayout {
     PaneTabsLayout {
         tabs: [
             ("Files", "yinz:strider"),

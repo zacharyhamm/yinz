@@ -1458,6 +1458,7 @@ fn pane_grid_resize_owner_and_stale_release() {
         let (tx, plugins) = channels::unbounded();
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
         let before = tab(&mut screen).native_geometry(NATIVE);
+        screen.pane_mouse(SECOND_NATIVE, b(MouseEvent::new_left_press_event(dest)));
         screen.pane_mouse(SECOND_NATIVE, b(MouseEvent::new_buttonless_motion(dest)));
         screen.pane_mouse(SECOND_NATIVE, b(MouseEvent::new_left_release_event(dest)));
         assert!(!plugins
@@ -1495,6 +1496,87 @@ fn pane_grid_resize_owner_and_stale_release() {
         screen.negotiate_render(NATIVE, Request::Withdraw).unwrap();
         assert!(!tab(&mut screen).resize_owned_by_other(SECOND_NATIVE));
     }
+}
+
+#[test]
+fn pane_grid_peer_resize_allows_pane_tab_click() {
+    for negotiated in [false, true] {
+        let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+        let (tx, _plugins) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        screen.add_client(SECOND_NATIVE).unwrap();
+        let t = tab(&mut screen);
+        t.set_pane_frames(yinz_types::input::options::PaneFrameStyle::Full);
+        t.focus_pane_with_id(terminal(1), false, false, SECOND_NATIVE)
+            .unwrap();
+        let info = t
+            .mount_pane_tabs(terminal(2), super::pane_tab_layouts::strip(0), 0, NATIVE)
+            .unwrap();
+        let pane = t.get_pane_with_id(terminal(2)).unwrap();
+        let cells = yinz_panes::pane_tabs::bar_cells(
+            &info,
+            Default::default(),
+            false,
+            pane.get_content_columns(),
+        );
+        let second = cells
+            .iter()
+            .find(|cell| cell.target == yinz_types::tab_bar::TabTarget::Tab(1))
+            .unwrap();
+        let click = MouseEvent::new_left_press_event(Position::new(
+            pane.get_content_y() as i32 - 1,
+            (pane.get_content_x() + second.x) as u16,
+        ));
+        if negotiated {
+            enable_grid(&mut screen, NATIVE);
+        }
+        screen.handle_mouse_event(
+            MouseEvent::new_left_press_with_ctrl_event(Position::new(6, 39)),
+            SECOND_NATIVE,
+        );
+        assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+        if negotiated {
+            let frame = grid_frame(&mut screen, &rx, NATIVE);
+            screen.pane_mouse(NATIVE, frame(click));
+        } else {
+            screen.handle_mouse_event(click, NATIVE);
+        }
+        assert_eq!(tab(&mut screen).pane_tabs_info(info.id).unwrap().active, 1);
+        assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+    }
+}
+
+#[test]
+fn pane_grid_toast_activates_during_peer_resize() {
+    let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+    screen.add_client(SECOND_NATIVE).unwrap();
+    tab(&mut screen).set_pane_frames(yinz_types::input::options::PaneFrameStyle::Full);
+    enable_grid(&mut screen, NATIVE);
+    enable_grid(&mut screen, SECOND_NATIVE);
+    let owner = grid_frame(&mut screen, &rx, SECOND_NATIVE);
+    screen.pane_mouse(
+        SECOND_NATIVE,
+        owner(MouseEvent::new_left_press_with_ctrl_event(Position::new(
+            6, 39,
+        ))),
+    );
+    assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+
+    let target = if screen.get_active_pane_id(&NATIVE) == Some(terminal(1)) {
+        terminal(2)
+    } else {
+        terminal(1)
+    };
+    open_popup(&mut screen, Popup::Toast, Instant::now());
+    screen.notices.notifications[0].pane_id = Some(target);
+    let frame = grid_frame(&mut screen, &rx, NATIVE);
+    let point = Position::new(2, 74);
+    screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_press_event(point)));
+    assert_eq!(screen.get_active_pane_id(&NATIVE), Some(target));
+    assert!(screen.notices.notification_mouse_captures.contains(&NATIVE));
+    screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_release_event(point)));
+    assert!(!screen.notices.notification_mouse_captures.contains(&NATIVE));
+    assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
 }
 
 #[test]

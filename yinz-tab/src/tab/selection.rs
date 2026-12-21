@@ -281,15 +281,15 @@ impl Tab {
         passthrough_pane_id: Option<PaneId>,
         local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
-        if self.resize_owned_by_other(client_id) {
-            return Ok(MouseEffect::default());
-        }
         // A drag belongs to the pane it started in, across a pane-tab bar as across a toast.
         // The bar would otherwise take its motion and release, and the release with it would
         // leave the drag open.
         let dragging = self.selecting_with_mouse_in_pane.contains_key(&client_id);
         if !dragging && self.pane_tabs_mouse(event, client_id)? {
             return Ok(MouseEffect::state_changed());
+        }
+        if self.resize_owned_by_other(client_id) {
+            return Ok(MouseEffect::default());
         }
         MouseHandler::handle_mouse_event(self, event, client_id, local, passthrough_pane_id)
     }
