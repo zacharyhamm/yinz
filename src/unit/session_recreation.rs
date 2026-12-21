@@ -92,14 +92,21 @@ impl Session {
         out
     }
     fn wait_for_panes(&self, floating_plugin: bool) {
-        let state = yinz_test_support::Watched::new(serde_json::Value::Null);
+        let state = yinz_test_support::Watched::new((serde_json::Value::Null, false));
         let timeout = Duration::from_secs(30);
         let ready = |panes: &serde_json::Value| {
             panes.as_array().is_some_and(|panes| {
+                let floating = panes.iter().find(|pane| {
+                    pane["is_plugin"] == true
+                        && pane["is_floating"] == true
+                        && pane.to_string().contains(MARKER)
+                });
                 panes.iter().any(|pane| pane["is_plugin"] == false)
-                    && (panes.iter().any(|pane| {
-                        pane["is_floating"] == true && pane.to_string().contains(MARKER)
-                    }) == floating_plugin)
+                    && if floating_plugin {
+                        floating.is_some_and(|pane| self.plugin_running(&pane["id"]))
+                    } else {
+                        floating.is_none()
+                    }
             })
         };
         std::thread::scope(|scope| {
@@ -110,18 +117,35 @@ impl Session {
                 while std::time::Instant::now() < deadline {
                     if let Some(panes) = self.list_panes() {
                         let complete = ready(&panes);
-                        *state.lock() = panes;
+                        *state.lock() = (panes, complete);
                         if complete {
                             return;
                         }
                     }
                 }
             });
-            state.wait_until("all layout panes to finish loading", timeout, |panes| {
-                ready(panes).then_some(())
-            });
+            state.wait_until(
+                "all layout panes to finish loading",
+                timeout,
+                |(_, complete)| complete.then_some(()),
+            );
         });
         eprintln!("ready panes: {:?}", *state.lock());
+    }
+    fn plugin_running(&self, id: &serde_json::Value) -> bool {
+        let out = self
+            .command()
+            .args(["--session", NAME, "plugins", "list", "--running", "--json"])
+            .output()
+            .unwrap();
+        let Ok(list) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return false;
+        };
+        list["plugins"].as_array().is_some_and(|plugins| {
+            plugins
+                .iter()
+                .any(|plugin| plugin["state"] == "running" && plugin["id"] == *id)
+        })
     }
     /// `list-panes --json` for NAME, or `None` while the session cannot answer. Quiet, so a
     /// poll does not log every attempt.

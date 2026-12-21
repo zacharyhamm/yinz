@@ -1820,12 +1820,12 @@ pub fn a_firing_during_the_headless_hooks_load_reaches_the_loading_instance() {
 fn migration_initializes_notification_policy_without_repeating_session_start() {
     let directory = tempdir().unwrap();
     let mut bindings = BTreeMap::new();
-    for (point, filename) in [
-        (HookPoint::SessionStart, "startup.scm"),
-        (HookPoint::Notification, "policy.scm"),
+    for (point, mode) in [
+        (HookPoint::SessionStart, "watch"),
+        (HookPoint::Notification, "declared"),
     ] {
-        let path = directory.path().join(filename);
-        std::fs::write(&path, "(yinz-declare-pane)\n(define (load config) #t)\n").unwrap();
+        let path =
+            yinz_test_support::stage_sdk_peer(directory.path(), mode, "pane").join("plugin.kdl");
         bindings.insert(
             point,
             RunPluginOrAlias::RunPlugin(

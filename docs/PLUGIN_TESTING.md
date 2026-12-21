@@ -1110,6 +1110,11 @@ drives `picker_request_preserves_literal_options_cwd_and_nulls` and
 `picker_request_non_utf8_cwd_keeps_guest_error` directly. The
 `steel_picker_request_*` cases check the Scheme command outcome.
 
+In `plugin_tests/script_plugins.rs`,
+`migration_initializes_notification_policy_without_repeating_session_start`
+uses separate SDK pane manifests for session start (`watch`) and notification
+policy (`declared`). Resuming two clients must load only the policy, once.
+
 #### Remaining source fixtures
 
 The following entries distinguish code that executes under Steel from

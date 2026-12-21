@@ -1289,6 +1289,7 @@ fn detached_cached_cli_pipe(loading: bool, unload: bool) {
 
             test.bridge.cache_plugin_events(id);
         }
+        let loaded = (!loading).then(|| test.instance_id(id, owner));
         test.bridge.remove_client(owner);
         assert!(test.bridge.connected_clients.lock().unwrap().is_empty());
         if shared {
@@ -1320,6 +1321,7 @@ fn detached_cached_cli_pipe(loading: bool, unload: bool) {
             .try_iter()
             .any(|(instruction, _)| matches!(instruction, PluginInstruction::PipeCompleted(_))));
 
+        let mut late = None;
         let mut acknowledgements = vec![];
         let mut failures = test.pipe_failures();
         assert_eq!(
@@ -1366,6 +1368,7 @@ fn detached_cached_cli_pipe(loading: bool, unload: bool) {
             if shared {
                 assert_eq!(completions.len(), 1);
                 assert_eq!(completions[0].plugin_id, id);
+                late = Some(completions[0].clone());
                 acknowledgements.extend(test.complete(completions));
             } else {
                 assert!(completions.is_empty());
@@ -1389,14 +1392,12 @@ fn detached_cached_cli_pipe(loading: bool, unload: bool) {
             }
         );
         // A completion arriving after replay or unload must not acknowledge again.
-        let late = pipe_completion(
-            id,
-            PluginInstanceId::default(),
-            1,
-            PipeStateChange::NoChange,
-        );
-        assert!(test.complete(vec![late]).is_empty());
-        assert!(test.pipe_failures().is_empty());
+        let late = late.unwrap_or_else(|| {
+            // Only a cancelled load without an instance needs a synthetic owner.
+            pipe_completion(id, loaded.unwrap_or_default(), 1, PipeStateChange::NoChange)
+        });
+        assert!(test.bridge.update_cli_pipe_state(vec![late]).is_empty());
+        assert!(test.pipe_outcomes().is_empty());
         if !unload {
             test.bridge.unload_plugin(id).unwrap();
         }
@@ -1488,7 +1489,8 @@ fn cached_cli_pipe_after_instance_removal_completes_without_unloading() {
     assert_eq!(completions.len(), 1);
     assert_eq!(completions[0].instance_id, test.instance_id(id, second));
     assert_eq!(test.complete(completions.clone()), [pipe]);
-    assert!(test.complete(completions).is_empty());
+    assert!(test.bridge.update_cli_pipe_state(completions).is_empty());
+    assert!(test.pipe_outcomes().is_empty());
     assert_eq!(test.bridge.all_plugin_ids(), [(id, second)]);
     test.bridge.unload_plugin(id).unwrap();
 }
@@ -1662,7 +1664,8 @@ fn cached_shared_cli_pipe_after_rekey_uses_only_the_current_owner() {
     assert_eq!(completions.len(), 1);
     assert_eq!(completions[0].instance_id, instance_id);
     assert_eq!(test.complete(completions.clone()), [pipe]);
-    assert!(test.complete(completions).is_empty());
+    assert!(test.bridge.update_cli_pipe_state(completions).is_empty());
+    assert!(test.pipe_outcomes().is_empty());
     test.bridge.unload_plugin(id).unwrap();
 }
 

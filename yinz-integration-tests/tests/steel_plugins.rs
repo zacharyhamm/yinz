@@ -628,6 +628,15 @@ fn optional_providers_do_not_block_startup_and_can_register_later() {
     yinz.wait_until("session starts without provider registration", |grid| {
         grid.contains("session ready before optional provider")
     });
+    let failure = wait_for_plugin_state(&yinz, &failed, yinz_types::cli::PluginState::Failed);
+    assert!(
+        failure
+            .latest_error
+            .as_deref()
+            .is_some_and(|error| error.contains("optional provider failed")),
+        "{failure:?}"
+    );
+    wait_for_plugin_state(&yinz, &unregistered, yinz_types::cli::PluginState::Running);
     yinz.send_stdin(b"r");
     yinz.wait_until("provider registration refreshes the consumer", |grid| {
         grid.contains("late provider available")

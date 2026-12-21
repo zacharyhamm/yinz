@@ -20,7 +20,7 @@ fn load_plugins_in_background_on_startup() {
         grid.tab_bar_appears() && grid.status_bar_appears()
     });
     let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
-    let panes = loop {
+    let (panes, watcher_id) = loop {
         let (code, panes) = yinz.run_cli_action_reporting(CliAction::ListPanes {
             tab: false,
             command: false,
@@ -31,16 +31,22 @@ fn load_plugins_in_background_on_startup() {
         });
         assert_eq!(code, 0, "{panes}");
         let panes: Vec<serde_json::Value> = serde_json::from_str(&panes).unwrap();
-        if panes.iter().any(|pane| {
+        if let Some(watcher) = panes.iter().find(|pane| {
             pane["is_plugin"] == true
                 && pane["plugin_url"] == plugin_url
                 && pane["is_suppressed"] == true
         }) {
-            break panes;
+            let id = watcher["id"].clone();
+            break (panes, id);
         }
         assert!(std::time::Instant::now() < deadline, "{panes:?}");
         std::thread::park_timeout(std::time::Duration::from_millis(20));
     };
+    yinz_integration_tests::wait_for_plugins(&yinz, "suppressed watcher running", |plugins| {
+        plugins.iter().any(|plugin| {
+            watcher_id == plugin.id.get() && plugin.state == yinz_types::cli::PluginState::Running
+        })
+    });
     assert_eq!(
         panes
             .iter()
