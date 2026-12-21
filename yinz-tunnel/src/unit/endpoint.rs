@@ -1,16 +1,17 @@
 use super::*;
 use quinn::{Connection, ConnectionError, TransportErrorCode, VarInt};
 use rustls::{
-    client::ClientSessionMemoryCache,
+    client::{ClientSessionMemoryCache, ResolvesClientCert},
     pki_types::{CertificateDer, PrivateKeyDer},
     server::ServerSessionMemoryCache,
     sign::{CertifiedKey, SingleCertAndKey},
-    AlertDescription,
+    AlertDescription, SignatureScheme,
 };
 use std::{
     future::{poll_fn, Future},
     net::{IpAddr, Ipv4Addr},
     pin::{pin, Pin},
+    sync::atomic::{AtomicUsize, Ordering},
     task::Poll,
     time::Duration,
 };
@@ -282,5 +283,74 @@ async fn second_connection_cannot_use_0rtt() {
             server_allows && client_allows,
             "server allows: {server_allows}, client allows: {client_allows}"
         );
+    }
+}
+
+/// Counts how often the server asks for the client's certificate. A full handshake asks once; a
+/// resumed one never asks, because it reuses the earlier certificate check.
+#[derive(Debug)]
+struct CountingResolver {
+    inner: Arc<dyn ResolvesClientCert>,
+    requests: AtomicUsize,
+}
+
+impl ResolvesClientCert for CountingResolver {
+    fn resolve(
+        &self,
+        root_hint_subjects: &[&[u8]],
+        schemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.inner.resolve(root_hint_subjects, schemes)
+    }
+
+    fn has_certs(&self) -> bool {
+        self.inner.has_certs()
+    }
+}
+
+/// Each side refuses to resume a session by itself, even when the peer would allow it. Early data
+/// stays off throughout, so this does not depend on the 0-RTT settings. The case where both sides
+/// allow resumption shows that the other cases could have failed.
+#[tokio::test]
+async fn second_connection_repeats_the_full_handshake() {
+    for (server_allows, client_allows) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let (server_id, client_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (server_pin, client_pin) = (server_id.fingerprint(), client_id.fingerprint());
+        let mut tls = server_tls(server_id, client_pin).unwrap();
+        if server_allows {
+            tls.send_tls13_tickets = 2;
+            tls.session_storage = ServerSessionMemoryCache::new(8);
+        }
+        let server = server_endpoint(LOOPBACK, tls).unwrap();
+        let mut tls = client_tls(client_id, server_pin).unwrap();
+        if client_allows {
+            tls.resumption = Resumption::store(Arc::new(ClientSessionMemoryCache::new(8)));
+        }
+        let resolver = Arc::new(CountingResolver {
+            inner: tls.client_auth_cert_resolver.clone(),
+            requests: AtomicUsize::new(0),
+        });
+        tls.client_auth_cert_resolver = resolver.clone();
+        let client = client_endpoint(LOOPBACK, tls).unwrap();
+
+        let resumes = server_allows && client_allows;
+        for expected_requests in [1, if resumes { 1 } else { 2 }] {
+            // The server sends any ticket before it can answer a stream, so after one echo the
+            // client has everything it could use to resume.
+            let (accepted, connected) = connect(&server, &client).await;
+            spawn_echo(accepted.unwrap());
+            let connection = connected.unwrap();
+            let (send, recv) = within("a stream", connection.open_bi()).await.unwrap();
+            assert_eq!(echo(send, recv, b"echo").await, b"echo");
+            connection.close(VarInt::from_u32(0), b"");
+            assert_eq!(
+                resolver.requests.load(Ordering::SeqCst),
+                expected_requests,
+                "server allows: {server_allows}, client allows: {client_allows}"
+            );
+        }
     }
 }
