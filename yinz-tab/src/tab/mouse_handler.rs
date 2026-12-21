@@ -20,6 +20,13 @@ use crate::ClientId;
 
 use super::{Pane, PaneEdge, Tab};
 
+// Native wheel steps are presses that also carry the held button state.
+pub(super) fn is_left_button_press(event: &MouseEvent) -> bool {
+    event.left
+        && event.event_type == MouseEventType::Press
+        && !(event.wheel_up || event.wheel_down || event.wheel_left || event.wheel_right)
+}
+
 fn clear_hover_for_client(tab: &mut Tab, client_id: ClientId) -> bool {
     clear_hover_for_client_except(tab, client_id, None)
 }
@@ -1883,7 +1890,7 @@ impl MouseHandler {
         tab.mouse_help_text_visible.clear();
         Self::write_to_pane(tab, report.into_bytes(), id, client)
             .context("write terminal mouse")?;
-        if event.left && event.event_type == MouseEventType::Press {
+        if is_left_button_press(&event) {
             tab.terminal_mouse_presses.insert(client, (id, event));
         }
         Ok(())

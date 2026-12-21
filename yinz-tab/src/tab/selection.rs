@@ -1,8 +1,7 @@
 //! Text selection, search, mouse targeting, and clipboard delivery.
 
 use super::clipboard::ClipboardProvider;
-use super::mouse_handler::MouseEffect;
-use super::mouse_handler::MouseHandler;
+use super::mouse_handler::{is_left_button_press, MouseEffect, MouseHandler};
 use super::Tab;
 use crate::background_jobs::BackgroundJob;
 use crate::output::Output;
@@ -296,11 +295,8 @@ impl Tab {
         passthrough_pane_id: Option<PaneId>,
         local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
-        if event.left
-            && matches!(
-                event.event_type,
-                MouseEventType::Press | MouseEventType::Release
-            )
+        if is_left_button_press(event)
+            || (event.left && event.event_type == MouseEventType::Release)
         {
             self.terminal_mouse_presses.remove(&client_id);
         }

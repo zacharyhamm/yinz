@@ -1701,7 +1701,7 @@ fn pane_grid_toast_passes_selection_and_activation_does_not_capture_next_input()
 
 #[test]
 fn pane_grid_zoom_releases_only_the_reporting_terminal_once() {
-    for change_focus in [false, true] {
+    for (change_focus, scroll) in [(false, false), (true, false), (false, true)] {
         let mut screen = create_non_mirrored_screen(SIZE);
         let rx = screen_wired_to_server(&mut screen);
         let (tx, writes) = channels::unbounded();
@@ -1720,6 +1720,11 @@ fn pane_grid_zoom_releases_only_the_reporting_terminal_once() {
             NATIVE,
             frame(MouseEvent::new_left_press_event(Position::new(5, 5))),
         );
+        if scroll {
+            let mut wheel = MouseEvent::new_scroll_up_event(Position::new(6, 6));
+            wheel.left = true;
+            screen.pane_mouse(NATIVE, frame(wheel));
+        }
         if change_focus {
             tab(&mut screen)
                 .new_floating_pane(terminal(2), None, None, false, true, None, None)
@@ -1743,12 +1748,15 @@ fn pane_grid_zoom_releases_only_the_reporting_terminal_once() {
                 }
             })
             .collect();
-        assert_eq!(reports.len(), 2);
+        assert_eq!(reports.len(), if scroll { 3 } else { 2 });
+        if scroll {
+            assert!(reports[1].starts_with(b"\x1b[<64;"));
+        }
         assert!(reports[0].starts_with(b"\x1b[<0;"));
         let mut expected = reports[0].clone();
         assert_eq!(expected.pop(), Some(b'M'));
         expected.push(b'm');
-        assert_eq!(reports[1], expected);
+        assert_eq!(reports.last(), Some(&expected));
     }
 }
 
