@@ -315,6 +315,12 @@ impl Tab {
         result
     }
 
+    pub fn terminal_mouse_owner(&self, client: ClientId, button: MouseButton) -> Option<PaneId> {
+        self.terminal_mouse_presses
+            .get(&(client, button))
+            .map(|(id, _)| *id)
+    }
+
     /// Complete a cancelled grid press at its verified terminal and local position.
     pub fn release_terminal_mouse(
         &mut self,

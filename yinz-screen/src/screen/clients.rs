@@ -260,6 +260,9 @@ impl Screen {
         client_id: ClientId,
         clean_panes: bool,
     ) -> Result<()> {
+        if self.core.grid_press_epochs.contains_key(&client_id) {
+            self.interrupt_grid_gesture(client_id);
+        }
         self.retire_tooltips(Some(client_id));
         self.core.focus_before_web_mutation.remove(&client_id);
         self.notices.clear_return_target(client_id);
@@ -381,7 +384,6 @@ impl Screen {
         }
         self.core.client_sizes.remove(&client_id);
         self.core.native_render_clients.remove(&client_id);
-        self.core.grid_press_epochs.remove(&client_id);
         self.core.grid_surfaces.remove(&client_id);
         self.core.paused_legacy_sequences.remove(&client_id);
         self.core.retired_native_clients.remove(&client_id);

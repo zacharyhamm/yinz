@@ -111,6 +111,29 @@ impl Screen {
             || presentation.is_some_and(|p| {
                 point.column() >= p.content.cols || point.line() >= p.content.rows as isize
             });
+        if m.event.event_type != MouseEventType::Press {
+            for (held, button) in [
+                (m.event.left, MouseButton::Left),
+                (m.event.middle, MouseButton::Middle),
+                (m.event.right, MouseButton::Right),
+            ] {
+                if !held {
+                    continue;
+                }
+                if m.event.event_type == MouseEventType::Motion {
+                    self.core.grid_press_epochs.get(&client)?.get(&button)?;
+                }
+                // A fresh frame can point at a different terminal in the same tab.
+                if let Some(owner) = tab.terminal_mouse_owner(client, button)
+                    && (hit.target != Some(owner)
+                        || tab.get_active_pane_id(client) != Some(owner)
+                        || outside
+                        || tab.get_pane_with_id(owner)?.position_is_on_frame(&point))
+                {
+                    return None;
+                }
+            }
+        }
         if peer_drag && m.token != 0 {
             let id = hit.target?;
             tab.pane_tabs_of(id)?;
@@ -158,18 +181,6 @@ impl Screen {
         client: ClientId,
         m: yinz_types::structured_render::PaneMouse,
     ) {
-        if m.event.event_type == MouseEventType::Motion {
-            let presses = self.core.grid_press_epochs.get(&client);
-            for (held, button) in [
-                (m.event.left, MouseButton::Left),
-                (m.event.middle, MouseButton::Middle),
-                (m.event.right, MouseButton::Right),
-            ] {
-                if held && !presses.is_some_and(|p| p.contains_key(&button)) {
-                    return;
-                }
-            }
-        }
         let button = MouseButton::transition(&m.event);
         let release = m.event.event_type == MouseEventType::Release;
         if release

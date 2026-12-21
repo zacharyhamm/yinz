@@ -1777,6 +1777,75 @@ fn pane_grid_tab_switch_finishes_press_only_on_source() {
 }
 
 #[test]
+fn pane_grid_same_tab_focus_change_keeps_terminal_press_on_source() {
+    let mut screen = create_non_mirrored_screen(SIZE);
+    let rx = screen_wired_to_server(&mut screen);
+    let (tx, writes) = channels::unbounded();
+    screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+    new_tab(&mut screen, 1, TabId::new(0));
+    print(&mut screen, 1, "\x1b[?1002h\x1b[?1006h");
+    enable_grid(&mut screen, NATIVE);
+    let source = grid_frame(&mut screen, &rx, NATIVE);
+    writes.try_iter().for_each(drop);
+    screen.pane_mouse(
+        NATIVE,
+        source(MouseEvent::new_left_press_event(Position::new(5, 5))),
+    );
+    tab(&mut screen)
+        .new_floating_pane(terminal(2), None, None, false, true, None, None)
+        .unwrap();
+    print(&mut screen, 2, "\x1b[?1002h\x1b[?1006h");
+    let destination = grid_frame(&mut screen, &rx, NATIVE);
+    assert_eq!(screen.get_active_pane_id(&NATIVE), Some(terminal(2)));
+    let pane = tab(&mut screen).get_pane_with_id(terminal(2)).unwrap();
+    let point = Position::new(
+        pane.get_content_y() as i32 + 1,
+        pane.get_content_x() as u16 + 1,
+    );
+    let (tx, plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    screen.pane_mouse(
+        NATIVE,
+        destination(MouseEvent::new_left_motion_event(point)),
+    );
+    let release = destination(MouseEvent::new_left_release_event(point));
+    screen.pane_mouse(NATIVE, release);
+    screen.pane_mouse(NATIVE, release);
+    assert_terminal_release(&writes, 1, 0, 2);
+    assert!(plugins
+        .try_iter()
+        .all(|(msg, _)| !matches!(msg, PluginInstruction::UserInput { .. })));
+}
+
+#[test]
+fn pane_grid_disconnect_finishes_terminal_press_before_reattach() {
+    let mut screen = create_non_mirrored_screen(SIZE);
+    let rx = screen_wired_to_server(&mut screen);
+    let (tx, writes) = channels::unbounded();
+    screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+    new_tab(&mut screen, 1, TabId::new(0));
+    screen.add_client(SECOND_NATIVE).unwrap();
+    print(&mut screen, 1, "\x1b[?1002h\x1b[?1006h");
+    enable_grid(&mut screen, NATIVE);
+    let frame = grid_frame(&mut screen, &rx, NATIVE);
+    writes.try_iter().for_each(drop);
+    let point = Position::new(5, 5);
+    screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_press_event(point)));
+    screen.remove_client(NATIVE).unwrap();
+    assert_eq!(screen.get_active_pane_id(&SECOND_NATIVE), Some(terminal(1)));
+    assert_terminal_release(&writes, 1, 0, 2);
+
+    let next = ClientId::new(4);
+    screen.add_client(next).unwrap();
+    enable_grid(&mut screen, next);
+    let fresh = grid_frame(&mut screen, &rx, next);
+    screen.pane_mouse(next, fresh(MouseEvent::new_left_release_event(point)));
+    assert!(writes
+        .try_iter()
+        .all(|(msg, _)| !matches!(msg, PtyWriteInstruction::Write(..))));
+}
+
+#[test]
 fn pane_grid_interrupted_terminal_release_stays_at_the_press() {
     for (peer_drag, repaint) in [(false, false), (false, true), (true, false)] {
         let mut screen = create_non_mirrored_screen(SIZE);
