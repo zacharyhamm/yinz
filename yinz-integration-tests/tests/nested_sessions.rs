@@ -1077,7 +1077,9 @@ fn descend_and_ascend_work_at_depth_three() {
     let inner_title = format!("{}:{}", test_env::TEST_HOSTNAME, inner_session_name);
     let settled_outer_tab_title = format!("{middle_title} | {inner_title}");
     let outer_settled = |outer_grid: &GridSnapshot| {
+        // The composite matcher skips the cursor. Two hosts add two header rows each.
         host_descended_bar_settled(outer_grid)
+            && outer_grid.cursor_is_at(col(0).row(6))
             && outer_grid
                 .tab_bar_line()
                 .is_some_and(|first_line| first_line.contains(&settled_outer_tab_title))

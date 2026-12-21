@@ -174,14 +174,13 @@ impl Log {
     fn mouse_actions(&self) -> usize {
         self.events
             .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    Event::Up(Client::Action {
-                        action: Action::MouseEvent { .. },
-                        ..
-                    })
-                )
+            .filter(|event| match event {
+                Event::Up(Client::PaneMouse(_)) => true,
+                Event::Up(Client::Action {
+                    action: Action::MouseEvent { .. },
+                    ..
+                }) => panic!("negotiated window sent a legacy mouse action"),
+                _ => false,
             })
             .count()
     }
@@ -570,14 +569,16 @@ fn assert_forwarded_opening(opening: &Client, size: Size, retains_source: bool) 
 }
 
 /// A revision 1 portable offer: chunked and inline media, no proof and no shared media.
-fn assert_portable_offer(offer: &caps::Offer) {
+fn assert_portable_offer(offer: &caps::Offer, extra_features: u32) {
     assert!(offer.proof.is_none(), "{offer:?}");
     assert_eq!(offer.media & caps::SHARED, 0, "{offer:?}");
     assert_eq!(
         offer.media & (caps::INLINE | caps::CHUNKED),
         caps::INLINE | caps::CHUNKED
     );
-    assert_eq!(offer, &caps::Offer::reader(None));
+    let mut expected = caps::Offer::reader(None);
+    expected.features |= extra_features;
+    assert_eq!(offer, &expected);
 }
 
 // A1/A2: a scripted forwarded server negotiates portable rendering, then sends frames the
@@ -638,7 +639,7 @@ fn scripted_forward(record: &Path) -> (JoinHandle<anyhow::Result<()>>, UnixStrea
     let Client::NativeRenderRequest(caps::Request::Offer(offer)) = client_message(&request) else {
         panic!("expected a revision 1 offer")
     };
-    assert_portable_offer(&offer);
+    assert_portable_offer(&offer, 0);
     (consumer, far, offer)
 }
 
@@ -762,7 +763,7 @@ fn forwarded_headless_renders_kitty_and_sixel_with_portable_media() {
     {
         let log = relay.log.lock();
         assert_forwarded_opening(log.opening.as_ref().unwrap(), ATTACH_SIZE, false);
-        assert_portable_offer(log.offer.as_ref().unwrap());
+        assert_portable_offer(log.offer.as_ref().unwrap(), 0);
     }
     trigger(&fixture, "scene-1");
     relay.wait("the Kitty image and Sixel", |log| {
@@ -821,7 +822,8 @@ fn start_forward() -> NativeFixture {
     fs::write(
         &fixture.layout,
         format!(
-            "layout {{ pane command=\"python3\" {{ args \"{}\"; }}; }}",
+            "layout {{ pane command={:?} {{ args \"{}\"; }}; }}",
+            super::negotiation::python_executable(),
             script.display()
         ),
     )
@@ -1160,7 +1162,7 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
     {
         let log = relay.log.lock();
         assert_forwarded_opening(log.opening.as_ref().unwrap(), opening, true);
-        assert_portable_offer(log.offer.as_ref().unwrap());
+        assert_portable_offer(log.offer.as_ref().unwrap(), caps::PANE_GRIDS);
         let first = log
             .position(0, |e| matches!(e, Event::Frame { .. }))
             .unwrap();
@@ -1181,6 +1183,7 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
                         | Client::Text(_)
                         | Client::Paste(_)
                         | Client::HostTerminalFocusChanged { .. }
+                        | Client::PaneMouse(_)
                         | Client::Action { .. }
                 )
             )),

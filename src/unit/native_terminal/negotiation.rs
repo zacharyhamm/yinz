@@ -72,9 +72,7 @@ fn start_server(image_count: u8) -> NativeFixture {
     start_images(&image_count.to_string())
 }
 
-pub(super) fn start_images(mode: &str) -> NativeFixture {
-    let fixture = NativeFixture::new();
-    let path = fixture.fixture.path();
+pub(super) fn python_executable() -> String {
     // Resolve version-manager shims before the fixture isolates HOME.
     let python = std::process::Command::new("python3")
         .args(["-c", "import sys; print(sys.executable)"])
@@ -82,13 +80,19 @@ pub(super) fn start_images(mode: &str) -> NativeFixture {
         .unwrap();
     assert!(python.status.success(), "{python:?}");
     let python = String::from_utf8(python.stdout).unwrap();
+    python.trim().to_owned()
+}
+
+pub(super) fn start_images(mode: &str) -> NativeFixture {
+    let fixture = NativeFixture::new();
+    let path = fixture.fixture.path();
     let script = path.join("images.py");
     fs::write(&script, include_str!("images.py")).unwrap();
     fs::write(
         &fixture.layout,
         format!(
             "layout {{ pane command={:?} {{ args \"{}\" \"{mode}\"; }}; }}",
-            python.trim(),
+            python_executable(),
             script.display()
         ),
     )
