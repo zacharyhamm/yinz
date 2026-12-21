@@ -52,7 +52,7 @@ use yinz_server::pty_host::remote::protocol::{
 };
 use yinz_server::pty_host::remote::ssh::{self, RemoteHosts};
 use yinz_server::pty_host::remote::{RemoteConn, RemoteReader};
-use yinz_test_support::remote_fixture::{Identity, Lease};
+use yinz_test_support::remote_fixture::{clean_head, Identity, Lease};
 use yinz_types::command::PaneTarget;
 use yinz_types::input::command::RunCommand;
 
@@ -171,12 +171,20 @@ struct TestEnv {
 fn own_fixture() -> Option<Lease> {
     let lease = Lease::acquire_unless_inherited()
         .unwrap_or_else(|e| panic!("another run is using the SSH fixture: {e:#}"))?;
+    let head = clean_head(&repo_root()).expect("failed to read this worktree's commit");
+    assert!(
+        head.is_some(),
+        "this worktree has uncommitted changes, and through nextest these tests need an SSH \
+         fixture built from a clean commit. To test the changes as they are, run \
+         'cargo x remote-test --build' and then 'cargo x remote-test --test -- <test name>'. \
+         Otherwise commit them and run 'cargo x remote-test --build' first"
+    );
     // The check goes through the proxy, which a killed test may have left off.
     proxy_set_enabled(true);
     if let Err(e) = Identity::read(&repo_root(), &lease) {
         panic!(
-            "the running SSH fixture was not built from this clean commit; \
-             run 'cargo x remote-test --build' on it: {e:#}"
+            "the running SSH fixture was not built from this worktree's current commit; \
+             run 'cargo x remote-test --build': {e:#}"
         );
     }
     Some(lease)

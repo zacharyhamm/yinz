@@ -327,7 +327,11 @@ coordinator through each running server. Release discovery and downloading are e
 running/installed version decisions, client reexec, SSH reconnection, retained
 builtins, readiness, commit, and installation claim cleanup are exercised.
 
+### Sleep and wake
+
 For sleep/wake verification on both Linux and macOS, attach to a session that prints a recognizable marker, sleep the client machine, and wake it after the SSH connection has expired. Verify the local status, a full replacement repaint, and continued input in the same remote process. Also change networks while attached and cancel an outage with Ctrl-C. These manual checks complement the SSH proxy tests.
+
+### Native inventory
 
 The native inventory checks use the SSH fixture built from the current clean
 commit. Setup, test and cleanup reserve UDP port 2223 on IPv4 loopback for

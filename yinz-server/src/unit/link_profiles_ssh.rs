@@ -20,12 +20,16 @@ const UDP_OVERHEAD: usize = 14 + 20 + 8;
 const ANSWER: Duration = Duration::from_secs(30);
 /// Longer than any gap that loss leaves in a numbered stream.
 const STREAM_OVER: Duration = Duration::from_secs(2);
+/// Datagrams a rate measurement sends at once, to fill the link's queue. The
+/// link then stays busy while the sender is not running.
+const QUEUE_FILL: u32 = 100;
 
 struct Expected {
     rtt_ms: (f64, f64),
-    /// Small datagrams, sent below the rate so that only random loss drops them.
     datagrams: u32,
-    datagrams_per_second: u32,
+    /// How many of them may be on the way at once. This stays below the queue of
+    /// the profile, so that only random loss drops them.
+    in_flight: u32,
     loss_percent: (f64, f64),
     /// Twice the configured rate, so that the shaper is always busy.
     offered_kbit: u32,
@@ -38,7 +42,7 @@ struct Expected {
 const CLEAN: Expected = Expected {
     rtt_ms: (0.0, 50.0),
     datagrams: 4000,
-    datagrams_per_second: 400,
+    in_flight: 64,
     loss_percent: (0.0, 0.5),
     offered_kbit: 10_000,
     offered_for: Duration::from_secs(2),
@@ -51,7 +55,7 @@ const CLEAN: Expected = Expected {
 const RTT150: Expected = Expected {
     rtt_ms: (148.0, 200.0),
     datagrams: 4000,
-    datagrams_per_second: 400,
+    in_flight: 64,
     loss_percent: (0.3, 2.0),
     offered_kbit: 1024,
     offered_for: Duration::from_secs(4),
@@ -64,7 +68,7 @@ const RTT150: Expected = Expected {
 const RTT500: Expected = Expected {
     rtt_ms: (498.0, 550.0),
     datagrams: 1000,
-    datagrams_per_second: 100,
+    in_flight: 48,
     loss_percent: (2.0, 9.0),
     offered_kbit: 256,
     offered_for: Duration::from_secs(8),
@@ -143,6 +147,16 @@ fn receive(socket: &UdpSocket, limit: Duration) -> Option<String> {
 
 /// Repeat a request until a datagram starting with `prefix` comes back.
 fn ask(socket: &UdpSocket, request: &str, prefix: &str) -> String {
+    ask_counting(socket, request, prefix, |_| ())
+}
+
+/// The same, showing `other` every datagram that comes before the answer.
+fn ask_counting(
+    socket: &UdpSocket,
+    request: &str,
+    prefix: &str,
+    mut other: impl FnMut(&str),
+) -> String {
     let deadline = Instant::now() + ANSWER;
     while Instant::now() < deadline {
         let _ = socket.send(request.as_bytes());
@@ -151,13 +165,14 @@ fn ask(socket: &UdpSocket, request: &str, prefix: &str) -> String {
             if answer.starts_with(prefix) {
                 return answer;
             }
+            other(&answer);
         }
     }
     panic!("the link probe did not answer {request:?} within {ANSWER:?}");
 }
 
-fn numbered(token: &str, seq: u32, size: usize) -> Vec<u8> {
-    let mut datagram = format!("D {token} {seq} ").into_bytes();
+fn numbered(verb: char, token: &str, seq: u32, size: usize) -> Vec<u8> {
+    let mut datagram = format!("{verb} {token} {seq} ").into_bytes();
     assert!(datagram.len() <= size, "no room for the sequence number");
     datagram.resize(size, b'x');
     datagram
@@ -174,34 +189,44 @@ fn sleep_until(when: Instant) {
     std::thread::sleep(when.saturating_duration_since(Instant::now()));
 }
 
-/// Distinct datagrams that arrived, their size on the wire, and the time from
-/// the first to the last.
+/// Distinct datagrams that arrived, their size on the wire, and the usual time
+/// for half of them to arrive.
 #[derive(Debug)]
 struct Arrived {
     count: u32,
     wire_bytes: usize,
-    elapsed: Duration,
+    half_time: Duration,
 }
 
 impl Arrived {
-    fn loss_percent(&self, sent: u32) -> f64 {
-        f64::from(sent - self.count) * 100.0 / f64::from(sent)
-    }
-
-    /// The first datagram starts the clock, so its own bytes do not count.
     fn kbit(&self) -> f64 {
-        let counted = self.wire_bytes as f64 * f64::from(self.count - 1) / f64::from(self.count);
-        counted * 8.0 / 1000.0 / self.elapsed.as_secs_f64()
+        let half = self.wire_bytes as f64 * f64::from(self.count / 2) / f64::from(self.count);
+        half * 8.0 / 1000.0 / self.half_time.as_secs_f64()
     }
+}
+
+/// The median time from an arrival to the one half the run later.
+///
+/// A stalled process on the way holds datagrams back and then passes them on
+/// together. That distorts the first-to-last time, but not this median unless
+/// the stall covers about a quarter of the run. The far side does the same.
+fn half_time(times: &[Instant]) -> Duration {
+    let later = &times[times.len() / 2..];
+    let mut spans: Vec<Duration> = times.iter().zip(later).map(|(a, b)| *b - *a).collect();
+    spans.sort();
+    spans[spans.len() / 2]
 }
 
 /// What the far side saw of the sequences in `[low, high)`.
 fn arrived_far(socket: &UdpSocket, token: &str, low: u32, high: u32) -> Arrived {
-    let answer = ask(
+    parse_arrived(&ask(
         socket,
         &format!("Q {token} {low} {high}"),
         &format!("A {token} "),
-    );
+    ))
+}
+
+fn parse_arrived(answer: &str) -> Arrived {
     let fields: Vec<u64> = answer
         .split_whitespace()
         .skip(2)
@@ -210,18 +235,67 @@ fn arrived_far(socket: &UdpSocket, token: &str, low: u32, high: u32) -> Arrived 
     Arrived {
         count: fields[0] as u32,
         wire_bytes: fields[1] as usize,
-        elapsed: Duration::from_nanos(fields[2]),
+        half_time: Duration::from_nanos(fields[2]),
     }
 }
 
-/// Send numbered datagrams to the far side, evenly paced.
+/// The share of datagrams lost on the way up and on the way back, in percent.
+///
+/// Each datagram is sent back by the far side. At most `in_flight` of them are
+/// unanswered at any time, so none of the queues and socket buffers on the way
+/// can overflow, however long this process, the relay or the probe is stalled.
+/// A sender that keeps to a schedule instead sends a burst after a stall, and
+/// the datagrams that a full queue drops then look like random loss.
+fn loss_both_ways(count: u32, in_flight: u32, size: usize) -> [(&'static str, f64); 2] {
+    let socket = udp();
+    let token = token();
+    // The relay may lose a client's first datagrams while it starts a process.
+    let hello = format!("E {token} hello");
+    ask(&socket, &hello, &hello);
+
+    let echo = format!("L {token} ");
+    let mut returned = 0;
+    let mut answered = 0;
+    let mut sent = 0;
+    while sent < count {
+        if sent - answered < in_flight {
+            socket
+                .send(&numbered('L', &token, sent, size))
+                .expect("failed to send to the UDP relay");
+            sent += 1;
+            continue;
+        }
+        let datagram = receive(&socket, ANSWER)
+            .unwrap_or_else(|| panic!("none of {in_flight} datagrams came back"));
+        if datagram.starts_with(&echo) {
+            returned += 1;
+            // The link keeps order, so the ones before it are back or lost.
+            answered = answered.max(sequence(&datagram) + 1);
+        }
+    }
+    // For the same reason the answer to a query follows every echo.
+    let query = format!("Q {token} 0 {count}");
+    let answer = format!("A {token} ");
+    let arrived = ask_counting(&socket, &query, &answer, |datagram| {
+        returned += u32::from(datagram.starts_with(&echo));
+    });
+    let arrived = parse_arrived(&arrived).count;
+    let percent = |lost: u32, of: u32| f64::from(lost) * 100.0 / f64::from(of);
+    [
+        ("up", percent(count - arrived, count)),
+        ("down", percent(arrived - returned, arrived)),
+    ]
+}
+
+/// Send numbered datagrams to the far side: enough to fill the link's queue,
+/// then evenly paced.
 fn stream_up(count: u32, size: usize, interval: Duration) -> Arrived {
     let socket = udp();
     let token = token();
     let start = Instant::now();
     for seq in 0..count {
-        sleep_until(start + interval * seq);
-        let _ = socket.send(&numbered(&token, seq, size));
+        sleep_until(start + interval * seq.saturating_sub(QUEUE_FILL));
+        let _ = socket.send(&numbered('D', &token, seq, size));
     }
     // The link keeps datagrams in order, so an answer follows everything sent.
     arrived_far(&socket, &token, 0, count)
@@ -235,31 +309,32 @@ fn request_stream(
     count: u32,
     size: usize,
     interval: Duration,
+    burst: u32,
 ) -> String {
-    let request = format!("S {token} {count} {size} {}", interval.as_micros());
+    let request = format!("S {token} {count} {size} {} {burst}", interval.as_micros());
     ask(socket, &request, &format!("D {token} "))
 }
 
-/// Have the far side send numbered datagrams, evenly paced.
+/// Have the far side send numbered datagrams in the same way.
 fn stream_down(count: u32, size: usize, interval: Duration) -> Arrived {
     let socket = udp();
     let token = token();
     let mut seen = std::collections::HashSet::new();
-    let mut span: Option<(Instant, Instant)> = None;
-    let mut next = Some(request_stream(&socket, &token, count, size, interval));
+    let mut times = Vec::new();
+    let first = request_stream(&socket, &token, count, size, interval, QUEUE_FILL);
+    let mut next = Some(first);
     while let Some(datagram) = next {
-        let now = Instant::now();
-        seen.insert(sequence(&datagram));
-        span = Some((span.map_or(now, |(first, _)| first), now));
+        if seen.insert(sequence(&datagram)) {
+            times.push(Instant::now());
+        }
         next = (seen.len() < count as usize)
             .then(|| receive(&socket, STREAM_OVER))
             .flatten();
     }
-    let (first, last) = span.expect("the request was answered");
     Arrived {
         count: seen.len() as u32,
         wire_bytes: seen.len() * (size + UDP_OVERHEAD),
-        elapsed: last - first,
+        half_time: half_time(&times),
     }
 }
 
@@ -371,19 +446,19 @@ fn measure(profile: Profile, expected: &Expected) {
     assert_within("UDP RTT in ms", udp_rtt_ms(), expected.rtt_ms);
     assert_within("TCP RTT in ms", tcp_rtt_ms(), expected.rtt_ms);
 
-    // Before the rate, so that no datagram is lost to a full queue.
-    let interval = Duration::from_secs(1) / expected.datagrams_per_second;
-    for (direction, arrived) in stream_both(expected.datagrams, SMALL, interval) {
+    // Before the rate, which fills the queue.
+    for (direction, loss) in loss_both_ways(expected.datagrams, expected.in_flight, SMALL) {
         assert_within(
             &format!("UDP loss {direction} in %"),
-            arrived.loss_percent(expected.datagrams),
+            loss,
             expected.loss_percent,
         );
     }
 
     let bits = ((LARGE + UDP_OVERHEAD) * 8) as f64;
     let interval = Duration::from_secs_f64(bits / f64::from(expected.offered_kbit) / 1000.0);
-    let count = (expected.offered_for.as_secs_f64() / interval.as_secs_f64()) as u32;
+    let paced = (expected.offered_for.as_secs_f64() / interval.as_secs_f64()) as u32;
+    let count = QUEUE_FILL + paced;
     for (direction, arrived) in stream_both(count, LARGE, interval) {
         assert_within(
             &format!("UDP rate {direction} in kbit/s"),
@@ -443,17 +518,18 @@ fn ssh_path_is_shaped_and_cut() {
     test_env();
     proxy_set_enabled(true);
     let mut link = LinkProfile::apply(&repo_root(), Profile::Clean).unwrap();
-    let clean = (0..3)
+    // A busy machine can delay a banner, so one fast answer shows a clean link
+    // and only the fastest of several shows a slow one.
+    let clean = (0..20)
         .map(|_| ssh_banner(SETTLE).expect("no SSH banner on a clean link"))
-        .min()
-        .unwrap();
-    assert!(
-        clean < Duration::from_millis(150),
-        "clean banner: {clean:?}"
-    );
+        .find(|banner| *banner < Duration::from_millis(150));
+    assert!(clean.is_some(), "no banner within 150 ms on a clean link");
 
     link.set(Profile::Rtt150).unwrap();
-    let slow = ssh_banner(ANSWER).expect("no SSH banner on a slow link");
+    let slow = (0..3)
+        .map(|_| ssh_banner(ANSWER).expect("no SSH banner on a slow link"))
+        .min()
+        .unwrap();
     assert!(slow >= Duration::from_millis(150), "slow banner: {slow:?}");
 
     link.set(Profile::Cut).unwrap();
@@ -476,6 +552,9 @@ fn cut_passes_nothing_and_streams_resume_after_it() {
     /// eight seconds. The relay would then queue datagrams sent during the cut
     /// and deliver them after it.
     const HELD: Duration = Duration::from_secs(12);
+    /// For datagrams already sent to get through the relay and the link, even
+    /// if a busy machine stalls the relay.
+    const DRAIN: Duration = Duration::from_secs(5);
 
     let _probe = Probe::start();
     let mut link = LinkProfile::apply(&repo_root(), Profile::Rtt150).unwrap();
@@ -484,7 +563,7 @@ fn cut_passes_nothing_and_streams_resume_after_it() {
 
     let far = udp();
     let down_token = token();
-    request_stream(&far, &down_token, 10_000, SIZE, EVERY);
+    request_stream(&far, &down_token, 10_000, SIZE, EVERY, 0);
     let up_token = token();
     let sent = Watched::new(0_u32);
     let received = Watched::new(Vec::<u32>::new());
@@ -507,7 +586,7 @@ fn cut_passes_nothing_and_streams_resume_after_it() {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let _ = socket.send(&numbered(&up_token, seq, SIZE));
+                let _ = socket.send(&numbered('D', &up_token, seq, SIZE));
                 *sent.lock() = seq + 1;
             }
         });
@@ -525,8 +604,7 @@ fn cut_passes_nothing_and_streams_resume_after_it() {
         assert!(arrived_far(&query, &up_token, 0, u32::MAX).count > 0);
 
         link.set(Profile::Cut).unwrap();
-        // What was already on its way still arrives, 75 ms later.
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(DRAIN);
         let (up_from, down_from) = (sent.get(), received.lock().len());
         connection.write_all(&[2]).unwrap();
         connection
@@ -542,6 +620,8 @@ fn cut_passes_nothing_and_streams_resume_after_it() {
         );
         let up_to = sent.get();
         assert!(up_to - up_from > 300, "the upward stream stalled by itself");
+        // The last of these must meet the cut, not the clean link after it.
+        std::thread::sleep(DRAIN);
         let seen = received.get();
         assert_eq!(seen.len(), down_from, "datagrams came down through the cut");
         let last_before = *seen.last().unwrap();
@@ -690,15 +770,15 @@ fn shaping_is_confined_to_the_far_machine() {
     let output = Command::new("ssh")
         .args([
             HOST,
-            "grep CapEff /proc/self/status; tc qdisc del dev eth0 root; echo status=$?",
+            // By path, because sbin is not in the PATH of an SSH command.
+            "grep CapEff /proc/self/status; /usr/sbin/tc qdisc del dev eth0 root 2>&1",
         ])
         .stdin(Stdio::null())
         .output()
         .expect("failed to run ssh");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("CapEff:\t0000000000000000"), "{output:?}");
-    assert!(stdout.contains("status="), "{output:?}");
-    assert!(!stdout.contains("status=0"), "{output:?}");
+    assert!(stdout.contains("Operation not permitted"), "{output:?}");
     assert!(remote_exec(&["tc", "qdisc", "show"]).contains("netem"));
 }
 

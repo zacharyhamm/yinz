@@ -8,11 +8,14 @@ UDP requests are single datagrams. The caller repeats one until it is answered:
 
   E <token> <seq> ...               sent back unchanged
   D <token> <seq> ...               counted under the token
+  L <token> <seq> ...               counted under the token and sent back unchanged
   Q <token> <low> <high>            answered `A <token> <count> <bytes> <ns>` for
                                     the distinct sequences in [low, high): wire
-                                    bytes and the time from first to last arrival
-  S <token> <count> <size> <us>     sends D datagrams of <size> payload bytes,
-                                    one every <us>; a repeated token is ignored
+                                    bytes and the usual time for half of them to
+                                    arrive (see `half_time`)
+  S <token> <count> <size> <us> <n> sends D datagrams of <size> payload bytes: <n>
+                                    at once, then one every <us>; a repeated token
+                                    is ignored
   X <token>                         ends that stream
 
 Runs are told apart by token, never by source address: the relay in front of
@@ -22,12 +25,13 @@ TCP connections start with one line:
 
   echo                              everything after it is sent back
   sink <n>                          answers `go`, reads n bytes, then answers the
-                                    nanoseconds since `go`
+                                    nanoseconds since just before `go`
   source <n>                        sends n bytes
 """
 
 import os
 import socket
+import statistics
 import sys
 import threading
 import time
@@ -55,10 +59,10 @@ def bind(kind):
             time.sleep(0.05)
 
 
-def stream(sock, address, token, count, size, interval, stopped):
+def stream(sock, address, token, count, size, interval, burst, stopped):
     start = time.monotonic()
     for seq in range(count):
-        wait = start + seq * interval - time.monotonic()
+        wait = start + max(0, seq - burst) * interval - time.monotonic()
         if stopped.wait(wait) if wait > 0 else stopped.is_set():
             return
         try:
@@ -67,12 +71,22 @@ def stream(sock, address, token, count, size, interval, stopped):
             pass  # A refused or unreachable datagram is a lost one.
 
 
+def half_time(times):
+    """The median time from an arrival to the one half the run later.
+
+    A stalled process on the way holds datagrams back and then passes them on
+    together. That distorts the first-to-last time, but not this median unless
+    the stall covers about a quarter of the run.
+    """
+    times = sorted(times)
+    half = len(times) // 2
+    return int(statistics.median(b - a for a, b in zip(times, times[half:]))) if half else 0
+
+
 def answer(token, low, high):
     seen = [v for seq, v in arrivals.get(token, {}).items() if low <= seq < high]
     size = sum(length for _, length in seen)
-    times = [at for at, _ in seen]
-    elapsed = max(times) - min(times) if times else 0
-    return f"A {token} {len(seen)} {size} {elapsed}".encode()
+    return f"A {token} {len(seen)} {size} {half_time(at for at, _ in seen)}".encode()
 
 
 def serve_udp(sock):
@@ -87,17 +101,19 @@ def serve_udp(sock):
             verb, token = fields[0], fields[1].decode()
             if verb == b"E":
                 sock.sendto(data, address)
-            elif verb == b"D":
+            elif verb in (b"D", b"L"):
                 run = arrivals.setdefault(token, {})
                 run.setdefault(int(fields[2]), (now, len(data) + UDP_OVERHEAD))
+                if verb == b"L":
+                    sock.sendto(data, address)
             elif verb == b"Q":
                 sock.sendto(answer(token, int(fields[2]), int(fields[3])), address)
             elif verb == b"S" and token not in streams:
-                count, size, interval = (int(field) for field in fields[2:5])
-                streams[token] = threading.Event()
+                count, size, interval, burst = (int(field) for field in fields[2:6])
+                streams[token] = stopped = threading.Event()
                 threading.Thread(
                     target=stream,
-                    args=(sock, address, token, count, size, interval / 1e6, streams[token]),
+                    args=(sock, address, token, count, size, interval / 1e6, burst, stopped),
                     daemon=True,
                 ).start()
             elif verb == b"X" and token in streams:
@@ -116,8 +132,9 @@ def serve_connection(connection):
                     connection.sendall(data)
             elif request[:1] == [b"sink"]:
                 left = int(request[1])
-                connection.sendall(b"go\n")
+                # Before `go`: a stall after it must not shorten the measured time.
                 start = time.monotonic_ns()
+                connection.sendall(b"go\n")
                 while left > 0 and (data := reader.read1(min(left, 65536))):
                     left -= len(data)
                 if left == 0:
