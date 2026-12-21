@@ -1737,6 +1737,14 @@ mod admission {
             (I::Render, true, EVERY_STAGE),
             (I::RenderToClients, true, EVERY_STAGE),
             (I::RenderWriterReady, true, EVERY_STAGE),
+            (
+                I::RenderFrameAck {
+                    client_id: CLIENT,
+                    seq: 1,
+                },
+                true,
+                EVERY_STAGE,
+            ),
             (I::RemoveClient(CLIENT), true, EVERY_STAGE),
             (
                 I::ForwardHostQuery {

@@ -10,6 +10,7 @@ use crate::{ClientId, ServerInstruction};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use yinz_bus::os_input_output::RenderReady;
+use yinz_terminal::output::NativeRenderState;
 use yinz_types::pane_size::Viewport;
 
 /// At least this many queued frames makes a client count as behind.
@@ -126,10 +127,18 @@ impl Screen {
         Ok(())
     }
 
-    /// Asks the client's writer how far behind it is, arming `ready` if it is behind.
+    /// Whether the client must catch up before it is sent another frame: a native client with a
+    /// full window of unacknowledged frames, or any client whose writer is behind.
+    ///
+    /// Each has its own wake-up. The ACK that reopens a window resumes a deferred render, so
+    /// the writer is not asked while the window is full; the resumed pass asks it, arming
+    /// `ready` if it is behind.
     fn client_render_is_blocked(&self, client: ClientId, ready: &RenderReady) -> bool {
         #[cfg(feature = "native-update-test-support")]
         if super::native_update::test_clock::bootstrap_is_backlogged(client) {
+            return true;
+        }
+        if self.native_window_is_full(client) {
             return true;
         }
         self.core
@@ -138,6 +147,23 @@ impl Screen {
             .as_ref()
             .and_then(|os| os.client_render_backlog_and_notify(client, MAX_QUEUED_RENDERS, ready))
             .is_some_and(|backlog| backlog.queued_renders >= MAX_QUEUED_RENDERS)
+    }
+
+    /// Whether a native client has as many unacknowledged frames as it may. ANSI clients,
+    /// watchers and pane subscribers send no ACKs and have no window.
+    pub(super) fn native_window_is_full(&self, client: ClientId) -> bool {
+        self.core
+            .native_render_clients
+            .get(&client)
+            .is_some_and(NativeRenderState::window_is_full)
+    }
+
+    /// Whether the last `deferred_tabs` held back the tab this client is on.
+    fn active_tab_is_deferred(&self, client: ClientId) -> bool {
+        self.core
+            .active_tab_ids
+            .get(&client)
+            .is_some_and(|tab_id| self.core.deferred_render_tabs.contains(tab_id))
     }
 
     /// `known` holds this pass's answers, so a client in several recipient sets - its tab, the
@@ -150,7 +176,8 @@ impl Screen {
     ) -> bool {
         let mut has_blocked = false;
         let mut has_ready = false;
-        // Do not short-circuit: every recipient must have its readiness callback armed.
+        // Do not short-circuit: every recipient whose writer is behind must have its readiness
+        // callback armed.
         for client in recipients {
             let blocked = *known
                 .entry(client)
@@ -161,7 +188,8 @@ impl Screen {
         has_blocked && !has_ready
     }
 
-    /// Check and arm each queue before deciding which tabs can consume dirty state.
+    /// Check each client's window and queue, arming the queues that are behind, before deciding
+    /// which tabs can consume dirty state.
     pub(super) fn deferred_tabs(&mut self) -> &HashSet<TabId> {
         // Reuse one notifier, cloned only into the queues of clients that are behind.
         let ready = self.core.render_writer_ready.get_or_init(|| {
@@ -223,6 +251,8 @@ impl Screen {
         &self.core.deferred_render_tabs
     }
 
+    /// Request a render if the last pass deferred one. Called when a recipient may have caught
+    /// up: its writer drained, its ACK reopened its window, or it left.
     pub(super) fn resume_deferred_render(&self) {
         if !self.core.deferred_render_tabs.is_empty() || self.core.deferred_subscriber_renders {
             self.core
@@ -535,11 +565,7 @@ impl Screen {
                 .copied()
                 .filter(|client_id| {
                     self.palette.palette_owns_input(*client_id)
-                        && !self
-                            .core
-                            .active_tab_ids
-                            .get(client_id)
-                            .is_some_and(|tab_id| self.core.deferred_render_tabs.contains(tab_id))
+                        && !self.active_tab_is_deferred(*client_id)
                 })
                 .collect();
             self.render_command_palettes(&mut output, palette_clients.iter().copied(), false)
@@ -551,6 +577,15 @@ impl Screen {
                     .context(err_context)?;
             }
 
+            // The modal's cursor instruction would likewise send a held-back native client a
+            // frame every pass, past its window. The modal paints with the tab once it resumes.
+            let permission_modals = permission_modals
+                .into_iter()
+                .filter(|(client, ..)| {
+                    !(self.core.native_render_clients.contains_key(client)
+                        && self.active_tab_is_deferred(*client))
+                })
+                .collect();
             self.render_permission_modals(&mut output, permission_modals)
                 .context("render permission modal")?;
 

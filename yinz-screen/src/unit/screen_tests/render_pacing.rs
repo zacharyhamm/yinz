@@ -2004,3 +2004,527 @@ fn screensaver_wake_restores_graphics_overlays_and_cursor() {
         );
     }
 }
+
+/// Native clients are also paced by the frames they have not acknowledged. The writer in these
+/// tests has nothing queued unless a test says so, as when socket buffers absorb the frames.
+mod native_window {
+    use super::super::capabilities::native_shifts::Rebuilt;
+    use super::*;
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_types::render_negotiation::{Offer, Request};
+
+    const WINDOW_FRAMES: u64 = 4;
+    const WINDOW_BYTES: usize = 32 * 1024;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Sent {
+        seq: u64,
+        len: usize,
+        cleared: bool,
+    }
+
+    /// A session whose viewers are rebuilt from the frames they are sent.
+    struct Session {
+        paced: PacedScreen,
+        state: EventLoopState,
+        viewers: HashMap<ClientId, Rebuilt>,
+    }
+
+    impl Session {
+        /// One native client that has acknowledged its first full repaint.
+        fn new(negotiated: bool) -> Self {
+            let mut session = Session {
+                paced: screen_with_backlog(),
+                state: EventLoopState::default(),
+                viewers: HashMap::new(),
+            };
+            if negotiated {
+                session.negotiate(CLIENT);
+            } else {
+                session.legacy(true);
+            }
+            session.catch_up(CLIENT);
+            session
+        }
+
+        fn legacy(&mut self, supported: bool) {
+            self.instruct(ScreenInstruction::SetStructuredRenderSupport {
+                client_id: CLIENT,
+                supported,
+            });
+        }
+
+        fn negotiate(&mut self, client: ClientId) {
+            self.instruct(ScreenInstruction::NativeRenderRequest(
+                client,
+                Request::Offer(Offer::reader(None)),
+            ));
+            assert!(self
+                .paced
+                .screen
+                .core
+                .native_render_clients
+                .contains_key(&client));
+        }
+
+        fn instruct(&mut self, instruction: ScreenInstruction) {
+            assert!(
+                process_instruction(&mut self.paced.screen, &mut self.state, instruction)
+                    .unwrap()
+                    .is_continue()
+            );
+        }
+
+        fn ack(&mut self, client_id: ClientId, seq: u64) {
+            self.instruct(ScreenInstruction::RenderFrameAck { client_id, seq });
+        }
+
+        /// Renders and acknowledges until nothing is outstanding or pending for `client`.
+        fn catch_up(&mut self, client: ClientId) {
+            while let Some(last) = self.render().native(client).last() {
+                let seq = last.seq;
+                self.ack(client, seq);
+            }
+            self.renders_requested();
+        }
+
+        fn print(&mut self, bytes: &str) {
+            self.paced
+                .screen
+                .core
+                .tabs
+                .get_mut(&TabId::new(0))
+                .unwrap()
+                .handle_pty_bytes(TerminalId::new(1), bytes.as_bytes().to_vec())
+                .unwrap();
+        }
+
+        /// Rewrites `rows` whole rows, at 20 bytes a cell.
+        fn print_rows(&mut self, rows: usize, ch: char) {
+            let line = ch.to_string().repeat(SIZE.cols - 2);
+            for row in 1..=rows {
+                self.print(&format!("\x1b[{row};1H{line}"));
+            }
+        }
+
+        /// One debounced render, applied by every viewer.
+        fn render(&mut self) -> Rendered {
+            paced_render(&mut self.paced.screen);
+            let mut rendered = Rendered::default();
+            for (instruction, _) in self.paced.to_server.try_iter() {
+                match instruction {
+                    ServerInstruction::RenderFrames(frames) => {
+                        for (client, bytes) in frames {
+                            let viewer = self.viewers.entry(client).or_default();
+                            viewer.apply(&bytes);
+                            rendered.native.entry(client).or_default().push(Sent {
+                                seq: viewer.seq,
+                                len: bytes.len(),
+                                cleared: viewer.cleared,
+                            });
+                        }
+                    },
+                    ServerInstruction::Render(Some(output)) => {
+                        for (client, bytes) in output {
+                            rendered.ansi.entry(client).or_default().push_str(&bytes);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            rendered
+        }
+
+        /// Prints and renders until the sole client's window holds four small frames.
+        fn fill(&mut self) -> Vec<Sent> {
+            let sent: Vec<Sent> = (0..WINDOW_FRAMES)
+                .map(|n| {
+                    assert!(!self.is_deferred());
+                    self.print(&format!("\x1b[{};1Hsent-{n}", n + 1));
+                    self.render().only(CLIENT)
+                })
+                .collect();
+            assert!(sent.iter().map(|sent| sent.len).sum::<usize>() < WINDOW_BYTES);
+            assert_eq!(self.renders_requested(), 0);
+            sent
+        }
+
+        fn is_deferred(&self) -> bool {
+            self.paced
+                .screen
+                .core
+                .deferred_render_tabs
+                .contains(&TabId::new(0))
+        }
+
+        /// Prints `text`, which no viewer may receive yet.
+        fn print_deferred(&mut self, text: &str) {
+            self.print(&format!("\x1b[10;1H{text}"));
+            for _ in 0..2 {
+                assert_eq!(self.render(), Rendered::default(), "{text}");
+                assert!(self.is_deferred());
+            }
+            assert_eq!(self.renders_requested(), 0, "{text}");
+        }
+
+        fn renders_requested(&self) -> usize {
+            render_retries_requested(&self.paced.to_background_jobs)
+        }
+
+        fn text(&self, client: ClientId) -> String {
+            self.viewers[&client].text()
+        }
+
+        fn set_writer(&self, client: ClientId, queued_renders: usize) {
+            let mut writers = self.paced.backlog.lock().unwrap();
+            writers.retain(|(id, _)| *id != client);
+            writers.push((client, backlog(queued_renders)));
+        }
+
+        /// Runs the callback `client`'s writer was armed with, and what it sends the screen.
+        fn writer_drained(&mut self, client: ClientId) {
+            self.set_writer(client, 0);
+            let ready = self.paced.ready.lock().unwrap().remove(&client);
+            ready.expect("the writer was armed")();
+            let sent: Vec<_> = self.paced.to_screen.try_iter().collect();
+            for (instruction, _) in sent {
+                self.instruct(instruction);
+            }
+        }
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Rendered {
+        native: HashMap<ClientId, Vec<Sent>>,
+        ansi: HashMap<ClientId, String>,
+    }
+
+    impl Rendered {
+        fn native(&self, client: ClientId) -> &[Sent] {
+            self.native.get(&client).map_or(&[], Vec::as_slice)
+        }
+
+        /// The only frame this render sent anyone, which went to `client`.
+        fn only(mut self, client: ClientId) -> Sent {
+            assert!(self.ansi.is_empty(), "{self:?}");
+            let mut sent = self.native.remove(&client).unwrap_or_default();
+            assert!(self.native.is_empty(), "{self:?}");
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            sent.remove(0)
+        }
+    }
+
+    #[test]
+    fn a_sole_client_that_stops_acknowledging_gets_four_frames_then_the_final_content() {
+        for negotiated in [true, false] {
+            // An ACK of the oldest frame reopens the window as well as one of them all.
+            for acknowledged in [0, WINDOW_FRAMES as usize - 1] {
+                let mut session = Session::new(negotiated);
+                let sent = session.fill();
+                for n in 0..3 {
+                    session.print_deferred(&format!("deferred-{n}"));
+                }
+                session.ack(CLIENT, sent[acknowledged].seq);
+                assert_eq!(session.renders_requested(), 1);
+                let resumed = session.render().only(CLIENT);
+                assert_eq!(resumed.seq, sent[3].seq + 1);
+                assert!(!resumed.cleared);
+                let text = session.text(CLIENT);
+                for n in 0..WINDOW_FRAMES {
+                    assert!(text.contains(&format!("sent-{n}")), "{text}");
+                }
+                assert!(text.contains("deferred-2"), "{text}");
+                assert!(!text.contains("deferred-1"), "{text}");
+                // Nothing is left over for another pass.
+                session.ack(CLIENT, resumed.seq);
+                assert_eq!(session.renders_requested(), 0);
+                assert_eq!(session.render(), Rendered::default());
+            }
+        }
+    }
+
+    #[test]
+    fn a_resumed_legacy_client_starts_with_an_open_window() {
+        let mut session = Session::new(false);
+        let sent = session.fill();
+        session.print_deferred("before the pause");
+        session.legacy(false);
+        let rendered = session.render();
+        assert!(
+            rendered.ansi[&CLIENT].contains("before the pause"),
+            "{rendered:?}"
+        );
+        session.legacy(true);
+        let baseline = session.render().only(CLIENT);
+        assert_eq!(baseline.seq, sent[3].seq + 1);
+        assert!(baseline.cleared);
+        assert!(session.text(CLIENT).contains("before the pause"));
+    }
+
+    #[test]
+    fn encoded_bytes_fill_the_window_before_four_frames() {
+        let mut session = Session::new(true);
+        session.print_rows(9, 'a');
+        let first = session.render().only(CLIENT);
+        assert!(first.len < WINDOW_BYTES, "{first:?}");
+        session.print_rows(9, 'b');
+        let second = session.render().only(CLIENT);
+        assert!(first.len + second.len >= WINDOW_BYTES);
+        session.print_deferred("over the byte limit");
+        session.ack(CLIENT, first.seq);
+        assert_eq!(session.renders_requested(), 1);
+        session.render().only(CLIENT);
+        assert!(session.text(CLIENT).contains("over the byte limit"));
+    }
+
+    #[test]
+    fn one_oversized_frame_is_sent_and_then_waits_for_its_own_ack() {
+        let mut session = Session::new(true);
+        session.print("small");
+        let small = session.render().only(CLIENT);
+        session.paced.screen.force_client_repaint(CLIENT);
+        let oversized = session.render().only(CLIENT);
+        assert!(oversized.len >= WINDOW_BYTES, "{oversized:?}");
+        session.print_deferred("after the repaint");
+        // The oversized frame alone still fills the window.
+        session.ack(CLIENT, small.seq);
+        assert_eq!(session.renders_requested(), 0);
+        assert_eq!(session.render(), Rendered::default());
+        session.ack(CLIENT, oversized.seq);
+        assert_eq!(session.renders_requested(), 1);
+        session.render().only(CLIENT);
+        assert!(session.text(CLIENT).contains("after the repaint"));
+
+        // With nothing outstanding, a frame of any size goes.
+        session.catch_up(CLIENT);
+        session.ack(CLIENT, session.viewers[&CLIENT].seq);
+        session.paced.screen.force_client_repaint(CLIENT);
+        assert!(session.render().only(CLIENT).len >= WINDOW_BYTES);
+    }
+
+    #[test]
+    fn stale_duplicate_and_future_acks_resume_nothing() {
+        let mut session = Session::new(true);
+        let sent = session.fill();
+        session.print_deferred("waiting");
+        for seq in [0, sent[0].seq - 1, sent[3].seq + 1, u64::MAX] {
+            session.ack(CLIENT, seq);
+            assert_eq!(session.renders_requested(), 0, "ACK {seq}");
+            assert_eq!(session.render(), Rendered::default(), "ACK {seq}");
+        }
+        session.ack(CLIENT, sent[0].seq);
+        assert_eq!(session.renders_requested(), 1);
+        session.ack(CLIENT, sent[0].seq);
+        assert_eq!(session.renders_requested(), 0, "a duplicate ACK");
+        session.render().only(CLIENT);
+        assert!(session.text(CLIENT).contains("waiting"));
+    }
+
+    #[test]
+    fn repaints_and_resizes_while_blocked_arrive_as_one_clearing_frame() {
+        let resized = Size {
+            cols: 100,
+            rows: 18,
+        };
+        for size in [None, Some(resized)] {
+            let mut session = Session::new(true);
+            let sent = session.fill();
+            session.print_deferred("before the repaint");
+            match size {
+                Some(size) => session.paced.screen.set_client_size(CLIENT, size).unwrap(),
+                None => session.paced.screen.force_client_repaint(CLIENT),
+            }
+            assert_eq!(session.render(), Rendered::default());
+            session.renders_requested();
+            session.ack(CLIENT, sent[3].seq);
+            assert_eq!(session.renders_requested(), 1);
+            assert!(session.render().only(CLIENT).cleared);
+            let viewer = &session.viewers[&CLIENT];
+            let expected = size.unwrap_or(SIZE);
+            assert_eq!((viewer.cols, viewer.rows), (expected.cols, expected.rows));
+            let text = session.text(CLIENT);
+            assert!(text.contains("sent-0"), "{text}");
+            assert!(text.contains("before the repaint"), "{text}");
+        }
+    }
+
+    #[test]
+    fn withdrawal_while_blocked_continues_in_ansi_without_an_ack() {
+        let mut session = Session::new(true);
+        let sent = session.fill();
+        session.print_deferred("withdrawn");
+        session.instruct(ScreenInstruction::NativeRenderRequest(
+            CLIENT,
+            Request::Withdraw,
+        ));
+        assert!(session.renders_requested() > 0);
+        for text in ["withdrawn", "later"] {
+            let rendered = session.render();
+            assert!(rendered.native.is_empty(), "{rendered:?}");
+            assert!(rendered.ansi[&CLIENT].contains(text), "{rendered:?}");
+            session.print("\x1b[12;1Hlater");
+        }
+        // The ACK of the withdrawn prefix reaches the retired stream and resumes nothing.
+        session.render();
+        session.renders_requested();
+        session.ack(CLIENT, sent[3].seq);
+        assert_eq!(session.renders_requested(), 0);
+        let retired = &session.paced.screen.core.retired_native_clients[&CLIENT];
+        assert_eq!(retired.acknowledged, sent[3].seq);
+    }
+
+    #[test]
+    fn a_sealed_drain_while_blocked_leaves_the_tab_to_the_remaining_viewer() {
+        let mut session = Session::new(true);
+        session.paced.screen.add_client(OTHER_CLIENT).unwrap();
+        session.negotiate(OTHER_CLIENT);
+        session.catch_up(CLIENT);
+        session.catch_up(OTHER_CLIENT);
+        let mut last = HashMap::new();
+        for n in 0..WINDOW_FRAMES {
+            session.print(&format!("\x1b[{};1Hsent-{n}", n + 1));
+            let rendered = session.render();
+            for client in [CLIENT, OTHER_CLIENT] {
+                last.insert(client, rendered.native(client).last().unwrap().seq);
+            }
+        }
+        session.renders_requested();
+        session.print_deferred("both blocked");
+        // The server wrote all but the client's last frame.
+        let high = last[&CLIENT] - 1;
+        session.instruct(ScreenInstruction::SealNativePrefix(CLIENT, high));
+        assert!(session.renders_requested() > 0);
+        assert_eq!(session.render(), Rendered::default());
+        session.ack(OTHER_CLIENT, last[&OTHER_CLIENT]);
+        assert_eq!(session.renders_requested(), 1);
+        session.render().only(OTHER_CLIENT);
+        assert!(session.text(OTHER_CLIENT).contains("both blocked"));
+
+        session.ack(CLIENT, high);
+        assert_eq!(session.renders_requested(), 0);
+        let retired = &session.paced.screen.core.retired_native_clients[&CLIENT];
+        assert_eq!((retired.seq, retired.acknowledged), (high, high));
+    }
+
+    #[test]
+    fn a_full_window_and_a_queued_frame_reopen_in_either_order() {
+        for ack_first in [true, false] {
+            let mut session = Session::new(true);
+            let sent = session.fill();
+            session.set_writer(CLIENT, 1);
+            session.print_deferred("blocked twice");
+            if ack_first {
+                session.ack(CLIENT, sent[3].seq);
+                assert_eq!(session.renders_requested(), 1);
+                // The resumed pass finds the writer behind and arms it.
+                assert_eq!(session.render(), Rendered::default());
+                session.writer_drained(CLIENT);
+            } else {
+                session.set_writer(CLIENT, 0);
+                session.instruct(ScreenInstruction::RenderWriterReady);
+                assert_eq!(session.renders_requested(), 1);
+                assert_eq!(session.render(), Rendered::default());
+                session.ack(CLIENT, sent[3].seq);
+            }
+            assert_eq!(session.renders_requested(), 1, "ACK first: {ack_first}");
+            session.render().only(CLIENT);
+            assert!(session.text(CLIENT).contains("blocked twice"));
+        }
+    }
+
+    #[test]
+    fn a_blocked_native_client_beside_a_ready_ansi_client_still_renders_for_both() {
+        let mut session = Session::new(true);
+        session.paced.screen.add_client(OTHER_CLIENT).unwrap();
+        session.catch_up(CLIENT);
+        let mut seqs = vec![];
+        for n in 0..6 {
+            session.print(&format!("\x1b[1;1Htick-{n}"));
+            let rendered = session.render();
+            assert_eq!(rendered.native(CLIENT).len(), 1, "{rendered:?}");
+            assert!(rendered.ansi[&OTHER_CLIENT].contains(&n.to_string()));
+            seqs.push(rendered.native(CLIENT)[0].seq);
+        }
+        // The tab waits once the ANSI client is behind too, and then for either of them.
+        session.set_writer(OTHER_CLIENT, 1);
+        session.print_deferred("everyone is behind");
+        session.ack(CLIENT, seqs[1]);
+        assert_eq!(session.renders_requested(), 0, "four are outstanding");
+        session.ack(CLIENT, seqs[2]);
+        assert_eq!(session.renders_requested(), 1);
+        let rendered = session.render();
+        assert_eq!(rendered.native(CLIENT).len(), 1, "{rendered:?}");
+        assert!(session.text(CLIENT).contains("everyone is behind"));
+        assert!(rendered.ansi[&OTHER_CLIENT].contains("everyone is behind"));
+    }
+
+    fn open_modal(session: &mut Session) {
+        use yinz_types::data::{PermissionType, PluginPermission};
+        let mut request = PluginPermission::new(
+            "held-back.scm".into(),
+            vec![PermissionType::ReadApplicationState],
+        );
+        request.request_id = 1;
+        session
+            .paced
+            .screen
+            .open_permission_modal(crate::PluginId::new(42), request);
+        assert!(session
+            .paced
+            .screen
+            .permissions
+            .permission_modal_open(CLIENT));
+    }
+
+    #[test]
+    fn a_permission_modal_waits_for_the_window_to_reopen() {
+        for closed in [false, true] {
+            let mut session = Session::new(true);
+            let sent = session.fill();
+            open_modal(&mut session);
+            session.renders_requested();
+            session.print_deferred("under a modal");
+            if closed {
+                session.paced.screen.cancel_permission_modal(1);
+                assert_eq!(session.render(), Rendered::default());
+                session.renders_requested();
+            }
+            session.ack(CLIENT, sent[3].seq);
+            assert_eq!(session.renders_requested(), 1);
+            session.render().only(CLIENT);
+            let text = session.text(CLIENT);
+            assert_eq!(text.contains("held-back.scm"), !closed, "{text}");
+            assert!(text.contains("under a modal"), "{text}");
+        }
+    }
+
+    /// The window changes nothing for ANSI clients: one whose writer is behind is still told to
+    /// hide its cursor, and its modal paints once the writer catches up.
+    #[test]
+    fn a_permission_modal_over_a_behind_ansi_client_is_unchanged() {
+        for closed in [false, true] {
+            let mut session = Session {
+                paced: screen_with_backlog(),
+                state: EventLoopState::default(),
+                viewers: HashMap::new(),
+            };
+            session.render();
+            session.set_writer(CLIENT, 1);
+            open_modal(&mut session);
+            session.print("\x1b[10;1Hunder a modal");
+            let rendered = session.render();
+            assert!(session.is_deferred());
+            assert_eq!(rendered.ansi[&CLIENT], "\x1b[?25l");
+            if closed {
+                session.paced.screen.cancel_permission_modal(1);
+                assert_eq!(session.render(), Rendered::default());
+            }
+            session.renders_requested();
+            session.writer_drained(CLIENT);
+            assert_eq!(session.renders_requested(), 1);
+            let bytes = &session.render().ansi[&CLIENT];
+            assert_eq!(bytes.contains("held-back.scm"), !closed, "{bytes:?}");
+            assert!(bytes.contains("under a modal"), "{bytes:?}");
+        }
+    }
+}

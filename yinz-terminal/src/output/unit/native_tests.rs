@@ -2223,3 +2223,146 @@ fn native_resume_pane_association_tracks_clipped_geometry_and_negotiation() {
         assert_eq!(frame.pane_associations(), expected);
     }
 }
+
+mod frame_window {
+    use super::super::super::native::{MAX_UNACKED_FRAMES, MAX_UNACKED_FRAME_BYTES};
+    use super::*;
+
+    const CLIENT: ClientId = ClientId::new(1);
+
+    struct Sender(HashMap<ClientId, NativeRenderState>);
+
+    impl Sender {
+        fn new() -> Self {
+            Sender(HashMap::from([(CLIENT, NativeRenderState::default())]))
+        }
+
+        fn state(&mut self) -> &mut NativeRenderState {
+            self.0.get_mut(&CLIENT).unwrap()
+        }
+
+        /// Sends a frame with `rows` rows of 100 cells and returns its encoded length.
+        fn send(&mut self, rows: usize) -> usize {
+            let mut output = Output::default();
+            let chunks = (0..rows)
+                .map(|y| CharacterChunk::new(vec![TerminalCharacter::new('x'); 100], 0, y))
+                .collect();
+            output.client_character_chunks.insert(CLIENT, chunks);
+            output.serialize_native(&mut self.0, &HashMap::new(), &HashMap::new())[&CLIENT].len()
+        }
+
+        fn is_full(&self) -> bool {
+            self.0[&CLIENT].window_is_full()
+        }
+    }
+
+    #[test]
+    fn native_frame_window_fills_at_the_frame_count() {
+        let mut sender = Sender::new();
+        assert!(!sender.is_full());
+        let mut bytes = 0;
+        for sent in 1..=MAX_UNACKED_FRAMES {
+            bytes += sender.send(1);
+            assert_eq!(sender.is_full(), sent == MAX_UNACKED_FRAMES, "{sent} sent");
+        }
+        assert!(bytes < MAX_UNACKED_FRAME_BYTES, "only the count filled it");
+        // One acknowledged frame makes room for one more.
+        sender.state().acknowledge(1);
+        assert!(!sender.is_full());
+        sender.send(1);
+        assert!(sender.is_full());
+        sender.state().acknowledge(5);
+        assert!(!sender.is_full());
+    }
+
+    #[test]
+    fn native_frame_window_fills_at_the_byte_limit() {
+        let mut sender = Sender::new();
+        let mut lengths = vec![];
+        while lengths.iter().sum::<usize>() < MAX_UNACKED_FRAME_BYTES {
+            assert!(!sender.is_full(), "{lengths:?}");
+            lengths.push(sender.send(6));
+        }
+        assert!(sender.is_full());
+        assert!((2..MAX_UNACKED_FRAMES).contains(&lengths.len()));
+        sender.state().acknowledge(1);
+        assert!(!sender.is_full(), "{lengths:?}");
+    }
+
+    #[test]
+    fn native_frame_window_admits_one_frame_of_any_size() {
+        let mut sender = Sender::new();
+        assert!(sender.send(40) > MAX_UNACKED_FRAME_BYTES);
+        assert!(sender.is_full());
+        sender.state().acknowledge(1);
+        assert!(!sender.is_full());
+        // A partial ACK that leaves an oversized frame outstanding does not reopen it.
+        sender.send(1);
+        sender.send(40);
+        sender.state().acknowledge(2);
+        assert!(sender.is_full());
+        sender.state().acknowledge(3);
+        assert!(!sender.is_full());
+    }
+
+    #[test]
+    fn native_frame_window_ignores_stale_duplicate_and_future_acks() {
+        let mut sender = Sender::new();
+        sender.send(1);
+        sender.state().acknowledge(1);
+        for _ in 0..MAX_UNACKED_FRAMES {
+            sender.send(1);
+        }
+        for seq in [0, 1, 6, u64::MAX] {
+            sender.state().acknowledge(seq);
+            assert!(sender.is_full(), "ACK {seq}");
+        }
+        sender.state().acknowledge(2);
+        assert!(!sender.is_full());
+    }
+
+    /// Beside a healthy viewer a client is sent frames past its window. It reopens only once
+    /// fewer than the limit are outstanding, whatever their size.
+    #[test]
+    fn native_frame_window_stays_exact_past_its_limit() {
+        let mut sender = Sender::new();
+        sender.send(40);
+        for _ in 0..9 {
+            sender.send(1);
+        }
+        for (seq, full) in [(1, true), (6, true), (7, false), (10, false)] {
+            sender.state().acknowledge(seq);
+            assert_eq!(sender.is_full(), full, "ACK {seq}");
+        }
+        // An oversized frame among the newest still counts after the older ones are gone.
+        for rows in [1, 1, 1, 1, 40, 1] {
+            sender.send(rows);
+        }
+        sender.state().acknowledge(14);
+        assert!(sender.is_full());
+        sender.state().acknowledge(15);
+        assert!(!sender.is_full());
+    }
+
+    #[test]
+    fn native_frame_window_forgets_frames_above_a_retained_prefix() {
+        let mut sender = Sender::new();
+        for _ in 0..MAX_UNACKED_FRAMES {
+            sender.send(1);
+        }
+        sender.state().retain_prefix(2);
+        assert!(!sender.is_full());
+        sender.state().acknowledge(2);
+        assert!(!sender.is_full());
+        // The window counts what is recorded, not `seq - acknowledged`: a resumed legacy
+        // client restores its sequence with nothing acknowledged.
+        let mut resumed = Sender::new();
+        resumed.state().seq = 90;
+        assert!(!resumed.is_full());
+        for _ in 0..MAX_UNACKED_FRAMES {
+            assert!(!resumed.is_full());
+            resumed.send(1);
+        }
+        assert!(resumed.is_full());
+    }
+}

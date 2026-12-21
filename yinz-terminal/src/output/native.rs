@@ -1,13 +1,20 @@
 //! Structured counterpart of the ANSI serializer. Both consume the same composed chunks.
 use super::*;
 use crate::panes::terminal_character::{AnsiStyledUnderline, NamedColor};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use yinz_runtime::native_media::{
     MediaBudget, MediaFile, MediaLease, MediaRoot, MediaUsage, Refusal, PORTABLE_FRAME_MEDIA_BYTES,
     SHARED_MEDIA_MIN_BYTES,
 };
 use yinz_types::render_negotiation as caps;
 use yinz_types::{data::PaletteColor, structured_render::*};
+
+/// A client with this many frames it has not acknowledged gets no more until it does.
+pub(super) const MAX_UNACKED_FRAMES: usize = 4;
+
+/// A client with this many encoded frame bytes it has not acknowledged gets no more until it
+/// does. Checked before a frame is built, so the frame that crosses it is still sent.
+pub(super) const MAX_UNACKED_FRAME_BYTES: usize = 32 * 1024;
 
 #[derive(Default)]
 pub struct NativeRenderState {
@@ -17,6 +24,10 @@ pub struct NativeRenderState {
     budget: Option<MediaBudget>,
     pub seq: u64,
     pub acknowledged: u64,
+    /// Sequence and encoded length of the newest frames the client has not acknowledged, in
+    /// frame order. At most `MAX_UNACKED_FRAMES`: that many fill the window whatever their
+    /// size, and with fewer outstanding every one of them is here.
+    unacked_frames: VecDeque<(u64, usize)>,
     /// Media the client may still be using, each released by the ACK of its frame.
     media: Vec<(u64, Retained)>,
     /// Panes whose image this viewer's budget refused, retried after a releasing ACK.
@@ -764,6 +775,25 @@ impl NativeRenderState {
         id
     }
 
+    /// Whether the client must acknowledge a frame before it is sent another. Never true with
+    /// nothing outstanding, so one frame of any size can always go.
+    pub fn window_is_full(&self) -> bool {
+        self.unacked_frames.len() >= MAX_UNACKED_FRAMES
+            || self
+                .unacked_frames
+                .iter()
+                .map(|(_, len)| len)
+                .sum::<usize>()
+                >= MAX_UNACKED_FRAME_BYTES
+    }
+
+    fn record_frame(&mut self, len: usize) {
+        if self.unacked_frames.len() == MAX_UNACKED_FRAMES {
+            self.unacked_frames.pop_front();
+        }
+        self.unacked_frames.push_back((self.seq, len));
+    }
+
     fn chunked(&self) -> bool {
         self.agreement.media & caps::CHUNKED != 0
     }
@@ -788,6 +818,7 @@ impl NativeRenderState {
             }
         }
         self.unacked_chunks.retain(|(seq, _)| *seq <= high);
+        self.unacked_frames.retain(|(seq, _)| *seq <= high);
         self.chunk_frame = None;
         self.deferred_panes.clear();
         self.released_unretained = false;
@@ -1082,6 +1113,8 @@ impl NativeRenderState {
                 .chunk_frame
                 .is_some_and(|frame| previous < frame && frame <= self.acknowledged);
         self.unacked_chunks
+            .retain(|(frame, _)| *frame > self.acknowledged);
+        self.unacked_frames
             .retain(|(frame, _)| *frame > self.acknowledged);
         let retained = self.media.len();
         self.media.retain(|(frame, _)| *frame > self.acknowledged);
@@ -1608,7 +1641,9 @@ impl Output {
                 }
             }
             builder.extend_graphics(&records);
-            frames.insert(*client, builder.finish());
+            let frame = builder.finish();
+            state.record_frame(frame.len());
+            frames.insert(*client, frame);
         }
         frames
     }

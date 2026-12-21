@@ -1765,12 +1765,25 @@ cell. The full mapping works as follows:
 
 ### Pacing, budgets and cleanup
 
-Frames are paced by the writer: each client has a bounded send queue of 5000
-messages and 64 MiB of render allocations, and the screen defers rendering a
-tab while every recipient's writer is behind. A slow viewer among healthy ones
-is not waited for. The native client applies frames through a bounded queue,
-so slow application backs up its socket. There is no one-frame-in-flight
-window.
+Native frames are paced by the viewer's ACKs. A native viewer is behind while it
+has 4 unacknowledged frames, or unacknowledged frames totalling at least 32 KiB
+as encoded, including inline and chunked media but not shared files. The limits
+are checked before a frame is built, so the frame that crosses 32 KiB is still
+sent, and with nothing outstanding one frame of any size may go. A full repaint
+of 80x24 or more exceeds 32 KiB, so repaints proceed at one per round trip. The
+window applies to revision-1 and legacy viewers alike.
+
+Every client is also paced by its writer, which has a bounded send queue of 5000
+messages and 64 MiB of render allocations. A client with a queued frame is
+behind. ANSI clients send no ACKs and are paced by the writer alone.
+
+The screen defers rendering a tab only while every recipient is behind. A slow
+viewer among healthy ones is not waited for, and is sent frames past its window.
+Deferred output is not queued: the ACK that reopens a window, or the writer that
+drains, resumes rendering with one frame of the current content. Stale, duplicate
+and future ACKs reopen nothing. Withdrawing, sealing or detaching ends the
+viewer's window with its stream. ACKs keep this effect while a session migrates
+to another server.
 
 Shared and chunked media are paced by ACKs. Every negotiated viewer has its own
 media budget: at most 32 retained entries and 128 MiB, including any withdrawn
@@ -1810,7 +1823,9 @@ frame, like a transfer that spans frames, and their position stays empty
 meanwhile. Each lease counts against the viewer's budget until its frame's
 ACK. Unacknowledged chunk bytes therefore stay within two allowances, well
 below the writer's 64 MiB limit, even for a viewer that falls behind other
-viewers of its tab. A placement whose transfer
+viewers of its tab. That second allowance matters only beside such viewers: a
+frame with a whole transfer fills the frame window, so a sole viewer receives
+its replacements one per round trip and sees only the latest. A placement whose transfer
 is incomplete is withheld like a deferred one, without a warning, and the ACK
 that opens the window re-renders its pane. A larger replacement leaves its
 position empty until its last chunk arrives. The frame that
@@ -1818,13 +1833,14 @@ carries the last chunk also carries the residency and placement. The server
 keeps its copy of the pixels until the last chunk, then only the lease, which
 accounts for the client's assembly.
 
-A viewer that reads frames but never ACKs keeps at most its budget and sees
-later large images deferred. No ACK deadline applies outside a sealed drain. A
-viewer that stops reading while another viewer of its tab stays current keeps
-receiving queued frames until its writer limit disconnects it. When every viewer of a
-tab is behind, including a sole viewer that stops reading, the screen defers
-rendering that tab. Such a viewer neither reaches the writer limit nor stages
-more media, and keeps what it holds until it resumes or closes.
+A viewer that reads frames but never ACKs, while another viewer of its tab stays
+current, keeps at most its budget and sees later large images deferred. One that
+also stops reading keeps receiving queued frames until its writer limit
+disconnects it. When every viewer of a tab is behind, including a sole viewer
+that stops reading or ACKing, the screen defers rendering that tab. Such a viewer
+receives no more frames, neither reaches the writer limit nor stages more media,
+and keeps what it holds until it resumes or closes. No ACK deadline applies
+outside a sealed drain, so a viewer must ACK every frame it applies.
 
 The server classifies each ACK before the screen sees it. A future ACK, above
 the last written frame or the sealed high mark, is rejected and releases

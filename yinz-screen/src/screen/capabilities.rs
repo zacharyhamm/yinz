@@ -442,8 +442,10 @@ impl Screen {
 
     /// Apply an accepted native ACK. When it releases media that deferred images were
     /// waiting for, or opens the chunk window for pending transfers, re-render those panes
-    /// so the images can be staged or continued.
+    /// so the images can be staged or continued. When it reopens the client's frame window,
+    /// resume the render that the full window deferred.
     pub(super) fn acknowledge_native_frame(&mut self, client: ClientId, seq: u64) -> Result<()> {
+        let was_full = self.native_window_is_full(client);
         let deferred = NativeRenderState::acknowledge_recipient(
             &mut self.core.native_render_clients,
             &mut self.core.retired_native_clients,
@@ -452,6 +454,8 @@ impl Screen {
         );
         if self.retry_deferred_panes(deferred) {
             self.render().context("retry deferred native images")?;
+        } else if was_full && !self.native_window_is_full(client) {
+            self.resume_deferred_render();
         }
         Ok(())
     }

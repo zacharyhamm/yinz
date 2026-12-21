@@ -1596,14 +1596,16 @@ fn palette_report_recolors_an_idle_translucent_pane_in_the_next_native_frame() {
             .is_continue());
     };
     let mut cells = vec![WireCell::BLANK; size.cols * size.rows];
-    let mut sample = || {
+    let mut sample = |screen: &mut Screen| {
         for (event, _) in frames.try_iter() {
             if let ServerInstruction::RenderFrames(frames) = event
                 && let Some(bytes) = frames.get(&CLIENT_1)
             {
-                decode(bytes)
-                    .unwrap()
-                    .apply(&mut cells, size.cols, size.rows);
+                let frame = decode(bytes).unwrap();
+                frame.apply(&mut cells, size.cols, size.rows);
+                screen
+                    .acknowledge_native_frame(CLIENT_1, frame.header().seq)
+                    .unwrap();
             }
         }
         let pair = cells
@@ -1630,7 +1632,7 @@ fn palette_report_recolors_an_idle_translucent_pane_in_the_next_native_frame() {
         .negotiate_render(CLIENT_1, Request::Offer(Offer::reader(None)))
         .unwrap();
     screen.render_to_clients().unwrap();
-    assert_eq!(sample(), [red, red, red]);
+    assert_eq!(sample(&mut screen), [red, red, red]);
 
     // Only palette reports arrive after the static frame. Service the render job they request.
     let (sender, jobs) = channels::unbounded();
@@ -1648,7 +1650,7 @@ fn palette_report_recolors_an_idle_translucent_pane_in_the_next_native_frame() {
         report(&mut screen, changed.clone());
         assert!(requested(), "changed color did not schedule a repaint");
         screen.render_to_clients().unwrap();
-        assert_eq!(sample(), expected);
+        assert_eq!(sample(&mut screen), expected);
         report(&mut screen, changed);
         assert!(!requested(), "an unchanged color scheduled another repaint");
     }
@@ -1793,18 +1795,17 @@ fn portable_viewer_mid_transfer() -> (Screen, ServerReceiver, u64) {
         0
     );
     screen.render_to_clients().unwrap();
-    receiver.try_iter().for_each(drop);
-    let pane = |screen: &mut Screen| {
-        screen
-            .get_active_tab_mut(CLIENT_1)
-            .unwrap()
-            .get_active_pane_mut(CLIENT_1)
-            .unwrap()
-            .terminal_mut()
-            .unwrap()
-            .handle_pty_bytes(b"\x1b[1;1H".to_vec());
-    };
-    pane(&mut screen);
+    let initial = drain_transfers(&receiver, CLIENT_1).last.unwrap();
+    screen.acknowledge_native_frame(CLIENT_1, initial).unwrap();
+    // Both images arrive before one render: the frame that starts the first one fills the
+    // frame window, so no later frame could register the second as waiting.
+    let output = [
+        b"\x1b[1;1H".to_vec(),
+        kitty_rgba_upload(1, 2048, 1),
+        b"\x1b[20;1H".to_vec(),
+        kitty_rgba_upload(2, SECOND, 2),
+    ]
+    .concat();
     screen
         .get_active_tab_mut(CLIENT_1)
         .unwrap()
@@ -1812,7 +1813,7 @@ fn portable_viewer_mid_transfer() -> (Screen, ServerReceiver, u64) {
         .unwrap()
         .terminal_mut()
         .unwrap()
-        .handle_pty_bytes(kitty_rgba_upload(1, 2048, 1));
+        .handle_pty_bytes(output);
     screen.render_to_clients().unwrap();
     let first = drain_transfers(&receiver, CLIENT_1);
     assert_eq!(
@@ -1821,14 +1822,6 @@ fn portable_viewer_mid_transfer() -> (Screen, ServerReceiver, u64) {
         "{first:?}"
     );
     let high = first.last.unwrap();
-    screen
-        .get_active_tab_mut(CLIENT_1)
-        .unwrap()
-        .get_active_pane_mut(CLIENT_1)
-        .unwrap()
-        .terminal_mut()
-        .unwrap()
-        .handle_pty_bytes([b"\x1b[20;1H".to_vec(), kitty_rgba_upload(2, SECOND, 2)].concat());
     screen.render_to_clients().unwrap();
     let waiting = drain_transfers(&receiver, CLIENT_1);
     assert!(
@@ -1899,6 +1892,54 @@ fn render_negotiation_portable_ack_opens_the_window_and_continues_transfers() {
     assert_eq!((usage.entries, usage.bytes), (0, 0));
 }
 
+/// The ACK that opens the chunk window can leave the frame window full, when a healthy viewer of
+/// the tab kept frames coming. The panes it marks then wait for the ACK that reopens the window.
+#[test]
+fn render_negotiation_transfer_resumes_with_the_ack_that_reopens_the_frame_window() {
+    use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
+    let (mut screen, receiver, high) = portable_viewer_mid_transfer();
+    let healthy = ClientId::new(2);
+    screen.add_client(healthy).unwrap();
+    let mut last = high;
+    for n in 0..5 {
+        screen
+            .get_active_tab_mut(CLIENT_1)
+            .unwrap()
+            .handle_pty_bytes(
+                TerminalId::new(1),
+                format!("\x1b[23;1Htick-{n}").into_bytes(),
+            )
+            .unwrap();
+        screen.render_to_clients().unwrap();
+        last = drain_transfers(&receiver, CLIENT_1).last.unwrap();
+    }
+    assert_eq!(last, high + 5, "the healthy viewer keeps the tab rendering");
+    screen.remove_client(healthy).unwrap();
+    let (sender, jobs) = channels::unbounded();
+    screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(sender));
+    let renders = || {
+        drain_background_jobs(&jobs)
+            .iter()
+            .filter(|job| matches!(job, BackgroundJob::RenderToClients))
+            .count()
+    };
+
+    screen.acknowledge_native_frame(CLIENT_1, high).unwrap();
+    assert_eq!(renders(), 1, "the ACK re-renders the waiting pane");
+    screen.render_to_clients().unwrap();
+    assert_eq!(drain_transfers(&receiver, CLIENT_1).last, None);
+    // Four frames are still outstanding.
+    screen.acknowledge_native_frame(CLIENT_1, high + 1).unwrap();
+    assert_eq!(renders(), 0);
+    screen.acknowledge_native_frame(CLIENT_1, last).unwrap();
+    assert_eq!(renders(), 1);
+    screen.render_to_clients().unwrap();
+    let rest = drain_transfers(&receiver, CLIENT_1);
+    let half = PORTABLE_FRAME_MEDIA_BYTES;
+    assert_eq!(rest.chunks, [(1, half as u32, half)]);
+    assert_eq!(rest.completed, [1]);
+}
+
 #[test]
 fn render_negotiation_withdraw_mid_transfer_releases_leases_on_ack() {
     use yinz_types::render_negotiation::{Decision, Offer, Request};
@@ -1965,25 +2006,27 @@ fn render_negotiation_withdraw_mid_transfer_releases_leases_on_ack() {
 
 /// Native viewers of one session receive row shifts decided for each of them, and nothing about
 /// it changes what ANSI clients and watchers receive.
-mod native_shifts {
+pub(super) mod native_shifts {
     use super::*;
     use yinz_types::render_negotiation::{Offer, Request, SHIFTS};
     use yinz_types::structured_render::{decode, WireCell};
 
     /// A viewer's cells, rebuilt from its frames the way the native reader applies them.
     #[derive(Default)]
-    struct Rebuilt {
-        cols: usize,
-        rows: usize,
+    pub(in crate::screen::screen_tests) struct Rebuilt {
+        pub seq: u64,
+        pub cols: usize,
+        pub rows: usize,
         cells: Vec<WireCell>,
         shifted: bool,
-        cleared: bool,
+        pub cleared: bool,
     }
 
     impl Rebuilt {
-        fn apply(&mut self, bytes: &[u8]) {
+        pub fn apply(&mut self, bytes: &[u8]) {
             let frame = decode(bytes).unwrap();
             let header = frame.header();
+            self.seq = header.seq;
             self.cleared = header.full_repaint() || header.clear();
             if self.cleared {
                 self.cols = header.cols as usize;
@@ -2002,7 +2045,7 @@ mod native_shifts {
             frame.apply(&mut self.cells, self.cols, self.rows);
         }
 
-        fn text(&self) -> String {
+        pub fn text(&self) -> String {
             self.cells
                 .chunks(self.cols.max(1))
                 .map(|row| row.iter().map(|cell| cell.character()).collect::<String>() + "\n")
@@ -2017,14 +2060,21 @@ mod native_shifts {
     }
 
     impl Received {
-        /// Applies every frame sent since the last drain; returns the ANSI bytes per client.
-        fn drain(&mut self, receiver: &ServerReceiver) -> HashMap<ClientId, String> {
+        /// Applies and acknowledges every frame sent since the last drain, as a native viewer
+        /// does; returns the ANSI bytes per client.
+        fn drain(
+            &mut self,
+            screen: &mut Screen,
+            receiver: &ServerReceiver,
+        ) -> HashMap<ClientId, String> {
             let mut ansi: HashMap<ClientId, String> = HashMap::new();
             for (event, _) in receiver.try_iter() {
                 match event {
                     ServerInstruction::RenderFrames(frames) => {
                         for (client, bytes) in frames {
-                            self.native.entry(client).or_default().apply(&bytes);
+                            let viewer = self.native.entry(client).or_default();
+                            viewer.apply(&bytes);
+                            screen.acknowledge_native_frame(client, viewer.seq).unwrap();
                         }
                     },
                     ServerInstruction::Render(Some(output)) => {
@@ -2089,7 +2139,7 @@ mod native_shifts {
                 .request_client_repaint(*client, true);
         }
         screen.render_to_clients().unwrap();
-        received.drain(receiver);
+        received.drain(screen, receiver);
         for client in clients {
             assert!(received.native[client].cleared, "client {client:?}");
             assert_eq!(
@@ -2128,10 +2178,10 @@ mod native_shifts {
         feed(&mut screen, small, &many_lines("line"));
         screen.render_to_clients().unwrap();
         let mut received = Received::default();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         feed(&mut screen, small, "\r\nscrolled");
         screen.render_to_clients().unwrap();
-        let scroll_ansi = received.drain(&receiver);
+        let scroll_ansi = received.drain(&mut screen, &receiver);
         (received, scroll_ansi, screen, receiver)
     }
 
@@ -2175,10 +2225,10 @@ mod native_shifts {
         feed(&mut screen, CLIENT_1, &many_lines("line"));
         screen.render_to_clients().unwrap();
         let mut received = Received::default();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         feed(&mut screen, CLIENT_1, "\r\nclear");
         screen.render_to_clients().unwrap();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         assert!(received.shifted(CLIENT_1), "nothing covers the pane yet");
         // A toast over the pane.
         let mut notification = Notification::new(
@@ -2192,14 +2242,14 @@ mod native_shifts {
         notification.y_offset = Tween::settled(0.0);
         screen.notices.notifications.push(notification);
         screen.render_to_clients().unwrap();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         feed(&mut screen, CLIENT_1, "\r\nunder a toast");
         screen.render_to_clients().unwrap();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         assert!(!received.shifted(CLIENT_1), "a toast covers the pane");
         screen.notices.notifications.clear();
         screen.render_to_clients().unwrap();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         // A floating pane over the pane.
         screen
             .get_active_tab_mut(CLIENT_1)
@@ -2216,7 +2266,7 @@ mod native_shifts {
             )
             .unwrap();
         screen.render_to_clients().unwrap();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         let tiled = PaneId::Terminal(TerminalId::new(1));
         screen
             .get_active_tab_mut(CLIENT_1)
@@ -2227,7 +2277,7 @@ mod native_shifts {
             .unwrap()
             .handle_pty_bytes(b"\r\nunder a float".to_vec());
         screen.render_to_clients().unwrap();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         assert!(!received.shifted(CLIENT_1), "a floating pane cuts the rows");
         assert_matches_a_full_repaint(&mut screen, &receiver, &mut received, &[CLIENT_1]);
     }
@@ -2240,17 +2290,17 @@ mod native_shifts {
         feed(&mut screen, client, &many_lines("line"));
         screen.render_to_clients().unwrap();
         let mut received = Received::default();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         feed(&mut screen, client, "\r\nunder a menu");
         screen.render_to_clients().unwrap();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         assert!(!received.shifted(client), "an open menu covers the pane");
         assert!(screen.close_context_menu(client));
         screen.render_to_clients().unwrap();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         feed(&mut screen, client, "\r\nmenu closed");
         screen.render_to_clients().unwrap();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         assert!(received.shifted(client));
         assert_matches_a_full_repaint(&mut screen, &receiver, &mut received, &[client]);
     }
@@ -2308,11 +2358,11 @@ mod native_shifts {
         tiled(&mut screen, 1, 2, &many_lines("b"));
         screen.render_to_clients().unwrap();
         let mut received = Received::default();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         tiled(&mut screen, 0, 1, "\r\na scrolled");
         tiled(&mut screen, 1, 2, "\r\nb scrolled");
         screen.render_to_clients().unwrap();
-        received.drain(&receiver);
+        received.drain(&mut screen, &receiver);
         assert!(received.shifted(a), "B's float must not suppress A's shift");
         assert!(!received.shifted(b), "B's float covers its own pane");
         assert!(received.native[&a].text().contains("a scrolled"));

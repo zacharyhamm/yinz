@@ -358,6 +358,8 @@ pub(super) fn trigger(fixture: &NativeFixture, name: &str) {
 pub(super) fn refusal() {
     let fixture = start_server(32);
     let mut text = text_viewer(&fixture);
+    // Keeps the tab rendering while native viewers, this text one included, are behind.
+    let ansi = AnsiViewer::attach(&fixture);
     let proxy = tempfile::tempdir_in("/tmp").unwrap();
     let dir = proxy
         .path()
@@ -511,6 +513,7 @@ pub(super) fn refusal() {
     drop(upstream);
     trigger(&fixture, "after");
     wait_text(&mut text, "AFTER-DRAIN");
+    ansi.finish();
 }
 
 /// A terminal far larger than the session gets a centered presentation whose explicit
@@ -711,6 +714,8 @@ pub(super) fn accept_scripted_attachment(listener: &UnixListener) -> UnixStream 
 #[derive(Debug, Default)]
 pub(super) struct Carried {
     pub(super) seq: u64,
+    /// The frame's encoded length.
+    pub(super) len: usize,
     /// (transfer id, offset, length) of each chunk.
     pub(super) chunks: Vec<(u64, u32, usize)>,
     pub(super) cancels: Vec<u64>,
@@ -727,6 +732,7 @@ impl Carried {
         let view = decode(frame).unwrap();
         let mut carried = Self {
             seq: view.header().seq,
+            len: frame.len(),
             ..Default::default()
         };
         for record in view.graphics() {
@@ -2114,7 +2120,9 @@ impl SharedViewer {
 fn native_media_budget_defers_withheld_acks_and_releases_on_resume() {
     let fixture = start_images("replace");
     let mut text = text_viewer(&fixture);
-    let (_other, foreign) = advertised_attachment(&fixture);
+    // Keeps the tab rendering while native viewers, this text one included, are behind.
+    let ansi = AnsiViewer::attach(&fixture);
+    let foreign = ansi.tag.clone();
     let (mut viewer, first) = SharedViewer::attach(&fixture);
     assert!(first.shared.is_empty());
     viewer.ack(first.seq);
@@ -2193,6 +2201,7 @@ fn native_media_budget_defers_withheld_acks_and_releases_on_resume() {
         (!retried.shared[0].exists()).then_some(())
     });
     replace(&fixture, &mut text, per_viewer + 2);
+    ansi.finish();
 }
 
 #[test]
@@ -2310,6 +2319,8 @@ fn native_media_session_exit_unlinks_staged_files() {
 fn native_media_reattach_keeps_leases_apart() {
     let fixture = start_images("replace");
     let mut text = text_viewer(&fixture);
+    // Keeps the tab rendering while native viewers, this text one included, are behind.
+    let ansi = AnsiViewer::attach(&fixture);
     replace(&fixture, &mut text, 1);
     let (mut a, a_first) = SharedViewer::attach(&fixture);
     let [a1] = a_first.shared.as_slice() else {
@@ -2383,6 +2394,7 @@ fn native_media_reattach_keeps_leases_apart() {
         b.received.iter().all(|path| !path.exists()).then_some(())
     });
     replace(&fixture, &mut text, 3);
+    ansi.finish();
 }
 
 #[test]
@@ -2573,6 +2585,8 @@ fn native_media_portable_withheld_acks_defer_replacement_within_budget() {
     use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
     let fixture = start_images("replace");
     let mut text = text_viewer(&fixture);
+    // Keeps the tab rendering while native viewers, this text one included, are behind.
+    let ansi = AnsiViewer::attach(&fixture);
     let (mut viewer, first) = PortableViewer::attach(&fixture);
     viewer.ack(first.seq);
     // The first 16 MiB replacement starts; its second half waits for an ACK withheld below.
@@ -2602,12 +2616,85 @@ fn native_media_portable_withheld_acks_defer_replacement_within_budget() {
     assert_eq!(frames.last().unwrap().transfers, [2]);
     assert_eq!(viewer.image_shades(), [5]);
     replace(&fixture, &mut text, 6);
+    ansi.finish();
+}
+
+/// The only viewer of a session reads every frame but withholds its ACKs. The session stops
+/// sending once the window is full, however long the pane keeps printing, and the ACK brings
+/// the final content.
+#[test]
+fn native_window_holds_back_a_sole_viewer_until_it_acknowledges() {
+    const WINDOW_FRAMES: usize = 4;
+    const WINDOW_BYTES: usize = 32 * 1024;
+    let fixture = start_images("ticks");
+    let (mut viewer, _) = PortableViewer::attach(&fixture);
+    viewer.send(Client::TerminalPixelDimensions {
+        pixel_dimensions: PixelDimensions {
+            character_cell_size: Some(SizeInPixels {
+                width: 8,
+                height: 16,
+            }),
+            ..Default::default()
+        },
+    });
+    let action = |args: &[&str]| {
+        let output = fixture
+            .command()
+            .args(["--session", SESSION, "action"])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // The capture that created the session has left: a header and this viewer.
+    wait_until("the sole viewer", || {
+        (action(&["list-clients"]).lines().count() == 2).then_some(())
+    });
+    while !shows(&viewer.state, "PIXELS-READY") {
+        viewer.ack(viewer.last);
+        viewer.frame();
+    }
+    let mut ticks = 0;
+    // Prints one more line and waits for the session, rather than the viewer, to show it.
+    let mut tick = || {
+        ticks += 1;
+        trigger(&fixture, &format!("tick-{ticks}"));
+        let marker = format!("TICK-{ticks:03}");
+        wait_until(&marker, || {
+            action(&["dump-screen"]).contains(&marker).then_some(())
+        });
+        marker
+    };
+
+    viewer.ack(viewer.last);
+    let mut unacked: Vec<Carried> = Vec::new();
+    let bytes = |frames: &[Carried]| frames.iter().map(|frame| frame.len).sum::<usize>();
+    while unacked.len() < WINDOW_FRAMES && bytes(&unacked) < WINDOW_BYTES {
+        tick();
+        unacked.extend(viewer.roundtrip());
+    }
+    let (last, earlier) = unacked.split_last().unwrap();
+    assert!(
+        earlier.len() < WINDOW_FRAMES && bytes(earlier) < WINDOW_BYTES,
+        "{unacked:?}"
+    );
+    let mut marker = String::new();
+    for _ in 0..3 {
+        marker = tick();
+        let past = viewer.roundtrip();
+        assert!(past.is_empty(), "sent past a full window: {past:?}");
+    }
+    assert!(!shows(&viewer.state, &marker));
+    viewer.ack(last.seq);
+    viewer.frames_until(&marker);
 }
 
 #[test]
 fn native_media_portable_waiting_transfers_apply_in_order() {
     let fixture = start_images("ordered");
     let _text = text_viewer(&fixture);
+    // Keeps the tab rendering while native viewers, this text one included, are behind.
+    let ansi = AnsiViewer::attach(&fixture);
     let (mut viewer, first) = PortableViewer::attach(&fixture);
     viewer.ack(first.seq);
     trigger(&fixture, "image-1");
@@ -2632,6 +2719,7 @@ fn native_media_portable_waiting_transfers_apply_in_order() {
     // accepted every frame.
     assert_eq!(started, [2, 3]);
     assert_eq!(viewer.image_shades(), [1, 2, 3]);
+    ansi.finish();
 }
 
 #[test]
@@ -2681,9 +2769,12 @@ fn native_media_portable_disconnect_and_withdraw_races() {
 // attachment keeps sending.
 
 /// An ANSI attachment that never offers native rendering, drained on its own thread. It
-/// fails when native output reaches it.
+/// fails when native output reaches it. Only its writer paces it, so it keeps the tab
+/// rendering for native viewers that withhold their ACKs.
 struct AnsiViewer {
     stream: UnixStream,
+    /// This attachment's generation.
+    tag: Vec<u8>,
     renders: std::sync::mpsc::Receiver<String>,
     reader: std::thread::JoinHandle<()>,
     /// Every render received by `wait_render_matching`, in order.
@@ -2742,7 +2833,7 @@ impl AnsiViewer {
     }
 
     fn attach(fixture: &NativeFixture) -> Self {
-        let stream = attach(fixture);
+        let (stream, tag) = advertised_attachment(fixture);
         let mut reading = stream.try_clone().unwrap();
         // The thread waits for as long as the attachment lives; `finish` ends it.
         reading.set_read_timeout(None).unwrap();
@@ -2769,6 +2860,7 @@ impl AnsiViewer {
         });
         Self {
             stream,
+            tag,
             renders,
             reader,
             seen: std::cell::RefCell::new(String::new()),
@@ -2962,6 +3054,8 @@ fn native_media_reconnect_mid_transfer_fences_delayed_old_generation_events() {
     use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
     let fixture = start_images("replace");
     let mut text = text_viewer(&fixture);
+    // Keeps the tab rendering while native viewers, this text one included, are behind.
+    let ansi = AnsiViewer::attach(&fixture);
     replace(&fixture, &mut text, 1);
 
     // Shared: the old attachment still holds its unacknowledged file when the viewer
@@ -3056,6 +3150,7 @@ fn native_media_reconnect_mid_transfer_fences_delayed_old_generation_events() {
     assert_eq!(new.image_shades(), [1]);
     assert_eq!(grid(&new.state), size);
     replace(&fixture, &mut text, 2);
+    ansi.finish();
 }
 
 /// A placement's cell within its pane's content, its source size and the pane's origin.

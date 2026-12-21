@@ -184,6 +184,8 @@ impl ScreenInstruction {
             | I::Render
             | I::RenderToClients
             | I::RenderWriterReady
+            // Rendering continues, and a native client's unacknowledged frames pace it.
+            | I::RenderFrameAck { .. }
             | I::RemoveClient(..)
             | I::ForwardedReplyFromHost { .. }
             | I::DumpLayoutToPlugin { .. }
@@ -440,7 +442,6 @@ impl ScreenInstruction {
 
             // Everything else waits behind a migration and is dispatched as it is.
             I::SealNativePrefix(..)
-            | I::RenderFrameAck { .. }
             | I::SubscribePaneOutput(..)
             | I::UnsubscribePaneOutput(..)
             | I::CloseTab { .. }

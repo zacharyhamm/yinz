@@ -44,6 +44,13 @@ if sys.argv[1] == "replace":
         os.write(1, b"\033[5;1H")
         transmit(n, 2048, 2048, "i=1,x=0,y=0,w=64,h=64,")
         print(f"\033[1;1HREPLACED-{n:03}", flush=True)
+if sys.argv[1] == "ticks":
+    # Each tick-N prints one short line, which makes a small frame.
+    n = 0
+    while True:
+        n += 1
+        wait_for(lambda: (root / f"tick-{n}").exists())
+        print(f"\033[{3 + n % 30};1HTICK-{n:03}", end="", flush=True)
 if sys.argv[1] == "scene":
     # A Kitty image with an explicit placement and a Sixel near the pane's top right, where
     # toasts slide in, then a marker. scene-2 retransmits the Kitty image with another shade.
