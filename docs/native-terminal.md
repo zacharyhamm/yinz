@@ -1503,6 +1503,73 @@ A full repaint carries the complete cells, geometry and cursor. Full repaints
 follow a new attachment, a resize, a presentation change or a display clear.
 Reattaching starts a fresh sequence.
 
+### Compact shell text feasibility (#920)
+
+Separate text scenes fit inside fixed frames. The headless
+`mixed_cell_sizes` tests use the embedded font at 12 pt and 9.6 pt (80%
+before zoom and display scale). With zoom fixed at 1, the same 80 × 24
+interior in base cells gave these measurements after frame insets.
+
+| Scale | Content pixels | Normal cell | Compact cell | Compact columns × rows | Unused right × bottom pixels |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 640 × 480 | 8 × 20 | 6 × 16 | 106 × 30 | 4 × 0 |
+| 1.25 | 800 × 600 | 10 × 25 | 8 × 20 | 100 × 30 | 0 × 0 |
+
+The last compact cell had visible mask coverage and mapped back to itself.
+The neighboring text and divider stayed fixed. Returning to scale 1 restored
+the original pixels and hits. These are synthetic pane grids. Today's wire
+frame and window hit testing use one grid.
+
+Keep frames, dividers and overlays in base cells. Bound effective raster
+sizes to 4–512 px. Use `derive_metrics`, which rounds the M advance and
+ascent plus descent plus leading to whole pixels (minimum one) before cell
+adjustments. Floor each inset pixel extent by its measured cell extent,
+cap each axis at 4096 and leave trailing pixels as padding. Fall back to
+normal for invalid or indistinguishable compact settings, tiny panes or
+unsupported image or overlay intersections. If no whole cell fits, skip
+drawing and hits.
+
+Each scene can use its own `GlyphCache` with its own shaping and raster
+entries. The test translates and clips glyph masks on the CPU. The GPU
+renderer currently has one mask and color atlas pair. Before changing IPC,
+allow pane batches with a pixel origin, a scissor intersecting occupied
+cells with content, and atlas bindings matching the effective font and
+size. Raster keys alone omit size. Rebuild affected caches and invalidate
+retained rows, clips and hit geometry when metrics change.
+
+#### Shared geometry and input
+
+The following decisions agree with the Yinz Agenda proposals #922 and
+#923 as supplied on 2026-12-21. They describe future behavior. Keep shell
+sizing disabled until smaller viewers can pan.
+
+- **Resize ownership (#922).** Switching the left pane to compact at 1×
+  requests 106 × 30 for that shell. Window geometry sends no resize. The
+  server uses the first eligible native compact requester to size the
+  emulator, PTY grid and PTY pixels together. Other viewers crop or pad.
+  Focus, other viewers' pixel reports and pan cannot take ownership. On
+  reset or departure, hand off deterministically to another requester,
+  otherwise restore ordinary sizing for remaining viewers. Keep the last
+  geometry while detached. Widening the window by one base column does
+  send `TerminalResize`. The server reflows the tab using per-axis minima
+  across its interactive viewers.
+- **Pan and cursor (#923).** Render the live grid once and crop per
+  recipient before composition, including ANSI, Yinz inside Kitty and
+  native viewers at different densities. For each attachment and pane,
+  clamp each offset to zero through `max(0, logical - visible)` on that
+  axis, including after resize. Follow the cursor by default. Manual pan
+  in any of four directions holds until follow resumes. Hide an offscreen
+  cursor. Repaint on pan even without PTY output, leaving scrollback, PTY
+  size and other viewers unchanged. Clear offsets on detach or pane removal.
+- **Input (#923).** Give overlays first refusal. Subtract the displayed
+  content origin, reject frames and padding, divide by local cell size
+  with floor rounding, then add the pan offsets. Use that mapping for
+  mouse, drag selection and copy, preserving wide glyph boundaries. For
+  example, an 80 × 24 view of 106 × 30 panned to column 26, row 6 hides
+  a cursor at (0, 0). Local (79, 23) reaches (105, 29), zero based. A
+  click at the exclusive right edge has no cell. Resuming follow brings
+  the cursor back into view.
+
 ### Graphics composition
 
 Kitty placements and Sixel slices follow the scene the client sees. When a pane

@@ -11640,6 +11640,8 @@ fn remote_recovery_retries_when_the_opener_has_yet_to_publish_at_expiry() {
 }
 
 #[cfg(unix)]
+#[path = "window_tests/mixed_cell_sizes.rs"]
+mod mixed_cell_sizes;
 #[path = "window_tests/remote_restart.rs"]
 mod remote_restart;
 #[cfg(all(unix, feature = "attachment-test-support"))]
