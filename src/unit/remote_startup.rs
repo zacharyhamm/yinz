@@ -394,8 +394,15 @@ fn remote_creation_and_resurrection_preserve_or_default_term() {
                 actual, expected,
                 "inherited={inherited:?}, configured={configured:?}, resurrect={resurrect}"
             );
-            session.success(&["--session", NAME, "action", "save-session"]);
-            session.success(&["kill-session", NAME]);
+            if !resurrect {
+                session.success(&["--session", NAME, "action", "save-session"]);
+            }
+            // Checkpoint I/O can delay the first shutdown reply beyond the CLI deadline.
+            yinz_ipc::ipc::kill_session_with_completion_timeout(
+                &session.socket(),
+                default_timeout(),
+            )
+            .unwrap();
         }
     }
 }
