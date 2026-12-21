@@ -344,6 +344,11 @@ fn screen_with_layout(
 ) {
     let mut screen = create_non_mirrored_screen(size);
     let receiver = screen_wired_to_server(&mut screen);
+    apply_test_layout(&mut screen, layout, panes);
+    (screen, receiver)
+}
+
+fn apply_test_layout(screen: &mut Screen, layout: TiledPaneLayout, panes: u32) {
     screen
         .new_tab(TabId::new(0), (vec![], vec![]), None, Some(NATIVE))
         .expect("TEST");
@@ -363,9 +368,8 @@ fn screen_with_layout(
         )
         .expect("TEST");
     for pane in 1..=panes {
-        print(&mut screen, pane, &format!("MARKER-{pane}"));
+        print(screen, pane, &format!("MARKER-{pane}"));
     }
-    (screen, receiver)
 }
 
 fn side_by_side() -> TiledPaneLayout {
@@ -1699,6 +1703,79 @@ fn pane_grid_toast_passes_selection_and_activation_does_not_capture_next_input()
     }
 }
 
+fn assert_terminal_release(
+    writes: &channels::Receiver<(PtyWriteInstruction, ErrorContext)>,
+    terminal_id: u32,
+    button: u8,
+    count: usize,
+) -> Vec<Vec<u8>> {
+    let reports: Vec<_> = writes
+        .try_iter()
+        .filter_map(|(msg, _)| {
+            if let PtyWriteInstruction::Write(bytes, recipient, _) = msg {
+                assert_eq!(recipient, crate::TerminalId::new(terminal_id));
+                Some(bytes)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(reports.len(), count);
+    assert!(reports[0].starts_with(format!("\x1b[<{button};").as_bytes()));
+    let mut expected = reports[0].clone();
+    assert_eq!(expected.pop(), Some(b'M'));
+    expected.push(b'm');
+    assert_eq!(reports.last(), Some(&expected));
+    reports
+}
+
+#[test]
+fn pane_grid_interrupted_terminal_release_stays_at_the_press() {
+    for (peer_drag, repaint) in [(false, false), (false, true), (true, false)] {
+        let mut screen = create_non_mirrored_screen(SIZE);
+        let rx = screen_wired_to_server(&mut screen);
+        let (tx, writes) = channels::unbounded();
+        screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+        apply_test_layout(&mut screen, side_by_side(), 2);
+        screen.add_client(SECOND_NATIVE).unwrap();
+        tab(&mut screen).set_pane_frames(yinz_types::input::options::PaneFrameStyle::Full);
+        let id = if screen.get_active_pane_id(&NATIVE) == Some(terminal(1)) {
+            1
+        } else {
+            2
+        };
+        print(&mut screen, id, "\x1b[?1002h\x1b[?1006h");
+        enable_grid(&mut screen, NATIVE);
+        enable_grid(&mut screen, SECOND_NATIVE);
+        let frame = grid_frame(&mut screen, &rx, NATIVE);
+        let peer = grid_frame(&mut screen, &rx, SECOND_NATIVE);
+        writes.try_iter().for_each(drop);
+        let point = Position::new(5, if id == 1 { 5 } else { 45 });
+        screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_press_event(point)));
+        if peer_drag {
+            screen.pane_mouse(
+                SECOND_NATIVE,
+                peer(MouseEvent::new_left_press_with_ctrl_event(Position::new(
+                    6, 39,
+                ))),
+            );
+        } else {
+            open_popup(&mut screen, Popup::Toast, Instant::now());
+        }
+        if repaint {
+            let _ = grid_frame(&mut screen, &rx, NATIVE);
+        }
+        let release = frame(MouseEvent::new_left_release_event(Position::new(7, 8)));
+        screen.pane_mouse(NATIVE, release);
+        screen.pane_mouse(NATIVE, release);
+        assert_eq!(
+            tab(&mut screen).layout_drag_owned_by_other(NATIVE),
+            peer_drag
+        );
+        assert_terminal_release(&writes, id, 0, 2);
+    }
+}
+
 #[test]
 fn pane_grid_zoom_releases_only_the_reporting_terminal_once() {
     for (change_focus, scroll) in [(false, false), (true, false), (false, true)] {
@@ -1709,11 +1786,7 @@ fn pane_grid_zoom_releases_only_the_reporting_terminal_once() {
         new_tab(&mut screen, 1, TabId::new(0));
         print(&mut screen, 1, "\x1b[?1002h\x1b[?1006h");
         enable_grid(&mut screen, NATIVE);
-        let dimensions = |width| PixelDimensions {
-            character_cell_size: Some(SizeInPixels { width, height: 16 }),
-            ..Default::default()
-        };
-        screen.update_pixel_dimensions(NATIVE, dimensions(8));
+        screen.update_pixel_dimensions(NATIVE, grid_dimensions(8));
         let frame = grid_frame(&mut screen, &rx, NATIVE);
         writes.try_iter().for_each(drop);
         screen.pane_mouse(
@@ -1735,28 +1808,74 @@ fn pane_grid_zoom_releases_only_the_reporting_terminal_once() {
                 Some(terminal(2))
             );
         }
-        screen.update_pixel_dimensions(NATIVE, dimensions(9));
-        screen.update_pixel_dimensions(NATIVE, dimensions(10));
-        let reports: Vec<_> = writes
-            .try_iter()
-            .filter_map(|(msg, _)| {
-                if let PtyWriteInstruction::Write(bytes, id, _) = msg {
-                    assert_eq!(id, crate::TerminalId::new(1));
-                    Some(bytes)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(reports.len(), if scroll { 3 } else { 2 });
+        screen.update_pixel_dimensions(NATIVE, grid_dimensions(9));
+        screen.update_pixel_dimensions(NATIVE, grid_dimensions(10));
+        let reports = assert_terminal_release(&writes, 1, 0, if scroll { 3 } else { 2 });
         if scroll {
             assert!(reports[1].starts_with(b"\x1b[<64;"));
         }
-        assert!(reports[0].starts_with(b"\x1b[<0;"));
-        let mut expected = reports[0].clone();
-        assert_eq!(expected.pop(), Some(b'M'));
-        expected.push(b'm');
-        assert_eq!(reports.last(), Some(&expected));
+    }
+}
+
+fn grid_dimensions(width: usize) -> PixelDimensions {
+    PixelDimensions {
+        character_cell_size: Some(SizeInPixels { width, height: 16 }),
+        ..Default::default()
+    }
+}
+
+fn accept_grid_metrics(screen: &mut Screen, epoch: u64, revision: u64, width: u16) {
+    assert!(screen
+        .core
+        .native_render_clients
+        .get_mut(&NATIVE)
+        .unwrap()
+        .accept_metrics(
+            yinz_types::structured_render::PaneMetrics {
+                epoch,
+                revision,
+                normal: (width, 16),
+                compact: (width - 2, 13)
+            },
+            grid_dimensions(width.into()).character_cell_size,
+        ));
+}
+
+#[test]
+fn pane_grid_right_release_before_and_after_zoom_echo() {
+    for after_echo in [false, true] {
+        let mut screen = create_non_mirrored_screen(SIZE);
+        let rx = screen_wired_to_server(&mut screen);
+        let (tx, writes) = channels::unbounded();
+        screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+        new_tab(&mut screen, 1, TabId::new(0));
+        print(&mut screen, 1, "\x1b[?1002h\x1b[?1006h");
+        enable_grid(&mut screen, NATIVE);
+        screen.update_pixel_dimensions(NATIVE, grid_dimensions(8));
+        let point = Position::new(5, 5);
+        let press = MouseEvent::new_right_press_event(point);
+        let frame = grid_frame(&mut screen, &rx, NATIVE);
+        accept_grid_metrics(&mut screen, frame(press).epoch, 1, 8);
+        let frame = grid_frame(&mut screen, &rx, NATIVE);
+        writes.try_iter().for_each(drop);
+        screen.pane_mouse(NATIVE, frame(press));
+        if after_echo {
+            screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_press_event(point)));
+            screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_release_event(point)));
+        }
+        screen.update_pixel_dimensions(NATIVE, grid_dimensions(9));
+        assert_terminal_release(&writes, 1, 2, if after_echo { 4 } else { 2 });
+        // Before the echo, dx 8 cannot be sent. After it, the release must not double up.
+        accept_grid_metrics(&mut screen, frame(press).epoch, 2, 9);
+        let fresh = grid_frame(&mut screen, &rx, NATIVE);
+        if after_echo {
+            let mut release = fresh(MouseEvent::new_right_release_event(point));
+            release.dx = 8;
+            screen.pane_mouse(NATIVE, release);
+        }
+        assert!(writes
+            .try_iter()
+            .all(|(msg, _)| !matches!(msg, PtyWriteInstruction::Write(..))));
     }
 }
 
@@ -1765,40 +1884,20 @@ fn pane_grid_zoom_cancels_selection_before_echo() {
     let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
     enable_grid(&mut screen, NATIVE);
     tab(&mut screen).update_mouse_click_through(true);
-    let dimensions = |width| PixelDimensions {
-        character_cell_size: Some(SizeInPixels { width, height: 16 }),
-        ..Default::default()
-    };
-    let accept = |screen: &mut Screen, epoch, revision, width: u16| {
-        assert!(screen
-            .core
-            .native_render_clients
-            .get_mut(&NATIVE)
-            .unwrap()
-            .accept_metrics(
-                yinz_types::structured_render::PaneMetrics {
-                    epoch,
-                    revision,
-                    normal: (width, 16),
-                    compact: (width - 2, 13)
-                },
-                dimensions(width.into()).character_cell_size,
-            ));
-    };
-    screen.update_pixel_dimensions(NATIVE, dimensions(8));
+    screen.update_pixel_dimensions(NATIVE, grid_dimensions(8));
     let frame = grid_frame(&mut screen, &rx, NATIVE);
     let press = MouseEvent::new_left_press_event(Position::new(5, 5));
-    accept(&mut screen, frame(press).epoch, 1, 8);
+    accept_grid_metrics(&mut screen, frame(press).epoch, 1, 8);
     let frame = grid_frame(&mut screen, &rx, NATIVE);
     screen.pane_mouse(NATIVE, frame(press));
     assert_eq!(
         tab(&mut screen).selecting_with_mouse_in_pane().get(&NATIVE),
         Some(&terminal(1))
     );
-    screen.update_pixel_dimensions(NATIVE, dimensions(9));
+    screen.update_pixel_dimensions(NATIVE, grid_dimensions(9));
     // No button-up arrives: dx 8 cannot be represented against the old echo.
     assert!(tab(&mut screen).selecting_with_mouse_in_pane().is_empty());
-    accept(&mut screen, frame(press).epoch, 2, 9);
+    accept_grid_metrics(&mut screen, frame(press).epoch, 2, 9);
     let fresh = grid_frame(&mut screen, &rx, NATIVE);
     screen.pane_mouse(
         NATIVE,

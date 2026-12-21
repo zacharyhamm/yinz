@@ -1,7 +1,7 @@
 //! Text selection, search, mouse targeting, and clipboard delivery.
 
 use super::clipboard::ClipboardProvider;
-use super::mouse_handler::{is_left_button_press, MouseEffect, MouseHandler};
+use super::mouse_handler::{MouseButton, MouseEffect, MouseHandler};
 use super::Tab;
 use crate::background_jobs::BackgroundJob;
 use crate::output::Output;
@@ -295,10 +295,8 @@ impl Tab {
         passthrough_pane_id: Option<PaneId>,
         local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
-        if is_left_button_press(event)
-            || (event.left && event.event_type == MouseEventType::Release)
-        {
-            self.terminal_mouse_presses.remove(&client_id);
+        if let Some(button) = MouseButton::transition(event) {
+            self.terminal_mouse_presses.remove(&(client_id, button));
         }
         // A drag belongs to the pane it started in, across a pane-tab bar as across a toast.
         // The bar would otherwise take its motion and release, and the release with it would
@@ -317,9 +315,13 @@ impl Tab {
         result
     }
 
-    /// Zoom can make button-up unrepresentable. Release at the verified press location.
-    pub fn release_terminal_mouse_on_zoom(&mut self, client_id: ClientId) -> Result<()> {
-        if let Some((id, mut event)) = self.terminal_mouse_presses.remove(&client_id) {
+    /// Complete a cancelled grid press at its verified terminal and local position.
+    pub fn release_terminal_mouse(
+        &mut self,
+        client_id: ClientId,
+        button: MouseButton,
+    ) -> Result<()> {
+        if let Some((id, mut event)) = self.terminal_mouse_presses.remove(&(client_id, button)) {
             event.event_type = MouseEventType::Release;
             if let Some(report) = self
                 .get_pane_with_id(id)
@@ -327,7 +329,7 @@ impl Tab {
                 .and_then(|term| term.mouse_event(&event, client_id))
             {
                 self.write_mouse_to_pane_id(report.into_bytes(), id, Some(client_id))
-                    .context("release terminal mouse on zoom")?;
+                    .context("release interrupted terminal mouse")?;
             }
         }
         Ok(())
@@ -341,7 +343,14 @@ impl Tab {
     /// does not keep growing over new lines. Nothing is copied and the pane's program hears
     /// nothing: the release went elsewhere, and this tab never saw it.
     pub fn interrupt_mouse_gesture(&mut self, client_id: ClientId) {
-        self.terminal_mouse_presses.remove(&client_id);
+        self.terminal_mouse_presses
+            .retain(|(client, _), _| *client != client_id);
+        self.interrupt_left_gesture(client_id);
+    }
+
+    pub fn interrupt_left_gesture(&mut self, client_id: ClientId) {
+        self.terminal_mouse_presses
+            .remove(&(client_id, MouseButton::Left));
         if self.layout_drag_owner() == Some(client_id) {
             self.pane_being_resized_with_mouse = None;
             self.move_or_seam_owner = None;

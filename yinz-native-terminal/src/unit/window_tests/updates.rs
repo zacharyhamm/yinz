@@ -2563,6 +2563,17 @@ fn pane_grid_motion_distinguishes_compact_hits_and_revokes_fallback() {
         };
         assert_eq!((m.dx, m.token, m.event.position), (dx, 7, at(0, 0)));
     }
+    // A second press identifies just the changed button, even with the first held.
+    app.buttons.1 = true;
+    left_button(&mut app, ElementState::Pressed);
+    let ClientToServerMsg::PaneMouse(press) = peer.receive() else {
+        panic!("expected precise press")
+    };
+    assert!(press.event.left && !press.event.right);
+    assert_eq!(app.buttons, (true, true, false));
+    left_button(&mut app, ElementState::Released);
+    assert!(matches!(peer.receive(), ClientToServerMsg::PaneMouse(_)));
+    app.buttons.1 = false;
     grids.metrics.epoch = 2;
     grids.panes[0] = PaneGrid {
         token: 8,

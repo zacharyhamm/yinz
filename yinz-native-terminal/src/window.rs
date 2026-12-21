@@ -4652,10 +4652,13 @@ impl App {
                 {
                     self.paste_from(self.middle_click_target)?;
                 } else if self.mouse_mode {
-                    // A release names the button being released, even though it is no
-                    // longer in the set of held buttons sent by subsequent motion events.
+                    // Grid transitions identify one button. Motion still reports all held buttons.
                     let held = self.buttons;
-                    if !pressed {
+                    if !pressed
+                        || self
+                            .state
+                            .negotiated(yinz_types::render_negotiation::PANE_GRIDS)
+                    {
                         self.buttons = (
                             button == MouseButton::Left,
                             button == MouseButton::Right,

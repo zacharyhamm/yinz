@@ -788,7 +788,7 @@ struct ScreenCore {
     paused_legacy_sequences: HashMap<ClientId, u64>,
     retired_native_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
     sixel_probe_answers: HashMap<ClientId, bool>,
-    grid_press_epochs: HashMap<ClientId, u64>,
+    grid_press_epochs: HashMap<ClientId, HashMap<crate::tab::MouseButton, u64>>,
     grid_surfaces: HashMap<ClientId, mouse::GridSurfaces>,
     native_render_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
     client_presentations: HashMap<ClientId, (TabId, crate::output::Presentation)>,

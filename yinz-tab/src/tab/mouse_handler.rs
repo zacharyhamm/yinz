@@ -20,11 +20,33 @@ use crate::ClientId;
 
 use super::{Pane, PaneEdge, Tab};
 
-// Native wheel steps are presses that also carry the held button state.
-pub(super) fn is_left_button_press(event: &MouseEvent) -> bool {
-    event.left
-        && event.event_type == MouseEventType::Press
-        && !(event.wheel_up || event.wheel_down || event.wheel_left || event.wheel_right)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+impl MouseButton {
+    pub fn transition(event: &MouseEvent) -> Option<Self> {
+        // Wheel presses and motion carry held buttons without changing them.
+        if event.event_type == MouseEventType::Motion
+            || event.wheel_up
+            || event.wheel_down
+            || event.wheel_left
+            || event.wheel_right
+        {
+            None
+        } else if event.left {
+            Some(Self::Left)
+        } else if event.middle {
+            Some(Self::Middle)
+        } else if event.right {
+            Some(Self::Right)
+        } else {
+            None
+        }
+    }
 }
 
 fn clear_hover_for_client(tab: &mut Tab, client_id: ClientId) -> bool {
@@ -1890,8 +1912,11 @@ impl MouseHandler {
         tab.mouse_help_text_visible.clear();
         Self::write_to_pane(tab, report.into_bytes(), id, client)
             .context("write terminal mouse")?;
-        if is_left_button_press(&event) {
-            tab.terminal_mouse_presses.insert(client, (id, event));
+        if event.event_type == MouseEventType::Press
+            && let Some(button) = MouseButton::transition(&event)
+        {
+            tab.terminal_mouse_presses
+                .insert((client, button), (id, event));
         }
         Ok(())
     }

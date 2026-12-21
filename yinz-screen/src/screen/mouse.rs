@@ -2,6 +2,7 @@ use yinz_runtime::errors::prelude::*;
 
 use super::Screen;
 use crate::plugins::PluginInstruction;
+use crate::tab::MouseButton;
 use crate::ClientId;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use {yinz_types::data::Event, yinz_types::data::EventType};
@@ -61,7 +62,12 @@ impl Screen {
         }
     }
     pub(super) fn interrupt_grid_gesture(&mut self, client: ClientId) {
-        if self.core.grid_press_epochs.remove(&client).is_some() {
+        if let Some(presses) = self.core.grid_press_epochs.remove(&client) {
+            if let Ok(tab) = self.get_active_tab_mut(client) {
+                for button in presses.into_keys() {
+                    tab.release_terminal_mouse(client, button).non_fatal();
+                }
+            }
             self.palette.cancel_mouse_capture(client);
         }
         self.notices.notification_mouse_captures.remove(&client);
@@ -126,35 +132,62 @@ impl Screen {
         Some(hit)
     }
 
+    fn take_grid_press(&mut self, client: ClientId, button: MouseButton, epoch: u64) -> bool {
+        let Some(presses) = self.core.grid_press_epochs.get_mut(&client) else {
+            return false;
+        };
+        // Ignore a release already completed by zoom or belonging to an older gesture.
+        if presses.get(&button).is_none_or(|&start| epoch < start)
+            || self
+                .core
+                .native_render_clients
+                .get(&client)
+                .is_none_or(|state| epoch > state.seq)
+        {
+            return false;
+        }
+        presses.remove(&button);
+        if presses.is_empty() {
+            self.core.grid_press_epochs.remove(&client);
+        }
+        true
+    }
+
     pub(super) fn pane_mouse(
         &mut self,
         client: ClientId,
         m: yinz_types::structured_render::PaneMouse,
     ) {
-        let release = m.event.left && m.event.event_type == MouseEventType::Release;
+        let button = MouseButton::transition(&m.event);
+        let release = m.event.event_type == MouseEventType::Release;
+        if release
+            && let Some(button) = button
+            && !self.take_grid_press(client, button, m.epoch)
+        {
+            return;
+        }
         let Some(hit) = self.grid_hit(client, m) else {
-            // A drag can invalidate its own layout. Never replay the release on a new target
-            // or let an older gesture cancel a press from a newer frame.
-            if release
-                && self
-                    .core
-                    .grid_press_epochs
-                    .get(&client)
-                    .is_some_and(|&start| m.epoch >= start)
-                && self
-                    .core
-                    .native_render_clients
-                    .get(&client)
-                    .is_some_and(|state| m.epoch <= state.seq)
-            {
-                self.interrupt_grid_gesture(client);
+            // Never replay the rejected release against the current target.
+            if release && let Some(button) = button {
+                if let Ok(tab) = self.get_active_tab_mut(client) {
+                    tab.release_terminal_mouse(client, button).non_fatal();
+                    if button == MouseButton::Left {
+                        tab.interrupt_left_gesture(client);
+                    }
+                }
+                if button == MouseButton::Left {
+                    self.palette.cancel_mouse_capture(client);
+                    self.notices.notification_mouse_captures.remove(&client);
+                }
             }
             return;
         };
-        if release {
-            self.core.grid_press_epochs.remove(&client);
-        } else if m.event.left && m.event.event_type == MouseEventType::Press {
-            self.core.grid_press_epochs.insert(client, m.epoch);
+        if !release && let Some(button) = button {
+            self.core
+                .grid_press_epochs
+                .entry(client)
+                .or_default()
+                .insert(button, m.epoch);
         }
         self.core
             .bus
@@ -212,7 +245,7 @@ impl Screen {
                 && event.left
                 && let Ok(tab) = self.get_active_tab_mut(client_id)
             {
-                tab.interrupt_mouse_gesture(client_id);
+                tab.interrupt_left_gesture(client_id);
             }
             return;
         }
