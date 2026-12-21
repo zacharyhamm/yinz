@@ -542,6 +542,15 @@ fn palette_query(yinz: &yinz_integration_tests::TestSession, query: &str) {
     yinz.send_stdin(&keys::ENTER);
 }
 
+/// No palette view is drawn. A pending action keeps the palette open but replaces `Esc Close` or
+/// `Esc Back` with `Working…`, so a missing hint alone does not mean the palette closed. Until it
+/// closes, it consumes input and the toggle key dismisses it instead of opening a new one.
+fn palette_closed(snapshot: &yinz_integration_tests::GridSnapshot) -> bool {
+    !["Do · Project:", "Esc Close", "Esc Back", "Working…"]
+        .iter()
+        .any(|text| snapshot.contains(text))
+}
+
 fn replace_name(yinz: &yinz_integration_tests::TestSession, name: &str) {
     yinz.wait_until("name form opened", |snapshot| snapshot.contains("Name:"));
     yinz.send_stdin(&keys::ctrl('u'));
@@ -924,9 +933,7 @@ fn command_palette_saves_and_renames_the_session() {
     yinz.wait_until("shell ready", |snapshot| snapshot.contains("$"));
     palette_query(&yinz, "Save current session");
     yinz.wait_for_serialized_session();
-    yinz.wait_until("save dismissed palette", |snapshot| {
-        !snapshot.contains("Esc Close")
-    });
+    yinz.wait_until("save dismissed palette", palette_closed);
     palette_query(&yinz, "Rename current session…");
     let name = format!("{}-renamed", yinz.session_name());
     replace_name(&yinz, &name);
@@ -1168,7 +1175,7 @@ fn command_palette_duplicates_and_forks_into_the_source_tab() {
         );
         child.output(b"CHILD AGENT\r\n");
         yinz.wait_until("both agents share the source tab", |s| {
-            s.contains("SOURCE AGENT") && s.contains("CHILD AGENT") && !s.contains("Esc Close")
+            s.contains("SOURCE AGENT") && s.contains("CHILD AGENT") && palette_closed(s)
         });
         yinz.send_stdin(b"child-input");
         child.wait_for_stdin("new agent is focused", |bytes| {
@@ -2518,9 +2525,7 @@ fn session_palette_confirms_killing_others_and_deleting_their_saved_state() {
             && s.contains("Esc Back")
     });
     source.send_stdin(b"\x1b[B\r");
-    source.wait_until("kill completed", |s| {
-        !s.contains("Esc Close") && !s.contains("Esc Back") && !s.contains("Working…")
-    });
+    source.wait_until("kill completed", palette_closed);
     destination.wait_for_exit();
     source.send_stdin(b"still running");
     source.wait_until("bulk kill excludes the current session", |s| {
@@ -2550,10 +2555,7 @@ fn session_palette_confirms_killing_others_and_deleting_their_saved_state() {
             && s.contains("Esc Back")
     });
     source.send_stdin(b"\x1b[B\r");
-    source.wait_until("deletion acknowledged", |s| {
-        // The pending view replaces Esc Back with Working… before deletion runs.
-        !s.contains("Esc Close") && !s.contains("Esc Back") && !s.contains("Working…")
-    });
+    source.wait_until("deletion acknowledged", palette_closed);
     assert!(!saved.exists());
     source.quit();
 }
@@ -2598,9 +2600,7 @@ fn session_palette_disconnect_targets_preserve_watchers() {
         s.contains("Clients changed") && s.contains("Cancel")
     });
     host.send_stdin(b"\x1b[B\r");
-    host.wait_until("disconnect completed", |s| {
-        !s.contains("Esc Back") && !s.contains("Esc Close")
-    });
+    host.wait_until("disconnect completed", palette_closed);
     client.wait_until_raw_output("ordinary client kicked", |bytes| {
         String::from_utf8_lossy(bytes).contains("Disconnected by host")
     });
