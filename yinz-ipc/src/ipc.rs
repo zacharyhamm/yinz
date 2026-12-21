@@ -1412,23 +1412,39 @@ async fn kill_connected(mut stream: interprocess::local_socket::tokio::Stream) -
     Ok(())
 }
 
+#[cfg(unix)]
+const KILL_PROGRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Wait for confirmed server teardown, allowing ten seconds between progress replies.
 #[cfg(unix)]
 pub fn kill_session_with_completion(path: &std::path::Path) -> io::Result<()> {
+    kill_session_with_completion_timeout(path, KILL_PROGRESS_TIMEOUT)
+}
+
+/// Wait for confirmed teardown with a caller-supplied progress deadline.
+#[cfg(unix)]
+pub fn kill_session_with_completion_timeout(
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async_kill_session_with_completion(path))
+    runtime.block_on(confirmed_kill(path, timeout))
 }
 
 /// Unlike the legacy kill, only a post-teardown reply confirms completion.
 #[cfg(unix)]
 pub async fn async_kill_session_with_completion(path: &std::path::Path) -> io::Result<()> {
+    confirmed_kill(path, KILL_PROGRESS_TIMEOUT).await
+}
+
+#[cfg(unix)]
+async fn confirmed_kill(path: &std::path::Path, timeout: std::time::Duration) -> io::Result<()> {
     use interprocess::local_socket::traits::tokio::Stream as _;
     use interprocess::local_socket::{prelude::*, GenericFilePath};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let timeout = std::time::Duration::from_secs(10);
     let mut deadline = tokio::time::Instant::now() + timeout;
     let timed_out = |_| {
         io::Error::new(

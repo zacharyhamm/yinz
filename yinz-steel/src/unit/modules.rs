@@ -345,7 +345,7 @@ fn repository_and_embedded_targets_retain_source_identity() {
     fs::write(directory.path().join("plugins/finder.scm"), "").unwrap();
     let repository = GitPlugin {
         repo: "https://example.org/reader.git".into(),
-        entrypoint: "plugins/main.scm".into(),
+        entrypoint: "plugins/plugin.kdl".into(),
         revision: Some(GitRevision::Commit("a".repeat(40))),
     };
     let sources = SourceRoot::file(
@@ -354,14 +354,20 @@ fn repository_and_embedded_targets_retain_source_identity() {
     )
     .unwrap()
     .with_location(RunPluginLocation::Git(repository.clone()));
-    assert_eq!(sources.location().unwrap(), repository.descriptor());
-    let resolved = yinz_runtime::plugin_location::git_plugin_from_descriptor(
-        &sources.resolve("./finder.scm").unwrap(),
-    )
-    .unwrap();
-    assert_eq!(resolved.repo, repository.repo);
-    assert_eq!(resolved.revision, repository.revision);
-    assert_eq!(resolved.entrypoint, Path::new("plugins/finder.scm"));
+    let manifest = sources.location_for(&repository.entrypoint).unwrap();
+    assert_eq!(
+        yinz_runtime::plugin_location::git_plugin_from_descriptor(&manifest).unwrap(),
+        repository
+    );
+    // Private interpreter sources retain the revision without passing through public validation.
+    let mut source = repository;
+    source.entrypoint = "plugins/main.scm".into();
+    assert_eq!(sources.location().unwrap(), source.descriptor());
+    source.entrypoint = "plugins/finder.scm".into();
+    assert_eq!(
+        sources.resolve("./finder.scm").unwrap(),
+        source.descriptor()
+    );
     let sources = SourceRoot::embedded(
         "main.scm",
         BTreeMap::from([

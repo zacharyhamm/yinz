@@ -622,14 +622,22 @@ fn steel_sources() {
     let steel = fs::read_to_string(crate::project_root().join("yinz-steel/src/lib.rs")).unwrap();
     let protocol =
         fs::read_to_string(crate::project_root().join("yinz-plugin-protocol/src/lib.rs")).unwrap();
-    declaration(&steel, "pub mod worker;", "");
+    let reference = r#"any(test,feature="test-support")"#;
+    declaration(&steel, "pub mod worker;", reference);
+    declaration(&steel, "pub use worker::runner as runner_client;", "");
     for item in [
         "mod client;",
         "pub(crate) use client::Process;",
+        "pub use client::runner;",
+    ] {
+        declaration(&worker, item, "");
+    }
+    for item in [
+        "mod server;",
         "pub use client::WorkerRuntime;",
         "pub use server::run_worker;",
     ] {
-        declaration(&worker, item, "");
+        declaration(&worker, item, reference);
     }
     declaration(&client, "pub(crate) use transport::Process;", "");
     declaration(&client, "pub struct WorkerRuntime {", "");

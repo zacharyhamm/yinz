@@ -164,8 +164,20 @@ fn check_outcome(error: Option<ErrorKind>, reconnect: Option<SessionConnection>)
     }
 }
 
+fn isolated_paths() -> (
+    tempfile::TempDir,
+    std::sync::Arc<yinz_runtime::RuntimePaths>,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    (root, paths.into())
+}
+
 #[test]
 fn interactive_startup_respects_splash_option_and_detached_startup_stays_quiet() {
+    let (_root, paths) = isolated_paths();
     for disabled in [None, Some(false), Some(true)] {
         for info in [
             ClientInfo::New("splash-new".into(), None, None),
@@ -178,7 +190,7 @@ fn interactive_startup_respects_splash_option_and_detached_startup_stays_quiet()
                 exit_reason: ExitReason::Normal,
             });
             let outcome = start_client(
-                crate::test_support::test_paths(),
+                paths.clone(),
                 Box::new(os.clone()),
                 Default::default(),
                 Default::default(),
@@ -218,7 +230,7 @@ fn interactive_startup_respects_splash_option_and_detached_startup_stays_quiet()
         server_host: String::new(),
     });
     let outcome = start_client(
-        crate::test_support::test_paths(),
+        paths.clone(),
         Box::new(os.clone()),
         Default::default(),
         Default::default(),
@@ -329,8 +341,9 @@ fn remote_attach_sends_only_terminal_assets_and_restores_before_switching() {
 #[test]
 fn cancelled_remote_handoff_does_not_claim_the_terminal_or_connect() {
     let os = FakeClientOsApi::new().capturing_stdout();
+    let (_root, paths) = isolated_paths();
     let outcome = start_client(
-        crate::test_support::test_paths(),
+        paths,
         Box::new(os.clone()),
         Default::default(),
         Default::default(),
@@ -363,8 +376,9 @@ fn cancelled_remote_watch_handoff_does_not_claim_the_terminal_or_connect() {
     signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
     assert!(cancellation.is_cancelled());
     let os = FakeClientOsApi::new().capturing_stdout();
+    let (_root, paths) = isolated_paths();
     let outcome = start_client(
-        crate::test_support::test_paths(),
+        paths,
         Box::new(os.clone()),
         Default::default(),
         Default::default(),
@@ -398,8 +412,9 @@ fn startup_cancellation_stays_armed_until_the_regular_signal_listener_registers(
         .with_before_signal_listener(|| {
             signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
         });
+    let (_root, paths) = isolated_paths();
     let outcome = start_client(
-        crate::test_support::test_paths(),
+        paths,
         Box::new(os.clone()),
         Default::default(),
         Default::default(),

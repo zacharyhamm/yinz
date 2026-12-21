@@ -1540,6 +1540,28 @@ async fn confirmed_kill_refuses_replacement_on_dispatch_connection() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn fixture_kill_can_wait_past_the_normal_deadline_for_dispatch() {
+    use std::time::Duration;
+    let (_dir, name) = new_ipc();
+    let listener = tokio::net::UnixListener::bind(&name).unwrap();
+    let mut client = tokio::task::spawn_blocking(move || {
+        crate::ipc::kill_session_with_completion_timeout(&name, Duration::from_secs(30))
+    });
+    let mut stream = accept_confirmed_kill(&listener).await;
+    // A busy main loop may take longer than ten seconds to send its first progress reply.
+    assert!(tokio::time::timeout(Duration::from_secs(11), &mut client)
+        .await
+        .is_err());
+    send_kill_reply(
+        &mut stream,
+        ServerToClientMsg::KillSessionComplete { error: None },
+    )
+    .await;
+    client.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn kill_progress_extends_the_deadline_but_does_not_complete_shutdown() {
     use std::time::Duration;
     let (_dir, name) = new_ipc();

@@ -367,7 +367,8 @@ fn cleanup(root: &Path, sockets: &Path, storage: Option<&Path>) -> Result<()> {
                     let path = entry.path();
                     let endpoint = path.clone();
                     let kill = std::thread::spawn(move || {
-                        yinz_ipc::ipc::kill_session_with_completion(&endpoint)
+                        // A pending checkpoint can delay dispatch before the first progress reply.
+                        yinz_ipc::ipc::kill_session_with_completion_timeout(&endpoint, BUDGET)
                     });
                     kills.insert(identity, (path, kill));
                 }

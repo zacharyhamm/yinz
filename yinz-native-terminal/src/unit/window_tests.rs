@@ -11776,7 +11776,13 @@ fn native_resurrection_graphical_first_repaint_restores_the_socket_timeout() {
 
 #[test]
 fn native_resurrection_staged_switch_prepares_its_own_held_checkpoint() {
-    let (_root, mut app) = startup_error_app(true);
+    let root = tempfile::tempdir().unwrap();
+    let mut app = switch_app(CliArgs::default());
+    app.paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap()
+            .into();
+    app.connection_geometry.received_frame = false;
     let target = app.args.session_name.clone().unwrap();
     let directory = app.paths.session_info_folder(&target.clone().into());
     yinz_runtime::session_checkpoint::write_checkpoint(
