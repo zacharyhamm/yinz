@@ -718,7 +718,8 @@ pub fn session_choice_error(
     )
 }
 
-// Fatal terminal exits skip destructors, so keep weak references to every owned tunnel.
+// Fatal terminal exits skip destructors, so keep weak references to every owned forward,
+// whichever child process serves it.
 type ForwardSlot = std::sync::Arc<std::sync::Mutex<Option<HostForward>>>;
 static FORWARDS: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<Option<HostForward>>>>> =
     std::sync::Mutex::new(Vec::new());
@@ -744,7 +745,7 @@ extern "C" fn cleanup_forwards() {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        // Killing SSH and joining its output reader must not hold ownership locks.
+        // Killing the child process and joining its output reader must not hold ownership locks.
         drop(owned);
     }
 }
@@ -776,7 +777,7 @@ pub fn set_forward(forward: Option<HostForward>) {
     set_owned_forward(forward.map(own_forward));
 }
 
-/// Collect the old SSH diagnostic before releasing its private socket and process.
+/// Collect the old forward's diagnostic before releasing its private socket and child process.
 pub(crate) fn release_forward() -> String {
     let forward = CLIENT_FORWARD
         .lock()
@@ -863,8 +864,8 @@ pub fn prepare_remote(
 }
 
 /// A remote session ready to attach to through a forward this value alone owns. Dropping it
-/// kills and reaps the forward's ssh and removes its local socket, leaving every other
-/// attachment's forward, and the terminal client's own, untouched.
+/// kills and reaps the forward's child process and removes its local socket, leaving every
+/// other attachment's forward, and the terminal client's own, untouched.
 pub struct PreparedRemote {
     host: String,
     session: SessionName,
@@ -915,7 +916,7 @@ impl PreparedRemote {
         })
     }
 
-    /// Release the forward, returning what its ssh reported.
+    /// Release the forward, returning what its child process reported.
     pub fn release(self) -> String {
         let owned = self
             .forward
@@ -959,6 +960,10 @@ mod prepare_tests;
 #[cfg(test)]
 #[path = "unit/remote_forward_cleanup.rs"]
 mod cleanup_tests;
+
+#[cfg(test)]
+#[path = "unit/forward_child.rs"]
+mod forward_child_tests;
 
 pub(crate) fn attachment_rejected(reason: yinz_ipc::ipc::ExitReason) -> anyhow::Error {
     crate::remote_failure::BootstrapError {

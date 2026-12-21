@@ -33,10 +33,12 @@ impl std::fmt::Display for ResponseTooLarge {
 
 impl std::error::Error for ResponseTooLarge {}
 
-/// A live ssh forward to one host. Dropping it tears the forward down.
+/// A live child process serving a local Unix socket that reaches one host. Dropping it kills
+/// and reaps the child and removes the socket.
 pub struct HostForward {
     pub(crate) host: String,
     pub(crate) local_socket: PathBuf,
+    /// The child serving `local_socket`. OpenSSH is the only one production starts.
     pub(crate) ssh: Child,
     pub(crate) stderr: Option<SshOutputCapture>,
 }
@@ -414,17 +416,8 @@ impl HostForward {
         env: &yinz_types::envs::EnvironmentVariables,
     ) -> Result<Self> {
         validate_ssh_host(host)?;
-        check_socket_path_length(local_socket, 0)?;
-        match std::fs::symlink_metadata(local_socket) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error).context("inspect SSH forwarding socket"),
-            Ok(_) => bail!(
-                "refusing to replace existing forwarding socket {}",
-                local_socket.display()
-            ),
-        }
-        let ssh = Command::new("ssh")
-            .envs(env.inner())
+        let mut ssh = Command::new("ssh");
+        ssh.envs(env.inner())
             .args(ssh_forward_args(options))
             .args(["-o", "StdinNull=no"])
             .arg("-T")
@@ -438,18 +431,45 @@ impl HostForward {
             .arg("--")
             .arg(host)
             // A command makes sshd enable TCP_NODELAY; forwarding alone delays small updates.
-            .arg("exec cat")
+            .arg("exec cat");
+        Self::spawn_child(host, ssh, local_socket)
+    }
+
+    /// Own `command` as the child that serves `local_socket`, which must not exist yet.
+    ///
+    /// This returns before the child has bound the socket, so the caller waits for readiness.
+    /// Teardown kills only this direct child: it must serve the socket itself, not from a
+    /// descendant. Its stdin stays open until then and its stderr feeds [`Self::diagnostics`].
+    pub fn spawn_child(host: &str, mut command: Command, local_socket: &Path) -> Result<Self> {
+        check_socket_path_length(local_socket, 0)?;
+        match std::fs::symlink_metadata(local_socket) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error).context("inspect SSH forwarding socket"),
+            Ok(_) => bail!(
+                "refusing to replace existing forwarding socket {}",
+                local_socket.display()
+            ),
+        }
+        let child = command
             // Child owns this open pipe until teardown, keeping the remote command alive.
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("failed to start the ssh forward to {host}"))?;
+            .with_context(|| {
+                let program = Path::new(command.get_program());
+                let program = program.file_name().unwrap_or(program.as_os_str());
+                format!(
+                    "failed to start the {} forward to {host}",
+                    program.to_string_lossy()
+                )
+            })?;
 
+        // Own the child before anything else can fail, so an error still reaps it.
         let mut forward = HostForward {
             host: host.to_owned(),
             local_socket: local_socket.to_owned(),
-            ssh,
+            ssh: child,
             stderr: None,
         };
         let stderr = forward
