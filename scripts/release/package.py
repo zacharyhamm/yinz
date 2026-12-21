@@ -59,7 +59,11 @@ def package(target, cross=False):
         shutil.copytree("yinz-builtins/assets/plugins/web/static", stage / "plugins/builtins/web/static")
         shutil.copy2("scripts/release/install.sh", stage / "install.sh")
         shutil.copy2("LICENSE", stage / "LICENSE")
-        shutil.copy2("README.md", stage / "README.md")
+        # The archive omits docs/. Keep links pinned to the published release.
+        tag = os.environ.get("RELEASE_TAG", "")
+        docs = f"https://github.com/zacharyhamm/yinz/blob/{tag or 'main'}/docs/"
+        readme = Path("README.md").read_text(encoding="utf-8")
+        (stage / "README.md").write_text(readme.replace("](docs/", f"]({docs}"), encoding="utf-8")
         (stage / "DEPENDENCIES.txt").write_text(dependencies + "\n")
         with tarfile.open(staged_archive, "w:gz") as bundle:
             for path in sorted(stage.iterdir()):
@@ -77,7 +81,7 @@ def package(target, cross=False):
                     raise RuntimeError(f"Incorrect installed plugin: {installed}")
         if not cross:
             version = run(str(destination / "bin/yinz"), "--version")
-            expected = os.environ.get("RELEASE_TAG", "").removeprefix("v")
+            expected = tag.removeprefix("v")
             if expected and version != f"yinz {expected}":
                 raise RuntimeError(f"Unexpected version: {version}")
             print(version)

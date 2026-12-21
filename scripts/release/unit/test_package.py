@@ -38,9 +38,10 @@ class CrossPackageTests(unittest.TestCase):
         scripts = self.root / "scripts/release"
         scripts.mkdir(parents=True)
         shutil.copy2(SCRIPT.with_name("install.sh"), scripts / "install.sh")
-        for name in ["LICENSE", "README.md"]:
-            (self.root / name).write_text(name)
+        (self.root / "LICENSE").write_text("LICENSE")
+        shutil.copy2(SCRIPT.parents[2] / "README.md", self.root / "README.md")
 
+    @patch.dict(os.environ, RELEASE_TAG="v1.2.3")
     def test_packages_foreign_binary_and_matching_plugins(self):
         with patch.object(package, "run", side_effect=["ELF 64-bit ARM aarch64", "Dynamic section"]) as run:
             package.package(self.target, cross=True)
@@ -49,6 +50,17 @@ class CrossPackageTests(unittest.TestCase):
             self.assertEqual(archive.extractfile("yinz").read(), b"target executable fixture")
             self.assertEqual(archive.extractfile("plugins/builtins/web/static/app.js").read(), b"app")
             self.assertEqual(archive.extractfile("plugins/builtins/web/static/vendor/LICENSE-htm.txt").read(), b"license")
+            readme = archive.extractfile("README.md").read().decode()
+            self.assertNotIn("](docs/", readme)
+            self.assertIn("](#install)", readme)
+            for target in [
+                "AGENT_CLI.md#cleaning-up-an-older-opencode-installation",
+                "PLUGIN_RUNNERS.md#configured-runner-example",
+                "PLUGIN_SDK.md#porting-scheme-plugins",
+                "PLUGINS.md#rust-clock",
+                "PLUGIN_TESTING.md",
+            ]:
+                self.assertIn(f"](https://github.com/zacharyhamm/yinz/blob/v1.2.3/docs/{target})", readme)
             self.assertCountEqual(archive.getnames(), [
                 "yinz", "install.sh", "LICENSE", "README.md", "DEPENDENCIES.txt",
                 "plugins", "plugins/builtins", "plugins/builtins/web",

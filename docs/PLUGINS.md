@@ -133,9 +133,20 @@ For web customization, set the builtin web alias title or configure
 `web { plugin "…" }` with a manifest that publishes the site.
 
 Remove `yinz:repl` from layouts and replace local and remote `yinz repl`
-scripts with your language’s own tooling. See the
-[OpenCode cleanup instructions](AGENT_CLI.md#cleaning-up-an-older-opencode-installation)
-for obsolete provider entries and hooks.
+scripts with your language’s own tooling.
+
+### Cleaning up an older OpenCode installation
+
+Yinz no longer ships OpenCode support. Back up your KDL files and remove
+`agent-opencode` aliases, `yinz:agent-opencode` load entries and OpenCode
+defaults. Leftover builtin sources cannot register a builtin. Explicit file
+plugins and independently registered providers still work. Saved history stays
+readable. Old hooks can still send flat reports.
+
+On each local and remote host, back up `opencode/plugin/` and `opencode/plugins/`
+under `$XDG_CONFIG_HOME` (default `~/.config`). Inspect `yinz.js` for the
+`yinz-opencode-plugin` marker and legacy `hocus.js` for `hocus-opencode-plugin`.
+Remove only verified, unmodified generated files. Keep custom hooks and settings.
 
 ## Panes are declared
 

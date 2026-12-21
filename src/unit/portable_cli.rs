@@ -348,6 +348,11 @@ fn plugins_docs_guide_explains_manifest_migration() {
     assert!(panes.contains("`pane`"));
     assert!(panes.contains(r#"pane unless="view" value="headless""#));
     assert!(guide.contains("Migrating from Steel"));
+    let (_, cleanup) = include_str!("../../docs/AGENT_CLI.md")
+        .split_once("### Cleaning up an older OpenCode installation")
+        .unwrap();
+    let (cleanup, _) = cleanup.split_once("\n### ").unwrap();
+    assert!(guide.contains(cleanup.trim()));
     assert!(panes.lines().any(|row| {
         row.starts_with("| `LaunchOrFocusPlugin`")
             && row.contains("Reuses a running headless instance")
