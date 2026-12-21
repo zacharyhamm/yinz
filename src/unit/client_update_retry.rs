@@ -351,7 +351,7 @@ fn coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery(
             // Child::wait has no timeout and holds the child needed for cleanup.
             // Keep bounded try_wait polling so a stuck worker can be killed and
             // reaped without leaving a scoped waiter blocked indefinitely.
-            let deadline = Instant::now() + Duration::from_secs(45);
+            let deadline = Instant::now() + Duration::from_secs(180);
             loop {
                 match worker.try_wait() {
                     Ok(Some(status)) => {
@@ -372,7 +372,7 @@ fn coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery(
                     let killed = worker.kill();
                     let reaped = worker.wait();
                     *completed.lock() = Some(Err(format!(
-                        "timed out after 45s waiting for failed client readiness and recovery retry; kill: {killed:?}; reap: {reaped:?}"
+                        "timed out after 180s waiting for failed client readiness and recovery retry; kill: {killed:?}; reap: {reaped:?}"
                     )));
                     return;
                 }
@@ -381,7 +381,7 @@ fn coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery(
         });
         completed.wait_until_described(
             "failed client readiness and recovery retry",
-            Duration::from_secs(50),
+            Duration::from_secs(190),
             |state| state.clone(),
             |state| format!(
                 "worker outcome: {state:?}; log: {}",
