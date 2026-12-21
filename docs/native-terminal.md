@@ -1507,8 +1507,9 @@ Reattaching starts a fresh sequence.
 
 Separate text scenes fit inside fixed frames. The headless
 `mixed_cell_sizes` tests use the embedded font at 12 pt and 9.6 pt (80%
-before zoom and display scale). With zoom fixed at 1, the same 80 × 24
-interior in base cells gave these measurements after frame insets.
+before zoom and display scale). At 96 PPI and zoom 1, the same 80 × 24 interior
+in base cells gave these measurements after frame insets. macOS uses
+72 PPI, so its cell sizes and capacities differ.
 
 | Scale | Content pixels | Normal cell | Compact cell | Compact columns × rows | Unused right × bottom pixels |
 | --- | --- | --- | --- | --- | --- |
@@ -1543,10 +1544,11 @@ The following decisions agree with the Yinz Agenda proposals #922 and
 #923 as supplied on 2026-12-21. They describe future behavior. Keep shell
 sizing disabled until smaller viewers can pan.
 
-- **Resize ownership (#922).** Switching the left pane to compact at 1×
-  requests 106 × 30 for that shell. Window geometry sends no resize. The
-  server uses the first eligible native compact requester to size the
-  emulator, PTY grid and PTY pixels together. Other viewers crop or pad.
+- **Resize ownership (#922).** In the 96 PPI example at 1×, switching the
+  left pane to compact requests 106 × 30 for that shell. Window geometry
+  sends no resize. The server uses the first eligible native compact
+  requester to size the emulator, PTY grid and PTY pixels together. Other
+  viewers crop or pad.
   Focus, other viewers' pixel reports and pan cannot take ownership. On
   reset or departure, hand off deterministically to another requester,
   otherwise restore ordinary sizing for remaining viewers. Keep the last
@@ -1564,11 +1566,11 @@ sizing disabled until smaller viewers can pan.
 - **Input (#923).** Give overlays first refusal. Subtract the displayed
   content origin, reject frames and padding, divide by local cell size
   with floor rounding, then add the pan offsets. Use that mapping for
-  mouse, drag selection and copy, preserving wide glyph boundaries. For
-  example, an 80 × 24 view of 106 × 30 panned to column 26, row 6 hides
-  a cursor at (0, 0). Local (79, 23) reaches (105, 29), zero based. A
-  click at the exclusive right edge has no cell. Resuming follow brings
-  the cursor back into view.
+  mouse, drag selection and copy, preserving wide glyph boundaries. In
+  the 96 PPI example at 1×, an 80 × 24 view of 106 × 30 panned to column
+  26, row 6 hides a cursor at (0, 0). Local (79, 23) reaches (105, 29),
+  zero based. A click at the exclusive right edge has no cell. Resuming
+  follow brings the cursor back into view.
 
 ### Graphics composition
 

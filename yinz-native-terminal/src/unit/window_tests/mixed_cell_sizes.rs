@@ -298,10 +298,18 @@ fn exercise(scale: f64) -> (Grid, Grid, Ink) {
 fn adjacent_panes_survive_scale_and_reset() {
     let initial = exercise(1.0);
     let scaled = exercise(1.25);
-    for ((normal, compact, _), base, small, cols) in [
-        (&initial, (8, 20), (6, 16), 106),
-        (&scaled, (10, 25), (8, 20), 100),
-    ] {
+    let expected = if cfg!(target_os = "macos") {
+        [
+            (&initial, (6, 15), (5, 12), 96),
+            (&scaled, (8, 19), (6, 15), 106),
+        ]
+    } else {
+        [
+            (&initial, (8, 20), (6, 16), 106),
+            (&scaled, (10, 25), (8, 20), 100),
+        ]
+    };
+    for ((normal, compact, _), base, small, cols) in expected {
         assert_eq!((normal.metrics.width, normal.metrics.height), base);
         assert_eq!((compact.metrics.width, compact.metrics.height), small);
         assert_eq!(compact.size, TermSize { cols, rows: 30 });
