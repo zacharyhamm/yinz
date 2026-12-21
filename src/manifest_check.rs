@@ -29,7 +29,7 @@ impl Targets<'_> {
                 NonManifestFile::Other(format!("failed to read {}", path.display()))
             })?;
             if metadata.is_dir() {
-                return Ok(path.join(yinz_types::input::plugins::MANIFEST_NAME));
+                return yinz_config::plugins::directory_manifest(path);
             }
             if !metadata.is_file() {
                 anyhow::bail!(NonManifestFile::Unsupported {

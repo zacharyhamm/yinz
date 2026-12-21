@@ -2216,6 +2216,42 @@ plugins {{
     }
 
     #[test]
+    fn manifest_cli_kdl_link_to_retired_directory_requires_explicit_manifest() {
+        let dir = fixture();
+        let root = dir.path();
+        fs::rename(root.join("plugins/demo"), root.join("old.scm")).unwrap();
+        fs::write(
+            root.join("old.scm/plugin.kdl"),
+            "runner \"custom\"\nentrypoint \"entry\"",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("old.scm", root.join("panel.kdl")).unwrap();
+        let check = |target: &[&str]| {
+            cli(root, &["check", "--handshake", "--json"])
+                .args(target)
+                .output()
+                .unwrap()
+        };
+        for target in [
+            &["--file", "./panel.kdl"][..],
+            &["./panel.kdl"],
+            &["file:./panel.kdl"],
+        ] {
+            let out = check(target);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let message = report["diagnostics"][0].as_str().unwrap();
+            assert!(
+                message.contains("old.scm") && message.contains("plugin.kdl"),
+                "{message}"
+            );
+        }
+        assert!(!root.join("started").exists());
+        success(check(&["--file", "./panel.kdl/plugin.kdl"]));
+        assert!(root.join("started").exists());
+    }
+
+    #[test]
     fn manifest_cli_directory_named_like_manifest() {
         let dir = fixture();
         let root = dir.path();
