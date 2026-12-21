@@ -3732,7 +3732,7 @@ fn removing_an_instance_retains_latest_values_and_url_lookup_deduplicates_ids() 
 }
 
 #[test]
-fn failed_loads_and_cancelled_loading_contexts_release_temporary_data() {
+fn steel_failed_loads_release_temporary_data() {
     let mut test = TestBridge::new();
     for source in ["(define", "(define (load config) (error \"load failed\"))"] {
         let context = test.context(1, 1, source);
@@ -3740,9 +3740,15 @@ fn failed_loads_and_cancelled_loading_contexts_release_temporary_data() {
         assert!(test.load(context).is_err());
         assert!(!path.exists());
     }
+}
+
+#[test]
+fn manifest_bridge_failed_load_and_cancelled_context_release_temporary_data() {
+    let mut test = TestBridge::new();
     let context = test.peer_context(3, 1, "load-error");
     let path = context.plugin_own_data_dir.clone();
-    assert!(test.load(context).is_err());
+    let error = test.load(context).unwrap_err();
+    assert!(format!("{error:#}").contains("failed load"), "{error:#}");
     assert!(!path.exists());
     let context = test.peer_context(2, 1, "idle");
     let path = context.plugin_own_data_dir.clone();

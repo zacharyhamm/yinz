@@ -76,9 +76,19 @@ impl Plugin for Reentry {
         config.remove("shared");
         self.config = config;
         self.text = "loaded".into();
-        h.command(C::Subscribe([EventType::Hook].into())).unwrap();
+        h.command(C::Subscribe([EventType::Hook, EventType::Key].into()))
+            .unwrap();
     }
-    fn update(&mut self, event: Event, _: &mut Host<'_>) -> bool {
+    fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+        if matches!(&event, Event::Key(key) if key.bare_key == BareKey::Esc) {
+            let pane = self.config["agent_pane_id"].parse().unwrap();
+            h.command(C::CloseTerminalPane(
+                yinz_plugin_sdk::types::internal_ids::TerminalId::new(pane),
+            ))
+            .unwrap();
+            h.command(C::CloseSelf).unwrap();
+            return false;
+        }
         let Event::Hook {
             point,
             payload: HookPayload::AgentExit(payload),

@@ -884,35 +884,22 @@ pub fn a_newly_reachable_command_works_end_to_end() {
     );
 }
 
-/// Stands in for the shipped `agent_exit` hook, whose verified image cannot start in process.
-/// It closes the pane it covers and then itself, in the same order.
-const AGENT_EXIT_HOOK_SCM: &str = r#"
-(yinz-declare-pane)
-(define text "waiting")
-(define pane #f)
-(define (load config)
-  (set! pane (string->number (hash-ref config "agent_pane_id")))
-  (yinz-on-event "Key" (lambda (event)
-    (when (equal? (hash-ref event "bare_key") "Esc")
-      (yinz-command (hash "CloseTerminalPane" pane))
-      (yinz-command "CloseSelf"))
-    #f))
-  (yinz-then (yinz-wait-for-permissions '("ChangeApplicationState"))
-    (lambda (ignored) (set! text "exit hook ready") (yinz-request-render))))
-(define (render rows cols) text)
-"#;
-
 fn agent_exit_hook(directory: &std::path::Path) -> RunPlugin {
-    let source = directory.join("exit.scm");
-    std::fs::write(&source, AGENT_EXIT_HOOK_SCM).unwrap();
-    yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", source.display()))
-        .unwrap()
+    let source = yinz_test_support::stage_sdk_peer(
+        directory,
+        "reentry",
+        "pane\npermissions \"ChangeApplicationState\"",
+    );
+    RunPlugin {
+        location: RunPluginLocation::File(source),
+        ..Default::default()
+    }
 }
 
-fn agent_exit_hooks(directory: &std::path::Path) -> yinz_types::input::hooks::Hooks {
+fn agent_exit_hooks(hook: RunPlugin) -> yinz_types::input::hooks::Hooks {
     yinz_types::input::hooks::Hooks::from_data(BTreeMap::from([(
         HookPoint::AgentExit,
-        RunPluginOrAlias::RunPlugin(agent_exit_hook(directory)),
+        RunPluginOrAlias::RunPlugin(hook),
     )]))
 }
 
@@ -956,7 +943,7 @@ pub fn the_agent_exit_hook_opens_a_pane_in_place_of_the_one_that_exited() {
     // this one load the plugin directly, which is the half that was already covered.
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let hooks = agent_exit_hooks(temp_folder.path());
+    let hooks = agent_exit_hooks(agent_exit_hook(temp_folder.path()));
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_with_hooks(Some(plugin_host_folder), None, None, hooks);
     let client_id = ClientId::new(1);
@@ -1184,7 +1171,9 @@ pub fn the_agent_exit_hook_opens_again_after_the_first_one_is_closed() {
     // shape agent produces continuously - it must not change the answer.
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let hooks = agent_exit_hooks(temp_folder.path());
+    let hook = agent_exit_hook(temp_folder.path());
+    let url = yinz_runtime::plugin_location::location_url(&hook.location).to_string();
+    let hooks = agent_exit_hooks(hook);
     let (plugin_thread_sender, screen_receiver, teardown) =
         owned_with_hooks(Some(plugin_host_folder), None, None, hooks);
     let client_id = ClientId::new(1);
@@ -1218,10 +1207,7 @@ pub fn the_agent_exit_hook_opens_again_after_the_first_one_is_closed() {
         name: "ping".to_owned(),
         payload: None,
         // The same location and configuration as the hook, so this finds its instance.
-        plugin: Some(format!(
-            "file:{}",
-            temp_folder.path().join("exit.scm").display()
-        )),
+        plugin: Some(url),
         args: None,
         configuration: Some(agent_exit_payload()),
         floating: Some(false),
@@ -1268,17 +1254,11 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, pty_receiver, screen_receiver, teardown) =
         owned_pty(Some(plugin_host_folder), None, None);
-    let cache_path = temp_folder.path().join("permissions_test.kdl");
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
 
     let received_pty_instructions = teardown.pty_log(pty_receiver);
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::ChangeApplicationState,
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
     let hook = agent_exit_hook(temp_folder.path()).with_configuration(agent_exit_payload());
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -1303,7 +1283,7 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
     observed!(
         teardown,
         // Drawn only once the hook may close the pane.
-        received_screen_instructions.render("exit hook ready")
+        received_screen_instructions.render("loaded")
     );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1348,7 +1328,7 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
         });
     assert!(
         closed_in_screen,
-        "expected Delete to close pane 7 in the screen too, got: {:?}",
+        "expected Escape to close pane 7 in the screen too, got: {:?}",
         received_screen_instructions.lock()
     );
 }

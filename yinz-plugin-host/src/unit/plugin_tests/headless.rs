@@ -753,61 +753,79 @@ fn a_git_plugin_resolving_its_repository_is_announced_and_answered_at_once() {
 #[test]
 #[serial(plugin_tests)]
 fn a_guest_opening_a_plugin_pane_returns_with_one_executor_thread() {
+    let _restore = one_executor_thread();
+    for name in ["pane", "headless"] {
+        let session = Session::new();
+        let target = session.placement(name, name == "pane");
+        open_guest_target(&session, target, "opened 1");
+    }
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn a_guest_opening_a_refused_lua_entry_returns_with_one_executor_thread() {
+    let _restore = one_executor_thread();
+    let session = Session::new();
+    session.write("target.lua", "print('lua')");
+    open_guest_target(
+        &session,
+        session.directory.path().join("target.lua"),
+        "returned",
+    );
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn a_guest_opening_malformed_scheme_reports_syntax_errors_with_one_executor_thread() {
+    let _restore = one_executor_thread();
+    let name = "target.scm";
+    for source in ["(yinz-declare-pane)\n(", "("] {
+        let session = Session::new();
+        session.write(name, source);
+        open_guest_target(&session, session.directory.path().join(name), "opened 1");
+        let plugin = PluginId::new(1);
+        let error = session.log.wait_until(
+            "the opened pane reports its syntax error",
+            default_timeout(),
+            |log| {
+                log.iter().find_map(|i| match i {
+                    ScreenInstruction::UpdatePluginLoadingStage(id, indication)
+                        if *id == plugin && indication.is_error() =>
+                    {
+                        Some(indication.to_string())
+                    },
+                    _ => None,
+                })
+            },
+        );
+        assert!(
+            error.contains("UnexpectedEOF") && error.contains(name),
+            "{error}"
+        );
+        assert_eq!(added(&session.log.lock(), plugin).len(), 1);
+    }
+}
+
+fn one_executor_thread() -> impl Drop {
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
             crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(0));
         }
     }
-    let _restore = Restore;
     crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(1));
-    // A target refused before its declaration is read (a Lua entry) fails the open, also
-    // without the executor.
-    for (name, target, opened, malformed) in [
-        ("pane", "", "opened 1", false),
-        ("headless", "", "opened 1", false),
-        ("target.lua", "print('lua')", "returned", false),
-        ("target.scm", "(yinz-declare-pane)\n(", "opened 1", true),
-        ("target.scm", "(", "opened 1", true),
-    ] {
-        let session = Session::new();
-        let target = if target.is_empty() {
-            session.placement(name, name == "pane")
-        } else {
-            session.write(name, target);
-            session.directory.path().join(name)
-        };
-        let action=serde_json::json!({"OpenPluginPaneFloating":{"plugin_url":format!("file:{}",target.display()),"configuration":{},"floating_pane_coordinates":null,"context":{}}}).to_string();
-        let opener = yinz_test_support::stage_sdk_peer(session.directory.path(), "opener", "");
-        std::fs::write(opener.join("plugin.kdl"),format!("runner \"exec\"\ncommand \"./peer\" \"key-action\" \"open-on-load\" {action:?}\npane\npermissions \"OpenTerminalsOrPlugins\"\n")).unwrap();
-        answer(session.launch(RunPluginOrAlias::RunPlugin(RunPlugin {
-            location: RunPluginLocation::File(opener),
-            ..Default::default()
-        })));
-        wait_for_render_containing(&session.log, opened);
-        if malformed {
-            let plugin = PluginId::new(1);
-            let error = session.log.wait_until(
-                "the opened pane reports its syntax error",
-                default_timeout(),
-                |log| {
-                    log.iter().find_map(|i| match i {
-                        ScreenInstruction::UpdatePluginLoadingStage(id, indication)
-                            if *id == plugin && indication.is_error() =>
-                        {
-                            Some(indication.to_string())
-                        },
-                        _ => None,
-                    })
-                },
-            );
-            assert!(
-                error.contains("UnexpectedEOF") && error.contains(name),
-                "{error}"
-            );
-            assert_eq!(added(&session.log.lock(), plugin).len(), 1);
-        }
-    }
+    Restore
+}
+
+fn open_guest_target(session: &Session, target: PathBuf, opened: &str) {
+    let action=serde_json::json!({"OpenPluginPaneFloating":{"plugin_url":format!("file:{}",target.display()),"configuration":{},"floating_pane_coordinates":null,"context":{}}}).to_string();
+    let opener = yinz_test_support::stage_sdk_peer(session.directory.path(), "opener", "");
+    std::fs::write(opener.join("plugin.kdl"),format!("runner \"exec\"\ncommand \"./peer\" \"key-action\" \"open-on-load\" {action:?}\npane\npermissions \"OpenTerminalsOrPlugins\"\n")).unwrap();
+    answer(session.launch(RunPluginOrAlias::RunPlugin(RunPlugin {
+        location: RunPluginLocation::File(opener),
+        ..Default::default()
+    })));
+    wait_for_render_containing(&session.log, opened);
 }
 
 /// The one-thread override above belongs to the test that sets it: bridges built on any other
@@ -815,14 +833,7 @@ fn a_guest_opening_a_plugin_pane_returns_with_one_executor_thread() {
 /// executor size.
 #[test]
 fn a_fixed_executor_size_stays_on_the_thread_that_set_it() {
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(0));
-        }
-    }
-    let _restore = Restore;
-    crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(1));
+    let _restore = one_executor_thread();
     assert_eq!(crate::plugin_bridge::executor_threads(), 1);
     let elsewhere = std::thread::spawn(crate::plugin_bridge::executor_threads)
         .join()

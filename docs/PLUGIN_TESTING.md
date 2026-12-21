@@ -1115,6 +1115,17 @@ In `plugin_tests/script_plugins.rs`,
 uses separate SDK pane manifests for session start (`watch`) and notification
 policy (`declared`). Resuming two clients must load only the policy, once.
 
+The three `the_agent_exit_hook_*` tests use the `reentry` SDK pane with a
+fixed `ChangeApplicationState` grant. They check replacement and title,
+reopening after a pipe lookup and unload, and Escape closing the configured
+terminal through both the PTY and screen.
+
+Run `a_guest_opening_a_plugin_pane_returns_with_one_executor_thread` for
+the pane and headless manifests alone. The refused Lua entry and malformed
+Scheme diagnostics have separate tests. In `plugin_bridge_tests.rs`,
+`manifest_bridge_failed_load_and_cancelled_context_release_temporary_data`
+checks the SDK peer's Load error and cancellation before instantiation.
+
 #### Remaining source fixtures
 
 The following entries distinguish code that executes under Steel from
@@ -1127,7 +1138,7 @@ in the first group are relative to `yinz-plugin-host/src/unit/`.
 | `plugin_bridge_tests.rs` • `background_permission*`, `permission_callbacks_wait_for_cache_persistence`, `runtime_failure_while_waiting_for_permissions*`, `attachment_generation_public_permission_result*`, `steel_busy_permission_handlers` | Interactive requests, callback failures, coalescing, requester identity, cancellation and cache writes require the prompt path. |
 | `plugin_bridge_tests.rs` • `steel_location_cache_*`, `steel_prompt_cache_tracks_repointed_source_per_plugin` | The host remembers deleted script declarations and their grants. A manifest is resolved by its current canonical root. After deletion use the retained ID for inspection and stop. |
 | `plugin_bridge_tests.rs` • `background_identity_does_not_read_source_pipes`, `background_identity_resolves_script_paths_without_validating_source`, `run_plugin`, `plugin_status_bounds_only_the_outgoing_error` | The .scm, .ss and .sld paths, pipe names and diagnostic text are lookup or serialization data. |
-| `plugin_bridge_tests.rs` • `steel_host_folder_changes*`, `steel_workers_release*`, `typed_worker_ops_name_limits`, `failed_reload_preparation*`, `failed_loads_and_cancelled_loading_contexts*` | Steel worker state, named worker teardown, declaration scan, malformed source and interpreter failure. The latter also checks an SDK Load failure. |
+| `plugin_bridge_tests.rs` • `steel_host_folder_changes*`, `steel_workers_release*`, `typed_worker_ops_name_limits`, `failed_reload_preparation*`, `steel_failed_loads_release_temporary_data` | Steel worker state, named worker teardown, declaration scan, malformed source and interpreter failure. |
 | `plugin_bridge_tests.rs` • `steel_tagged_output_batch*`, `*steel_cli_pipe*queued_rekey`, `queued_steel_reply*`, `steel_timer_fixture`, `attachment_generation_shared_render*` | Bytevectors, async actor variables, evaluator queues, deferred stdout and cursor continuation ownership. The actor and batch tests have independent SDK cases. |
 | `plugin_bridge_tests.rs` • `permission_web_fixture*`, `custom_web_plugin` | Permission FIFO and unresolved Steel deferred initialization, including rejection by pipe after partial publication. The normal web survivor and listener tests use publisher peers. |
 | `plugin_bridge_tests.rs` • `check_configuration`, `reply_verification_bridge_both_faults`, `implicit_bridge_drop_collects_held_named_worker_after_mismatch`, `active_unload_watchdog_retires_call` | Override evaluator functions or observe worker, Describe and cancellation boundaries. |
