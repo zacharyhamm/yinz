@@ -610,3 +610,54 @@ fn list_panes_without_command_lookup_answers_without_the_pty() {
     let listed: Vec<PaneListEntry> = serde_json::from_str(&lines.join("\n")).unwrap();
     assert_eq!(listed, entries);
 }
+
+#[test]
+fn legacy_scheme_layout_alias_refused_before_dispatch() {
+    use yinz_types::input::{
+        actions::Action,
+        layout::{
+            PluginAlias, Run, RunPlugin, RunPluginLocation, RunPluginOrAlias, TiledPaneLayout,
+        },
+    };
+    let location = RunPluginLocation::File("old.scm".into());
+    let plugin = RunPluginOrAlias::Alias(PluginAlias {
+        name: "hello".into(),
+        configuration: None,
+        initial_cwd: None,
+        run_plugin: Some(RunPlugin {
+            location,
+            ..Default::default()
+        }),
+    });
+    let action = Action::NewTab {
+        layout_source: None,
+        tiled_layout: Some(TiledPaneLayout {
+            run: Some(Run::Plugin(plugin)),
+            ..Default::default()
+        }),
+        floating_layouts: vec![],
+        swap_tiled_layouts: None,
+        swap_floating_layouts: None,
+        tab_name: None,
+        should_change_focus_to_new_tab: true,
+        cwd: None,
+        initial_panes: None,
+        first_pane_unblock_condition: None,
+    };
+    let (_, result) = route_action(
+        action,
+        ClientId::new(1),
+        None,
+        None,
+        ThreadSenders::default(),
+        None,
+        None,
+        None,
+        false,
+        true,
+    )
+    .unwrap();
+    let result = result.unwrap();
+    assert!(result.confirmed);
+    assert!(result.error_message.unwrap().contains("plugin.kdl"));
+}

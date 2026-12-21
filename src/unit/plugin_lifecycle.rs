@@ -225,7 +225,7 @@ fn check_manifest_inspect(siblings: [u8; 2]) {
         );
     }
     assert!(wire_inspect("plugin_7", &config).fallback.is_none());
-    let plain = wire_inspect("./keys.scm", &config).fallback.unwrap();
+    let plain = wire_inspect("./keys/plugin.kdl", &config).fallback.unwrap();
     assert!(plain.relative_path.is_none() && plain.declared_path.is_none());
     let start = plugin_lifecycle_request(
         PluginOperation::Start,
@@ -273,69 +273,6 @@ fn check_manifest_inspect(siblings: [u8; 2]) {
 }
 
 #[test]
-#[cfg(unix)]
-fn inspect_scheme_retarget_preserves_status_and_offline_markers() {
-    use nix::libc;
-    use std::os::unix::ffi::OsStrExt;
-    use yinz_server::plugin_authoring::LogIdentity;
-    use yinz_types::cli::{PluginResponse, PluginState};
-    let cwd = std::env::current_dir().unwrap();
-    let tmp = tempfile::tempdir_in(&cwd).unwrap();
-    let link = tmp.path().join("link.scm");
-    let url = format!("file:{}", link.strip_prefix(&cwd).unwrap().display());
-    let log = tmp.path().join("log");
-    let mut markers = vec![];
-    for name in [b"a.scm".as_slice(), b"b.scm", b"\xff.scm"] {
-        let name = std::ffi::OsStr::from_bytes(name);
-        let file = tmp.path().join(name);
-        match fs::write(&file, "") {
-            Ok(()) => {},
-            // APFS can reject the raw name. Both UTF-8 targets are required.
-            Err(error)
-                if name.to_str().is_none()
-                    && matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) =>
-            {
-                continue;
-            },
-            Err(error) => panic!("creating {file:?}: {error}"),
-        }
-        let location = RunPluginLocation::File(file.clone());
-        let marker = LogIdentity::new(&location, &file, &cwd).marker();
-        markers.push(marker.clone());
-        fs::write(&log, markers.join("\n")).unwrap();
-        std::os::unix::fs::symlink(&file, &link).unwrap();
-        let mut config = super::Config::default();
-        config.plugins.aliases.insert(
-            "alias".into(),
-            yinz_runtime::plugin_location::run_plugin_from_url(&url).unwrap(),
-        );
-        for target in ["alias", &url] {
-            let run = wire_inspect(target, &config).fallback.unwrap();
-            let wire_path = if file.to_str().is_some() {
-                &file
-            } else {
-                &link
-            };
-            assert_eq!(run.location, RunPluginLocation::File(wire_path.clone()));
-            assert_eq!(run.declared_path.as_ref(), Some(&link));
-            assert_eq!(
-                PluginConfig::select_in(&run, []).unwrap().location,
-                location
-            );
-            let status = file_status(&file, PluginState::Loading);
-            let unloaded = PluginResponse { plugins: vec![] };
-            for response in [None, Some(&unloaded), Some(&status)] {
-                let output =
-                    super::plugin_log_output(target, response, Some(&config), None, None, &log, 10)
-                        .unwrap();
-                assert_eq!(output, format!("{marker}\n"));
-            }
-        }
-        fs::remove_file(&link).unwrap();
-    }
-}
-
-#[test]
 fn offline_log_uses_selected_site_and_bootstrap() {
     use yinz_server::plugin_authoring::LogIdentity;
     let tmp = tempfile::tempdir().unwrap();
@@ -355,11 +292,7 @@ fn offline_log_uses_selected_site_and_bootstrap() {
     assert_eq!(choice.site_dir(), Some(site.as_path()));
     let log = root.join("log");
     let custom = root.join("custom");
-    let cwd = std::env::current_dir().unwrap();
-    let original = cwd.join("keys.scm");
-    let location = RunPluginLocation::File(original.clone());
-    let deleted = LogIdentity::new(&location, &original, &cwd).marker();
-    let mut markers = vec![deleted.clone()];
+    let mut markers = Vec::new();
     for (index, base) in [site.join("plugins"), home.join("plugins"), custom.clone()]
         .into_iter()
         .enumerate()
@@ -388,11 +321,8 @@ fn offline_log_uses_selected_site_and_bootstrap() {
         fs::write(&file, "invalid").unwrap();
         let marker = LogIdentity::manifest(&RunPluginLocation::File(file.clone()), &file).marker();
         markers.push(marker.clone());
-        let script = base.join("keys.scm");
-        fs::write(&script, "").unwrap();
-        markers.push(LogIdentity::new(&location, &script, &cwd).marker());
         fs::write(&log, markers.join("\n")).unwrap();
-        assert_eq!(lookup("./keys.scm").unwrap(), deleted.clone() + "\n");
+        assert!(lookup("./keys.scm").is_err());
         for target in ["./tools", "./tools/plugin.kdl", "file:tools", "example"] {
             assert_eq!(lookup(target).unwrap(), marker.clone() + "\n");
         }

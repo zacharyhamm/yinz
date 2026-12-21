@@ -4,8 +4,8 @@ use yinz_types::input::{git_plugin::GitRevision, layout::RunPluginLocation};
 #[test]
 fn repository_aliases_validate_and_round_trip_without_leaking_properties() {
     let text = r#"plugins {
-        remote repo="git@example.com:team/plugin.git" branch="main" entrypoint="src/panel.scm" { greeting "Hello"; }
-        local repo="./tools"
+        remote repo="git@example.com:team/plugin.git" branch="main" entrypoint="src/panel/plugin.kdl" { greeting "Hello"; }
+        local repo="./tools" entrypoint="plugin.kdl"
     }"#;
     let config = Config::from_kdl(text, None).unwrap();
     let remote = &config.plugins.aliases["remote"];
@@ -15,11 +15,14 @@ fn repository_aliases_validate_and_round_trip_without_leaking_properties() {
         panic!("Git location")
     };
     assert_eq!(plugin.revision, Some(GitRevision::Branch("main".into())));
-    assert_eq!(plugin.entrypoint, std::path::Path::new("src/panel.scm"));
+    assert_eq!(
+        plugin.entrypoint,
+        std::path::Path::new("src/panel/plugin.kdl")
+    );
     let RunPluginLocation::Git(local) = &config.plugins.aliases["local"].location else {
         panic!("local Git location")
     };
-    assert_eq!(local.entrypoint, std::path::Path::new("main.scm"));
+    assert_eq!(local.entrypoint, std::path::Path::new("plugin.kdl"));
     let node = crate::kdl::plugin_aliases::to_kdl(&config.plugins, false);
     assert_eq!(
         crate::kdl::plugin_aliases::from_kdl(&node).unwrap(),
@@ -54,7 +57,11 @@ fn local_repositories_and_drop_ins_use_the_active_config_directory() {
         directory.path().canonicalize().unwrap(),
         std::env::current_dir().unwrap().canonicalize().unwrap()
     );
-    let parsed = Config::from_kdl("plugins { tools repo=\"file:tools\"; }", None).unwrap();
+    let parsed = Config::from_kdl(
+        "plugins { tools repo=\"file:tools\" entrypoint=\"plugin.kdl\"; }",
+        None,
+    )
+    .unwrap();
     let RunPluginLocation::Git(source) = &parsed.plugins.aliases["tools"].location else {
         panic!("Git alias")
     };
@@ -76,12 +83,12 @@ fn local_repositories_and_drop_ins_use_the_active_config_directory() {
     std::fs::create_dir(directory.path().join("config.d")).unwrap();
     std::fs::write(
         directory.path().join("config.kdl"),
-        "plugins { base repo=\"file:base\"; plain repo=\"plain\"; }",
+        "plugins { base repo=\"file:base\" entrypoint=\"plugin.kdl\"; plain repo=\"plain\" entrypoint=\"plugin.kdl\"; }",
     )
     .unwrap();
     std::fs::write(
         directory.path().join("config.d/tools.kdl"),
-        "plugins { tools repo=\"file:tools\"; }",
+        "plugins { tools repo=\"file:tools\" entrypoint=\"plugin.kdl\"; }",
     )
     .unwrap();
     let config = Config::load(
@@ -102,7 +109,7 @@ fn local_repositories_and_drop_ins_use_the_active_config_directory() {
     }
     std::fs::write(
         directory.path().join("config.d/tools.kdl"),
-        "plugins { tools repo=\"file:next\"; }",
+        "plugins { tools repo=\"file:next\" entrypoint=\"plugin.kdl\"; }",
     )
     .unwrap();
     let reloaded = Config::load(
@@ -141,10 +148,11 @@ fn server_assets_resolve_config_and_layout_repository_aliases() {
     let layout_path = files.path().join("layout.kdl");
     std::fs::write(
         &config_path,
-        "plugins { base repo=\"file:base\"; panel repo=\"old\"; }",
+        "plugins { base repo=\"file:base\" entrypoint=\"plugin.kdl\"; panel repo=\"old\" entrypoint=\"plugin.kdl\"; }",
     )
     .unwrap();
-    let layout = "plugins { panel repo=\"file:tools\"; }\nlayout { pane; }";
+    let layout =
+        "plugins { panel repo=\"file:tools\" entrypoint=\"plugin.kdl\"; }\nlayout { pane; }";
     std::fs::write(&layout_path, layout).unwrap();
     for layout in [
         LayoutInfo::Stringified(layout.into()),
@@ -222,7 +230,7 @@ fn manifest_location_aliases() {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("relative Scheme file"), "{name}: {error}");
+        assert!(error.contains("relative plugin.kdl"), "{name}: {error}");
         assert!(error.contains("tools/plugin.kdl"), "{name}: {error}");
     }
 }
@@ -239,4 +247,17 @@ fn manifest_location_guide_uses_same_absolute_checkout() {
     assert!(std::path::Path::new(&panel.repo).is_absolute());
     assert_eq!(panel.entrypoint, std::path::Path::new("tools/plugin.kdl"));
     assert!(guide.contains(&format!("`{}`", panel.descriptor())));
+}
+
+#[test]
+fn legacy_scheme_repository_requires_manifest() {
+    for input in [
+        r#"plugins { tools repo="./tools"; }"#,
+        r#"plugins { tools repo="./tools" entrypoint="src/main.scm"; }"#,
+    ] {
+        assert!(Config::from_kdl(input, None)
+            .unwrap_err()
+            .to_string()
+            .contains("plugin.kdl"));
+    }
 }

@@ -120,28 +120,9 @@ fn select_entry(
     validate_git_plugin(plugin).map_err(|e| anyhow!(e))?;
     let root = root.canonicalize().context("resolve repository root")?;
     let selected = root.join(&plugin.entrypoint);
-    if plugin_entry(&plugin.entrypoint) == PluginEntry::Manifest {
-        return Ok(InstalledPlugin {
-            root,
-            entrypoint: selected,
-            commit,
-        });
-    }
-    let entrypoint = selected
-        .canonicalize()
-        .with_context(|| format!("resolve repository entrypoint {}", selected.display()))?;
-    if !entrypoint.starts_with(&root) || !entrypoint.is_file() {
-        bail!(
-            "plugin entrypoint escapes repository or is not a file: {}",
-            entrypoint.display()
-        );
-    }
-    if !crate::authoring::is_script_plugin(&entrypoint) {
-        bail!("repository entrypoint must resolve to a Scheme file");
-    }
     Ok(InstalledPlugin {
         root,
-        entrypoint,
+        entrypoint: selected,
         commit,
     })
 }

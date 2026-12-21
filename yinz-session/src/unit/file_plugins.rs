@@ -961,12 +961,14 @@ fn file_plugins_survive_saved_layouts_with_directory_fallback() {
     let directory = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let name = format!(
-        "{} # %20?.scm",
+        "{} # %20?/plugin.kdl",
         directory.path().file_name().unwrap().to_str().unwrap()
     );
-    let source = "(define (render rows cols) \"\")";
+    let source = "runner \"exec\"\ncommand \"demo\"\n";
+    std::fs::create_dir_all(directory.path().join(&name).parent().unwrap()).unwrap();
     std::fs::write(directory.path().join(&name), source).unwrap();
-    std::fs::write(cwd.path().join("existing.scm"), source).unwrap();
+    std::fs::create_dir_all(cwd.path().join("existing/plugin.kdl").parent().unwrap()).unwrap();
+    std::fs::write(cwd.path().join("existing/plugin.kdl"), source).unwrap();
     let file_url = |path| {
         RunPlugin {
             location: RunPluginLocation::File(path),
@@ -977,25 +979,30 @@ fn file_plugins_survive_saved_layouts_with_directory_fallback() {
     let mut cases = vec![
         (format!("file:{name}"), Some(directory.path().join(&name))),
         (
-            "file:existing.scm".into(),
-            Some(cwd.path().join("existing.scm")),
+            "file:existing/plugin.kdl".into(),
+            Some(cwd.path().join("existing/plugin.kdl")),
         ),
         (file_url(cwd.path().join(&name)), None),
     ];
     for name in [
-        "hash#.scm",
-        "percent%20.scm",
-        "query?.scm",
-        "space name.scm",
+        "hash#/plugin.kdl",
+        "percent%20/plugin.kdl",
+        "query?/plugin.kdl",
+        "space name/plugin.kdl",
     ] {
         let path = cwd.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, source).unwrap();
         cases.push((file_url(path.clone()), Some(path)));
     }
     #[cfg(unix)]
     {
-        let path = cwd.path().join("current # %20?.scm");
-        std::os::unix::fs::symlink(cwd.path().join("existing.scm"), &path).unwrap();
+        let path = cwd.path().join("current # %20?/plugin.kdl");
+        std::os::unix::fs::symlink(
+            cwd.path().join("existing/plugin.kdl").parent().unwrap(),
+            path.parent().unwrap(),
+        )
+        .unwrap();
         cases.push((file_url(path.clone()), Some(path)));
     }
     for (url, expected_source) in cases {
@@ -1044,15 +1051,16 @@ fn file_plugins_survive_saved_layouts_with_directory_fallback() {
                 .unwrap()
                 .get_run_plugin()
                 .unwrap();
-                let resolved = PluginConfig::from_run_plugin(&restored)
-                    .unwrap()
-                    .resolve_source(Some(directory.path()));
+                let resolved = PluginConfig::resolve_in(&restored, [directory.path()]);
                 if let Some(path) = &expected_source {
-                    assert_eq!(resolved.unwrap(), (path.clone(), source.to_owned()));
+                    assert_eq!(
+                        resolved.unwrap().manifest.unwrap().identity(),
+                        path.canonicalize().unwrap()
+                    );
                 } else {
                     assert!(resolved.is_err());
                 }
-                if url.starts_with("file:/") || url == "file:existing.scm" {
+                if url.starts_with("file:/") || url == "file:existing/plugin.kdl" {
                     assert_eq!(restored.location, plugin.location);
                     assert_eq!(restored.relative_path, None);
                     assert_eq!(restored.declared_path, plugin.declared_path);

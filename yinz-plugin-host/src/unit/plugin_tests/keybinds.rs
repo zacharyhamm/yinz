@@ -25,7 +25,7 @@ fn wait_for_plugin_to_load(
                 "{} instruction(s) so far, from plugin id(s) {:?}. The fixture in use is {}",
                 instructions.len(),
                 plugin_render_ids(instructions),
-                *PLUGIN_FIXTURE
+                "SDK runner"
             )
         },
     )

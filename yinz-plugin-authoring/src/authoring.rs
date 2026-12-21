@@ -1,11 +1,4 @@
-//! Naming a plugin in the user's plugin folder, for everything that writes one: `yinz plugins
-//! write`, and agent's `plugin_write`, which spells the same rules in host paths.
-//!
-//! A name is `keys` or `folder/module` - a file, or one folder deep for a module a plugin
-//! imports - and defaults to `<dir>/<name>.scm`. The CLI also accepts explicit Scheme
-//! filenames. Path validation prevents a name from escaping the folder.
-
-use std::path::{Component, Path, PathBuf};
+//! Validate managed manifest names and permission spellings.
 use strum::IntoEnumIterator;
 use yinz_types::data::PermissionType;
 /// The store's own columns, and the prefix that makes a namespace a shared one. Re-exported
@@ -18,47 +11,15 @@ pub use {
 /// The longest plugin name accepted, so a name cannot be used to build an unreasonable path.
 pub const MAX_PLUGIN_NAME_LEN: usize = 64;
 
-/// Whether a path names a Scheme plugin source.
-///
-/// ```
-/// use std::path::Path;
-/// use yinz_plugin_authoring::authoring::{is_script_plugin, edits::apply_edits};
-///
-/// assert!(is_script_plugin(Path::new("keys.scm")));
-/// assert!(apply_edits("(load)", &[]).is_err());
-/// ```
-pub fn is_script_plugin(path: &Path) -> bool {
-    use yinz_types::input::plugins::{plugin_entry, PluginEntry};
-    plugin_entry(path) == PluginEntry::Steel
-}
-
-/// `<dir>/<name>.scm`, or an explicit Scheme filename, after validating the name.
-pub fn resolve_plugin_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    let (name, extension) = validated_name(name)?;
-    if !dir.is_absolute() {
-        return Err("the plugin folder is not an absolute path".to_owned());
-    }
-    let path = dir.join(format!("{name}.{extension}"));
-    // Belt and braces: the rules above admit no `..`, and this says so a second way.
-    if path.components().any(|c| matches!(c, Component::ParentDir)) || !path.starts_with(dir) {
-        return Err(format!("{name:?} is not a plugin name"));
-    }
-    Ok(path)
-}
-
 /// Validate managed input independently of any configured filesystem root.
-pub fn validated_name(name: &str) -> Result<(&str, &str), String> {
+pub fn validated_name(name: &str) -> Result<&str, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("name is required and must not be empty".to_owned());
     }
-    let (name, extension) = match name.rsplit_once('.') {
-        Some((stem, ext @ ("scm" | "ss" | "sld"))) => (stem, ext),
-        Some((_, "lua")) => {
-            return Err("Lua plugins are no longer supported; migrate to Steel Scheme".into())
-        },
-        _ => (name, "scm"),
-    };
+    if name.ends_with(".lua") {
+        return Err("Lua plugins are no longer supported. Migrate to plugin.kdl".into());
+    }
     if name.len() > MAX_PLUGIN_NAME_LEN {
         return Err(format!(
             "a plugin name may be at most {MAX_PLUGIN_NAME_LEN} characters"
@@ -90,33 +51,7 @@ pub fn validated_name(name: &str) -> Result<(&str, &str), String> {
             return Err("a plugin name may not start with '-'".to_owned());
         }
     }
-    Ok((name, extension))
-}
-
-/// The backup a write keeps of the file it replaces: `keys` becomes `keys.bak`, which is
-/// `keys.bak.scm` on disk and `plugin_read name=keys.bak` from a tool.
-///
-/// A sibling rather than a dotfile or a folder of versions: one previous version is what a
-/// rewrite that lost a feature needs, and naming it as a plugin name means every rule that
-/// already governs a plugin path governs this one too - including the refusal to write through
-/// a symlink.
-pub fn backup_name(name: &str) -> String {
-    let name = name.trim();
-    if let Some((stem, extension @ ("scm" | "ss" | "sld"))) = name.rsplit_once('.') {
-        return format!("{stem}.bak.{extension}");
-    }
-    format!("{name}.bak")
-}
-
-/// Whether `name` names a backup rather than a plugin, so a listing can leave it out.
-pub fn is_backup_name(name: &str) -> bool {
-    let name = name.trim();
-    let name = if is_script_plugin(Path::new(name)) {
-        name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
-    } else {
-        name
-    };
-    name.ends_with(".bak")
+    Ok(name)
 }
 
 fn parse_permission(name: &str) -> Option<PermissionType> {
@@ -221,5 +156,3 @@ pub use yinz_types::authoring::{
 #[cfg(test)]
 #[path = "unit/authoring_tests.rs"]
 mod tests;
-
-pub mod edits;

@@ -20,7 +20,7 @@ web {
     enabled true
     address "127.0.0.1"
     port 0
-    plugin "file:/tmp/my-web.scm"
+    plugin "file:/tmp/my-web/plugin.kdl"
     allowed_hosts "box.tail1234.ts.net" "other.example"
     allowed_origins "https://box.tail1234.ts.net:7443"
     tailscale_users "me@github"
@@ -40,7 +40,7 @@ fn web_block_parses_every_field() {
             address: Some("127.0.0.1".into()),
             port: Some(0),
             allow_non_loopback: None,
-            plugin: Some("file:/tmp/my-web.scm".into()),
+            plugin: Some("file:/tmp/my-web/plugin.kdl".into()),
             allowed_hosts: vec!["box.tail1234.ts.net".into(), "other.example".into()],
             allowed_origins: vec!["https://box.tail1234.ts.net:7443".into()],
             tailscale_users: vec!["me@github".into(), "you@github".into()],
@@ -53,7 +53,7 @@ fn web_block_parses_every_field() {
         web.bind_addr(),
         Ok("127.0.0.1:0".parse::<SocketAddr>().unwrap())
     );
-    assert_eq!(web.plugin_or_default(), "file:/tmp/my-web.scm");
+    assert_eq!(web.plugin_or_default(), "file:/tmp/my-web/plugin.kdl");
 }
 
 #[test]

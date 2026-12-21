@@ -1158,3 +1158,26 @@ permissions "ReadCliPipes""#,
     watcher.quit();
     yinz.quit();
 }
+
+#[test]
+fn legacy_scheme_pipe_refused_without_loading_or_modifying_source() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("old.scm");
+    let original = "(error \"retired source ran\")";
+    std::fs::write(&path, original).unwrap();
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .start();
+    let terminal = session.expect_pty_spawn();
+    let url = url::Url::from_file_path(&path).unwrap();
+    let (status, reason) =
+        session.run_cli_action_reporting(cli_pipe(Some(url.as_str()), Some("request")));
+    assert_eq!(status, 2);
+    assert!(reason.contains("plugin.kdl"), "{reason}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    terminal.output(b"STILL LIVE\r\n");
+    session.wait_until("usable terminal after refusal", |grid| {
+        grid.contains("STILL LIVE")
+    });
+    session.quit();
+}

@@ -29,6 +29,10 @@ fn two_client_screen() -> (
         rows: 24,
     };
     let mut mock = MockScreen::new(size);
+    mock.config.plugins.aliases.insert(
+        "current".into(),
+        yinz_runtime::plugin_location::run_plugin_from_url("file:/current/plugin.kdl").unwrap(),
+    );
     mock.config.options.mirror_session = Some(false);
     let ptys = mock.pty_receiver.take().unwrap();
     let thread = mock.run(None, vec![]);
@@ -224,6 +228,14 @@ fn assert_rejected(
     assert!(dispatch(mock, ptys, instruction).is_none());
     let result = rx.try_recv().expect("failed launch must complete");
     assert_eq!(result.exit_status, Some(1));
+    assert_eq!(result.affected_pane_id, None);
+    if message == "old.scm" {
+        assert!(result
+            .error_message
+            .as_deref()
+            .unwrap()
+            .contains("plugin.kdl"));
+    }
     assert!(
         result
             .error_message
@@ -419,6 +431,61 @@ fn start_or_reload_plugin_uses_the_acting_clients_tab_and_detached_first_tab() {
     assert_rejected(&mock, &ptys, instruction(), "No active tab");
     for launch in pane_launches(SECOND, Some(SECOND_TAB), false) {
         assert_rejected(&mock, &ptys, launch, "not found");
+    }
+    mock.teardown(vec![thread]);
+}
+
+#[test]
+fn legacy_scheme_alias_cannot_rebind_before_pane_launch() {
+    use yinz_types::input::layout::{PluginAlias, RunPlugin, RunPluginLocation};
+    let (mut mock, ptys, thread) = two_client_screen();
+    let before = [FIRST, SECOND].map(|c| focused_pane(&mock, c));
+    let target = before[1].1;
+    for tab in [None, Some(SECOND_TAB)] {
+        for no_focus in [false, true] {
+            let mut requests = pane_launches(SECOND, tab, no_focus);
+            requests.push(in_place_launches(SECOND, tab, target).remove(0));
+            for mut request in requests {
+                let alias = |stale: bool| {
+                    RunPluginOrAlias::Alias(PluginAlias {
+                        name: "current".into(),
+                        run_plugin: stale.then(|| RunPlugin {
+                            location: RunPluginLocation::File("old.scm".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                };
+                let bind = |request: &mut ScreenInstruction, stale| match request {
+                    ScreenInstruction::NewTiledPluginPane(r) => r.run_plugin = alias(stale),
+                    ScreenInstruction::NewFloatingPluginPane(r) => r.run_plugin = alias(stale),
+                    ScreenInstruction::NewInPlacePluginPane(r) => r.run_plugin = alias(stale),
+                    _ => unreachable!(),
+                };
+                bind(&mut request, true);
+                assert_rejected(&mock, &ptys, request.clone(), "old.scm");
+                assert_eq!([FIRST, SECOND].map(|c| focused_pane(&mock, c)), before);
+                bind(&mut request, false);
+                let Some(PtyInstruction::FillPluginCwd(r)) = dispatch(&mock, &ptys, request) else {
+                    panic!("missing retry")
+                };
+                assert_eq!(r.tab_id, SECOND_TAB);
+                assert_eq!(
+                    r.pane_id_to_replace,
+                    r.should_be_open_in_place.then_some(target)
+                );
+                let RunPluginOrAlias::Alias(alias) = r.run else {
+                    panic!("lost alias")
+                };
+                assert_eq!(
+                    alias.run_plugin.unwrap().location,
+                    RunPluginLocation::File("/current/plugin.kdl".into())
+                );
+                if !r.should_be_open_in_place {
+                    assert_eq!(r.should_focus_plugin, no_focus.then_some(false));
+                }
+            }
+        }
     }
     mock.teardown(vec![thread]);
 }

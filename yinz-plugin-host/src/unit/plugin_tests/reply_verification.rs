@@ -84,7 +84,6 @@ fn fixture(source: &str, jobs: bool) -> (Harness, Watched<Vec<BackgroundJob>>) {
         Harness {
             sender,
             log,
-            server_log,
             directory,
             path,
             teardown: Some(t),
@@ -644,7 +643,6 @@ fn full_server_kill_session_timeout_after_mismatch() {
     let mut h = Harness {
         sender,
         log,
-        server_log: server_log.clone(),
         directory,
         path,
         teardown: Some(t),

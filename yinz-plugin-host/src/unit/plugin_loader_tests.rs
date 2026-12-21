@@ -1261,11 +1261,7 @@ fn an_attaching_instance_names_an_entry_declaration_changed_since_the_load() {
     test.load(loaded).unwrap();
     let path = test._dirs[0].path().join("1.scm");
     let attach = |test: &TestBridge, client: u32| {
-        let config = PluginConfig::from_run_plugin(&RunPlugin {
-            location: RunPluginLocation::File(path.clone()),
-            ..Default::default()
-        })
-        .unwrap();
+        let config = crate::steel::preparation::reference_config(path.clone());
         let mut context = LoadingContext::new(
             &test.bridge,
             None,
@@ -1398,219 +1394,6 @@ fn manifest_bridge_symlinked_plugins_directory_loads_and_attaches() {
 }
 
 #[test]
-#[cfg(unix)]
-fn ordinary_fallback_through_symlinked_plugins_directory_loads_and_attaches() {
-    use std::fs;
-
-    let mut test = TestBridge::new();
-    let _generation =
-        yinz_runtime::builtin_generation::pin_session_generation(&test.bridge.yinz_data_dir)
-            .unwrap();
-    let dir = tempdir().unwrap();
-    let config_dir = dir.path().canonicalize().unwrap();
-    let scripts = config_dir.join("local-scripts");
-    let tree = scripts.join("builtins");
-    fs::create_dir_all(&tree).unwrap();
-    std::os::unix::fs::symlink(&scripts, config_dir.join("plugins")).unwrap();
-    test.bridge.user_plugin_dir = Some(config_dir.join("plugins"));
-    let entry = tree.join("probe.scm");
-    fs::write(tree.join("value.scm"), "(provide value) (define value 42)").unwrap();
-    let source = format!(
-        r#"(yinz-declare-pane)
-           (require "./value.scm")
-           (unless (and (= value 42) (equal? (yinz-plugin-location) "{}"))
-             (error "wrong fallback source"))"#,
-        Url::from_file_path(&entry).unwrap()
-    );
-    fs::write(&entry, &source).unwrap();
-
-    let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
-        "file:builtins/probe.scm",
-        Some(config_dir.clone()),
-    )
-    .unwrap();
-    let config = PluginConfig::from_run_plugin(&run).unwrap();
-    assert_eq!(
-        config.location,
-        RunPluginLocation::File(config_dir.join("builtins/probe.scm"))
-    );
-    let id = PluginId::new(1);
-    test.bridge.cancel_token(id);
-    test.bridge.plugin_executor.register_plugin(id);
-    test.bridge.panes.lock().unwrap().request(id, 0, shown());
-    for client in [1, 2] {
-        let mut context = LoadingContext::new(
-            &test.bridge,
-            None,
-            config.clone(),
-            id,
-            ClientId::new(client),
-            None,
-            Size { rows: 5, cols: 20 },
-        )
-        .unwrap();
-        context.plugin_own_cache_dir = config_dir.join("cache");
-        if client == 1 {
-            context.pane_ticket = Some(PaneTicket {
-                load_id: 0,
-                reload: false,
-            });
-            assert!(context.declare_pane(&test.bridge.senders).unwrap());
-            assert_eq!(context.prefetched_declaration, Some(true));
-            let prefetched = context.prefetched_source.as_ref().unwrap();
-            let selected = crate::steel::preparation::ScriptSource {
-                path: prefetched.path.clone(),
-                source: prefetched.source.clone().unwrap(),
-                guard: prefetched.guard.clone(),
-            };
-            assert_eq!(selected.path, entry);
-            assert_eq!(&*selected.source, source);
-            assert!(!source_lock_blocked(&scripts));
-        }
-        test.load(context).unwrap();
-        let map = test.bridge.plugin_map.lock().unwrap();
-        assert!(map.contains(id, ClientId::new(client)));
-        let metadata = map.reload_metadata(id).unwrap();
-        assert_eq!(metadata.resolved_source_path.as_ref(), Some(&entry));
-        assert_eq!(
-            metadata.data_owner,
-            yinz_runtime::plugin_location::location_url(&config.location)
-        );
-    }
-    test.bridge.unload_plugin(id).unwrap();
-}
-
-#[test]
-fn retained_alias_keeps_cached_permissions_and_absolute_reload_identity() {
-    use std::fs;
-
-    let data = tempdir().unwrap();
-    let cwd = data.path().canonicalize().unwrap();
-    let plugins = cwd.join("plugins");
-    let tree = plugins.join("builtins");
-    let entry = tree.join("probe.scm");
-    let install = |marker: &str| {
-        fs::create_dir_all(&tree).unwrap();
-        fs::write(
-            tree.join("value.scm"),
-            format!(r#"(provide dependency) (define dependency "dep-{marker}")"#),
-        )
-        .unwrap();
-        fs::write(
-            &entry,
-            format!(
-                r#"(yinz-declare-pane)
-                   (require "./value.scm")
-                   (define (load config)
-                     (yinz-command (hash "RequestPluginPermissions" '("ReadFiles"))))
-                   (define (render rows cols)
-                     (string-append "size entry-{marker}/" dependency ";"))"#
-            ),
-        )
-        .unwrap();
-    };
-    install("old");
-    let _generation = yinz_runtime::builtin_generation::pin_session_generation(&cwd).unwrap();
-    let alias = cwd.join("scripts");
-    std::os::unix::fs::symlink(&tree, &alias).unwrap();
-    let mut test = TestBridge::new();
-    test.bridge.yinz_data_dir = cwd.clone();
-    test.bridge.yinz_cwd = cwd.clone();
-    test.bridge.user_plugin_dir = Some(alias);
-    let absolute = RunPlugin {
-        location: RunPluginLocation::File(entry.clone()),
-        ..Default::default()
-    };
-    let mut cache = PermissionCache::from_path(test.bridge.permission_cache_path(None).unwrap());
-    cache.grant(
-        absolute.location.to_string(),
-        vec![PermissionType::ReadFiles],
-    );
-    cache.write_to_file().unwrap();
-    // The first lookup through the alias happens after the old tree is gone.
-    {
-        let publisher = fs::File::open(&plugins).unwrap();
-        publisher.try_lock().unwrap();
-        let backup = plugins.join("previous");
-        fs::rename(&tree, &backup).unwrap();
-        install("new");
-        fs::remove_dir_all(backup).unwrap();
-    }
-
-    let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
-        "file:probe.scm",
-        Some(cwd.clone()),
-    )
-    .unwrap();
-    assert_eq!(run.location, RunPluginLocation::File(cwd.join("probe.scm")));
-    let client = ClientId::new(1);
-    test.connect(&[client]);
-    let (id, _) = test
-        .bridge
-        .load_plugin(
-            &Some(run.clone()),
-            None,
-            Size { rows: 5, cols: 80 },
-            None,
-            false,
-            Some(client),
-            shown(),
-        )
-        .unwrap();
-    let check_load = |test: &mut TestBridge| {
-        test.finish_reload(id);
-        let instance = test.instance_id(id, client);
-        // The command reads cached grants synchronously during load. The bridge
-        // then checks the same identity before deciding whether to prompt.
-        let host = test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .permission_instance(id, instance)
-            .unwrap()
-            .host;
-        assert_eq!(host.location, run.location);
-        assert_eq!(
-            host.permissions(),
-            Some(HashSet::from([PermissionType::ReadFiles]))
-        );
-        assert_eq!(host.resolved_source_path.as_ref(), Some(&entry));
-        let permissions = test
-            .receiver::<PluginInstruction>()
-            .try_iter()
-            .find_map(|(instruction, _)| match instruction {
-                PluginInstruction::RequestPermissions {
-                    instance_id,
-                    permissions,
-                    ..
-                } if instance_id == instance => Some(permissions),
-                _ => None,
-            })
-            .unwrap();
-        let (shutdown, _) = tokio::sync::mpsc::channel(1);
-        test.bridge
-            .request_permissions(id, instance, client, permissions, shutdown)
-            .unwrap();
-        assert!(test.bridge.permission_requests.is_empty());
-        test.wait_for_executor(id);
-        let rendered = frames(test, id);
-        assert!(
-            rendered
-                .iter()
-                .any(|frame| frame == "size entry-old/dep-old"),
-            "{rendered:?}"
-        );
-        instance
-    };
-    let first = check_load(&mut test);
-    test.bridge.reload_plugin(&absolute).unwrap();
-    assert_ne!(check_load(&mut test), first);
-    assert_eq!(test.bridge.all_plugin_ids(), [(id, client)]);
-    test.bridge.unload_plugin(id).unwrap();
-}
-
-#[test]
 fn prefetched_entry_and_guard_cover_parent_and_named_worker_eval() {
     check_guard(
         [
@@ -1660,16 +1443,8 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
             )
             .unwrap();
         }
-        let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
-            if case == "headless" {
-                "file:headless.scm"
-            } else {
-                "file:probe.scm"
-            },
-            Some(data_dir.clone()),
-        )
-        .unwrap();
-        let config = PluginConfig::from_run_plugin(&run).unwrap();
+        let mut config = crate::steel::preparation::reference_config(data_dir.join(name));
+        config.relative_path = Some(name.into());
         let owner = yinz_runtime::plugin_location::location_url(&config.location);
         if case != "headless" {
             assert_eq!(
@@ -1883,7 +1658,7 @@ fn loader_reports_root_setup_and_import_failures_separately() {
         test.bridge.plugin_executor.register_plugin(id);
         let release = test.hold_executor(id);
         let run = RunPlugin {
-            location: RunPluginLocation::File(path.clone()),
+            location: crate::steel::preparation::fixture(&path),
             ..Default::default()
         };
         let queued = test.bridge.load_plugin(
@@ -2223,11 +1998,7 @@ mod description {
             .unwrap()
             .join("describe.scm");
         std::fs::write(&path, source).unwrap();
-        let config = PluginConfig::from_run_plugin(&RunPlugin {
-            location: RunPluginLocation::File(path.clone()),
-            ..Default::default()
-        })
-        .unwrap();
+        let config = crate::steel::preparation::reference_config(path.clone());
         let mut context = LoadingContext::new(
             &test.bridge,
             None,
@@ -2947,12 +2718,9 @@ fn v1_worker_guard_release_and_phase_budgets() {
     test.bridge.cancel_token(id);
     test.bridge.plugin_executor.register_plugin(id);
     let data = dir.path().canonicalize().unwrap();
-    let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
-        "file:probe.scm",
-        Some(data.clone()),
-    )
-    .unwrap();
-    let cfg = PluginConfig::from_run_plugin(&run).unwrap();
+    let mut cfg = crate::steel::preparation::reference_config(data.join("probe.scm"));
+    let original = cfg.location.clone();
+    cfg.relative_path = Some("probe.scm".into());
     let mut ctx = LoadingContext::new(
         &test.bridge,
         None,
@@ -3063,7 +2831,7 @@ fn v1_worker_guard_release_and_phase_budgets() {
         .reload_metadata(id)
         .unwrap();
     assert_eq!(metadata.resolved_source_path.as_ref(), Some(&path));
-    assert_eq!(metadata.config.location, run.location);
+    assert_eq!(metadata.config.location, original);
     let (g, phase, locked) = next();
     assert_eq!((g, phase, locked), (worker, "budget", false));
     test.bridge.unload_plugin(id).unwrap();
@@ -3880,10 +3648,10 @@ mod preparation {
         };
         std::fs::write(&path, source).unwrap();
         let run = RunPlugin {
-            location: RunPluginLocation::File(path.clone()),
+            location: crate::steel::preparation::fixture(&path),
             ..Default::default()
         };
-        let config = PluginConfig::from_run_plugin(&run).unwrap();
+        let config = crate::steel::preparation::reference_config(path.clone());
         assert!(!config.is_shared());
         assert_eq!(config.path, path);
         let id = test.bridge.next_plugin_id();
@@ -4098,7 +3866,7 @@ fn runner_preparation_lua() {
     assert!(test.bridge.panes.lock().unwrap().pending(id));
     assert_eq!(
         test.load(context).unwrap_err().to_string(),
-        "Lua plugins are no longer supported; migrate to Steel Scheme"
+        "Lua plugins are no longer supported; migrate to plugin.kdl"
     );
     assert!(recorder.trace.lock().is_empty());
     assert!(test
@@ -4614,7 +4382,7 @@ fn manifest_location_runner_retry_and_git() {
         error.contains("demo") && error.contains("plugin.kdl") && error.contains("(none)"),
         "{error}"
     );
-    let mut context = test.context(99, 1, "");
+    let mut context = test.peer_context(99, 1, "idle");
     context.plugin_config = test.bridge.select_plugin(&run).unwrap();
     let runners = yinz_config::config::Config::from_kdl(
         r#"plugin_runners { Demo "never"; alpha "never"; }"#,
@@ -4666,34 +4434,16 @@ fn manifest_location_runner_retry_and_git() {
 }
 
 #[test]
-fn background_reconciliation_splits_steel_sources_across_roots() {
-    reconcile_roots(false);
-}
-#[test]
 fn background_reconciliation_splits_manifests_across_roots() {
-    reconcile_roots(true);
-}
-fn reconcile_roots(manifest: bool) {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
     let source = |root: &std::path::Path| {
-        if manifest {
-            yinz_test_support::stage_sdk_peer(root, "idle", "").join("plugin.kdl")
-        } else {
-            let path = root.join("panel.scm");
-            std::fs::write(&path, "(void)").unwrap();
-            path
-        }
+        yinz_test_support::stage_sdk_peer(root, "idle", "").join("plugin.kdl")
     };
     let first = source(a.path());
     let second = source(b.path());
     let relative = RunPluginOrAlias::RunPlugin(
-        yinz_runtime::plugin_location::run_plugin_from_url(if manifest {
-            "file:idle/plugin.kdl"
-        } else {
-            "file:panel.scm"
-        })
-        .unwrap(),
+        yinz_runtime::plugin_location::run_plugin_from_url("file:idle/plugin.kdl").unwrap(),
     );
     let absolute = RunPluginOrAlias::RunPlugin(RunPlugin {
         location: RunPluginLocation::File(first.clone()),
@@ -4742,18 +4492,11 @@ fn reconcile_roots(manifest: bool) {
 }
 
 #[test]
-fn background_reconciliation_clears_converged_steel_ids() {
-    reconcile_convergence(false);
-}
-#[test]
 fn background_reconciliation_clears_converged_manifest_ids() {
-    reconcile_convergence(true);
-}
-fn reconcile_convergence(manifest: bool) {
     use std::os::unix::fs::symlink;
 
     let tmp = tempdir().unwrap();
-    let (a, b, link) = if manifest {
+    let (a, b, link) = {
         for name in ["a", "b"] {
             std::fs::create_dir(tmp.path().join(name)).unwrap();
         }
@@ -4761,21 +4504,8 @@ fn reconcile_convergence(manifest: bool) {
             yinz_test_support::stage_sdk_peer(&tmp.path().join(name), "idle", "").join("plugin.kdl")
         };
         (stage("a"), stage("b"), tmp.path().join("link/plugin.kdl"))
-    } else {
-        let a = tmp.path().join("a.scm");
-        let b = tmp.path().join("b.scm");
-        let link = tmp.path().join("link.scm");
-        std::fs::write(&a, "(void)").unwrap();
-        std::fs::write(&b, "(void)").unwrap();
-        (a, b, link)
     };
-    let symlink_target = |path: &std::path::Path| {
-        if manifest {
-            path.parent().unwrap().to_owned()
-        } else {
-            path.to_owned()
-        }
-    };
+    let symlink_target = |path: &std::path::Path| path.parent().unwrap().to_owned();
     let alias = symlink_target(&link);
     symlink(symlink_target(&a), &alias).unwrap();
     let declaration = |path| {
@@ -4828,132 +4558,6 @@ fn reconcile_convergence(manifest: bool) {
     for id in [first, second] {
         assert!(test.bridge.run_plugin_of_plugin_id(id).is_none(), "{id}");
     }
-}
-
-#[test]
-fn manifest_location_refusal_does_not_redirect_steel_grant() {
-    let first = tempdir().unwrap();
-    let second = tempdir().unwrap();
-    let directory = first.path().join("panel.scm");
-    manifest_fixture(&directory);
-    let script = second.path().join("panel.scm");
-    std::fs::write(&script, "(void)").unwrap();
-
-    let mut test = TestBridge::new();
-    test.connect(&[ClientId::new(1)]);
-    test.bridge.user_plugin_dir = Some(first.path().into());
-    let url = "file:panel.scm";
-    let run = yinz_runtime::plugin_location::run_plugin_from_url(url).unwrap();
-    let (id, _) = load_manifest(&mut test, run, REFUSAL);
-    let manifest_key = test
-        .bridge
-        .plugin_config_of_plugin_id(id)
-        .unwrap()
-        .local_manifest_key()
-        .unwrap();
-
-    // Keep the failed ID for retry and grant before the Steel file has ever loaded.
-    test.bridge.user_plugin_dir = Some(second.path().into());
-    let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
-    let permissions = vec![PermissionType::ReadFiles];
-    test.bridge
-        .grant_permissions_to_location(url, permissions.clone(), shutdown)
-        .unwrap();
-    let cache = PermissionCache::from_path(test.bridge.permission_cache_path(None).unwrap());
-    let steel_key = RunPluginLocation::File(script.canonicalize().unwrap()).to_string();
-    let stale_key =
-        RunPluginLocation::File(directory.join("plugin.kdl").canonicalize().unwrap()).to_string();
-    assert!(cache.check_permissions(steel_key, &permissions));
-    assert!(cache.get_permissions(stale_key).is_none());
-    assert!(cache.get_permissions(manifest_key).is_none());
-}
-
-#[test]
-fn manifest_location_background_keeps_independent_missing_steel_retry() {
-    let tmp = tempdir().unwrap();
-    let path = tmp.path().join("panel.scm");
-    let declaration = RunPluginOrAlias::RunPlugin(RunPlugin {
-        location: RunPluginLocation::File(path.clone()),
-        ..Default::default()
-    });
-    let mut test = TestBridge::new();
-    let client = ClientId::new(1);
-    test.connect(&[client]);
-    let (steel, _) = test
-        .bridge
-        .start_background_plugin(declaration.clone(), client, true)
-        .unwrap();
-    manifest_error(&mut test, steel, "failed to find the plugin");
-
-    manifest_fixture(&path);
-    let manifest = test.bridge.next_plugin_id();
-    test.bridge
-        .reconcile_background_plugins([declaration.clone()].into(), client)
-        .unwrap();
-    assert_ne!(test.bridge.next_plugin_id(), manifest);
-    manifest_error(&mut test, manifest, REFUSAL);
-
-    let next = test.bridge.next_plugin_id();
-    test.bridge
-        .reconcile_background_plugins([declaration].into(), client)
-        .unwrap();
-    assert_eq!(test.bridge.next_plugin_id(), next);
-    test.bridge
-        .reconcile_background_plugins(Default::default(), client)
-        .unwrap();
-    assert!(test.bridge.run_plugin_of_plugin_id(manifest).is_none());
-    assert!(test
-        .bridge
-        .plugin_config_of_plugin_id(steel)
-        .unwrap()
-        .manifest
-        .is_none());
-}
-
-#[test]
-fn manifest_location_background_replaces_steel_across_roots() {
-    let a = tempdir().unwrap();
-    let b = tempdir().unwrap();
-    std::fs::write(a.path().join("panel.scm"), "(void)").unwrap();
-    manifest_fixture(&b.path().join("panel.scm"));
-    let mut test = TestBridge::new();
-    let client = ClientId::new(1);
-    test.connect(&[client]);
-    let declarations = |url| {
-        std::collections::BTreeSet::from([RunPluginOrAlias::RunPlugin(
-            yinz_runtime::plugin_location::run_plugin_from_url(url).unwrap(),
-        )])
-    };
-    test.bridge.user_plugin_dir = Some(a.path().into());
-    let old = test.bridge.next_plugin_id();
-    test.bridge
-        .reconcile_background_plugins(declarations("file:panel.scm"), client)
-        .unwrap();
-    test.finish_reload(old);
-    assert!(test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(old, None)
-        .is_some());
-
-    test.bridge.user_plugin_dir = Some(b.path().into());
-    let new = test.bridge.next_plugin_id();
-    test.bridge
-        .reconcile_background_plugins(declarations("file:panel.scm/plugin.kdl"), client)
-        .unwrap();
-    assert!(test.bridge.run_plugin_of_plugin_id(old).is_none());
-    let error = manifest_error(&mut test, new, REFUSAL);
-    assert!(
-        error.contains(b.path().canonicalize().unwrap().to_str().unwrap()),
-        "{error}"
-    );
-    let next = test.bridge.next_plugin_id();
-    test.bridge
-        .reconcile_background_plugins(declarations("file:panel.scm"), client)
-        .unwrap();
-    assert_eq!(test.bridge.next_plugin_id(), next);
 }
 
 #[test]
@@ -5204,17 +4808,10 @@ fn manifest_location_plain_inspect_only_redirects_manifests() {
     let [user, site] = ["user", "site"].map(|dir| root.join(dir));
     test.bridge.user_plugin_dir = Some(user.clone());
     test.bridge.site_plugin_dir = Some(site.clone());
-    for (id, dir) in [(1, &user), (2, &site)] {
+    for dir in [&user, &site] {
         std::fs::create_dir(dir).unwrap();
         let path = dir.join("keys.scm");
         std::fs::write(&path, SOURCE).unwrap();
-        let mut context = test.context(id, 1, SOURCE);
-        context.plugin_config = PluginConfig::from_run_plugin(&RunPlugin {
-            location: RunPluginLocation::File(path),
-            ..Default::default()
-        })
-        .unwrap();
-        test.load(context).unwrap();
     }
     let plain = |target: &str| {
         let run = RunPlugin {
@@ -5228,165 +4825,25 @@ fn manifest_location_plain_inspect_only_redirects_manifests() {
     assert!(test
         .bridge
         .plugin_request(plain("./keys.scm"), client)
+        .err()
         .unwrap()
-        .plugins
-        .is_empty());
-    manifest_fixture(&site.join("tools.scm"));
+        .to_string()
+        .contains("plugin.kdl"));
+    manifest_fixture(&site.join("tools"));
     let run = RunPlugin {
-        location: RunPluginLocation::File(site.join("tools.scm")),
+        location: RunPluginLocation::File(site.join("tools")),
         ..Default::default()
     };
     let (id, _) = load_manifest(&mut test, run, REFUSAL);
-    let request = plain("./tools.scm");
-    let key = request.fallback.as_ref().unwrap().location.clone();
+    let request = plain("./tools");
     let selected = test.bridge.plugin_request(request, client).unwrap().plugins;
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].id, id);
-    assert!(!test.bridge.resolved_plugin_locations.contains_key(&key));
-}
-
-#[test]
-fn manifest_location_inspect_scheme_link_uses_fresh_canonical_keys() {
-    use yinz_types::cli::PluginOperation::Inspect;
-    for target in ["alias", "file:link.scm"] {
-        let mut test = TestBridge::new();
-        let client = ClientId::new(1);
-        test.connect(&[client]);
-        let root = test._dirs[0].path().canonicalize().unwrap();
-        for id in [1, 2] {
-            let context = test.context(id, 1, SOURCE);
-            test.load(context).unwrap();
-        }
-        let link = root.join("link.scm");
-        for id in [1, 2] {
-            let file = root.join(format!("{id}.scm"));
-            std::os::unix::fs::symlink(&file, &link).unwrap();
-            let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
-                "file:link.scm",
-                Some(root.clone()),
-            )
-            .unwrap();
-            let mut request = lifecycle_request(Inspect, &run);
-            request.target = Some(target.into());
-            let selected = test.bridge.plugin_request(request, client).unwrap().plugins;
-            assert_eq!(selected.len(), 1);
-            assert_eq!(selected[0].id, PluginId::new(id));
-            assert_eq!(
-                selected[0].location,
-                url::Url::from_file_path(file).unwrap().as_str()
-            );
-            std::fs::remove_file(&link).unwrap();
-        }
-    }
-}
-
-#[test]
-fn manifest_location_inspect_native_scheme_retarget_avoids_plain_link_cache() {
-    use std::os::unix::{ffi::OsStrExt, fs::symlink};
-    use yinz_types::cli::PluginOperation::Inspect;
-
-    let mut test = TestBridge::new();
-    let client = ClientId::new(1);
-    test.connect(&[client]);
-    let root = test._dirs[0].path().canonicalize().unwrap();
-    let link = root.join("link.scm");
-    let first = root.join("1.scm");
-    let context = test.context(1, 1, SOURCE);
-    test.load(context).unwrap();
-    symlink(&first, &link).unwrap();
-    let mut run = RunPlugin {
-        location: RunPluginLocation::File(link.clone()),
-        ..Default::default()
-    };
-    let mut plain = lifecycle_request(Inspect, &run);
-    plain.target = Some(link.to_str().unwrap().into());
-    let selected = test.bridge.plugin_request(plain, client).unwrap().plugins;
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].id, PluginId::new(1));
-
-    let directory = root.join(std::ffi::OsStr::from_bytes(b"\xff"));
-    match std::fs::create_dir(&directory) {
-        Ok(()) => {},
-        // Filesystems such as APFS require valid UTF-8 in entry names.
-        Err(error) if matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) => return,
-        Err(error) => panic!("creating {directory:?}: {error}"),
-    }
-    let native = directory.join("2.scm");
-    std::fs::write(&native, SOURCE).unwrap();
-    std::fs::remove_file(&link).unwrap();
-    symlink(&native, &link).unwrap();
-    // Both Inspect requests carry the UTF-8 declaration in place of the native File.
-    run.declared_path = Some(link.clone());
-    let requests = ["alias".to_owned(), format!("file:{}", link.display())].map(|target| {
-        let mut request = lifecycle_request(Inspect, &run);
-        request.target = Some(target);
-        request
-    });
-    for request in &requests {
-        let selected = test.bridge.plugin_request(request.clone(), client).unwrap();
-        assert!(selected.plugins.is_empty(), "{:?}", selected.plugins);
-    }
-
-    // Inspect can report a selected source before its worker starts.
-    test.bridge.loading_plugins.insert((
-        PluginId::new(2),
-        RunPlugin {
-            location: RunPluginLocation::File(native.clone()),
-            ..Default::default()
-        },
-    ));
-    for request in requests {
-        let selected = test.bridge.plugin_request(request, client).unwrap().plugins;
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].id, PluginId::new(2));
-        assert_eq!(selected[0].state, yinz_types::cli::PluginState::Loading);
-        assert_eq!(
-            selected[0].location,
-            url::Url::from_file_path(&native).unwrap().as_str()
-        );
-    }
-    assert_eq!(
-        test.bridge.resolved_plugin_locations[&run.location],
-        RunPluginLocation::File(first)
-    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "manifest_runner.rs"]
 pub(super) mod manifest_runner;
-
-#[test]
-fn manifest_runner_test_callers_follow_only_their_own_session_registry() {
-    let mut test = TestBridge::new();
-    let other = TestBridge::new();
-    test.bridge.replace_registry(Default::default());
-    let context = test.peer_context(1, 1, "ready");
-    let queued = context.registry.clone();
-    let id = context.plugin_id;
-    let (tx, rx) = mpsc::sync_channel(1);
-    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
-        id,
-        "inspect test registries",
-        false,
-        move |senders, map, clients| {
-            let loader = PluginLoader::new(context, senders, map, clients);
-            tx.send(loader.role_envs().map(|env| env.current_registry))
-                .unwrap();
-        }
-    ));
-    let handles = rx
-        .recv_timeout(yinz_test_support::default_timeout())
-        .unwrap();
-    let snapshot = handles[0].lock().unwrap().clone();
-    test.bridge.replace_registry(Default::default());
-    for handle in handles {
-        assert!(Arc::ptr_eq(&handle.lock().unwrap(), &test.bridge.registry));
-        assert!(!Arc::ptr_eq(&handle, &other.bridge.current_registry));
-    }
-    assert!(Arc::ptr_eq(&snapshot, &queued));
-    assert!(!Arc::ptr_eq(&snapshot, &test.bridge.registry));
-    test.wait_for_executor(id);
-}
 
 #[test]
 fn reconfigure_during_initialization_reaches_each_client_at_same_version() {

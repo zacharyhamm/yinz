@@ -53,9 +53,9 @@ impl TestRun {
         std::fs::write(worker.with_extension("receipt"), receipt).context("retain worker identity")
     }
 
-    pub fn retain_history(&self, binary: &Path) -> anyhow::Result<PathBuf> {
-        let history = self.path().join("worker/steel_history");
-        std::fs::copy(binary, &history).context("retain historical Steel test worker")?;
+    pub fn retain_reference(&self, binary: &Path, name: &str) -> anyhow::Result<PathBuf> {
+        let history = self.path().join("worker").join(name);
+        std::fs::copy(binary, &history).context("retain Steel test worker")?;
         self.witness(&history)?;
         Ok(history)
     }

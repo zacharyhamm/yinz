@@ -120,7 +120,7 @@ to check just Codex. Project installs and uninstalls default to Claude.
 
 For a custom provider, pass the same source path with `--agent` each time you
 install, check or remove hooks. Yinz reads the [manifest](#manifest-agent-plugins)
-or [Scheme file](#scheme-agent-plugins) each time. It does not look up custom
+each time. It does not look up custom
 providers by agent kind or remember previous installations.
 
 Install the hooks on the host where the provider runs. If startup reports
@@ -234,7 +234,7 @@ attempt provenance. Destination metadata alone does not imply ownership.
 `agent spawn --help` describes every launch option. Recognized kinds are
 `muse`, `codex`, `claude`, `cursor`, `qwen`, `gemini`, `aider`, `cline`,
 `pi` and `agy`. Recognition does not imply prompt support.
-Loaded Scheme and manifest agent plugins add their own kinds and executable aliases.
+Loaded manifest agent plugins add their own kinds and executable aliases.
 Kind names ignore case. Recognized executable aliases, such as `cursor-agent`,
 remain valid.
 
@@ -1327,126 +1327,7 @@ and grants no permissions. Installing hooks does not register a provider.
 Project providers are runtime-only. Reload and unload remove the generation's
 registrations.
 
-## Scheme agent plugins
-
-Scheme agent plugins run in Steel.
-They register a descriptor with `yinz-agent-register-provider`. The host validates the
-data and uses it for detection, launch, restart, and guarded terminal input.
-The agent chooser and plugin APIs receive the same provider definitions.
-
-Load an agent plugin with `shared true`. Registration requires `RunCommands`.
-Each registration belongs to that plugin instance. Reload and unload remove its
-registrations. Another plugin cannot replace an existing provider's kind or aliases.
-
-```kdl
-load_plugins {
-    "file:/absolute/path/my-agent.scm" {
-        shared true
-    }
-}
-```
-
-Define `agent-provider` when the plugin supplies installable hook files.
-The hook installer reads this descriptor in a bounded subprocess. It does not
-call `load` or permit host commands during module initialization.
-
-```scheme
-(define agent-provider
-  (hash "kind" "my-agent"
-        "executable" "my-agent"
-        "aliases" '("my-agent-cli")
-        "launch"
-        (hash "model_args" '("--model" "{value}")
-              "prompt_args" '("--prompt" "{value}")
-              "resume_args" '("--session" "{value}")
-              "resume_last_args" '("--continue")
-              "permissions" (hash "manual" '("--approval" "manual")))))
-
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("RunCommands"))
-    (lambda (_)
-      (yinz-agent-register-provider agent-provider))))
-```
-
-Argument templates contain individual arguments. Substitution of `{value}` never
-splits the value or invokes a shell. Omitted templates reject unsupported options.
-Use `restart` to declare option arities, conversation selectors, and commands that
-must not restart. Unknown restart arguments fail without changing the pane.
-
-Only declare `input` after the agent's hooks can acknowledge and complete specific
-submitted turns. Input settings include `clear_key` (default `Ctrl c`), `submit_key`, `submit_delay_ms`,
-`paste_prefix`, `newline`, and `command_prefixes`. The host retains process,
-conversation, readiness, input ownership, and bracketed-paste checks.
-Provider prompt acknowledgements and completions must carry a nonempty `turn_id`.
-Completion must match the acknowledged turn. A paste write alone is not acceptance.
-Use `yinz-agent-control` for guarded requests. `yinz-agent-send` and
-`yinz-agent-prompt` also use guarded delivery for provider agents. Handle the
-returned deferred with `yinz-then` and `yinz-catch` to observe submission failures.
-
-Hook adapters emit the flat hook JSON that the host reads into `AgentHook` through
-`yinz action agent-report --hook-json --kind KIND`. Events include `SessionStart`,
-`UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `Stop`, and `SessionEnd`.
-Include the same `session_id` in every event. For prompt acknowledgement, include
-the submitted `prompt` or its `prompt_sha256` and the provider's `turn_id`.
-For completion, include that `turn_id` and optional `last_assistant_message`.
-Hook adapters must use the remote broker route when `YINZ_REMOTE_PANE_TOKEN` is set.
-
-Each `hooks` entry declares a relative `path`, `base` (`config` or `home`),
-ownership `marker`, `content`, and optional `executable` flag. The installer refuses
-to overwrite a file without that marker. Template placeholders are `__YINZ_BIN__`
-for a JSON-quoted binary path, `__YINZ_SHELL__` for a shell-quoted path, and
-`__TOKEN_ENV__` for the JSON-quoted remote token variable name.
-
-```sh
-yinz hooks install --agent ./my-agent.scm --dry-run
-yinz hooks install --agent ./my-agent.scm
-yinz hooks status --agent ./my-agent.scm
-yinz hooks uninstall --agent ./my-agent.scm
-```
-
-## Test an agent plugin
-
-Use `yinz plugins test` with the [Scheme test harness](PLUGIN_TESTING.md).
-Place unit checks in `.test.scm` files and real-session checks in
-`.integration.test.scm` files beside the plugin. For example, save this as
-`my-agent.test.scm`:
-
-```scheme
-(test "registers its provider" (lambda ()
-  (test-load-plugin "./my-agent.scm"
-    (hash "replies"
-      (hash "RequestPluginPermissions" json-null
-            "RegisterAgentProvider" json-null)))
-  (test-event (hash "PermissionRequestResult" "Granted"))
-  (define registrations
-    (filter (lambda (command)
-      (and (hash? command) (hash-contains? command "RegisterAgentProvider")))
-      (test-commands)))
-  (assert-equal (length registrations) 1)
-  (assert-equal
-    (hash-ref (hash-ref (car registrations) "RegisterAgentProvider") "kind")
-    "my-agent")))
-```
-
-Run it with `yinz plugins test --file ./my-agent.scm --kind unit`.
-For real-session checks:
-
-- Declare `(hash "grants" '("RunCommands"))` in the test options.
-- Use `(test-session "fixture" ...)` to create fake agent executables in an isolated workspace.
-- Start with `(test-session "start" (hash "backgroundPlugins" (list (hash "path" "./my-agent.scm" "configuration" (hash "shared" "true")))))`.
-- Use `(test-session "agent" request)` to start a real agent-control request, then poll its returned ID with `(test-session "agent-poll" id)`.
-- Use `(test-session "report" ...)` to deliver canonical hooks through the normal report path.
-- Observe terminal output with `test-wait-for-text` or `test-wait-for`.
-- Inject stale, missing, and mismatched hooks while a prompt request is pending.
-
-Agent controls and executable fixtures require the test's `RunCommands` grant.
-Fixtures do not need an installed agent, credentials, a model service, or network access.
-The [provider integration tests](../yinz-steel/fixtures/external-agent.integration.test.scm)
-exercise registration, aliases, launch arguments, input bytes, custom Enter timing,
-and turn correlation. Host unit tests also cover
-validation, conflicting registrations, unload, restart refusal, input interruption,
-timeouts, and hook-file ownership.
-
+Use the Rust SDK Harness to test provider hooks. Verify agent registration in a disposable session before installing hooks.
 
 ## Automatic draft replacement
 

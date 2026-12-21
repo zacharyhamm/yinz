@@ -1037,7 +1037,6 @@ pub struct PluginEnv {
     pub(crate) client_configurations: ClientConfigurations,
     pub(crate) builtin_sdk: bool,
     pub(crate) detached_callback_owner: Option<ClientId>,
-    pub(crate) current_registry: crate::runner_registry::CurrentRegistry,
     pub(crate) fixed_grants: bool,
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:

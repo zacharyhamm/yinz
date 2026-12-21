@@ -95,11 +95,7 @@ fn route(command: Option<&Command>) -> Route {
             | Plugins::Status { .. }
             | Plugins::Docs { .. }
             | Plugins::List { running: false, .. }
-            | Plugins::Edit { .. }
-            | Plugins::Test { .. }
-            | Plugins::Write { .. }
             | Plugins::Check { .. }
-            | Plugins::Format { .. }
             | Plugins::Dir => Route::Local,
         },
         #[cfg(unix)]

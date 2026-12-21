@@ -86,14 +86,14 @@ fn worker_that_exits_without_reading_reports_its_status_and_stderr() {
                     "echo \"unexpected argument $1\" >&2; exit 3",
                     "worker",
                 ])
-                .arg(ARG),
+                .arg("--unknown"),
             &vec![b' '; size],
             DEADLINE,
         )
         .unwrap_err();
         let message = format!("{error:#}");
         assert!(
-            message.contains(&format!("unexpected argument {ARG}")),
+            message.contains("unexpected argument --unknown"),
             "{message}"
         );
         assert!(message.contains("exit status: 3"), "{message}");
@@ -172,7 +172,7 @@ fn worker_timeout_kills_descendants_that_hold_its_pipes_open() {
 #[test]
 fn worker_drains_both_pipes_before_accepting_a_response() {
     let output = exchange(Command::new("/bin/sh").args(["-c", "head -c 1000000 /dev/zero >&2; cat >/dev/null; printf '{\"Ok\":{\"Analysis\":{\"diagnostics\":[],\"outline\":[],\"permissions\":[],\"warnings\":[]}}}'"]), &vec![b' '; 1024 * 1024], DEADLINE).unwrap();
-    assert!(matches!(output, Output::Analysis(report) if report == PluginCheckReport::default()));
+    assert_eq!(output["Analysis"]["diagnostics"], serde_json::json!([]));
 }
 
 #[test]

@@ -1,49 +1,19 @@
 use super::*;
 
 #[test]
-fn scheme_repository_source_is_confined_after_symlink_resolution() {
-    let root = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("main.scm"), "(define (load config) #f)").unwrap();
-    fs::write(outside.path().join("escape.scm"), "(define escaped #t)").unwrap();
-    let mut plugin = GitPlugin {
-        repo: root.path().to_str().unwrap().into(),
+fn legacy_scheme_rejected_before_git_installation() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = GitPlugin {
+        repo: "git://127.0.0.1:1/tools".into(),
         entrypoint: "main.scm".into(),
         revision: None,
     };
-    let installed = entrypoint(root.path(), &plugin, None).unwrap();
-    assert_eq!(
-        installed.entrypoint,
-        root.path().join("main.scm").canonicalize().unwrap()
-    );
-    std::os::unix::fs::symlink(
-        outside.path().join("escape.scm"),
-        root.path().join("escape.scm"),
-    )
-    .unwrap();
-    plugin.entrypoint = "escape.scm".into();
-    assert!(entrypoint(root.path(), &plugin, None).is_err());
+    let error = resolve(data.path(), &plugin, &[], &AtomicBool::new(false)).unwrap_err();
+    assert!(error.to_string().contains("plugin.kdl"));
+    assert!(!data.path().join("plugin-repositories").exists());
 }
 
-#[test]
-fn scheme_entrypoint_cannot_hide_an_unsupported_source_extension() {
-    let root = tempfile::tempdir().unwrap();
-    for extension in ["ts", "mts", "js", "mjs", "wasm"] {
-        let target = root.path().join(format!("source.{extension}"));
-        fs::write(&target, "(void)").unwrap();
-        let link = root.path().join(format!("{extension}.scm"));
-        std::os::unix::fs::symlink(target, &link).unwrap();
-        let plugin = GitPlugin {
-            repo: root.path().to_str().unwrap().into(),
-            entrypoint: link.file_name().unwrap().into(),
-            revision: None,
-        };
-        assert!(entrypoint(root.path(), &plugin, None)
-            .unwrap_err()
-            .to_string()
-            .contains("must resolve to a Scheme file"));
-    }
-}
+const V1: &str = "runner \"exec\"\ncommand \"demo\" \"v1\"\n";
 
 #[test]
 fn cancelled_git_transfer_does_not_publish_a_selection() {
@@ -60,7 +30,7 @@ fn cancelled_git_transfer_does_not_publish_a_selection() {
     let data = tempfile::tempdir().unwrap();
     let plugin = GitPlugin {
         repo: format!("git://127.0.0.1:{port}/"),
-        entrypoint: "main.scm".into(),
+        entrypoint: "plugin.kdl".into(),
         revision: None,
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -99,13 +69,8 @@ impl Remote {
         let directory = tempfile::tempdir().unwrap();
         fixture_git(directory.path(), &["init", "-b", "main"]);
         fs::create_dir(directory.path().join("src")).unwrap();
-        fs::write(directory.path().join("main.scm"), "(define value 1)\n").unwrap();
-        fs::write(directory.path().join("src/main.scm"), "(define value 1)\n").unwrap();
-        fs::write(
-            directory.path().join("shared.scm"),
-            "(provide value) (define value 1)\n",
-        )
-        .unwrap();
+        fs::write(directory.path().join("plugin.kdl"), V1).unwrap();
+        fs::write(directory.path().join("src/plugin.kdl"), V1).unwrap();
         fixture_git(directory.path(), &["add", "."]);
         fixture_git(directory.path(), &["commit", "-m", "first"]);
         fixture_git(directory.path(), &["tag", "v1"]);
@@ -153,13 +118,17 @@ impl Remote {
     fn plugin(&self, revision: Option<GitRevision>) -> GitPlugin {
         GitPlugin {
             repo: self.url.clone(),
-            entrypoint: "main.scm".into(),
+            entrypoint: "plugin.kdl".into(),
             revision,
         }
     }
 
     fn commit(&self, source: &str) {
-        fs::write(self.directory.path().join("main.scm"), source).unwrap();
+        fs::write(
+            self.directory.path().join("plugin.kdl"),
+            format!("runner \"exec\"\ncommand \"demo\" {source:?}\n"),
+        )
+        .unwrap();
         fixture_git(self.directory.path(), &["add", "."]);
         fixture_git(self.directory.path(), &["commit", "-m", "change"]);
     }
@@ -261,16 +230,7 @@ fn git_install_update_pinning_offline_and_failed_update() {
     assert!(status(data.path(), &default).unwrap().is_none());
     assert!(!data.path().join("plugin-repositories").exists());
     let first = resolve(data.path(), &default, &[], &cancel).unwrap();
-    assert!(crate::write(
-        &first.root,
-        "main.scm",
-        "(define value 1)",
-        true,
-        false,
-        &std::env::temp_dir()
-    )
-    .is_err());
-    assert!(!first.root.join("main.bak.scm").exists());
+    assert_eq!(fs::read_to_string(&first.entrypoint).unwrap(), V1);
     let branch = remote.plugin(Some(GitRevision::Branch("main".into())));
     let tag = remote.plugin(Some(GitRevision::Tag("v1".into())));
     let commit = remote.plugin(Some(GitRevision::Commit(first.commit.clone().unwrap())));
@@ -291,10 +251,7 @@ fn git_install_update_pinning_offline_and_failed_update() {
     )
     .unwrap();
     assert_ne!(next.commit, first.commit);
-    assert_eq!(
-        fs::read_to_string(&first.entrypoint).unwrap(),
-        "(define value 1)\n"
-    );
+    assert_eq!(fs::read_to_string(&first.entrypoint).unwrap(), V1);
     assert_eq!(
         install(data.path(), &branch, &[], true, &cancel)
             .unwrap()
@@ -311,8 +268,8 @@ fn git_install_update_pinning_offline_and_failed_update() {
     }
     // A sibling alias's entrypoint must exist before a shared selection advances.
     let mut nested = default.clone();
-    nested.entrypoint = "src/main.scm".into();
-    fs::remove_file(remote.directory.path().join("src/main.scm")).unwrap();
+    nested.entrypoint = "src/plugin.kdl".into();
+    fs::remove_file(remote.directory.path().join("src/plugin.kdl")).unwrap();
     remote.commit("(define broken #t)\n");
     assert!(install(
         data.path(),
@@ -323,7 +280,7 @@ fn git_install_update_pinning_offline_and_failed_update() {
     )
     .is_err());
     assert_eq!(status(data.path(), &default).unwrap().unwrap(), next);
-    fs::remove_file(remote.directory.path().join("main.scm")).unwrap();
+    fs::remove_file(remote.directory.path().join("plugin.kdl")).unwrap();
     fixture_git(remote.directory.path(), &["add", "."]);
     fixture_git(
         remote.directory.path(),
@@ -379,14 +336,11 @@ fn failed_default_branch_install_refreshes_the_remote_head() {
     let data = tempfile::tempdir().unwrap();
     let cancel = AtomicBool::new(false);
     let mut plugin = remote.plugin(None);
-    plugin.entrypoint = "late.scm".into();
+    plugin.entrypoint = "late/plugin.kdl".into();
     assert!(resolve(data.path(), &plugin, &[], &cancel).is_err());
     fixture_git(remote.directory.path(), &["checkout", "-b", "new-default"]);
-    fs::write(
-        remote.directory.path().join("late.scm"),
-        "(define value 1)\n",
-    )
-    .unwrap();
+    fs::create_dir(remote.directory.path().join("late")).unwrap();
+    fs::write(remote.directory.path().join("late/plugin.kdl"), V1).unwrap();
     remote.commit("(define changed #t)\n");
     let installed = resolve(data.path(), &plugin, &[], &cancel).unwrap();
     assert_eq!(
@@ -452,11 +406,11 @@ fn concurrent_git_installs_and_cancelled_lock_wait_leave_selection_intact() {
 fn local_git_plugins_are_read_only_and_reject_symlink_escapes() {
     let repository = tempfile::tempdir().unwrap();
     fixture_git(repository.path(), &["init", "-b", "main"]);
-    fs::write(repository.path().join("main.scm"), "dirty plugin").unwrap();
+    fs::write(repository.path().join("plugin.kdl"), V1).unwrap();
     let before = fixture_git(repository.path(), &["status", "--porcelain"]);
     let plugin = GitPlugin {
         repo: repository.path().to_string_lossy().into_owned(),
-        entrypoint: "main.scm".into(),
+        entrypoint: "plugin.kdl".into(),
         revision: None,
     };
     let data = tempfile::tempdir().unwrap();
@@ -469,8 +423,8 @@ fn local_git_plugins_are_read_only_and_reject_symlink_escapes() {
     assert!(!data.path().join("plugin-repositories").exists());
     fs::remove_file(&installed.entrypoint).unwrap();
     let outside = tempfile::tempdir().unwrap();
-    fs::write(outside.path().join("main.scm"), "outside").unwrap();
-    std::os::unix::fs::symlink(outside.path().join("main.scm"), &installed.entrypoint).unwrap();
+    fs::write(outside.path().join("plugin.kdl"), "outside").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("plugin.kdl"), &installed.entrypoint).unwrap();
     assert!(resolve(data.path(), &plugin, &[], &AtomicBool::new(false)).is_err());
 }
 
@@ -481,7 +435,7 @@ fn manifest_location_local_selectors_and_siblings() {
     let data = tempfile::tempdir().unwrap();
     let cancel = AtomicBool::new(false);
     let main = yinz_runtime::plugin_location::git_plugin_from_descriptor(&format!(
-        "git://plugin?repo={}",
+        "git://plugin?repo={}&entrypoint=main/plugin.kdl",
         root.display()
     ))
     .unwrap();
@@ -496,10 +450,11 @@ fn manifest_location_local_selectors_and_siblings() {
     let install_local = |plugin: &GitPlugin, siblings: &[GitPlugin]| {
         install(data.path(), plugin, siblings, false, &cancel)
     };
-    fs::write(root.join("main.scm"), "(void)").unwrap();
+    fs::create_dir(root.join("main")).unwrap();
+    fs::write(root.join("main/plugin.kdl"), V1).unwrap();
     assert_eq!(
         install_local(&main, &[]).unwrap().entrypoint,
-        root.join("main.scm")
+        root.join("main/plugin.kdl")
     );
     assert!(install_local(&main, std::slice::from_ref(&manifest)).is_err());
     fs::write(
@@ -510,7 +465,7 @@ fn manifest_location_local_selectors_and_siblings() {
     fs::create_dir(root.join("tools")).unwrap();
     fs::write(
         root.join(&nested.entrypoint),
-        "runner \"demo\"\nentrypoint \"../main.scm\"\n",
+        "runner \"demo\"\nentrypoint \"../main/plugin.kdl\"\n",
     )
     .unwrap();
     for plugin in [&main, &manifest, &nested] {
@@ -525,12 +480,6 @@ fn manifest_location_local_selectors_and_siblings() {
             resolve(data.path(), plugin, &[], &cancel).unwrap(),
             installed
         );
-        if plugin != &main {
-            assert!(crate::check_repository(&installed)
-                .unwrap_err()
-                .to_string()
-                .contains("Scheme"));
-        }
     }
     fs::write(
         root.join(&nested.entrypoint),
@@ -556,12 +505,12 @@ build "./missing"
     }
     fs::write(
         root.join(&nested.entrypoint),
-        "runner \"demo\"\nentrypoint \"../main.scm\"\n",
+        "runner \"demo\"\nentrypoint \"../main/plugin.kdl\"\n",
     )
     .unwrap();
-    fs::remove_file(root.join("main.scm")).unwrap();
+    fs::remove_file(root.join("main/plugin.kdl")).unwrap();
     let error = format!("{:#}", install_local(&main, &[]).unwrap_err());
-    assert!(error.contains("resolve repository entrypoint") && error.contains("main.scm"));
+    assert!(error.contains("main/plugin.kdl"));
     assert!(resolve(data.path(), &manifest, std::slice::from_ref(&main), &cancel).is_err());
     assert!(install_local(&manifest, &[]).is_ok());
     fs::remove_file(root.join("plugin.kdl")).unwrap();

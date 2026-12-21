@@ -21,17 +21,22 @@ use unix as transport;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use yinz_plugin_protocol::frame::{FrameError, HEADER_LEN};
+#[cfg(any(test, feature = "test-support"))]
 use yinz_types::data::PermissionStatus;
 
 use super::{
     diagnostics::{queued, Diagnostics, Drain, Reporter},
     protocol::{
-        self, frame_error, Arm, Encoding, Finished, FinishedError, Load, Logs, Operation, Output,
-        Phase, Request, Response, ResultKind, SourceParams, Suffix, STEEL_CODEC,
+        self, frame_error, Arm, Encoding, Finished, FinishedError, Logs, Operation, Output, Phase,
+        Request, Response, ResultKind, Suffix, STEEL_CODEC,
     },
-    Actor, Entry, LifecycleResult, ARG, DEADLINE,
+    Actor, Entry, LifecycleResult, DEADLINE,
 };
-use crate::{InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
+#[cfg(any(test, feature = "test-support"))]
+use super::{protocol::Load, ARG};
+#[cfg(any(test, feature = "test-support"))]
+use crate::{worker::SourceParams, MAX_SOURCE_BYTES};
+use crate::{InterruptHandle, InterruptTarget};
 
 #[derive(Debug)]
 enum RunnerExit {
@@ -51,7 +56,9 @@ pub mod runner;
 mod wire;
 pub use wire::Initialization;
 use yinz_plugin_protocol::v1;
+#[cfg(any(test, feature = "test-support"))]
 use yinz_runtime::own_binary::VerifiedImage;
+#[cfg(any(test, feature = "test-support"))]
 pub enum Launch<'a> {
     Strict(&'a Path),
     VerifiedImage(Arc<VerifiedImage>),
@@ -117,6 +124,7 @@ type Observer = Arc<dyn Fn(Observation) -> Instant + Send + Sync>;
 
 pub struct WorkerRuntime {
     ordinary: bool,
+    #[cfg(any(test, feature = "test-support"))]
     image: Option<Arc<VerifiedImage>>,
     #[cfg(any(test, feature = "test-support"))]
     owner: Option<(std::fs::File, std::fs::File)>,
@@ -387,6 +395,7 @@ impl Outcome<Output, EvalError> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn value(output: Output) -> Value {
     let Output::Value(value) = output else {
         unreachable!("validated Steel value")
@@ -396,11 +405,13 @@ fn value(output: Output) -> Value {
 
 /// Select an attachment for exactly one outer operation. Consuming the
 /// selection keeps it out of subsequent pure requests and nested replies.
+#[cfg(any(test, feature = "test-support"))]
 pub struct Acting<'a> {
     worker: &'a mut WorkerRuntime,
     entry: Entry,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Acting<'_> {
     fn lifecycle(self, op: Operation) -> Result<Outcome<LifecycleResult>> {
         Ok(self
@@ -470,6 +481,7 @@ impl WorkerRuntime {
     pub fn trace_wire(&mut self, trace: impl Fn(bool, &[u8]) + Send + Sync + 'static) {
         self.trace = Some(Arc::new(trace))
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn acting(&mut self, entry: Entry) -> Acting<'_> {
         Acting {
             worker: self,
@@ -477,6 +489,7 @@ impl WorkerRuntime {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(
         binary: &Path,
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
@@ -485,6 +498,7 @@ impl WorkerRuntime {
     }
 
     /// Report newly retained ordinary stderr on failure and retirement.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new_with_stderr(
         binary: &Path,
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
@@ -514,6 +528,7 @@ impl WorkerRuntime {
     ) -> Result<Self> {
         Self::start(binary, Box::new(host), Reporter::new(Box::new(sink)), false)
     }
+    #[cfg(any(test, feature = "test-support"))]
     fn start(binary: &Path, host: Host, reporter: Reporter, public: bool) -> Result<Self> {
         let mut command = Command::new(binary);
         command.arg(ARG);
@@ -532,6 +547,7 @@ impl WorkerRuntime {
             None,
         )
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn launch(
         launch: Launch<'_>,
         cancel: Cancellation,
@@ -662,6 +678,7 @@ impl WorkerRuntime {
             #[cfg(any(test, feature = "test-support"))]
             owner: None,
             ordinary: ordinary.is_some(),
+            #[cfg(any(test, feature = "test-support"))]
             image: None,
             #[cfg(test)]
             trace: tests::START_TRACE.take(),
@@ -835,7 +852,9 @@ impl WorkerRuntime {
             .call(Operation::Invoke(name.to_owned(), arguments))?
             .map(value))
     }
-
+}
+#[cfg(any(test, feature = "test-support"))]
+impl WorkerRuntime {
     /// Seal the evaluated declaration. The host checks the report before discovery.
     pub fn describe(&mut self, configuration: Value) -> Result<Outcome<bool>> {
         self.description(
@@ -860,7 +879,8 @@ impl WorkerRuntime {
             .call(operation)?
             .map_result(|result| serde_json::from_value(value(result?)).context(context)))
     }
-
+}
+impl WorkerRuntime {
     pub fn bind_worker(&mut self, name: String) -> Result<Outcome<LifecycleResult>> {
         if std::mem::take(&mut self.checkpoint) {
             return self.continue_binding();
@@ -870,7 +890,9 @@ impl WorkerRuntime {
         }
         self.lifecycle(Operation::BindWorker(name))
     }
-
+}
+#[cfg(any(test, feature = "test-support"))]
+impl WorkerRuntime {
     pub fn worker_message(
         &mut self,
         name: String,
@@ -940,11 +962,14 @@ impl WorkerRuntime {
     fn unit(&mut self, operation: Operation) -> Result<Outcome<()>> {
         Ok(self.call(operation)?.map(|_| ()))
     }
+}
+impl WorkerRuntime {
     fn lifecycle(&mut self, operation: Operation) -> Result<Outcome<LifecycleResult>> {
         let status = matches!(operation, Operation::UnloadStatus);
         Ok(self.request(operation)?.lifecycle(status))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn call(&mut self, operation: Operation) -> Result<Outcome<Output>> {
         Ok(self.request(operation)?.ordinary())
     }

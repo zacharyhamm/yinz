@@ -5,8 +5,7 @@
 //! commands with an error naming the missing declaration, rather than letting them disappear into
 //! a screen that finds no such pane.
 //!
-//! Shared, so that the plugin host's gate, its mock `.test.scm` harness and the builtin plugins'
-//! unit-test host all refuse exactly the same commands.
+//! The plugin host and the builtin unit-test host refuse the same commands.
 
 use crate::data::PluginCommand;
 use crate::geometry::FloatingPaneCoordinates;

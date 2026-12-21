@@ -134,8 +134,7 @@ pub struct PluginLoader {
     reload_owner_preference: Option<ClientId>,
     reload_actor: Option<(ClientId, bool)>,
     initial_client: ClientId,
-    runner: Arc<dyn Runner>,
-    pub(crate) current_registry: crate::runner_registry::CurrentRegistry,
+    runner: Option<Arc<dyn Runner>>,
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
@@ -225,7 +224,6 @@ impl PluginLoader {
             web: loading_context.web.clone(),
             yinz_data_dir: loading_context.yinz_data_dir.clone(),
             runner: loading_context.runner,
-            current_registry: loading_context.current_registry,
             registry: loading_context.registry,
             panes: loading_context.panes,
             prefetched_source: loading_context.prefetched_source,
@@ -327,16 +325,20 @@ impl PluginLoader {
         }
     }
 
+    fn runner(&self) -> Result<&dyn Runner> {
+        self.runner
+            .as_deref()
+            .context("missing selected plugin runner")
+    }
+
     fn start_plugin_once(&mut self) -> Result<()> {
-        if self.prefetched_source.is_none()
-            && self.runner.grants().is_none()
-            && let Some(runner) = self.registry.select(&mut self.plugin_config, None)?
-        {
+        if self.runner.is_none() {
+            let runner = self.registry.select(&mut self.plugin_config, None)?;
             anyhow::ensure!(
                 runner.build().is_none(),
                 "manifest requires build preparation"
             );
-            self.runner = runner;
+            self.runner = Some(runner);
         }
         {
             let mut plugin_map = self.plugin_map.lock().unwrap();
@@ -377,7 +379,7 @@ impl PluginLoader {
             .and_then(|ext| ext.to_str())
             == Some("lua")
         {
-            anyhow::bail!("Lua plugins are no longer supported; migrate to Steel Scheme");
+            anyhow::bail!("Lua plugins are no longer supported; migrate to plugin.kdl");
         }
         self.start_script_plugin()
     }
@@ -413,7 +415,7 @@ impl PluginLoader {
         let prepared = match &self.prefetched_source {
             Some(selected) => selected,
             None => {
-                let entry = self.runner.read_entry(
+                let entry = self.runner()?.read_entry(
                     &self.plugin_config,
                     [
                         self.user_plugin_dir.as_deref(),
@@ -429,7 +431,7 @@ impl PluginLoader {
         };
 
         let mut plugin_env = self.create_plugin_env();
-        plugin_env.resolved_source_path = self.runner.resolved_source_path(&prepared.path);
+        plugin_env.resolved_source_path = self.runner()?.resolved_source_path(&prepared.path);
         {
             let mut plugin_map = self.plugin_map.lock().unwrap();
             anyhow::ensure!(
@@ -451,7 +453,7 @@ impl PluginLoader {
                 self.client_cancel.clone()
             };
             let mut process = match super::plugin_process::PluginProcess::start(
-                self.runner
+                self.runner()?
                     .spec(prepared, &self.registry)
                     .with_context(err_context)?,
                 plugin_env,
@@ -489,7 +491,7 @@ impl PluginLoader {
                     #[cfg(test)]
                     crate::plugin_process::preparation_observation::capability(&process, "render");
                 }
-                let names = self.runner.worker_names(prepared, &mut process)?;
+                let names = self.runner()?.worker_names(prepared, &mut process)?;
                 if !names.is_empty() {
                     process.env().require_startup_capability("workers")?;
                     #[cfg(test)]
@@ -644,7 +646,7 @@ impl PluginLoader {
     /// source declares is only a guess, and a mismatch of the guess would hide that error.
     fn check_declaration_unchanged(&self, entry: Entry) -> Result<PreparedEntry> {
         let loaded = self.panes.lock().unwrap().scanned(self.plugin_id);
-        let prepared = self.runner.prepare(entry, loaded.is_some())?;
+        let prepared = self.runner()?.prepare(entry, loaded.is_some())?;
         if let (Some(loaded), Some(declaration)) = (loaded, &prepared.declaration) {
             let declared =
                 declaration.applies(self.plugin_config.initial_userspace_configuration.inner());
@@ -676,7 +678,7 @@ impl PluginLoader {
         let Some(scanned) = scanned else {
             return Ok(());
         };
-        let evaluated = self.runner.pane_declared(
+        let evaluated = self.runner()?.pane_declared(
             process,
             self.plugin_config.initial_userspace_configuration.inner(),
         )?;
@@ -685,7 +687,7 @@ impl PluginLoader {
             crate::plugin_process::describe_observation::Event::Comparing(scanned, evaluated),
         );
         if evaluated != scanned {
-            bail!("{}", self.runner.mismatch(scanned, evaluated));
+            bail!("{}", self.runner()?.mismatch(scanned, evaluated));
         }
         #[cfg(test)]
         process
@@ -743,7 +745,7 @@ impl PluginLoader {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            let spec = self.runner.spec(prepared, &self.registry)?;
+            let spec = self.runner()?.spec(prepared, &self.registry)?;
             let env = self.worker_env(parent);
             if let Some((sender, _, _)) = &admission {
                 workers.spawn_with_startup(
@@ -813,7 +815,8 @@ impl PluginLoader {
         let surface = self.surface();
         let grants = self
             .runner
-            .grants()
+            .as_deref()
+            .and_then(Runner::grants)
             .map(|permissions| permissions.iter().copied().collect());
         PluginEnv {
             client_configurations: self
@@ -824,7 +827,6 @@ impl PluginLoader {
                 .clone(),
             builtin_sdk: false,
             detached_callback_owner: None,
-            current_registry: self.current_registry.clone(),
             fixed_grants: grants.is_some(),
             registry: self.registry.clone(),
             worker_image: self.worker_image.clone(),

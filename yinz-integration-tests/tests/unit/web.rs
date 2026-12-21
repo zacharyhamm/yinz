@@ -144,7 +144,10 @@ fn enabled_health_starting_rename_clear_and_terminal_usable() {
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
-        .with_config("web { enabled true; port 0; plugin \"file:/missing-web-app.scm\"; }")
+        .with_config(&format!(
+            "web {{ enabled true; port 0; plugin \"file:{}/missing-web-app/plugin.kdl\"; }}",
+            dir.path().display()
+        ))
         .start();
     let terminal = claim_first_terminal_and_wait_for_prompt(&session);
     let addr = records.serving(session.session_name());
@@ -2954,7 +2957,10 @@ fn assert_builtin_app_without(scheme: Option<&str>) {
     set(dir.path());
     let entry = dir.path().join("plugins/builtins/web.scm");
     assert!(!entry.exists(), "the installation ships no web entrypoint");
+    let large = entry.with_file_name("too-large.scm");
+    let bytes = vec![b'x'; 9 * 1024 * 1024];
     if let Some(scheme) = scheme {
+        std::fs::write(&large, &bytes).unwrap();
         std::fs::write(&entry, scheme).unwrap();
     }
     let records = Records::new(dir.path().to_owned());
@@ -2976,6 +2982,10 @@ fn assert_builtin_app_without(scheme: Option<&str>) {
     assert_eq!(agents["session"], session.session_name());
     session.quit();
     records.empty();
+    if let Some(scheme) = scheme {
+        assert_eq!(std::fs::read_to_string(entry).unwrap(), scheme);
+        assert!(std::fs::read(large).unwrap() == bytes);
+    }
 }
 
 #[test]
@@ -3258,62 +3268,23 @@ fn web_startup_stopped_app_requires_explicit_start_and_preserves_bearer() {
 /// avoiding assumptions about numeric client IDs allocated to native CLI connections.
 fn permission_app(dir: &Path, selected_denial: bool) -> String {
     yinz_integration_tests::test_env::init();
-    let root = dir.join("permission-app");
-    std::fs::create_dir(&root).unwrap();
+    let mode = if selected_denial {
+        "permission-selected"
+    } else {
+        "permission-peer"
+    };
+    let root = yinz_test_support::stage_sdk_peer(
+        dir,
+        mode,
+        r#"permissions "RunCommands" "ReadApplicationState" "ChangeApplicationState""#,
+    );
     std::fs::create_dir(root.join("static")).unwrap();
     std::fs::write(
         root.join("static/app.js"),
         "export const selected = 'permission-app';",
     )
     .unwrap();
-    let source = root.join("app.scm");
-    let body = r#"
-(define (publish)
-  (yinz-command (hash "HttpAssets" (hash "prefix" "/static/" "directory" "static")))
-  (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/html; charset=utf-8" "body" "<main>selected permission app</main><script type=\"module\" src=\"/static/app.js\"></script>")))
-  (yinz-command (hash "HttpPublish" (hash "path" "/login" "content_type" "text/html; charset=utf-8" "body" "<main>selected permission login</main>"))))
-(define (load config)
-  (yinz-then (yinz-wait-for-permissions '("RunCommands" "ChangeApplicationState")) (lambda (_)
-    (if PEER
-      (yinz-catch (yinz-then (yinz-wait-for-permissions '("ReadFiles"))
-        (lambda (_) (yinz-command (hash "RenameTab" '(0 "permission-granted")))))
-        (lambda (_) (yinz-command (hash "RenameTab" '(0 "permission-denied")))))
-      (publish)))))
-(define (yinz-web-dispatch request)
-  (yinz-command (hash "HttpRespond" (hash "request_id" (hash-ref request "id")
-    "response" (yinz-json-string (hash "status" 200 "headers" (hash "content-type" "text/plain") "body" "selected authenticated app"))))))
-"#;
-    std::fs::write(
-        &source,
-        body.replace(
-            "PEER",
-            if selected_denial {
-                "#t"
-            } else {
-                "(equal? (yinz-client-timezone) \"Asia/Kolkata\")"
-            },
-        ),
-    )
-    .unwrap();
-    let url = format!("file:{}", source.display());
-    // This process's xtask test environment owns its cache. Only prerequisites are granted;
-    // ReadFiles is deliberately absent for this unique source identity.
-    let cache_path = yinz_integration_tests::test_env::paths()
-        .permissions_cache()
-        .to_path_buf();
-    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
-    cache.cache(
-        yinz_runtime::plugin_location::parse_plugin_location(&url, None)
-            .unwrap()
-            .to_string(),
-        vec![
-            yinz_types::data::PermissionType::RunCommands,
-            yinz_types::data::PermissionType::ChangeApplicationState,
-        ],
-    );
-    cache.write_to_file().unwrap();
-    url
+    format!("file:{}", root.join("plugin.kdl").display())
 }
 
 fn assert_permission_site(addr: SocketAddr) {
@@ -3335,7 +3306,7 @@ fn assert_permission_site(addr: SocketAddr) {
 }
 
 #[test]
-fn web_startup_permission_peer_modal_denial_keeps_public_site_bearer_and_push() {
+fn web_startup_permission_peer_denial_keeps_public_site_bearer_and_push() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let dir = private_data();
     set(dir.path());
@@ -3367,12 +3338,6 @@ fn web_startup_permission_peer_modal_denial_keeps_public_site_bearer_and_push() 
     );
     let subscription = std::fs::read(dir.path().join("web/push.json")).unwrap();
     let peer = session.attach_client_with_timezone(TERMINAL_SIZE, Some("Asia/Kolkata"));
-    peer.wait_until("peer-only extra permission modal", |g| {
-        g.contains("Plugin permissions") && g.contains("ReadFiles")
-    });
-    // Public-only observations while the genuine peer prompt remains unanswered.
-    assert_permission_site(addr);
-    peer.send_stdin(b"\x1b");
     peer.wait_until("peer deferred handled denial", |g| {
         g.contains("permission-denied") && !g.contains("Plugin permissions")
     });
@@ -3410,8 +3375,7 @@ fn web_startup_permission_peer_modal_denial_keeps_public_site_bearer_and_push() 
 }
 
 #[test]
-fn web_startup_permission_selected_modal_denial_remains_terminal_and_private() {
-    use yinz_types::web::{ApplicationFailure, ApplicationPhase};
+fn web_startup_permission_selected_denial_is_private_and_recovers() {
     let dir = private_data();
     set(dir.path());
     let url = permission_app(dir.path(), true);
@@ -3421,32 +3385,15 @@ fn web_startup_permission_selected_modal_denial_remains_terminal_and_private() {
         .with_config(&format!("web {{ enabled true; port 0; plugin {url:?}; }}"))
         .start();
     let addr = records.serving(session.session_name());
-    session.wait_until("selected owner permission modal", |g| {
-        g.contains("Plugin permissions") && g.contains("ReadFiles")
+    let root = dir.path().join("permission-selected");
+    wait_http("selected app observed a fixed denial", || {
+        root.join("denied").exists()
     });
-    session.send_stdin(b"\x1b");
-    session.wait_until("selected initializer caught denial", |g| {
-        g.contains("permission-denied")
-    });
-    let failed =
-        records
-            .values
-            .wait_until("selected permission failure", default_timeout(), |rows| {
-                rows.iter().find_map(|r| {
-                    r.application
-                        .as_ref()
-                        .filter(|s| s.phase == ApplicationPhase::Failed)
-                        .cloned()
-                })
-            });
-    assert_eq!(failed.failure, Some(ApplicationFailure::PermissionDenied));
-    assert_eq!(failed.retry_after_s, None);
-    assert_eq!(failed.attempts, 1);
+    assert!(!session.snapshot().contains("Plugin permissions"));
     for method in ["GET", "HEAD"] {
         for path in ["/", "/login"] {
             let reply = fetch(addr, method, path, "");
             assert_eq!(reply.status, 503);
-            assert!(!reply.text().contains("http-equiv=\"refresh\""));
             assert!(!reply.text().contains("ReadFiles"));
             assert!(!reply.text().contains(&dir.path().display().to_string()));
             if method == "HEAD" {
@@ -3454,6 +3401,16 @@ fn web_startup_permission_selected_modal_denial_remains_terminal_and_private() {
             }
         }
     }
+    let path = root.join("plugin.kdl");
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        path,
+        manifest.replace("permissions ", "permissions \"ReadFiles\" "),
+    )
+    .unwrap();
+    configured_operation(&session, yinz_types::cli::PluginOperation::Reload, &url);
+    wait_public(addr, "/", "selected permission app");
+    assert_permission_site(addr);
     session.quit();
     records.empty();
 }

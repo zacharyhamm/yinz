@@ -7,20 +7,22 @@ fn file_plugin_paths_survive_config_serialization() {
 
     let directory = tempfile::tempdir().unwrap();
     let name = format!(
-        "{} # %20?.scm",
+        "{} # %20?/plugin.kdl",
         directory.path().file_name().unwrap().to_str().unwrap()
     );
     assert!(!std::env::current_dir().unwrap().join(&name).exists());
-    let source = "(void)";
+    let source = "runner \"exec\"\ncommand \"demo\"\n";
+    std::fs::create_dir_all(directory.path().join(&name).parent().unwrap()).unwrap();
     std::fs::write(directory.path().join(&name), source).unwrap();
     let mut urls = vec![(format!("file:{name}"), directory.path().join(&name), true)];
     for name in [
-        "hash#.scm",
-        "percent%20.scm",
-        "query?.scm",
-        "space name.scm",
+        "hash#/plugin.kdl",
+        "percent%20/plugin.kdl",
+        "query?/plugin.kdl",
+        "space name/plugin.kdl",
     ] {
         let path = directory.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, source).unwrap();
         urls.push((
             url::Url::from_file_path(&path).unwrap().to_string(),
@@ -30,8 +32,12 @@ fn file_plugin_paths_survive_config_serialization() {
     }
     #[cfg(unix)]
     {
-        let path = directory.path().join("current # %20?.scm");
-        std::os::unix::fs::symlink(directory.path().join(&name), &path).unwrap();
+        let path = directory.path().join("current # %20?/plugin.kdl");
+        std::os::unix::fs::symlink(
+            directory.path().join(&name).parent().unwrap(),
+            path.parent().unwrap(),
+        )
+        .unwrap();
         urls.push((
             url::Url::from_file_path(&path).unwrap().to_string(),
             path,
@@ -91,11 +97,12 @@ fn file_plugin_paths_survive_config_serialization() {
                     assert_eq!(plugin.declared_path.as_ref(), Some(&expected_path));
                 }
                 assert_eq!(
-                    PluginConfig::from_run_plugin(&plugin)
+                    PluginConfig::resolve_in(&plugin, [directory.path()])
                         .unwrap()
-                        .resolve_source(Some(directory.path()))
-                        .unwrap(),
-                    (expected_path.clone(), source.to_owned())
+                        .manifest
+                        .unwrap()
+                        .identity(),
+                    expected_path.canonicalize().unwrap()
                 );
             }
         }
@@ -143,7 +150,7 @@ fn plugins_to_string_with_file() {
     let fake_config = r##"
         plugins {
             tab-bar location="yinz:tab-bar"
-            filepicker location="file:/path/to/my/plugin.scm" {
+            filepicker location="file:/path/to/my/plugin.kdl" {
                 cwd "/"
             }
         }"##;

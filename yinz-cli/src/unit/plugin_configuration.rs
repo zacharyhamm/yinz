@@ -7,10 +7,23 @@ use yinz_types::input::{actions::Action, layout::RunPluginOrAlias};
 
 const COMMANDS: &[&[&str]] = &[
     &["plugin"],
-    &["action", "new-pane", "--plugin", "file:/tmp/reader.scm"],
-    &["action", "start-or-reload-plugin", "file:/tmp/reader.scm"],
-    &["action", "launch-or-focus-plugin", "file:/tmp/reader.scm"],
-    &["action", "launch-plugin", "file:/tmp/reader.scm"],
+    &[
+        "action",
+        "new-pane",
+        "--plugin",
+        "file:/tmp/reader/plugin.kdl",
+    ],
+    &[
+        "action",
+        "start-or-reload-plugin",
+        "file:/tmp/reader/plugin.kdl",
+    ],
+    &[
+        "action",
+        "launch-or-focus-plugin",
+        "file:/tmp/reader/plugin.kdl",
+    ],
+    &["action", "launch-plugin", "file:/tmp/reader/plugin.kdl"],
     &["pipe"],
     &["action", "pipe"],
 ];
@@ -19,7 +32,7 @@ fn parse(command: &[&str], flags: &[&str]) -> Result<CliArgs, clap::Error> {
     let mut args = vec!["yinz".to_owned()];
     args.extend(command.iter().chain(flags).map(|s| s.to_string()));
     if command == ["plugin"] || command == ["p"] {
-        args.extend(["--".into(), "file:/tmp/reader.scm".into()]);
+        args.extend(["--".into(), "file:/tmp/reader/plugin.kdl".into()]);
     }
     std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
@@ -342,7 +355,7 @@ fn session_plugin_lifecycle_commands_parse_without_an_agent() {
     ));
     assert!(matches!(
         parse(
-            &["plugins", "reload", "file:///tmp/palette.scm"],
+            &["plugins", "reload", "file:///tmp/palette/plugin.kdl"],
             &["--headless"]
         )
         .unwrap()

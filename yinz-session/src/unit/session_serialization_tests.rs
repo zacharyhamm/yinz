@@ -435,7 +435,7 @@ fn can_serialize_tab_with_tiled_panes() {
             PaneLayoutManifest {
                 run: Some(Run::Plugin(RunPluginOrAlias::RunPlugin(
                     yinz_runtime::plugin_location::run_plugin_from_url(
-                        "file:/tmp/\"my/cool cwd/plugin.scm",
+                        "file:/tmp/\"my/cool cwd/plugin.kdl",
                     )
                     .unwrap(),
                 ))),
@@ -453,7 +453,7 @@ fn can_serialize_tab_with_tiled_panes() {
             PaneLayoutManifest {
                 run: Some(Run::Plugin(RunPluginOrAlias::RunPlugin(
                     yinz_runtime::plugin_location::run_plugin_from_url(
-                        "file:/tmp/\"my/cool cwd/plugin.scm",
+                        "file:/tmp/\"my/cool cwd/plugin.kdl",
                     )
                     .unwrap()
                     .with_configuration(plugin_configuration),
@@ -598,7 +598,7 @@ fn can_serialize_tab_with_floating_panes() {
             PaneLayoutManifest {
                 run: Some(Run::Plugin(RunPluginOrAlias::RunPlugin(
                     yinz_runtime::plugin_location::run_plugin_from_url(
-                        "file:/tmp/\"my/cool cwd/plugin.scm",
+                        "file:/tmp/\"my/cool cwd/plugin.kdl",
                     )
                     .unwrap(),
                 ))),
@@ -616,7 +616,7 @@ fn can_serialize_tab_with_floating_panes() {
             PaneLayoutManifest {
                 run: Some(Run::Plugin(RunPluginOrAlias::RunPlugin(
                     yinz_runtime::plugin_location::run_plugin_from_url(
-                        "file:/tmp/\"my/cool cwd/plugin.scm",
+                        "file:/tmp/\"my/cool cwd/plugin.kdl",
                     )
                     .unwrap()
                     .with_configuration(plugin_configuration),

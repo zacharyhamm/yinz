@@ -7,7 +7,7 @@ fn defaults_replacement_empty_and_round_trip() {
     assert!(tabs.is_empty());
     let custom = Config::from_kdl(
         r#"
-        plugins { custom location="file:/custom.scm" { cwd "/work"; setting "value"; }; }
+        plugins { custom location="file:custom/plugin.kdl" { cwd "/work"; setting "value"; }; }
         overlay_tab_plugins { "yinz:strider"; custom label="Custom"; }
     "#,
         Some(default),
@@ -15,7 +15,7 @@ fn defaults_replacement_empty_and_round_trip() {
     .unwrap();
     let tabs = custom.resolved_overlay_tab_plugins().unwrap();
     assert_eq!(tabs[0].label, "yinz:strider");
-    assert_eq!(tabs[1].location, "file:///custom.scm");
+    assert_eq!(tabs[1].location, "file:custom/plugin.kdl");
     assert_eq!(
         tabs[1].initial_cwd.as_deref(),
         Some(std::path::Path::new("/work"))
@@ -48,7 +48,7 @@ fn invalid_entries_and_resolved_duplicates_have_diagnostics() {
         "overlay_tab_plugins { missing; }",
         "overlay_tab_plugins { \"yinz:does-not-exist\"; }",
         "overlay_tab_plugins { \"file:/plugin.wasm\"; }",
-        "overlay_tab_plugins { \"https://example.com/a.scm\"; }",
+        "overlay_tab_plugins { \"https://example.com/a/plugin.kdl\"; }",
         "overlay_tab_plugins { \"yinz:strider\" label=1; }",
         "overlay_tab_plugins { \"yinz:strider\" label=\"\"; }",
         "overlay_tab_plugins { \"yinz:strider\" unexpected=true; }",
@@ -65,7 +65,7 @@ fn editor_replaces_ordered_entries_and_preserves_alias_configuration() {
     use crate::editor;
     use yinz_types::configuration::Patch;
     let config = Config::from_kdl(
-        r#"plugins { custom location="file:/custom.scm" { setting "value"; }; }"#,
+        r#"plugins { custom location="file:custom/plugin.kdl" { setting "value"; }; }"#,
         None,
     )
     .unwrap();
@@ -106,7 +106,7 @@ fn editor_validates_alias_changes_and_overlay_changes_as_one_batch() {
     let base = Config::default();
     let wanted = Config::from_kdl(
         r#"
-        plugins { custom location="file:/custom.scm"; }
+        plugins { custom location="file:custom/plugin.kdl"; }
         overlay_tab_plugins { custom; }
     "#,
         None,
@@ -145,11 +145,12 @@ fn relative_overlay_alias_loads_from_user_plugin_directory() {
 
     let plugins = tempfile::tempdir().unwrap();
     let name = format!(
-        "{}-overlay.scm",
+        "{}-overlay/plugin.kdl",
         plugins.path().file_name().unwrap().to_str().unwrap()
     );
     assert!(!std::path::Path::new(&name).exists());
-    let source = "(define (update event) #f)";
+    let source = "runner \"exec\"\ncommand \"demo\"\n";
+    std::fs::create_dir_all(plugins.path().join(&name).parent().unwrap()).unwrap();
     std::fs::write(plugins.path().join(&name), source).unwrap();
     let config = Config::from_kdl(
         &format!(
@@ -165,22 +166,24 @@ fn relative_overlay_alias_loads_from_user_plugin_directory() {
     assert_eq!(descriptor.location, format!("file:{name}"));
     let run = run_plugin_from_url(&descriptor.location).unwrap();
     assert_eq!(
-        PluginConfig::from_run_plugin(&run)
+        PluginConfig::resolve_in(&run, [plugins.path()])
             .unwrap()
-            .resolve_source(Some(plugins.path()))
-            .unwrap(),
-        (plugins.path().join(name), source.to_owned())
+            .manifest
+            .unwrap()
+            .selected,
+        plugins.path().join(name)
     );
 }
 
 #[test]
 fn equivalent_relative_and_absolute_overlay_plugins_are_duplicates() {
-    let absolute = std::env::current_dir()
-        .unwrap()
-        .join("overlay-duplicate.scm");
+    let root = tempfile::tempdir_in(".").unwrap();
+    let absolute = root.path().canonicalize().unwrap().join("plugin.kdl");
+    std::fs::write(&absolute, "runner \"exec\"\ncommand \"demo\"\n").unwrap();
     let error = Config::from_kdl(
         &format!(
-            r#"overlay_tab_plugins {{ "file:overlay-duplicate.scm"; "file:{}"; }}"#,
+            r#"overlay_tab_plugins {{ "file:{}/plugin.kdl"; "file:{}"; }}"#,
+            root.path().file_name().unwrap().to_str().unwrap(),
             absolute.display()
         ),
         None,
@@ -237,7 +240,7 @@ overlay_tab_plugins {{ {tabs} }}"#,
             );
         }
     }
-    for target in [other.join("plugin.kdl"), tmp.path().join("file.scm")] {
+    for target in [other.join("plugin.kdl"), other.clone()] {
         let config = parse(&target, false).unwrap();
         let saved = Config::from_kdl(&config.to_string(false).unwrap(), None).unwrap();
         assert_eq!(saved.overlay_tab_plugins, config.overlay_tab_plugins);

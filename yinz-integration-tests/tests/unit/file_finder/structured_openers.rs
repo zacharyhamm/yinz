@@ -224,7 +224,7 @@ fn reader_permission_denial_and_missing_source_leave_no_finder() {
     yinz.wait_until("receiver handles denial", |g| g.contains("DENIED"));
     yinz.quit();
 
-    let missing = root.path().join("missing.scm");
+    let missing = root.path().join("missing/plugin.kdl");
     let json = serde_json::json!({"pdf": {"plugin": missing}}).to_string();
     let mut yinz = session(&json, "");
     let finder = open_finder(&yinz);
@@ -242,7 +242,7 @@ fn reader_permission_denial_and_missing_source_leave_no_finder() {
         .process
         .plugin_url
         .as_deref()
-        .is_some_and(|url| url.ends_with("missing.scm"))));
+        .is_some_and(|url| url.ends_with("missing/plugin.kdl"))));
     yinz.quit();
 }
 

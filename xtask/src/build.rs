@@ -1,4 +1,4 @@
-//! Native builds embed all Scheme plugin sources.
+//! Build the native executable with its builtin SDK plugins.
 use crate::flags;
 use anyhow::Context;
 use xshell::{cmd, Shell};

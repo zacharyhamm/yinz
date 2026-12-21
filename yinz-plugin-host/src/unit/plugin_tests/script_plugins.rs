@@ -1,4 +1,4 @@
-//! Manifest host dispatch and Scheme-specific discovery, prompts and hooks.
+//! Manifest host dispatch, discovery and hooks.
 
 #[cfg(test)]
 const CLIENT_1: yinz_types::internal_ids::ClientId = yinz_types::internal_ids::ClientId::new(1);
@@ -125,7 +125,7 @@ pub fn script_plugin_loads_and_renders() {
 
 /// A plugin named rather than pathed is found in the user's plugin folder.
 ///
-/// This is what makes `plugin location="file:probe.scm"` in a layout - and the same URL from a
+/// This is what makes `plugin location="file:declared/plugin.kdl"` in a layout - and the same URL from a
 /// plugin asking for a reload - mean the obvious thing without anyone spelling out an absolute
 /// path. The resolution chain itself is unit-tested in `yinz-config`; what this covers is that
 /// the folder actually reaches the loader through the whole plugin thread.
@@ -135,14 +135,7 @@ pub fn a_script_plugin_is_found_in_the_user_plugin_dir_by_name() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let user_plugin_dir = tempdir().unwrap();
-    std::fs::write(
-        user_plugin_dir.path().join("probe.scm"),
-        r#"
-        (yinz-declare-pane)
-        (define (render rows cols) "found by name")
-        "#,
-    )
-    .unwrap();
+    yinz_test_support::stage_sdk_peer(user_plugin_dir.path(), "declared", "pane");
 
     let (plugin_thread_sender, screen_receiver, teardown) = owned_with_user_plugin_dir(
         Some(plugin_host_folder),
@@ -160,7 +153,7 @@ pub fn a_script_plugin_is_found_in_the_user_plugin_dir_by_name() {
         should_be_open_in_place: false,
         close_replaced_pane: false,
         pane_title: Some("script_test_plugin".to_owned()),
-        run_plugin_or_alias: script_run_plugin_at("probe.scm", BTreeMap::new()),
+        run_plugin_or_alias: script_run_plugin_at("declared/plugin.kdl", BTreeMap::new()),
         tab_id: Some(TabId::new(1)),
         pane_id_to_replace: None,
         client_id,
@@ -175,13 +168,13 @@ pub fn a_script_plugin_is_found_in_the_user_plugin_dir_by_name() {
     })));
     observed!(
         teardown,
-        received_screen_instructions.render("found by name")
+        received_screen_instructions.render("RECIPIENT PANE")
     );
     teardown.finish();
 
     let rendered = rendered_output(&received_screen_instructions.lock());
     assert!(
-        rendered.iter().any(|r| r.contains("found by name")),
+        rendered.iter().any(|r| r.contains("RECIPIENT PANE")),
         "expected the plugin from the user plugin dir to render, got: {:?}",
         rendered
     );
@@ -189,7 +182,7 @@ pub fn a_script_plugin_is_found_in_the_user_plugin_dir_by_name() {
 
 /// A reload naming the file in full finds the plugin that was started by bare name.
 ///
-/// The two spellings do not look alike to the plugin map: `file:probe.scm` keeps the cwd-joined
+/// The two spellings do not look alike to the plugin map: `file:declared/plugin.kdl` keeps the cwd-joined
 /// path as its `location` - that is its identity, and what a dumped layout has to say - while its
 /// source is read from the user's plugin folder. A reload can only name the file it wrote, so
 /// without `resolved_source_path` the lookup misses, the reload is answered with
@@ -201,14 +194,10 @@ pub fn a_reload_by_absolute_path_reloads_a_plugin_started_by_name() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let user_plugin_dir = tempdir().unwrap();
-    let plugin_file = user_plugin_dir.path().join("probe.scm");
+    let plugin_file = yinz_test_support::stage_sdk_peer(user_plugin_dir.path(), "declared", "pane")
+        .join("plugin.kdl");
     let source = |version: &str| {
-        format!(
-            r#"
-            (yinz-declare-pane)
-            (define (render rows cols) "{version}")
-            "#
-        )
+        format!("runner \"exec\"\ncommand \"./peer\" \"declared\" \"{version}\"\npane\n")
     };
     std::fs::write(&plugin_file, source("first version")).unwrap();
 
@@ -228,7 +217,7 @@ pub fn a_reload_by_absolute_path_reloads_a_plugin_started_by_name() {
         should_be_open_in_place: false,
         close_replaced_pane: false,
         pane_title: Some("script_test_plugin".to_owned()),
-        run_plugin_or_alias: script_run_plugin_at("probe.scm", BTreeMap::new()),
+        run_plugin_or_alias: script_run_plugin_at("declared/plugin.kdl", BTreeMap::new()),
         tab_id: Some(TabId::new(1)),
         pane_id_to_replace: None,
         client_id,
@@ -797,93 +786,6 @@ pub fn plugin_configuration_reaches_load_without_being_re_normalized() {
     );
 }
 
-#[test]
-#[serial(plugin_tests)]
-pub fn a_newly_reachable_command_works_end_to_end() {
-    // `open_command_pane` was one of the ~220 commands a Scheme plugin could not call: its payload is
-    // a `CommandToRun`, a struct nested inside a tuple variant, and nothing hand-marshalled it.
-    // This runs the shipped playground plugin through the real plugin thread and presses the key
-    // that calls it, so the whole path is covered - the metatable that manufactures the wrapper,
-    // serde building the nested payload, the permission check, and the handler itself.
-    let temp_folder = tempdir().unwrap();
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_playground.kdl");
-    let (plugin_thread_sender, pty_receiver, screen_receiver, mut teardown) =
-        owned_pty(Some(plugin_host_folder), None, None);
-    let client_id = ClientId::new(1);
-    let size = Size { cols: 80, rows: 20 };
-
-    let received_pty_instructions = teardown.pty_log(pty_receiver);
-    let received_screen_instructions = teardown.grant(
-        screen_receiver,
-        cache_path,
-        &plugin_thread_sender,
-        PermissionType::RunCommands,
-    );
-
-    let playground = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src/unit/plugin_tests/fixtures/fixture_command.scm")
-        .display()
-        .to_string();
-
-    let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
-        should_float: Some(false),
-        should_be_open_in_place: false,
-        close_replaced_pane: false,
-        pane_title: Some("script_playground".to_owned()),
-        run_plugin_or_alias: script_run_plugin_at(&playground, BTreeMap::new()),
-        tab_id: Some(TabId::new(1)),
-        pane_id_to_replace: None,
-        client_id,
-        size,
-        cwd: None,
-        focused_plugin_id: None,
-        skip_cache: false,
-        should_focus_plugin: None,
-        floating_pane_coordinates: None,
-        completion_tx: None,
-        overlay_placement: None,
-    })));
-    observed!(
-        teardown,
-        received_screen_instructions.render("command fixture ready")
-    );
-    // 'c' is what the playground maps to `yinz.open_command_pane`.
-    teardown.watch_launch(Cmd::OpenCommandPane);
-    let checkpoint = received_pty_instructions.lock().len();
-    let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
-        None,
-        Some(client_id),
-        Event::Key(KeyWithModifier::new(BareKey::Char('c'))),
-    )]));
-    observed!(
-        teardown,
-        received_pty_instructions.seen_since(checkpoint, "SpawnTerminal", 1, |e| matches!(
-            e,
-            PtyInstruction::SpawnTerminal(..)
-        ))
-    );
-    observed!(
-        teardown,
-        teardown.key_reply(Cmd::OpenCommandPane, client_id)
-    );
-    teardown.finish();
-
-    let ran_the_command = received_pty_instructions.lock().iter().any(|instruction| {
-        matches!(
-            instruction,
-            PtyInstruction::SpawnTerminal(Some(TerminalAction::RunCommand(command)), ..)
-                if command.command.ends_with("sh")
-        )
-    });
-    assert!(
-        ran_the_command,
-        "expected `yinz.open_command_pane` to reach the pty thread with its command, got: {:?}",
-        received_pty_instructions.lock()
-    );
-}
-
 fn agent_exit_hook(directory: &std::path::Path) -> RunPlugin {
     let source = yinz_test_support::stage_sdk_peer(
         directory,
@@ -1333,31 +1235,6 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
     );
 }
 
-/// A headless hook: names every hook it is handed after a tab, once it may.
-///
-/// The rename needs `change_application_state`, which a `file:` plugin has to ask for, and the
-/// first firing can reach the plugin before the grant does - the event is held through the load
-/// and delivered the moment it completes, while the grant round-trips through the screen. So the
-/// plugin queues until `permission_request_result` and then speaks; the second firing, after the
-/// grant, speaks at once. Either way the count is exact.
-pub(super) const HEADLESS_HOOK_SCM: &str = r#"
-(yinz-declare-pane)
-(define ready (yinz-deferred))
-(define (say event)
-  (define point (hash-ref event "point"))
-  (define payload (hash-ref event "payload"))
-  (define value
-    (cond ((hash-contains? payload "pane_id") (number->string (hash-ref payload "pane_id")))
-          ((hash-contains? payload "session_name") (hash-ref payload "session_name"))
-          (else "")))
-  (define identity (if (equal? point "session_start") (string-append "@" (yinz-server-session)) ""))
-  (yinz-command (hash "RenameTabWithId" (list 1 (string-append point ":" value identity)))))
-(define (load config)
-  (yinz-on-event "Hook" (lambda (event) (yinz-then ready (lambda (ignored) (say event)))))
-  (yinz-resolve! ready (yinz-wait-for-permissions (list "ChangeApplicationState"))))
-(define (render rows cols) "")
-"#;
-
 /// Every tab rename the hook asked for, as the name it gave.
 fn tab_names_set(instructions: &[ScreenInstruction]) -> Vec<String> {
     instructions
@@ -1387,14 +1264,12 @@ fn suppressed_plugins_loaded(instructions: &[ScreenInstruction]) -> Vec<PluginId
 }
 
 fn headless_hook_plugin(user_plugin_dir: &std::path::Path) -> RunPluginOrAlias {
-    std::fs::write(user_plugin_dir.join("hook.scm"), HEADLESS_HOOK_SCM).unwrap();
-    RunPluginOrAlias::RunPlugin(
-        yinz_runtime::plugin_location::run_plugin_from_url(&format!(
-            "file:{}",
-            user_plugin_dir.join("hook.scm").display()
-        ))
-        .unwrap(),
-    )
+    let path = yinz_test_support::stage_sdk_peer(
+        user_plugin_dir,
+        "hook-pane",
+        "pane\npermissions \"ChangeApplicationState\"",
+    );
+    script_run_plugin_at(path.to_str().unwrap(), BTreeMap::new())
 }
 
 pub(super) fn bind_hook(
@@ -1617,81 +1492,12 @@ pub fn session_start_fires_for_the_initiating_client() {
     teardown.finish();
 
     // The hook reports the payload's session name, which the plugin thread's handle supplies,
-    // and after the `@` the plugin's own `yinz-server-session`, which reaches the Steel runtime
-    // through `PluginBridge`, `PluginLoader` and `PluginEnv`. Both must carry the harness's name.
+    // The SDK context and event must both carry the session name.
     let instructions = received_screen_instructions.lock();
     assert_eq!(
         tab_names_set(&instructions),
         vec!["session_start:yinz-test@yinz-test".to_owned()],
         "the harness names its session yinz-test, got: {instructions:?}"
-    );
-}
-
-/// A client attaching while a headless hook is still pending - here, waiting on the permission
-/// prompt its `load` raised - used to lose the hook's first firing: `add_client` provisions an
-/// instance for the new client and started the plugin's event cache afresh, throwing away the
-/// firing that had loaded the hook. The cache is kept across that now, and the firing reaches
-/// the hook once the permission is granted.
-#[test]
-#[serial(plugin_tests)]
-pub fn a_client_attaching_while_a_hook_waits_on_its_permission_does_not_lose_the_firing() {
-    let temp_folder = tempdir().unwrap();
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let user_plugin_dir = tempdir().unwrap();
-    let (plugin_thread_sender, screen_receiver, teardown) =
-        owned_default(Some(plugin_host_folder), None);
-
-    let control = plugin_thread_sender.clone();
-    let mut attached = false;
-    let received_screen_instructions = teardown.screen_with(screen_receiver, move |instruction| {
-        if let ScreenInstruction::RequestPluginPermissions(_, permission) = instruction {
-            // Attach the second client while the hook is still on its first prompt.
-            if !attached {
-                control
-                    .send_required(PluginInstruction::AddClient(ClientId::new(2)))
-                    .unwrap();
-                attached = true;
-            }
-            control
-                .send_required(PluginInstruction::PermissionAnswer {
-                    request_id: permission.request_id,
-                    status: PermissionStatus::Granted,
-                    cache_path: Some(cache_path.clone()),
-                })
-                .unwrap();
-        }
-    });
-
-    bind_hook(
-        &plugin_thread_sender,
-        HookPoint::PaneExit,
-        headless_hook_plugin(user_plugin_dir.path()),
-    );
-    let _ = plugin_thread_sender.send(PluginInstruction::AddClient(crate::ClientId::new(1)));
-    let _ = plugin_thread_sender.send(PluginInstruction::RunHook {
-        point: HookPoint::PaneExit,
-        pane_id: Some(PaneId::Terminal(crate::TerminalId::new(7))),
-        payload: pane_exit_payload(7),
-        client_id: crate::ClientId::new(1),
-    });
-    observed!(
-        teardown,
-        received_screen_instructions.seen("hook rename", 1, |e| matches!(
-            e,
-            ScreenInstruction::RenameTab {
-                tab: TabTarget::Id(_),
-                ..
-            }
-        ))
-    );
-    teardown.finish();
-
-    let instructions = received_screen_instructions.lock();
-    assert!(
-        tab_names_set(&instructions).contains(&"pane_exit:7".to_owned()),
-        "the firing that loaded the hook must survive a client attaching mid-load, got: \
-         {instructions:?}"
     );
 }
 

@@ -331,13 +331,6 @@ pub fn web_asset_mime(path: &Path) -> Option<&'static str> {
         _ => return None,
     })
 }
-fn scheme_source(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|extension| extension.to_str()),
-        Some("scm" | "ss" | "sld")
-    )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WebAssetIssue {
     Open(ErrorKind),
@@ -397,7 +390,6 @@ fn walk_sources(
         let is_static = path.iter().any(|part| part == "static");
         let is_directory = kind == SFlag::S_IFDIR;
         let is_regular = kind == SFlag::S_IFREG;
-        let is_scheme = is_regular && scheme_source(name);
         let is_web_asset = is_regular && web_asset_mime(name).is_some();
         let issue = if is_static && name.to_str().is_none() {
             Some(WebAssetIssue::InvalidName)
@@ -412,7 +404,7 @@ fn walk_sources(
             visit(&path, SourceEntry::WebAssetIssue(issue))?;
             continue;
         }
-        if !(is_directory || is_scheme || is_static) {
+        if !(is_directory || is_static) {
             continue;
         }
         let input = if is_directory {
@@ -430,7 +422,7 @@ fn walk_sources(
         };
         let input = match input {
             Ok(input) => input,
-            Err(error) if is_static && !is_scheme => {
+            Err(error) if is_static => {
                 let kind = error
                     .downcast_ref::<std::io::Error>()
                     .map_or(ErrorKind::Other, std::io::Error::kind);
@@ -443,10 +435,10 @@ fn walk_sources(
         if is_directory && metadata.is_dir() {
             walk_sources(&input, &path, depth + 1, visited, visit)?;
         } else if !is_directory && metadata.is_file() {
-            if is_scheme || is_web_asset {
+            if is_web_asset {
                 visit(&path, SourceEntry::File(input, metadata))?;
             }
-        } else if is_static && !is_scheme {
+        } else if is_static {
             visit(
                 &path,
                 SourceEntry::WebAssetIssue(WebAssetIssue::SpecialFile),
@@ -480,7 +472,6 @@ fn fingerprint(source: &File) -> Result<Fingerprint> {
 }
 
 fn snapshot(source: Option<&File>, installed: &Path) -> Result<Snapshot> {
-    const SOURCE_FILE_LIMIT: u64 = 8 * 1024 * 1024;
     const SNAPSHOT_LIMIT: u64 = 64 * 1024 * 1024;
     let directory = tempfile::Builder::new()
         .prefix("yinz-builtin-generation-")
@@ -510,12 +501,7 @@ fn snapshot(source: Option<&File>, installed: &Path) -> Result<Snapshot> {
                 },
                 SourceEntry::File(input, metadata) => (input, metadata),
             };
-            let web_asset = web_asset_mime(relative).is_some();
-            let file_limit = if web_asset {
-                WEB_ASSET_FILE_LIMIT
-            } else {
-                SOURCE_FILE_LIMIT
-            };
+            let file_limit = WEB_ASSET_FILE_LIMIT;
             let mut output = File::create(&path).context("create retained builtin source")?;
             let copied = if metadata.len() > file_limit {
                 file_limit + 1
@@ -523,7 +509,7 @@ fn snapshot(source: Option<&File>, installed: &Path) -> Result<Snapshot> {
                 std::io::copy(&mut input.take(file_limit + 1), &mut output)
                     .context("retain builtin source generation")?
             };
-            if web_asset && copied > file_limit {
+            if copied > file_limit {
                 // Keep the site's size error after exchange without retaining unservable bytes.
                 output
                     .set_len(0)

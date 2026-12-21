@@ -950,7 +950,7 @@ mod registry {
             let previous = consumer.snapshot(Some(gate));
             assert!(consumer.senders.session.owns_attachment(owner));
             consumer.senders.replace_plugin_runners(&next).unwrap();
-            let stale=Config::from_kdl("plugins { stale location=\"file:/stale.scm\"; }\nhooks { agent_exit \"file:/stale.scm\"; }\nkeybinds { normal { bind \"Ctrl a\" { Quit; }; }; }",None).unwrap();
+            let stale=Config::from_kdl("plugins { stale location=\"file:/stale/plugin.kdl\"; }\nhooks { agent_exit \"file:/stale/plugin.kdl\"; }\nkeybinds { normal { bind \"Ctrl a\" { Quit; }; }; }",None).unwrap();
             // Isolate the attachment-guarded instruction. A disk reload also sends
             // DetectPluginConfigChanges, a separate session-wide alias publication.
             consumer
@@ -1037,7 +1037,7 @@ mod registry {
             })
             .unwrap();
         let first = Config::from_kdl(
-            "plugins { extra location=\"file:/extra.scm\"; }",
+            "plugins { extra location=\"file:/extra/plugin.kdl\"; }",
             Some(second.clone()),
         )
         .unwrap();

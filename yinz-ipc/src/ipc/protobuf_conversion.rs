@@ -219,7 +219,7 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
                     terminal_size: Some(terminal_size.into()),
                 })
             },
-            ClientToServerMsg::RetiredArrangePanesByProject => {
+            ClientToServerMsg::RetiredPlugin(_) | ClientToServerMsg::RetiredArrangePanesByProject => {
                 return Err(anyhow!("retired arrange action is receive-only"));
             },
             ClientToServerMsg::Action {
@@ -6605,7 +6605,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::PluginAlias>
     fn try_from(
         plugin_alias: crate::client_server_contract::client_server_contract::PluginAlias,
     ) -> Result<Self> {
-        let run_plugin = plugin_alias.run_plugin.and_then(|r| r.try_into().ok());
+        let run_plugin = plugin_alias.run_plugin.map(TryInto::try_into).transpose()?;
         let configuration = plugin_alias.configuration.and_then(|c| c.try_into().ok());
         let initial_cwd = plugin_alias.initial_cwd.map(std::path::PathBuf::from);
         Ok(yinz_types::input::layout::PluginAlias {
@@ -6636,10 +6636,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::RunPluginLoc
         match location.location_type {
             x if x == ProtoRunPluginLocation::Git as i32 => {
                 if let LocationData::GitDescriptor(value) = location_data {
-                    Ok(Self::Git(
-                        yinz_runtime::plugin_location::git_plugin_from_descriptor(&value)
-                            .map_err(|e| anyhow!(e))?,
-                    ))
+                    Ok(yinz_runtime::plugin_location::git_location(&value)?)
                 } else {
                     Err(anyhow!("Git location type but wrong data variant"))
                 }
@@ -6684,14 +6681,12 @@ impl TryFrom<crate::client_server_contract::client_server_contract::RunPluginOrA
         let plugin_type = plugin
             .plugin_type
             .ok_or_else(|| anyhow!("RunPluginOrAlias missing plugin_type"))?;
-        match plugin_type {
-            PluginType::Plugin(run_plugin) => Ok(
-                yinz_types::input::layout::RunPluginOrAlias::RunPlugin(run_plugin.try_into()?),
-            ),
-            PluginType::Alias(plugin_alias) => Ok(
-                yinz_types::input::layout::RunPluginOrAlias::Alias(plugin_alias.try_into()?),
-            ),
-        }
+        let request = match plugin_type {
+            PluginType::Plugin(run) => Self::RunPlugin(run.try_into()?),
+            PluginType::Alias(alias) => Self::Alias(alias.try_into()?),
+        };
+        yinz_runtime::plugin_location::validate_request(&request)?;
+        Ok(request)
     }
 }
 

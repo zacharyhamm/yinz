@@ -1,4 +1,5 @@
 //! Decode plugin locations using host path expansion.
+use std::path::Path;
 use std::{collections::BTreeMap, path::PathBuf};
 use url::Url;
 use yinz_layout_types::{
@@ -9,7 +10,51 @@ use yinz_layout_types::{
 };
 
 mod git_plugin;
+mod layout;
 pub use git_plugin::{git_plugin_from_descriptor, validate_git_plugin};
+pub use layout::*;
+
+pub fn validate_path(path: &Path) -> Result<(), PluginsConfigError> {
+    use yinz_layout_types::plugins::{plugin_entry, PluginEntry};
+    if plugin_entry(path) == PluginEntry::Steel {
+        return Err(PluginsConfigError::UnsupportedSchemePlugin(
+            path.display().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn git_location(descriptor: &str) -> Result<RunPluginLocation, PluginsConfigError> {
+    let invalid = |reason: &'static str| PluginsConfigError::InvalidRepository(reason.into());
+    let plugin = git_plugin::parse_descriptor(descriptor).map_err(invalid)?;
+    validate_path(&plugin.entrypoint)?;
+    validate_git_plugin(&plugin).map_err(invalid)?;
+    Ok(RunPluginLocation::Git(plugin))
+}
+
+pub fn validate_run(run: &RunPlugin) -> Result<(), PluginsConfigError> {
+    for path in run.declared_path.iter().chain(&run.relative_path) {
+        validate_path(path)?;
+    }
+    match &run.location {
+        RunPluginLocation::File(path) => validate_path(path),
+        RunPluginLocation::Git(git) => validate_path(&git.entrypoint),
+        RunPluginLocation::Yinz(tag) => validate_path(Path::new(tag.as_str())),
+    }
+}
+
+pub fn validate_request(request: &RunPluginOrAlias) -> Result<(), PluginsConfigError> {
+    match request {
+        RunPluginOrAlias::RunPlugin(run) => validate_run(run),
+        RunPluginOrAlias::Alias(alias) => {
+            validate_path(Path::new(&alias.name))?;
+            if let Some(run) = &alias.run_plugin {
+                validate_run(run)?;
+            }
+            Ok(())
+        },
+    }
+}
 
 /// The URL a plugin location names; the host keys plugin data and identities by it.
 pub fn location_url(location: &RunPluginLocation) -> Url {
@@ -35,6 +80,7 @@ pub fn run_plugin_or_alias_from_url(
 ) -> Result<RunPluginOrAlias, String> {
     let mut plugin = plugin_or_alias(url, configuration, run_plugin_from_url_with_cwd(url, cwd))?;
     plugin.populate_run_plugin_if_needed(alias_dict.unwrap_or(&PluginAliases::default()));
+    validate_request(&plugin).map_err(|error| error.to_string())?;
     Ok(plugin)
 }
 
@@ -111,6 +157,9 @@ fn parse_location(
     cwd: Option<PathBuf>,
     resolve: bool,
 ) -> Result<RunPlugin, PluginsConfigError> {
+    if !location.starts_with("git:") {
+        validate_path(Path::new(location))?;
+    }
     let url = Url::parse(location);
     let path = url.as_ref().map(|url| url.path()).unwrap_or(location);
     let decoded_path = percent_encoding::percent_decode_str(path)
@@ -124,12 +173,12 @@ fn parse_location(
         ));
     }
     let url = url.map_err(invalid_url)?;
+    if url.scheme() == "yinz" {
+        validate_path(Path::new(&decoded_path))?;
+    }
     match url.scheme() {
         "git" => Ok(RunPlugin {
-            location: RunPluginLocation::Git(
-                git_plugin_from_descriptor(location)
-                    .map_err(|e| PluginsConfigError::InvalidRepository(e.into()))?,
-            ),
+            location: git_location(location)?,
             ..Default::default()
         }),
         "yinz" => Ok(RunPlugin {
@@ -168,6 +217,7 @@ fn parse_location(
             } else {
                 path
             };
+            validate_path(&path)?;
             let declared_path = Some(path.clone());
             #[cfg(not(target_arch = "wasm32"))]
             let path = if resolve {
@@ -175,6 +225,7 @@ fn parse_location(
             } else {
                 path
             };
+            validate_path(&path)?;
             Ok(RunPlugin {
                 location: RunPluginLocation::File(path),
                 relative_path: relative,
@@ -215,7 +266,11 @@ pub fn refresh_file_identity(request: &mut RunPluginOrAlias) {
         && let RunPluginLocation::File(location) = &mut plugin.location
     {
         let declared = path_on_this_host(plugin.declared_path.as_ref().unwrap_or(location));
-        *location = canonical_location(declared);
+        *location = if validate_path(&declared).is_err() {
+            declared
+        } else {
+            canonical_location(declared)
+        };
     }
 }
 

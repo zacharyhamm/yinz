@@ -390,3 +390,48 @@ impl Drop for NotificationEnd {
 #[cfg(test)]
 #[path = "unit/route.rs"]
 mod tests;
+
+use yinz_types::input::actions::Action;
+
+pub fn validate_action_layout(
+    action: &Action,
+) -> Result<(), yinz_types::input::plugins::PluginsConfigError> {
+    use yinz_runtime::plugin_location::{
+        validate_layout_plugins, validate_override, validate_request, validate_swaps,
+    };
+    let aliases = Default::default();
+    match action {
+        Action::NewTab {
+            tiled_layout,
+            floating_layouts,
+            swap_tiled_layouts,
+            swap_floating_layouts,
+            initial_panes,
+            ..
+        } => {
+            validate_layout_plugins(tiled_layout.as_ref(), floating_layouts, &aliases)?;
+            validate_swaps(
+                swap_tiled_layouts.as_deref().unwrap_or_default(),
+                swap_floating_layouts.as_deref().unwrap_or_default(),
+                &aliases,
+            )?;
+            for pane in initial_panes.iter().flatten() {
+                if let yinz_types::data::CommandOrPlugin::Plugin(plugin) = pane {
+                    validate_request(plugin)?;
+                }
+            }
+        },
+        Action::OverrideLayout { tabs, .. } => {
+            for tab in tabs {
+                validate_override(tab, &aliases)?;
+            }
+        },
+        Action::AdoptTab { payload } => validate_layout_plugins(
+            Some(&payload.tiled_layout),
+            &payload.floating_layout,
+            &aliases,
+        )?,
+        _ => {},
+    }
+    Ok(())
+}

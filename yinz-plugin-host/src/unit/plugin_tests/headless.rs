@@ -13,13 +13,6 @@ use yinz_types::pane_tabs::{PaneTabDescriptor, PaneTabsId};
 const CLIENT: ClientId = ClientId::new(1);
 const SIZE: Size = Size { rows: 10, cols: 80 };
 
-/// Declares its pane, and uses it from `load`.
-const DECLARED: &str = r#"
-(yinz-declare-pane)
-(define (load config) (yinz-command (hash "SetSelectable" #f)))
-(define (render rows cols) "declared pane")
-"#;
-
 /// A plugin thread with a fake screen that grants permissions, places plugin panes opened
 /// through actions the way the real screen asks for them, and answers the completion of each
 /// pane it is handed.
@@ -443,21 +436,24 @@ fn malformed_layout_and_pane_tab_plugins_report_syntax_errors_and_recover() {
             [(false, false), (false, true), (true, false), (true, true)]
         {
             let session = Session::new();
-            let file = session.directory.path().join("syntax-error.scm");
+            let file = session.placement("syntax-error", true);
             let plugin = PluginId::new(0);
             if reload_existing {
-                std::fs::write(&file, DECLARED).unwrap();
                 assert!(path.start(&session, &file).is_none());
                 wait_for_render_containing(&session.log, "declared pane");
             }
-            for (attempt, escape) in ['d', 'w'].into_iter().enumerate() {
+            for (attempt, runner) in ["configured", "exec"].into_iter().enumerate() {
                 session.log.lock().clear();
-                let pattern = format!("(define pattern \"\\{escape}\")");
-                let error = format!("invalid escape '{escape}'");
-                let source = if declaration_first {
-                    format!("(yinz-declare-pane)\n{pattern}")
+                let error = if runner == "exec" {
+                    "command"
                 } else {
-                    format!("{pattern}\n(yinz-declare-pane)")
+                    "entrypoint"
+                };
+                let pattern = format!("runner \"{runner}\"");
+                let source = if declaration_first {
+                    format!("pane\n{pattern}")
+                } else {
+                    format!("{pattern}\npane")
                 };
                 std::fs::write(&file, source).unwrap();
                 if reload_existing || attempt > 0 {
@@ -471,16 +467,15 @@ fn malformed_layout_and_pane_tab_plugins_report_syntax_errors_and_recover() {
                 session.wait_for("the malformed slot reports the current syntax error", |i| {
                     unloaded(i, plugin)
                         || matches!(i, ScreenInstruction::UpdatePluginLoadingStage(id, indication)
-                            if *id == plugin && indication.is_error()
-                                && indication.to_string().contains(&error))
+                            if *id == plugin && indication.is_error())
                 });
                 let log = session.log.lock().clone();
                 assert!(
                     log.iter().any(|i| matches!(i,
                         ScreenInstruction::UpdatePluginLoadingStage(id, indication)
                             if *id == plugin && indication.is_error()
-                                && indication.to_string().contains(&error)
-                                && indication.to_string().contains("syntax-error.scm"))),
+                                && indication.to_string().contains(error)
+                                && indication.to_string().contains("plugin.kdl"))),
                     "{path:?}, reload_existing={reload_existing}, declaration_first={declaration_first}, attempt={attempt}: {:?}",
                     session.logged()
                 );
@@ -492,7 +487,7 @@ fn malformed_layout_and_pane_tab_plugins_report_syntax_errors_and_recover() {
             }
 
             session.log.lock().clear();
-            std::fs::write(&file, DECLARED).unwrap();
+            session.placement("syntax-error", true);
             session
                 .sender
                 .send(PluginInstruction::ReloadPluginWithId(plugin))
@@ -634,27 +629,6 @@ fn a_client_attaching_to_a_plugin_pane_shows_loading_for_that_client_alone() {
 
 #[test]
 #[serial(plugin_tests)]
-fn a_declaration_the_scan_cannot_see_fails_the_load() {
-    let session = Session::new();
-    let run = session.write(
-        "hidden.scm",
-        "(begin (yinz-declare-pane)) (define (render rows cols) \"hidden\")",
-    );
-    let plugin = PluginId::new(0);
-    let launched = answer(session.launch(run));
-    assert_eq!(launched.affected_pane_id, Some(PaneId::Plugin(plugin)));
-    session.wait_for("the mismatch is reported", |i| {
-        toast(
-            i,
-            plugin,
-            "(yinz-declare-pane) must appear literally at the top level of the entry file (found no pane, evaluated a pane)",
-        )
-    });
-    assert!(added(&session.log.lock(), plugin).is_empty());
-}
-
-#[test]
-#[serial(plugin_tests)]
 fn closing_a_headless_plugin_unloads_it_without_a_pane() {
     let session = Session::new();
     let plugin = PluginId::new(0);
@@ -715,7 +689,7 @@ fn a_git_plugin_resolving_its_repository_is_announced_and_answered_at_once() {
     let run = RunPluginOrAlias::RunPlugin(RunPlugin {
         location: RunPluginLocation::Git(GitPlugin {
             repo: format!("git://127.0.0.1:{port}/"),
-            entrypoint: "main.scm".into(),
+            entrypoint: "plugin.kdl".into(),
             revision: None,
         }),
         ..Default::default()
@@ -772,38 +746,6 @@ fn a_guest_opening_a_refused_lua_entry_returns_with_one_executor_thread() {
         session.directory.path().join("target.lua"),
         "returned",
     );
-}
-
-#[test]
-#[serial(plugin_tests)]
-fn a_guest_opening_malformed_scheme_reports_syntax_errors_with_one_executor_thread() {
-    let _restore = one_executor_thread();
-    let name = "target.scm";
-    for source in ["(yinz-declare-pane)\n(", "("] {
-        let session = Session::new();
-        session.write(name, source);
-        open_guest_target(&session, session.directory.path().join(name), "opened 1");
-        let plugin = PluginId::new(1);
-        let error = session.log.wait_until(
-            "the opened pane reports its syntax error",
-            default_timeout(),
-            |log| {
-                log.iter().find_map(|i| match i {
-                    ScreenInstruction::UpdatePluginLoadingStage(id, indication)
-                        if *id == plugin && indication.is_error() =>
-                    {
-                        Some(indication.to_string())
-                    },
-                    _ => None,
-                })
-            },
-        );
-        assert!(
-            error.contains("UnexpectedEOF") && error.contains(name),
-            "{error}"
-        );
-        assert_eq!(added(&session.log.lock(), plugin).len(), 1);
-    }
 }
 
 fn one_executor_thread() -> impl Drop {

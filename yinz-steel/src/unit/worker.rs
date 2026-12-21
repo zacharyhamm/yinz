@@ -35,7 +35,7 @@ pub(super) fn file_params(entry: std::path::PathBuf) -> super::SourceParams {
 }
 
 pub(super) fn binary() -> std::path::PathBuf {
-    if let Some(binary) = std::env::var_os("YINZ_COMPILATION_WORKER") {
+    if let Some(binary) = std::env::var_os("YINZ_STEEL_REFERENCE") {
         return binary.into();
     }
     let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -43,7 +43,7 @@ pub(super) fn binary() -> std::path::PathBuf {
         .unwrap()
         .join("target/debug");
     let example = target.join("examples/worker");
-    assert!(example.is_file(), "build the isolated worker with cargo build -p yinz-steel --example worker, or use cargo x test");
+    assert!(example.is_file(), "build the isolated worker with cargo build -p yinz-steel --example worker --features test-support, or use cargo x test");
     example
 }
 

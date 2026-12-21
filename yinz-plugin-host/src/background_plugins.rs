@@ -1,6 +1,5 @@
 //! Session lifecycle operations reuse the loader and its retained retry metadata.
 use super::*;
-use yinz_config::plugins::FileSelection;
 use yinz_types::cli::{PluginOperation, PluginRequest, PluginResponse, PluginState, PluginStatus};
 
 // A single diagnostic can exceed the entire IPC frame. Leave room for other
@@ -91,6 +90,10 @@ impl ConfiguredPlugin {
 
 impl PluginBridge {
     pub(crate) fn select_plugin(&self, run: &RunPlugin) -> Result<PluginConfig> {
+        #[cfg(test)]
+        if let Some(config) = crate::steel::preparation::lookup_fixture(run) {
+            return Ok(config);
+        }
         PluginConfig::select_in(
             run,
             [
@@ -103,58 +106,16 @@ impl PluginBridge {
     }
 
     pub(super) fn normalize_plugin(&self, mut run: RunPlugin) -> RunPlugin {
-        run.location = self.normalized_location(&run, true);
+        run.location = self.normalized_location(&run);
         run
     }
 
-    fn file_selection(&self, run: &RunPlugin) -> Option<FileSelection> {
-        let directories = [
-            self.user_plugin_dir.as_deref(),
-            self.site_plugin_dir.as_deref(),
-        ];
-        PluginConfig::select_file(run, directories.into_iter().flatten()).ok()
-    }
-
-    fn normalized_location(&self, run: &RunPlugin, use_cache: bool) -> RunPluginLocation {
-        let RunPluginLocation::File(path) = &run.location else {
+    fn normalized_location(&self, run: &RunPlugin) -> RunPluginLocation {
+        if !matches!(run.location, RunPluginLocation::File(_)) {
             return run.location.clone();
-        };
-        match self.file_selection(run) {
-            Some(FileSelection::Manifest(manifest)) => RunPluginLocation::File(manifest.identity()),
-            _ if use_cache && self.resolved_plugin_locations.contains_key(&run.location) => {
-                self.resolved_plugin_locations[&run.location].clone()
-            },
-            Some(FileSelection::Steel(selected)) => self.steel_location(path, selected.as_deref()),
-            None => self.steel_location(path, None),
         }
-    }
-
-    fn steel_location(
-        &self,
-        path: &std::path::Path,
-        selected: Option<&std::path::Path>,
-    ) -> RunPluginLocation {
-        let source = selected.filter(|file| file.is_file()).unwrap_or(path);
-        RunPluginLocation::File(yinz_runtime::common_path::source_path(
-            source,
-            &self.yinz_cwd,
-        ))
-    }
-
-    pub(super) fn remember_plugin_location(&mut self, run: &RunPlugin) {
-        let RunPluginLocation::File(path) = &run.location else {
-            return;
-        };
-        if self.resolved_plugin_locations.contains_key(&run.location) {
-            return;
-        }
-        // Retry metadata owns manifest identities. Pinning one here would redirect
-        // Steel grants if the same declaration later selects a script.
-        if let Some(FileSelection::Steel(selected)) = self.file_selection(run) {
-            let location = self.steel_location(path, selected.as_deref());
-            self.resolved_plugin_locations
-                .insert(run.location.clone(), location);
-        }
+        self.select_plugin(run)
+            .map_or_else(|_| run.location.clone(), |config| config.location)
     }
 
     pub(super) fn refresh_loaded_plugin_location(&mut self, id: PluginId) {
@@ -178,14 +139,6 @@ impl PluginBridge {
                     RunPluginLocation::File(source.clone())
                 };
             }
-            if metadata.config.manifest.is_some() {
-                return;
-            }
-            // Refresh only this declaration, not every alias of its previous source.
-            self.resolved_plugin_locations.insert(
-                RunPluginLocation::File(metadata.config.path.clone()),
-                RunPluginLocation::File(source.clone()),
-            );
         }
     }
 
@@ -222,7 +175,6 @@ impl PluginBridge {
     }
 
     // Only fall back to source matching when neither side is a local manifest.
-    // An unresolved Steel retry's declaration may now point to a manifest directory.
     fn matches_manifest(&self, id: PluginId, target_key: Option<&str>) -> Option<bool> {
         let loaded_key = self
             .plugin_config_of_plugin_id(id)
@@ -311,11 +263,14 @@ impl PluginBridge {
         independent: bool,
         before_load: impl FnOnce(PluginId),
     ) -> Result<(PluginId, ClientId)> {
-        declaration.populate_run_plugin_if_needed(&self.plugin_aliases.lock().unwrap());
+        {
+            let aliases = self.plugin_aliases.lock().unwrap();
+            yinz_runtime::plugin_location::validate_binding(&declaration, &aliases)?;
+            declaration.populate_run_plugin_if_needed(&aliases);
+        }
         let run = declaration
             .get_run_plugin()
             .context("unknown plugin alias")?;
-        self.remember_plugin_location(&run);
         let selected = self
             .select_plugin(&run)
             .with_context(|| format!("Failed to resolve plugin: {}", run.location))?;
@@ -323,7 +278,7 @@ impl PluginBridge {
         // Configuration adds that source even when the old one is still wanted.
         let configured_location = (!independent).then(|| {
             (
-                self.normalized_location(&run, false),
+                self.normalized_location(&run),
                 selected.local_manifest_key(),
             )
         });
@@ -383,11 +338,17 @@ impl PluginBridge {
         let desired: Vec<_> = declarations
             .into_iter()
             .filter_map(|mut declaration| {
+                if let Err(error) =
+                    yinz_runtime::plugin_location::validate_binding(&declaration, &aliases)
+                {
+                    log::error!("Cannot load background plugin: {error}");
+                    return None;
+                }
                 declaration.populate_run_plugin_if_needed(&aliases);
                 match declaration.get_run_plugin() {
                     Some(run) => {
                         // Only the incoming set uses the new search roots.
-                        let location = self.normalized_location(&run, false);
+                        let location = self.normalized_location(&run);
                         Some((run, location))
                     },
                     None => {
@@ -593,6 +554,10 @@ impl PluginBridge {
             .target
             .as_deref()
             .context("plugin target is required")?;
+        yinz_runtime::plugin_location::validate_path(std::path::Path::new(target))?;
+        for run in request.candidates.iter().chain(request.fallback.iter()) {
+            yinz_runtime::plugin_location::validate_run(run)?;
+        }
         let by_id = target
             .strip_prefix("plugin_")
             .and_then(|id| id.parse::<u32>().ok())
@@ -630,11 +595,6 @@ impl PluginBridge {
                 probe.relative_path = Some(target.into());
                 self.select_plugin(&probe).ok()?.local_manifest_key()
             });
-        if manifest.is_none()
-            && let Some(run) = &fallback
-        {
-            self.remember_plugin_location(run);
-        }
         if request.operation == PluginOperation::Reload
             && by_id.is_none()
             && let Some(target) = &fallback

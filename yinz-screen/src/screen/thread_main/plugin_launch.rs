@@ -22,6 +22,9 @@ pub(super) fn new_tiled_plugin_pane(
     explicit_tab_id: Option<TabId>,
     no_focus: bool,
 ) -> Result<()> {
+    if screen.reject_retired_plugin(&run_plugin, &mut completion_tx) {
+        return Ok(());
+    }
     if explicit_tab_id.is_none()
         && !no_focus
         && screen
@@ -86,6 +89,9 @@ pub(super) fn new_in_place_plugin_pane(
     explicit_tab_id: Option<TabId>,
     no_focus: bool,
 ) -> Result<()> {
+    if screen.reject_retired_plugin(&run_plugin, &mut completion_tx) {
+        return Ok(());
+    }
     let Some(tab_index) = screen.tab_for_plugin_launch(
         client_id,
         explicit_tab_id,
@@ -133,6 +139,9 @@ pub(super) fn start_or_reload_plugin_pane(
     client_id: ClientId,
     mut completion_tx: Option<NotificationEnd>,
 ) -> Result<()> {
+    if screen.reject_retired_plugin(&run_plugin, &mut completion_tx) {
+        return Ok(());
+    }
     let detached_tab = if screen.has_no_client_to_act_for(client_id) {
         screen.core.tabs.keys().next().copied()
     } else {

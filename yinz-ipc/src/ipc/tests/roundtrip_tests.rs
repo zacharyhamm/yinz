@@ -253,7 +253,7 @@ fn git_plugins_survive_the_client_server_wire() {
     use crate::client_server_contract::client_server_contract::RunPluginLocationData;
     let original = RunPluginLocation::Git(yinz_types::input::git_plugin::GitPlugin {
         repo: "https://example.com/plugin.git".into(),
-        entrypoint: "src/main.scm".into(),
+        entrypoint: "src/plugin.kdl".into(),
         revision: Some(yinz_types::input::git_plugin::GitRevision::Branch(
             "main".into(),
         )),
@@ -7106,4 +7106,82 @@ fn an_empty_top_row_cutout_is_rejected() {
         ..Default::default()
     };
     assert!(ClientToServerMsg::try_from(message).is_err());
+}
+
+#[test]
+fn legacy_scheme_git_alias_preserves_absence_and_rejects_present_invalid_runs() {
+    use crate::client_server_contract::client_server_contract::ClientToServerMsg as Proto;
+    use yinz_types::input::git_plugin::{GitPlugin, GitRevision};
+    let git = |entry: &str| {
+        RunPluginLocation::Git(GitPlugin {
+            repo: "https://example.com/plugin.git".into(),
+            entrypoint: entry.into(),
+            revision: Some(GitRevision::Branch("main".into())),
+        })
+    };
+    let wire = |run_plugin| {
+        let msg = ClientToServerMsg::Action {
+            action: Action::NewTiledPluginPane {
+                plugin: RunPluginOrAlias::Alias(PluginAlias {
+                    name: "peer".into(),
+                    run_plugin,
+                    ..Default::default()
+                }),
+                pane_name: None,
+                skip_cache: false,
+                cwd: None,
+                no_focus: false,
+                tab_id: None,
+            },
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: true,
+        };
+        let bytes = Proto::try_from(msg).unwrap().encode_to_vec();
+        ClientToServerMsg::try_from(Proto::decode(bytes.as_slice()).unwrap())
+    };
+    for entry in ["src/main.scm", ""] {
+        let error = wire(Some(RunPlugin {
+            location: git(entry),
+            ..Default::default()
+        }))
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("plugin.kdl"), "{error:#}");
+    }
+    for run in [
+        None,
+        Some(RunPlugin {
+            location: git("src/plugin.kdl"),
+            initial_cwd: Some("/project".into()),
+            configuration: PluginUserConfiguration::new(BTreeMap::from([(
+                "key".into(),
+                "value".into(),
+            )])),
+            ..Default::default()
+        }),
+    ] {
+        let ClientToServerMsg::Action {
+            action:
+                Action::NewTiledPluginPane {
+                    plugin: RunPluginOrAlias::Alias(alias),
+                    ..
+                },
+            ..
+        } = wire(run.clone()).unwrap()
+        else {
+            panic!("lost alias")
+        };
+        assert_eq!(
+            alias.run_plugin.as_ref().map(|r| &r.location),
+            run.as_ref().map(|r| &r.location)
+        );
+        assert_eq!(
+            alias.run_plugin.as_ref().map(|r| &r.initial_cwd),
+            run.as_ref().map(|r| &r.initial_cwd)
+        );
+        assert_eq!(
+            alias.run_plugin.as_ref().map(|r| &r.configuration),
+            run.as_ref().map(|r| &r.configuration)
+        );
+    }
 }

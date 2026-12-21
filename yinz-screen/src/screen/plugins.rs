@@ -37,7 +37,7 @@ pub(super) struct PendingOverlayTabs {
 /// Match the host's published manifest identity. Keep the original request for
 /// a miss so that reload can repeat selection from the declaration.
 fn focus_location(request: &RunPluginOrAlias, directories: &[PathBuf]) -> Option<RunPluginOrAlias> {
-    use yinz_config::plugins::{FileSelection, MissingDirectoryManifest, PluginConfig};
+    use yinz_config::plugins::{MissingDirectoryManifest, PluginConfig};
 
     let RunPluginOrAlias::RunPlugin(run) = request else {
         return None;
@@ -46,8 +46,7 @@ fn focus_location(request: &RunPluginOrAlias, directories: &[PathBuf]) -> Option
         return None;
     }
     let path = match PluginConfig::select_file(run, directories.iter().map(PathBuf::as_path)) {
-        Ok(FileSelection::Manifest(selection)) => selection.identity(),
-        Ok(FileSelection::Steel(_)) => return None,
+        Ok(selection) => selection.identity(),
         Err(error) => {
             // Keep a missing leaf distinct from a successful file selection.
             let missing = error.downcast_ref::<MissingDirectoryManifest>()?;
@@ -90,6 +89,24 @@ pub(super) fn matches_focus(
 }
 
 impl Screen {
+    pub(super) fn reject_retired_plugin(
+        &self,
+        request: &RunPluginOrAlias,
+        completion: &mut Option<NotificationEnd>,
+    ) -> bool {
+        let result =
+            yinz_runtime::plugin_location::validate_binding(request, &self.core.plugin_aliases);
+        if let Err(error) = result {
+            log::error!("{error}");
+            if let Some(tx) = completion {
+                tx.set_exit_status(1);
+                tx.set_error_message(error.to_string());
+            }
+            return true;
+        }
+        false
+    }
+
     /// A replacement's tab wins over an explicit destination; otherwise use the acting client.
     pub(super) fn tab_for_plugin_launch(
         &self,
@@ -190,6 +207,9 @@ impl Screen {
         no_focus: bool,
         overlay_placement: Option<OverlayPlacement>,
     ) -> Result<()> {
+        if self.reject_retired_plugin(&run_plugin, &mut completion_tx) {
+            return Ok(());
+        }
         yinz_runtime::plugin_location::refresh_file_identity(&mut run_plugin);
         let replacement = pane_id_to_replace.filter(|_| should_open_in_place);
         let Some(tab_index) =
@@ -246,6 +266,9 @@ impl Screen {
         mut completion_tx: Option<NotificationEnd>,
         explicit_tab_id: Option<TabId>,
     ) -> Result<()> {
+        if self.reject_retired_plugin(&run_plugin, &mut completion_tx) {
+            return Ok(());
+        }
         yinz_runtime::plugin_location::refresh_file_identity(&mut run_plugin);
         match pane_id_to_replace {
             Some(pane_id_to_replace) if should_open_in_place => {
@@ -684,6 +707,9 @@ impl Screen {
         explicit_tab_id: Option<TabId>,
         no_focus: bool,
     ) -> Result<()> {
+        if self.reject_retired_plugin(&run_plugin, &mut completion_tx) {
+            return Ok(());
+        }
         if explicit_tab_id.is_none()
             && !no_focus
             && self.launch_overlay_tab(
@@ -746,6 +772,9 @@ impl Screen {
         client: ClientId,
         completion: &mut Option<NotificationEnd>,
     ) -> Result<bool> {
+        if self.reject_retired_plugin(requested, completion) {
+            return Ok(true);
+        }
         let configuration = match requested {
             RunPluginOrAlias::RunPlugin(run) => Some(run.configuration.inner().clone()),
             RunPluginOrAlias::Alias(alias) => {

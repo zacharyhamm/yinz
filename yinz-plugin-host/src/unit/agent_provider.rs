@@ -1,68 +1,15 @@
 use super::*;
 
 #[test]
-fn inspection_reads_selected_installed_source_and_imports_again() {
-    let data = tempfile::tempdir().unwrap();
-    let root = data.path().join("plugins/builtins");
-    assert!(inspect_agent_provider("yinz:agent-opencode", data.path()).is_err());
-    assert!(inspect_agent_provider("yinz:compact-bar", data.path()).is_err());
-    assert!(inspect_agent_provider("yinz:../agent-opencode", data.path()).is_err());
-    std::fs::create_dir_all(&root).unwrap();
-    let opencode = root.join("agent-opencode.scm");
-    for path in [&opencode, &root.join("compact-bar.scm")] {
-        std::fs::write(path, "(require \"./provider.scm\")").unwrap();
-    }
-    for kind in ["first", "second"] {
-        std::fs::write(root.join("provider.scm"), format!("(provide agent-provider) (define agent-provider (hash \"kind\" \"{kind}\" \"executable\" \"/usr/bin/true\"))")).unwrap();
-        let provider = inspect_agent_provider(opencode.to_str().unwrap(), data.path()).unwrap();
-        assert_eq!(provider.kind, kind);
-        assert!(inspect_agent_provider("yinz:compact-bar", data.path()).is_err());
-        assert!(inspect_agent_provider("yinz:agent-opencode", data.path()).is_err());
-    }
+fn legacy_scheme_provider_is_not_inspected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("provider.scm");
+    std::fs::write(&path, "sentinel").unwrap();
+    let error = super::inspect_agent_provider(path.to_str().unwrap(), dir.path()).unwrap_err();
+    assert!(error.to_string().contains("plugin.kdl"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "sentinel");
 }
 
-#[test]
-fn named_tests_use_the_selected_installed_suite_and_read_edits() {
-    let data = tempfile::tempdir().unwrap();
-    let user = tempfile::tempdir().unwrap();
-    let root = data.path().join("plugins/builtins");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("agent-opencode.scm"), "; entry").unwrap();
-    std::fs::write(
-        user.path().join("agent-opencode.test.scm"),
-        "invalid user suite",
-    )
-    .unwrap();
-    for name in ["first", "second"] {
-        std::fs::write(
-            root.join("agent-opencode.test.scm"),
-            format!("(test \"{name}\" (lambda () (assert #t)))"),
-        )
-        .unwrap();
-        let report = crate::testing::run(
-            data.path(),
-            &root.join("agent-opencode.test.scm"),
-            &Default::default(),
-            None,
-            &std::sync::atomic::AtomicBool::new(false),
-        )
-        .unwrap();
-        assert!(report.passed(), "{report:#?}");
-        assert_eq!(report.tests.len(), 1);
-        assert_eq!(report.tests[0].name, name);
-    }
-    assert!(crate::testing::run_named(
-        user.path(),
-        user.path(),
-        "agent-opencode",
-        &Default::default(),
-        None,
-        &std::sync::atomic::AtomicBool::new(false)
-    )
-    .is_err());
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn inspection_reads_manifest_without_a_configured_runner() {
     use std::{fs, os::unix::fs::symlink};

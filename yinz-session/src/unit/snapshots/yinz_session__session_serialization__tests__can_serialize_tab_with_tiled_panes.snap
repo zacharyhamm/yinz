@@ -16,10 +16,10 @@ layout {
             start_suspended true
         }
         pane size=10 {
-            plugin location="file:///tmp/%22my/cool%20cwd/plugin.scm"
+            plugin location="file:///tmp/%22my/cool%20cwd/plugin.kdl"
         }
         pane size=10 {
-            plugin location="file:///tmp/%22my/cool%20cwd/plugin.scm" {
+            plugin location="file:///tmp/%22my/cool%20cwd/plugin.kdl" {
                 "key 1\"\\" "val 1\"\\"
                 "key 2\"\\" "val 2\"\\"
             }

@@ -63,10 +63,15 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
         None
     };
     let _history = if selects(&selection, "yinz-steel") || selects(&selection, "yinz-plugin-host") {
-        cmd!(sh,"{cargo} build --locked --offline -p yinz-steel --example steel_history --features test-support").run().context("build historical Steel test worker")?;
-        let history =
-            run.retain_history(&crate::project_root().join("target/debug/examples/steel_history"))?;
-        Some(sh.push_env("YINZ_STEEL_HISTORY", history))
+        cmd!(sh,"{cargo} build --locked --offline -p yinz-steel --example worker --example steel_history --features test-support").run().context("build historical Steel test worker")?;
+        let examples = crate::project_root().join("target/debug/examples");
+        let history = run.retain_reference(&examples.join("steel_history"), "steel_history")?;
+        let reference = run.retain_reference(&examples.join("worker"), "steel_reference")?;
+        Some((
+            sh.push_env("YINZ_STEEL_HISTORY", history),
+            sh.push_env("YINZ_STEEL_REFERENCE", &reference),
+            sh.push_env("YINZ_STEEL_GENERATION", reference),
+        ))
     } else {
         None
     };

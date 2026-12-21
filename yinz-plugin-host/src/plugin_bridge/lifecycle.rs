@@ -50,8 +50,7 @@ fn make_plugin_url_path_safe(url: String) -> String {
 
 #[derive(Debug, Clone)]
 pub struct LoadingContext {
-    pub(crate) runner: Arc<dyn crate::runner::Runner>,
-    pub(crate) current_registry: crate::runner_registry::CurrentRegistry,
+    pub(crate) runner: Option<Arc<dyn crate::runner::Runner>>,
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
@@ -171,9 +170,7 @@ impl LoadingContext {
             let _ = slot.marker.set(marker);
         }
         let prepared = selection.runner.and_then(|runner| {
-            if let Some(runner) = runner {
-                self.runner = runner;
-            }
+            self.runner = Some(runner);
             self.declare_pane(&senders)
         });
         match prepared {
@@ -218,7 +215,11 @@ impl LoadingContext {
         {
             return Ok(true);
         }
-        let entry = self.runner.read_entry(
+        let runner = self
+            .runner
+            .as_ref()
+            .context("missing selected plugin runner")?;
+        let entry = runner.read_entry(
             &self.plugin_config,
             [
                 self.user_plugin_dir.as_deref(),
@@ -226,8 +227,7 @@ impl LoadingContext {
             ],
             &self.yinz_data_dir,
         )?;
-        let selected = self
-            .runner
+        let selected = runner
             .prepare(entry, true)
             .with_context(|| crate::plugin_loader::script_start_error(&self.plugin_config))?;
         let declared = selected.declaration.as_ref().map(|declaration| {
@@ -248,7 +248,7 @@ impl LoadingContext {
             let mut panes = self.panes.lock().unwrap();
             let (prepared, effects) = if ticket.reload {
                 panes.redeclare(self.plugin_id, ticket.load_id, declared)
-            } else if declared && self.runner.build().is_some() {
+            } else if declared && runner.build().is_some() {
                 panes.declare_built_pane(self.plugin_id, ticket.load_id)
             } else {
                 panes.declare(self.plugin_id, ticket.load_id, declared)
@@ -346,9 +346,13 @@ impl LoadingContext {
         }
 
         Ok(LoadingContext {
-            runner: plugin_bridge.runner.clone(),
+            #[cfg(not(test))]
+            runner: None,
+            #[cfg(test)]
+            runner: (plugin_config.manifest.is_none()
+                && matches!(plugin_config.location, RunPluginLocation::File(_)))
+            .then(|| plugin_bridge.runner.clone()),
             manifest_attempt: plugin_bridge.manifest_attempts.get(&plugin_id).cloned(),
-            current_registry: plugin_bridge.current_registry.clone(),
             registry: plugin_bridge.registry.clone(),
             #[cfg(test)]
             owned_steel: false,
@@ -558,7 +562,7 @@ impl PluginBridge {
         let _err_context = move || "failed to load plugin".to_string();
         let run = run.clone();
         if let Some(run) = &run {
-            self.remember_plugin_location(run);
+            yinz_runtime::plugin_location::validate_run(run)?;
         }
 
         let owned_tooltip = matches!(&pane,PaneRequest::Show(show) if show.owned_tooltip);
@@ -704,6 +708,10 @@ impl PluginBridge {
                         return Err(error);
                     },
                 };
+                #[cfg(test)]
+                if loading_context.runner.is_some() && self.worker_image.is_some() {
+                    loading_context.owned_steel = true;
+                }
                 loading_context.pane_ticket = Some(PaneTicket {
                     load_id,
                     reload: false,
@@ -910,16 +918,6 @@ impl PluginBridge {
                 self.unloaded_while_loading.lock().unwrap().insert(pid);
             }
             self.loading_plugins.retain(|(p_id, _)| *p_id != pid);
-            // Keep resolved sources only while a running, loading, or retry identity owns
-            // them. Configured declarations alone must not pin a stopped symlink's target.
-            let retained_locations: HashSet<_> = plugin_map
-                .list_plugins()
-                .into_values()
-                .chain(self.loading_plugins.iter().map(|(_, run)| run.clone()))
-                .map(|run| self.normalize_plugin(run).location)
-                .collect();
-            self.resolved_plugin_locations
-                .retain(|_, location| retained_locations.contains(location));
             (removed, pending_manifest, had_metadata)
         };
         self.cached_events_for_pending_plugins.remove(&pid);
@@ -1581,9 +1579,9 @@ impl PluginBridge {
         self.plugin_failed(plugin_id, Some(load_id), None, None, message, true)
     }
     pub fn reload_plugin(&mut self, run_plugin: &RunPlugin) -> Result<()> {
+        yinz_runtime::plugin_location::validate_run(run_plugin)?;
         let wanted = run_plugin.configuration.without_caller_context();
         self.check_build_target(run_plugin, (!wanted.is_empty()).then_some(&wanted))?;
-        self.remember_plugin_location(run_plugin);
         if let Some(id) = self.plugin_id_of_loading_plugin(run_plugin) {
             self.check_build(id)?;
             if let Some(loading) = self.run_plugin_of_loading_plugin_id(id) {

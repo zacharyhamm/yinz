@@ -4,7 +4,7 @@ fn asset_freezing_confines_paths_and_refuses_links_special_files() {
     use std::os::unix::{ffi::OsStrExt, fs::symlink};
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("static")).unwrap();
-    let source = temp.path().join("test.scm");
+    let source = temp.path().join("plugin.kdl");
     std::fs::write(&source, "").unwrap();
     std::fs::write(temp.path().join("static/app.js"), "old").unwrap();
     std::fs::write(temp.path().join("static/ignored.exe"), "skip").unwrap();
@@ -97,11 +97,11 @@ fn builtin_assets_remain_in_the_retained_generation_after_exchange() {
             fs::create_dir_all(root.join(directory)).unwrap();
             fs::write(root.join(directory).join("app.js"), bytes).unwrap();
         }
-        fs::write(root.join("sample.scm"), bytes).unwrap();
+        fs::write(root.join("plugin.kdl"), bytes).unwrap();
     };
-    let source = root.join("sample.scm");
+    let source = root.join("plugin.kdl");
     let assert_assets = |expected: &[u8]| {
-        // An SDK builtin has no source; a Scheme plugin publishes both kinds of directory.
+        // An SDK builtin has no source; a manifest plugin publishes both kinds of directory.
         for (source, directory) in [
             (None, "builtin:web/static"),
             (Some(source.as_path()), "builtin:web/static"),
@@ -111,7 +111,7 @@ fn builtin_assets_remain_in_the_retained_generation_after_exchange() {
             assert_eq!(&*files["app.js"].bytes, expected);
         }
         let files =
-            load_directory(data.path(), Some(&custom.join("site.scm")), "frontend").unwrap();
+            load_directory(data.path(), Some(&custom.join("plugin.kdl")), "frontend").unwrap();
         assert_eq!(&*files["app.js"].bytes, b"custom bytes");
     };
     let assert_invalid_site = || {
@@ -197,7 +197,7 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
     }
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
-    let source = root.join("sample.scm");
+    let source = root.join("plugin.kdl");
     let custom = root.join("static/private/custom.json");
     fs::create_dir_all(custom.parent().unwrap()).unwrap();
     fs::create_dir(root.join("static/public")).unwrap();
@@ -227,14 +227,17 @@ fn builtin_assets_remain_local_errors_when_a_file_is_unreadable() {
     set_mode(0o600);
     let _generation = pin_session_generation(data.path()).unwrap();
     set_mode(0o000);
-    fs::write(&source, "edited").unwrap();
+    fs::write(root.join("static/public/edit.js"), "edited").unwrap();
     assert_eq!(source_path(&source).unwrap(), source);
     assert_invalid_site(&source, "static/private");
 
     fs::rename(&root, data.path().join("backup")).unwrap();
     fs::create_dir(&root).unwrap();
     let retained = source_path(&source).unwrap();
-    assert_eq!(fs::read(&retained).unwrap(), b"edited");
+    assert_eq!(
+        fs::read(retained.with_file_name("static/public/edit.js")).unwrap(),
+        b"edited"
+    );
     let retained_asset = retained
         .with_file_name("static/private")
         .join("custom.json");

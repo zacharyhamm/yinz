@@ -766,7 +766,7 @@ fn layout_with_plugin_panes() {
                 plugin location="yinz:tab-bar"
             }
             pane {
-                plugin location="file:/path/to/my/plugin.scm"
+                plugin location="file:/path/to/my/plugin.kdl"
             }
             pane {
                 plugin location="yinz:status-bar" {
@@ -798,7 +798,7 @@ fn layout_with_plugin_panes() {
                     TiledPaneLayout {
                         run: Some(Run::Plugin(RunPluginOrAlias::RunPlugin(RunPlugin {
                             location: RunPluginLocation::File(PathBuf::from(
-                                "/path/to/my/plugin.scm",
+                                "/path/to/my/plugin.kdl",
                             )),
                             _allow_exec_host_cmd: false,
                             configuration: Default::default(),
@@ -2966,16 +2966,16 @@ fn run_plugin_location_parsing() {
                 plugin location="yinz:tab-bar"
             }
             pane {
-                plugin location="file:/path/to/my/plugin.scm"
+                plugin location="file:/path/to/my/plugin.kdl"
             }
             pane {
-                plugin location="file:plugin.scm"
+                plugin location="file:plugin.kdl"
             }
             pane {
-                plugin location="file:relative/with space/plugin.scm"
+                plugin location="file:relative/with space/plugin.kdl"
             }
             pane {
-                plugin location="file:///absolute/with space/plugin.scm"
+                plugin location="file:///absolute/with space/plugin.kdl"
             }
             pane {
                 plugin location="filepicker"
@@ -3002,7 +3002,7 @@ fn run_plugin_location_parsing() {
                         run: Some(Run::Plugin(RunPluginOrAlias::RunPlugin(RunPlugin {
                             _allow_exec_host_cmd: false,
                             location: RunPluginLocation::File(PathBuf::from(
-                                "/path/to/my/plugin.scm",
+                                "/path/to/my/plugin.kdl",
                             )),
                             configuration: Default::default(),
                             ..Default::default()
@@ -3013,7 +3013,7 @@ fn run_plugin_location_parsing() {
                         run: Some(Run::Plugin(RunPluginOrAlias::RunPlugin(RunPlugin {
                             _allow_exec_host_cmd: false,
                             location: RunPluginLocation::File(
-                                std::env::current_dir().unwrap().join("plugin.scm"),
+                                std::env::current_dir().unwrap().join("plugin.kdl"),
                             ),
                             configuration: Default::default(),
                             ..Default::default()
@@ -3026,7 +3026,7 @@ fn run_plugin_location_parsing() {
                             location: RunPluginLocation::File(
                                 std::env::current_dir()
                                     .unwrap()
-                                    .join("relative/with space/plugin.scm"),
+                                    .join("relative/with space/plugin.kdl"),
                             ),
                             configuration: Default::default(),
                             ..Default::default()
@@ -3037,7 +3037,7 @@ fn run_plugin_location_parsing() {
                         run: Some(Run::Plugin(RunPluginOrAlias::RunPlugin(RunPlugin {
                             _allow_exec_host_cmd: false,
                             location: RunPluginLocation::File(PathBuf::from(
-                                "/absolute/with space/plugin.scm",
+                                "/absolute/with space/plugin.kdl",
                             )),
                             configuration: Default::default(),
                             ..Default::default()
@@ -3464,18 +3464,18 @@ fn only_a_relative_file_url_reports_the_path_as_written() {
     let cwd = std::path::PathBuf::from("/some/where");
 
     let (location, relative) = yinz_runtime::plugin_location::parse_plugin_location_with_relative(
-        "file:keys.scm",
+        "file:keys/plugin.kdl",
         Some(cwd.clone()),
     )
     .unwrap();
-    assert_eq!(relative, Some(std::path::PathBuf::from("keys.scm")));
+    assert_eq!(relative, Some(std::path::PathBuf::from("keys/plugin.kdl")));
     assert_eq!(
         location,
-        RunPluginLocation::File(cwd.join("keys.scm")),
+        RunPluginLocation::File(cwd.join("keys/plugin.kdl")),
         "the location itself is still the absolute path everything downstream expects"
     );
 
-    for absolute in ["file:/etc/keys.scm", "file:~/keys.scm"] {
+    for absolute in ["file:/etc/keys/plugin.kdl", "file:~/keys/plugin.kdl"] {
         let (_, relative) = yinz_runtime::plugin_location::parse_plugin_location_with_relative(
             absolute,
             Some(cwd.clone()),
@@ -3645,13 +3645,14 @@ fn floating_pane_tabs_keep_their_child_cwds() {
 fn lazy_pane_tabs_preserve_plugin_directory_fallback_and_symlink_declarations() {
     let cwd = tempfile::tempdir().unwrap();
     let plugins = tempfile::tempdir().unwrap();
-    let source = "(void)";
-    let path = plugins.path().join("inactive.scm");
+    let source = "runner \"exec\"\ncommand \"demo\"\n";
+    let path = plugins.path().join("inactive/plugin.kdl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, source).unwrap();
-    let link = cwd.path().join("current # %.scm");
-    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let link = cwd.path().join("current # %/plugin.kdl");
+    std::os::unix::fs::symlink(path.parent().unwrap(), link.parent().unwrap()).unwrap();
     for location in [
-        "file:inactive.scm".to_owned(),
+        "file:inactive/plugin.kdl".to_owned(),
         url::Url::from_file_path(&link).unwrap().to_string(),
     ] {
         for floating in [false, true] {
@@ -3679,8 +3680,10 @@ fn lazy_pane_tabs_preserve_plugin_directory_fallback_and_symlink_declarations() 
             assert_eq!(descriptor.location, location);
             let plugin =
                 yinz_runtime::plugin_location::run_plugin_from_url(&descriptor.location).unwrap();
-            let config = crate::plugins::PluginConfig::from_run_plugin(&plugin).unwrap();
-            let (resolved, actual) = config.resolve_source(Some(plugins.path())).unwrap();
+            let config =
+                crate::plugins::PluginConfig::resolve_in(&plugin, [plugins.path()]).unwrap();
+            let resolved = config.manifest.unwrap().identity();
+            let actual = std::fs::read_to_string(&resolved).unwrap();
             assert_eq!(
                 resolved.canonicalize().unwrap(),
                 path.canonicalize().unwrap()

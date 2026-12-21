@@ -10,17 +10,15 @@ Declare repository plugins in the `plugins` block of your configuration:
 
 ```kdl
 plugins {
-    my-panel repo="https://github.com/example/yinz-panel.git" branch="main"
+    my-panel repo="https://github.com/example/yinz-panel.git" branch="main" entrypoint="plugin.kdl"
     panel repo="/home/alex/src/yinz-panel" entrypoint="tools/plugin.kdl"
-    local-tools repo="~/src/yinz-tools" entrypoint="src/main.scm" {
+    local-tools repo="~/src/yinz-tools" entrypoint="src/plugin.kdl" {
         greeting "Hello"
     }
 }
 ```
 
-Omitting `entrypoint` always selects `main.scm`, even when `plugin.kdl` is present.
-If only the manifest exists, Yinz reports the missing `main.scm`. Choose a relative
-Scheme file (`.scm`, `.ss`, or `.sld`) or explicitly name `plugin.kdl` at the root
+Specify a relative path ending in `plugin.kdl` at the root
 or in a subdirectory. The `panel` alias above selects the same manifest as
 `git://plugin?repo=%2Fhome%2Falex%2Fsrc%2Fyinz-panel&entrypoint=tools%2Fplugin.kdl`. The manifest's own
 `entrypoint` names the launch file relative to its directory. Both must stay
@@ -57,7 +55,6 @@ session instance IDs. A configured repository alias takes precedence when its
 name also spells a builtin tag or an instance ID. Use `plugins log plugin_N` with
 the same session selection to inspect an instance whose ID shares a repository
 alias. Keep any `--session NAME` before `plugins`.
-`yinz plugins check my-panel` checks installed Scheme source with the repository import boundary.
 For an explicit `plugin.kdl` entrypoint, `yinz plugins check panel` validates the
 local or installed pinned selection without fetching. The manifest directory is
 the launch directory and the repository bounds declared files. Use `--handshake`
@@ -70,8 +67,6 @@ Updates select a detached commit under `<data-dir>/plugin-repositories`. Aliases
 Yinz validates their configured entrypoints before selecting the new commit. A failed installation or update preserves the previous selection.
 Previous revisions remain on disk.
 
-For Scheme, the host reads the pane declaration once the repository resolves. A declared plugin's
-pane or layout animation appears then, and an undeclared plugin starts headless.
 A launch does not wait for the clone: it succeeds with the plugin's ID at once. Until the
 repository resolves the plugin has no pane, `LaunchOrFocusPlugin` finds it rather than
 starting a second clone, and closing it by ID unloads it and cancels the clone.
@@ -82,12 +77,7 @@ Reload the plugin explicitly to use the selected update. Configuration reload re
 Reload requires an existing identity. Use `plugins start` for an initial background launch.
 See [plugin lifecycle and permissions](PLUGINS.md) for identity selection, runtime status, and permission modals.
 
-## Imports and identity
-
-Use `require` with explicit relative Scheme imports inside the canonical repository root. A nested entrypoint can import `../shared.scm` within that root.
-Imports and entrypoints cannot escape the root through symlinks.
-The existing source, module graph, and runtime resource limits apply.
-The SDK is available without an import. Network imports and external packages are not available.
+## Identity
 
 The declared source identifies permissions and private data. Selecting another installed commit does not change that identity.
 Saved layouts preserve repository declarations with an encoded `git://plugin?repo=…&entrypoint=…` descriptor.
@@ -102,4 +92,3 @@ inside the installed revision, including a nested plugin directory. They
 can write artifacts there. Building does not update the selected commit or
 repoint `current`.
 There is no automatic reload, revision cleanup, or rollback command.
-Builtin Scheme sources must be installed in `<data-dir>/plugins/builtins/` with `cargo x install`.

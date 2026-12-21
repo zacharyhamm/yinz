@@ -983,29 +983,9 @@ fn subscribe_requires_pane_id() {
 }
 
 #[test]
-fn plugins_write_takes_a_name_a_file_and_the_two_flags() {
-    let parsed = try_parse_cli([
-        "yinz",
-        "plugins",
-        "write",
-        "keys",
-        "--file",
-        "/tmp/keys.scm",
-        "--overwrite",
-    ])
-    .unwrap();
-    match parsed.command {
-        Some(Command::Plugins(Plugins::Write {
-            name,
-            file,
-            overwrite,
-            no_check,
-        })) => {
-            assert_eq!(name, "keys");
-            assert_eq!(file, Some(PathBuf::from("/tmp/keys.scm")));
-            assert!(overwrite && !no_check);
-        },
-        other => panic!("expected plugins write, got {other:?}"),
+fn legacy_scheme_commands_are_removed() {
+    for command in ["write", "edit", "format", "test"] {
+        assert!(try_parse_cli(["yinz", "plugins", command, "keys"]).is_err());
     }
     assert!(try_parse_cli(["yinz", "plugins", "check"]).is_ok());
     assert!(try_parse_cli(["yinz", "plugins", "log", "keys", "-l", "5"]).is_ok());
@@ -1120,7 +1100,7 @@ fn neutral_agent_cli_keeps_hooks_separate_from_launchers() {
             "AGENT_OR_PLUGIN",
             "default (all) covers only built-in hook targets",
             "same source path to install, status and uninstall",
-            "Scheme file, plugin.kdl or plugin directory",
+            "plugin.kdl or plugin directory",
         ] {
             assert!(help.contains(phrase), "{help}");
         }

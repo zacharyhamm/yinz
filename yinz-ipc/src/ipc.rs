@@ -231,6 +231,7 @@ pub enum ClientToServerMsg {
     /// A retired action recognized only on incoming IPC bytes.
     #[serde(skip)]
     RetiredArrangePanesByProject,
+    RetiredPlugin(String),
     Action {
         action: Action,
         terminal_id: Option<yinz_types::internal_ids::TerminalId>,
@@ -1200,7 +1201,21 @@ fn convert_client_message(
     {
         return Ok(ClientToServerMsg::RetiredArrangePanesByProject);
     }
-    message.try_into().context("convert IPC client message")
+    let action = matches!(message.message, Some(Action(_)));
+    match ClientToServerMsg::try_from(message) {
+        Err(error)
+            if action
+                && matches!(
+                    error.downcast_ref(),
+                    Some(
+                        yinz_types::input::plugins::PluginsConfigError::UnsupportedSchemePlugin(_)
+                    )
+                ) =>
+        {
+            Ok(ClientToServerMsg::RetiredPlugin(format!("{error:#}")))
+        },
+        result => result.context("convert IPC client message"),
+    }
 }
 
 /// Match one historical field-9 envelope and one exact field-164 Action. The stock frame fits

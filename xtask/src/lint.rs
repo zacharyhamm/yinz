@@ -43,7 +43,7 @@ pub fn lint(sh: &Shell, flags: flags::Lint) -> anyhow::Result<()> {
         println!("\n{}", msg);
         return Err(anyhow!("lints failed")).context(err_context);
     }
-    crate::authoring::lint(sh)
+    Ok(())
 }
 
 fn check_clippy() -> anyhow::Result<PathBuf> {

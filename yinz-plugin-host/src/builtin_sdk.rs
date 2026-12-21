@@ -27,7 +27,9 @@ impl Runner for Sdk {
     fn read_entry(&self, _: &PluginConfig, _: [Option<&Path>; 2], _: &Path) -> Result<Entry> {
         Ok(Entry {
             path: self.tag.into(),
+            #[cfg(test)]
             source: None,
+            #[cfg(test)]
             guard: None,
         })
     }
@@ -35,6 +37,7 @@ impl Runner for Sdk {
     fn prepare(&self, entry: Entry, _: bool) -> Result<PreparedEntry> {
         Ok(PreparedEntry {
             path: entry.path,
+            #[cfg(test)]
             source: None,
             guard: None,
             declaration: Some(self.pane.clone()),

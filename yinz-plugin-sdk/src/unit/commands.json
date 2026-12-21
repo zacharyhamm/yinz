@@ -42,7 +42,7 @@
   "Ctrl:c": {"GoToTabName": "my tab name"},
   "Ctrl:d": {"FocusOrCreateTab": "my tab name"},
   "Ctrl:e": {"GoToTab": 2},
-  "Ctrl:f": {"StartOrReloadPlugin": "file:/path/to/my/plugin.scm"},
+  "Ctrl:f": {"StartOrReloadPlugin": "file:/path/to/my/plugin.kdl"},
   "Ctrl:o": {"SwitchTabTo": 1},
   "Ctrl:q": {"ShowSelf": false},
   "Ctrl:r": {"CloseTerminalPane": 1},

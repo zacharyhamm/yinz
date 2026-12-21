@@ -986,28 +986,28 @@ fn confirmation_shows_the_action_that_overrides_a_new_chord() {
 fn wider_plugin_save_corrects_the_session_exclusion_before_approval() {
     let mut state = snapshot(section(
         "load_plugins",
-        vec![leaf("yinz:strider"), leaf("file:///b.scm")],
+        vec![leaf("yinz:strider"), leaf("file:///b/plugin.kdl")],
     ));
     state.saved[0].children.pop();
     state
         .templates
-        .insert("load_plugins".into(), vec![leaf("file:/a.scm")]);
+        .insert("load_plugins".into(), vec![leaf("file:/a/plugin.kdl")]);
     let mut editor = Editor::open(state, "load_plugins");
     editor.choose_all(&["add", "template:0"]);
-    editor.submit(json!({"name":"file:/a.scm"}));
+    editor.submit(json!({"name":"file:/a/plugin.kdl"}));
     editor.choose("save");
     assert!(
         editor.view["description"]
             .as_str()
             .unwrap()
-            .contains(&escape_literal("file:///b.scm")),
+            .contains(&escape_literal("file:///b/plugin.kdl")),
         "{}",
         editor.view
     );
     editor.respell = |section| {
         for plugin in &mut section.children {
-            if plugin.name == "file:/a.scm" {
-                plugin.name = "file:///a.scm".into();
+            if plugin.name == "file:/a/plugin.kdl" {
+                plugin.name = "file:///a/plugin.kdl".into();
             }
         }
     };
@@ -1016,7 +1016,7 @@ fn wider_plugin_save_corrects_the_session_exclusion_before_approval() {
     assert_eq!(
         editor.view["description"],
         escape_literal(
-            "load_plugins / file:///b.scm, saved configuration: not set (after saving: present)"
+            "load_plugins / file:///b/plugin.kdl, saved configuration: not set (after saving: present)"
         )
     );
     editor.approve();

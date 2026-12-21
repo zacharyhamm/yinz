@@ -86,6 +86,23 @@ The listener binds to loopback. For access from a phone, expose it to your
 tailnet with Tailscale Serve, never Funnel. Setup, security policy, the builtin
 app's behavior and `yinz web status` are documented in [WEB.md](docs/WEB.md).
 
+## Migrating from Steel
+
+External Scheme plugins and the Steel SDK have been retired. Yinz leaves
+`.scm`, `.ss` and `.sld` files in place and ignores them during discovery.
+An explicit script reference fails even if a manifest has the same name.
+Keep your original files until you have verified the replacement.
+
+Port the plugin to the Rust SDK or a public v1 runner. Declare its command,
+pane, workers, permissions and any agent provider JSON in `plugin.kdl`.
+Use native tools to edit, format and test the code. Run
+`yinz plugins check ./panel/plugin.kdl` before loading it.
+Update aliases, background loads, hooks, keybindings, layouts, saved session
+inputs and remote launch commands on each host. Git aliases need an explicit
+`entrypoint="plugin.kdl"` or a relative path such as `src/plugin.kdl`.
+For web customization, set the builtin web alias title or configure
+`web { plugin "…" }` with a manifest that publishes the site.
+
 ## Install
 
 Download the archive for your platform and `SHA256SUMS` from

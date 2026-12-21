@@ -16,7 +16,9 @@ use yinz_types::pane_declaration::PaneDeclaration;
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub path: PathBuf,
+    #[cfg(test)]
     pub source: Option<Arc<str>>,
+    #[cfg(test)]
     /// Keep the selected installation stable through evaluation, including
     /// each asynchronous worker's first evaluation.
     pub guard: Option<Arc<File>>,
@@ -25,6 +27,7 @@ pub(crate) struct Entry {
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedEntry {
     pub path: PathBuf,
+    #[cfg(test)]
     pub source: Option<Arc<str>>,
     pub guard: Option<Arc<File>>,
     /// Unknown or unscanned is distinct from a known headless declaration.

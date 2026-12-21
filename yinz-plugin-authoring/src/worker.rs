@@ -1,9 +1,4 @@
-//! The compilation worker's protocol, and the client side of it.
-//!
-//! Authoring and provider inspection execute in a disposable, bounded process.
-//! The server binary re-executes with [`ARG`]; this client supervises its lifetime
-//! and exchanges framed JSON without linking the guest interpreter.
-use serde::{Deserialize, Serialize};
+//! Executable pinning and bounded subprocess supervision.
 use std::{
     io::{Read, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
@@ -13,7 +8,6 @@ use std::{
 };
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::own_binary::{generation_identity, VerifiedImage};
-use yinz_types::authoring::{PluginCheckMode, PluginCheckReport};
 
 /// Call while holding the installation's shared data lock, before snapshotting
 /// builtin sources or pinning workers. Explicit test executables are independent
@@ -25,83 +19,11 @@ pub fn verify_server_generation() -> Result<()> {
     generation_identity::verify(&unpinned_server_executable()?)
 }
 
-/// The first argument that turns the server binary into a compilation worker.
-pub const ARG: &str = "--plugin-compilation-worker";
-/// The first argument of a `yinz plugins test` worker, which `yinz-plugin-host` spawns and
-/// dispatches. Compilation workers started inside one stay in its process group.
-pub const PLUGIN_TEST_WORKER_ARG: &str = "--plugin-test-worker";
 /// The bound on every request and response, in bytes: an IPC frame.
 pub const MAX: usize = yinz_runtime::consts::MAX_IPC_FRAME_LEN;
+#[cfg(test)]
 const DEADLINE: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Serialize, Deserialize)]
-pub enum Operation {
-    Analyze,
-    Check(PluginCheckMode),
-    AgentProvider,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Request {
-    pub operation: Operation,
-    pub path: PathBuf,
-    pub source: String,
-    #[serde(default)]
-    pub root: Option<PathBuf>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum Output {
-    Analysis(PluginCheckReport),
-    AgentProvider(yinz_types::agent::provider::AgentProvider),
-}
-
-pub type Response = std::result::Result<Output, String>;
-
-/// Evaluate a Scheme plugin's provider descriptor in the confined, bounded worker.
-/// Module initialization cannot invoke host commands; its load callback is never run.
-pub fn agent_provider(
-    path: &Path,
-    source: &str,
-) -> Result<yinz_types::agent::provider::AgentProvider> {
-    match request(path, source, Operation::AgentProvider, None)? {
-        Output::AgentProvider(provider) => Ok(provider),
-        _ => bail!("agent provider worker returned the wrong operation"),
-    }
-}
-
-pub fn analyze(path: &Path, source: &str) -> Result<PluginCheckReport> {
-    match request(path, source, Operation::Analyze, None)? {
-        Output::Analysis(report) => Ok(report),
-        _ => bail!(
-            "analysis compilation worker for {} returned the wrong operation",
-            path.display()
-        ),
-    }
-}
-
-/// Fails when the worker does; [`crate::analysis::check`] reports that as a diagnostic instead.
-pub(crate) fn check(path: &Path, source: &str, mode: PluginCheckMode) -> Result<PluginCheckReport> {
-    check_with_root(path, source, mode, None)
-}
-
-pub(crate) fn check_with_root(
-    path: &Path,
-    source: &str,
-    mode: PluginCheckMode,
-    root: Option<&Path>,
-) -> Result<PluginCheckReport> {
-    match request(path, source, Operation::Check(mode), root)? {
-        Output::Analysis(report) => Ok(report),
-        _ => bail!("authoring worker returned the wrong operation"),
-    }
-}
-
-fn inside_worker() -> bool {
-    std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ARG))
-}
-
-/// The production executable used by compiler and plugin runtime workers.
 pub fn server_executable() -> Result<PathBuf> {
     if let Some(pinned) = PINNED_EXECUTABLE
         .lock()
@@ -117,13 +39,7 @@ pub fn server_executable() -> Result<PathBuf> {
 fn unpinned_server_executable() -> Result<PathBuf> {
     let binary = std::env::var_os("YINZ_COMPILATION_WORKER")
         .map(PathBuf::from)
-        .or_else(|| {
-            if inside_worker() {
-                std::env::current_exe().ok()
-            } else {
-                yinz_runtime::own_binary::server_binary().cloned()
-            }
-        })
+        .or_else(|| yinz_runtime::own_binary::server_binary().cloned())
         .context("resolve server executable")?;
     // Direct cargo/libtest launches must opt in with the freshly built executable.
     if binary.parent().is_some_and(|dir| dir.ends_with("deps")) {
@@ -269,23 +185,6 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
     })
 }
 
-fn request(path: &Path, source: &str, operation: Operation, root: Option<&Path>) -> Result<Output> {
-    let context = format!("{operation:?} compilation worker for {}", path.display());
-    (|| {
-        crate::limits::check_source(path, source)?;
-        let request = Request {
-            operation,
-            path: path.to_owned(),
-            source: source.to_owned(),
-            root: root.map(Path::to_owned),
-        };
-        let input = serde_json::to_vec(&request).context("encode request")?;
-        let binary = server_executable()?;
-        exchange(Command::new(binary).arg(ARG), &input, DEADLINE)
-    })()
-    .with_context(|| context)
-}
-
 /// How many workers this process has spawned. Tests assert deltas against it, never
 /// absolutes: under `cargo test` every test in the binary shares the counter.
 static SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -343,7 +242,8 @@ fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>) -> Result<bool> {
     }
 }
 
-fn exchange(command: &mut Command, input: &[u8], timeout: Duration) -> Result<Output> {
+#[cfg(test)]
+fn exchange(command: &mut Command, input: &[u8], timeout: Duration) -> Result<serde_json::Value> {
     exchange_cancel(command, input, timeout, None)
 }
 
@@ -383,14 +283,8 @@ pub fn supervise_cancel(
         bail!("worker request exceeds frame limit");
     }
     let deadline = Instant::now() + timeout;
-    // Compilation inside a test stays in the test worker's group so cancellation
-    // reaps the complete test tree, including any compiler descendants.
-    let owns_group = !inside_worker()
-        && std::env::args_os().nth(1).as_deref()
-            != Some(std::ffi::OsStr::new(PLUGIN_TEST_WORKER_ARG));
-    if owns_group {
-        command.process_group(0);
-    }
+    command.process_group(0);
+    let owns_group = true;
     let mut child = Reap(
         command
             .stdin(Stdio::piped())

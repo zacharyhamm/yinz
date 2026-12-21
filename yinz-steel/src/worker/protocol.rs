@@ -359,6 +359,7 @@ pub(super) fn frame_error(error: FrameError, phase: Phase) -> anyhow::Error {
 }
 
 pub(super) trait FrameIo: Send + Sync + 'static {
+    #[cfg(any(test, feature = "test-support"))]
     fn wire(&self) -> Option<&std::sync::Mutex<super::server::Wire>> {
         None
     }

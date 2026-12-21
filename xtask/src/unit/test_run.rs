@@ -117,7 +117,7 @@ fn v1_retained_worker_and_history_have_distinct_owners() {
     let run = TestRun::new().unwrap();
     let binary = std::env::current_exe().unwrap();
     let main = run.retain_worker(&binary).unwrap();
-    let history = run.retain_history(&binary).unwrap();
+    let history = run.retain_reference(&binary, "steel_history").unwrap();
     assert_ne!(main, history);
     for worker in [&main, &history] {
         let m = worker.symlink_metadata().unwrap();

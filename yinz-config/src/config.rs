@@ -372,7 +372,7 @@ impl ConfigError {
 /// Merge `fragment`'s top-level nodes into `managed`: a node replaces the one of the same
 /// name, unless both have children, in which case the children are merged one level deep. A
 /// child replaces the one with the same name - `agent_exit ""` replaces `agent_exit
-/// "file:a.scm"` - except under `keybinds`, where the positional arguments are part of a
+/// "file:a/plugin.kdl"` - except under `keybinds`, where the positional arguments are part of a
 /// block's identity: `shared_except "locked"` and `shared_except "normal" "locked"` are
 /// different blocks, and one `keybinds` holds several of each, while `normal
 /// clear-defaults=true` replaces `normal`. The loaders read children in document

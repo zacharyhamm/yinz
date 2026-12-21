@@ -31,11 +31,11 @@ fn load_new_plugin_resolves_source_and_default_cwd_for_both_placements() {
     let selected = root.join("雪 and spaces");
     for path in [&startup, &selected] {
         std::fs::create_dir(path).unwrap();
-        std::fs::write(path.join("plugin.scm"), "").unwrap();
+        std::fs::write(path.join("plugin.kdl"), "").unwrap();
     }
     for background in [false, true] {
         for cwd in [None, Some(selected.clone())] {
-            for url in ["file:./plugin.scm", "plain-alias", "cwd-alias"] {
+            for url in ["file:./plugin.kdl", "plain-alias", "cwd-alias"] {
                 let mut env = crate::test_env::test_env();
                 env.plugin_cwd = startup.clone();
                 env.client_id = crate::ClientId::new(2);
@@ -49,7 +49,7 @@ fn load_new_plugin_resolves_source_and_default_cwd_for_both_placements() {
                     aliases.aliases.insert(
                         name.into(),
                         yinz_types::input::layout::RunPlugin {
-                            location: RunPluginLocation::File(startup.join("plugin.scm")),
+                            location: RunPluginLocation::File(startup.join("plugin.kdl")),
                             initial_cwd,
                             ..Default::default()
                         },
@@ -104,7 +104,7 @@ fn load_new_plugin_resolves_source_and_default_cwd_for_both_placements() {
                 };
                 assert_eq!(
                     run.get_run_plugin().unwrap().location,
-                    RunPluginLocation::File(source_dir.join("plugin.scm").canonicalize().unwrap())
+                    RunPluginLocation::File(source_dir.join("plugin.kdl").canonicalize().unwrap())
                 );
             }
         }

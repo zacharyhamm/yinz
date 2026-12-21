@@ -12,7 +12,7 @@ use yinz_types::{
 fn git_plugins_survive_saved_layouts() {
     let location = RunPluginLocation::Git(GitPlugin {
         repo: "git@example.com:team/panel.git".into(),
-        entrypoint: "src/my panel.scm".into(),
+        entrypoint: "src/my panel/plugin.kdl".into(),
         revision: Some(GitRevision::Tag("v1".into())),
     });
     let run = Run::Plugin(RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -51,6 +51,19 @@ fn git_plugins_survive_saved_layouts() {
         assert_eq!(
             restored.unwrap().get_run_plugin().unwrap().location,
             location
+        );
+    }
+}
+
+#[test]
+fn legacy_scheme_saved_layout_refuses_retired_locations() {
+    for location in ["file:/old.scm", "file:old.ss", "file:old.sld"] {
+        let raw = format!("layout {{ pane {{ plugin location=\"{location}\"; }}; }}");
+        let error = yinz_config::kdl::layout::from_kdl(&raw, None, None, None).unwrap_err();
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("old.") && message.contains("plugin.kdl"),
+            "{message}"
         );
     }
 }

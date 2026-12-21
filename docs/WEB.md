@@ -363,10 +363,7 @@ are installed separately. A `web.scm` left in `plugins/builtins/` by an older
 installation is ignored.
 
 Replace the plugin with `web { plugin "…" }` to customize the app. The builtin
-has no render hooks. A custom Steel plugin gets the same routes, pages and
-overridable hooks from
-[`yinz-web-agent-app`](PLUGIN_SDK.md#standard-agent-app), which the builtin
-does not call.
+has no render hooks. For a custom site, use a v1 manifest with RunCommands and publish the pages and assets from your own runner. See the [Rust examples](PLUGINS.md#rust-manifest-examples).
 
 The only plugin configuration the app reads is `title`: 1–64 characters, not
 blank and without control characters. Anything else keeps the default `yinz`.
@@ -1026,9 +1023,7 @@ are recorded in the implementation evidence, not here.
 | --- | --- | --- | --- |
 | Builtin plugin: publication, routes, replies, expiry and unload | `cargo x test -- -p yinz-builtins --features web-render --no-tests fail -E 'test(/web/)'` | The Rust `web` plugin, its actions and page rendering in the SDK harness | Every host command: `AgentView` replies, `HttpRespond`, `HttpAssets`, `HttpPublish`; timers |
 | Builtin request decoding and SDK parity | `cargo x test -p yinz-plugin-host -E 'test(/web_routes/)'` | Production decoder and the Rust and Steel apps' requests and responses | Agent-view replies |
-| Public Steel app: routes, hooks, sections and pages | `cargo x test -p yinz-plugin-host -E 'test(scheme_web_agent_app_unit)'` | `yinz-web-agent-app` and the custom fixtures in a plugin worker | Every host command, as above |
 | Builtin loading | `cargo x test -p yinz-plugin-host -E 'test(migrated_builtins_load_through_the_real_host_dispatcher)'` | Host dispatcher publishing the installed `web` tree | No listener |
-| SDK installation and JSON checks | `cargo x test -p yinz-steel -E 'test(/web/)'` | Steel runtime | Host command sink |
 | Static tree | `cargo x test -p yinz --bin yinz -E 'test(/web_tests::/)'` | Shipped `web/static` files: installation, served-file allowlist and limits, page and manifest references, import graph, vendor provenance and digests, the single HTML sink, CSP-safe templates | — |
 | Retained builtin assets | `cargo x test -p yinz-runtime -E 'test(nested_static_assets_survive_exchange_without_unserved_records)'` | Nested `web/static` files across installation exchange | Temporary data directory |
 | Frontend logic | `node --test yinz-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs` | `api.js`, `app-route.js`, `section-host.js`, `timeline.js`, `submission.js`, `push.js` | Injected fetch, storage, clocks, timers and section modules |

@@ -773,6 +773,12 @@ pub fn adopt_tab_here_with_recovery(
     hold: Option<PaneWarpHold>,
     timeout: Duration,
 ) -> Result<String> {
+    yinz_runtime::plugin_location::validate_layout_plugins(
+        Some(&payload.tiled_layout),
+        &payload.floating_layout,
+        &Default::default(),
+    )
+    .context("validate incoming tab before terminal adoption")?;
     let started_at = std::time::Instant::now();
     let (response_sender, response_receiver) = crossbeam::channel::unbounded();
     senders

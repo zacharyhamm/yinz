@@ -355,7 +355,7 @@ plugins {
 }
 
 // Plugins to load in the background when a new session starts
-// eg. "file:/path/to/my-plugin.scm"
+// eg. "file:/path/to/my-plugin/plugin.kdl"
 load_plugins {
     yinz:link
     agent-service

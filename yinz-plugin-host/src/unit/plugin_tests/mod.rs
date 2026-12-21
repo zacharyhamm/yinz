@@ -1,7 +1,6 @@
 pub(crate) mod reference_trace;
 use super::plugin_thread_main;
 use insta::assert_snapshot;
-use lazy_static::lazy_static;
 use serial_test::serial;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -39,7 +38,6 @@ use yinz_bus::pty::PtyInstruction;
 use yinz_bus::pty::PtyNewTabRequest;
 use yinz_bus::pty_writer::PtyWriteInstruction;
 use yinz_bus::screen::{AddPluginRequest, NewFloatingPluginPaneRequest};
-use yinz_config::permission::PermissionCache;
 use yinz_runtime::channels::{self, ChannelWithContext, Receiver};
 use yinz_types::input::plugins::PluginAliases;
 use yinz_types::pane_size::Size;
@@ -88,7 +86,7 @@ fn permissions_and_log_until_disconnect(
                      Fixture in use: {}",
                     FAKE_SCREEN_RECV_TIMEOUT,
                     log.lock().len(),
-                    *PLUGIN_FIXTURE
+                    "SDK runner"
                 ),
             }
         })
@@ -117,21 +115,6 @@ pub(crate) fn log_until_disconnect<T: Send + 'static>(
             }
         })
         .unwrap()
-}
-
-/// The instruction a producer's event becomes on the plugin channel, for a test that writes
-/// to that channel directly: a `PluginEvent` for the runtime `generation` names, or a plain
-/// `Update` without one. It never passes through the runtime's reply mailbox.
-fn raw_plugin_event(
-    plugin_id: yinz_types::internal_ids::PluginId,
-    client_id: ClientId,
-    generation: Option<u64>,
-    event: Event,
-) -> PluginInstruction {
-    match generation {
-        Some(generation) => PluginInstruction::PluginEvent(plugin_id, client_id, generation, event),
-        None => PluginInstruction::Update(vec![(Some(plugin_id), Some(client_id), event)]),
-    }
 }
 
 /// A rendered frame as text, with the plugin's `\n\r` line endings folded to `\n`.
@@ -182,7 +165,7 @@ fn describe_renders(instructions: &[ScreenInstruction]) -> String {
         instructions.len(),
         summary,
         rendered_assets(instructions),
-        *PLUGIN_FIXTURE
+        "SDK runner"
     )
 }
 
@@ -218,23 +201,6 @@ fn render_within(
 /// Blocks until `plugin_id` has finished with an event one way or another: a frame containing
 /// one of `outcomes` was rendered, or the guest trapped and the host reported the crash.
 ///
-/// For a key whose handling ends in a frame that names its outcome, list every outcome the
-/// fixture can print - the success too - so that a wrongly permitted command gets past this wait
-/// and fails on the assertion that names it, not on a timeout. The crash is listened for as well
-/// so that a guest which does trap fails the assertion after this wait, not the wait itself.
-fn wait_for_plugin_to_handle(
-    log: &Watched<Vec<ScreenInstruction>>,
-    plugin_id: yinz_types::internal_ids::PluginId,
-    outcomes: &[&str],
-) {
-    log.wait_until_described(
-        &format!("plugin {plugin_id} to render one of {outcomes:?} or to report a crash"),
-        default_timeout(),
-        |instructions| handled(instructions, plugin_id, outcomes),
-        |log| describe_renders(log),
-    )
-}
-
 fn handled(
     instructions: &[ScreenInstruction],
     plugin_id: crate::PluginId,
@@ -429,24 +395,12 @@ fn owned_services(
     let default_shell = PathBuf::from(".");
     let default_shell_action = None;
     let mut plugin_aliases = PluginAliases::default();
-    plugin_aliases.aliases.insert(
-        "fixture_plugin_for_tests".to_owned(),
-        yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", *PLUGIN_FIXTURE))
-            .unwrap(),
-    );
     if user_plugin_dir.join("commands/plugin.kdl").is_file() {
         plugin_aliases.aliases.insert(
             "commands_peer".into(),
             yinz_runtime::plugin_location::run_plugin_from_url("file:commands/plugin.kdl").unwrap(),
         );
     }
-    let mut modal_fixture =
-        yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", *PLUGIN_FIXTURE))
-            .unwrap();
-    modal_fixture.configuration.insert("modal", "true");
-    plugin_aliases
-        .aliases
-        .insert("modal_fixture_plugin_for_tests".to_owned(), modal_fixture);
     // The bridge is built on the plugin thread, so the calling test's executor size goes with it.
     let executor_threads = crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(std::cell::Cell::get);
     let plugin_thread = std::thread::Builder::new()
@@ -843,12 +797,6 @@ fn external_fixture(dir: &std::path::Path, permissions: &[PermissionType]) -> Pa
     yinz_test_support::stage_sdk_peer(dir, "commands", &manifest)
 }
 
-/// The checked-in Scheme fixture stays outside the production builtin source tree.
-fn plugin_fixture_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../yinz-steel/fixtures/fixture-plugin-for-tests.scm")
-}
-
 fn probe(dir: &std::path::Path, grant: &str) -> PathBuf {
     let manifest = if grant.is_empty() {
         "pane".into()
@@ -856,10 +804,6 @@ fn probe(dir: &std::path::Path, grant: &str) -> PathBuf {
         format!("pane\npermissions \"{grant}\"")
     };
     yinz_test_support::stage_sdk_peer(dir, "probe", &manifest)
-}
-
-lazy_static! {
-    static ref PLUGIN_FIXTURE: String = plugin_fixture_path().display().to_string();
 }
 
 // =====================================================================
@@ -885,18 +829,10 @@ mod pane_id_commands;
 mod permissions;
 mod plugin_lifecycle_commands;
 mod run_and_pipe_commands;
-mod runaway;
 mod script_harness;
 mod script_plugins;
 mod self_and_pane_commands;
-mod steel_binary;
-mod steel_cleanup;
-mod steel_data;
 mod steel_filesystem;
-mod steel_lifecycle;
-mod steel_plugins;
-mod steel_services;
-mod steel_sources;
 mod tab_commands;
 
 mod agent_exit_parity;
@@ -915,8 +851,6 @@ mod project_store_parity;
 mod new_agent_parity;
 
 mod agent_service_parity;
-
-mod steel_workers;
 
 mod bar_parity;
 

@@ -327,8 +327,15 @@ mod native {
             },
             Some("agent-harness") => return Ok(run(super::external::Agent::default())?),
             Some(
-                mode @ ("site" | "sections" | "annotations" | "publisher" | "custom"
-                | "unpublished" | "unpublishable"),
+                mode @ ("site"
+                | "sections"
+                | "annotations"
+                | "publisher"
+                | "custom"
+                | "unpublished"
+                | "unpublishable"
+                | "permission-peer"
+                | "permission-selected"),
             ) => {
                 return Ok(run(super::site::Site {
                     mode: mode.into(),
@@ -400,6 +407,7 @@ mod native {
             Some(
                 mode @ ("peer-failure" | "hold" | "owned" | "crash" | "claims" | "layout-import"),
             ) => return Ok(run(super::peers::BridgeProbe(mode.into()))?),
+            Some("hook-pane") => return Ok(run(super::peers::TabReporter::<true>("hook".into()))?),
             Some("exit-hook") => {
                 return Ok(run(super::peers::TabReporter::<false>(String::new()))?)
             },

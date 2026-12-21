@@ -5,7 +5,7 @@ use yinz_layout_types::git_plugin::{GitPlugin, GitRevision};
 use yinz_layout_types::plugins::{plugin_entry, PluginEntry, DEFAULT_GIT_ENTRY};
 
 pub(super) const INVALID_ENTRYPOINT: &str =
-    "entrypoint must be a relative Scheme file inside the repository";
+    "Scheme plugins (including implicit main.scm) are no longer supported. Specify an explicit relative plugin.kdl inside the repository";
 
 /// Check a Git plugin declaration: its repository, entrypoint and revision.
 pub fn validate_git_plugin(plugin: &GitPlugin) -> Result<(), &'static str> {
@@ -30,10 +30,7 @@ pub fn validate_git_plugin(plugin: &GitPlugin) -> Result<(), &'static str> {
             .entrypoint
             .components()
             .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
-        || !matches!(
-            plugin_entry(&plugin.entrypoint),
-            PluginEntry::Steel | PluginEntry::Manifest
-        )
+        || !matches!(plugin_entry(&plugin.entrypoint), PluginEntry::Manifest)
     {
         return Err(INVALID_ENTRYPOINT);
     }
@@ -72,8 +69,14 @@ pub fn validate_git_plugin(plugin: &GitPlugin) -> Result<(), &'static str> {
 }
 
 /// Parse a `git://plugin?...` descriptor, as written by [`GitPlugin::descriptor`], and validate
-/// it. An unspecified entrypoint defaults to `main.scm`.
+/// it. Missing entries retain their retired spelling for validation.
 pub fn git_plugin_from_descriptor(value: &str) -> Result<GitPlugin, &'static str> {
+    let plugin = parse_descriptor(value)?;
+    validate_git_plugin(&plugin)?;
+    Ok(plugin)
+}
+
+pub(super) fn parse_descriptor(value: &str) -> Result<GitPlugin, &'static str> {
     let url = Url::parse(value).map_err(|_| "invalid Git plugin descriptor")?;
     if url.scheme() != "git"
         || url.host_str() != Some("plugin")
@@ -109,6 +112,5 @@ pub fn git_plugin_from_descriptor(value: &str) -> Result<GitPlugin, &'static str
         entrypoint: entrypoint.unwrap_or_else(|| Path::new(DEFAULT_GIT_ENTRY).to_owned()),
         revision,
     };
-    validate_git_plugin(&plugin)?;
     Ok(plugin)
 }

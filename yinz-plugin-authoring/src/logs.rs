@@ -1,10 +1,10 @@
 //! Source-aware log selection, shared by the CLI and plugin host.
 use std::path::{Path, PathBuf};
-use yinz_config::plugins::{FileSelection, PluginConfig};
+use yinz_config::plugins::PluginConfig;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::input::{
     layout::{RunPlugin, RunPluginLocation},
-    plugins::{plugin_entry, PluginAliases, PluginEntry},
+    plugins::PluginAliases,
 };
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -73,7 +73,6 @@ pub enum LogTarget {
     File(PathBuf),
     Repository(String),
     Builtin(String),
-    Legacy(PathBuf),
 }
 
 /// Resolve explicit filesystem targets without canonicalizing or requiring a source file.
@@ -100,18 +99,19 @@ pub fn resolve_log_target(
     aliases: &PluginAliases,
     cwd: &Path,
 ) -> Result<LogTarget> {
+    yinz_runtime::plugin_location::validate_path(Path::new(name))?;
     let roots = [dir, site].into_iter().flatten();
     if let Some(plugin) = aliases.aliases.get(name) {
         return Ok(match &plugin.location {
-            RunPluginLocation::File(path) => {
+            RunPluginLocation::File(_) => {
                 let config = PluginConfig::select_in(plugin, roots.clone())
                     .context("resolve file alias configuration")?;
-                if let Some(manifest) = config.local_manifest() {
-                    return Ok(LogTarget::File(manifest.identity()));
-                }
-                let resolved = config.resolve_source_in(roots).map(|(path, _)| path);
-                // Keep diagnostics accessible when the source can no longer be read.
-                LogTarget::File(source_path(resolved.as_deref().unwrap_or(path), cwd))
+                LogTarget::File(
+                    config
+                        .local_manifest()
+                        .context("expected plugin.kdl")?
+                        .identity(),
+                )
             },
             RunPluginLocation::Git(repository) => LogTarget::Repository(repository.descriptor()),
             RunPluginLocation::Yinz(tag) => LogTarget::Builtin(tag.to_string()),
@@ -129,37 +129,10 @@ pub fn resolve_log_target(
             ..Default::default()
         })
     };
-    if let Some(run) = probe
-        && let RunPluginLocation::File(path) = &run.location
-    {
-        // Only a manifest may redirect explicit history. A missing script still
-        // owns its original diagnostics even if another root has a namesake.
-        let declared = run.declared_path.as_ref().unwrap_or(path);
-        match PluginConfig::select_file(&run, roots.clone()) {
-            Ok(FileSelection::Manifest(manifest)) => {
-                return Ok(LogTarget::File(manifest.identity()))
-            },
-            Ok(FileSelection::Steel(_)) => {},
-            // Even a Scheme-suffixed directory requires a manifest. Keep the
-            // selector's first error when that directory is in a fallback root.
-            Err(_)
-                if plugin_entry(declared) == PluginEntry::Steel
-                    && !declared.is_dir()
-                    && !run.relative_path.as_ref().is_some_and(|relative| {
-                        roots.clone().any(|root| root.join(relative).is_dir())
-                    }) => {},
-            Err(error) => {
-                // A link with an unrecognized name can still point to a Scheme source.
-                if plugin_entry(declared) == PluginEntry::Other && declared.is_file() {
-                    let source = source_path(declared, cwd);
-                    if plugin_entry(&source) == PluginEntry::Steel {
-                        return Ok(LogTarget::File(source));
-                    }
-                }
-                return Err(error).context("resolve plugin manifest");
-            },
-        }
-        return Ok(LogTarget::File(source_path(path, cwd)));
+    if let Some(run) = probe {
+        let selection =
+            PluginConfig::select_file(&run, roots).context("resolve plugin manifest")?;
+        return Ok(LogTarget::File(selection.identity()));
     }
     if name.contains(':') {
         let location =
@@ -174,8 +147,9 @@ pub fn resolve_log_target(
     let dir = dir.ok_or_else(|| {
         anyhow!("no plugin folder is configured; set `user_plugin_dir` in the Yinz config")
     })?;
-    Ok(LogTarget::Legacy(
-        crate::authoring::resolve_plugin_file(dir, name).map_err(anyhow::Error::msg)?,
+    let path = crate::manifest::managed(dir, name, false)?;
+    Ok(LogTarget::File(
+        yinz_config::plugins::ManifestSelection::new(path)?.identity(),
     ))
 }
 
@@ -193,20 +167,7 @@ pub fn log_target_tail(log_file: &Path, target: &LogTarget, lines: usize) -> Res
         .lines()
         .filter(|line| {
             let Some((_, json)) = line.split_once("[plugin-source:") else {
-                return match target {
-                    LogTarget::Legacy(path) => {
-                        path.file_name()
-                            .is_some_and(|name| line.contains(&*name.to_string_lossy()))
-                            || path
-                                .file_stem()
-                                .and_then(|stem| stem.to_str())
-                                .is_some_and(|stem| {
-                                    yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&stem)
-                                        && line.contains(&format!("[steel:{stem}]"))
-                                })
-                    },
-                    _ => false,
-                };
+                return false;
             };
             let mut stream = serde_json::Deserializer::from_str(json).into_iter::<LogIdentity>();
             let Some(Ok(identity)) = stream.next() else {
@@ -223,17 +184,6 @@ pub fn log_target_tail(log_file: &Path, target: &LogTarget, lines: usize) -> Res
                     identity.repository.as_ref() == Some(repository)
                 },
                 LogTarget::Builtin(tag) => identity.builtin.as_ref() == Some(tag),
-                LogTarget::Legacy(path) => {
-                    identity.path.as_ref().is_some_and(|source| {
-                        source.rsplit('/').next()
-                            == path
-                                .file_name()
-                                .map(|name| name.as_encoded_bytes().escape_ascii().to_string())
-                                .as_deref()
-                    }) || identity.builtin.as_deref().is_some_and(|tag| {
-                        path.file_stem().and_then(|stem| stem.to_str()) == Some(tag)
-                    })
-                },
             }
         })
         .collect();

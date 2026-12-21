@@ -129,9 +129,6 @@ fn plugins_docs_navigation_and_skill_commands() {
         .split_once("## Manifest plugins\n")
         .unwrap()
         .1
-        .split_once("## Steel Scheme\n")
-        .unwrap()
-        .0
         .lines()
         .filter_map(|line| line.strip_prefix("yinz --session main plugins "))
         .collect::<Vec<_>>();
@@ -144,22 +141,14 @@ fn plugins_docs_navigation_and_skill_commands() {
         ]
     );
     let mut commands = 0;
-    for line in skill
-        .lines()
-        .filter_map(|line| line.strip_prefix("yinz "))
-        .chain([
-            "plugins reload clock.scm --headless",
-            "plugins write clock.scm --file - --overwrite",
-            "plugins start clock.scm --configuration-json {}",
-        ])
-    {
+    for line in skill.lines().filter_map(|line| line.strip_prefix("yinz ")) {
         let mut args = line.split_whitespace().collect::<Vec<_>>();
         args.push("--help");
         let out = run(&args);
         assert!(out.status.success(), "{line}: {out:?}");
         commands += 1;
     }
-    assert_eq!(commands, 25);
+    assert_eq!(commands, 14);
 }
 
 #[test]
@@ -254,7 +243,7 @@ fn check_clock_launch(guide: &str) {
 }
 
 #[test]
-fn plugins_docs_guide_distinguishes_manifest_and_steel() {
+fn plugins_docs_guide_explains_manifest_migration() {
     let dir = tempfile::tempdir().unwrap();
     let response = success(
         command(dir.path())
@@ -287,7 +276,7 @@ fn plugins_docs_guide_distinguishes_manifest_and_steel() {
     let (panes, _) = panes.split_once("\n## ").unwrap();
     assert!(panes.contains("`pane`"));
     assert!(panes.contains(r#"pane unless="view" value="headless""#));
-    assert!(panes.contains("Steel") && panes.contains("(yinz-declare-pane)"));
+    assert!(guide.contains("Migrating from Steel"));
     assert!(panes.lines().any(|row| {
         row.starts_with("| `LaunchOrFocusPlugin`")
             && row.contains("Reuses a running headless instance")
@@ -312,11 +301,10 @@ fn plugins_docs_guide_distinguishes_manifest_and_steel() {
     }
 
     let (_, permissions) = guide.split_once("## Answer a permission request").unwrap();
-    let (manifest, steel) = permissions.split_once("### Steel plugins").unwrap();
+    let manifest = permissions;
     assert!(manifest.contains("without a dialog"));
     assert!(manifest.contains(r#"permissions "ReadApplicationState""#));
     assert!(manifest.contains("yinz plugins reload file:tools"));
-    assert!(steel.contains("host-owned modal"));
 }
 
 #[test]
@@ -1156,58 +1144,6 @@ fn background_operations_data_revisions_and_waits_work_without_chat() {
     success(session.run(&["action", "pane-wait", &spawned_pane, "--closed"], None));
 }
 
-#[test]
-fn checked_plugin_edits_and_installed_tests_work_without_chat() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("yinz")).unwrap();
-    let plugin_command = || {
-        let mut cmd = command(dir.path());
-        cmd.arg("--config-dir").arg(dir.path().join("yinz"));
-        cmd
-    };
-    let source = dir.path().join("source.scm");
-    std::fs::write(
-        &source,
-        r#"(yinz-declare-pane) (define (render rows columns) "FIRST")"#,
-    )
-    .unwrap();
-    let out = plugin_command()
-        .args(["plugins", "write", "fixture.scm", "--file"])
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let installed = std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
-    let edits = dir.path().join("edits.json");
-    let edit = || {
-        plugin_command()
-            .args(["plugins", "edit", "fixture.scm", "--file"])
-            .arg(&edits)
-            .output()
-            .unwrap()
-    };
-    std::fs::write(&edits, r#"[{"old_string":"FIRST","new_string":"SECOND"}]"#).unwrap();
-    success(edit());
-    let saved = std::fs::read_to_string(&installed).unwrap();
-    assert!(saved.contains("SECOND"));
-    assert!(installed.with_file_name("fixture.bak.scm").is_file());
-    std::fs::write(&edits, r#"[{"old_string":"SECOND","new_string":"THIRD"},{"old_string":"MISSING","new_string":"bad"}]"#).unwrap();
-    assert!(!edit().status.success());
-    assert_eq!(std::fs::read_to_string(&installed).unwrap(), saved);
-    std::fs::write(installed.with_file_name("fixture.test.scm"), r#"(test "renders edited source" (lambda () (test-load-plugin "./fixture.scm") (assert-equal (test-render) "SECOND")))"#).unwrap();
-    let report = success(
-        plugin_command()
-            .args(["plugins", "test", "fixture.scm", "--json"])
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(report["tests"][0]["status"], "passed");
-}
-
 fn output_text(out: Output) -> String {
     assert!(
         out.status.success(),
@@ -1265,24 +1201,18 @@ impl GitPlugins {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
     fn write(&self, version: &str) {
-        std::fs::write(self.directory.path().join("main.scm"), format!(r#"
-(yinz-declare-pane)
-(define greeting "")
-(define (load config) (when (hash-contains? config "greeting") (set! greeting (hash-ref config "greeting"))))
-(define (render rows columns) (string-append "hello {version} " greeting))
-"#)).unwrap();
-        std::fs::write(
-            self.directory.path().join("shared.scm"),
-            format!(r#"(provide version) (define version "{version}")"#),
-        )
-        .unwrap();
-        std::fs::write(self.directory.path().join("nested/main.scm"), r#"
-(require "../shared.scm")
-(yinz-declare-pane)
-(define greeting "")
-(define (load config) (when (hash-contains? config "greeting") (set! greeting (hash-ref config "greeting"))))
-(define (render rows columns) (string-append "nested " version " " greeting))
-"#).unwrap();
+        for (folder, label) in [("", "hello"), ("nested", "nested"), ("src", "typed")] {
+            let root = self.directory.path().join(folder);
+            std::fs::create_dir_all(&root).unwrap();
+            let peer = root.join("peer");
+            if !peer.exists() {
+                yinz_test_support::copy_executable(
+                    Path::new(&std::env::var_os("YINZ_TEST_SDK_RUNNER").unwrap()),
+                    &peer,
+                );
+            }
+            std::fs::write(root.join("plugin.kdl"), format!("runner \"exec\"\ncommand \"./peer\" \"declared\" \"{label} {version}\"\npane\n")).unwrap();
+        }
     }
     fn commit(&self) -> String {
         self.git(&["add", "."]);
@@ -1338,11 +1268,11 @@ impl Drop for GitPlugins {
 }
 
 fn plugin_config(dir: &Path, repo: &str, pins: Option<&str>, layout: bool) {
-    std::fs::write(dir.join("config.kdl"), format!("load_plugins clear-defaults=true {{}}\ndetachable_panes false\nshow_release_notes false\nplugins {{ hello repo=\"{repo}\" {{ greeting \"CONFIGURED\"; }}; }}\n")).unwrap();
+    std::fs::write(dir.join("config.kdl"), format!("load_plugins clear-defaults=true {{}}\ndetachable_panes false\nshow_release_notes false\nplugins {{ hello repo=\"{repo}\" entrypoint=\"plugin.kdl\" {{ greeting \"CONFIGURED\"; }}; }}\n")).unwrap();
     std::fs::create_dir(dir.join("config.d")).unwrap();
-    let mut aliases = format!("plugins {{ nested repo=\"{repo}\" entrypoint=\"nested/main.scm\" {{ greeting \"NESTED_CONFIG\"; }}; ");
+    let mut aliases = format!("plugins {{ nested repo=\"{repo}\" entrypoint=\"nested/plugin.kdl\" {{ greeting \"NESTED_CONFIG\"; }}; ");
     if let Some(commit) = pins {
-        aliases.push_str(&format!("branch repo=\"{repo}\" branch=\"feature\" {{ greeting \"BRANCH_CONFIG\"; }}; tagged repo=\"{repo}\" tag=\"v1\" {{ greeting \"TAG_CONFIG\"; }}; pinned repo=\"{repo}\" commit=\"{commit}\" {{ greeting \"COMMIT_CONFIG\"; }}; "));
+        aliases.push_str(&format!("branch repo=\"{repo}\" entrypoint=\"plugin.kdl\" branch=\"feature\" {{ greeting \"BRANCH_CONFIG\"; }}; tagged repo=\"{repo}\" entrypoint=\"plugin.kdl\" tag=\"v1\" {{ greeting \"TAG_CONFIG\"; }}; pinned repo=\"{repo}\" entrypoint=\"plugin.kdl\" commit=\"{commit}\" {{ greeting \"COMMIT_CONFIG\"; }}; "));
     }
     aliases.push_str("}\n");
     std::fs::write(dir.join("config.d/plugins.kdl"), aliases).unwrap();
@@ -1391,7 +1321,7 @@ fn local_git_plugin_cli_reload_preserves_dirty_sources_and_configuration() {
         plugin_config(dir, repo, None, true);
         std::fs::write(
             dir.join("config.d/status.kdl"),
-            format!("plugins {{ strider repo={repo:?}; plugin_42 repo={repo:?}; }}\n"),
+            format!("plugins {{ strider repo={repo:?} entrypoint=\"plugin.kdl\"; plugin_42 repo={repo:?} entrypoint=\"plugin.kdl\"; }}\n"),
         )
         .unwrap();
     });
@@ -1468,10 +1398,10 @@ fn local_git_plugin_cli_reload_preserves_dirty_sources_and_configuration() {
     );
     assert!(!session.0.path().join("yinz/plugin-repositories").exists());
 
-    std::fs::write(session.0.path().join("config.d/plugins.kdl"), format!("plugins {{ nested repo=\"{}\" entrypoint=\"main.scm\" {{ greeting \"REFRESHED\"; }}; }}\n", fixture.directory.path().display())).unwrap();
+    std::fs::write(session.0.path().join("config.d/plugins.kdl"), format!("plugins {{ nested repo=\"{}\" entrypoint=\"plugin.kdl\" {{ greeting \"REFRESHED\"; }}; }}\n", fixture.directory.path().display())).unwrap();
     assert!(session
         .plugin_cli(&["plugins", "status", "nested"])
-        .contains("entrypoint=main.scm"));
+        .contains("entrypoint=plugin.kdl"));
     // The config watcher is asynchronous; retry future launches until its new
     // declaration renders, waiting on content rather than a fixed delay.
     session.plugin_cli(&["action", "close-pane", "--pane-id", &nested]);
@@ -1568,12 +1498,11 @@ fn remote_git_plugin_cli_install_update_reload_pins_and_offline() {
         session.reload_plugin(alias, &pane, &format!("hello v1 {greeting}"));
     }
 
-    std::fs::remove_file(fixture.directory.path().join("nested/main.scm")).unwrap();
+    std::fs::remove_file(fixture.directory.path().join("nested/plugin.kdl")).unwrap();
     fixture.commit();
-    failure(
-        session.run(&["plugins", "update", "hello"], None),
-        "resolve repository entrypoint",
-    );
+    let rejected = session.run(&["plugins", "update", "hello"], None);
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("No such file or directory"));
+    failure(rejected, "nested/plugin.kdl: cannot open manifest");
     assert!(session
         .plugin_cli(&["plugins", "status", "hello"])
         .contains(&v2));
@@ -1685,7 +1614,6 @@ fn manifest_cli_misnamed_kdl_recovery() {
             "panel.kdl",
             "named exactly plugin.kdl",
             "containing directory",
-            ".scm, .ss or .sld",
         ] {
             assert!(message.contains(part), "{message}");
         }
@@ -1726,173 +1654,39 @@ fn manifest_cli_misnamed_kdl_recovery() {
 }
 
 #[test]
-fn plugin_check_targets_have_text_json_parity() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let path = root.join("space name.scm");
-    std::fs::write(
-        root.join("config.kdl"),
-        format!(
-            "plugins {{ selected location=\"file:{}\"; }}\n",
-            path.display()
-        ),
-    )
-    .unwrap();
-    let targets = [
-        path.display().to_string(),
-        "./space name.scm".into(),
-        format!(
-            "../{}/space name.scm",
-            root.file_name().unwrap().to_str().unwrap()
-        ),
-        format!("file:{}", path.display()),
-        format!("file://{}", path.display()),
-        format!("file://{}", path.display()).replace(' ', "%20"),
-        "file:./space name.scm".into(),
-        "selected".into(),
-    ];
-    for (source, valid) in [("(define value 1)", true), ("(define value", false)] {
-        std::fs::write(&path, source).unwrap();
-        for target in &targets {
-            for json in [false, true] {
-                let mut cmd = command(&root);
-                cmd.args(["--config", "config.kdl", "plugins", "check", target]);
-                if json {
-                    cmd.arg("--json");
-                }
-                let out = cmd.output().unwrap();
-                assert_eq!(
-                    out.status.success(),
-                    valid,
-                    "{target}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                if json {
-                    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-                    assert_eq!(report["diagnostics"].as_array().unwrap().is_empty(), valid);
-                } else if valid {
-                    assert!(String::from_utf8_lossy(&out.stdout).contains("checks successfully"));
-                }
-            }
+fn legacy_scheme_cli_refuses_without_reading_or_replacing_sources() {
+    use std::{fs, io::Seek};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let run = |args: &[&str]| {
+        let mut cli = command(root);
+        cli.arg("plugins").args(args);
+        cli
+    };
+    for name in ["old.scm", "old.ss", "old.sld"] {
+        let path = root.join(name);
+        let original = b"(error \"must never run\")";
+        fs::write(&path, original).unwrap();
+        for target in [
+            name.to_owned(),
+            format!("./{name}"),
+            url::Url::from_file_path(&path).unwrap().to_string(),
+        ] {
+            failure(run(&["check", &target]).output().unwrap(), "plugin.kdl");
         }
-    }
-    std::fs::write(
-        &path,
-        "(define (ask permissions) (yinz-wait-for-permissions permissions))",
-    )
-    .unwrap();
-    for json in [false, true] {
-        let mut cmd = command(&root);
-        cmd.args(["--config", "config.kdl", "plugins", "check", "selected"]);
-        if json {
-            cmd.arg("--json");
+        for verb in ["write", "edit", "format", "test"] {
+            let mut input = fs::File::open(&path).unwrap();
+            failure(
+                run(&[verb, name])
+                    .stdin(input.try_clone().unwrap())
+                    .output()
+                    .unwrap(),
+                "unrecognized subcommand",
+            );
+            assert_eq!(input.stream_position().unwrap(), 0);
         }
-        let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if json {
-            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert!(!report["warnings"].as_array().unwrap().is_empty());
-            assert!(out.stderr.is_empty());
-        } else {
-            assert!(String::from_utf8_lossy(&out.stderr).contains("computed permission"));
-            assert!(!String::from_utf8_lossy(&out.stdout).contains("computed permission"));
-        }
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
-    std::fs::remove_file(path).unwrap();
-    for target in &targets {
-        for json in [false, true] {
-            let mut cmd = command(&root);
-            cmd.args(["--config", "config.kdl", "plugins", "check", target]);
-            if json {
-                cmd.arg("--json");
-            }
-            let out = cmd.output().unwrap();
-            assert!(!out.status.success());
-            assert!(out.stdout.is_empty());
-            assert!(!out.stderr.is_empty());
-        }
-    }
-}
-
-#[test]
-fn plugin_cli_targets_resolve_managed_names_and_explicit_paths() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let managed = root.join("managed");
-    std::fs::create_dir_all(managed.join("folder")).unwrap();
-    std::fs::create_dir(root.join("folder")).unwrap();
-    for name in [
-        "foo.scm",
-        "folder/foo.scm",
-        "selected.scm",
-        "builtin.scm",
-        "wasm.scm",
-    ] {
-        std::fs::write(managed.join(name), "(define valid 1)").unwrap();
-        std::fs::write(root.join(name), "(define invalid").unwrap();
-    }
-    std::fs::write(managed.join("fallback.scm"), "(define valid 1)").unwrap();
-    std::fs::write(root.join("config.kdl"), format!("user_plugin_dir \"{}\"\nplugins {{ fallback location=\"file:fallback.scm\"; selected location=\"file:{}\"; builtin location=\"yinz:status-bar\"; wasm location=\"file:missing.wasm\"; }}\n", managed.display(), root.join("selected.scm").display())).unwrap();
-    for name in ["foo", "foo.scm", "folder/foo", "fallback"] {
-        let report = success(
-            command(root)
-                .args(["--config", "config.kdl", "plugins", "check", name, "--json"])
-                .output()
-                .unwrap(),
-        );
-        assert!(report["diagnostics"].as_array().unwrap().is_empty());
-    }
-    let out = command(root)
-        .args([
-            "--config",
-            "config.kdl",
-            "plugins",
-            "check",
-            "selected",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(!report["diagnostics"].as_array().unwrap().is_empty());
-    success(
-        command(root)
-            .args([
-                "--config",
-                "config.kdl",
-                "plugins",
-                "check",
-                "builtin",
-                "--json",
-            ])
-            .output()
-            .unwrap(),
-    );
-    failure(
-        command(root)
-            .args(["--config", "config.kdl", "plugins", "check", "wasm"])
-            .output()
-            .unwrap(),
-        "unsupported",
-    );
-    success(
-        command(root)
-            .args([
-                "--config",
-                "config.kdl",
-                "plugins",
-                "check",
-                "./managed/selected.scm",
-                "--json",
-            ])
-            .output()
-            .unwrap(),
-    );
 }
 
 #[test]
@@ -1933,43 +1727,17 @@ fn plugin_reload_explicit_targets_preserve_instance() {
 }
 
 #[test]
-fn steel_failed_description() {
-    failed_status(true);
-}
-
-#[test]
 fn plugin_cli_reports_and_stops_a_failed_load() {
-    failed_status(false);
-}
-
-fn failed_status(steel: bool) {
     let session = Session::with_setup(|dir| {
-        if !steel {
-            let dir = yinz_test_support::stage_sdk_peer(dir, "description", "");
-            std::fs::write(
-                dir.join("plugin.kdl"),
-                "runner \"exec\"\ncommand \"./peer\" \"marker\" \"fail:ADMITTED_LOAD_FAILED\"\n",
-            )
-            .unwrap();
-            return;
-        }
+        let dir = yinz_test_support::stage_sdk_peer(dir, "description", "");
         std::fs::write(
-            dir.join("description.scm"),
-            r#"(set! yinz-worker-names (lambda () (make-string 10000 #\x)))"#,
+            dir.join("plugin.kdl"),
+            "runner \"exec\"\ncommand \"./peer\" \"marker\" \"fail:ADMITTED_LOAD_FAILED\"\n",
         )
         .unwrap();
     });
     let started = success(session.run(
-        &[
-            "plugins",
-            "start",
-            if steel {
-                "./description.scm"
-            } else {
-                "./description/plugin.kdl"
-            },
-            "--json",
-        ],
+        &["plugins", "start", "./description/plugin.kdl", "--json"],
         None,
     ));
     let id = started["plugins"][0]["id"].as_u64().unwrap();
@@ -1988,15 +1756,7 @@ fn failed_status(steel: bool) {
         }
         assert!(std::time::Instant::now() < deadline, "{status}");
     };
-    if steel {
-        assert!(error.contains("description.scm"));
-        assert!(error.contains("reading Steel worker names"));
-        assert!(error.contains("invalid type: string"));
-        assert!(error.contains("[elided]"));
-        assert!(error.ends_with("expected a sequence"));
-    } else {
-        assert!(error.contains("ADMITTED_LOAD_FAILED"), "{error}");
-    }
+    assert!(error.contains("ADMITTED_LOAD_FAILED"), "{error}");
     let log = success(session.run(&["plugins", "log", &target, "--json"], None));
     assert!(log["runtime"]
         .as_str()
@@ -2354,34 +2114,6 @@ mod manifests {
         cmd
     }
 
-    fn exercise_scheme_destination(root: &Path, name: &str, path: &Path) {
-        let run = |args: &[&str]| cli(root, args).output().unwrap();
-        fs::write(root.join("source.scm"), "(define value 1)\n").unwrap();
-        let replacing = path.exists();
-        let written = run(&["write", name, "--overwrite", "--file", "source.scm"]);
-        let stderr = String::from_utf8_lossy(&written.stderr);
-        assert!(written.status.success(), "{stderr}");
-        assert_eq!(stderr.contains("kept the version it replaced"), replacing);
-        assert_eq!(fs::read_to_string(path).unwrap(), "(define value 1)\n");
-        output_text(run(&["format", name, "--check"]));
-        fs::write(
-            root.join("changes.json"),
-            r#"[{"old_string":"value 1","new_string":"value 2"}]"#,
-        )
-        .unwrap();
-        success(run(&["edit", name, "--file", "changes.json"]));
-        assert!(fs::read_to_string(path).unwrap().contains("value 2"));
-        fs::write(
-            path.with_extension("test.scm"),
-            r#"(test "ok" (lambda () (assert #t)))"#,
-        )
-        .unwrap();
-        assert_eq!(
-            success(run(&["test", name, "--kind", "unit", "--json"]))["tests"][0]["status"],
-            "passed"
-        );
-    }
-
     fn fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -2414,64 +2146,6 @@ plugins {{
     }
 
     #[test]
-    fn manifest_cli_direct_scheme_link_preserves_manifest_leaf_rules() {
-        use std::os::unix::fs::symlink;
-        let dir = fixture();
-        let root = dir.path().canonicalize().unwrap();
-        let link = root.join("current");
-        symlink("plugins/demo.scm", &link).unwrap();
-        let url = format!("file:{}", link.display());
-        let run = |args: &[&str]| cli(&root, args).output().unwrap();
-        let text = output_text(run(&["check", &url]));
-        assert!(text.contains("demo.scm checks successfully"), "{text}");
-        assert_eq!(
-            success(run(&["check", &url, "--json"]))["diagnostics"],
-            json!([])
-        );
-
-        let leaf = root.join("plugin.kdl");
-        symlink("plugins/demo.scm", &leaf).unwrap();
-        failure(
-            run(&["check", &format!("file:{}", leaf.display())]),
-            "without following symlinks",
-        );
-    }
-
-    #[test]
-    fn manifest_cli_unit_discovers_scheme_in_lua_directory() {
-        let dir = fixture();
-        let root = dir.path();
-        let suite = root.join("demo.lua");
-        fs::create_dir(&suite).unwrap();
-        fs::write(
-            suite.join("example.test.scm"),
-            r#"(test "example" (lambda () (assert #t)))"#,
-        )
-        .unwrap();
-        let run = || {
-            cli(
-                root,
-                &["test", "--file", "./demo.lua", "--kind", "unit", "--json"],
-            )
-            .output()
-            .unwrap()
-        };
-        let report = success(run());
-        assert_eq!(report["tests"][0]["status"], "passed");
-
-        fs::copy(
-            root.join("plugins/demo/plugin.kdl"),
-            suite.join("plugin.kdl"),
-        )
-        .unwrap();
-        // A mixed collection still runs its Steel units. With no unit suite
-        // left, retain the offline diagnostic for the manifest runner.
-        assert_eq!(success(run())["tests"][0]["status"], "passed");
-        fs::remove_file(suite.join("example.test.scm")).unwrap();
-        failure(run(), "custom");
-    }
-
-    #[test]
     fn manifest_cli_lua_directory_requires_explicit_manifest() {
         let dir = fixture();
         let root = dir.path();
@@ -2501,7 +2175,7 @@ plugins {{
             assert!(!out.status.success(), "{out:?}");
             let report: Value = serde_json::from_slice(&out.stdout).unwrap();
             let message = report["diagnostics"][0].as_str().unwrap();
-            assert!(message.contains("migrate to Steel Scheme"), "{message}");
+            assert!(message.contains("plugin.kdl"), "{message}");
         }
         assert!(!root.join("started").exists());
         success(check(&["./demo.lua/plugin.kdl", "--handshake", "--json"]));
@@ -2521,11 +2195,6 @@ plugins {{
         ] {
             assert!(output_text(run(args)).contains("runner custom"));
         }
-        failure(run(&["format", "--file", "./plugin.kdl"]), "custom");
-        failure(
-            run(&["test", "--file", "./plugin.kdl", "--kind", "unit"]),
-            "custom",
-        );
         fs::rename(root.join("plugin.kdl"), root.join("real")).unwrap();
         std::os::unix::fs::symlink("real", root.join("plugin.kdl")).unwrap();
         for args in [
@@ -2535,140 +2204,6 @@ plugins {{
         ] {
             failure(run(args), "without following symlinks");
         }
-    }
-
-    #[test]
-    fn manifest_cli_scheme_selection_errors_precede_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let run = |args: &[&str]| cli(root, args).output().unwrap();
-        fs::write(root.join("old"), "former directory").unwrap();
-        let long = format!("{}.scm", "a".repeat(252));
-        fs::write(
-            root.join("config.kdl"),
-            format!(
-                r#"user_plugin_dir "{}"
-plugins {{ unavailable location="file:./{long}"; }}"#,
-                root.display()
-            ),
-        )
-        .unwrap();
-        let too_long = std::io::Error::from_raw_os_error(nix::libc::ENAMETOOLONG).to_string();
-        failure(run(&["check", "unavailable", "--json"]), &too_long);
-        failure(
-            run(&["write", "unavailable", "--file", "missing"]),
-            &too_long,
-        );
-        for (path, errno) in [
-            ("old/demo.scm", nix::libc::ENOTDIR),
-            (long.as_str(), nix::libc::ENAMETOOLONG),
-        ] {
-            let reason = std::io::Error::from_raw_os_error(errno).to_string();
-            let url = format!("file:./{path}");
-            for args in [
-                &["check", &url, "--json"][..],
-                &["check", "--file", path, "--json"],
-                &["check", &format!("./{path}"), "--json"],
-            ] {
-                let out = run(args);
-                assert!(
-                    String::from_utf8_lossy(&out.stderr).contains(path),
-                    "{out:?}"
-                );
-                failure(out, &reason);
-            }
-        }
-        failure(
-            run(&["check", "folder/sub/demo.scm", "--json"]),
-            "at most one folder",
-        );
-
-        // Once a directory is selected, the child manifest owns the diagnostic.
-        fs::create_dir(root.join("demo.scm")).unwrap();
-        fs::write(root.join("demo.scm/plugin.kdl"), "invalid").unwrap();
-        for args in [
-            &["check", "file:./demo.scm", "--json"][..],
-            &["check", "--file", "demo.scm", "--json"],
-            &["check", "./demo.scm", "--json"],
-        ] {
-            let out = run(args);
-            assert!(!out.status.success());
-            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-            let diagnostic = report["diagnostics"][0].as_str().unwrap();
-            assert!(
-                diagnostic.contains("plugin.kdl") && diagnostic.contains("unknown manifest field")
-            );
-        }
-    }
-
-    #[test]
-    fn manifest_cli_stale_alias_keeps_managed_scheme_destination() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let managed = root.join("managed");
-        fs::create_dir(&managed).unwrap();
-        fs::write(root.join("old"), "former directory").unwrap();
-        fs::write(
-            root.join("config.kdl"),
-            format!(
-                r#"user_plugin_dir "{}"
-plugins {{
-  wasm location="file:missing.wasm"
-  stale location="file:{}/old/demo.scm"
-  broken location="file:{}/old/plugin.kdl"
-}}
-"#,
-                managed.display(),
-                root.display(),
-                root.display()
-            ),
-        )
-        .unwrap();
-        let run = |args: &[&str]| cli(&root, args).output().unwrap();
-        let reason = std::io::Error::from_raw_os_error(nix::libc::ENOTDIR).to_string();
-        for name in ["wasm", "stale", "broken"] {
-            fs::write(managed.join(format!("{name}.scm")), "(define valid 1)").unwrap();
-        }
-        failure(run(&["check", "wasm"]), "unsupported");
-        failure(run(&["check", "stale"]), &reason);
-        let stale = run(&["check", "stale", "--json"]);
-        assert!(String::from_utf8_lossy(&stale.stderr).contains("demo.scm"));
-        failure(stale, &reason);
-        let broken = run(&["check", "broken", "--json"]);
-        assert!(!broken.status.success());
-        let report: Value = serde_json::from_slice(&broken.stdout).unwrap();
-        let diagnostic = report["diagnostics"][0].as_str().unwrap();
-        assert!(diagnostic.contains("plugin.kdl") && diagnostic.contains(&reason));
-        failure(run(&["write", "broken", "--file", "missing"]), &reason);
-        for name in ["wasm", "stale"] {
-            let path = managed.join(format!("{name}.scm"));
-            exercise_scheme_destination(&root, name, &path);
-            let destination = managed.join(name);
-            fs::create_dir(&destination).unwrap();
-            fs::write(destination.join("plugin.kdl"), "invalid").unwrap();
-            failure(
-                run(&["write", name, "--file", "missing"]),
-                "unknown manifest field",
-            );
-        }
-    }
-
-    #[test]
-    fn manifest_cli_alias_manifest_errors_precede_input() {
-        let dir = fixture();
-        let root = dir.path();
-        let run = |args: &[&str]| cli(root, args).output().unwrap();
-        let file = root.join("plugins/demo/plugin.kdl");
-        fs::write(&file, "invalid").unwrap();
-        failure(
-            run(&["edit", "chosen", "--file", "missing"]),
-            "unknown manifest field",
-        );
-        fs::remove_file(file).unwrap();
-        failure(
-            run(&["write", "chosen", "--file", "missing"]),
-            "expected manifest",
-        );
     }
 
     #[test]
@@ -2689,14 +2224,7 @@ plugins {{
             }
         };
         fs::write(&file, "invalid").unwrap();
-        for args in [
-            &["format", "demo", "--check"][..],
-            &["write", "demo", "--file", "missing"],
-            &["edit", "demo", "--file", "missing"],
-            &["test", "demo", "--kind", "unit"],
-            &["check", "demo"],
-            &["check", "demo", "--json"],
-        ] {
+        for args in [&["check", "demo"][..], &["check", "demo", "--json"]] {
             let msg = diagnostic(args);
             for part in [
                 "plugins/demo/plugin.kdl",
@@ -2769,7 +2297,7 @@ plugins {{
         ] {
             assert_eq!(diagnostic.matches(part).count(), 1, "{diagnostic}");
         }
-        assert_eq!(listing["files"].as_array().unwrap().len(), 3);
+        assert_eq!(listing["files"].as_array().unwrap().len(), 2);
         fs::write(&file, "runner \"custom\"\nentrypoint \"absent\"").unwrap();
         // A shared file description lets us observe whether the CLI read stdin.
         use std::io::Seek;
@@ -2783,57 +2311,9 @@ plugins {{
                     .stdin(input.try_clone().unwrap())
                     .output()
                     .unwrap(),
-                "custom",
+                "unrecognized subcommand",
             );
             assert_eq!(input.stream_position().unwrap(), 0);
-        }
-        for (args, hint) in [
-            (&["format", "demo"][..], "formatter"),
-            (
-                &["format", "--file", "plugins/demo", "--check"],
-                "formatter",
-            ),
-            (
-                &[
-                    "write",
-                    "demo",
-                    "--file",
-                    "missing",
-                    "--overwrite",
-                    "--no-check",
-                ],
-                "edit",
-            ),
-            (&["write", "chosen", "--file", "missing"], "edit"),
-            (&["edit", "demo", "--file", "missing"], "edit"),
-            (&["test", "demo", "--kind", "unit"], "unit test"),
-            (
-                &[
-                    "test",
-                    "--file",
-                    "plugins/demo/plugin.kdl",
-                    "--kind",
-                    "unit",
-                ],
-                "unit test",
-            ),
-        ] {
-            let out = run(args);
-            let err = String::from_utf8_lossy(&out.stderr);
-            if matches!(args[0], "edit" | "write") {
-                assert!(
-                    err.contains("plugin source or plugin.kdl")
-                        && err.contains("yinz plugins check --file ./plugin.kdl"),
-                    "{err}"
-                );
-            }
-            assert!(
-                !out.status.success()
-                    && err.contains("custom")
-                    && err.contains(hint)
-                    && err.contains("plugins check"),
-                "{args:?}: {err}"
-            );
         }
         assert_eq!(
             fs::read_to_string(root.join("plugins/demo.scm")).unwrap(),
@@ -2878,130 +2358,6 @@ plugins {{
             failure(run(&["check", name]), "unknown manifest field");
         }
         assert!(!root.join("started").exists());
-        output_text(run(&["format", "demo.scm"]));
-        output_text(run(&["format", "demo.scm", "--check"]));
-        fs::write(
-            root.join("plugins/demo.test.scm"),
-            "(test \"ok\" (lambda () (assert #t)))",
-        )
-        .unwrap();
-        let builtin = root.join("yinz/plugins/builtins");
-        fs::create_dir_all(&builtin).unwrap();
-        fs::write(builtin.join("agent-opencode.scm"), "; builtin").unwrap();
-        fs::copy(
-            root.join("plugins/demo.test.scm"),
-            builtin.join("agent-opencode.test.scm"),
-        )
-        .unwrap();
-        assert!(
-            !run(&["test", "agent-opencode", "--kind", "unit", "--json"])
-                .status
-                .success()
-        );
-        for name in ["demo", "demo.scm"] {
-            assert_eq!(
-                success(run(&["test", name, "--kind", "unit", "--json"]))["tests"][0]["status"],
-                "passed"
-            );
-        }
-    }
-
-    #[test]
-    fn manifest_cli_unit_prefers_managed_targets_over_aliases() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        yinz_runtime::builtin_generation::install(&root.join("yinz")).unwrap();
-        let plugins = root.join("plugins");
-        fs::create_dir_all(plugins.join("demo")).unwrap();
-        fs::write(
-            plugins.join("demo/smoke.integration.test.scm"),
-            r#"(test "local manifest" (lambda () (assert #t)))"#,
-        )
-        .unwrap();
-        // Both names alias the same manifest, including its own managed name.
-        fs::write(
-            root.join("config.kdl"),
-            format!(
-                r#"user_plugin_dir "{0}"
-plugins {{
-  chosen location="file:{0}/demo"
-  demo location="file:{0}/demo"
-}}"#,
-                plugins.canonicalize().unwrap().display()
-            ),
-        )
-        .unwrap();
-        yinz_test_support::write_warm_script(&plugins.join("demo/entry"), "exit 1");
-        fs::write(
-            plugins.join("demo/plugin.kdl"),
-            "runner \"exec\"\ncommand \"./entry\"\n",
-        )
-        .unwrap();
-        let run = |name: &str, kind: &str| {
-            cli(root, &["test", name, "--kind", kind, "--json"])
-                .output()
-                .unwrap()
-        };
-        failure(
-            run("chosen", "unit"),
-            "yinz plugins check --file ./plugin.kdl",
-        );
-        fs::write(plugins.join("chosen.scm"), "; Steel").unwrap();
-        fs::write(
-            plugins.join("chosen.test.scm"),
-            r#"(test "local Steel" (lambda () (assert #t)))"#,
-        )
-        .unwrap();
-        for kind in ["unit", "all"] {
-            assert_eq!(
-                success(run("chosen", kind))["tests"][0]["name"],
-                "local Steel"
-            );
-        }
-        assert_eq!(
-            success(run("demo", "all"))["tests"][0]["name"],
-            "local manifest"
-        );
-        let out = run("demo", "unit");
-        assert!(!out.status.success());
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let test = &report["tests"][0];
-        assert_eq!(test["status"], "failed");
-        let error = test["error"].as_str().unwrap();
-        for hint in [
-            "Steel-only",
-            "native unit test",
-            "yinz_plugin_sdk::testing::Harness",
-        ] {
-            assert!(error.contains(hint), "{error}");
-        }
-    }
-
-    #[test]
-    fn manifest_cli_unit_with_linked_root() {
-        let dir = fixture();
-        let root = dir.path();
-        fs::rename(root.join("plugins"), root.join("sources")).unwrap();
-        std::os::unix::fs::symlink("sources", root.join("plugins")).unwrap();
-        fs::create_dir(root.join("sources/folder")).unwrap();
-        for name in ["folder/foo", "folder/foo.scm"] {
-            exercise_scheme_destination(root, name, &root.join("sources/folder/foo.scm"));
-        }
-        fs::write(root.join("sources/plain.scm"), "(define value 1)").unwrap();
-        fs::write(
-            root.join("sources/plain.test.scm"),
-            r#"(test "linked" (lambda () (assert #t)))"#,
-        )
-        .unwrap();
-        let unit = |name: &str| {
-            cli(root, &["test", name, "--kind", "unit", "--json"])
-                .output()
-                .unwrap()
-        };
-        assert_eq!(success(unit("plain"))["tests"][0]["status"], "passed");
-        failure(unit("demo"), "custom");
-        std::os::unix::fs::symlink("plain.scm", root.join("sources/linked-leaf.scm")).unwrap();
-        failure(unit("linked-leaf"), "test selection refuses symlinks");
     }
 
     #[test]
@@ -3016,7 +2372,7 @@ plugins {{
         for (section, part) in [
             ("guide", "--handshake"),
             ("repositories", "installed pinned selection"),
-            ("testing", "takes precedence over implicit"),
+            ("testing", "Rust SDK"),
             ("protocol", "permission-free `Syntax`"),
         ] {
             let doc = success(run(&["docs", section]));
@@ -3039,18 +2395,6 @@ build "./build""#,
         assert!(r["diagnostics"].to_string().contains("build"));
         assert!(!folder.join("built").exists() && !root.join("started").exists());
         failure(run(&["check", "demo.scm", "--handshake"]), "plugin.kdl");
-        fs::write(folder.join("plugin.kdl"), "invalid").unwrap();
-        failure(
-            run(&[
-                "write",
-                "demo",
-                "--no-check",
-                "--overwrite",
-                "--file",
-                "absent",
-            ]),
-            "plugin.kdl",
-        );
     }
 
     #[test]
@@ -3077,26 +2421,6 @@ build "./build""#,
         let run = || cli(root, &["check", "pinned", "--json"]).output().unwrap();
         assert_eq!(success(run())["diagnostics"], json!([]));
         assert!(!root.join("started").exists());
-        for args in [
-            &["format", "pinned"][..],
-            &["write", "pinned", "--file", "missing"],
-            &["edit", "pinned", "--file", "missing"],
-            &["test", "pinned", "--kind", "unit"],
-        ] {
-            let out = cli(root, args).output().unwrap();
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                err.contains(r#"yinz plugins check "pinned""#)
-                    && err.contains("same configuration")
-                    && err.contains("local development checkout")
-                    && !err.contains("--file"),
-                "{err}"
-            );
-            if matches!(args[0], "write" | "edit") {
-                assert!(err.contains("plugin source or plugin.kdl"), "{err}");
-            }
-            failure(out, "custom");
-        }
         success(
             cli(root, &["check", "pinned", "--handshake", "--json"])
                 .output()
@@ -3714,99 +3038,6 @@ fn plugin_status_interrupts_inspect() {
     }
 }
 
-#[cfg(all(
-    feature = "builtin-sdk-fixture",
-    any(target_os = "linux", target_os = "macos")
-))]
-#[test]
-fn builtin_sdk_integration_driver() {
-    use std::{fs, os::unix::fs::symlink};
-
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let data = root.join("yinz");
-    yinz_runtime::builtin_generation::install(&data).unwrap();
-    let installed = data.join("plugins/builtins");
-    for dir in ["testing", "bar"] {
-        yinz_runtime::builtin_generation::copy_tree(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("yinz-steel/fixtures")
-                .join(dir),
-            &installed.join(dir),
-        )
-        .unwrap();
-    }
-    let driver = installed.join("test-fixture.integration.test.scm");
-    let entry = installed.join("test-fixture.scm");
-    assert!(!entry.exists() && !driver.exists());
-    let managed = root.join("managed");
-    fs::create_dir(&managed).unwrap();
-    fs::write(
-        root.join("config.kdl"),
-        format!("user_plugin_dir {managed:?}\nplugins {{ sdk location=\"yinz:test-fixture\"; }}\n"),
-    )
-    .unwrap();
-    let run = |name: &str, kind: &str| {
-        command(&root)
-            .env_remove("YINZ_COMPILATION_WORKER")
-            .env_remove("YINZ_TEST_WORKER_GENERATION")
-            .args([
-                "--config",
-                "config.kdl",
-                "plugins",
-                "test",
-                name,
-                "--kind",
-                kind,
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    };
-    let fixture = include_str!("../../yinz-steel/fixtures/test-fixture.integration.test.scm");
-    fs::write(&driver, fixture).unwrap();
-    for kind in ["integration", "all"] {
-        let report = success(run("test-fixture", kind));
-        let tests = report["tests"].as_array().unwrap();
-        assert_eq!(tests.len(), 1, "{report}");
-        assert_eq!(
-            tests[0]["name"],
-            "SDK fixture renders its configured label and size"
-        );
-        assert_eq!(tests[0]["status"], "passed");
-    }
-    failure(
-        run("test-fixture", "unit"),
-        "SDK builtin has no Scheme source",
-    );
-    failure(
-        run("sdk", "integration"),
-        "SDK builtin has no Scheme source",
-    );
-
-    fs::remove_file(&driver).unwrap();
-    fs::write(entry, "(error \"stale entry\")").unwrap();
-    fs::write(
-        installed.join("test-fixture.test.scm"),
-        "(error \"stale unit\")",
-    )
-    .unwrap();
-    fs::write(managed.join("test-fixture.scm"), "").unwrap();
-    let namesake = managed.join("test-fixture.integration.test.scm");
-    fs::write(&namesake, fixture).unwrap();
-    for kind in ["integration", "all"] {
-        failure(
-            run("test-fixture", kind),
-            "test-fixture.integration.test.scm",
-        );
-    }
-    symlink(&namesake, &driver).unwrap();
-    failure(run("test-fixture", "integration"), "without symlinks");
-    fs::remove_file(&driver).unwrap();
-    fs::create_dir(&driver).unwrap();
-    failure(run("test-fixture", "all"), "regular SDK integration driver");
-}
-
 #[cfg(feature = "builtin-sdk-fixture")]
 #[test]
 fn builtin_sdk_inspection_offline() {
@@ -3817,8 +3048,13 @@ fn builtin_sdk_inspection_offline() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let managed = root.join("managed");
-    let source = managed.join("test-fixture.scm");
-    let nested = managed.join("nested/test-fixture.scm");
+    let stage = |parent: &Path| {
+        fs::create_dir_all(parent).unwrap();
+        let dir = yinz_test_support::stage_sdk_peer(parent, "test-fixture", "");
+        dir.join("plugin.kdl")
+    };
+    let source = stage(&managed);
+    let nested = stage(&managed.join("nested"));
     let install = root.join("yinz/plugins/builtins");
     let stale = install.join("test-fixture.scm");
     let scheme = "(define value 1)\n";
@@ -3838,8 +3074,7 @@ fn builtin_sdk_inspection_offline() {
     assert_eq!(source_free["builtin"]["location"], "yinz:test-fixture");
     assert_eq!(source_free["diagnostics"], json!([]));
     for path in [
-        &source,
-        &nested,
+        &managed.join("test-fixture.scm"),
         &stale,
         &install.join("test-fixture-unknown.scm"),
         &install.join("status-bar.scm"),
@@ -3854,7 +3089,7 @@ fn builtin_sdk_inspection_offline() {
     let list = success(run(&["list"]));
     assert_eq!(list["directory"], json!(managed));
     assert_eq!(list["files"], json!([nested, source]));
-    assert_eq!(list["manifests"], json!([]));
+    assert_eq!(list["manifests"].as_array().unwrap().len(), 2);
     for (tag, runner_kind) in [
         ("test-fixture", "sdk"),
         ("test-fixture-unknown", "sdk"),
@@ -3912,12 +3147,10 @@ fn builtin_sdk_inspection_offline() {
         );
     }
     let installed = install.join("agent-opencode.scm");
-    success(run(&[
-        "check",
-        "--file",
-        installed.to_str().unwrap(),
-        "--json",
-    ]));
+    failure(
+        run(&["check", "--file", installed.to_str().unwrap()]),
+        "plugin.kdl",
+    );
     for (out, reason) in [
         (run(&["status", "sdk"]), "no available session"),
         (
@@ -3946,27 +3179,28 @@ fn builtin_sdk_inspection_offline() {
                 .stdin(input.try_clone().unwrap())
                 .output()
                 .unwrap(),
-            "SDK builtin has no Scheme source",
+            "unrecognized subcommand",
         );
         assert_eq!(input.stream_position().unwrap(), 0);
     }
     failure(
         run(&["format", "yinz:%74est-fixture"]),
-        "SDK builtin has no Scheme source",
+        "unrecognized subcommand",
     );
     failure(
         run(&["test", "test-fixture", "--kind", "unit"]),
-        "SDK builtin has no Scheme source",
+        "unrecognized subcommand",
     );
-    assert_eq!(fs::read_to_string(&source).unwrap(), scheme);
+    assert_eq!(
+        fs::read_to_string(managed.join("test-fixture.scm")).unwrap(),
+        scheme
+    );
     assert_eq!(fs::read_to_string(&stale).unwrap(), scheme);
-    assert_eq!(fs::read_dir(&managed).unwrap().count(), 2);
-    success(run(&["check", "test-fixture.scm", "--json"]));
+    failure(run(&["check", "test-fixture.scm"]), "plugin.kdl");
     let source_name = source.to_str().unwrap();
-    output_text(run(&["format", "--file", source_name, "--check"]));
 
     let file_marker =
-        |path: &Path| LogIdentity::new(&RunPluginLocation::File(path.into()), path, &root).marker();
+        |path: &Path| LogIdentity::manifest(&RunPluginLocation::File(path.into()), path).marker();
     let builtin = LogIdentity::new(
         &RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("test-fixture")),
         &source,
@@ -3986,8 +3220,8 @@ fn builtin_sdk_inspection_offline() {
         ("test-fixture", &builtin_line),
         ("sdk", &builtin_line),
         ("yinz:%74est-fixture", &builtin_line),
-        ("test-fixture.scm", &file_line),
-        ("nested/test-fixture.scm", &nested_line),
+        ("test-fixture/plugin.kdl", &file_line),
+        ("nested/test-fixture", &nested_line),
         (source_name, &file_line),
         ("scheme", &file_line),
     ] {
@@ -4137,14 +3371,12 @@ fn builtin_sdk_inspection_lifecycle() {
         plugins.contains(&initial) && plugins.contains(&other),
         "{list}"
     );
-    let repository = root.join("repo");
-    fs::create_dir(&repository).unwrap();
-    fs::write(repository.join("main.scm"), "(void)").unwrap();
+    let repository = yinz_test_support::stage_sdk_peer(&root, "repo", "");
     fs::create_dir(root.join("config.d")).unwrap();
     let alias_config = root.join("config.d/status.kdl");
     fs::write(
         &alias_config,
-        format!("plugins {{ {first} repo={repository:?} entrypoint=\"main.scm\"; }}\n"),
+        format!("plugins {{ {first} repo={repository:?} entrypoint=\"plugin.kdl\"; }}\n"),
     )
     .unwrap();
     let ambiguous = session.run(&["plugins", "status", TAG], None);
@@ -4207,11 +3439,11 @@ fn builtin_sdk_inspection_lifecycle() {
     assert_eq!(log(&second, None)["plugins"], json!([other]));
     assert_eq!(log(TAG, Some(&first_exact))["plugins"], json!([]));
 
-    let namesake = root.join("plugins/test-fixture.scm");
-    fs::create_dir_all(namesake.parent().unwrap()).unwrap();
-    fs::write(&namesake, "(define value 1)").unwrap();
+    fs::create_dir_all(root.join("plugins")).unwrap();
+    let namesake = yinz_test_support::stage_sdk_peer(&root.join("plugins"), "test-fixture", "")
+        .join("plugin.kdl");
     let marker =
-        LogIdentity::new(&RunPluginLocation::File(namesake.clone()), &namesake, &root).marker();
+        LogIdentity::manifest(&RunPluginLocation::File(namesake.clone()), &namesake).marker();
     let log_path = root.join(format!(
         "yinz-{}/yinz-log/yinz.log",
         nix::unistd::Uid::current()
@@ -4221,7 +3453,7 @@ fn builtin_sdk_inspection_lifecycle() {
         "{marker} namesake"
     )
     .unwrap();
-    let namesake_log = log("test-fixture.scm", None);
+    let namesake_log = log("test-fixture/plugin.kdl", None);
     assert_eq!(namesake_log["runtime"], "not loaded");
     assert_eq!(namesake_log["output"], format!("{marker} namesake\n"));
 }
@@ -4245,6 +3477,12 @@ fn builtin_sdk_resolution_live() {
     let session = Session::start_with_command(
         |dir, _| {
             let control = dir.canonicalize().unwrap().join("sdk-control");
+            let shadow = yinz_test_support::stage_sdk_peer(dir, "declared", "pane");
+            fs::write(
+                shadow.join("plugin.kdl"),
+                "runner \"exec\"\ncommand \"./peer\" \"declared\" \"MANIFEST_SHADOW\"\npane\n",
+            )
+            .unwrap();
             fs::write(&control, "initial").unwrap();
             let peer = std::env::var("YINZ_TEST_V1_RUNNER").unwrap();
             let manifest = dir.join("tools");
@@ -4262,7 +3500,7 @@ fn builtin_sdk_resolution_live() {
 load_plugins clear-defaults=true {{}}
 detachable_panes false
 plugin_runners {{ builtin-sdk {peer:?} "manifest-local" "fixture"; }}
-plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }}; test-fixture location="file:yinz/plugins/builtins/test-fixture.scm"; }}
+plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }}; test-fixture location="file:declared/plugin.kdl"; }}
 "#
                 ),
             )
@@ -4628,12 +3866,17 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
     assert!(!manifest_trace.exists());
 
     let explicit = url::Url::from_file_path(stale.canonicalize().unwrap()).unwrap();
+    failure(
+        session.run(&["plugins", "start", explicit.as_str()], None),
+        "plugin.kdl",
+    );
+    let explicit = url::Url::from_file_path(root.join("declared/plugin.kdl")).unwrap();
     session.load_plugin(explicit.as_str());
     let file = wait_status(explicit.as_str(), "running", &|_, _| true);
     let file_id = file["plugins"][0]["id"].as_u64().unwrap();
     assert_ne!(file_id, id);
     assert_eq!(file["plugins"][0]["location"], explicit.as_str());
-    session.rendered(&format!("plugin_{file_id}"), "STALE_SCHEME");
+    session.rendered(&format!("plugin_{file_id}"), "MANIFEST_SHADOW");
     let shadow = success(session.run(&["plugins", "start", "test-fixture", "--json"], None));
     assert_eq!(shadow["plugins"][0]["id"], file_id);
     assert_eq!(log("test-fixture")["plugins"][0]["id"], file_id);
@@ -5232,5 +4475,170 @@ fn shared_test_private_reload_with_manifest_and_stale_install() {
                 assert!(!old.exists());
             }
         }
+    }
+}
+
+#[test]
+fn legacy_scheme_git_alias() {
+    refuse_nested_plugin(true);
+}
+#[test]
+fn legacy_scheme_layout_alias() {
+    refuse_nested_plugin(false);
+}
+
+fn refuse_nested_plugin(git: bool) {
+    use yinz_ipc::ipc::{ClientToServerMsg, IpcSenderWithContext, ServerToClientMsg};
+    let mut fixture = GitPlugins::new();
+    let remote = git.then(|| fixture.serve());
+    let session = Session::with_setup(|dir| {
+        plugin_config(dir, fixture.directory.path().to_str().unwrap(), None, false)
+    });
+    let socket = session
+        .0
+        .path()
+        .join(yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR.as_str())
+        .join("portable-test");
+    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(
+        yinz_ipc::consts::ipc_connect(&socket).unwrap(),
+    );
+    let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
+    use yinz_types::input::{
+        actions::Action,
+        git_plugin::{GitPlugin, GitRevision},
+        layout::{
+            PluginAlias, Run, RunPlugin, RunPluginLocation, RunPluginOrAlias, TiledPaneLayout,
+        },
+    };
+    let location = if git {
+        RunPluginLocation::Git(GitPlugin {
+            repo: remote.clone().unwrap(),
+            entrypoint: "src/main.scm".into(),
+            revision: Some(GitRevision::Branch("main".into())),
+        })
+    } else {
+        RunPluginLocation::File("old.scm".into())
+    };
+    let plugin = RunPluginOrAlias::Alias(PluginAlias {
+        name: "hello".into(),
+        configuration: None,
+        initial_cwd: None,
+        run_plugin: Some(RunPlugin {
+            location,
+            ..Default::default()
+        }),
+    });
+    let action = |plugin| {
+        if git {
+            Action::LaunchOrFocusPlugin {
+                plugin,
+                should_float: false,
+                move_to_focused_tab: false,
+                should_open_in_place: false,
+                close_replaced_pane: false,
+                skip_cache: false,
+                tab_id: None,
+            }
+        } else {
+            Action::NewTab {
+                layout_source: None,
+                tiled_layout: Some(TiledPaneLayout {
+                    run: Some(Run::Plugin(plugin)),
+                    ..Default::default()
+                }),
+                floating_layouts: vec![],
+                swap_tiled_layouts: None,
+                swap_floating_layouts: None,
+                tab_name: None,
+                should_change_focus_to_new_tab: true,
+                cwd: None,
+                initial_panes: None,
+                first_pane_unblock_condition: None,
+            }
+        }
+    };
+    sender
+        .send_client_msg(ClientToServerMsg::Action {
+            action: action(plugin),
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: true,
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    let (reply, _) = receiver.recv_server_msg_until(deadline).msg().unwrap();
+    assert!(
+        matches!(&reply, ServerToClientMsg::LogError{lines} if lines.join(" ").contains("plugin.kdl") && lines.join(" ").contains(if git {"src/main.scm"} else {"old.scm"})),
+        "{reply:?}"
+    );
+    assert!(matches!(
+        receiver.recv_server_msg_until(deadline).msg().unwrap().0,
+        ServerToClientMsg::UnblockInputThread
+    ));
+    let panes = success(session.run(&["action", "list-panes", "--json"], None));
+    assert!(
+        panes
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["is_plugin"] == false),
+        "{panes}"
+    );
+    let mut retry = |plugin| {
+        sender
+            .send_client_msg(ClientToServerMsg::Action {
+                action: action(plugin),
+                terminal_id: None,
+                client_id: None,
+                is_cli_client: true,
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+        loop {
+            let (reply, _) = receiver.recv_server_msg_until(deadline).msg().unwrap();
+            match reply {
+                ServerToClientMsg::UnblockInputThread => break,
+                ServerToClientMsg::LogError { lines } => panic!("{lines:?}"),
+                _ => (),
+            }
+        }
+    };
+    retry(RunPluginOrAlias::Alias(PluginAlias {
+        name: "hello".into(),
+        ..Default::default()
+    }));
+    let pane = session.plugin_pane("hello");
+    session.rendered(&pane, "hello v1 CONFIGURED");
+    if let Some(repo) = remote {
+        let location = RunPluginLocation::Git(GitPlugin {
+            repo,
+            entrypoint: "src/plugin.kdl".into(),
+            revision: Some(GitRevision::Branch("main".into())),
+        });
+        let url = location.display();
+        retry(RunPluginOrAlias::RunPlugin(RunPlugin {
+            location,
+            ..Default::default()
+        }));
+        // A repository launch is acknowledged before the checkout publishes its pane.
+        let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+        loop {
+            let panes = success(session.run(&["action", "list-panes", "--json"], None));
+            if panes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["plugin_url"] == url)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected {url}, got {panes}"
+            );
+        }
+        let typed = session.plugin_pane(&url);
+        assert_ne!(typed, pane);
+        session.rendered(&typed, "typed v1");
     }
 }

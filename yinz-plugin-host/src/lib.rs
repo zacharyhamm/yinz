@@ -1,4 +1,4 @@
-//! The plugin host: runs Steel and manifest plugins on pinned executors and turns their
+//! The plugin host: runs SDK builtins and manifest plugins on pinned executors and turns their
 //! commands into instructions for the other server threads. It talks to the rest of the server
 //! over [`yinz_bus`], using [`yinz_routing`] to dispatch actions. It owns plugin job queues.
 mod agent_provider;
@@ -6,10 +6,6 @@ mod project_provider;
 mod provider_usage;
 pub use agent_provider::inspect_agent_provider;
 mod background_worker;
-mod compilation_worker;
-mod permissions;
-#[doc(hidden)]
-pub use compilation_worker::run_compilation_worker;
 mod builtin_sdk;
 mod event;
 mod host_bridge;
@@ -17,13 +13,14 @@ mod live_destination;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod manifest;
 mod manifest_build;
+mod permissions;
 mod plugin_process;
 mod runner;
 mod runner_registry;
 pub use plugin_process::probe_manifest;
+#[cfg(test)]
 mod steel;
 #[doc(hidden)]
-pub use steel::dispatch_steel_worker;
 pub mod testing;
 pub use host_bridge::ServerSession;
 mod pinned_executor;
@@ -295,6 +292,7 @@ pub fn plugin_thread_main(
                         Some(cwd) => plugin.with_initial_cwd(Some(cwd)),
                         None => plugin,
                     };
+                    yinz_runtime::plugin_location::validate_binding(&plugin, &plugin_aliases)?;
                     plugin.populate_run_plugin_if_needed(&plugin_aliases);
                     let cwd = plugin.get_initial_cwd();
                     let (plugin_id, _) = plugin_bridge.load_plugin(
@@ -659,6 +657,16 @@ pub fn plugin_thread_main(
                     completion_tx,
                     std::mem::take(&mut collapsed_reload_completions),
                 );
+                if let Err(error) = yinz_runtime::plugin_location::validate_binding(
+                    &run_plugin_or_alias,
+                    &plugin_aliases,
+                ) {
+                    if let Some(completion) = completion_tx.as_mut() {
+                        completion.set_error_message(error.to_string());
+                    }
+                    log::error!("Cannot reload plugin: {error}");
+                    continue;
+                }
                 run_plugin_or_alias.populate_run_plugin_if_needed(&plugin_aliases);
                 // Every waiter, collapsed ones included, hears why nothing was reloaded: a
                 // dropped handle reports success.
@@ -734,6 +742,13 @@ pub fn plugin_thread_main(
                 plugin_bridge.reload_plugin_with_id(plugin_id).non_fatal();
             },
             PluginInstruction::ReloadPluginByUrl(mut run_plugin_or_alias) => {
+                if let Err(error) = yinz_runtime::plugin_location::validate_binding(
+                    &run_plugin_or_alias,
+                    &plugin_aliases,
+                ) {
+                    log::error!("Cannot reload plugin: {error}");
+                    continue;
+                }
                 run_plugin_or_alias.populate_run_plugin_if_needed(&plugin_aliases);
                 match run_plugin_or_alias.get_run_plugin() {
                     Some(run_plugin) => match plugin_bridge.reload_plugin(&run_plugin) {
@@ -853,6 +868,39 @@ pub fn plugin_thread_main(
                 let mut floating_panes_layout =
                     floating_panes_layout.unwrap_or_else(|| layout.new_tab().1);
 
+                let validation = yinz_runtime::plugin_location::validate_layout_plugins(
+                    tab_layout.as_ref(),
+                    &floating_panes_layout,
+                    &plugin_aliases,
+                )
+                .and_then(|()| {
+                    for pane in initial_panes.iter().flatten() {
+                        if let CommandOrPlugin::Plugin(plugin) = pane {
+                            yinz_runtime::plugin_location::validate_binding(
+                                plugin,
+                                &plugin_aliases,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                });
+                if let Err(error) = validation {
+                    log::error!("{error}");
+                    let mut completion_tx = completion_tx;
+                    if let Some(tx) = &mut completion_tx {
+                        tx.set_exit_status(1);
+                        tx.set_error_message(error.to_string());
+                    }
+                    bus.senders
+                        .send_to_screen(ScreenInstruction::LayoutSpawnFailed(
+                            tab_id,
+                            completion_tx.as_ref().and_then(|tx| tx.agent_tab.clone()),
+                        ))
+                        .context("release rejected layout")
+                        .non_fatal();
+                    continue;
+                }
+
                 // Match initial_panes plugins to empty slots in the layout
                 if let Some(ref initial_panes_vec) = initial_panes
                     && let Some(ref mut tiled_layout) = tab_layout
@@ -956,6 +1004,30 @@ pub fn plugin_thread_main(
                 client_id,
                 completion_tx,
             ) => {
+                if let Err(error) = tab_layouts.iter().try_for_each(|(_, tab)| {
+                    yinz_runtime::plugin_location::validate_override(tab, &plugin_aliases)
+                }) {
+                    log::error!("{error}");
+                    if let Some(mut tx) = completion_tx {
+                        tx.set_exit_status(1);
+                        tx.set_error_message(error.to_string());
+                    }
+                    bus.senders
+                        .send_to_screen(ScreenInstruction::OverrideLayoutComplete(Box::new(
+                            yinz_bus::screen::OverrideLayoutCompleteRequest {
+                                tab_results: vec![],
+                                failed_tabs: tab_layouts.iter().map(|(id, _)| *id).collect(),
+                                tab_cleanup,
+                                retain_existing_terminal_panes,
+                                retain_existing_plugin_panes,
+                                client_id,
+                                completion_tx: None,
+                            },
+                        )))
+                        .context("release rejected override")
+                        .non_fatal();
+                    continue;
+                }
                 // 1. Prefer connected clients over CLI clients
                 let requester = client_id;
                 let client_id = if plugin_bridge.client_is_connected(&client_id) {
@@ -2301,6 +2373,10 @@ fn load_notification_policy(
     aliases: &PluginAliases,
 ) -> Option<PluginId> {
     let policy = hooks.get(HookPoint::Notification).and_then(|binding| {
+        if let Err(error) = yinz_runtime::plugin_location::validate_binding(binding, aliases) {
+            log::error!("Cannot load notification policy: {error}");
+            return None;
+        }
         let mut binding = binding.clone();
         binding.populate_run_plugin_if_needed(aliases);
         let mut plugin = binding.get_run_plugin()?;
@@ -2372,6 +2448,12 @@ fn run_hook(
         log::info!("hook '{point}' is not bound to a plugin ({pane_id:?})");
         return;
     };
+    if let Err(error) =
+        yinz_runtime::plugin_location::validate_binding(run_plugin_or_alias, plugin_aliases)
+    {
+        log::error!("Cannot dispatch hook '{point}': {error}");
+        return;
+    }
     // One line per hook, because until now every way this could come to nothing was silent:
     // an unmarked pane never reaches here at all, an unbound point returns above, and a
     // plugin that will not load says so below. Which of those happened is the whole of
@@ -2662,6 +2744,10 @@ fn load_and_show(
         focused_plugin_id,
         skip_cache,
     } = load;
+    if let Err(error) = yinz_runtime::plugin_location::validate_binding(&show.run, plugin_aliases) {
+        log::error!("Cannot show plugin: {error}");
+        return;
+    }
     show.run.populate_run_plugin_if_needed(plugin_aliases);
     let cwd = show.run.get_initial_cwd().or(show.cwd).or_else(|| {
         if let Some(plugin_id) = focused_plugin_id {
@@ -2730,6 +2816,7 @@ pub(crate) fn load_plugin_in_place_of(
         Some(cwd.clone()),
     )
     .map_err(|error| anyhow!("Failed to parse plugin url: {error}"))?;
+    yinz_runtime::plugin_location::validate_binding(&run_plugin_or_alias, plugin_aliases)?;
     run_plugin_or_alias.populate_run_plugin_if_needed(plugin_aliases);
     let run_plugin = run_plugin_or_alias
         .get_run_plugin()

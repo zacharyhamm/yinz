@@ -27,9 +27,7 @@ pub fn plugin_entry(path: &Path) -> PluginEntry {
     }
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("lua") => PluginEntry::Lua,
-        Some("scm" | "ss" | "sld") if leaf == path.file_name().map(|n| n.as_encoded_bytes()) => {
-            PluginEntry::Steel
-        },
+        Some("scm" | "ss" | "sld") => PluginEntry::Steel,
         _ => PluginEntry::Other,
     }
 }
@@ -144,7 +142,11 @@ pub enum PluginsConfigError {
     /// The URL in its normalized serialization.
     #[error("remote plugins are not supported ('{0}'): load a local plugin with file:<path>")]
     RemotePluginUnsupported(String),
-    #[error("Lua plugins are no longer supported ({0}); migrate to Steel Scheme")]
+    #[error(
+        "Scheme plugin {0:?} is no longer supported. Migrate to an explicit plugin.kdl manifest"
+    )]
+    UnsupportedSchemePlugin(String),
+    #[error("Lua plugins are no longer supported ({0}). Migrate to plugin.kdl")]
     UnsupportedLuaPlugin(String),
 }
 

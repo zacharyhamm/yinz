@@ -1385,7 +1385,7 @@ pub struct PaneInfoProcess {
     /// arguments
     pub terminal_command: Option<String>,
     /// The URL from which this plugin was loaded (eg. `yinz:strider` for the built-in `strider`
-    /// plugin or `file:/path/to/my/plugin.scm` for a local plugin)
+    /// plugin or `file:/path/to/my/plugin.kdl` for a local plugin)
     pub plugin_url: Option<String>,
     /// The folder this pane's process is in right now, for a terminal pane.
     ///
@@ -3206,7 +3206,7 @@ pub enum PluginCommand {
     GoToTabName(String),
     FocusOrCreateTab(String),
     GoToTab(TabPosition),                                           // tab index
-    StartOrReloadPlugin(String), // plugin url (eg. file:/path/to/plugin.scm)
+    StartOrReloadPlugin(String), // plugin url (eg. file:/path/to/plugin.kdl)
     CloseTerminalPane(crate::internal_ids::TerminalId), // terminal pane id
     ClosePluginPane(crate::internal_ids::PluginId), // plugin pane id
     FocusTerminalPane(crate::internal_ids::TerminalId, bool, bool), // terminal pane id, should_float_if_hidden, should_be_in_place_if_hidden

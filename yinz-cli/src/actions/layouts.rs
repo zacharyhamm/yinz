@@ -49,6 +49,10 @@ pub(super) fn new_tab(
                 initial_cwd: cwd.clone(),
                 ..run_plugin
             }),
+            Err(
+                error @ (yinz_types::input::plugins::PluginsConfigError::UnsupportedSchemePlugin(_)
+                | yinz_types::input::plugins::PluginsConfigError::InvalidRepository(_)),
+            ) => return Err(error.to_string()),
             Err(_) => {
                 let mut plugin_alias = PluginAlias::new(&plugin_url, &None, cwd.clone());
                 plugin_alias.set_caller_cwd_if_not_set(paths.default_dir());

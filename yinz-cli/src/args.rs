@@ -254,7 +254,7 @@ impl CliArgs {
     }
 }
 
-/// Manage executable builtins, Scheme files, and manifest plugins.
+/// Manage executable builtins, and manifest plugins.
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]
 pub enum Plugins {
     /// Install configured repository plugins; omit aliases to select all.
@@ -266,7 +266,7 @@ pub enum Plugins {
     Status { aliases: Vec<String> },
     /// Read bundled plugin documentation without a source checkout.
     Docs {
-        /// index, guide (manifests and Rust clock), runners, sdk (Rust and Steel), protocol, testing or repositories.
+        /// index, guide (manifests and Rust clock), runners, sdk (Rust), protocol, testing or repositories.
         #[clap(default_value = "index")]
         section: String,
     },
@@ -295,43 +295,9 @@ pub enum Plugins {
         #[clap(long)]
         json: bool,
     },
-    /// Apply an exact-text edit JSON array to Scheme, then format and check before writing.
-    Edit {
-        name: String,
-        #[clap(long)]
-        file: PathBuf,
-    },
-    /// Run adjacent Scheme tests. Use the runner's native test tools for SDK and manifest unit tests.
-    Test {
-        #[clap(required_unless_present = "file")]
-        name: Option<String>,
-        #[clap(long, conflicts_with = "name")]
-        file: Option<PathBuf>,
-        #[clap(long, default_value = "all", value_parser = ["unit", "integration", "all"])]
-        kind: String,
-        #[clap(long)]
-        filter: Option<String>,
-        #[clap(long, default_value_t = 30_000)]
-        timeout_ms: u64,
-        #[clap(long)]
-        json: bool,
-    },
-    /// Write a Scheme plugin from a file or stdin, after formatting and source checks. Refuses to replace one that
-    /// exists unless --overwrite is given.
-    Write {
-        name: String,
-        /// The source; stdin when left out.
-        #[clap(short, long, value_parser)]
-        file: Option<PathBuf>,
-        #[clap(long)]
-        overwrite: bool,
-        /// Skip authoring formatting and checks.
-        #[clap(long)]
-        no_check: bool,
-    },
     /// Check SDK registration by builtin tag, alias, or yinz: URL.
-    /// Check Scheme or plugin.kdl by managed name, alias, absolute path, ./path, ../path,
-    /// file: URL, or --file. A managed directory with plugin.kdl wins over implicit .scm.
+    /// Check plugin.kdl by managed name, alias, absolute path, ./path, ../path,
+    /// file: URL, or --file.
     /// Manifest checks never build and only launch code with --handshake.
     Check {
         /// Launch the manifest runner through Describe under the startup deadline, stopping before Load.
@@ -342,14 +308,6 @@ pub enum Plugins {
         file: Option<PathBuf>,
         #[clap(long)]
         json: bool,
-    },
-    /// Format Scheme source; --check only verifies formatting.
-    Format {
-        name: Option<String>,
-        #[clap(short, long, value_parser, conflicts_with = "name")]
-        file: Option<PathBuf>,
-        #[clap(long)]
-        check: bool,
     },
     /// Reload an existing identity in place. Missing plugins require `plugins start`.
     /// Accepts a builtin tag, managed name, alias, path, URL or plugin_N.
@@ -443,7 +401,7 @@ pub enum HookAgent {
 const HOOK_AGENT_HELP: &str = "Choose a built-in agent by name. \
     The user-level default (all) covers only built-in hook targets. \
     For custom providers, pass the same source path to install, status and uninstall \
-    (Scheme file, plugin.kdl or plugin directory).";
+    (plugin.kdl or plugin directory).";
 
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]
 pub enum Hooks {
@@ -693,7 +651,7 @@ pub enum Command {
     #[clap(override_usage("yinz [--session <OTHER SESSION NAME>] events [--type <EVENT>]..."))]
     Events(EventsCli),
 
-    /// Manage Scheme plugins and check or list plugin.kdl manifests.
+    /// Manage builtins and plugin.kdl manifests.
     #[clap(subcommand)]
     Plugins(Plugins),
 
@@ -1014,7 +972,7 @@ pub enum Agent {
         #[clap(long, conflicts_with = "new_tab")]
         #[serde(default)]
         suppressed: bool,
-        #[clap(long, help = format!("Agent kind (native: {}; loaded Scheme and manifest plugins add more). Overrides the JSON kind", yinz_types::agent::KINDS.join(", ")))]
+        #[clap(long, help = format!("Agent kind (native: {}; loaded manifest plugins add more). Overrides the JSON kind", yinz_types::agent::KINDS.join(", ")))]
         kind: Option<String>,
         /// Read a JSON launch object from a file, or '-' for stdin. Flags override JSON fields.
         /// JSON also accepts command, args, env and hooks; opening prompts are not allowed.
@@ -1688,7 +1646,7 @@ yinz pipe [OPTIONS] [--] <PAYLOAD>
 
 * Send data to a specific plugin:
 
-yinz pipe --plugin file:/path/to/my/plugin.scm --name my_pipe_name -- my_arbitrary_data
+yinz pipe --plugin file:/path/to/my/plugin.kdl --name my_pipe_name -- my_arbitrary_data
 
 * To all running plugins (that are listening):
 
@@ -1696,7 +1654,7 @@ yinz pipe --name my_pipe_name -- my_arbitrary_data
 
 * Pipe data into this command's STDIN and get output from the plugin on this command's STDOUT
 
-tail -f /tmp/my-live-logfile | yinz pipe --name logs --plugin file:/path/to/my-plugin.scm | wc -l
+tail -f /tmp/my-live-logfile | yinz pipe --name logs --plugin file:/path/to/my-plugin/plugin.kdl | wc -l
 "#
     ))]
     Pipe {
@@ -1714,7 +1672,7 @@ tail -f /tmp/my-live-logfile | yinz pipe --name logs --plugin file:/path/to/my-p
         #[clap(short, long, value_parser, display_order(2))]
         /// Comma-separated key=value arguments for the pipe
         args: Option<PluginUserConfiguration>,
-        /// The plugin url (eg. file:/tmp/my-plugin.scm) to direct this pipe to, if not specified,
+        /// The plugin url (eg. file:/tmp/my-plugin/plugin.kdl) to direct this pipe to, if not specified,
         /// will be sent to running plugins. If specified and not running, the plugin will be
         /// launched floating by default if it declares a pane, without changing focus or
         /// revealing a hidden floating layer; otherwise it runs headless.
@@ -2616,7 +2574,7 @@ pub enum CliAction {
     },
     /// Bind a hook point (agent_exit, agent_start, agent_waiting, pane_exit, session_start,
     /// context_menu) to a plugin, or unbind it with an empty url.
-    /// The plugin is a url as the config spells it: file:my-hook.scm, yinz:agent-exit.
+    /// The plugin is a url as the config spells it: file:my-hook/plugin.kdl, yinz:agent-exit.
     SetHook {
         /// The hook point, eg. agent_exit
         #[clap(value_parser)]
@@ -2646,7 +2604,7 @@ yinz action pipe [OPTIONS] [--] <PAYLOAD>
 
 * Send data to a specific plugin:
 
-yinz action pipe --plugin file:/path/to/my/plugin.scm --name my_pipe_name -- my_arbitrary_data
+yinz action pipe --plugin file:/path/to/my/plugin.kdl --name my_pipe_name -- my_arbitrary_data
 
 * To all running plugins (that are listening):
 
@@ -2654,7 +2612,7 @@ yinz action pipe --name my_pipe_name -- my_arbitrary_data
 
 * Pipe data into this command's STDIN and get output from the plugin on this command's STDOUT
 
-tail -f /tmp/my-live-logfile | yinz action pipe --name logs --plugin file:/path/to/my-plugin.scm | wc -l
+tail -f /tmp/my-live-logfile | yinz action pipe --name logs --plugin file:/path/to/my-plugin/plugin.kdl | wc -l
 "#))]
     Pipe {
         /// Focus a newly auto-launched plugin pane, revealing floating panes when applicable.
@@ -2671,7 +2629,7 @@ tail -f /tmp/my-live-logfile | yinz action pipe --name logs --plugin file:/path/
         #[clap(short, long, value_parser, display_order(2))]
         /// Comma-separated key=value arguments for the pipe
         args: Option<PluginUserConfiguration>,
-        /// The plugin url (eg. file:/tmp/my-plugin.scm) to direct this pipe to, if not specified,
+        /// The plugin url (eg. file:/tmp/my-plugin/plugin.kdl) to direct this pipe to, if not specified,
         /// will be sent to running plugins. If specified and not running, the plugin will be
         /// launched floating by default if it declares a pane, without changing focus or
         /// revealing a hidden floating layer; otherwise it runs headless.

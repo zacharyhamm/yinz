@@ -256,7 +256,7 @@ fn layout_repository_aliases_resolve_after_cli_merges() {
     let directory = tempfile::tempdir().unwrap();
     let layout_directory = tempfile::tempdir().unwrap();
     let layout = layout_directory.path().join("layout.kdl");
-    let source = "plugins { panel repo=\"tools\"; }\nlayout { pane; }";
+    let source = "plugins { panel repo=\"tools\" entrypoint=\"plugin.kdl\"; }\nlayout { pane; }";
     std::fs::write(&layout, source).unwrap();
     for string_layout in [false, true] {
         let args = CliArgs {

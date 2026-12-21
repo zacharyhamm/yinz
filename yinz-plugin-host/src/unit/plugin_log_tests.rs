@@ -52,7 +52,7 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
         std::fs::write(&path, &source).unwrap();
         let location = RunPluginLocation::Git(GitPlugin {
             repo: format!("https://example.com/{label}.git"),
-            entrypoint: "main.scm".into(),
+            entrypoint: "plugin.kdl".into(),
             revision: None,
         });
         aliases.aliases.insert(
@@ -147,16 +147,18 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
     let log_file = log_dir.join("yinz.log");
     std::fs::write(
         &log_file,
-        capture.0.get().join("\n") + "\nlegacy main.scm\n",
+        capture.0.get().join("\n") + "\nlegacy plugin.kdl\n",
     )
     .unwrap();
     let config = cwd.join("config.kdl");
-    std::fs::write(&config, "plugins { first repo=\"https://example.com/first.git\" entrypoint=\"main.scm\"; second repo=\"https://example.com/second.git\" entrypoint=\"main.scm\"; }\n").unwrap();
+    std::fs::write(&config, "plugins { first repo=\"https://example.com/first.git\" entrypoint=\"plugin.kdl\"; second repo=\"https://example.com/second.git\" entrypoint=\"plugin.kdl\"; }\n").unwrap();
     let mut env = test_env();
     env.plugin_cwd = cwd.clone();
     *env.plugin_aliases.lock().unwrap() = aliases;
     for label in ["first", "second"] {
-        for target in [label.to_owned(), format!("./{label}/main.scm")] {
+        assert!(plugin_log_lines(&env, &format!("./{label}/main.scm"), 100, &log_file).is_err());
+        {
+            let target = label.to_owned();
             let api = plugin_log_lines(&env, &target, 100, &log_file).unwrap();
             for message in ["console", "worker"] {
                 assert!(api.contains(&format!("{label} {message}")), "{api}");
@@ -218,10 +220,11 @@ fn file_alias_fallback_logs_match_through_cli_and_host() {
     let mut aliases = PluginAliases::default();
     let mut entries = Vec::new();
     for (alias, name, path) in [
-        ("script", "keys.scm", scripts.join("keys.scm")),
-        ("local", "local.scm", cwd.join("local.scm")),
+        ("script", "keys/plugin.kdl", scripts.join("keys/plugin.kdl")),
+        ("local", "local/plugin.kdl", cwd.join("local/plugin.kdl")),
     ] {
-        std::fs::write(&path, "source").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "runner \"exec\"\ncommand \"./peer\"").unwrap();
         let (location, relative_path) =
             yinz_runtime::plugin_location::parse_plugin_location_with_relative(
                 &format!("file:{name}"),
@@ -245,7 +248,7 @@ fn file_alias_fallback_logs_match_through_cli_and_host() {
     std::fs::write(&log_file, entries.join("\n") + "\n").unwrap();
     let config = cwd.join("config.kdl");
     std::fs::write(&config, format!(
-        "user_plugin_dir {:?}\nplugins {{ script location=\"file:keys.scm\"; local location=\"file:local.scm\"; }}\n",
+        "user_plugin_dir {:?}\nplugins {{ script location=\"file:keys/plugin.kdl\"; local location=\"file:local/plugin.kdl\"; }}\n",
         scripts.to_str().unwrap()
     )).unwrap();
     let mut env = test_env();
@@ -391,7 +394,7 @@ fn standalone(faults: &[rv::Fault], unwind: bool) {
         assert!(!rx.try_iter().any(|(msg, _)| marker(&msg)));
     }
 }
-use serde_json::{json, Value};
+use serde_json::json;
 use yinz_bus::ServerInstruction;
 use yinz_runtime::channels::{self, SenderWithContext};
 use yinz_types::data::{Event, PipeMessage, PipeSource};
@@ -586,10 +589,7 @@ fn module_and_timer_diagnostics_keep_physical_source_tags() {
     )
     .unwrap();
     for target in [url.as_str(), "wrapped"] {
-        let logs = plugin_log_lines(&env, target, 100, &file).unwrap();
-        assert!(
-            logs.contains("init display") && logs.contains("init log") && !logs.contains("decoy")
-        );
+        assert!(plugin_log_lines(&env, target, 100, &file).is_err());
         let cli = std::process::Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
             .current_dir(&cwd)
             .env("TMPDIR", &cwd)
@@ -600,15 +600,13 @@ fn module_and_timer_diagnostics_keep_physical_source_tags() {
             .args(["plugins", "log", target, "--json"])
             .output()
             .unwrap();
-        assert!(
-            cli.status.success(),
-            "{}",
-            String::from_utf8_lossy(&cli.stderr)
+        assert!(!cli.status.success());
+        let diagnostic = format!(
+            "{} {}",
+            String::from_utf8_lossy(&cli.stderr),
+            String::from_utf8_lossy(&cli.stdout)
         );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&cli.stdout).unwrap()["output"],
-            logs
-        );
+        assert!(diagnostic.contains("plugin.kdl"), "{diagnostic}");
     }
     let mut host = Host::start(
         r#"(display "module") (yinz-log "module log")
@@ -1439,7 +1437,7 @@ impl SteelPeer {
         env.plugin_config.path = self.root.join("configured\npath.scm");
         env.plugin_config.location = RunPluginLocation::Git(GitPlugin {
             repo: format!("https://example.com/{}.git", self.mode),
-            entrypoint: "main.scm".into(),
+            entrypoint: "plugin.kdl".into(),
             revision: None,
         });
         env.senders.session.register_attachment(env.client_id);
@@ -1522,7 +1520,7 @@ impl SteelPeer {
         assert_eq!(actual, expected.iter().collect::<Vec<_>>(), "{records:?}");
         let file = self.root.join("log");
         fs::write(&file, records.join("\n")).unwrap();
-        for target in ["current", "./main.scm", &repo.descriptor()] {
+        for target in ["current", &repo.descriptor()] {
             let logs = plugin_log_lines(&env, target, 100, &file).unwrap();
             assert_eq!(
                 logs.lines()
@@ -1532,10 +1530,8 @@ impl SteelPeer {
                 "{target}"
             );
         }
-        for decoy in ["./other/main.scm", "./configured\npath.scm"] {
-            assert!(plugin_log_lines(&env, decoy, 100, &file)
-                .unwrap()
-                .is_empty());
+        for decoy in ["./main.scm", "./other/main.scm", "./configured\npath.scm"] {
+            assert!(plugin_log_lines(&env, decoy, 100, &file).is_err());
         }
     }
 }
@@ -2198,7 +2194,10 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
     let custom = cwd.join("custom");
     let mut env = test_env();
     env.plugin_cwd = cwd.clone();
-    for (name, url) in [("example", "file:tools"), ("script", "file:keys.scm")] {
+    for (name, url) in [
+        ("example", "file:tools"),
+        ("script", "file:keys/plugin.kdl"),
+    ] {
         env.plugin_aliases.lock().unwrap().aliases.insert(
             name.into(),
             yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(url, Some(cwd.clone()))
@@ -2217,16 +2216,17 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
             file.clone(),
             LogIdentity::manifest(&location, &file).marker(),
         );
-        let script = base.join("keys.scm");
+        let script = base.join("keys/plugin.kdl");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
         fs::write(&script, "").unwrap();
         markers.insert(
             script.clone(),
             LogIdentity::new(&location, &script, &cwd).marker(),
         );
     }
-    fs::remove_file(cwd.join("keys.scm")).unwrap();
+    fs::remove_dir_all(cwd.join("keys")).unwrap();
     for name in ["current", "current.v2"] {
-        std::os::unix::fs::symlink(user.join("keys.scm"), cwd.join(name)).unwrap();
+        std::os::unix::fs::symlink(user.join("keys"), cwd.join(name)).unwrap();
     }
     fs::rename(cwd.join("tools"), cwd.join("original")).unwrap();
     fs::write(
@@ -2271,19 +2271,19 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
             site: site_root.cloned(),
         };
         fs::write(&config,format!(
-            "user_plugin_dir {selected:?}\nplugins {{ example location=\"file:tools\"; script location=\"file:keys.scm\"; }}\n"
+            "user_plugin_dir {selected:?}\nplugins {{ example location=\"file:tools\"; script location=\"file:keys/plugin.kdl\"; }}\n"
         )).unwrap();
         let manifest = if linked { &user } else { selected }.join("tools/plugin.kdl");
         for (name, path) in [
             ("./tools", manifest.clone()),
             ("./tools/plugin.kdl", manifest.clone()),
             ("example", manifest),
-            ("./keys.scm", cwd.join("keys.scm")),
-            ("./current", user.join("keys.scm")),
-            ("file:current", user.join("keys.scm")),
-            ("./current.v2", user.join("keys.scm")),
-            ("file:current.v2", user.join("keys.scm")),
-            ("script", selected.join("keys.scm")),
+            ("./keys/plugin.kdl", selected.join("keys/plugin.kdl")),
+            ("./current", user.join("keys/plugin.kdl")),
+            ("file:current", user.join("keys/plugin.kdl")),
+            ("./current.v2", user.join("keys/plugin.kdl")),
+            ("file:current.v2", user.join("keys/plugin.kdl")),
+            ("script", selected.join("keys/plugin.kdl")),
         ] {
             let api = plugin_log_lines(&env, name, 100, &log).unwrap();
             assert_eq!(api, markers[&path].clone() + "\n", "{name} {selected:?}");
@@ -2293,7 +2293,8 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
             assert!(result["runtime"].as_str().unwrap().contains("unknown"));
         }
     }
-    let source = custom.join("agent-policy.scm");
+    let source = custom.join("agent-policy/plugin.kdl");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
     fs::write(&source, "").unwrap();
     let file = LogIdentity::new(&RunPluginLocation::File(source.clone()), &source, &cwd).marker();
     let builtin = LogIdentity::new(
@@ -2305,14 +2306,14 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
     fs::write(&log, format!("{file} managed\n{builtin} builtin\n")).unwrap();
     assert_eq!(
         plugin_log_lines(&env, "agent-policy", 100, &log).unwrap(),
-        format!("{file} managed\n{builtin} builtin\n"),
+        format!("{file} managed\n"),
     );
     assert_eq!(
         cli_log("agent-policy")["output"],
         format!("{builtin} builtin\n")
     );
     assert_eq!(
-        cli_log("agent-policy.scm")["output"],
+        cli_log("./agent-policy/plugin.kdl")["output"],
         format!("{file} managed\n")
     );
 }

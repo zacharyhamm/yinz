@@ -1499,18 +1499,7 @@ pub(crate) fn plugins(
     command: yinz_cli::args::Plugins,
     opts: &CliArgs,
 ) -> anyhow::Result<()> {
-    use yinz_cli::args::Plugins::{Edit, Format, Test, Write};
-    let scheme_operation = matches!(
-        command,
-        Edit { .. } | Format { .. } | Test { .. } | Write { .. }
-    );
-    run_plugins(paths, command, opts).map_err(|error| {
-        // Render refusal diagnostics only here so library callers retain typed errors.
-        if scheme_operation && let Some(message) = manifest::file_diagnostic(&error) {
-            return anyhow::Error::msg(message);
-        }
-        error
-    })
+    run_plugins(paths, command, opts)
 }
 
 fn run_plugins(
@@ -1521,16 +1510,17 @@ fn run_plugins(
     use anyhow::Context;
     use yinz_cli::args::Plugins as PluginsCli;
     let selection = if matches!(command, PluginsCli::Log { .. }) {
-        Config::select_named_config(
-            opts.config.as_deref(),
-            opts.config_dir.as_deref(),
-            paths.config(),
+        Some(
+            Config::select_named_config(
+                opts.config.as_deref(),
+                opts.config_dir.as_deref(),
+                paths.config(),
+            )
+            .map_err(|error| anyhow::anyhow!(error.diagnostic_message()))?,
         )
-        .ok()
     } else {
         None
     };
-    let mut config_error = None;
     let (config, choice) = if let Some((config, choice)) = selection {
         (Some(config), Some(choice))
     } else if matches!(
@@ -1557,14 +1547,7 @@ fn run_plugins(
             None,
         )
     } else {
-        (
-            yinz_cli::setup::load_config(opts, paths)
-                .inspect_err(|error| {
-                    config_error = Some(error.diagnostic_message());
-                })
-                .ok(),
-            None,
-        )
+        (yinz_cli::setup::load_config(opts, paths).ok(), None)
     };
     let (user_dir, site_dir) = plugin_search_dirs(
         paths.config(),
@@ -1605,98 +1588,6 @@ fn run_plugins(
         bootstrap,
         data: opts.data_dir.as_deref().unwrap_or_else(|| paths.data_dir()),
     };
-    if let PluginsCli::Test {
-        name,
-        file,
-        kind,
-        filter,
-        timeout_ms,
-        json,
-    } = command
-    {
-        let options = yinz_types::authoring::PluginTestOptions {
-            kind: serde_json::from_value(serde_json::Value::String(kind))?,
-            filter,
-            timeout_ms,
-        };
-        if let Some(name) = name.as_deref() {
-            let sdk_builtin = yinz_builtins::lookup(name).is_some();
-            if !sdk_builtin
-                || (options.kind == yinz_types::authoring::PluginTestKind::Unit
-                    && !yinz_builtins::BUILTIN_PLUGIN_NAMES.contains(&name))
-            {
-                offline.guard_sdk_source(name, "test")?;
-            }
-        }
-        if options.kind == yinz_types::authoring::PluginTestKind::Unit
-            && let Some(name) = name.as_deref()
-            && !yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&name)
-            && (name.starts_with("file:")
-                || config
-                    .as_ref()
-                    .is_some_and(|c| c.plugins.aliases.contains_key(name)))
-            && !offline
-                .dir
-                .as_deref()
-                .is_some_and(|dir| yinz_server::plugin_testing::has_managed_target(dir, name))
-        {
-            offline.guard(name, "test")?;
-        }
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let signals = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM]
-            .map(|signal| signal_hook::flag::register(signal, cancel.clone()))
-            .into_iter()
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let runners = yinz_server::plugin_testing::TestRunners {
-            table: config.as_ref().map(|config| &config.plugin_runners),
-            config_error: config_error.as_deref(),
-        };
-        let report = match (name, file) {
-            (_, Some(path)) => runners.run(
-                &opts
-                    .data_dir
-                    .clone()
-                    .unwrap_or_else(|| paths.data_dir().to_path_buf()),
-                &path,
-                &options,
-                None,
-                &cancel,
-            )?,
-            (Some(name), None) => {
-                let directory = plugin_dir().ok();
-                let directory = directory.as_deref().unwrap_or(std::path::Path::new(""));
-                runners.run_named(
-                    &opts
-                        .data_dir
-                        .clone()
-                        .unwrap_or_else(|| paths.data_dir().to_path_buf()),
-                    directory,
-                    &name,
-                    &options,
-                    None,
-                    &cancel,
-                )?
-            },
-            _ => anyhow::bail!("give a plugin name or --file"),
-        };
-        for signal in signals {
-            signal_hook::low_level::unregister(signal);
-        }
-        if json {
-            println!("{}", serde_json::to_string(&report)?);
-        } else {
-            for test in &report.tests {
-                println!("{} {} ({}ms)", test.status, test.name, test.duration_ms);
-                if let Some(error) = &test.error {
-                    eprintln!("{error}\n{}", test.output);
-                }
-            }
-        }
-        if !report.passed() {
-            anyhow::bail!("plugin tests failed");
-        }
-        return Ok(());
-    }
     use yinz_types::cli::PluginOperation;
     let lifecycle = match &command {
         PluginsCli::Start {
@@ -1874,10 +1765,9 @@ fn run_plugins(
             }
             result
         },
-        PluginsCli::Test { .. } => unreachable!("tests return above"),
         PluginsCli::Docs { section } => {
             let content = match section.as_str() {
-                "index" => "guide: manifests, permissions and complete Rust clock files\nrunners: plugin_runners registration and no-SDK walkthrough\nsdk: Rust SDK, session-free Harness and Steel Scheme reference\nprotocol: v1 frames, commands and events\ntesting: unit and session tests\nrepositories: Git repository plugins",
+                "index" => "guide: manifests, permissions and complete Rust clock files\nrunners: plugin_runners registration and no-SDK walkthrough\nsdk: Rust SDK, session-free Harness\nprotocol: v1 frames, commands and events\ntesting: unit and session tests\nrepositories: Git repository plugins",
                 "guide" => concat!(
                     include_str!("../docs/PLUGINS.md"),
                     "\n\n## Rust clock files\n",
@@ -1909,11 +1799,7 @@ fn run_plugins(
                     let kind = entry.file_type()?;
                     if kind.is_dir() {
                         sources(&entry.path(), paths)?;
-                    } else if kind.is_file()
-                        && (yinz_server::plugin_authoring::authoring::is_script_plugin(
-                            &entry.path(),
-                        ) || manifest::explicit(&entry.path()))
-                    {
+                    } else if kind.is_file() && manifest::explicit(&entry.path()) {
                         paths.push(entry.path());
                     }
                 }
@@ -1946,58 +1832,8 @@ fn run_plugins(
             );
             Ok(())
         },
-        PluginsCli::Edit { name, file } => {
-            offline.guard(&name, "edit")?;
-            let edits: Vec<yinz_server::plugin_authoring::authoring::edits::EditPair> =
-                serde_json::from_str(&read_source(Some(&file))?)?;
-            let written = yinz_server::plugin_authoring::edit(
-                &plugin_dir()?,
-                &name,
-                &edits,
-                paths.cache_dir(),
-            )?;
-            println!(
-                "{}",
-                serde_json::json!({"path":written.path,"backup":written.replaced})
-            );
-            Ok(())
-        },
         PluginsCli::Dir => {
             println!("{}", plugin_dir()?.display());
-            Ok(())
-        },
-        PluginsCli::Write {
-            name,
-            file,
-            overwrite,
-            no_check,
-        } => {
-            offline.guard(&name, "write")?;
-            let source = read_source(file.as_deref())?;
-            let written = yinz_server::plugin_authoring::write(
-                &plugin_dir()?,
-                &name,
-                &source,
-                overwrite,
-                !no_check,
-                paths.cache_dir(),
-            )?;
-            println!("{}", written.path.display());
-            if let Some(replaced) = written.replaced {
-                eprintln!("kept the version it replaced as {}", replaced.display());
-            }
-            // On stderr, and after the path: the path is the answer a script reads, and a
-            // warning is for the person watching. Never a refusal - see `plugin_authoring::lint`.
-            // The write already checked syntax, so only the warnings are wanted here.
-            print_plugin_findings(
-                &yinz_server::plugin_authoring::check_source(
-                    &written.path,
-                    &source,
-                    yinz_types::authoring::PluginCheckMode::Syntax,
-                    paths.cache_dir(),
-                )
-                .warnings,
-            );
             Ok(())
         },
         PluginsCli::Check {
@@ -2009,111 +1845,9 @@ fn run_plugins(
             if offline.check(name.as_deref(), file.as_deref(), json, handshake)? {
                 return Ok(());
             }
-            if file.is_none()
-                && let Some(yinz_types::input::layout::RunPluginLocation::Git(source)) = name
-                    .as_ref()
-                    .and_then(|name| config.as_ref()?.plugins.aliases.get(name))
-                    .map(|plugin| &plugin.location)
-            {
-                let data_dir = opts
-                    .data_dir
-                    .clone()
-                    .unwrap_or_else(|| paths.data_dir().to_path_buf());
-                let installed = yinz_server::plugin_authoring::git::status(&data_dir, source)?
-                    .context("repository is not installed; use plugins install")?;
-                let report = yinz_server::plugin_authoring::check_repository(&installed)?;
-                if json {
-                    println!("{}", serde_json::to_string(&report)?);
-                }
-                if !report.diagnostics.is_empty() {
-                    anyhow::bail!("{}", report.diagnostics.join("\n"));
-                }
-                if !json {
-                    println!("{} checks successfully", installed.entrypoint.display());
-                    print_plugin_pane(&report);
-                    print_plugin_findings(&report.warnings);
-                }
-                return Ok(());
-            }
-
-            let path = match (name, file) {
-                (_, Some(file)) => file,
-                (Some(name), None) => {
-                    if let Some(plugin) = config
-                        .as_ref()
-                        .and_then(|config| config.plugins.aliases.get(&name))
-                    {
-                        if !matches!(
-                            plugin.location,
-                            yinz_types::input::layout::RunPluginLocation::File(_)
-                        ) {
-                            anyhow::bail!(
-                                "source checking is unsupported for builtin alias {name:?}"
-                            );
-                        }
-                        let plugin = yinz_config::plugins::PluginConfig::from_run_plugin(plugin)
-                            .with_context(|| {
-                                format!("source checking is unsupported for alias {name:?}; expected a Scheme file")
-                            })?;
-                        plugin.resolve_source(plugin_dir().ok().as_deref())?.0
-                    } else if let Some(path) =
-                        yinz_server::plugin_authoring::resolve_explicit_plugin_path(
-                            &name,
-                            &std::env::current_dir().context("resolve plugin working directory")?,
-                        )?
-                    {
-                        path
-                    } else {
-                        yinz_server::plugin_authoring::authoring::resolve_plugin_file(
-                            &plugin_dir()?,
-                            &name,
-                        )
-                        .map_err(|e| anyhow::anyhow!(e))?
-                    }
-                },
-                (None, None) => anyhow::bail!("give a plugin name, or --file"),
-            };
-            if json {
-                let source = read_source(Some(&path))?;
-                let report = yinz_server::plugin_authoring::check_source(
-                    &path,
-                    &source,
-                    yinz_types::authoring::PluginCheckMode::Semantic,
-                    paths.cache_dir(),
-                );
-                println!("{}", serde_json::to_string(&report)?);
-                if !report.diagnostics.is_empty() {
-                    anyhow::bail!("plugin checks failed");
-                }
-                return Ok(());
-            }
-            let report =
-                yinz_server::plugin_authoring::check_plugin_report(&path, paths.cache_dir())?;
-            println!("{} checks successfully", path.display());
-            print_plugin_pane(&report);
-            print_plugin_findings(&report.warnings);
-            Ok(())
-        },
-        PluginsCli::Format { name, file, check } => {
-            if let Some(name) = name.as_deref() {
-                offline.guard(name, "format")?;
-            }
-            let path = match (name, file) {
-                (_, Some(file)) => file,
-                (Some(name), None) => {
-                    yinz_server::plugin_authoring::authoring::resolve_plugin_file(
-                        &plugin_dir()?,
-                        &name,
-                    )
-                    .map_err(|e| anyhow::anyhow!(e))?
-                },
-                (None, None) => anyhow::bail!("give a plugin name, or --file"),
-            };
-            let warnings =
-                yinz_server::plugin_authoring::format_file(&path, check, paths.cache_dir())?;
-            println!("{} is formatted", path.display());
-            print_plugin_findings(&warnings);
-            Ok(())
+            anyhow::bail!(
+                "expected a builtin or plugin.kdl manifest. Scheme plugins are no longer supported"
+            );
         },
         PluginsCli::Start { .. } | PluginsCli::Reload { .. } | PluginsCli::Stop { .. } => {
             unreachable!("lifecycle commands return above")
@@ -2455,7 +2189,7 @@ fn plugin_log_output(
         LogTarget::Builtin(tag)
     } else {
         let cwd = std::env::current_dir().context("resolve log working directory")?;
-        let target = resolve_log_target(
+        resolve_log_target(
             name,
             user,
             site,
@@ -2463,19 +2197,7 @@ fn plugin_log_output(
                 .map(|config| config.plugins.clone())
                 .unwrap_or_default(),
             &cwd,
-        )?;
-        match target {
-            LogTarget::Legacy(path)
-                if path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .and_then(yinz_builtins::lookup)
-                    .is_some() =>
-            {
-                LogTarget::File(yinz_runtime::common_path::source_path(&path, &cwd))
-            },
-            target => target,
-        }
+        )?
     };
     if log_file.exists() {
         log_target_tail(log_file, &target, lines)
@@ -2496,6 +2218,7 @@ fn plugin_lifecycle_request(
     use yinz_types::input::layout::{RunPlugin, RunPluginLocation};
     let inspect = operation == yinz_types::cli::PluginOperation::Inspect;
     let fallback = if let Some(target) = target.filter(|target| !plugin_id_target(target)) {
+        yinz_runtime::plugin_location::validate_path(Path::new(target))?;
         let cwd = std::env::current_dir().context("resolve plugin working directory")?;
         let mut run = if let Some(run) =
             config.and_then(|config| config.plugins.aliases.get(target))
@@ -2528,18 +2251,18 @@ fn plugin_lifecycle_request(
                 ..Default::default()
             }
         } else {
-            let path = yinz_server::plugin_authoring::authoring::resolve_plugin_file(
+            let path = manifest::managed(
                 directory.context("no plugin directory configured")?,
                 target,
-            )
-            .map_err(anyhow::Error::msg)?;
+                false,
+            )?;
             RunPlugin {
                 location: RunPluginLocation::File(path),
                 ..Default::default()
             }
         };
         if inspect {
-            // Keep canonical Scheme keys when possible. Without a usable declaration
+            // Keep canonical file keys when possible. Without a usable declaration
             // leave the native path intact so an encoding failure follows the normal
             // unavailable-Inspect path after configuration validation.
             if let RunPluginLocation::File(path) = &mut run.location
@@ -2556,6 +2279,7 @@ fn plugin_lifecycle_request(
                 ..Default::default()
             };
         }
+        yinz_runtime::plugin_location::validate_run(&run)?;
         Some(run)
     } else {
         None
@@ -2609,21 +2333,6 @@ fn plugin_pane_column(pane: Option<bool>) -> &'static str {
         Some(true) => "yes",
         Some(false) => "no (headless)",
         None => "pending",
-    }
-}
-
-/// The entry file's pane declaration, as the check read it.
-fn print_plugin_pane(report: &yinz_types::authoring::PluginCheckReport) {
-    if let Some(pane) = &report.pane {
-        println!("pane: {pane}");
-    }
-}
-
-/// What the source is going to do wrong at run time, on stderr, under whatever the command
-/// printed. Compiling is the verdict; these are the traps a compile cannot see.
-fn print_plugin_findings(findings: &[String]) {
-    for finding in findings {
-        eprintln!("warning: {finding}");
     }
 }
 

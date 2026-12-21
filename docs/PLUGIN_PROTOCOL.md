@@ -110,8 +110,7 @@ ordering, grants, roles and deadlines also require runtime checks.
 Read the generated tables using these conventions.
 
 - `string`, `boolean`, `number`, and `null` are JSON primitives. `Integer` is an exact signed or unsigned integer within
-  the destination field's range. `Bytes` denotes binary data. Steel maps it to bytevectors
-  and maps null to `json-null`. The generated tables use `CompactBytes` for the single-key
+  the destination field’s range. Binary payloads use CompactBytes for the single-key
   base64 object and `Integer[]` for numeric arrays.
 - In the generated tables, `Wire<"Name">` refers to `#/definitions/Name` in the
   schema, including any bounds and omission rules. `DecimalKey` is a canonical
@@ -1450,8 +1449,7 @@ The production host (#516) constructs a `TypedReply` for each granted
 command. It checks the selected model and preserves the producer's existing
 range, path and null projections. Direct Rust callers of `run_plugin_command`
 still receive `DecodedResponse::Json` or, for `FsRead`, `DecodedResponse::Bytes`.
-Steel passes the JSON through and encodes the raw file buffer at the worker
-boundary. Permission refusals and operation errors keep their separate
+Permission refusals and operation errors keep their separate
 delivery paths and diagnostics.
 
 Pass the command and the bare success value to `decode_typed_reply`. Pass a
@@ -1603,10 +1601,7 @@ named entries, including defaults. `CheckPlugin` omits unavailable
 `formatted_source` and `pane` and writes strings when available.
 
 For a managed `plugin.kdl`, `CheckPlugin` parses the supplied source. Use the
-explicit manifest filename for permission-free `Syntax`. A bare syntax name
-selects Scheme. With `ReadFiles`, `Semantic` and `Prepare` also find managed
-manifest directories before implicit Scheme files and check paths relative to the
-selected directory using the session's runner configuration. `Format` reports
+explicit manifest filename for permission-free `Syntax`. With `ReadFiles`, `Semantic` and `Prepare` check paths relative to the selected directory. `Format` reports
 the runner's formatter as the alternative. These checks never build or launch
 a manifest runner. Only the CLI offers `--handshake`.
 
@@ -1634,7 +1629,6 @@ catalog attributes, and `exit_code` in a populated Git probe. The SDK's
 an existing byte limit or slot rule, the byte diagnostic takes precedence.
 Production keeps the existing serde projection of a native nonfinite Real
 as `{"Real":null}`.
-Steel's callback bridge converts bytes at canonical paths to bytevectors.
 
 ## Pane and agent launch replies
 
@@ -1702,8 +1696,7 @@ before retrying to avoid duplicates.
 ## Headless plugins
 
 A headless plugin cannot issue commands requiring its own pane. Declare
-`pane` in the [manifest](PLUGIN_RUNNERS.md#manifest) or use a
-[Steel pane declaration](PLUGIN_SDK.md#pane-declaration).
+`pane` in the [manifest](PLUGIN_RUNNERS.md#manifest).
 An ordinary open that completes with a running headless plugin returns
 `{"Plugin": id}`. That ID addresses the running plugin for `MessageToPlugin`.
 Focusing it has no effect, and closing it unloads the plugin. An ordinary
@@ -1727,13 +1720,7 @@ calling plugin fail the same way while the plugin is hidden.
 With `close_replaced_pane` false, the `…InPlaceOfPlugin` and `…InPlaceOfPaneId`
 commands *lend* the slot. Every close of the new pane, including an explicit one,
 restores the pane behind it. This includes Ctrl-C on a held command,
-`CloseTerminalPane`, and the user's close-pane key. For example, a Steel `agent_exit`
-hook `P` over its agent `A` can run a CI gate `C` in its own slot:
-
-```scheme
-(yinz-command (hash "OpenCommandPaneInPlaceOfPlugin"
-  (list (hash "path" "make" "args" '("check")) #f (hash "job" "42"))))
-```
+`CloseTerminalPane`, and the user’s close-pane key. For example, an `agent_exit` hook P over agent A can open command C in its own slot.
 
 The stack is `A <- P <- C`. When the user presses Ctrl-C on held `C`, `P`
 returns to the slot, and `A` remains suppressed behind `P`. On `CommandPaneExited`,
@@ -1871,7 +1858,7 @@ rate-limited checks back off from 15 minutes to one hour while honoring longer
 ## Web interface commands
 
 Four commands serve the mobile web interface. Only the configured web plugin can
-use them, from the Steel SDK or the Rust builtin. Each requires `RunCommands`.
+use them, from a v1 runner or the Rust builtin. Each requires `RunCommands`.
 
 - `HttpRespond {request_id, response}` answers one web request delivered to
   this instance. `response` is JSON:
@@ -1943,9 +1930,7 @@ null. In native row order and then selector order, the host admits complete
 entries of up to 32 levels and 4 KiB of compact JSON after escaping. The object
 may occupy 8 KiB and the added fields together may occupy 64 KiB including
 their framing. Missing or oversized entries are skipped independently. An empty
-object is omitted. The standard Scheme app exposes this native reply field to
-list and header wrappers and strips it from browser data. See
-[the Scheme contract](PLUGIN_SDK.md#pane-annotations-in-web-hooks).
+object is omitted.
 
 Launch accepts `{type:"existing",path}` or `{type:"new",branch}`. Use the advertised
 `server_instance`, a period, and a fresh random nonce as the submission ID. After
@@ -2136,13 +2121,7 @@ outcomes with the original submission ID. Detached list/history/prompt/read/key
 requests do not require a palette or terminal client. Focus succeeds as
 `{"ok":true}`, not a fabricated `AgentResponse`.
 
-The embedded safe HTML/Markdown and web routing SDK is documented in
-[PLUGIN_SDK.md](PLUGIN_SDK.md#safe-html-and-web-sdk). The builtin `web` plugin
-serves the standard mobile app over these operations through
-[`yinz-web-agent-app`](PLUGIN_SDK.md#standard-agent-app), which maps each route
-to one operation and adds only rendered `*html` fields; see
-[WEB.md](WEB.md#builtin-mobile-app) for its behavior. Archived-agent
-search/resume and phone/Tailscale verification remain separate work.
+See [the builtin mobile app](WEB.md#builtin-mobile-app) for examples of these operations.
 
 ### Directory project resolution
 
@@ -2214,14 +2193,14 @@ asynchronous process enrichment. Palette discovery, source refresh and execution
 contexts carry `timezone: string | null` for the requesting client at the time of
 each request. Older omitted fields decode as null.
 
-An offset of zero is valid at UTC. Steel callers can distinguish the integer
+An offset of zero is valid at UTC. Callers can distinguish the integer
 `0` from `null`, which indicates an unavailable offset.
 
 ### Migrating Rust plugin reply decoders
 
 The WASM-era `yinz-plugin-api` crate and its protobuf reply format have been
 retired. Code that decoded those messages must migrate its plugin calls to the
-Steel SDK and consume the values documented above. For example,
+Rust SDK and consume the values documented above. For example,
 `GetClientTimezone` returns a string or null directly. Null means the selected
 attached client has no usable report. A retained explicit `client_id` whose client
 has disconnected raises an error rather than returning null; handle it wherever
@@ -2230,8 +2209,7 @@ schema continues to serve Yinz clients and servers.
 
 ## Authenticated HTTP transport
 
-The configured `web { plugin ...; }` target receives `yinz-web-dispatch` calls
-through its supervised Steel worker. The request is a hash with `id`, `method`,
+The configured web plugin receives authenticated requests through its v1 web hook. Each request includes `id`, `method`,
 `path`, `segments`, `query` (last value wins), `query_pairs` (ordered duplicates),
 `headers`, `body`, `auth`, `client`, `attached`, `server.session` and `deadline_ms`.
 Only `accept`, `accept-language`, `content-type`, `if-none-match` and `user-agent`

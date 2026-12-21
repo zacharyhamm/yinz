@@ -1,6 +1,6 @@
 # Plugin lifecycle and permissions
 
-Choose a Steel source file or a [manifest](#file-locations-and-manifests).
+Use a [manifest](#file-locations-and-manifests) for external plugins.
 Use `exec` with a program that speaks v1, including the [Rust clock](#rust-clock).
 For a shared interpreter, register its command in `plugin_runners` and select
 that name with an entrypoint in `plugin.kdl`. See [registration and the
@@ -18,7 +18,7 @@ in `config.kdl` to replace the list:
 ```kdl
 overlay_tab_plugins {
     agents label="Agents"
-    "file:/path/to/plugin.scm" label="Custom"
+    "file:/path/to/panel/plugin.kdl" label="Custom"
 }
 ```
 
@@ -109,119 +109,22 @@ Find A's original ID with `yinz plugins list --running`. For example, if A is
 switch that instance to B, or `yinz plugins stop plugin_10` to stop A.
 Starting B separately can leave both installations running.
 
-## Steel Scheme
+## Migrating from Steel
 
-Scheme sources use `.scm`, `.ss`, or `.sld`.
-Yinz runs external Steel plugins and ships Rust SDK builtins. The `yinz:tab-bar` row, the shared
-`yinz:quit-confirmation` pane, the `yinz:agent-exit` view over an exited agent,
-the `yinz:multiple-select` pane-group overlay, the `yinz:new-agent` launcher, the
-`yinz:strider` file browser, the `yinz:configuration` pane, the background
-`yinz:session-palette`, `yinz:layout-palette`,
-`yinz:plugin-palette` and `yinz:configuration-palette` providers and the headless
-`yinz:agent-policy`, `yinz:link`, `yinz:file-finder`, `yinz:project-store` and
-`yinz:web` plugins run in the bundled Rust runner. See [plugin testing](PLUGIN_TESTING.md)
-for Rust Harness unit tests and real sessions with installed plugins.
+External Scheme plugins and the Steel SDK have been retired. Yinz leaves
+`.scm`, `.ss` and `.sld` files in place and ignores them during discovery.
+An explicit script reference fails even if a manifest has the same name.
+Keep your original files until you have verified the replacement.
 
-Read [the SDK reference](PLUGIN_SDK.md) for values, host commands, asynchronous
-work, workers, data, and terminal UI. Read [the test API](PLUGIN_TESTING.md) for
-unit tests and disposable-session tests.
-
-[Plugin runners and protocol v1](PLUGIN_RUNNERS.md#runners) describes how to
-register external commands for manifest plugins.
-
-Save this source as `hello.scm`:
-
-```scheme
-(yinz-declare-pane)
-
-(define (load configuration)
-  (yinz-command (hash "SetSelectable" #f)))
-
-(define (render rows columns)
-  "Hello from Steel")
-```
-
-Open the plugin with `yinz plugin -- file:/absolute/path/hello.scm`.
-Scheme plugins use the host command dispatcher and permission checks.
-Use `yinz-command` with the serialized command name or a hash that maps the command name to its arguments.
-Objects use string-keyed hashes. Ordinary arrays use lists; typed binary fields use
-bytevectors. JSON null uses the symbol `'json-null`.
-
-The optional callbacks are `load`, `update`, `render`, `pipe`, and `unload`.
-`update` and `pipe` return a boolean that requests a render.
-`render` receives the pane dimensions and returns text, or writes text with `display`.
-Only a plugin that declares a pane is rendered.
-The SDK supports Unicode regex search, common Scheme forms, immutable structs,
-and bounded string builders. See the SDK reference for signatures and limits.
-Use `yinz-plugin-location` and `yinz-plugin-resolve` for confined source identity.
-Use `yinz-cell-pixel-size` and `CellPixelSizeChanged` for the acting client's reported geometry.
-PNG input accepts 8 MiB and render output accepts 16 MiB, including printed and returned text.
-Raw filesystem, process, and network APIs are unavailable. Access host resources through permission-checked commands.
-Use `require` and `provide` for modules. Imports must name a relative `.scm`, `.ss`, or `.sld`
-file inside the entrypoint directory. Repository plugins can import from their repository root.
-Symlinks cannot escape that root.
-`only-in` and `prefix-in` select and rename imports.
-
-Named workers have separate state and process messages in order:
-
-```scheme
-(yinz-register-workers
-  (hash "counter"
-    (lambda (name payload)
-      (yinz-post-plugin "result" payload))))
-
-(define (load configuration)
-  (yinz-command (hash "Subscribe" '("CustomMessage")))
-  (yinz-post-worker "counter" "count" "one"))
-```
-
-The parent receives worker replies as `CustomMessage` events. Workers can receive host replies
-through an optional `worker-update` callback. Reload cancels and joins the old workers before
-the replacement starts.
-
-Use `yinz-then` and `yinz-catch` to handle deferred results. `yinz-run-command`,
-`yinz-wait-for-permissions`, `yinz-wait-for-event`, and `yinz-sleep` return deferred values.
-Sleep durations use milliseconds. A callback can return a deferred value; its continuation
-keeps the client that started the operation. A worker finishes that value before it starts
-the next message. Reload cancels pending operations from the old instance.
-
-Check Scheme source with `yinz plugins check ./hello.scm`. Checks compile the entrypoint and its
-confined imports without running plugin callbacks or module initializers. Literal permission
-requests appear in the report. Computed requests require a runtime permission answer.
-The report prints the pane declaration: `always`, `unless KEY=VALUE`, or `none`.
-It warns when an undeclared plugin defines `render` or sends a command that needs its own
-pane, and when a declaration is not a top-level form of the entrypoint.
-A successful check does not prove that every callback executes successfully.
-Run unit tests and disposable-session tests to exercise callback behavior.
-Use an explicit Scheme extension with `plugins write`. Checked writes keep a backup before
-replacing a file. Formatting parses only the named file, without loading its imports.
-It adjusts indentation and preserves comments, strings, and line breaks.
-
-Put unit tests in an adjacent `hello.test.scm` file:
-
-```scheme
-(test "renders a greeting"
-  (lambda ()
-    (test-load-plugin "./hello.scm")
-    (assert (string-contains? (test-render) "Hello from Steel"))))
-```
-
-Run them with `yinz plugins test --file ./hello.test.scm`. Test files can import confined
-Scheme modules. `test-load-plugin` creates a separate mocked plugin instance. Supply a hash
-with `"configuration"` and `"replies"` as its optional second argument. Unstubbed host
-operations fail, except basic subscription, timer, cursor, selection, and picker commands.
-Use `test-stub` to set a reply, `test-event` or `test-pipe` to deliver input, and
-`test-advance` to advance the plugin's frozen clock in milliseconds. `test-commands`,
-`test-logs`, and `test-renders` return captured history.
-
-Name real session tests `hello.integration.test.scm`. `test-session` sends an operation
-and an optional argument to a disposable session. For example, call `(test-session "start")`,
-then `(test-session "load" (hash "path" "./hello.scm"))`, then
-`(test-wait-for-text "Hello from Steel")`. The load follows the plugin's pane declaration.
-Declare required grants in the test's options:
-`(test "name" (hash "grants" '("RunCommands")) (lambda () ...))`.
-Each test has a fresh worker and a deadline. The runner closes its disposable session after
-the test, including when the test fails.
+Port the plugin to the Rust SDK or a public v1 runner. Declare its command,
+pane, workers, permissions and any agent provider JSON in `plugin.kdl`.
+Use native tools to edit, format and test the code. Run
+`yinz plugins check ./panel/plugin.kdl` before loading it.
+Update aliases, background loads, hooks, keybindings, layouts, saved session
+inputs and remote launch commands on each host. Git aliases need an explicit
+`entrypoint="plugin.kdl"` or a relative path such as `src/plugin.kdl`.
+For web customization, set the builtin web alias title or configure
+`web { plugin "…" }` with a manifest that publishes the site.
 
 ## Panes are declared
 
@@ -234,20 +137,6 @@ For a manifest plugin, put one of these declarations in `plugin.kdl`.
 Omit `pane` to run headless. The runner must support `render` whenever the
 declaration gives the plugin a pane. Reload after editing the manifest.
 
-For a Steel plugin, use one literal top-level form in the Scheme entrypoint.
-
-```scheme
-(yinz-declare-pane)
-(yinz-declare-pane-unless "duplicate_focused" "true")
-```
-
-The second form declares a pane unless the load configuration maps the key to exactly that value.
-Use one form, once. See the [SDK reference](PLUGIN_SDK.md#pane-declaration) for the rules.
-
-An ordinary open of a plugin without a declaration runs it headless. It has no pane record
-and is absent from `ListPanes`, `PaneUpdate`, the floating layer, and saved layouts. It never receives
-`render`, `Resize`, or `PluginTick`. It still receives subscribed events, supported pipes, plugin
-requests, and hooks. Headless Steel plugins can still prompt for permissions.
 Events tied to a pane such as `Key`, `Mouse`,
 `PastedText`, and `Visible` never arrive, even when subscribed. `InterceptKeyPresses`
 delivers keys as `InterceptedKeyPress` instead. Commands that need its own pane fail.
@@ -308,15 +197,15 @@ finds a declaration uses its existing slot.
 Use session commands to manage a background plugin directly:
 
 ```sh
-yinz plugins start ./palette.scm
+yinz plugins start ./palette/plugin.kdl
 yinz plugins list --running --json
-yinz plugins reload ./palette.scm
-yinz plugins log ./palette.scm
+yinz plugins reload ./palette/plugin.kdl
+yinz plugins log ./palette/plugin.kdl
 yinz plugins stop plugin_10
 ```
 
 Use `--session NAME` before `plugins` to select a session. These commands work without the Agent plugin.
-Plain `plugins list` includes Scheme files and `plugin.kdl` in sorted `files`.
+Plain `plugins list` lists only `plugin.kdl` manifests in sorted `files`.
 Each item in `manifests` has a path and either its declared runner or a parse diagnostic.
 The `builtins` array lists the executable's registered `location` and `runner_kind`
 (`sdk`). Without a configured managed directory, `directory`
@@ -325,10 +214,6 @@ is null and both source arrays are empty.
 Use `plugins check TAG` to verify an SDK builtin's factory registration and see
 its declared pane. JSON includes a `builtin` object with the same fields as the
 catalog. This check works offline. `--handshake` requires a manifest.
-SDK builtins have no Scheme source for `edit`, `write`, `format`, or unit tests.
-Bare SDK tags report no installed tests. Run the
-[per-plugin Rust checks](PLUGIN_TESTING.md#installed-builtin-coverage) from a source checkout.
-Use `--file ./TAG.scm` for a managed Scheme namesake.
 
 ### Check a manifest
 
@@ -338,9 +223,7 @@ yinz plugins check --file ./panel/plugin.kdl --json
 ```
 
 For offline `plugins check`, the bare managed name `panel` selects
-`panel/plugin.kdl` before `panel.scm`. Use an explicit `.scm`, `.ss` or `.sld`
-suffix to check Scheme. Without a configured alias, a fresh `plugins start panel`
-looks for `panel.scm`, even if you just checked the manifest.
+`panel/plugin.kdl`. Use a file URL or a configured alias to start it.
 
 To check, probe and start the same manifest, use its absolute file URL throughout.
 You can also use a configured manifest alias in all three commands. The alias
@@ -363,8 +246,7 @@ runner identity and capabilities, initializes the parent and requests `Describe`
 within one 30-second startup deadline. It stops before `Load`. Unsupported
 discovery, a different effective pane or missing required capabilities fail the check.
 
-`format`, `write`, `edit` and `test --kind unit` work on Scheme. For a manifest
-plugin, edit the sources directly and use the runner's formatter and unit tests.
+Edit sources directly and use the runner’s formatter and unit tests.
 Run `yinz plugins check` again after changing the manifest.
 
 `start` creates a background instance or returns the existing identity, including an instance that is loading or has failed.
@@ -381,8 +263,7 @@ The explicit `action start-or-reload-plugin` command retains its pane behavior f
 Lifecycle targets accept registered builtin tags, managed names, configured aliases,
 paths, URLs, and IDs such as `plugin_10`. A configured alias takes precedence over
 a bare tag, and a bare tag takes precedence over implicit managed source lookup.
-Use a `yinz:` URL for the builtin or a suffixed filename such as `TAG.scm`, an
-explicit file path or URL, or a file alias for a managed namesake.
+Use a `yinz:` URL for a builtin or an absolute path for a manifest.
 An identity consists of the normalized location and its configuration. File URLs, relative paths, percent encoding, and symlinks resolve to the same location.
 
 For `plugins start` without `--configuration-json`, selection uses a unique existing identity first, then a unique `load_plugins` declaration, then alias defaults or empty configuration.
@@ -390,7 +271,7 @@ For launch selection the CLI includes declarations freshly read from disk. A new
 If more than one configuration matches, the command fails and lists the candidates. Select an exact configuration with:
 
 ```sh
-yinz plugins reload ./palette.scm --configuration-json '{"shared":"true"}' --json
+yinz plugins reload ./palette/plugin.kdl --configuration-json '{"shared":"true"}' --json
 ```
 
 The JSON object uses string values. `{}` selects empty configuration explicitly.
@@ -437,10 +318,7 @@ It distinguishes `not loaded` from a loaded plugin with no log lines. Without an
 Manifest output, diagnostics and stderr use the configured runner key and
 absolute entry, for example `[example:/work/tools/entry.data]`. For `exec`
 the entry is the selected `plugin.kdl`. History follows the manifest source.
-Steel keeps its `[steel:<path>]` tags and legacy bare-name lookup.
 Builtin log history uses the exact `yinz:` location across runs and configurations.
-A managed Scheme file whose stem is a builtin tag uses its exact file marker,
-so its CLI history omits unmarked legacy lines.
 
 Check history for handshake failures, including the offered protocol,
 the peer software and selection when readable, and captured stderr (first
@@ -503,33 +381,12 @@ only the local copy, use an absolute path.
 yinz plugins log "$PWD/tools/plugin.kdl"
 ```
 
-After you delete `keys.scm` from the working directory, `yinz plugins log ./keys.scm`
-still shows the deleted script's history if the fallback search finds
-nothing or finds a regular Scheme file first. If the first match is a
-directory named `keys.scm`, the same query shows the history for
-`keys.scm/plugin.kdl` or reports an error if the manifest is missing.
-From the directory that held the script, use its absolute path to skip
-the fallback search and read the deleted script's history.
-
-```sh
-yinz plugins log "$PWD/keys.scm"
-```
-
-Steel startup and call failures and worker disposal can leave historical
-`[stderr]` lines under the owning source. Each line includes the Steel path,
-`[generation=N]` and, for named workers, `[worker="NAME"]`. Use the same
-`plugins log TARGET` lookup after a reload or a failed start. The host keeps
-the first 64 KiB of ordinary stderr per process. It escapes lone carriage
-returns and displays invalid or split UTF-8 as `�`.
-
 ### Recover a retired pane
 
 If an oversized render retires a pane, check `yinz plugins list --running --json`
 and `yinz plugins log plugin_10` with the affected ID. Identify which limit
 was exceeded before reloading.
 
-- **Steel** combines text printed during `render` with the returned text.
-  Keep their total within 16 MiB, for example by drawing only visible rows.
 - **Public v1 runners** have separate capture limits of 16 MiB for `output`
   and 4 MiB for `diagnostics`. Reduce writes to the affected port. The
   returned `Frame` text counts against neither capture limit. The entire
@@ -554,39 +411,12 @@ original grants. Review what the plugin needs before editing its `permissions`
 declaration, for example `permissions "ReadApplicationState"`. Then reload the
 plugin with `yinz plugins reload file:tools` using your plugin's location.
 
-### Steel plugins
-
-Steel requests that need your decision open a host-owned modal above the current tab,
-including requests from headless Steel plugins.
-The modal does not reveal a plugin pane or change the underlying focus, geometry, or input mode.
-It closes an open command palette or context menu. Other clients remain usable.
-
-Deny is selected initially. Up selects Deny, and Down selects Allow, stopping at either end.
-Tab and Shift+Tab cycle between the choices. Left and Right do not change the selection.
-Selecting a choice scrolls it into view. Enter activates the selected choice only when it is visible.
-The Enter hint appears only beside the selected choice. Escape always denies, even when Allow is selected.
-Clicking a control also answers the request. Pasted text cannot approve a request.
-
-Use PageUp, PageDown, Home, End, or the mouse wheel to scroll the dialog.
-
-The host prefers the interactive client focused on the initiating CLI pane, then the acting client, then the last active interactive client.
-Startup requests wait for an interactive client. If that client disconnects, the host reassigns the prompt. Watchers cannot answer.
-Matching requests from client copies share one decision. Each client has a queue of prompts.
-
-Reload and stop cancel obsolete requests. Late answers cannot grant permissions to replacement runtimes.
-Grants use the existing permission cache. Denial preserves earlier grants and rejects `yinz-wait-for-permissions`.
-A plugin can request permission again. Reload is also a way to retry.
-
-During initialization, chain protected operations with `yinz-then` after
-`(yinz-wait-for-permissions permissions)`.
-No plugin-side `HideSelf` call is needed.
-
 ## Apply background configuration
 
 `load_plugins` is session-wide. Apply changes with the existing reconfiguration command:
 
 ```sh
-yinz action reconfigure --kdl 'load_plugins { "file:/absolute/path/palette.scm" { shared true; }; }'
+yinz action reconfigure --kdl 'load_plugins { "file:/absolute/path/palette/plugin.kdl" { shared true; }; }'
 yinz action reconfigure --kdl 'load_plugins clear-defaults=true {}'
 ```
 
@@ -602,23 +432,11 @@ Scheduled changes report IDs. Runtime status reports asynchronous load failures.
 
 Source edits do not trigger reload automatically. Run `plugins reload TARGET` after editing.
 
-## Test a background plugin
-
-In an integration test, use `(test-session "load" (hash "path" "./palette.scm"
-"headless" #t))` to create a background plugin. `"headless"` selects a background
-start; whether the plugin has a pane follows its declaration. The `"reload"`, `"stop"`, and
-`"status"` operations manage its identity. Wait for lifecycle state, logs, or
-rendered content before asserting asynchronous behavior.
-
-Tests declare grants in their options. Start a session with
-`(test-session "start" (hash "autoGrantPermissions" #f))` to exercise the real
-permission modal. A load can also set `"autoGrantPermissions"` to false.
-
 ## Inspect launch provenance
 
-`(yinz-command (hash "GetPluginInfo" json-null))` returns `{pluginId, background, pane}` for the calling instance, including during `load()`.
+`GetPluginInfo(null)` returns `{pluginId, background, pane}` for the calling instance, including during `load()`.
 `pane` is `true` or `false`, or `null` while a repository plugin is still resolving.
-`(yinz-command (hash "GetPluginInfo" id))` returns the same information for another instance, or `null` if it no longer exists.
+`GetPluginInfo(id)` returns the same information for another instance, or `null` if it no longer exists.
 Inspection of another instance requires `ReadApplicationState`.
 
 The background flag records how the host launched the plugin. Hide, show, reload, and client attachment do not change it.
@@ -626,62 +444,6 @@ Finder openers deliver to an existing background destination without a focus com
 Existing pane readers still receive focus, including suppressed readers. A missing reader opens as a
 floating pane only if it declares one; otherwise it receives the message headless.
 Explicit show and focus commands remain available to background plugins that declare a pane.
-
-## Await a file or directory
-
-`yinz-pick` requires `MessageAndLaunchOtherPlugins` and a connected acting client:
-
-```scheme
-(define result
-  (yinz-pick (hash "kind" "directory")))
-(yinz-then result (lambda (path) (unless (json-null? path) (yinz-log path))))
-```
-
-The deferred result resolves to a path, or `json-null` after dismissal, and rejects
-on failure. The host closes the overlay and restores focus before delivering it.
-
-Options use `"kind"` (`"file"` or `"directory"`), `"roots"`, `"extensions"`,
-`"hidden"`, and `"timeoutMs"`. `roots`, when supplied, must contain exactly one
-starting directory. It defaults to the initiating pane's working directory, where
-a relative root also resolves. Browsing can leave that directory. Hidden entries
-are excluded by default. Extensions match case-insensitively without leading dots
-or glob syntax. Directory requests with extensions are errors.
-
-There is no default interaction deadline. `(yinz-cancel! result)` asks the host
-to close the picker. The deferred result settles when the host acknowledges the
-request; a selection that wins the race still resolves normally.
-An unreadable starting directory and an invalid path produce errors. One client can
-have one active picker; a concurrent request fails as busy. Disconnect, caller
-teardown, and driver failure release the resources.
-
-Each request opens a fresh builtin Strider browser in a centered overlay. A
-configured `strider` alias must resolve to `yinz:strider`. The request's options
-replace the alias's own hidden-file and starting-directory settings. Persistent
-configuration remains unchanged. The `file-finder` settings do not apply.
-
-## Palette completion feedback
-
-Palette actions and form submissions can return completion feedback, directly
-or from a deferred callback:
-
-```scheme
-(hash "type" "complete" "notification" "Report saved"
-      "view" (hash "type" "text" "title" "Report" "text" "Saved report contents"))
-```
-
-Omit `view` to close the palette. Return an ordinary view hash to navigate
-without a notification. A callback that returns nothing closes the palette with
-“Completed: <action label>”. Forms use their title. Incidental return values keep
-the same closing behavior. Failed callbacks show a notification and retain the
-inline error so the user can retry.
-
-A `CommandPalette` close request closes immediately. Feedback waits for the callback to settle.
-After close, the host ignores a returned view but still shows a completion message
-or failure. Cancellation, stale replies, provider reload, and client disconnect
-invalidate pending feedback. Notification text must be nonblank, contain no
-terminal controls, and fit within the existing 256 KiB display-reply limit.
-The host supplies plugin attribution. Notification policy can suppress or replace
-messages, and the normal history, placement, and lifetime settings apply.
 
 ## Management palette and forms
 
@@ -750,63 +512,7 @@ If the draft removes a nested value and someone else removed the entry around it
 of the configurations being changed, applying the draft puts that entry back without the value.
 The confirmation then lists the entry as not set.
 
-SDK forms accept optional `actions`. Each action has `"id"`, `"label"`, and a `"run"` procedure taking `(values context)`.
-The callback receives current field values keyed by field ID, like `"onSubmit"`.
-Return a view to continue, or raise an error to keep the form open with an inline error.
-Set `"confirmation"` to `#t` to put Cancel before Submit and show scrollable confirmation details.
-
-All choice fields support typing to search their options. Left and Right select adjacent options.
-Steel adds a **Browse…** action alongside text entry for `file` and `directory` fields.
-Steel releases palette input while the picker is open, updates only the selected field
-and preserves all values on cancellation. Browsing requires `MessageAndLaunchOtherPlugins`.
-
-[Rust providers](PLUGIN_SDK.md#rust-command-palette) supply the action and picker handling.
-Save the full draft from `Execute` and return it in `Reply::Fields` on selection or cancellation.
-Omitting a text field clears it.
-
-Dynamic nested action sources refresh once per second while visible.
-Refresh preserves the query and selected action ID. Navigation and dismissal invalidate pending refreshes.
-Each client and opening has separate state. Sources must search the complete inventory before pagination.
-Use an action view’s `initialQuery` to retain a search when a page link opens the next view.
-Each reply still has a limit of 100 actions and 256 KiB.
-The session provider reserves two action slots for page navigation.
-
-Only report an operation as completed after a host acknowledgment.
-For commands without replies, the session provider reports that it requested the operation.
-
-### Disconnect target query
-
-`(yinz-command "GetDisconnectTargets")` return the IDs of ordinary clients that `DisconnectOtherClients` will
-remove, excluding the initiating client. Watchers remain connected. Requires
-`ReadApplicationState`. Each synchronous query has a separate response channel
-and a 100 ms timeout; send failures, timeout, and closed channels return errors.
-Recheck the IDs before disconnecting and request confirmation again if they
-changed. Revalidation and disconnection are separate operations, so connections
-can still change between them.
-
-Plugins can format timestamps in the acting client's zone with
-`(yinz-client-timezone)` and `(yinz-client-utc-offset epoch-ms)`. Both accept an
-optional client ID and return `json-null` when unavailable. Subscribe to
-`ClientTimezoneChanged` to invalidate per-client displays; the event identifies
-the subject separately from the callback actor. Client listings and palette
-contexts also include `timezone`. See [the SDK reference](PLUGIN_SDK.md#client-timezones)
-for supported rule strings, offset selectors and server-local compatibility.
-
-
-For browser-facing plugins, use the embedded [safe HTML and web routing SDK](PLUGIN_SDK.md#safe-html-and-web-sdk).
-It provides opaque markup, sanitized Markdown, authenticated routes, deferred
-agent views, frozen page/asset publication and overridable render hooks over
-the existing native transport.
-
-The builtin `web` plugin is the default web plugin. It declares no pane, and only
-the session serving `web { enabled true }` loads it, headless, through the
-default `web` alias (`yinz:web`, `shared true`). It serves the mobile agent app
-described in [WEB.md](WEB.md#builtin-mobile-app). To change its title, redefine
-the `web` alias with a `title` setting. To customize it further, point
-`web { plugin "…" }` at your own plugin, which calls
-[`yinz-web-agent-app`](PLUGIN_SDK.md#standard-agent-app) and wraps its hooks
-or [adds sections](PLUGIN_SDK.md#adding-a-section).
-Unlike the builtin, a custom web plugin must request `RunCommands`.
+See [WEB.md](WEB.md) for the builtin web app and custom sites.
 
 ## Rust clock
 
@@ -855,7 +561,7 @@ cargo x test -p rust-clock
 cargo x integration-test -E 'test(rust_clock_manifest_session)' -j 16
 ```
 
-`yinz plugins docs guide` includes all four files after the Scheme examples.
+`yinz plugins docs guide` includes all four files.
 
 ## Rust manifest examples
 

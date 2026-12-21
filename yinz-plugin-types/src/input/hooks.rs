@@ -16,8 +16,8 @@
 //!
 //! ```kdl
 //! hooks {
-//!     agent_exit "file:my-agent-exit.scm"
-//!     agent_start "file:my-policies.scm"
+//!     agent_exit "file:my-agent-exit/plugin.kdl"
+//!     agent_start "file:my-policies/plugin.kdl"
 //! }
 //! ```
 //!

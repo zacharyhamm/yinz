@@ -25,8 +25,7 @@ pub fn format(sh: &Shell, flags: flags::Format) -> anyhow::Result<()> {
     }
     cmd.run()
         .map_err(|_| anyhow!("formatting check failed"))
-        .context("failed to run task 'format'")?;
-    crate::authoring::format(sh, flags.check)
+        .context("failed to run task 'format'")
 }
 
 fn check_rustfmt() -> anyhow::Result<PathBuf> {

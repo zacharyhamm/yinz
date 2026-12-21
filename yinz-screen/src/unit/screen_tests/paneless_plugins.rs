@@ -2521,13 +2521,19 @@ fn successful_reload_refreshes_headless_locations_without_losing_alias_metadata(
     use yinz_types::input::layout::PluginAlias;
 
     let dir = tempfile::tempdir().unwrap();
-    let first = dir.path().join("v1.scm");
-    let second = dir.path().join("v2.scm");
-    let current = dir.path().join("current.scm");
-    std::fs::write(&first, "").unwrap();
-    std::fs::write(&second, "").unwrap();
+    let first = dir.path().join("v1");
+    let second = dir.path().join("v2");
+    let current = dir.path().join("current");
+    for root in [&first, &second] {
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(
+            root.join("plugin.kdl"),
+            "runner \"exec\"\ncommand \"/usr/bin/true\"",
+        )
+        .unwrap();
+    }
     std::os::unix::fs::symlink(&first, &current).unwrap();
-    let url = format!("file:{}", current.display());
+    let url = format!("file:{}", current.join("plugin.kdl").display());
     let original = run(&url).get_run_plugin().unwrap();
     std::fs::remove_file(&current).unwrap();
     std::os::unix::fs::symlink(&second, &current).unwrap();

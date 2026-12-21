@@ -2,22 +2,13 @@
 
 For runnable exec programs see [Rust manifest examples](PLUGINS.md#rust-manifest-examples). They require no interpreter registration or builtin runner dependency.
 
-This document is the design contract for the plugin-runners program (#388).
-The [typed manifest validator](#manifest) and the
-[widget dependency boundary](#rust-widgets-in-a-runner) are in place. Issue #390
-extracts the command decoder and compact command byte positions into the
-engine-free `yinz-plugin-protocol` crate. Issue #456 adds the bare event and
-synchronous byte-reply codecs. The host uses their writers, and Steel shares
-their typed byte positions. Issue #458 adds the typed bare command encoder.
-Issue #398 adds engine-free model selection and typed encoding and decoding for
-every granted synchronous command success. Issue #516 connects production
-dispatch and Steel callbacks to the same command-selected models.
+The engine-free Yinz protocol crate defines the typed command, event and reply codecs.
 The [Rust SDK](../yinz-plugin-sdk/src/lib.rs) (#410, #411, #412) runs a public v1
 parent and named workers with synchronous hooks and optional owned callbacks. Its
 [session-free test host](../yinz-plugin-sdk/src/testing.rs) uses the same driver.
 See [dependencies and native checks](../yinz-plugin-sdk/DEPENDENCIES.md).
 
-Linux and macOS sessions load manifest parents and Steel plugins.
+Linux and macOS sessions load manifest parents.
 [PLUGINS.md](PLUGINS.md) covers selection, reload and stop. See the
 [Rust clock](PLUGINS.md#rust-clock) for a working SDK pane. Start with the
 [runner walkthrough](#runner-walkthrough). In an installation use
@@ -27,7 +18,7 @@ for the [public schema and commands](PLUGIN_PROTOCOL.md).
 
 A *runner* is a supervised child process that runs one plugin instance or one
 named worker of that instance. The host talks to it over the protocol below.
-The built-in Steel worker becomes one runner kind among several.
+External plugins use protocol v1.
 
 In the original design sections, markers include **Decision** (settled;
 implementing issues follow it) or **Open** (not settled; the item names its
@@ -196,747 +187,16 @@ Expect `Plugin ` followed by the assigned ID. Inspect `yinz plugins list --runni
   timeout. Never reuse a failed process or depend on cleanup after failure.
   See [robustness](#robustness) for the separate unload budgets.
 
-## Answers to the #388 open questions
-
-The user answered these on 2026-12-09 through the issue-lifecycle controller.
-Each record line is copied verbatim. The sections named after it follow it.
-
-### Q1. Spike
-
-**Answer** (user via controller, 2026-12-09): #388 default. No throwaway spike; the #397 conformance fixture runner, driven by #401 through the real host, provides the evidence.
-
-Applied in the preamble.
-
-### Q2. Rust plugins
-
-**Answer** (user via controller, 2026-12-09): #388 default. exec plus the optional manifest build step (#408).
-
-Applied in [Manifest](#manifest).
-
-### Q3. SDK distribution
-
-**Answer** (user via controller, 2026-12-09): Split yinz-types first. #206 splits yinz-types before the SDK ships so the SDK's dependency tree stays small; how the SDK is distributed follows that split.
-
-This differs from the #388 default. Applied in the
-[inventory](#inventory-of-scheme-specific-couplings) row for `yinz-tile`.
-
-### Q4. Host-driven only
-
-**Answer** (user via controller, 2026-12-09): #388 default. Yes; in v1 a runner cannot wake the host between calls.
-
-Applied in [Call model](#call-model), [Deferred rendering](#deferred-rendering)
-and [Named workers](#named-workers).
-
-### Q5. Manifest scope
-
-**Answer** (user via controller, 2026-12-09): #388 default. Yes; Steel plugins keep source declarations and get no manifest.
-
-Applied in [Manifest](#manifest).
-
-### Q6. Agent provider
-
-**Answer** (user via controller, 2026-12-09): #388 default. A JSON file named by the manifest (#407).
-
-Applied in [Manifest](#manifest).
-
-### Q7. Permissions
-
-**Answer** (user via controller, 2026-12-09): #388 default. Yes; non-Steel plugins get their declared permissions without a prompt, and nothing is written to permissions.kdl.
-
-Applied in [Permissions](#permissions).
-
-### Q8. Custom runner limits
-
-**Answer** (user via controller, 2026-12-09): #388 default. Yes; the host closes inherited descriptors at spawn and applies no memory limit.
-
-Applied in [Runners](#runners).
-
-### Q9. Protocol document
-
-**Answer** (user via controller, 2026-12-09): Generate from schema. #400 generates the CommandArgs, EventPayloads and CommandReplies tables of docs/PLUGIN_PROTOCOL.md from the typed schema.
-
-This differs from the #388 default. Applied in [Call model](#call-model) and the
-inventory.
-
-### Q10. Custom runner config
-
-**Answer** (user via controller, 2026-12-09): #388 default. Yes; a top-level plugin_runners { ... } block in config.kdl.
-
-Applied in [Runners](#runners).
-
-## Verifying Steel startup
-
-The startup tests (#556) use the real Steel parent on Linux and macOS.
-Each selection starts one direct child. The admitted test image stays
-open throughout the run. Linux checks the executing device and inode
-through procfs. macOS checks the loaded CPU type, subtype and build UUID
-against the file. A fresh challenge after exec checks the case, image,
-parent, leader and sequence before the evaluator can run. Keep the
-artifacts stationary for the entire selection.
-
-Use the preflight, prebuild and exact timed command under
-[Verifying Steel after Ready](#verifying-steel-after-ready). Set
-`case_name=worker::client::tests::worker_startup_pending` for the first
-case. Repeat separately for each suffix in the table, replacing only
-`pending` in the name. Ordinary qualified unit runs check the same native
-observations. Startup requires the xtask receipt even without timing.
-
-| Suffixes after `worker_startup_` | Required observation |
-|---|---|
-| `pending`, `refused` | Independent cutoff before first publication or while waiting for exec permission |
-| `revoked`, `exec_revoked` | Cancellation before the promotion or exec grant |
-| `promotion_queued`, `exec_queued` | Cancellation after a full grant write and before the child reads it |
-| `short_publication`, `short_ack` | Truncated child record before or after verified group creation |
-| `short_promotion_grant`, `short_exec_grant` | Truncated parent permission followed by EOF |
-| `exec_enoent`, `witness_closed` | Genuine missing executable with the diagnostic reader open or closed |
-| `before_ready`, `unpublished` | Original receive deadline before the first Ready byte or panic while Process owns the unpublished child |
-| `report_stop`, `report_unwind` | Unread final error or observer unwind with an unread cancellation and a live child |
-| `late_child` | Successful return from spawn after cancellation, report and controller join |
-
-A complete atomic write commits just one permission. Closing its pipe
-leaves queued bytes readable. The owner compares each decision with the
-child's receipt through EOF. The controller can cancel further grants,
-evaluation and delivery independently of the synchronous launch. On a
-spawn error the test observes std's own wait. On success only the original
-Process consumes the exit. Both require an independent ECHILD check.
-The controller, owner and caller must all finish and join.
-
-The awake clock starts before admission. Pending and refused expire at
-6 seconds. Reach the other bootstrap gates and start the receive by 10
-seconds. Finish the late return and ordinary launch results by 15 seconds.
-The private child has a 20 second fallback cutoff and cleanup including
-joins has 25 seconds. For `before_ready` the real 30 second receive must
-expire, with result and reap by 42 seconds, fallback at 45 and joins by 48.
-The timed runner checks a single successful `STEEL556` record and the
-same 54 second emission, 60 second runner and 6 second overhead limits
-as the running tests.
-
-Follow [admission recovery](#recovering-from-a-steel-admission-refusal)
-for missing receipts. For a failed ownership or timing check retain the
-complete output, check platform support and inspect the first missing or
-late transition. A fallback, retry or missing native wait fails verification.
-Qualify each platform separately. The retained production worker below
-remains the confinement control.
-
-## Verifying Steel after Ready
-
-The Steel parent tests (#531) start observing ownership at the worker's
-framed `Ready`. Startup and pending exec are tracked separately in #556.
-Seven cases run a private copy of the current Steel libtest process. They
-use the real worker loop, codec and parent with fixed test expressions. The
-child keeps an independent control reader even during a callback. A separate
-large round trip runs the retained production Yinz executable with its usual
-confinement. The private transport tests cannot establish confinement.
-
-The deadline and cancellation cases require the sender itself to hit a full
-pipe and finish a positive-timeout poll with no readiness. The parent observes
-the native wait performed by Rust's `Child` and checks that the same PID is no
-longer waitable before releasing the runtime. Only the rescue case suppresses
-the normal kill attempts. It needs an isolated test process, an available
-`SIGUSR1` disposition, and two interrupted blocking waits followed by retries.
-The fixture then exits through its control channel. Losing that channel while
-the evaluator awaits a host reply is a separate test with a distinct status.
-
-Use a native debug build with a private worktree target, stable Rust, cached
-locked dependencies, Python 3, protoc and cargo-nextest 0.9.148. Linux needs
-procfs and the configured linker. macOS needs Xcode command line tools and
-a native 64-bit Mach-O test image with a build UUID. Both require normal
-child wait semantics and a Rust standard library that calls the observed
-`waitpid` symbol. The initial x86-64 Linux run observed both blocking and
-nonblocking consumption, including the interrupted retries. Native macOS
-qualification is outstanding. The shared uptime clocks exclude suspend.
-The measurements cover awake execution.
-
-Before **each** codegen-capable xtask invocation check both contracts from
-the workspace root. Stop if either check fails.
-
-```sh
-cargo metadata --locked --offline --format-version 1 >/dev/null &&
-python3 -I yinz-steel/src/unit/check_worker_native.py --freshness-only
-```
-
-For locked offline builds and focused Steel checks, use the guard to run
-both checks before handing the original command to Cargo. For example,
-
-```sh
-env CARGO_NET_OFFLINE=true python3 -I yinz-steel/src/unit/check_worker_native.py --exec-xtask \
-  cargo --locked --offline x build -- --locked --offline
-```
-
-Repeat the preflight before the test. This example checks the actual
-interruption and includes the timing verdict.
-
-```sh
-case_name=worker::client::tests::worker_send_cancellation_releases_a_full_input_pipe
-env CARGO_NET_OFFLINE=true YINZ_STEEL_TIMED_CASE="$case_name" \
-  python3 -I yinz-steel/src/unit/check_worker_native.py --exec-xtask \
-  cargo --locked --offline x test -- --locked --offline -p yinz-steel --lib \
-  -E "package(=yinz-steel) & binary(=yinz_steel) & test(=$case_name)" \
-  --user-config-file none --run-ignored default -j 1 --no-tests fail --retries 0 \
-  --success-output immediate --status-level pass --final-status-level none \
-  --color never --show-progress none
-```
-
-Repeat with each name in the first unit override in `.config/nextest.toml`
-and the first name in the second override. Both rules reserve the full
-global pool. The private group additionally limits concurrency to one and
-identifies a matching rule at runtime. xtask passes a read-only snapshot
-of the checked policy. Missing run evidence, a different profile, an
-unsupported invocation, runner substitution or xtask's Cargo fallback
-prevents private fixture launch. Other tests retain ordinary dispatch.
-Direct bare Cargo can exercise a single #531 case with its full name and
-`-- --exact`, including rescue. That mode provides no scheduling verdict.
-
-The timed check requires one matching pass and a complete phase record.
-Ready and enrollment have 10 seconds, work 35, independent child exit 40,
-and cleanup and joins 48, all from the same origin. The native report must
-finish by 54 seconds. Runner time must stay below 60 seconds with at most
-6 seconds overhead, including the displayed time's rounding allowance.
-Build time and termination grace do not extend those limits.
-
-### Recovering from a Steel admission refusal
-
-A timed refusal stops xtask before it starts Nextest. In an ordinary run,
-xtask forwards the selection and the affected Steel test reports the reason
-before it starts a worker. An entry test prerequisite failure means its
-positive control failed before it could check individual invalid inputs.
-
-* An exported `NEXTEST_RETRIES` blocks qualification even
-  when its value is `0` and the command includes `--retries 0`. Run
-  `unset NEXTEST_RETRIES` or add `-u NEXTEST_RETRIES` immediately after
-  `env` in the example. Keep the explicit `--retries 0`. The only allowed
-  Nextest variables in the launching shell are `NEXTEST_TEST_THREADS`,
-  `NEXTEST_SHOW_PROGRESS`, `NEXTEST_STATUS_LEVEL`, `NEXTEST_SUCCESS_OUTPUT`
-  and `NEXTEST_FAILURE_OUTPUT`. Clear any other variable named in a refusal,
-  including Cargo target, runner, alias or Rust compiler wrapper overrides.
-* Remove unsupported options such as
-  `--no-input-handler`. Use `--user-config-file none` to bypass a Nextest
-  user config. For a Cargo config refusal, check the indicated file for
-  overrides. The workspace policy must be a regular `.config/nextest.toml`
-  with the checked Steel rules. Let xtask create the read-only snapshot.
-* Check `cargo nextest --version` in the same
-  shell and select cargo-nextest 0.9.148. The Cargo fallback lacks the
-  Nextest run ID and scheduling evidence the entry test requires.
-
-Repeat the preflight and retry the original selection with the correction.
-For timing, use the exact argument order above. For an ordinary run, leave
-`YINZ_STEEL_TIMED_CASE` unset.
-
 ## Wire format
 
 The shared `yinz_plugin_protocol::frame` module provides checked header and
 total-size operations for incremental receivers, blocking byte and JSON I/O,
-and bounded JSON encoding. The Steel child uses this API through #515. The
-Steel parent stages complete requests and callback replies with the shared
-encoder and validates buffered response headers with the same codec (#526).
-The optional raw runner exchange (#523) uses the same checked sizes.
-
-The Steel child reads and writes compact tagged JSON frames over stdin and
-stdout using the shared codec in `yinz-plugin-protocol/src/frame.rs`. The
+and bounded JSON encoding. The
 public serde contract lives in `yinz_plugin_protocol::v1`. See the [host](../yinz-plugin-protocol/src/unit/v1/host.json) and [runner](../yinz-plugin-protocol/src/unit/v1/runner.json) goldens.
 Each frame starts with an unsigned four-byte big-endian payload length. The
 inclusive encoded JSON payload limit is 100,663,296 bytes (96 MiB). The maximum
 complete frame is 100,663,300 bytes including the prefix. The worker keeps up to
 64 KiB of stderr and uses a 30 s call deadline (`yinz-steel/src/worker/mod.rs`).
-
-### Turn ownership and Steel negotiation
-
-Every frame contains one externally tagged JSON value. Variant names use
-PascalCase, unit variants are strings and object fields use snake_case.
-Unsigned `exchange_id` starts at 1 on Hello and Ready. Initialize and each
-Call grant the exact successor. HostCall consumes that grant. HostReply
-echoes it and issues the successor as `next_id`, even for a caught error.
-The next callback or Finished echoes the new ID. No counter wraps. The
-target `generation` on Call identifies the process instance independently.
-
-After synchronous spawn and pipe acquisition the host starts a 30 second
-budget before encoding Hello. Each operation starts its own absolute budget
-before staging. Only measured synchronous host handling extends it. Readers
-check retained and immediately available partial input at turn boundaries.
-These checks can detect observed surplus. A delayed response still has to
-pass the grant check. Protocol failure, interrupted I/O or expiry retires the
-process group. Unsent local admission errors and valid guest errors keep
-the stream synchronized.
-
-After verifying the running installation and retaining its executable,
-the host can offer `host.extensions: ["yinz-steel-native/1"]`. It requires an
-exact acknowledgment in capabilities from the same Steel build. Explicit
-unverified overrides use plain Hello. Negotiation never retries an old peer.
-Both directions use public framing whenever representable. The private
-exception preserves standalone Steel admission at the original limit.
-Each private record adds 20 bytes before the framed JSON, ASCII `YZC1`
-followed by big-endian u64 current and next grants. Next is zero except
-on HostReply and ContinueInit. The maximum is 100,663,320 bytes, or
-100,663,345 with the following acting prelude. The raw exchange has no
-private mode.
-
-### Private Steel actor prelude (#608)
-
-Only a negotiated overflow request with an acting client has a 25-byte prelude
-immediately before the unchanged frame. The inner acting request is at
-most 100,663,325 bytes. An actorless request starts at the length word and
-still fits in 100,663,300 bytes. The child recognizes the prelude only at
-an outer request boundary. No prelude is valid on nested replies, startup,
-responses, shared raw exchanges or public v1 frames.
-
-| Offset | Bytes | Meaning |
-|---|---|---|
-| 0 | 4 | ASCII `YZA1` (1,499,087,153 as an invalid big-endian length) |
-| 4 | 1 | 1 enter numeric, 2 enter attached, 3 restore numeric, 4 restore attached |
-| 5 | 4 | Unsigned big-endian client number, including zero |
-| 9 | 16 | UUID bytes in canonical order for attached clients, zero padding for numeric clients |
-| 25 | 4 | Original big-endian JSON length, followed by that many bytes |
-
-All-zero UUIDs still identify attachments. Each operation uses one request
-and one exchange. The host stages the original JSON and checks the prelude
-before writing either. Local refusal sends no bytes, runs no entry hook and
-leaves the group unchanged. Only a validated terminal response publishes
-that operation's captures. A failed transfer cannot publish partial entry
-output. Earlier completed captures, dispatched commands and independent
-stderr diagnostics retain their effects.
-
-The worker selects both SDK actor fields with the original rooted setter
-before calling the live `yinz-async-enter` binding once for a fresh delivery.
-It drains both ports locally and checks the discarded return against its
-original standalone Value budget (30 bytes plus encoded value). Failure
-stops the operation before its body or state sample. A saved transport
-reservation failure takes priority, followed by guest error, display read
-and log read. The host receives the successful captures on ordinary failure.
-Only an acting exchange can return `Ent` or `CompactEnt`, with the same
-message and size rules as `Err` and `CompactErr`. A required result pair
-uses plain `Prefix(Ent)` and an immediate terminal reference.
-
-After success the setter reasserts the selected actor. Subsequent private
-answers, Tick after answers and Cancel use the setter alone for
-outer entry. Scheme may still call the live binding while switching to a
-saved job or cleanup origin and back. The first private answer before Tick
-enters its requester. Each cleanup reply enters its own actor afresh and
-Cancel restores the unload actor.
-
-### Private Steel operations and results
-
-Steel `Initialize` carries the host-scanned entry text, diagnostic
-path, selected entry and optional repository root, and plugin location with
-the selected Git commit. After process confinement the child opens the root,
-freezes installed builtin sources and resolves imports and plugin locations
-locally. Each parent and named worker keeps its host installation read guard
-through validated module evaluation. Startup `Ready` precedes graph loading.
-Root setup errors carry the message and ordered causes separately
-from ordinary evaluation error strings.
-
-The public terminal is Finished. There are no output or log requests.
-The omitted group starts a callback budget. `continue` continues both ports.
-Each operation transfers its own display. Render clears stale
-display and entry writes only after entry succeeds. Entry and body share
-port charges and publish their fragments together. Deferred web diagnostics
-follow all raw log lines.
-The host replaces the provisional web suffix when later writes change it
-and publishes the final lines once under the plugin's source identity.
-
-The original standalone JSON size still determines eligibility. For render
-text that means 31 bytes plus the JSON-escaped content, even for a direct lifecycle
-return. An oversized standalone result returns the same transport-limit
-error with both captures. The worker remains usable. The host
-checks ordinary display once per callback against the original Text limit
-before logging it. On overflow it omits that display, keeps the separate logs
-and gives a guest error precedence over the output error.
-
-The worker can compact typed strings using base64 without interpreting
-objects inside guest JSON. Only when an eligible result still cannot fit
-with its captures does the child stage a plain result-only `Prefix` and an
-immediately following private `SFinish1` referencing it. Both carry the same grant. This includes large render
-frames and errors. Both frames must fit separately. The child stages both
-before writing and flushes once. The parent validates the operation, original
-size, need for the pair and both captures before publishing anything. Both
-reads share the original deadline. A missing, redundant or mismatched prefix,
-intervening callback or incomplete pair retires the worker.
-
-When an operation returns, the child reports the earliest callback
-reservation failure with its original typed cause before staging any `Finished`.
-A failed reservation for a callback reply leaves the body unread, so the child
-retires before reading another `Call`.
-
-For worker binding, `Message` and `Event`, the child first stages
-the evaluated callback's original `Finished(Ok(Value))` locally. Even a
-discarded return must fit both the Scheme bridge and the encoded frame,
-including JSON escapes. On overflow the child sends the usual bounded
-error with both captures. On success it discards the staged bytes and value
-before reading the worker state and sending the lifecycle reply.
-
-For Steel only, if the first reservation failure occurs while encoding a
-callback request, the worker also writes a diagnostic to its dedicated stderr
-pipe before returning a catchable error to Scheme. The record starts with RS
-(0x1e), then `YINZ-STEEL/1 CallbackRequest <kind> EncodeReserve TryReserveError <detail>`,
-then US LF (0x1f 0x0a). The kind is `HostCall`. The detail is 1–256 printable ASCII
-bytes from the allocation error, with `detail unavailable` as a fallback. The worker uses stack storage
-and attempts one whole nonblocking write at a time, with at most four attempts
-and a total poll budget of 100 ms. Delivery is best effort. A broken or full
-pipe leaves the original error in the worker and the normal parent deadline
-in effect.
-
-The parent scans even after retaining the first 64 KiB of ordinary stderr.
-Incomplete and invalid records count as ordinary bytes. The first complete
-record takes precedence over ordinary diagnostics and triggers retirement
-through the existing process owner, even if the guest never returns. Only an
-observed exit or stdout EOF adds that evidence to the diagnostic. Cleanup
-does not supply the cause.
-
-The plugin host reports newly retained ordinary bytes on a failed operation
-(including a recoverable guest error) and on retirement, starting before Ready.
-Successful calls defer reporting. Each byte gets one best-effort attempt within
-the same 64 KiB lifetime budget, separate from display and log captures.
-Only a suffix that could still complete a reserved record stays provisional.
-A contradiction, even beyond the cap and without a newline, makes its retained
-bytes eligible immediately. Complete valid records never enter this log.
-
-After a transport failure the owner retires the process before taking a bounded
-nonblocking stderr snapshot with the exit drain limits below. If stderr remains
-open, disposal takes one last snapshot and reports any incomplete suffix.
-Neither late records nor logging failures change the selected error. Idle
-interruptions leave queued bytes for disposal. Refused calls do no extra I/O.
-
-Live drains make at most 16 reads of up to 4096 bytes. Without a record,
-the deadline check still precedes the child status check. After observing
-exit or stdout EOF, the parent drains again without waiting for pipe closure.
-It reads up to the larger of 64 KiB and the queued byte count at that point
-(64 KiB if unavailable), allowing up to 16 interruptions. A final read error
-cannot replace an observed status or complete record. Otherwise live and EOF
-read errors propagate.
-
-On Linux and macOS, enable the `process-supervisor` Cargo feature on
-`yinz-plugin-protocol` to use its `supervisor` module (#512). The module owns
-the direct child and its original process group, spawns a supplied command and
-hands three owned nonblocking pipes to the caller. It confirms exit
-without reaping, makes the final saved-group signal attempt while the child
-identity is still reserved, then reaps. Setup failures preserve the initiating
-error and provide a cleanup retry owner when needed.
-
-Steel enables this feature on Linux and macOS (#391). Other Unix targets
-retain the local Steel client. The public worker API and message types are
-shared. The compilation worker remains independent.
-
-**Host process handle (#401).** `PluginProcess` keeps a supervised
-`yinz_steel::runner_client::Client` on the generation's executor. A fresh
-`RunnerSpec` supplies either the Steel recipe or a public command with exact
-OS arguments, root, optional entry and opaque JSON. The host supplies identity,
-role, generation and server metadata. The [registry](#runners) supplies a
-fresh spec for each role. Only a retained, verified Steel image can offer
-native compatibility. Paths and overrides use public v1 even for Steel.
-The host selects Steel for Scheme files and uses public v1 for manifest
-parents. The independent v1 peer exercises both manifest launch forms.
-
-**Attached Steel worker.** Before reading the typed Ready response,
-`WorkerRuntime` attaches to a fresh Steel-compatible exchange. The runtime
-owns the pipes and parser. Interrupt handles share only the supervisor and
-stop request. Interruption synchronously retires the worker even while idle
-or in a host callback. A confirmed natural exit uses a nonblocking consuming
-wait after the final group decision. A pending reap retries without another
-signal.
-
-The 30-second deadline starts before request staging and extends only by
-time spent handling host calls. The exchange writes the optional prelude
-and frame length as one header for the staged payload. It keeps up to 8192
-bytes of read-ahead and grows the body as bytes arrive. It can return an
-already admitted buffered reply without
-I/O. Fresh bytes must pass a live diagnostic drain and deadline check before
-decoding. After a poll or an incomplete read it tries stdout again before
-checking exit. Actual EOF and broken input fail immediately. A quiet open
-pipe can still reveal a natural exit through the status check.
-
-The attached exchange hands the original I/O error to Steel for context
-and downcasting. An unsent local staging error or ordinary `Finished(Err)`
-keeps the worker synchronized. Failed startup, transport, callback reply
-staging or typed decoding retires it. Only the standalone raw policies below
-share stored errors and support terminal output recovery.
-
-The same feature exposes `exchange::FrameExchange`. Pass a `Command` and
-`FrameCodec` to `spawn` for the neutral policy (#523) or to
-`spawn_steel_compatible` for Steel ordering (#548). The choice lasts for
-the lifetime of the exchange. The caller must arrange nonterminating SIGPIPE
-handling, allow private process-group setup and give the supervisor exclusive
-wait authority. Avoid broad waiters and automatic SIGCHLD reaping. The
-exchange owns the three pipes. Each `send` or `receive` takes an absolute
-`Instant` and a shared `Interrupt`. Trip any clone to interrupt the operation.
-Use a fresh token for the next call. Polls round up to milliseconds and
-last at most 10 ms per tick, even with no descriptors. Native retirement
-can still wait for kernel termination after an accepted direct SIGKILL.
-
-A local size rejection leaves the stream usable. Send one frame at a time
-and arrange for the runner to consume input during a send. The exchange
-writes the header and payload separately and reads only the current frame.
-Polls watch the active direction and any open stderr pipe.
-
-**Neutral policy.** A complete
-transfer wins over racing controls. For unfinished work, interruption takes
-priority over expiry, then child exit. At stdout EOF or EPIPE the exchange
-closes stdin, drains diagnostics and checks for exit before controls. EPIPE
-can stage one checked reply. The initiating write or truncation error stays
-primary. At clean EOF the selected wait result is primary. A fatal stderr
-read otherwise ends live work while preserving aligned stdout.
-
-**Steel-compatible policy.** Establish the absolute deadline before staging.
-Only the caller adjusts it for time in host callbacks. The operation token
-is separate from Steel's process interrupt handle. Recovering raw output
-never makes a failed or interrupted Steel worker reusable.
-
-- Before each write, drain stderr, check the deadline, check the token,
-  then observe the child. After a running result, check only the token.
-  Expiry during that observation still permits this write. A fatal write,
-  including EPIPE, ends live work immediately with its original cause.
-  Would-block leads directly to a bounded wait. Progress, interrupted
-  syscalls and nonfatal waits each require a fresh stderr drain. Even the
-  last accepted byte can be followed by a fatal drain error. Otherwise
-  a finished send succeeds despite later expiry or interruption. Each
-  retry starts with its own full check against the original deadline.
-- Inspect buffered faults and replies first. A pre-tripped token prevents
-  the first live read. With a clear token and an empty parser, attempt
-  stdout even at expiry. Fatal reads keep their original cause. On EOF,
-  record any header or body truncation, drain stderr and stop. A drain
-  failure takes priority. Clean live EOF reports a header read ending
-  unexpectedly, without a sticky parser fault.
-- Keep each positive read, drain stderr and check expiry before validating
-  a newly complete header. Invalid lengths become sticky. A checked empty
-  frame or complete body wins over a racing interrupt. For unfinished work
-  check the token and child before reserving space or reading again.
-  Recovery validates a deferred header before further I/O.
-- On stdout would-block, check stderr, deadline, token and child before
-  waiting. Even if expiry during that observation leaves no time to poll,
-  drain live stderr again before selecting expiry. Readiness, timeout and
-  interrupted polls follow the same rule. Check controls and child status
-  before the next read. Completed live transfers also check status and
-  retire an exited child before returning, preserving the transfer result
-  and any queued replies.
-
-**Both policies.** Only actual I/O establishes `stdout_eof()` or
-`broken_input()`. A poll hangup alone leaves those facts unchanged.
-Inspect `terminal()` for the primary cause, neutral closure decision, first native
-observation and actual cleanup outcome. Only `retry_cleanup()` retries
-Pending cleanup. Lost means wait authority was lost. Terminal sends refuse
-further transfers. Receive still returns available frames in order. A
-complete slot needs no further I/O, even with expired controls. Fresh
-controls can stop unfinished terminal reads without discarding progress.
-A quiet Pending stream can resume. After reap or loss, EOF or the first
-would-block ends the stream permanently. Incomplete headers and bodies
-produce distinct sticky errors available through `inbound_error()`.
-
-`diagnostics()` retains the first 64 KiB of stderr. Each live batch makes
-up to 16 reads of at most 4096 bytes, discarding excess. Final collection
-allows one attempt per remaining byte plus 16, stopping at capacity, EOF,
-would-block, failure or the sixteenth interruption. `diagnostic_error()`
-retains a read failure independently. The native exchange unit fixtures
-use Python 3 and private pipes and socketpairs.
-
-The native acceptance matrix (#527) exercises explicit retirement and Drop
-while the leader is live, after a natural exit, and after reading that natural
-exit through public status. To certify a Linux or macOS host, run this block
-from the repository root. Both commands must succeed. The native run starts
-only after the roster check verifies that all six cases are runnable.
-
-```sh
-env CARGO_NET_OFFLINE=true python3 -I yinz-plugin-protocol/src/unit/check_supervisor_native_roster.py \
-  'binary(=supervisor_native) & (test(=retire_live) + test(=retire_natural_unobserved) + test(=retire_natural_observed) + test(=drop_live) + test(=drop_natural_unobserved) + test(=drop_natural_observed))' &&
-env CARGO_NET_OFFLINE=true cargo x test -- --locked --offline \
-  -p yinz-plugin-protocol --no-default-features \
-  --features process-supervisor,test-support --test supervisor_native \
-  -E 'binary(=supervisor_native) & (test(=retire_live) + test(=retire_natural_unobserved) + test(=retire_natural_observed) + test(=drop_live) + test(=drop_natural_unobserved) + test(=drop_natural_observed))' \
-  --run-ignored default -j 1 --no-tests fail
-```
-
-For a standalone native run, copy the second command.
-
-Both checks use the `process-supervisor,test-support` features, stable Rust
-and Cargo, cargo-nextest, a worktree-local `target/`, the configured native
-linker, and locally cached locked registry and Git dependencies. The roster
-check also needs Python 3. The runtime fixtures use `/bin/sh`. Before running
-the selected tests, `cargo x test` can regenerate stale protobuf outputs with
-`protoc` and builds the root Yinz binary. The bundled OpenSSL build uses a C
-compiler, make and Perl. [Build instructions](../README.md#install)
-
-| Rule | Status |
-|---|---|
-| A frame is a 4-byte big-endian unsigned length followed by that many bytes of UTF-8 JSON. The host writes frames to the runner's stdin and reads them from its stdout. The [private Steel actor prelude](#private-steel-actor-prelude-608) is outside the frame and excluded from v1. | **Decision** |
-| stderr carries diagnostics only. The host keeps at most the advertised stderr bound and logs it under the plugin's source identity. stderr never carries frames. | **Decision** |
-| Typed byte positions can use the existing `{"$yinz-bytes": base64}` marker at the command, event and reply positions below. An ordinary JSON object with the same key stays unchanged. #399 covers event positions. #400 covers command and reply positions. | **Decision** |
-| Limits are values the host advertises in `Hello`. The v1 defaults are a 96 MiB payload cap, 64 KiB stderr bound and 30 s call deadline. The host fails the call if a runner exceeds the advertised payload cap. | **Decision** |
-| Pending Steel issue #29 changes the render budget carried through worker IPC. Because limits are advertised, this document stays valid whatever #29 settles; the v1 default values may change with it. | **Open** (default: the values above; settled by #29) |
-| The [v1 schema](schema/plugin-protocol-v1.schema.json) specifies public messages, events, commands and granted replies. Serde external tags use a string for a unit variant and a single-key object for a payload. | **Decision** (#399, #400) |
-
-**Implemented (#390, #458)** · `yinz_plugin_protocol::encode_command` consumes
-a typed `PluginCommand` and returns a fallible bare `serde_json::Value`.
-`decode_command` consumes the same bare value and accepts the compatibility
-forms below. Unit commands such as `"GetPluginIds"` are bare string tags.
-Ordinary metadata and opaque JSON retain their serde shapes, including JSON
-objects that happen to contain a `$yinz-bytes` key. Steel sends the acting client and private
-permission request ID separately from the bare command.
-
-**Implemented (#503, #458)** · The encoder calls
-`validate_command_native_metadata(&command)` before staging bytes or serializing.
-The validator reports native attachment generations, Warp recovery bytes,
-terminal-state warnings and local turn watermarks with the offending field path.
-Generationless clients remain numeric. The wire preserves the independent plugin
-instance generation and ordinary Warp handoff state. The validator checks
-`SetContextMenu` actions even when the item is disabled or a separator.
-The encoder rejects nonfinite `DataValue::Real` and `SetTimeout` values.
-The wire preserves every finite timeout, and the host decides whether it can
-schedule that duration. The host also resolves selectors and enforces permissions.
-
-| Command | Compact positions |
-|---|---|
-| `Write`, `FsWrite`, `WriteToPaneId`, `WebRequest` | `Write`, `FsWrite.contents`, `WriteToPaneId[0]`, `WebRequest[3]` |
-| `RunAction[0]` | `Write.bytes`, `WriteToPaneId.bytes`, `PaneNameInput.input`, `TabNameInput.input`, `SearchInput.input`, `RenameTerminalPane.name`, `RenamePluginPane.name`, `RenameTab.name`, `RenamePaneByPaneId.name`, including under repeated `SkipConfirm.action` |
-| `DataDefineEntity` | `def.attrs[*].default.Blob` |
-| `DataFetch`, `DataCount`, `DataWatch` | Blob leaves in `request.filter` |
-| `DataApply` | `mutations[*].Put.values[*][1].Blob` and `mutations[*].Update.values[*][1].Blob`, and Blob leaves in `Update.filter`, `Delete.filter` and `AssertRows.filter` with the direct Update exception below |
-
-Predicate Blob leaves are at `Eq[1].Blob`, `Ne[1].Blob`, `Gt[1].Blob`,
-`Gte[1].Blob`, `Lt[1].Blob`, `Lte[1].Blob` and `In[1][*].Blob`. These
-suffixes also apply beneath `And[*]`, `Or[*]` and `Not`. The encoder and
-Steel emit a numeric array for each of the six direct comparisons in an object-shaped
-`Update.filter`. The same comparisons beneath another predicate, peer
-`Delete` and `AssertRows` comparisons, and `In` use compact markers. The typed
-Blob reader accepts markers and numeric arrays at all of these positions.
-
-A positional `FetchRequest` uses `request[2]` for the filter in `DataFetch`,
-`DataCount` and `DataWatch`. The same predicate suffixes apply there.
-`DataDefineEntity` also accepts `def[2][*].default.Blob`,
-`def.attrs[*][6].Blob` and `def[2][*][6].Blob`. Index 2 of `EntityDef` is
-`attrs`, and index 6 of `AttrDef` is `default`. One definition can mix named
-and positional attributes. These positional Blob leaves accept both input
-shapes. Steel emits numeric arrays there and charges an item per byte. A
-`Mutation::Update` payload requires an object.
-
-The same Action byte leaves, including under repeated `SkipConfirm.action`,
-use numeric arrays in `RebindKeys.keys_to_rebind[*][2][*]`, in both action lists
-of `RebindKeysGuarded` (`keys_to_rebind[*][2][*]` and
-`expected.keybinds[*][1][*][1][*]`) and in
-`SetContextMenu.items[*].actions[*]`. The command encoder emits populated menu
-action lists in order and omits empty lists. Menu events omit actions.
-The reader also accepts positional menu items of the form
-`[id, label, shortcut, actions, context, disabled, separator]`, including
-lists that mix both item forms. The outer
-`SetContextMenu` payload and tagged Action struct payloads require objects.
-Steel charges an item per array byte, and the command reader rejects even a
-valid marker at these Action leaves. `KeyWithModifier` also accepts
-`[bare_key, key_modifiers]` in a keybinding or at `Write.key_with_modifier`.
-
-For commands, compact markers and typed Blob fields have an inclusive 64 MiB
-limit per decoded payload. The encoder checks legacy Update Blobs before
-constructing their numeric arrays. Legacy direct byte arrays on input and
-ordinary keybinding and menu Action arrays use the usual serde byte range.
-The `FsWrite.contents` reader also accepts UTF-8 text. Steel's live command
-bridge separately limits nesting to depth 64, counts up to 4,194,304 item
-visits and caps aggregate charged bytes at 64 MiB. A bytevector costs four
-charged bytes per byte, and metadata also counts toward the byte limit.
-The bare command decoder can therefore accept a payload larger than the
-bridge can send.
-
-**Implemented (#456)** · The bare event and success-reply codecs use the
-following compact positions. The Rust readers accept both a single-key
-`{"$yinz-bytes": base64}` object and a legacy numeric array at each typed byte
-position. Other fields follow their existing serde shapes.
-
-| Event | Compact positions |
-|---|---|
-| `RunCommandResult` | `[1]` (stdout), `[2]` (stderr) |
-| `WebRequestResult` | `[2]` (body) |
-| `PaneOutput`, `RunCommandOutput` | `data` |
-| `WebRequestStreamChunk` | `chunk` |
-| `PluginDataChanged` | `rows.rows[*][*].Blob` |
-
-`PaneRenderReport` uses canonical `terminal_N` and `plugin_N` keys, including
-when both kinds share a number. Payload-free events stay string tags.
-`ContextMenuRequested` and the click context in `ContextMenuItemSelected` omit
-item actions. The reader defaults omitted actions to an empty list. Action
-byte fields use numeric arrays in `UserAction[0]`, `ActionComplete[0]`,
-`InitialKeybinds[*][1][*][1][*]` and `ModeUpdate.keybinds[*][1][*][1][*]`,
-including actions wrapped in `SkipConfirm.action`.
-
-| Reply command | Compact positions in the bare success |
-|---|---|
-| `FsRead` | The whole value |
-| `DataFetch` | `rows[*][*].Blob` |
-| `DataWatch` (initial handle) | `rows.rows[*][*].Blob` |
-| `DataCatalog` | `[*].def.attrs[*].default.Blob` |
-| `GetPaneGitProbe` | `metadata`, `config`. Pending is `null`. |
-
-The caller supplies the reply's `CommandType`. Some bare values are valid for
-several commands. For example, `[]` means empty legacy bytes for `FsRead` and
-an empty catalog for `DataCatalog`. `reply_model`, `encode_typed_reply`, and
-`decode_typed_reply` select the command's success model. The transitional
-`encode_reply` and `decode_reply` API still carries all data outside the five
-byte replies as opaque JSON. `has_typed_reply` identifies those five commands
-for the Steel bridge. Host errors and worker framing have their own delivery
-paths.
-
-**Implemented (#520)** · Runners can deserialize six bare success replies using
-owned models from `yinz_types` or `yinz_plugin_types`.
-
-| Commands | Rust type |
-|---|---|
-| `InspectConfiguration`, `EditConfiguration` | `configuration::ConfigurationSnapshot` |
-| `ProjectConfigRead`, `ProjectConfigWrite` | `project_config::Snapshot` |
-| `GetSessionInventory` | `session_destination::Inventory` |
-| `SwitchSessionDestination` | `session_destination::ClientReply` |
-
-The snapshot requires the path-pattern `templates` map. Reply nodes hold open
-JSON argument and property values and typed child nodes. The project snapshot
-reader accepts an omitted `config.sections` as empty, and the writer always
-includes it. A bare inventory defaults an omitted `current_server_only` to
-false. Successful client inventories retain the supplied flag, which the stock
-client sets to false. The host's unsupported-client fallback sets it to true.
-A successful switch reply preserves the client's tag, including
-`{"Inventory": ...}` when supplied. See the [protocol shapes](PLUGIN_PROTOCOL.md).
-
-**Implemented (#799)** · `RebindKeysGuarded` answers with
-`data::RebindOutcome`. See the [protocol reference](PLUGIN_PROTOCOL.md) for its
-outcomes.
-
-**Implemented (#516)** · Production handlers and the SDK use these six models.
-The host checks each granted `TypedReply` against the incoming command and
-projects the bare payload with `encode_host_reply`. It keeps producer-specific
-null and error behavior, including serde's null for nonfinite native Real
-values. The public SDK writer retains its strict validation. Direct callers
-still receive `DecodedResponse`, with raw bytes for `FsRead` and JSON for
-other results. Steel compacts the file buffer at the callback boundary.
-Denied replies and errors remain separate from granted successes.
-The host test harnesses observe granted replies across direct and queued
-paths (#513). See the generated command and reply schemas (#400).
-
-For the listed command byte envelopes, Rust readers also accept the
-supported positional struct forms, mixed with named forms as needed. `DataRows.rows` and the initial
-watch handle's `rows` can each occur at index 1. In catalog entries,
-`DataEntityInfo.def`, `EntityDef.attrs` and `AttrDef.default` can occur at
-indices 2, 2 and 6. Positional Git replies carry metadata and config at
-indices 3 and 4. Tagged event struct payloads use objects. Steel converts
-the canonical paths in the tables to bytevectors. A positional Git reply
-through a bare callback retains Scheme lists for its byte arrays. At
-wildcards Steel keeps its existing string-path matching, which also selects
-numeric object keys like `"01"` in a bare callback. The Rust reader requires
-actual arrays at wildcards.
-
-The bare codecs have an inclusive 64 MiB decoded byte budget per event or
-success reply, including legacy arrays. A Git reply has 64 MiB per field.
-Steel separately charges all incoming binary fields against one 64 MiB
-aggregate budget. `FsRead` produces at most 8 MiB, and the worker limits each
-frame payload to 96 MiB of encoded JSON.
-
-The host uses the event writer for parent updates, named workers and replies
-drained during unload. Steel retains its existing Scheme hashes, lists and
-`json-null`, including ordinary objects that resemble markers. The Rust SDK
-decodes parent updates with the event reader and uses the typed success
-reader for commands. Explicit raw calls preserve opaque JSON.
-
-Frame kinds:
-
-| Direction | Frame | Purpose | Status |
-|---|---|---|---|
-| host → runner | `Hello` | First frame; offers versions and limits | **Decision** |
-| runner → host | `Ready` | Answers `Hello` | **Decision** |
-| host → runner | `Initialize` | Binds the process to one plugin instance or worker | **Decision** |
-| host → runner | `Call` | One operation from the tables below | **Decision** |
-| runner → host | `HostCall` | A host command made during a call | **Decision** |
-| host → runner | `HostReply` | The answer to one `HostCall` | **Decision** |
-| runner → host | `Finished` | Ends the call in flight | **Decision** |
 
 ## Handshake
 
@@ -959,10 +219,10 @@ sends it once per process.
 |---|---|---|
 | `plugin` | Identity: plugin id, location (as configured) and generation. A worker's generation is its own, distinct from its parent's and siblings'. | **Decision** |
 | `role` | `parent`, or `worker {name}`. | **Decision** |
-| `entry` | For Steel, the absolute Scheme entrypoint. For configured runners, the absolute path resolved from the manifest's `entrypoint` relative to the selected manifest directory. Absent for `exec`. | **Decision** |
-| `root` | For Steel, the Scheme entrypoint directory or the pinned repository root for Git locations. For non-Steel runners, the selected manifest directory, which is also their working directory and base for relative manifest paths. A separate pinned Git root supplies containment for Git manifests. | **Decision** |
+| `entry` | For configured runners, the absolute path resolved from the manifest's `entrypoint` relative to the selected manifest directory. Absent for `exec`. | **Decision** |
+| `root` | For manifest runners, the selected manifest directory, which is also their working directory and base for relative manifest paths. A separate pinned Git root supplies containment for Git manifests. | **Decision** |
 | `server` | Host-supplied binary and explicitly nullable session and incarnation. | **Decision** |
-| `runner` | Runner payload, opaque to the host. Steel sends source, diagnostic path and root parameters with the resolved location. | **Decision** |
+| `runner` | Runner payload, opaque to the host. | **Decision** |
 
 **Decision**: server metadata is supplied by the host before evaluation and
 cannot be replaced through guest configuration or the runner payload
@@ -976,38 +236,6 @@ diagnostics like every call result.
 
 **Decision**: a failed `Initialize` disposes the process. The host does not send
 `unload` to an instance that never initialized.
-
-### Named initialization and capture limits
-
-Steel evaluates once with host authority disabled and binds the selected
-worker once on success. Strict named initialization has one deadline and
-one Finished. The source guard remains held through validation. The
-`worker_init` record has phase `eval` or `bind` and an `eval` record with
-output and diagnostics. Top-level ports contain only bind data, empty
-on module failure. Success includes initial busy. Each phase has its own
-16 MiB display and 4 MiB log budget. Publish module display and diagnostics
-before bind display and diagnostics, preserving partial lines.
-
-Try all four UTF-8 strings first. On overflow select the shorter spelling
-for each port, retaining text on ties. The alternative is the one-key object
-`{"base64_utf8":"…"}` using canonical padded RFC 4648 standard base64 over
-UTF-8. Its compact JSON cost is 18 + 4 × ceil(bytes / 3). At the production
-limits the encoded data totals at most 55,924,064 bytes. Adding 1,024 bytes
-for fixed fields and a bounded outcome fits 96 MiB. The test profile uses
-8,192 bytes with 2,048 display and 256 log, giving 7,176 including reserve.
-Only an unrepresentable strict named error can require the bounded message
-`worker initialization error exceeds public frame limit` and
-`InitErrorLimit` detail identifying setup, eval or bind. All four ports remain.
-
-On the negotiated path an evaluated worker sends a private Evaluated
-checkpoint. The host validates and publishes the module ports and releases
-the source guard before ContinueInit grants the successor and starts a new
-bind budget. Binding returns an ordinary terminal. If the complete by-value
-Initialize alone exceeds the cap after all original parts qualify, send
-SInit, SMeta and SRoot consecutively under one grant. The host retains the
-configured location for that generation. Only this split uses the nonzero
-generation as a connection-local location reference. The resolved source
-always travels by value. The split costs at most 201,328,712 bytes.
 
 ## Call model
 
@@ -1031,11 +259,6 @@ own delivery unblocks: a host reply or `Timer` event delivered by `update`, a
 `message` or `event`. The call reports any render request that results in its own
 `render_requested`. A runner must not hold such work back for a later `tick`.
 Work that nothing delivered unblocks stays pending until a later call settles it.
-*Today* Steel polls during load, update, pipe, palette and web delivery.
-The worker also polls on `Tick` and as part of `PermissionResult`,
-including an unknown request id. It does not poll on render, retirement,
-unload, status or cancellation.
-
 **Decision**: every `Call` names its operation, its acting client and the
 generation it is addressed to. A call addressed to a stale generation is dropped
 by the host before it is sent.
@@ -1043,17 +266,6 @@ by the host before it is sent.
 **Decision**: host calls nest inside a call. A `HostCall` carries the command,
 the acting client it acts for and an optional permission-request id. The runner
 waits for the matching `HostReply` before it continues.
-
-**Implemented (#394)** · The private Steel protocol uses tag `H` with separate
-`actor`, `permission_id` and `command` fields for scoped callbacks, including
-detached callbacks with a null actor. Only unscoped calls use the compact
-`HostCall` tag with just the command. Scoped conversion retains the original
-depth, item and byte charges. Before staging a scoped callback, the worker
-counts the compact JSON bytes of the client number or null, permission ID or
-null and command, plus 71 bytes. With an attachment it also counts the encoded
-generation and uses 85 bytes of overhead. Both that total and the actual
-payload must fit 96 MiB, excluding the four-byte header. Inbound actor entry
-uses the private request prelude described above (#608).
 
 **Decision**: the acting-client invariants of
 `yinz-plugin-host/src/steel/CLAUDE.md` apply to every runner unchanged:
@@ -1085,38 +297,11 @@ lifecycle state. Success alone does not imply loaded. See [result kinds](PLUGIN_
 The host logs `output` and `diagnostics` under the plugin's source identity, even
 when the call failed. Neither ever becomes frame content.
 
-*Today* the private Steel protocol returns a `LifecycleResult` for each successful
-lifecycle operation (#392). It carries `render_requested` and the SDK's actual
-`loaded` state. The three named-worker callbacks added in #393 return only
-`busy`, leaving the other fields at their defaults. A bound worker's `Tick`
-and `PermissionResult` retain their existing fields and also return `busy`.
-Worker terminals always include `busy`, including false. Parent terminals omit it. Only `UnloadStatus` adds `unloaded`. Only
-`Render` adds frame text, which may be empty. Each operation returns its
-own captures (#395).
 A typical host callback takes one round trip including actor entry (#608).
 The host combines redraw requests across a compound delivery and publishes
 the final load state to the registered web
 parent generation after processing both captures. An ordinary permission update
 precedes its private answers. A tick delivers pending answers before polling.
-
-The same-build Steel transport limits each encoded JSON payload to 96 MiB,
-excluding the four-byte length header. Private tags keep existing
-inputs and frames within that limit. These encodings are internal to Steel
-and do not specify the v1 protocol.
-
-- `Load` and `Ldr1` encode `initial_render` false and true respectively. Both
-  wrap the unmodified configuration with 18 bytes of overhead. The separate
-  `Describe { configuration }` uses the tag `DescribePaneV1` to preserve the
-  former pane query's 46 bytes of overhead. `DescribeNames` takes no arguments.
-- `Rld0` and `Rld1` encode `loaded` false and true respectively. Both wrap
-  the standalone frame with 31 bytes of overhead beyond its escaped contents.
-  Compact and prefixed results retain the same loaded bit and admission limit.
-  `render_requested` and `busy` are implicitly false and unload status is absent.
-- `BindWorker` uses the tag `BindNamedSteelWorkerToHandler` (43 bytes of
-  overhead). `WorkerMessage` carries `name` and `payload` (47 bytes).
-  `WorkerEvent` uses `DeliverEventToNamedSteelWorker` (44 bytes). Each
-  overhead excludes the encoded argument values and matches the original
-  `Invoke` request.
 
 **Decision** (Q9): command, event and reply payloads are those of
 [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md). This document does not repeat them.
@@ -1140,12 +325,9 @@ acting operation makes the environment available to nested host commands.
 | `retire-client` | Refused | None. It names the retired client, which is not an acting client. | **Decision** |
 | `unload-status` | Refused | None (pure query) | **Decision** |
 | Worker `message`, `event`, `tick`, `permission-result` | Allowed | The client the call names | **Decision** |
-| Steel-extension queries for worker names and pane declaration | Refused | None | **Decision** |
 
 A refused host call returns an error `HostReply` with a diagnostic, and the call
 that made it fails. In v1 worker binding happens in `Initialize` (#397).
-Steel rejects disabled guest calls locally, so Scheme can still catch a denial. An actual forbidden HostCall fails the exchange even if the peer sends a success afterward.
-Worker startup remains asynchronous.
 
 ### Wire values and routing
 
@@ -1166,30 +348,13 @@ successful reply against the command it sent.
 
 Finished value wraps Unit, Frame(text), Unchanged, Status {finished},
 Pane or Names in Ok, or contains Err with a string.
-The optional error_detail distinguishes Entry, EvalLimit, Setup causes
-and the strict named limit. EvalLimit requires the exact Err string
-`result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB`
-during module evaluation. Failed initialization, including binding,
-ends the session after the terminal is flushed. A web edit carries written, keep and suffix
-(Replace or Unchanged). An Unchanged render omits only that recipient's
-asset. Frame with an empty string sends an explicit empty asset.
-
-For Steel, Describe with configuration runs only for a scanned declaration. Compare
-the evaluated pane before the separate DescribeNames. Validate the full
-raw roster before scheduling one worker per distinct exact name in first
-occurrence order. Steel worker startup remains asynchronous.
-
 The scripted v1_runner speaks public frames using the protocol crate alone.
 The separate sdk_runner exercises the same supervisor with an ordinary
 Rust Plugin and the SDK's descriptor handoff. Both peers are test-only.
-The confined steel_history example retains retired byte transcripts and
-the explicit reduced profile. Production coverage uses the separately
-retained yinz executable. These test endpoints are excluded from release builds.
 
 ## Lifecycle operations
 
-These are the operations of a parent-role runner. "Replaces" names today's Steel
-mechanism.
+These are the operations of a parent-role runner.
 
 | Operation | Request fields | Result `value` | Capability | Replaces | Status |
 |---|---|---|---|---|---|
@@ -1279,8 +444,7 @@ output, separately from the rendered frame.
 - For prose, use `ui::markdown::render` or cache `parse` results and `wrap`
   on resize. Convert each visible line with `style_text` before serialization.
   For plain text use `ui::text::sanitize` and `wrap`. The Rust single-line
-  `width` and `truncate` helpers measure whole grapheme clusters. Steel keeps
-  its whole-string width and character-based prefix fitting.
+  width and truncate helpers measure whole grapheme clusters.
 - For images, include `png_transmit_sequence` once per image per client, then
   `place_image_sequence` to establish the virtual placement for that client.
   Include `image_row` for each row on every render. Prefix each row with a
@@ -1295,16 +459,6 @@ Rust callers migrating tile's host imports can use these paths directly.
 | `yinz_tile::plugin_authoring` | `yinz_plugin_authoring::authoring` |
 | `yinz_tile::project_config` | `yinz_project_config` |
 | `yinz_tile::prelude::ToAnyhow` | `yinz_runtime::errors::prelude::ToAnyhow` |
-
-For the pure Scheme naming and edit helpers, disable the authoring crate's
-default features in your dependency declaration. The default `worker` feature
-brings in `yinz-runtime` and supports the worker-backed APIs.
-
-```toml
-[dependencies.yinz-plugin-authoring]
-path = "../yinz/yinz-plugin-authoring"
-default-features = false
-```
 
 ## Deferred rendering
 
@@ -1333,12 +487,6 @@ discards its frame text and requests a fresh render at the current size.
 Save the result in plugin state for that render. To draw status at each size
 while browsing, start the picker on user input independently of the frame.
 
-*Today* Steel's `Render` drains continuations and returns the accepted frame.
-If a deferred frame settles during that drain, the SDK leaves its dirty bit
-set for the next existing poll. Retiring another attachment leaves that bit
-alone. Palette and web delivery report redraw through the callback's
-`render_requested` independently of palette replies and HTTP responses.
-
 **Decision**: `retire-client` releases every frame held for that client. The
 host sends it when a client that rendered has no render recipient left.
 
@@ -1362,14 +510,6 @@ under [Named workers](#named-workers).
 (including a trigger for worker-addressed ticks), and its interval. Default:
 none. V1 sends `tick` only on the listed triggers. Owner: #392.
 
-*Today* the private Steel migration adds no periodic trigger.
-
-**Open**: recipient validity of deferred frames (validity per recipient,
-printed-frame ownership, release of retired captures, retired worker render
-replies) is the subject of pending Steel issues #40 to #44. This document fixes
-only the per-client, per-size, retire-releases rule above. Default: today's
-Steel behaviour; settled by #40 to #44, and this section follows them.
-
 ## Named workers
 
 **Decision**: a named worker is a separate runner process started with
@@ -1383,7 +523,7 @@ the replacement starts. Replies, timers, ticks and permission completions
 addressed to a worker generation reach only that worker. The host drops stale
 ones.
 
-**Decision**: worker names come from the manifest `workers` list for non-Steel
+**Decision**: worker names come from the manifest `workers` list for manifest
 plugins (#420). Each manifest list has at most 16 distinct names of 1–128 UTF-8
 bytes each. Names are unique by their exact decoded strings, so each name
 addresses one worker.
@@ -1396,19 +536,6 @@ all started children before load failure. Once all have advertised support,
 parent Load can proceed without waiting for worker Initialize or binding.
 Workers share the parent's fixed manifest grants and permission queue, even
 when the grant set is empty.
-
-Steel plugins declare workers in source. After module evaluation, the host queries the
-same supervised parent in two stages with host commands disabled.
-When a scan exists, `Describe` calls `yinz-pane-declared?` to seal the declaration.
-The host publishes display then diagnostics under the source identity and
-compares the result with the scan. Only a match or an absent scan permits
-`DescribeNames` to call `yinz-worker-names`. Each stage has its own `Call` port
-budgets and 30-second guest deadline starting before encoding. Synchronous
-publication and comparison between calls consume neither budget. Each full
-bridge value must pass standalone admission before the parent decodes the
-boolean or list locally. Type failures retain their captures and cause, even
-when the diagnostic would exceed a frame. The host checks the entire list before starting any of the 16 allowed workers. Each name
-must contain 1–128 UTF-8 bytes.
 
 ### Worker-role operations
 
@@ -1458,22 +585,6 @@ turn so a rejection cannot consume the next job.
 **Decision**: every worker-role result carries `busy`. After each result the
 host starts the next queued `Message` only when the worker reports not busy.
 
-*Today* the Steel child captures the SDK's active-job binding before guest
-definitions can shadow it. It reads that same slot when projecting each
-successful worker callback. Only Scheme false means idle. An unrelated
-deferred can remain pending. Generic SDK callers can still invoke
-`yinz-worker-ready`. The live queue uses the initial busy state returned by Initialize
-and subsequent callbacks without a readiness call or extra poll.
-
-Public v1 uses `Message` for the job name and payload and `Event` for a
-worker event. The private Steel operations are `WorkerMessage` and
-`WorkerEvent`, respectively. Steel delivers the job to the bound handler
-and decodes event bytes as in `Update` before dispatching through the
-worker SDK alone. After the host processes both captures, a job
-settling on an event, tick or private answer releases its reservation and
-starts the next queued job on that turn (Q4). Ordinary permission events
-cannot consume private answers. Pause waits for the queue to drain.
-
 **Decision**: the parent-only operations `load`, `update`, `pipe`, `palette`,
 `web`, `render`, `retire-client`, `unload`, `unload-status` and `cancel` are
 never sent to a worker role, and a worker-role runner need not implement them.
@@ -1499,9 +610,6 @@ An update waits for every live worker to drain before pausing the parent.
 If a pending arrival disconnects, the attempt fails and resumes the gate.
 Arrivals share one 60-second deadline. An earlier deferred job can delay
 observation of a later disconnect. Retry skips workers that finished cleanup.
-
-Owners: #393 (Steel workers on typed operations), #420 (manifest workers), #412
-(Rust SDK workers).
 
 ## Robustness
 
@@ -1567,7 +675,6 @@ runner that advertises `workers` supports both roles.
 
 | Kind | Process | Status |
 |---|---|---|
-| `steel` | Built in: the server binary's Steel worker mode, as `WorkerRuntime` spawns it today. | **Decision** |
 | `exec` | Built in: the manifest `command` is the runner process. | **Decision** |
 | configured | Declared by name in a top-level `plugin_runners { ... }` block in config.kdl (Q10). Each entry names a command and its arguments. | **Decision** |
 
@@ -1629,11 +736,11 @@ Spawn contract:
 | Item | Rule | Status |
 |---|---|---|
 | argv | configured runner: its command and arguments, followed by the plugin entry path. `exec`: the manifest command and its arguments. `steel`: the server binary with the worker argument, as today. | **Decision** |
-| environment | The server's environment, inherited without clearing, for every kind, as the Steel worker inherits it today. | **Decision** |
-| Yinz-specific variables | Ordinary runners receive `YINZ_PLUGIN_ID` and `YINZ_PLUGIN_RUNNER`. Steel inherits even these names unchanged. | **Decision** |
+| environment | The server's environment, inherited without clearing, for every kind. | **Decision** |
+| Yinz-specific variables | Ordinary runners receive `YINZ_PLUGIN_ID` and `YINZ_PLUGIN_RUNNER`. | **Decision** |
 | working directory | `exec` and configured runners use the selected manifest directory, also the base for relative manifest paths. `steel` inherits the server's working directory. | **Decision** |
 | stdio | stdin and stdout carry frames; stderr carries diagnostics. | **Decision** |
-| descriptors | For `exec` and configured runners the host closes every inherited descriptor above 2 at spawn. Steel closes its own descriptors in the worker. | **Decision** |
+| descriptors | For `exec` and configured runners the host closes every inherited descriptor above 2 at spawn. | **Decision** |
 
 The configured environment overlays the server environment. The host then
 sets `YINZ_PLUGIN_ID` to the decimal Initialize plugin ID shared by parent
@@ -1662,23 +769,7 @@ and readable peer software and version fields, otherwise unknown.
 **Decision** (Q8): for `exec` and configured runners the host closes inherited
 descriptors at spawn and applies no memory limit. Descriptor closing is a
 robustness rule (no server socket or file outlives its purpose in a child). This
-document plans no sandboxing, trust tiers or confinement for non-Steel runners.
-
-**Decision**: the `steel` runner keeps `confine_process` as a Steel-runner
-extension, unchanged. *Today* (`yinz-steel/src/worker/server.rs`) it:
-
-- on Linux, disables core dumps with `PR_SET_DUMPABLE` 0 and closes descriptors
-  3 and above with `close_range`; if that syscall fails, for example on kernels
-  older than 5.9, it falls back to the close loop below;
-- on other platforms, closes descriptors 3 up to `_SC_OPEN_MAX` in a loop;
-- sets `RLIMIT_STACK` to 64 MiB and `RLIMIT_CORE` to 0 on every platform;
-- sets `RLIMIT_AS` to 1 GiB on every platform except macOS, which rejects the cap
-  when existing mappings already exceed it, so Steel has no address-space limit
-  on macOS;
-- clamps each limit to the existing hard limit.
-
-Owners: #391 (runner transport), #401 (runner handle), #404 (runner registry,
-configuration and spawn).
+document plans no sandboxing, trust tiers or confinement for manifest runners.
 
 ## Manifest
 
@@ -1707,12 +798,9 @@ Yinz runs an optional `build` before checking the launch target for both
 exec and configured runners. Without it, supply the file or a PATH program.
 Provider discovery is separate (#407).
 
-**Decision** (Q5): `plugin.kdl` describes non-Steel plugins only. Steel plugins
-keep their source declarations and get no manifest.
-
 | Field | Meaning | Status |
 |---|---|---|
-| `runner` | One nonempty string, either `"exec"` or a configured runner name. Names are case-sensitive. `"steel"` uses a Scheme entry file. | **Decision** |
+| `runner` | One nonempty string, either `"exec"` or a configured runner name. Names are case-sensitive. `"steel"` is reserved. | **Decision** |
 | `entrypoint` / `command` | Exactly one. Configured runners use `entrypoint "<relative file path>"` relative to the selected manifest directory, within the applicable containment root. `exec` uses `command "<program>" "<arg>"...`. | **Decision** |
 | `pane` | Omit for a headless plugin. Use bare `pane` to always declare a pane, or `pane unless="<key>" value="<value>"` to declare it unless the load configuration maps the key to that exact value. The properties may appear in either order. | **Decision** |
 | `workers` | An optional list of at most 16 string names of 1–128 UTF-8 bytes each, unique by exact decoded name. See [Named workers](#named-workers). | **Decision** |
@@ -1727,7 +815,7 @@ type annotations and properties outside the conditional pane form. Omitted and
 bare `workers` and `permissions` produce empty lists.
 
 **Decision**: the selected manifest directory is the working directory and
-relative path base for non-Steel plugins, including path-based build programs.
+relative path base for manifest plugins, including path-based build programs.
 It also supplies the containment boundary for local plugin declarations. Git
 declarations use the pinned repository root as their containment boundary.
 For `tools/plugin.kdl` in a pinned Git checkout, `./plugin.py` starts in `tools`
@@ -1747,27 +835,12 @@ Location resolution (**Decision**): a manifest is selected only when the
 location names it explicitly. There is no automatic discovery.
 
 - `file:` — a location naming a file called `plugin.kdl`, or a directory
-  containing `plugin.kdl`, selects that manifest. A directory is not a valid
-  Scheme entrypoint today, so this adds no ambiguity. `.scm`, `.ss` and `.sld`
-  locations keep today's Steel path.
+  containing plugin.kdl, selects that manifest.
 - Git — the alias or descriptor `entrypoint` selects a relative path whose final
   component is `plugin.kdl` inside the pinned repository root, for example
   `entrypoint "plugin.kdl"` or `entrypoint "tools/plugin.kdl"`. This selector
   chooses the manifest. The manifest's own `entrypoint` names the file to launch.
-- An unspecified Git entrypoint keeps today's `main.scm` default, applied at
-  parse time (`yinz-config/src/kdl/plugin_aliases.rs`, and
-  `git_plugin_from_descriptor` in `yinz-plugin-location/src/git_plugin.rs`).
-  Existing aliases, their descriptors and plugin identities are unchanged. A
-  repository containing both `plugin.kdl` and `main.scm` loads as Steel unless
-  the alias names `plugin.kdl`. An explicitly configured entrypoint always wins.
-- #405 widens the entrypoint gates (`validate_git_plugin` in
-  `yinz-plugin-location/src/git_plugin.rs`, the Git installer's entrypoint
-  check, `is_script_plugin`, `PluginConfig::from_run_plugin`) to accept a file
-  named exactly `plugin.kdl` alongside Scheme files. It passes #453 the selected
-  manifest path with its final component intact and the pinned Git root
-  separately. The Scheme install helper canonicalizes the entire entrypoint
-  path today. The manifest reader needs the selected final component to apply
-  its file-opening policy.
+- Git aliases must explicitly select the manifest. Omitted entrypoints are refused.
 
 On Linux and macOS, call
 `yinz_config::plugin_manifest::read_manifest(selected, pinned_root)` with
@@ -2666,7 +1739,7 @@ Use the exact [Permission list](PLUGIN_PROTOCOL.md#sdk-notation) under
 use `ReadFiles` and `RunCommands`. Authoring tools can display `read_files`
 and `run_commands`. These snake_case labels are invalid in `plugin.kdl`.
 
-**Decision** (Q7): a non-Steel plugin declares its permissions in the manifest
+**Decision** (Q7): a manifest plugin declares its permissions in the manifest
 and receives exactly that set at load, without a prompt. Nothing is written to
 permissions.kdl. Runtime requests for subsets, including the empty set,
 receive a private Granted result. A request containing any undeclared
@@ -2678,76 +1751,7 @@ by the existing path (`dispatch` → `dispatch_command` →
 `check_command_permission` → `run_plugin_command`), which stays the single route
 for every runner.
 
-**Decision**: Steel plugins keep today's request and prompt flow.
-`permission-result` still delivers the outcome of runtime permission requests
 for every runner.
 
 #403 validates the declared permission names, #406 grants the permissions at
 load and #407 interprets the separate agent-provider file.
-
-## Inventory of Scheme-specific couplings
-
-Source audit of the #388 “Current state” inventory on local main
-`6445399148ef190892bba6d52a8123bdb9129a84`. The historical decision
-sections above remain the design record. Here “implemented” means the
-host coupling was removed or isolated to the named Steel extension.
-
-Trace `runner.rs` through `RunnerRegistry::resolve` to `PluginProcess` and
-`yinz_steel::runner_client::Client`. `worker/client/runner.rs` handles
-public v1 alongside verified native Steel. `selected` scopes actors,
-`dispose_with_cleanup` restores them per reply, and `Group::ordinary_call`
-combines entry with the operation. Steel SDK calls below execute inside
-`yinz-steel/src/worker/server.rs`. For manifests compare `manifest.rs`
-(`spec`, `grants`, `pane_declared`, `worker_names`) with `steel/preparation.rs`.
-Only Steel uses `inspect` in `steel/agent_provider.rs` and
-`confine_process`. `yinz-plugin-authoring/src/manifest.rs::require_scheme`
-keeps source editing separate.
-
-In `plugin_process/mod.rs`, `dispatch` checks issued actors and
-`dispatch_command` calls `decode_command`. Trace `encode_command` through
-`validate_command_native_metadata` and the shared `positions.rs` selectors
-to `reply_model` and `decode_typed_reply`. In `yinz-plugin-sdk/src`,
-`wire.rs` advertises worker discovery, `dispatch.rs` runs hooks and
-`testing.rs` drives the same dispatcher. `yinz-tile/Cargo.toml` uses
-`yinz-types` and `yinz-errors` without a runtime dependency.
-
-| Coupling | Source | Disposition | Owner | Status |
-|---|---|---|---|---|
-| `yinz-async-enter` before each host-capable callback | `plugin_process/mod.rs` (`with_runtime`) | Removed: the acting client travels on the call and each `HostCall` | #608 | **Implemented** |
-| `yinz-async-enter` for each reply during the unload grace | `plugin_process/mod.rs` (`dispose_with_cleanup`) | Removed: an `update` call carries the reply's acting client | #608 | **Implemented** |
-| `yinz-async-retire` for lost recipients and explicit disconnects | Steel worker | `RetireClient` names the client and optional attachment generation | #392 | **Implemented** |
-| `yinz-async-poll` on tick | Steel worker | `Tick` | #392 | **Implemented** |
-| `yinz-async-unloaded` and `yinz-async-cancel` | Steel worker | `UnloadStatus` and `Cancel` | #392 | **Implemented** |
-| `yinz-async-permission` | Steel worker | `PermissionResult` | #392 | **Implemented** |
-| `yinz-request-render` after load | Steel worker | `initial_render` arms the next poll | #392 | **Implemented** |
-| `Output::Changed` and host read of `%async-loaded` | Steel worker | `LifecycleResult` carries `render_requested` and `loaded` | #392 | **Implemented** |
-| `yinz-worker-names` | `steel/workers.rs` | `DescribeNames` for Steel and optional `DescribeNames` confirmation for manifests | #607, #420 | **Implemented** for Steel and manifest runners |
-| `yinz-pane-declared?` | `steel/workers.rs` | `Describe` for Steel and manifest `pane` for other runners | #607, #402 | **Implemented** for private Steel |
-| `yinz-worker-bind` | Steel SDK | Worker-role Initialize | #393 | **Implemented** for Steel and manifest runners |
-| `yinz-worker-event` | Steel SDK | Public v1 `Event`, private Steel `WorkerEvent` | #393 | **Implemented** for Steel and manifest runners |
-| `yinz-worker-ready` | Steel SDK | `busy` on the callback result | #393 | **Implemented** for Steel and manifest runners |
-| `yinz-worker-message` | Steel SDK | Public v1 `Message`, private Steel `WorkerMessage` | #393 | **Implemented** for Steel and manifest runners |
-| `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Implemented** |
-| Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | All three stay private to Steel | #397, #401 | **Implemented** |
-| Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Steel uses `SourceRoot::file` and `with_location` inside the worker without callback messages | #396 | **Implemented** |
-| Two round trips (enter, call with captures) | `plugin_process/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Finished` | #608 | **Implemented** |
-| Outbound command context | `plugin_process/mod.rs`, `yinz-steel/src/worker/protocol.rs`, `yinz-steel/src/async.scm` | Separate `HostCall` fields | #394 | **Implemented** |
-| Plugin instance lifetime | `yinz-plugin-host/src/plugin_process` | `PluginProcess` owns each parent and named worker | #401 | **Implemented** |
-| Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Implemented** |
-| Event and synchronous-reply byte positions | `yinz-plugin-protocol/src/positions.rs`, `event.rs`, `reply.rs` | Shared by the live host writers, Rust readers and Steel conversion | #456 | **Implemented** |
-| Typed command native metadata validation | `yinz-plugin-protocol/src/command_validation.rs` | Reject native metadata that the command wire would discard before the encoder stages or serializes the command | #503 | **Implemented** |
-| Typed command encoding | `yinz-plugin-protocol/src/encode.rs` | Encode an owned bare command for the matching decoder using shared byte positions | #458 | **Implemented** |
-| Typed synchronous success models and SDK codec | `yinz-plugin-protocol/src/reply_models.rs`, `reply.rs` | Select and project bare successes for every command | #398 | **Implemented** |
-| Production typed replies | `yinz-plugin-host/src/response.rs`, `yinz_exports.rs` | Check granted results and preserve the decoded Rust API and Steel wire | #516 | **Implemented** |
-| PLUGIN_PROTOCOL.md reference | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Implemented** |
-| Pre-load pane scan | `runner.rs`, `steel/preparation.rs`, `yinz-steel/src/manifest.rs` | Steel prepares the entry and declaration before enqueue and confirms the scan after Initialize. Manifest parents use the same ledger and confirm only when advertising describe. | #402, #406 | **Implemented** |
-| Worker names read after evaluation | `steel/workers.rs` | Steel `DescribeNames` after pane comparison or without a scan, optional `DescribeNames` confirmation for manifests | #607, #420 | **Implemented** for Steel and manifest runners |
-| Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Implemented** |
-| Extension gates: `PluginConfig::from_run_plugin`, `is_script_plugin`, `main.scm` defaults | `yinz-config/src/plugins.rs`, `yinz-plugin-authoring/src/authoring.rs`, `yinz-layout-types/src/plugins.rs` | `select_in` recognizes manifests. `is_script_plugin` still selects only `PluginEntry::Steel`. Git defaults to `main.scm` | #405, #414 | **Implemented** |
-| `yinz-tile` depends on `yinz-runtime` | `yinz-tile` | Removed before the Rust SDK shipped | #409, #206 | **Implemented** |
-| Rust SDK distribution | `yinz-plugin-sdk` | Local path or Git revision containing the SDK | #410 | **Implemented** |
-| 80 native bindings, `yinz-ui-call`, `yinz-ui-pure` | `yinz-steel/src/ui/` | Steel-only bindings. Rust uses `yinz_plugin_sdk::ui` | #419 | **Implemented** |
-| Compilation-worker tooling (`yinz plugins check`, `format`, `write`, `edit`) | `yinz-plugin-authoring` | Kept as a Steel-runner extension; manifest check and listing for other runners | #414 | **Implemented** |
-| `.test.scm` unit tests | Steel test runner | Steel-only. Rust plugins use `testing::Harness` for hooks and deferred work | #410, #411 | **Implemented** |
-| `.integration.test.scm` session tests | Steel test runner | [Scheme suites for Steel and local manifest plugins](PLUGIN_TESTING.md#testing-non-steel-plugins) | #416 | **Implemented** |
-| `confine_process` | `yinz-steel/src/worker/server.rs` | Kept as a Steel-runner extension; host descriptor closing at spawn for other runners | #404 | **Implemented** |

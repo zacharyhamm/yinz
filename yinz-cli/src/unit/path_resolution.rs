@@ -112,8 +112,8 @@ fn session_edit_keeps_filename_and_relative_cwd_separate() {
 fn plugin_files_and_aliases_use_explicit_resolution() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
-    let relative = "relative/plugin.scm";
-    let absolute = base.join("absolute.scm");
+    let relative = "relative/plugin.kdl";
+    let absolute = base.join("absolute/plugin.kdl");
     for session in [false, true] {
         for url in [
             format!("file:{relative}"),
@@ -182,7 +182,7 @@ fn plugin_files_and_aliases_use_explicit_resolution() {
 #[test]
 fn empty_local_cwd_still_resolves_plugin_files_locally() {
     let actions = translate(
-        &["launch-plugin", "--", "file:relative/plugin.scm"],
+        &["launch-plugin", "--", "file:relative/plugin.kdl"],
         local(""),
     );
     let Action::LaunchPlugin { plugin, cwd, .. } = &actions[0] else {
@@ -191,7 +191,7 @@ fn empty_local_cwd_still_resolves_plugin_files_locally() {
     assert_eq!(*cwd, Some(PathBuf::new()));
     assert_eq!(
         plugin.get_run_plugin().unwrap().location,
-        RunPluginLocation::File(std::env::current_dir().unwrap().join("relative/plugin.scm"))
+        RunPluginLocation::File(std::env::current_dir().unwrap().join("relative/plugin.kdl"))
     );
 }
 

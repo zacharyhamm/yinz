@@ -1,5 +1,5 @@
 //! Offline manifest selection and analysis. No runner or build is executed here.
-use crate::authoring::{is_script_plugin, resolve_plugin_file};
+use crate::authoring::validated_name;
 use anyhow::{bail, Context, Result};
 use std::{
     ffi::OsStr,
@@ -16,32 +16,20 @@ pub fn explicit(path: &Path) -> bool {
     plugin_entry(path) == PluginEntry::Manifest
 }
 
-/// Only absence permits implicit Scheme fallback. Do not follow the final leaf.
+/// Managed names always identify manifests, including when the file is missing.
 pub fn managed(dir: &Path, name: &str, guard_links: bool) -> Result<PathBuf> {
-    let scheme = resolve_plugin_file(dir, name).map_err(anyhow::Error::msg)?;
+    validated_name(name).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        dir.is_absolute(),
+        "the plugin folder is not an absolute path"
+    );
     let target = dir.join(name.trim());
-    if is_script_plugin(&target) {
-        return Ok(scheme);
-    }
+    yinz_runtime::plugin_location::validate_path(&target)?;
     let candidate = if explicit(&target) {
         file(&target)?
     } else {
-        let candidate = target.join(MANIFEST_NAME);
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => candidate,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(scheme)
-            },
-            Err(e) => return Err(e).with_context(|| format!("inspect {}", candidate.display())),
-        }
+        target.join(MANIFEST_NAME)
     };
-    // Only selected manifests need the ancestor guard. Scheme operations
-    // retain their own checks on the source and its immediate parent.
     if guard_links {
         let parent = candidate.parent().context("missing manifest parent")?;
         let mut folders = parent
@@ -62,6 +50,7 @@ pub fn managed(dir: &Path, name: &str, guard_links: bool) -> Result<PathBuf> {
 
 pub fn file(path: &Path) -> Result<PathBuf> {
     // Classify the declared leaf before directory expansion, just like file: URLs.
+    yinz_runtime::plugin_location::validate_path(path)?;
     let kind = plugin_entry(path);
     if kind == PluginEntry::Lua {
         bail!(PluginsConfigError::UnsupportedLuaPlugin(
@@ -118,29 +107,6 @@ pub fn file_diagnostic(error: &anyhow::Error) -> Option<String> {
     }
 }
 
-fn refusal(operation: &str, name: &str, alias: Option<&str>) -> String {
-    let alternative = match operation {
-        "format" => "use the runner's formatter",
-        "test" => "use the runner's unit test command",
-        _ => "edit the plugin source or plugin.kdl directly",
-    };
-    let guidance = match alias {
-        Some(alias) => format!(
-            " in a local development checkout, then run yinz plugins check {alias:?} with the same configuration to verify the configured revision"
-        ),
-        None => ", then run yinz plugins check --file ./plugin.kdl from the plugin directory".into(),
-    };
-    format!("{operation} is Scheme-only. For manifest runner {name:?}, {alternative}{guidance}")
-}
-
-pub fn require_scheme(path: &Path, git: Option<(&Path, &str)>, operation: &str) -> Result<()> {
-    if explicit(path) {
-        let (pin, alias) = git.unzip();
-        bail!("{}", refusal(operation, &declaration(path, pin)?, alias))
-    }
-    Ok(())
-}
-
 fn declarations(manifest: &PluginManifest, lines: DeclarationLines) -> PluginCheckReport {
     let define = |line, text| OutlineEntry {
         line,
@@ -186,9 +152,10 @@ pub fn format_refusal(path: &Path, source: &str) -> PluginCheckReport {
     match parse_with_lines(path, source) {
         Ok((manifest, lines)) => {
             let mut report = declarations(&manifest, lines);
-            report
-                .diagnostics
-                .push(refusal("format", runner(&manifest), None));
+            report.diagnostics.push(format!(
+                "Use the formatter for manifest runner {:?}",
+                runner(&manifest)
+            ));
             report
         },
         Err(error) => failure(error),

@@ -234,11 +234,6 @@ pub(crate) fn command(env: &PluginEnv, kind: CommandType) -> Scope {
         l.model = None;
     })
 }
-pub(crate) fn restored(previous: ClientId, env: &PluginEnv) {
-    if let Some(p) = capture() {
-        p.life.event(Event::Restored(previous, Site::new(env)))
-    }
-}
 pub(crate) fn register(env: &PluginEnv) {
     if let Some(p) = capture() {
         p.life
@@ -375,7 +370,6 @@ pub(crate) fn wire(kind: &CommandType, value: &Value) {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Event {
-    Restored(ClientId, Site),
     Runtime(ThreadId, Site),
     Enqueue(Key, String),
     Spawn(ThreadId, String, String),

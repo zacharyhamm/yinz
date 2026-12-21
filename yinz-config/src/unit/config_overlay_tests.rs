@@ -9,11 +9,12 @@ fn doc(text: &str) -> KdlDocument {
 /// by name - so one option, or one hook point, can be set without touching the rest.
 #[test]
 fn a_fragment_merges_by_block_and_then_by_child_name() {
-    let mut managed =
-        doc("mouse_mode true\ncopy_command \"x\"\nhooks {\n    agent_exit \"file:a.scm\"\n}\n");
+    let mut managed = doc(
+        "mouse_mode true\ncopy_command \"x\"\nhooks {\n    agent_exit \"file:a/plugin.kdl\"\n}\n",
+    );
     merge_kdl_fragment(
             &mut managed,
-            &doc("mouse_mode false\nhooks {\n    context_menu \"\"\n}\nload_plugins {\n    \"file:x.scm\"\n}\n"),
+            &doc("mouse_mode false\nhooks {\n    context_menu \"\"\n}\nload_plugins {\n    \"file:x/plugin.kdl\"\n}\n"),
         );
     let text = managed.to_string();
     assert!(text.contains("mouse_mode false"), "{text}");
@@ -22,7 +23,7 @@ fn a_fragment_merges_by_block_and_then_by_child_name() {
         text.contains("copy_command \"x\""),
         "an untouched option stays: {text}"
     );
-    assert!(text.contains("agent_exit \"file:a.scm\""), "{text}");
+    assert!(text.contains("agent_exit \"file:a/plugin.kdl\""), "{text}");
     assert!(text.contains("context_menu \"\""), "{text}");
     assert!(
         text.contains("load_plugins"),
@@ -35,11 +36,11 @@ fn loaded(managed: &KdlDocument) -> Config {
     Config::from_kdl(&managed.to_string(), Some(defaults)).unwrap()
 }
 
-/// A hook point is keyed by its name: writing `agent_exit ""` over `agent_exit "file:a.scm"`
+/// A hook point is keyed by its name: writing `agent_exit ""` over `agent_exit "file:a/plugin.kdl"`
 /// replaces the binding rather than leaving both for the loader to reconcile.
 #[test]
 fn a_child_with_new_arguments_replaces_its_namesake() {
-    let mut managed = doc("hooks {\n    agent_exit \"file:a.scm\"\n}\n");
+    let mut managed = doc("hooks {\n    agent_exit \"file:a/plugin.kdl\"\n}\n");
     merge_kdl_fragment(&mut managed, &doc("hooks {\n    agent_exit \"\"\n}\n"));
     let text = managed.to_string();
     assert_eq!(text.matches("agent_exit").count(), 1, "{text}");
@@ -746,6 +747,7 @@ fn underline_metrics_invalid_drop_in_discards_preloaded_themes() {
     std::fs::create_dir(&overlays).unwrap();
     let source =
         include_str!("../../assets/themes/adwaita.kdl").replacen("adwaita", "underline-fixture", 1);
+    std::fs::create_dir_all(themes.join("fixture.kdl").parent().unwrap()).unwrap();
     std::fs::write(themes.join("fixture.kdl"), source).unwrap();
     let base = Config::default();
     let mut preload = base.clone();
@@ -1069,6 +1071,7 @@ fn underline_metrics_saved_comparison_rejects_indeterminate_theme_preload() {
     std::fs::create_dir(&overlays).unwrap();
     let theme = themes.join("fixture.kdl");
     let source = include_str!("../../assets/themes/adwaita.kdl");
+    std::fs::create_dir_all(theme.parent().unwrap()).unwrap();
     std::fs::write(&theme, source).unwrap();
     std::fs::write(
         overlays.join("10-theme-edit.kdl"),
@@ -1307,13 +1310,13 @@ fn plugin_runners_replay_defers_only_overlay_resolution() {
         search: ConfigSearch::empty(),
     };
     let base = Config::from_kdl(
-        r#"plugins { custom location="file:/a.scm"; companion location="file:/c.scm"; }
+        r#"plugins { custom location="file:a/plugin.kdl"; companion location="file:c/plugin.kdl"; }
 overlay_tab_plugins { custom; }"#,
         None,
     )
     .unwrap();
     let fragment = r#"plugin_runners { demo "B"; }
-plugins { custom location="file:/c.scm"; }
+plugins { custom location="file:c/plugin.kdl"; }
 mouse_mode false"#;
     for tabs in [
         "overlay_tab_plugins { custom; companion; }",

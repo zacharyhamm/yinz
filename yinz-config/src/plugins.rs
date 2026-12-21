@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use yinz_runtime::builtins;
 use yinz_runtime::errors::prelude::*;
-use yinz_runtime::{builtins, consts::MAX_PLUGIN_SOURCE_BYTES};
 use {
     yinz_types::input::layout::PluginUserConfiguration, yinz_types::input::layout::RunPlugin,
     yinz_types::input::layout::RunPluginLocation,
@@ -100,14 +100,9 @@ pub enum NonManifestFile {
     Other(String),
 }
 
-pub enum FileSelection {
-    Steel(Option<PathBuf>),
-    Manifest(ManifestSelection),
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct PluginConfig {
-    /// Path of the plugin, see resolve_source for lookup semantics
+    /// Declared plugin path before search and manifest selection.
     pub path: PathBuf,
     /// Allow command execution from plugin
     pub _allow_exec_host_cmd: bool,
@@ -128,43 +123,6 @@ pub struct PluginConfig {
     pub installed_commit: Option<String>,
     #[serde(default)]
     pub manifest: Option<ManifestSelection>,
-}
-
-/// Read one candidate script source. `Ok(None)` means only that nothing is there, so the search can
-/// go on; anything else - a permission denied, a directory where a file was expected - is an
-/// error the user needs to see rather than a reason to keep looking and then report the wrong
-/// path as missing.
-fn read_source_file(path: &Path) -> Result<Option<String>> {
-    use std::io::Read;
-    let read = || -> std::io::Result<String> {
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        // A FIFO must not block before we can validate the opened file.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let file = options.open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::other("plugin source is not a regular file"));
-        }
-        let mut source = String::new();
-        file.take(MAX_PLUGIN_SOURCE_BYTES as u64 + 1)
-            .read_to_string(&mut source)?;
-        if source.len() > MAX_PLUGIN_SOURCE_BYTES {
-            return Err(std::io::Error::other(
-                "plugin exceeds 8 MiB source-file budget",
-            ));
-        }
-        Ok(source)
-    };
-    match read() {
-        Ok(source) => Ok(Some(source)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow!("{}", e))
-            .with_context(|| format!("failed to read the plugin at '{}'", path.display())),
-    }
 }
 
 impl PluginConfig {
@@ -218,26 +176,16 @@ impl PluginConfig {
         directories: impl IntoIterator<Item = &'a Path>,
     ) -> Result<Self> {
         let mut config = Self::declaration(run)?;
-        if let RunPluginLocation::File(path) = &run.location {
-            match config.candidate(directories)? {
-                FileSelection::Manifest(manifest) => {
-                    config.location = RunPluginLocation::File(manifest.identity());
-                    config.manifest = Some(manifest);
-                },
-                FileSelection::Steel(_) => {
-                    // Preserve the declared Steel identity until source publication.
-                    if let Ok(canonical) = config.path.canonicalize() {
-                        config.location = RunPluginLocation::File(canonical);
-                    } else if config.path != *run.declared_path.as_ref().unwrap_or(path) {
-                        config.location = RunPluginLocation::File(config.path.clone());
-                    }
-                },
-            }
+        if matches!(&run.location, RunPluginLocation::File(_)) {
+            let manifest = config.candidate(directories)?;
+            config.location = RunPluginLocation::File(manifest.identity());
+            config.manifest = Some(manifest);
         }
         Ok(config)
     }
 
     fn declaration(run: &RunPlugin) -> Result<Self> {
+        yinz_runtime::plugin_location::validate_run(run)?;
         let path = match &run.location {
             RunPluginLocation::Git(source) => {
                 yinz_runtime::plugin_location::validate_git_plugin(source)
@@ -270,7 +218,7 @@ impl PluginConfig {
     pub fn select_file<'a>(
         run: &RunPlugin,
         directories: impl IntoIterator<Item = &'a Path>,
-    ) -> Result<FileSelection> {
+    ) -> Result<ManifestSelection> {
         Self::declaration(run)?.candidate(directories)
     }
 
@@ -307,11 +255,12 @@ impl PluginConfig {
     fn candidate<'a>(
         &self,
         directories: impl IntoIterator<Item = &'a Path>,
-    ) -> Result<FileSelection> {
+    ) -> Result<ManifestSelection> {
+        yinz_runtime::plugin_location::validate_path(&self.path)?;
         let kind = plugin_entry(&self.path);
         if kind == PluginEntry::Lua {
             bail!(NonManifestFile::Other(
-                "Lua plugins are no longer supported; migrate to Steel Scheme".into()
+                "Lua plugins are no longer supported; migrate to plugin.kdl".into()
             ));
         }
         let mut tried = Vec::new();
@@ -345,26 +294,13 @@ impl PluginConfig {
                         .with_context(|| format!("expected manifest {}", selected.display()));
                 }
                 selected
-            } else if kind == PluginEntry::Steel {
-                // Steel has always followed the final link and searched again on ENOENT.
-                if meta.is_symlink()
-                    && fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                {
-                    tried.push(format!("'{}'", path.display()));
-                    continue;
-                }
-                return Ok(FileSelection::Steel(Some(path)));
             } else {
                 bail!(NonManifestFile::Unsupported {
                     path,
                     regular: meta.is_file(),
                 });
             };
-            return ManifestSelection::new(selected).map(FileSelection::Manifest);
-        }
-        if kind == PluginEntry::Steel {
-            // A missing Scheme source is still a valid declaration.
-            return Ok(FileSelection::Steel(None));
+            return ManifestSelection::new(selected);
         }
         let message = format!(
             "failed to find the plugin '{}'; looked in: {}",
@@ -384,19 +320,9 @@ impl PluginConfig {
         directories: impl IntoIterator<Item = &'a Path>,
     ) -> Result<()> {
         if matches!(self.location, RunPluginLocation::File(_)) {
-            self.manifest = match self.candidate(directories)? {
-                FileSelection::Manifest(manifest) => Some(manifest),
-                FileSelection::Steel(_) => None,
-            };
+            self.manifest = Some(self.candidate(directories)?);
         }
         Ok(())
-    }
-
-    /// Read Scheme source, trying the declared path first and the user plugin directory only
-    /// when a relative declaration is missing. Explicit absolute paths never fall back.
-    /// Return the selected path so reload and diagnostics retain the same source identity.
-    pub fn resolve_source(&self, user_plugin_dir: Option<&Path>) -> Result<(PathBuf, String)> {
-        self.resolve_source_in(user_plugin_dir)
     }
 
     /// Candidate paths after the declared path, in the caller's search order.
@@ -409,58 +335,6 @@ impl PluginConfig {
             .into_iter()
             .map(move |dir| dir.join(relative))
             .filter(|path| *path != self.path)
-    }
-
-    pub fn resolve_source_in<'a>(
-        &self,
-        directories: impl IntoIterator<Item = &'a Path>,
-    ) -> Result<(PathBuf, String)> {
-        if self.manifest.is_some() || plugin_entry(&self.path) == PluginEntry::Manifest {
-            bail!("a plugin manifest is not Scheme source");
-        }
-        if matches!(self.location, RunPluginLocation::Git(_)) {
-            let root = self
-                .repository_root
-                .as_ref()
-                .context("repository plugin was not prepared")?;
-            let path = self
-                .path
-                .canonicalize()
-                .context("resolve repository entrypoint")?;
-            if !path.starts_with(root) {
-                bail!("plugin entrypoint escapes repository");
-            }
-            return Ok((
-                path.clone(),
-                read_source_file(&path)?.context("repository entrypoint missing")?,
-            ));
-        }
-        if self.is_builtin() {
-            return Err(anyhow!(
-                "'{}' is an installed builtin; the plugin host resolves it in the selected data directory",
-                self.path.display()
-            ));
-        }
-
-        let directories: Vec<_> = directories.into_iter().collect();
-        let FileSelection::Steel(path) = self.candidate(directories.iter().copied())? else {
-            bail!("a plugin manifest is not Scheme source");
-        };
-        if let Some(path) = path
-            && let Some(source) = read_source_file(&path)?
-        {
-            return Ok((path, source));
-        }
-        let tried = std::iter::once(self.path.clone())
-            .chain(self.fallback_paths(directories))
-            .map(|path| format!("'{}'", path.display()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        bail!(
-            "failed to find the plugin '{}'; looked in: {}",
-            self.path.display(),
-            tried
-        )
     }
 
     pub fn is_builtin(&self) -> bool {

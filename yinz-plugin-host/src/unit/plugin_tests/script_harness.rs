@@ -1,18 +1,12 @@
 //! Script host acceptance harness shared by Scheme tests and retained runtime comparisons.
 use super::*;
-use yinz_types::internal_ids::{PluginId, TabId};
+use yinz_types::internal_ids::TabId;
 const CLIENT: ClientId = ClientId::new(1);
-const PLUGIN: PluginId = PluginId::new(0);
 const SIZE: Size = Size { cols: 80, rows: 10 };
-
-// CustomMessage is ungated; InputReceived would require ReadApplicationState.
-pub(super) fn release_event() -> Event {
-    Event::CustomMessage("acceptance-release".into(), String::new())
-}
 
 pub(super) fn run_plugin(path: &std::path::Path) -> RunPluginOrAlias {
     RunPluginOrAlias::RunPlugin(RunPlugin {
-        location: RunPluginLocation::File(path.to_owned()),
+        location: crate::steel::preparation::fixture(path),
         configuration: PluginUserConfiguration::new(BTreeMap::from([(
             "greeting".into(),
             "configured".into(),
@@ -47,7 +41,6 @@ pub(super) fn load(sender: &SenderWithContext<PluginInstruction>, plugin: RunPlu
 pub(super) struct Harness {
     pub(super) sender: SenderWithContext<PluginInstruction>,
     pub(super) log: Watched<Vec<ScreenInstruction>>,
-    pub(super) server_log: Watched<Vec<ServerInstruction>>,
     pub(super) directory: tempfile::TempDir,
     pub(super) path: PathBuf,
     pub(super) teardown: Option<teardown::Teardown>,
@@ -124,7 +117,6 @@ impl Harness {
         Self {
             sender,
             log,
-            server_log,
             directory,
             path,
             teardown: Some(teardown),
@@ -133,76 +125,6 @@ impl Harness {
 
     pub(super) fn load(&self) {
         load(&self.sender, run_plugin(&self.path));
-    }
-
-    pub(super) fn load_shared(&self) {
-        load(
-            &self.sender,
-            RunPluginOrAlias::RunPlugin(RunPlugin {
-                location: RunPluginLocation::File(self.path.clone()),
-                configuration: PluginUserConfiguration::new(BTreeMap::from([(
-                    "shared".into(),
-                    "true".into(),
-                )])),
-                ..Default::default()
-            }),
-        );
-    }
-
-    pub(super) fn event(&self, event: Event) {
-        self.sender
-            .send(PluginInstruction::Update(vec![(
-                Some(PLUGIN),
-                Some(CLIENT),
-                event,
-            )]))
-            .unwrap();
-    }
-
-    pub(super) fn reload(&self) {
-        self.sender
-            .send(PluginInstruction::Reload(
-                Some(false),
-                Some("deno acceptance".into()),
-                run_plugin(&self.path),
-                TabId::new(1),
-                SIZE,
-                None,
-            ))
-            .unwrap();
-    }
-
-    pub(super) fn fail(mut self, error: String) -> ! {
-        self.teardown.take().unwrap().fail(error)
-    }
-
-    pub(super) fn wait<T: std::fmt::Debug, R>(
-        &self,
-        log: &Watched<T>,
-        what: &str,
-        predicate: impl Fn(&T) -> Option<R>,
-    ) -> Result<R, String> {
-        log.wait_deadline(self.owned().deadline, predicate, |events| {
-            format!("action timeout waiting for {what}: {events:?}")
-        })
-    }
-
-    pub(super) fn frame(&self, text: &str) -> Result<String, String> {
-        self.log.wait_deadline(
-            self.owned().deadline,
-            |events| {
-                rendered_assets(events)
-                    .into_iter()
-                    .map(|(_, frame)| frame)
-                    .find(|frame| frame.contains(text))
-            },
-            |events| {
-                format!(
-                    "action timeout waiting for {text:?}: {}",
-                    describe_renders(events)
-                )
-            },
-        )
     }
 
     pub(super) fn rendered(&self, text: &str) -> String {
@@ -241,12 +163,6 @@ impl Harness {
             })
     }
 
-    pub(super) fn prompts(&self, count: usize) -> Result<Vec<Vec<PermissionType>>, String> {
-        self.wait(&self.log, &format!("{count} permission prompts"), |log| {
-            Self::requests(log, count)
-        })
-    }
-
     fn requests(log: &[ScreenInstruction], count: usize) -> Option<Vec<Vec<PermissionType>>> {
         let requests: Vec<_> = log
             .iter()
@@ -258,30 +174,5 @@ impl Harness {
             })
             .collect();
         (requests.len() >= count).then_some(requests)
-    }
-
-    pub(super) fn answer_permissions(
-        &self,
-        _permissions: Vec<PermissionType>,
-        status: PermissionStatus,
-    ) {
-        self.sender
-            .send(PluginInstruction::PermissionAnswer {
-                request_id: self
-                    .log
-                    .lock()
-                    .iter()
-                    .rev()
-                    .find_map(|instruction| match instruction {
-                        ScreenInstruction::RequestPluginPermissions(_, request) => {
-                            Some(request.request_id)
-                        },
-                        _ => None,
-                    })
-                    .unwrap(),
-                status,
-                cache_path: Some(self.directory.path().join("permissions.kdl")),
-            })
-            .unwrap();
     }
 }

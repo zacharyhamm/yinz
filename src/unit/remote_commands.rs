@@ -246,6 +246,24 @@ fn large_remote_configuration_preserves_custom_plugin_aliases() {
         session: None,
     };
 
+    let valid = std::fs::read(&response_path).unwrap();
+    let stale = serde_json::to_vec("plugins { custom-remote location=\"file:old.scm\"; }").unwrap();
+    std::fs::write(&response_path, &stale).unwrap();
+    let error = read_remote_config(
+        "host",
+        &request,
+        &env,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    )
+    .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("old.scm") && error.contains("plugin.kdl"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&response_path).unwrap(), stale);
+    std::fs::write(&response_path, valid).unwrap();
     let parsed = read_remote_config(
         "host",
         &request,

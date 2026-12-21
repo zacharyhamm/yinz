@@ -5,10 +5,10 @@ use std::collections::{BTreeSet, HashSet};
 fn quality_pass_file_url_schemes_are_case_insensitive() {
     let cwd = std::env::current_dir().unwrap();
     for suffix in [
-        "plugin.scm",
-        "plugin%20#?.scm",
-        "/tmp/plugin.scm",
-        "~/plugin.scm",
+        "plugin.kdl",
+        "plugin%20#?/plugin.kdl",
+        "/tmp/plugin.kdl",
+        "~/plugin.kdl",
     ] {
         let expected =
             run_plugin_from_url_with_cwd(&format!("file:{suffix}"), Some(cwd.clone())).unwrap();
@@ -27,21 +27,21 @@ fn quality_pass_file_url_schemes_are_case_insensitive() {
 fn file_identity_is_resolved_once_and_preserves_relative_fallback() {
     let root = std::env::temp_dir().join(format!("yinz-plugin-identity-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("plugin.scm");
+    let path = root.join("plugin.kdl");
     std::fs::write(&path, "(void)").unwrap();
     let canonical = path.canonicalize().unwrap();
     let (location, relative) =
-        parse_plugin_location_with_relative("file:plugin.scm", Some(root.clone())).unwrap();
-    assert_eq!(relative, Some(PathBuf::from("plugin.scm")));
+        parse_plugin_location_with_relative("file:plugin.kdl", Some(root.clone())).unwrap();
+    assert_eq!(relative, Some(PathBuf::from("plugin.kdl")));
     assert_eq!(location, RunPluginLocation::File(canonical.clone()));
     let relative_plugin =
-        run_plugin_from_url_with_cwd("file:plugin.scm", Some(root.clone())).unwrap();
+        run_plugin_from_url_with_cwd("file:plugin.kdl", Some(root.clone())).unwrap();
     assert_eq!(relative_plugin.declared_path, Some(path.clone()));
     let absolute_plugin = run_plugin_from_url(&format!("file:{}", path.display())).unwrap();
     let mut plugins = vec![relative_plugin.clone(), absolute_plugin];
     #[cfg(unix)]
     {
-        let link = root.join("link.scm");
+        let link = root.join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         plugins.push(run_plugin_from_url(&format!("file:{}", link.display())).unwrap());
     }
@@ -72,9 +72,12 @@ fn file_identity_is_resolved_once_and_preserves_relative_fallback() {
         RunPluginLocation::File(cwd.join("Cargo.toml").canonicalize().unwrap())
     );
     let (missing, relative) =
-        parse_plugin_location_with_relative("file:missing.scm", Some(root.clone())).unwrap();
-    assert_eq!(missing, RunPluginLocation::File(root.join("missing.scm")));
-    assert_eq!(relative, Some(PathBuf::from("missing.scm")));
+        parse_plugin_location_with_relative("file:missing/plugin.kdl", Some(root.clone())).unwrap();
+    assert_eq!(
+        missing,
+        RunPluginLocation::File(root.join("missing/plugin.kdl"))
+    );
+    assert_eq!(relative, Some(PathBuf::from("missing/plugin.kdl")));
     let missing_plugin = RunPlugin {
         location: missing,
         relative_path: relative,
@@ -82,33 +85,33 @@ fn file_identity_is_resolved_once_and_preserves_relative_fallback() {
     };
     assert_eq!(
         missing_plugin.location_for_serialization(),
-        "file:missing.scm"
+        "file:missing/plugin.kdl"
     );
-    let absolute_missing = format!("file:{}", root.join("missing.scm").display());
+    let absolute_missing = format!("file:{}", root.join("missing/plugin.kdl").display());
     let explicit = run_plugin_from_url(&absolute_missing).unwrap();
     assert_eq!(explicit.relative_path, None);
     assert_eq!(
         explicit.location_for_serialization(),
-        Url::from_file_path(root.join("missing.scm"))
+        Url::from_file_path(root.join("missing/plugin.kdl"))
             .unwrap()
             .to_string()
     );
     assert_eq!(
-        parse_plugin_location("file:missing.scm", None).unwrap(),
-        RunPluginLocation::File(cwd.join("missing.scm"))
+        parse_plugin_location("file:missing/plugin.kdl", None).unwrap(),
+        RunPluginLocation::File(cwd.join("missing/plugin.kdl"))
     );
     assert_eq!(
-        parse_plugin_location("file:missing.scm", Some(PathBuf::from("subdir"))).unwrap(),
-        RunPluginLocation::File(cwd.join("subdir/missing.scm"))
+        parse_plugin_location("file:missing/plugin.kdl", Some(PathBuf::from("subdir"))).unwrap(),
+        RunPluginLocation::File(cwd.join("subdir/missing/plugin.kdl"))
     );
 
     #[cfg(unix)]
     {
-        let loop_path = root.join("loop.scm");
+        let loop_path = root.join("loop");
         std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
         assert!(loop_path.try_exists().is_err());
         let (location, relative_path) =
-            parse_plugin_location_with_relative("file:loop.scm", Some(root.clone())).unwrap();
+            parse_plugin_location_with_relative("file:loop", Some(root.clone())).unwrap();
         let plugin = RunPlugin {
             location,
             relative_path,
@@ -151,11 +154,12 @@ fn focus_compares_canonical_identity_after_retargeting_a_declaration() {
 
     let root = std::env::temp_dir().join(format!("yinz-plugin-focus-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let first = root.join("v1.scm");
-    let second = root.join("v2.scm");
-    let current = root.join("current.scm");
+    let first = root.join("v1");
+    let second = root.join("v2");
+    let current = root.join("current");
     for path in [&first, &second] {
-        std::fs::write(path, "(void)").unwrap();
+        std::fs::create_dir(path).unwrap();
+        std::fs::write(path.join("plugin.kdl"), "pane true").unwrap();
     }
     std::os::unix::fs::symlink(&first, &current).unwrap();
     let url = Url::from_file_path(&current).unwrap().to_string();
@@ -256,16 +260,16 @@ fn focus_compares_canonical_identity_after_retargeting_a_declaration() {
 
 #[test]
 fn unresolved_plugin_locations_preserve_another_hosts_paths() {
-    for path in ["relative/plugin.scm", "~/plugin.scm", "/remote/plugin.scm"] {
+    for path in ["relative/plugin.kdl", "~/plugin.kdl", "/remote/plugin.kdl"] {
         let plugin = run_plugin_from_url_unresolved(&format!("file:{path}"), None).unwrap();
         assert_eq!(plugin.location, RunPluginLocation::File(path.into()));
         assert_eq!(plugin.declared_path, Some(path.into()));
     }
     let root = std::env::temp_dir().join(format!("yinz-unresolved-plugin-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let source = root.join("source.scm");
+    let source = root.join("source");
     std::fs::write(&source, "(void)").unwrap();
-    let link = root.join("alias.scm");
+    let link = root.join("alias");
     std::os::unix::fs::symlink(&source, &link).unwrap();
     let plugin = run_plugin_from_url_unresolved(&format!("file:{}", link.display()), None).unwrap();
     assert_eq!(plugin.location, RunPluginLocation::File(link));
@@ -275,13 +279,13 @@ fn unresolved_plugin_locations_preserve_another_hosts_paths() {
 #[test]
 fn unresolved_relative_locations_join_a_directory_on_the_other_host() {
     let cwd = || Some(PathBuf::from("/srv/project"));
-    let plugin = run_plugin_from_url_unresolved("file:relative/plugin.scm", cwd()).unwrap();
+    let plugin = run_plugin_from_url_unresolved("file:relative/plugin.kdl", cwd()).unwrap();
     assert_eq!(
         plugin.location,
-        RunPluginLocation::File("/srv/project/relative/plugin.scm".into())
+        RunPluginLocation::File("/srv/project/relative/plugin.kdl".into())
     );
-    assert_eq!(plugin.relative_path, Some("relative/plugin.scm".into()));
-    for path in ["~/plugin.scm", "$HOME/plugin.scm", "/remote/plugin.scm"] {
+    assert_eq!(plugin.relative_path, Some("relative/plugin.kdl".into()));
+    for path in ["~/plugin.kdl", "$HOME/plugin.kdl", "/remote/plugin.kdl"] {
         let plugin = run_plugin_from_url_unresolved(&format!("file:{path}"), cwd()).unwrap();
         assert_eq!(plugin.location, RunPluginLocation::File(path.into()));
         assert_eq!(plugin.relative_path, None, "{path}");
@@ -291,7 +295,7 @@ fn unresolved_relative_locations_join_a_directory_on_the_other_host() {
 #[test]
 fn deferred_home_locations_take_their_identity_on_the_loading_host() {
     let mut request = RunPluginOrAlias::RunPlugin(
-        run_plugin_from_url_unresolved("file:~/plugin.scm", None).unwrap(),
+        run_plugin_from_url_unresolved("file:~/plugin.kdl", None).unwrap(),
     );
     refresh_file_identity(&mut request);
     let RunPluginOrAlias::RunPlugin(plugin) = request else {
@@ -300,7 +304,7 @@ fn deferred_home_locations_take_their_identity_on_the_loading_host() {
     let RunPluginLocation::File(location) = plugin.location else {
         panic!("expected a file")
     };
-    assert_eq!(location, expand_plugin_path("~/plugin.scm".into()));
+    assert_eq!(location, expand_plugin_path("~/plugin.kdl".into()));
     assert!(location.is_absolute(), "{location:?}");
 }
 

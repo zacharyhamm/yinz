@@ -1,6 +1,4 @@
 //! Steel source resolution, executable provenance and optional extensions.
-pub(crate) mod agent_provider;
-pub(crate) mod authoring;
 pub(crate) mod preparation;
 mod workers;
 use crate::plugin_map::PluginEnv;
@@ -14,14 +12,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_steel::runner_client::{
     Actor, Client, EvalError, Group, Initialization, Outcome, SteelLaunch,
 };
-pub(crate) use yinz_steel::worker::confine_process;
 use yinz_steel::worker::{Launch as Origin, SourceParams};
-
-#[doc(hidden)]
-pub fn dispatch_steel_worker() -> Option<Result<()>> {
-    (std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(yinz_steel::worker::ARG)))
-        .then(yinz_steel::worker::run_worker)
-}
 
 pub(crate) fn source_root(
     path: &Path,
@@ -142,7 +133,9 @@ impl Launch {
             if let Some(pin) = &env.worker_image {
                 return Ok(pin.path().to_owned());
             }
-            crate::plugin_authoring::worker::server_executable()
+            std::env::var_os("YINZ_STEEL_REFERENCE")
+                .map(Into::into)
+                .context("missing reference worker")
         };
         #[cfg(test)]
         let binary = match env.steel_fixture.as_ref().or(env.strict_peer.as_ref()) {
@@ -158,7 +151,11 @@ impl Launch {
                 return Ok(Self::Reduced);
             }
             if env.owned_steel {
-                return Ok(Self::Owned(binary));
+                return Ok(Self::Owned(
+                    std::env::var_os("YINZ_STEEL_REFERENCE")
+                        .context("missing retained reference worker")?
+                        .into(),
+                ));
             }
             if env.steel_fixture.is_some() {
                 return Ok(Self::Historical(binary));

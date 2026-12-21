@@ -17,7 +17,7 @@ fn scheduled_plugins() -> PluginResponse {
                 protocol_version: None,
 
                 id: PluginId::new(id as u32),
-                location: "file:/background.scm".into(),
+                location: "yinz:tab-bar".into(),
                 configuration: Default::default(),
                 background: true,
                 shared: true,
@@ -380,7 +380,7 @@ fn runtime_repository_aliases_resolve_before_replacing_configuration() {
     let (resolved, changed) = configuration
         .reconfigure_runtime_config(
             &CLIENT,
-            "plugins { panel repo=\"tools\"; }".into(),
+            "plugins { panel repo=\"tools\" entrypoint=\"plugin.kdl\"; }".into(),
             Some(Path::new("/elsewhere/config.kdl")),
             Some(directory.path()),
             &yinz_runtime::ConfigSearch::empty(),
@@ -395,7 +395,7 @@ fn runtime_repository_aliases_resolve_before_replacing_configuration() {
     let (again, changed) = configuration
         .reconfigure_runtime_config(
             &CLIENT,
-            "plugins { panel repo=\"tools\"; }".into(),
+            "plugins { panel repo=\"tools\" entrypoint=\"plugin.kdl\"; }".into(),
             None,
             Some(directory.path()),
             &yinz_runtime::ConfigSearch::empty(),
@@ -749,7 +749,7 @@ fn session_handoff_loads_custom_layout_from_relative_directories() {
 fn stale_client_rebinding_preserves_session_background_reconciliation() {
     let mut configuration = SessionConfiguration::default();
     let other = ClientId::new(2);
-    let saved = Config::from_kdl("load_plugins { \"file:/first.scm\"; }", None).unwrap();
+    let saved = Config::from_kdl("load_plugins { \"yinz:tab-bar\"; }", None).unwrap();
     configuration.set_saved_configuration(saved.clone());
     configuration.set_client_runtime_configuration(CLIENT, saved.clone());
     configuration.set_client_runtime_configuration(other, saved);
@@ -761,7 +761,7 @@ fn stale_client_rebinding_preserves_session_background_reconciliation() {
     }
     .or_sink();
     for (fragment, action) in [
-        ("load_plugins { \"file:/second.scm\"; }", Action::Quit),
+        ("load_plugins { \"yinz:status-bar\"; }", Action::Quit),
         ("load_plugins clear-defaults=true {}", Action::NoOp),
     ] {
         let (current, changed) = configuration
@@ -820,7 +820,7 @@ fn background_declarations_are_session_wide_and_preserve_kdl_merge_rules() {
     apply(
         &mut configuration,
         CLIENT,
-        "load_plugins { \"file:/first.scm\"; }",
+        "load_plugins { \"yinz:tab-bar\"; }",
     );
     let first = configuration
         .get_client_configuration(&other)
@@ -836,7 +836,7 @@ fn background_declarations_are_session_wide_and_preserve_kdl_merge_rules() {
     apply(
         &mut configuration,
         other,
-        "load_plugins { \"file:/second.scm\"; }",
+        "load_plugins { \"yinz:status-bar\"; }",
     );
     assert_eq!(
         configuration
@@ -848,7 +848,7 @@ fn background_declarations_are_session_wide_and_preserve_kdl_merge_rules() {
     apply(
         &mut configuration,
         CLIENT,
-        "load_plugins clear-defaults=true { \"file:/third.scm\"; }",
+        "load_plugins clear-defaults=true { \"yinz:compact-bar\"; }",
     );
     assert_eq!(
         configuration
@@ -894,7 +894,7 @@ fn unsaved_background_aliases_survive_attachment_and_staged_reconfiguration() {
     configuration
         .reconfigure_runtime_config(
             &CLIENT,
-            "plugins { background location=\"file:/unsaved.scm\"; }\nload_plugins { background; }"
+            "plugins { background location=\"yinz:compact-bar\"; }\nload_plugins { background; }"
                 .into(),
             None,
             None,
@@ -966,8 +966,8 @@ fn background_aliases_keep_overrides_when_rebinding_and_reset_on_saved_replaceme
     let saved = Config::from_kdl(
         r#"
             plugins {
-                background location="file:/saved.scm"
-                unrelated location="file:/saved-only.scm"
+                background location="file:saved/plugin.kdl"
+                unrelated location="file:saved-only/plugin.kdl"
             }
             load_plugins { background; }
         "#,
@@ -983,12 +983,12 @@ fn background_aliases_keep_overrides_when_rebinding_and_reset_on_saved_replaceme
             &CLIENT,
             r#"
                 plugins {
-                    background location="file:/unsaved.scm" {
+                    background location="yinz:compact-bar" {
                         cwd "/alias cwd"
                         inherited "alias value"
                         override "alias value"
                     }
-                    unrelated location="file:/first-client.scm"
+                    unrelated location="file:first-client/plugin.kdl"
                 }
                 load_plugins clear-defaults=true {
                     background {
@@ -1036,7 +1036,7 @@ fn background_aliases_keep_overrides_when_rebinding_and_reset_on_saved_replaceme
         assert!(matches!(declaration, RunPluginOrAlias::Alias(_)));
         declaration.populate_run_plugin_if_needed(&reloaded.plugins);
         let run = declaration.get_run_plugin().unwrap();
-        assert_eq!(run.location.display(), "file:/unsaved.scm");
+        assert_eq!(run.location.display(), "yinz:compact-bar");
         assert_eq!(run.initial_cwd, Some(PathBuf::from("/declaration cwd")));
         assert_eq!(run.configuration.inner()["inherited"], "alias value");
         assert_eq!(run.configuration.inner()["override"], "declaration value");
@@ -2318,7 +2318,7 @@ overlay_tab_plugins {{ tool; }}"#
                         r#"default_shell "/bin/bash"
 {active_ui}
 mirror_session false
-overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
+overlay_tab_plugins {{ "yinz:tab-bar"; "yinz:status-bar"; }}"#
                     ),
                     false,
                     false,
@@ -2509,10 +2509,10 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
         let empty = "overlay_tab_plugins {}";
         let named = r#"overlay_tab_plugins { custom label="Saved"; }"#;
         let edit = r#"configuration_edits { set "overlay_tab_plugins" { overlay_tab_plugins { custom label="Saved"; }; }; }"#;
-        let saved = r#"plugins { custom location="file:/saved.scm" { cwd "/work"; }; }"#;
+        let saved = r#"plugins { custom location="file:saved/plugin.kdl" { cwd "/work"; }; }"#;
         let with_helper = r#"plugins {
-    custom location="file:/saved.scm" { cwd "/work"; }
-    helper location="file:/help.scm" { cwd "/work"; }
+    custom location="file:saved/plugin.kdl" { cwd "/work"; }
+    helper location="file:help/plugin.kdl" { cwd "/work"; }
 }"#;
         let shadowed = format!("{saved}\n{named}");
         let alias_edit = |extra: &str| {
@@ -2520,15 +2520,15 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
                 r#"{named}
 configuration_edits {{
     {extra}
-    set "plugins" "custom" {{ custom location="file:/saved.scm" {{ cwd "/work"; }}; }}
-    set "plugins" "unrelated" {{ unrelated location="file:/temporary.scm"; }}
+    set "plugins" "custom" {{ custom location="file:saved/plugin.kdl" {{ cwd "/work"; }}; }}
+    set "plugins" "unrelated" {{ unrelated location="file:temporary/plugin.kdl"; }}
     reset "plugins" "unrelated"
 }}"#
             )
         };
         let later_alias = format!(
             r#"{empty}
-plugins {{ custom location="file:/winner.scm"; }}"#
+plugins {{ custom location="file:winner/plugin.kdl"; }}"#
         );
         let missing_helper = format!(
             r#"{shadowed}
@@ -2573,7 +2573,7 @@ configuration_edits {{ set "plugins" "helper" "cwd" {{ cwd "/work"; }}; }}"#
                     &format!(
                         r#"{group}
 mirror_session false
-plugins {{ custom location="file:/peer.scm"; unrelated location="file:/other.scm"; }}
+plugins {{ custom location="yinz:new-agent"; unrelated location="yinz:status-bar"; }}
 configuration_edits {{ remove "plugins" "helper"; }}
 web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                     ),
@@ -2652,7 +2652,7 @@ web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                 ("unrelated;", ""),
                 ("", ""),
                 // A genuine change to a dependency still uses the validated client tabs.
-                ("unrelated;", r#"tool location="file:/peer.scm";"#),
+                ("unrelated;", r#"tool location="yinz:new-agent";"#),
             ] {
                 let peer = ClientId::new(2);
                 let f = Fixture::new(&[CLIENT, peer]);
@@ -2660,7 +2660,7 @@ web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                 std::fs::create_dir_all(&layers).unwrap();
                 std::fs::write(
                     layers.join("zz.kdl"),
-                    r#"plugins { tool location="file:/winner.scm"; }"#,
+                    r#"plugins { tool location="file:winner/plugin.kdl"; }"#,
                 )
                 .unwrap();
                 let seed = f.seed(&format!(
@@ -2670,7 +2670,7 @@ web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                     CLIENT,
                     &format!(
                         r#"mouse_mode true
-plugins {{ unrelated location="file:/private.scm"; }}
+plugins {{ unrelated location="file:private/plugin.kdl"; }}
 overlay_tab_plugins {{ {writer_tabs} }}"#
                     ),
                     false,
@@ -2681,7 +2681,7 @@ overlay_tab_plugins {{ {writer_tabs} }}"#
                 f.apply(
                     peer,
                     &format!(
-                        r#"plugins {{ unrelated location="file:/active.scm"; {peer_tool} }}
+                        r#"plugins {{ unrelated location="file:active/plugin.kdl"; {peer_tool} }}
 overlay_tab_plugins {{ tool; "yinz:strider"; }}
 web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                     ),
@@ -2705,7 +2705,7 @@ web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                     r#"{B}
 mouse_mode false
 {web}
-plugins {{ tool location="file:/saved.scm"; }}"#
+plugins {{ tool location="file:saved/plugin.kdl"; }}"#
                 );
                 f.state.write().unwrap().remove_client(peer);
                 f.with(|s| {
@@ -2791,7 +2791,7 @@ plugins {{ tool location="yinz:{disk_target}" {{ cwd "/winner"; }}; }}"#
                         r#"mouse_mode true
 plugins {{
     tool location="yinz:strider" {{ cwd "{live_cwd}"; view "private"; }}
-    unrelated location="file:/other.scm"
+    unrelated location="yinz:status-bar"
 }}"#
                     ),
                     false,
@@ -2896,7 +2896,7 @@ plugins {{
         // isolation of individual plugin edits as well.
         let (helper, conflict, failure) = if isolate {
             (
-                r#"helper location="file:/helper.scm" { cwd "/work"; };"#,
+                r#"helper location="file:helper/plugin.kdl" { cwd "/work"; };"#,
                 r#"configuration_edits { remove "plugins" "helper"; }"#,
                 r#"set "plugins" "helper" "cwd" { cwd "/work"; };"#,
             )
@@ -2939,7 +2939,7 @@ plugins {{ {name} location="yinz:configuration" {{ cwd "/winner"; view "private"
                     &format!(
                         r#"plugins {{
     {name} location="yinz:strider" {{ cwd "/peer"; view "active"; }}
-    unrelated location="file:/other.scm"
+    unrelated location="yinz:status-bar"
 }}
 {conflict}"#
                     ),
@@ -3074,7 +3074,7 @@ overlay_tab_plugins {{ tool; "yinz:strider"; }}"#
                 if collision {
                     f.apply(
                         CLIENT,
-                        r#"plugins { "yinz:strider" location="file:/active.scm"; }"#,
+                        r#"plugins { "yinz:strider" location="file:active/plugin.kdl"; }"#,
                         false,
                         false,
                     )
@@ -3086,7 +3086,7 @@ overlay_tab_plugins {{ tool; "yinz:strider"; }}"#
                 strider.initial_cwd = Some(saved_cwd.into());
                 let peer_cwd = if layered { "/winner" } else { "/peer" };
                 let peer_target = if collision {
-                    "file:/active.scm"
+                    "file:active/plugin.kdl"
                 } else {
                     "yinz:configuration"
                 };
@@ -3095,7 +3095,7 @@ overlay_tab_plugins {{ tool; "yinz:strider"; }}"#
                     &format!(
                         r#"plugins {{
     tool location="{peer_target}" {{ cwd "{peer_cwd}"; view "active"; }}
-    unrelated location="file:/other.scm"
+    unrelated location="yinz:status-bar"
 }}
 configuration_edits {{ remove "plugins" "yinz:strider"; }}"#
                     ),
@@ -3404,7 +3404,7 @@ plugins {{ "yinz:strider" location="{target}" {{ view "{view}"; }}; }}"#
                 // Its URL alias would collide with the shared unrelated target.
                 f.apply(
                     other,
-                    r#"plugins { unrelated location="file:/other.scm"; }
+                    r#"plugins { unrelated location="yinz:status-bar"; }
 overlay_tab_plugins { "yinz:strider"; unrelated; }"#,
                     false,
                     false,
@@ -3413,7 +3413,7 @@ overlay_tab_plugins { "yinz:strider"; unrelated; }"#,
                 r#"plugins { unrelated location="yinz:configuration"; }
 overlay_tab_plugins { "yinz:strider"; unrelated; }"#
             } else {
-                r#"plugins { unrelated location="file:/other.scm"; }"#
+                r#"plugins { unrelated location="yinz:status-bar"; }"#
             };
             f.apply(
                 departed,
@@ -3511,7 +3511,7 @@ configuration_edits {{ set "plugins" "yinz:strider" "cwd" {{ cwd "/project"; }};
                 let seed = f.seed(&format!(
                     r#"{A}
 mouse_mode false
-plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
+plugins {{ aux location="file:aux/plugin.kdl" {{ cwd "/old"; }}; }}"#
                 ));
                 let ids = f.state.read().unwrap().interactive_client_ids();
                 let (writer, peer) = (ids[0], ids[1]);
@@ -3627,7 +3627,7 @@ keybinds { normal { bind "Ctrl Alt y" { NewPane; }; }; }"#,
                     r#"{A}
 {tabs}
 keybinds {{ normal {{ bind "Ctrl Alt y" {{ NewPane; }}; }}; }}
-plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
+plugins {{ aux location="file:aux/plugin.kdl" {{ cwd "/old"; }}; }}"#
                 ));
                 let saved_tabs = seed.resolved.resolved_overlay_tab_plugins().unwrap();
                 let ids = f.state.read().unwrap().interactive_client_ids();
@@ -3930,7 +3930,7 @@ set "overlay_tab_plugins" "a" { a label="Last"; }"#,
             r#"{A}
 {tabs}
 {binding}
-plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
+plugins {{ aux location="file:aux/plugin.kdl" {{ cwd "/old"; }}; }}"#
         );
         if later {
             std::fs::create_dir(f.managed().parent().unwrap()).unwrap();
@@ -3958,7 +3958,7 @@ plugins { strider location="yinz:strider" { cwd "/private"; }; }"#;
         .unwrap();
         if owner_last || !missing_peer {
             let group = r#"overlay_tab_plugins { "yinz:strider" label="Start"; custom label="Keep"; "yinz:file-finder"; }
-plugins { custom location="file:/custom.scm" { cwd "/owner"; }; }"#;
+plugins { custom location="file:custom/plugin.kdl" { cwd "/owner"; }; }"#;
             f.apply(
                 owner,
                 if owner_last { group } else { private },
@@ -4326,7 +4326,7 @@ configuration_edits {{
                     r#"{A}
 overlay_tab_plugins {{}}
 {mouse}
-plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
+plugins {{ aux location="file:aux/plugin.kdl" {{ cwd "/old"; }}; }}"#
                 ));
                 let ids = f.state.read().unwrap().interactive_client_ids();
                 let (writer, peer, owner) = (ids[0], ids[1], ids[2]);
@@ -4460,8 +4460,8 @@ configuration_edits {{
                 r#"{A}
 plugins {{
     {name} location="yinz:strider" {{ cwd "/old"; }}
-    aux location="file:/aux.scm" {{ cwd "/old"; }}
-    {other} location="file:/unchanged.scm" {{ cwd "/old"; }}
+    aux location="file:aux/plugin.kdl" {{ cwd "/old"; }}
+    {other} location="file:unchanged/plugin.kdl" {{ cwd "/old"; }}
 }}
 overlay_tab_plugins {{ {name}; }}"#
             ));
@@ -4484,7 +4484,7 @@ overlay_tab_plugins {{ {name}; }}"#
             f.apply(
                 departed,
                 &format!(
-                    r#"plugins {{ unrelated location="file:/other.scm"; }}
+                    r#"plugins {{ unrelated location="yinz:status-bar"; }}
 overlay_tab_plugins {{ "yinz:file-finder"; "yinz:configuration"; }}
 configuration_edits {{
     remove "plugins" "{key}"
@@ -4610,7 +4610,7 @@ configuration_edits {{
         f.seed(&format!(
             r#"{A}
 keybinds {{ normal {{ {layout}; }}; }}
-plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
+plugins {{ aux location="file:aux/plugin.kdl" {{ cwd "/old"; }}; }}"#
         ));
         let ids = f.state.read().unwrap().interactive_client_ids();
         let (writer, peer) = (ids[0], ids[1]);
@@ -4700,7 +4700,7 @@ configuration_edits {{
                 r#"{A}
 plugins {{
     "yinz:strider" location="yinz:strider" {{ cwd "/old"; }}
-    aux location="file:/aux.scm" {{ cwd "/old"; }}
+    aux location="file:aux/plugin.kdl" {{ cwd "/old"; }}
 }}
 overlay_tab_plugins {{ "yinz:strider"; }}"#
             ));
@@ -4745,7 +4745,7 @@ configuration_edits { remove "plugins" "aux"; }"#,
             });
             f.apply(
                 departed,
-                r#"plugins { unrelated location="file:/other.scm"; }
+                r#"plugins { unrelated location="yinz:status-bar"; }
 configuration_edits { remove "plugins" "yinz:strider"; }"#,
                 false,
                 false,
@@ -5022,7 +5022,7 @@ configuration_edits { remove "plugins" "yinz:strider"; }"#,
                     &format!(
                         r#"load_plugins clear-defaults=true {{}}
 overlay_tab_plugins {{ "yinz:configuration"; }}
-plugins {{ unrelated location="file:/other.scm"; {alias} }}
+plugins {{ unrelated location="yinz:status-bar"; {alias} }}
 {edit}"#
                     ),
                     false,
@@ -5146,7 +5146,7 @@ overlay_tab_plugins {{ files; }}"#
             f.apply(
                 departed,
                 r#"load_plugins clear-defaults=true {}
-plugins { helper location="yinz:configuration"; unrelated location="file:/other.scm"; }
+plugins { helper location="yinz:configuration"; unrelated location="yinz:status-bar"; }
 overlay_tab_plugins { helper; }"#,
                 false,
                 false,
@@ -5273,7 +5273,7 @@ overlay_tab_plugins { helper; }"#,
 plugins {{
     helper location="yinz:strider"
     companion location="yinz:configuration"
-    aux location="file:/aux.scm" {{ cwd "/old"; }}
+    aux location="file:aux/plugin.kdl" {{ cwd "/old"; }}
 }}
 {restore}
 overlay_tab_plugins {{}}"#
@@ -5336,7 +5336,7 @@ configuration_edits {
 plugins {{
     helper location="yinz:configuration"
     companion location="{companion}"
-    unrelated location="file:/other.scm"
+    unrelated location="yinz:status-bar"
 }}
 {active_edit}"#
                 ),
@@ -5423,7 +5423,7 @@ plugins {{
         let web = "web { allow_non_loopback false; }";
         let winner = r#"tool location="yinz:strider" { cwd "/winner"; };"#;
         let tabs = r#"overlay_tab_plugins { tool; "yinz:configuration"; }"#;
-        let private = r#"plugins { unrelated location="file:/private.scm"; }"#;
+        let private = r#"plugins { unrelated location="file:private/plugin.kdl"; }"#;
         let private_cwd = r#"plugins { tool location="yinz:strider" { cwd "/private"; }; }"#;
         let peer_view = r#"cwd "/peer"; view "peer";"#;
         let fragment = format!(
@@ -5457,7 +5457,7 @@ plugins {{ tool location="yinz:strider" {{ cwd "/lower"; }}; }}"#
                 std::fs::create_dir_all(&layers).unwrap();
                 std::fs::write(layers.join("zz.kdl"), format!("plugins {{ {winner} }}")).unwrap();
                 let sibling = if private_sibling {
-                    r#"unrelated location="file:/other.scm";"#
+                    r#"unrelated location="yinz:status-bar";"#
                 } else {
                     ""
                 };
@@ -5482,7 +5482,7 @@ plugins {{ tool location="yinz:strider" {{ cwd "/lower"; }}; }}"#
                     &format!(
                         r#"plugins {{
     tool location="yinz:strider" {{ {peer_settings} }}
-    unrelated location="file:/other.scm"
+    unrelated location="yinz:status-bar"
 }}
 overlay_tab_plugins {{ tool label="Active"; "yinz:configuration"; }}
 {peer_web}"#
@@ -5680,8 +5680,8 @@ overlay_tab_plugins {{ tool; "yinz:strider"; }}"#
     }
 
     fn check_alias_save(case: AliasCase, probe: impl Fn(&Config, &Config, &Config)) {
-        const CUSTOM: &str = r#"custom location="file:/saved.scm";"#;
-        const HELPER: &str = r#"helper location="file:/helper.scm" { cwd "/work"; };"#;
+        const CUSTOM: &str = r#"custom location="file:saved/plugin.kdl";"#;
+        const HELPER: &str = r#"helper location="file:helper/plugin.kdl" { cwd "/work"; };"#;
         let custom = format!(r#"set "plugins" "custom" {{ {CUSTOM} }}"#);
         let (failure, diagnostic) = if case.collision {
             (
@@ -5736,8 +5736,8 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
                 peer,
                 &format!(
                     r#"plugins {{
-    custom location="file:/peer.scm"
-    unrelated location="file:/other.scm"
+    custom location="yinz:new-agent"
+    unrelated location="yinz:status-bar"
     {}
 }}
 {remove}"#,
@@ -5757,7 +5757,7 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
             assert_aliases(&active.plugins, &departed.plugins);
             assert_eq!(
                 active.plugins.aliases["custom"].location_for_serialization(),
-                "file:///peer.scm"
+                "yinz:new-agent"
             );
             assert!(active.plugins.aliases.contains_key("unrelated"));
             assert_eq!(
@@ -5849,7 +5849,7 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
             let key = format!("{name}:[]");
             check_alias_save(
                 AliasCase {
-                    peer: &format!(r#"{name} location="file:/live.scm";"#),
+                    peer: &format!(r#"{name} location="file:live/plugin.kdl";"#),
                     after_custom: &format!(r#"remove "plugins" "{key}""#),
                     ..Default::default()
                 },
@@ -5871,7 +5871,7 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
         for name in ["bind", "unbind"] {
             let key = format!("{name}:[]");
             let create =
-                format!(r#"set "plugins" "{name}" "location" {{ location "file:/temp.scm"; }}"#);
+                format!(r#"set "plugins" "{name}" "location" {{ location "yinz:agent-exit"; }}"#);
             check_alias_save(
                 AliasCase {
                     edits: &format!("{create}\nremove \"plugins\" \"{key}\""),
@@ -5898,7 +5898,7 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
                     let created = editor::apply(active, &patch).unwrap();
                     assert_eq!(
                         created.plugins.aliases[name].location_for_serialization(),
-                        "file:///temp.scm"
+                        "yinz:agent-exit"
                     );
                 },
             );
@@ -5911,8 +5911,8 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
         check_alias_save(
             AliasCase {
                 collision: true,
-                peer: r#"bind location="file:/bare.scm" { cwd "/bare"; mode "bare"; }
-                    "bind:[]" location="file:/literal.scm" { cwd "/literal"; mode "literal"; }"#,
+                peer: r#"bind location="file:bare/plugin.kdl" { cwd "/bare"; mode "bare"; }
+                    "bind:[]" location="file:literal/plugin.kdl" { cwd "/literal"; mode "literal"; }"#,
                 ..Default::default()
             },
             |active, expected, disk| {
@@ -5947,10 +5947,10 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
     fn plugin_runners_mixed_save_editor_key_overlapping_literal() {
         check_alias_save(
             AliasCase {
-                disk: r#"bind location="file:/b.scm";"#,
-                peer: r#"bind location="file:/live.scm";"#,
-                edits: r#"set "plugins" "bind:[2]" { bind 2 location="file:/a.scm"; }
-                     set "plugins" "bind:[1]" { bind 1 location="file:/b.scm"; }"#,
+                disk: r#"bind location="yinz:compact-bar";"#,
+                peer: r#"bind location="file:live/plugin.kdl";"#,
+                edits: r#"set "plugins" "bind:[2]" { bind 2 location="yinz:tab-bar"; }
+                     set "plugins" "bind:[1]" { bind 1 location="yinz:compact-bar"; }"#,
                 ..Default::default()
             },
             |active, expected, disk| {
@@ -5958,7 +5958,7 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
                 for view in [expected, disk] {
                     assert_eq!(
                         view.plugins.aliases["bind"].location_for_serialization(),
-                        "file:///b.scm"
+                        "yinz:compact-bar"
                     );
                 }
             },
@@ -5969,7 +5969,7 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
     fn plugin_runners_mixed_save_editor_key_literal_and_later_winner() {
         check_alias_save(
             AliasCase {
-                peer: r#""bind:[]" location="file:/literal.scm"; "other:[]" location="file:/other.scm";"#,
+                peer: r#""bind:[]" location="file:literal/plugin.kdl"; "other:[]" location="yinz:status-bar";"#,
                 edits: r#"remove "plugins" "bind:[]""#,
                 ..Default::default()
             },
@@ -5984,8 +5984,8 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
         );
         check_alias_save(
             AliasCase {
-                later: r#"plugins { bind location="file:/winner.scm"; }"#,
-                peer: r#"bind location="file:/live.scm";"#,
+                later: r#"plugins { bind location="file:winner/plugin.kdl"; }"#,
+                peer: r#"bind location="file:live/plugin.kdl";"#,
                 edits: r#"remove "plugins" "bind:[]""#,
                 ..Default::default()
             },
@@ -5997,8 +5997,8 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
     fn plugin_runners_mixed_save_editor_key_resets() {
         check_alias_save(
             AliasCase {
-                disk: r#"bind location="file:/disk.scm" { cwd "/disk"; };"#,
-                peer: r#"bind location="file:/live.scm" { cwd "/live"; };"#,
+                disk: r#"bind location="file:disk/plugin.kdl" { cwd "/disk"; };"#,
+                peer: r#"bind location="file:live/plugin.kdl" { cwd "/live"; };"#,
                 edits: r#"set "plugins" "bind:[]" "cwd" { cwd "/temp"; }
                           reset "plugins" "bind:[]" "cwd""#,
                 ..Default::default()
@@ -6009,16 +6009,16 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
             },
         );
         for edits in [
-            r#"set "plugins" "bind:[]" { bind location="file:/temp.scm"; }
+            r#"set "plugins" "bind:[]" { bind location="yinz:agent-exit"; }
                reset "plugins" "bind:[]""#,
             r#"remove "plugins"
                reset "plugins""#,
         ] {
             check_alias_save(
                 AliasCase {
-                    disk: r#"bind location="file:/declared.scm";"#,
-                    peer: r#"bind location="file:/live.scm";"#,
-                    declarations: r#"plugins { bind location="file:/declared.scm"; }"#,
+                    disk: r#"bind location="file:declared/plugin.kdl";"#,
+                    peer: r#"bind location="file:live/plugin.kdl";"#,
+                    declarations: r#"plugins { bind location="file:declared/plugin.kdl"; }"#,
                     edits,
                     ..Default::default()
                 },
@@ -6043,14 +6043,14 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
         let block = yinz_config::kdl::plugin_aliases::to_kdl(&defaults.plugins, false);
         check_alias_save(
             AliasCase {
-                disk: r#"unrelated location="file:/other.scm";"#,
-                peer: r#"bind location="file:/live.scm"; omitted location="file:/omit.scm";"#,
+                disk: r#"unrelated location="yinz:status-bar";"#,
+                peer: r#"bind location="file:live/plugin.kdl"; omitted location="file:omit/plugin.kdl";"#,
                 edits: &format!(
                     r#"set "plugins" {{ plugins {{
                 {}
-                bind location="file:/temp.scm"
-                unrelated location="file:/other.scm"
-                helper location="file:/temp.scm"
+                bind location="yinz:agent-exit"
+                unrelated location="yinz:status-bar"
+                helper location="yinz:agent-exit"
             }}; }}
             remove "plugins" "bind:[]"
             reset "plugins" "helper""#,
@@ -6073,7 +6073,7 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
                 .unwrap()
                 .plugins
         };
-        let resolved = aliases(r#"bind location="file:/disk.scm";"#);
+        let resolved = aliases(r#"bind location="file:disk/plugin.kdl";"#);
         let empty = PluginAliases::default();
         let track = |base: &PluginAliases, disk: &PluginAliases, edits: &str, applied| {
             let patches = editor::patches_from_kdl(
@@ -6091,12 +6091,12 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
         let missing = track(&empty, &resolved, cwd, false);
         assert_eq!(missing.missing_aliases, bind);
         assert_eq!(missing.edited_cwds, bind);
-        let literal = aliases(r#""bind:[]" location="file:/literal.scm";"#);
+        let literal = aliases(r#""bind:[]" location="file:literal/plugin.kdl";"#);
         assert_eq!(
             track(&literal, &resolved, cwd, true).edited_cwds,
             HashSet::from(["bind:[]".to_owned()])
         );
-        let create = r#"set "plugins" "bind" "location" { location "file:/live.scm"; }"#;
+        let create = r#"set "plugins" "bind" "location" { location "file:live/plugin.kdl"; }"#;
         let edits = format!("{cwd}\n{create}");
         assert_eq!(
             track(&literal, &resolved, &edits, true).edited_cwds,
@@ -6111,8 +6111,8 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
             r#"reset "plugins" "bind:[]" "cwd""#,
             r#"reset "plugins" "bind:[]""#,
             r#"reset "plugins""#,
-            r#"set "plugins" "bind:[]" { bind location="file:/new.scm"; }"#,
-            r#"set "plugins" { plugins { bind location="file:/new.scm"; }; }"#,
+            r#"set "plugins" "bind:[]" { bind location="file:new/plugin.kdl"; }"#,
+            r#"set "plugins" { plugins { bind location="file:new/plugin.kdl"; }; }"#,
         ] {
             let edits = format!("{cwd}\n{cancel}");
             let failed = track(&empty, &resolved, &edits, false);
@@ -6128,8 +6128,8 @@ overlay_tab_plugins {{ "yinz:configuration"; }}"#,
             );
         }
         // Updating an earlier node in place cannot change the literal winner.
-        let writes = r#"set "plugins" "bind:[2]" { bind 2 location="file:/a.scm"; }
-                        set "plugins" "bind:[1]" { bind 1 location="file:/b.scm"; }"#;
+        let writes = r#"set "plugins" "bind:[2]" { bind 2 location="yinz:tab-bar"; }
+                        set "plugins" "bind:[1]" { bind 1 location="yinz:compact-bar"; }"#;
         let edits = format!("{writes}\nremove \"plugins\" \"bind:[2]\" \"cwd\"");
         assert!(track(&empty, &resolved, &edits, true)
             .edited_cwds
@@ -6560,33 +6560,33 @@ overlay_tab_plugins {{ "yinz:configuration"; "yinz:strider"; }}
     #[test]
     fn plugin_runners_shadowed_save_validates_alias_and_overlay_together() {
         for (companion, conflicting_disk_alias) in [
-            ("file:/a.scm", false),
-            ("file:/other.scm", false),
-            ("file:/a.scm", true),
+            ("yinz:tab-bar", false),
+            ("yinz:status-bar", false),
+            ("yinz:tab-bar", true),
         ] {
             let f = Fixture::new(&[CLIENT]);
             let overlay = f.dir.path().join("config.d");
             std::fs::create_dir_all(&overlay).unwrap();
             std::fs::write(
                 overlay.join("zz.kdl"),
-                r#"plugins { custom location="file:/a.scm"; }"#,
+                r#"plugins { custom location="yinz:tab-bar"; }"#,
             )
             .unwrap();
             // The fallback tabs may themselves depend on a locally changed alias.
             let (disk_tabs, local_alias) = if conflicting_disk_alias {
                 (
-                    r#"plugins { extra location="file:/d.scm"; }
-overlay_tab_plugins { extra; "file:/e.scm"; }"#,
-                    r#"extra location="file:/e.scm";"#,
+                    r#"plugins { extra location="yinz:%73ession-palette"; }
+overlay_tab_plugins { extra; "yinz:plugin-palette"; }"#,
+                    r#"extra location="yinz:plugin-palette";"#,
                 )
             } else {
-                (r#"overlay_tab_plugins { "file:/d.scm"; }"#, "")
+                (r#"overlay_tab_plugins { "yinz:%73ession-palette"; }"#, "")
             };
             let seed = f.seed(&format!("{A}\n{disk_tabs}"));
             f.apply(
                 CLIENT,
                 &format!(
-                    r#"plugins {{ custom location="file:/b.scm"; {local_alias} }}
+                    r#"plugins {{ custom location="yinz:compact-bar"; {local_alias} }}
 overlay_tab_plugins {{ custom; "{companion}"; }}"#
                 ),
                 false,
@@ -6605,7 +6605,7 @@ overlay_tab_plugins {{ custom; "{companion}"; }}"#
                 CLIENT,
                 &format!(
                     r#"{B}
-plugins {{ custom location="file:/c.scm"; }}"#
+plugins {{ custom location="yinz:layout-palette"; }}"#
                 ),
                 true,
                 true,
@@ -6619,7 +6619,7 @@ plugins {{ custom location="file:/c.scm"; }}"#
                 seed.resolved.overlay_tab_plugins
             );
             let mut expected = written.clone();
-            if companion != "file:/a.scm" {
+            if companion != "yinz:tab-bar" {
                 expected = Config::from_kdl(
                     &format!(r#"overlay_tab_plugins {{ custom; "{companion}"; }}"#),
                     Some(expected),
@@ -6698,11 +6698,12 @@ plugins {{ custom location="file:/c.scm"; }}"#
         .unwrap();
         let alias = |name: &str| {
             format!(
-                r#"plugins {{ panel location="file:{name}"; }}
+                r#"plugins {{ panel location="{name}"; }}
 load_plugins {{ panel; }}"#
             )
         };
-        f.apply(CLIENT, &alias("/first.scm"), false, false).unwrap();
+        f.apply(CLIENT, &alias("yinz:tab-bar"), false, false)
+            .unwrap();
         f.apply(
             peer,
             &format!(
@@ -6717,7 +6718,7 @@ load_plugins {{ panel; }}"#
         let error = f
             .apply(
                 CLIENT,
-                &alias(tools.join("plugin.kdl").to_str().unwrap()),
+                &alias(&format!("file:{}", tools.join("plugin.kdl").display())),
                 false,
                 false,
             )
@@ -6728,13 +6729,14 @@ load_plugins {{ panel; }}"#
             "{error:#}"
         );
         assert_eq!([CLIENT, peer].map(|id| f.client_config(id)), before);
-        f.apply(CLIENT, &alias("/other.scm"), false, false).unwrap();
+        f.apply(CLIENT, &alias("yinz:status-bar"), false, false)
+            .unwrap();
         assert_eq!(
             f.client_config(peer)
                 .resolved_overlay_tab_plugins()
                 .unwrap()[1]
                 .location,
-            "file:///other.scm"
+            "yinz:status-bar"
         );
     }
 
@@ -6793,46 +6795,46 @@ load_plugins {{ panel; }}"#
         std::fs::create_dir_all(&overlay).unwrap();
         std::fs::write(
             overlay.join("zz.kdl"),
-            r#"plugins { custom location="file:/a.scm"; }"#,
+            r#"plugins { custom location="yinz:tab-bar"; }"#,
         )
         .unwrap();
         // The shared cases conflict with the final winner. The mouse cases
         // conflict only with the intermediate alias in the saved fragment.
         let (disk, session, private, setting) = match case {
             LiteralCompanion => (
-                r#"plugins { extra location="file:/d.scm"; }
+                r#"plugins { extra location="yinz:%73ession-palette"; }
 load_plugins { extra; }
-overlay_tab_plugins { extra; "file:/e.scm"; }"#,
-                r#"plugins { custom location="file:/b.scm"; extra location="file:/e.scm"; }
-overlay_tab_plugins { custom; "file:/other.scm"; }"#,
-                r#"overlay_tab_plugins { custom; "file:/a.scm"; }"#,
+overlay_tab_plugins { extra; "yinz:plugin-palette"; }"#,
+                r#"plugins { custom location="yinz:compact-bar"; extra location="yinz:plugin-palette"; }
+overlay_tab_plugins { custom; "yinz:status-bar"; }"#,
+                r#"overlay_tab_plugins { custom; "yinz:tab-bar"; }"#,
                 "",
             ),
             PrivateCompanion | NextAttachment(_) => (
-                r#"plugins { extra location="file:/d.scm"; companion location="file:/e.scm"; }
+                r#"plugins { extra location="yinz:%73ession-palette"; companion location="yinz:plugin-palette"; }
 load_plugins { extra; }
 overlay_tab_plugins { extra; companion; }"#,
-                r#"plugins { custom location="file:/b.scm"; extra location="file:/e.scm"; }
-overlay_tab_plugins { extra; "file:/d.scm"; "file:/writer-only.scm"; }"#,
-                r#"plugins { companion location="file:/f.scm"; }
-overlay_tab_plugins { custom; "file:/a.scm"; }"#,
+                r#"plugins { custom location="yinz:compact-bar"; extra location="yinz:plugin-palette"; }
+overlay_tab_plugins { extra; "yinz:%73ession-palette"; "file:writer-only/plugin.kdl"; }"#,
+                r#"plugins { companion location="yinz:configuration-palette"; }
+overlay_tab_plugins { custom; "yinz:tab-bar"; }"#,
                 "",
             ),
             Inherited => (
                 r#"mouse_mode false
-overlay_tab_plugins { "file:/d.scm"; }"#,
+overlay_tab_plugins { "yinz:%73ession-palette"; }"#,
                 "",
                 r#"mouse_mode true
-overlay_tab_plugins { custom; "file:/c.scm"; }"#,
+overlay_tab_plugins { custom; "yinz:layout-palette"; }"#,
                 "mouse_mode false",
             ),
             Explicit | Editor => (
                 r#"mouse_mode false
-plugins { custom location="file:/a.scm"; companion location="file:/b.scm"; }
+plugins { custom location="yinz:tab-bar"; companion location="yinz:compact-bar"; }
 overlay_tab_plugins { custom; companion; }"#,
                 "",
                 r#"mouse_mode true
-plugins { companion location="file:/c.scm"; }"#,
+plugins { companion location="yinz:layout-palette"; }"#,
                 if matches!(case, Editor) {
                     r#"mouse_mode false
 configuration_edits { set "overlay_tab_plugins" { overlay_tab_plugins { custom; companion; }; }; }"#
@@ -6845,10 +6847,10 @@ configuration_edits { set "overlay_tab_plugins" { overlay_tab_plugins { custom; 
             std::fs::write(f.managed(), format!("{A}\n{disk}")).unwrap();
             f.seed("")
         } else if matches!(case, NextAttachment(Attachment::UrlAlias)) {
-            // Only the canonical URL is an alias. The writer's file:/d.scm is a literal.
+            // Only the canonical URL is an alias. The writer's yinz:%73ession-palette is a literal.
             let disk = disk.replacen(
                 "plugins {",
-                r#"plugins { "file:///d.scm" location="file:/e.scm";"#,
+                r#"plugins { "yinz:session-palette" location="yinz:plugin-palette";"#,
                 1,
             );
             f.seed(&format!("{A}\n{disk}\nmouse_mode false"))
@@ -6885,7 +6887,7 @@ configuration_edits { set "overlay_tab_plugins" { overlay_tab_plugins { custom; 
             writer,
             &format!(
                 r#"{B}
-plugins {{ custom location="file:/c.scm"; }}
+plugins {{ custom location="yinz:layout-palette"; }}
 {setting}"#
             ),
             true,
@@ -6903,7 +6905,7 @@ plugins {{ custom location="file:/c.scm"; }}
         let (writer_tabs, other_tabs) = match case {
             LiteralCompanion => {
                 let expected = Config::from_kdl(
-                    r#"overlay_tab_plugins { custom; "file:/other.scm"; }"#,
+                    r#"overlay_tab_plugins { custom; "yinz:status-bar"; }"#,
                     Some(written.clone()),
                 )
                 .unwrap();
@@ -7020,7 +7022,7 @@ plugins {{ custom location="file:/c.scm"; }}
             assert_eq!(attached.overlay_tab_plugins, written.overlay_tab_plugins);
             if matches!(case, NextAttachment(Attachment::UrlAlias)) {
                 assert_eq!(
-                    attached.plugins.aliases["file:///d.scm"],
+                    attached.plugins.aliases["yinz:session-palette"],
                     written.plugins.aliases["companion"]
                 );
             }
@@ -7092,7 +7094,7 @@ plugins {{ custom location="file:/c.scm"; }}
         if matches!(case, NextAttachment(Attachment::ChangeAliases)) {
             // A different collision must still be refused, with no partial publication.
             let invalid = r#"plugin_runners { demo "C"; }
-plugins { extra location="file:/g.scm"; companion location="file:/g.scm"; }"#;
+plugins { extra location="yinz:context-menu"; companion location="yinz:context-menu"; }"#;
             let error = f.apply(third, invalid, false, false).unwrap_err();
             assert!(
                 format!("{error:#}").contains("Duplicate resolved plugin"),
@@ -7105,12 +7107,12 @@ plugins { extra location="file:/g.scm"; companion location="file:/g.scm"; }"#;
             );
             f.silent();
             let update = r#"plugin_runners { demo "D"; }
-plugins { extra location="file:/g.scm"; companion location="file:/d.scm"; }"#;
+plugins { extra location="yinz:context-menu"; companion location="yinz:%73ession-palette"; }"#;
             f.apply(writer, update, false, true).unwrap();
             let expected = Config::from_kdl(update, Some(written.clone())).unwrap();
             let tabs = expected.resolved_overlay_tab_plugins().unwrap();
-            assert_eq!(tabs[0].location, "file:///g.scm");
-            assert_eq!(tabs[1].location, "file:///d.scm");
+            assert_eq!(tabs[0].location, "yinz:context-menu");
+            assert_eq!(tabs[1].location, "yinz:session-palette");
             for client in [other, third] {
                 let config = f.client_config(client);
                 assert_eq!(config.plugin_runners, expected.plugin_runners);
@@ -7150,7 +7152,7 @@ plugins { extra location="file:/g.scm"; companion location="file:/d.scm"; }"#;
             ));
             f.drain();
             let previous_collision = r#"plugin_runners { demo "E"; }
-plugins { extra location="file:/e.scm"; companion location="file:/e.scm"; }"#;
+plugins { extra location="yinz:plugin-palette"; companion location="yinz:plugin-palette"; }"#;
             let error = f
                 .apply(third, previous_collision, false, false)
                 .unwrap_err();
@@ -7192,7 +7194,7 @@ plugins { extra location="file:/e.scm"; companion location="file:/e.scm"; }"#;
     ) {
         // Only the writer edits the shared alias. Its new cwd belongs to e,
         // not to the third client's validated fallback d.
-        let edit = r#"plugins { extra location="file:/e.scm" { cwd "/work"; }; }"#;
+        let edit = r#"plugins { extra location="yinz:plugin-palette" { cwd "/work"; }; }"#;
         let expected_writer = Config::from_kdl(edit, Some(f.client_config(writer))).unwrap();
         let expected_other = Config::from_kdl(edit, Some(f.client_config(other))).unwrap();
         f.apply(writer, edit, false, false).unwrap();
@@ -7225,7 +7227,7 @@ plugins { extra location="file:/e.scm"; companion location="file:/e.scm"; }"#;
         // Pointing at the other client's private companion is a new collision.
         // The writer alone would accept it. Reject the entire staged edit.
         let invalid = r#"plugin_runners { demo "C"; }
-plugins { extra location="file:/f.scm"; }"#;
+plugins { extra location="yinz:configuration-palette"; }"#;
         let error = f.apply(writer, invalid, false, false).unwrap_err();
         assert!(
             format!("{error:#}").contains("Duplicate resolved plugin"),
@@ -7272,7 +7274,8 @@ plugins { extra location="file:/f.scm"; }"#;
         ));
         f.silent();
         // A companion edit keeps its new settings even while extra is shadowed.
-        let companion = r#"plugins { companion location="file:/e.scm" { setting "new"; }; }"#;
+        let companion =
+            r#"plugins { companion location="yinz:plugin-palette" { setting "new"; }; }"#;
         f.apply(third, companion, false, false).unwrap();
         let live = f.client_config(third);
         let expected = Config::from_kdl(companion, Some(written.clone()))
@@ -7287,7 +7290,7 @@ plugins { extra location="file:/f.scm"; }"#;
         // Once a targeted edit removes the collision, the old fallback is spent.
         f.apply(
             writer,
-            r#"plugins { extra location="file:/g.scm"; }"#,
+            r#"plugins { extra location="yinz:context-menu"; }"#,
             false,
             false,
         )
@@ -7296,7 +7299,7 @@ plugins { extra location="file:/f.scm"; }"#;
             .client_config(third)
             .resolved_overlay_tab_plugins()
             .unwrap();
-        assert_eq!(tabs[0].location, "file:///g.scm");
+        assert_eq!(tabs[0].location, "yinz:context-menu");
         f.drain();
         let error = f.apply(writer, edit, false, false).unwrap_err();
         assert!(
@@ -8042,11 +8045,11 @@ plugin_runners { sibling "R"; }"#,
         let other = ClientId::new(2);
         let f = Fixture::new(&[CLIENT, other]);
         f.seed(&format!(
-            "{A}\nhooks {{ notification \"file:/policy.scm\"; }}"
+            "{A}\nhooks {{ notification \"file:policy/plugin.kdl\"; }}"
         ));
         f.apply(
             CLIENT,
-            "plugins { extra location=\"file:/extra.scm\"; }",
+            "plugins { extra location=\"file:extra/plugin.kdl\"; }",
             false,
             false,
         )
@@ -8105,7 +8108,7 @@ plugin_runners { sibling "R"; }"#,
         f.silent();
         f.apply(
             other,
-            &format!("{B}\nplugins {{ mixed location=\"file:/mixed.scm\"; }}"),
+            &format!("{B}\nplugins {{ mixed location=\"file:mixed/plugin.kdl\"; }}"),
             false,
             false,
         )
@@ -8534,7 +8537,7 @@ plugin_runners { sibling "R"; }"#,
             let before = std::fs::read(f.managed()).unwrap();
             f.apply(
                 CLIENT,
-                "plugins { custom location=\"file:/custom.scm\"; }",
+                "plugins { custom location=\"file:custom/plugin.kdl\"; }",
                 false,
                 false,
             )
@@ -9866,7 +9869,7 @@ mod ligature_reconfigure {
                     let fixture = Fixture::new(&clients, Some(enabled));
                     let before = fixture.snapshot();
                     let fragment = format!(
-                        "terminal {{ {alias} {}; }}\nmouse_mode false\nkeybinds {{ normal {{ bind \"Ctrl y\" {{ NewPane; }}; }}; }}\nplugins {{ background location=\"file:/background.scm\"; }}\nload_plugins {{ background; }}", !enabled
+                        "terminal {{ {alias} {}; }}\nmouse_mode false\nkeybinds {{ normal {{ bind \"Ctrl y\" {{ NewPane; }}; }}; }}\nplugins {{ background location=\"yinz:tab-bar\"; }}\nload_plugins {{ background; }}", !enabled
                     );
                     for _ in 0..2 {
                         let result = fixture.all(&fragment, false);
@@ -10075,7 +10078,7 @@ mod baseline_offset_reconfigure {
             ] {
                 let fixture = Fixture::new(&clients, None);
                 let before = fixture.snapshot();
-                let fragment = format!("terminal {{ {settings} }}\nmouse_mode false\nkeybinds {{ normal {{ bind \"Ctrl y\" {{ NewPane; }}; }}; }}\nplugins {{ background location=\"file:/background.scm\"; }}\nload_plugins {{ background; }}");
+                let fragment = format!("terminal {{ {settings} }}\nmouse_mode false\nkeybinds {{ normal {{ bind \"Ctrl y\" {{ NewPane; }}; }}; }}\nplugins {{ background location=\"yinz:tab-bar\"; }}\nload_plugins {{ background; }}");
                 let result = fixture.all(&fragment, false);
                 assert_eq!(result.exit_status, Some(1));
                 guidance(result.error_message.as_deref().unwrap(), &names);
@@ -10634,7 +10637,7 @@ mod font_features_reconfigure {
     use super::ligature_reconfigure::Fixture;
     use super::*;
 
-    const SIBLINGS: &str = "mouse_mode false\nkeybinds { normal { bind \"Ctrl y\" { NewPane; }; }; }\nplugins { background location=\"file:/background.scm\"; }\nload_plugins { background; }";
+    const SIBLINGS: &str = "mouse_mode false\nkeybinds { normal { bind \"Ctrl y\" { NewPane; }; }; }\nplugins { background location=\"yinz:tab-bar\"; }\nload_plugins { background; }";
 
     fn guidance(error: &str) {
         for word in [
@@ -11277,7 +11280,7 @@ mod underline_metrics_reconfigure {
                 ),
             ] {
                 assert_refused(&fixture, all, &format!(
-                    "terminal {{ {settings} }}\nmouse_mode false\nkeybinds {{ normal {{ bind \"Ctrl y\" {{ NewPane; }}; }}; }}\nplugins {{ background location=\"file:/background.scm\"; }}\nload_plugins {{ background; }}"
+                    "terminal {{ {settings} }}\nmouse_mode false\nkeybinds {{ normal {{ bind \"Ctrl y\" {{ NewPane; }}; }}; }}\nplugins {{ background location=\"yinz:tab-bar\"; }}\nload_plugins {{ background; }}"
                 ), names);
             }
         }

@@ -1,6 +1,8 @@
 //! The Steel projection of v1. Keep the old serializer for standalone admission.
 use super::protocol::*;
-use anyhow::{bail, ensure, Context, Result};
+#[cfg(any(test, feature = "test-support"))]
+use anyhow::Context;
+use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use yinz_plugin_protocol::v1 as v;
@@ -260,6 +262,7 @@ pub(super) fn finished(f: v::Finished, kind: ResultKind) -> Result<Finished> {
         logs,
     })
 }
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn root(params: &SourceParams) -> Result<PathBuf> {
     Ok(match &params.repository_root {
         Some(root) => root.clone(),

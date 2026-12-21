@@ -748,7 +748,7 @@ fn a_departed_clients_failed_save_changes_nothing_while_another_client_is_attach
 
     let saved = reconfigure_client(
         departed,
-        "mouse_mode false\nload_plugins { \"file:/unsaved.scm\"; }".to_owned(),
+        "mouse_mode false\nload_plugins { \"yinz:compact-bar\"; }".to_owned(),
         true,
         &state,
         &session,

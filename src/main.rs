@@ -195,13 +195,6 @@ fn main() {
         }
         return;
     }
-    if let Some(result) = yinz_server::dispatch_steel_worker() {
-        if let Err(error) = result {
-            eprintln!("{error:#}");
-            std::process::exit(1);
-        }
-        return;
-    }
     if std::env::args().nth(1).as_deref() == Some(yinz_config::project_config::bubblewrap::RUN_FLAG)
     {
         let args: Vec<String> = std::env::args().skip(2).collect();
@@ -235,8 +228,6 @@ fn main() {
         }
         return;
     }
-    yinz_server::run_compilation_worker();
-    yinz_server::plugin_testing::run_worker();
     if std::env::args().nth(1).as_deref() == Some("--plugin-test-server") {
         let paths = &process_paths();
         yinz_runtime::logging::configure_logger(paths);

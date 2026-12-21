@@ -165,6 +165,10 @@ pub(super) fn new_pane(
                     ..run_plugin
                 })
             },
+            Err(
+                error @ (yinz_types::input::plugins::PluginsConfigError::UnsupportedSchemePlugin(_)
+                | yinz_types::input::plugins::PluginsConfigError::InvalidRepository(_)),
+            ) => return Err(error.to_string()),
             Err(_) => {
                 let mut plugin_alias = PluginAlias::new(
                     &plugin,

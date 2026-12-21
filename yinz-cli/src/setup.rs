@@ -470,7 +470,7 @@ impl Setup {
         }
         writeln!(&mut message, "[CACHE DIR]: {}", paths.cache_dir().display()).unwrap();
         writeln!(&mut message, "[DATA DIR]: \"{}\"", data_dir.display()).unwrap();
-        message.push_str("[BUILTIN PLUGINS]: Embedded Scheme sources\n");
+        message.push_str("[BUILTIN PLUGINS]: Rust SDK builtins\n");
         if let Some(layout_dir) = layout_dir {
             writeln!(&mut message, "[LAYOUT DIR]: \"{}\"", layout_dir.display()).unwrap();
         } else {

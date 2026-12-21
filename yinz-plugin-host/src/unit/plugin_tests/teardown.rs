@@ -135,11 +135,6 @@ impl Teardown {
     pub fn discard_server(&mut self) {
         self.outputs.as_mut().unwrap().server = None;
     }
-    pub fn exit(&self) {
-        if let Some(outputs) = &self.outputs {
-            self.request_exit(outputs);
-        }
-    }
     fn request_exit(&self, outputs: &Outputs) {
         if !self.early.swap(true, Ordering::Relaxed) {
             let sent = outputs

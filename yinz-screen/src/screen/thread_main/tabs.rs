@@ -37,14 +37,21 @@ pub(super) fn open_initial_tabs(
     client_id: ClientId,
 ) -> Result<()> {
     // One screen turn reserves the whole batch, including when other layout loads are pending.
-    let capacity = tabs
-        .iter()
-        .try_fold(0, |bytes, tab| {
-            screen
-                .new_tab_metadata_bytes(tab.tiled.as_ref(), &tab.floating)
-                .map(|n| bytes + n)
-        })
-        .and_then(|bytes| screen.check_metadata_capacity(bytes));
+    let capacity = yinz_runtime::plugin_location::validate_swaps(
+        &swap_tiled,
+        &swap_floating,
+        &screen.core.plugin_aliases,
+    )
+    .map_err(anyhow::Error::from)
+    .and_then(|()| {
+        tabs.iter()
+            .try_fold(0, |bytes, tab| {
+                screen
+                    .new_tab_metadata_bytes(tab.tiled.as_ref(), &tab.floating)
+                    .map(|n| bytes + n)
+            })
+            .and_then(|bytes| screen.check_metadata_capacity(bytes))
+    });
     if let Err(err) = capacity {
         if origin == InitialTabOrigin::Startup
             && screen.core.tabs.is_empty()

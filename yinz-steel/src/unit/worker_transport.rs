@@ -945,9 +945,7 @@ fn worker_native_entry_rejects_unqualified_runs_before_launch() {
     // local inputs only in that harness. No fixture can pass the stop point.
     let bare;
     if !good.vars.keys().any(|k| {
-        k.starts_with("NEXTEST")
-            || k.starts_with("YINZ_STEEL_")
-            || k == "YINZ_TEST_WORKER_GENERATION"
+        k.starts_with("NEXTEST") || k.starts_with("YINZ_STEEL_") || k == "YINZ_STEEL_GENERATION"
     }) {
         bare = tempfile::tempdir().unwrap();
         let root = bare.path();
@@ -957,7 +955,7 @@ fn worker_native_entry_rejects_unqualified_runs_before_launch() {
         permissions.set_readonly(true);
         std::fs::set_permissions(&snapshot, permissions).unwrap();
         std::fs::create_dir(root.join("worker")).unwrap();
-        let worker = root.join("worker/yinz");
+        let worker = root.join("worker/steel_reference");
         std::fs::File::create_new(&worker).unwrap();
         for (key, value) in [
             ("NEXTEST_RUN_ID", "12345678-1234-1234-1234-123456789abc"),
@@ -982,8 +980,8 @@ fn worker_native_entry_rejects_unqualified_runs_before_launch() {
             ("YINZ_STEEL_UNIT", "qualified"),
             ("YINZ_STEEL_CONFIG", snapshot.to_str().unwrap()),
             ("YINZ_TEST_CACHE_ROOT", root.to_str().unwrap()),
-            ("YINZ_COMPILATION_WORKER", worker.to_str().unwrap()),
-            ("YINZ_TEST_WORKER_GENERATION", worker.to_str().unwrap()),
+            ("YINZ_STEEL_REFERENCE", worker.to_str().unwrap()),
+            ("YINZ_STEEL_GENERATION", worker.to_str().unwrap()),
         ] {
             good.vars.insert(key.into(), value.into());
         }

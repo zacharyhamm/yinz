@@ -151,7 +151,7 @@ pub(super) fn entry_controls(good: &Inputs) {
             ("NEXTEST_TEST_GROUP", "@global"),
             ("NEXTEST_EXECUTION_MODE", "shared"),
             ("YINZ_STEEL_CONFIG", ""),
-            ("YINZ_TEST_WORKER_GENERATION", ""),
+            ("YINZ_STEEL_GENERATION", ""),
             ("NEXTEST_TEST_THREADS", "2"),
             ("YINZ_STEEL_UNIT", "fallback"),
             ("YINZ_STEEL_TIMED_CASE", "wrong"),

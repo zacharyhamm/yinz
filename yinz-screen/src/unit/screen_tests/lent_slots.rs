@@ -40,7 +40,7 @@ fn screen() -> (Screen, Captured) {
 
 fn plugin_run() -> Run {
     Run::Plugin(RunPluginOrAlias::RunPlugin(
-        yinz_runtime::plugin_location::run_plugin_from_url("file:/hook.scm").unwrap(),
+        yinz_runtime::plugin_location::run_plugin_from_url("file:/hook/plugin.kdl").unwrap(),
     ))
 }
 
@@ -218,7 +218,7 @@ fn a_plugin_opened_in_place_of_a_pane_id_is_checked_before_loading_and_lent_the_
         let (done, answer) = completion();
         screen.open_plugin_pane_in_place_of_pane_id(
             target,
-            "file:/hook.scm".into(),
+            "file:/hook/plugin.kdl".into(),
             BTreeMap::new(),
             PathBuf::from("/"),
             CLIENT,
@@ -244,7 +244,7 @@ fn a_plugin_opened_in_place_of_a_pane_id_is_checked_before_loading_and_lent_the_
     let (done, _answer) = completion();
     screen.open_plugin_pane_in_place_of_pane_id(
         AGENT,
-        "file:/hook.scm".into(),
+        "file:/hook/plugin.kdl".into(),
         BTreeMap::from([("job".into(), "42".into())]),
         PathBuf::from("/"),
         CLIENT,
@@ -277,7 +277,8 @@ fn a_plugin_opened_in_place_of_a_pane_id_is_checked_before_loading_and_lent_the_
             true,
             ReplacedPane::Lend,
             RunPluginOrAlias::RunPlugin(
-                yinz_runtime::plugin_location::run_plugin_from_url("file:/hook.scm").unwrap(),
+                yinz_runtime::plugin_location::run_plugin_from_url("file:/hook/plugin.kdl")
+                    .unwrap(),
             ),
             None,
             Some(TAB),

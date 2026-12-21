@@ -1692,13 +1692,13 @@ pub fn templates(config: &Config) -> Result<std::collections::BTreeMap<String, V
     result.insert(
         "plugins".into(),
         vec![Node {
-            properties: [("location".into(), Value::from("file:/path/to/plugin.scm"))].into(),
+            properties: [("location".into(), Value::from("file:/path/to/plugin.kdl"))].into(),
             ..node("new-plugin", vec![], vec![])
         }],
     );
     result.insert(
         "load_plugins".into(),
-        std::iter::once(node("file:/path/to/plugin.scm", vec![], vec![]))
+        std::iter::once(node("file:/path/to/plugin.kdl", vec![], vec![]))
             .chain(
                 config
                     .plugins
@@ -1710,7 +1710,7 @@ pub fn templates(config: &Config) -> Result<std::collections::BTreeMap<String, V
     );
     result.insert(
         "overlay_tab_plugins".into(),
-        std::iter::once(node("file:/path/to/plugin.scm", vec![], vec![]))
+        std::iter::once(node("file:/path/to/plugin.kdl", vec![], vec![]))
             .chain(
                 config
                     .plugins

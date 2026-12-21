@@ -8,11 +8,9 @@ use std::{
 use yinz_builtins::{Builtin, PanePolicy};
 use yinz_config::{
     config::Config,
-    plugins::{FileSelection, ManifestSelection, NonManifestFile, PluginConfig},
+    plugins::{ManifestSelection, NonManifestFile, PluginConfig},
 };
-use yinz_server::plugin_authoring::{
-    authoring::is_script_plugin, git, manifest, resolve_explicit_plugin_path,
-};
+use yinz_server::plugin_authoring::{git, manifest, resolve_explicit_plugin_path};
 use yinz_types::{authoring::PluginCheckReport, input::layout::RunPluginLocation};
 
 pub(super) struct Targets<'a> {
@@ -22,19 +20,9 @@ pub(super) struct Targets<'a> {
     pub data: &'a Path,
 }
 
-#[derive(Clone, Copy)]
-enum SelectionMode {
-    Check,
-    UnitTest,
-    Mutation,
-}
-
-impl SelectionMode {
-    fn direct_file(self, path: &Path) -> Result<PathBuf> {
-        if matches!(self, Self::Check)
-            && !manifest::explicit(path)
-            && path.extension().is_some_and(|ext| ext == "kdl")
-        {
+impl Targets<'_> {
+    fn direct_file(&self, path: &Path) -> Result<PathBuf> {
+        if !manifest::explicit(path) && path.extension().is_some_and(|ext| ext == "kdl") {
             // Only a regular file qualifies for filename advice. Keep lookup
             // failures outside the report, as for file: URL selection.
             let metadata = std::fs::metadata(path).with_context(|| {
@@ -63,17 +51,12 @@ struct Selected {
 }
 
 impl Targets<'_> {
-    fn select(
-        &self,
-        name: Option<&str>,
-        file: Option<&Path>,
-        mode: SelectionMode,
-    ) -> Result<Option<Selected>> {
+    fn select(&self, name: Option<&str>, file: Option<&Path>) -> Result<Option<Selected>> {
         let mut alias = None;
         let mut pin = None;
         let mut selected = None;
         let path = if let Some(path) = file {
-            mode.direct_file(path)?
+            self.direct_file(path)?
         } else if let Some(name) = name {
             alias = self
                 .config
@@ -85,14 +68,6 @@ impl Targets<'_> {
                     Some(std::env::current_dir().context("resolve plugin working directory")?),
                 )
                 .context("resolve plugin URL")?;
-                // Direct Scheme URLs use the resolved filename, even for an
-                // extensionless link. The URL parser preserves a plugin.kdl leaf.
-                if let RunPluginLocation::File(path) = &url.location
-                    && is_script_plugin(path)
-                    && path.is_file()
-                {
-                    return Ok(None);
-                }
                 Some(&url)
             } else {
                 alias
@@ -117,8 +92,7 @@ impl Targets<'_> {
                         Err(error) => {
                             // Only a resolved file URL can share the direct KDL
                             // diagnostic. Keep native lookup errors on stderr.
-                            if matches!(mode, SelectionMode::Check)
-                                && alias.is_none()
+                            if alias.is_none()
                                 && let Some(NonManifestFile::Unsupported {
                                     path,
                                     regular: true,
@@ -130,8 +104,7 @@ impl Targets<'_> {
                                 return Err(error);
                             }
                         },
-                        Ok(FileSelection::Steel(_)) => return Ok(None),
-                        Ok(FileSelection::Manifest(selection)) => {
+                        Ok(selection) => {
                             let path = selection.selected.clone();
                             selected = Some(selection);
                             path
@@ -143,20 +116,14 @@ impl Targets<'_> {
                     if let Some(path) =
                         resolve_explicit_plugin_path(name, &std::env::current_dir()?)?
                     {
-                        mode.direct_file(&path)?
-                    } else if matches!(mode, SelectionMode::Check)
-                        && is_script_plugin(Path::new(name.trim()))
-                    {
-                        // Explicit managed Scheme names never probe for a manifest.
-                        // Leave name validation and diagnostics to the Scheme command.
-                        return Ok(None);
+                        self.direct_file(&path)?
                     } else {
                         manifest::managed(
                             self.dir
                                 .as_deref()
                                 .context("no plugin folder is configured")?,
                             name,
-                            matches!(mode, SelectionMode::Mutation),
+                            false,
                         )?
                     }
                 },
@@ -165,11 +132,9 @@ impl Targets<'_> {
             return Ok(None);
         };
         if !manifest::explicit(&path) {
-            if matches!(mode, SelectionMode::Check)
-                && path.extension().is_some_and(|ext| ext == "kdl")
-            {
+            if path.extension().is_some_and(|ext| ext == "kdl") {
                 anyhow::bail!(
-                    "{}: select a manifest named exactly plugin.kdl or its containing directory, or a Scheme file (.scm, .ss or .sld)",
+                    "{}: select a manifest named exactly plugin.kdl or its containing directory",
                     path.display()
                 );
             }
@@ -192,54 +157,6 @@ impl Targets<'_> {
         }))
     }
 
-    pub fn guard(&self, name: &str, operation: &str) -> Result<()> {
-        self.guard_sdk_source(name, operation)?;
-        // Unit tests check the selected leaf in testing::run and allow linked parents.
-        let mode = if operation == "test" {
-            SelectionMode::UnitTest
-        } else {
-            SelectionMode::Mutation
-        };
-        let alias = self
-            .config
-            .is_some_and(|config| config.plugins.aliases.contains_key(name));
-        match self.select(Some(name), None, mode) {
-            Ok(Some(target)) => {
-                return manifest::require_scheme(
-                    &target.selection.selected,
-                    target.pin.as_deref().map(|root| (root, name)),
-                    operation,
-                )
-            },
-            // A former alias parent replaced by a file is stale. Other I/O
-            // failures (including denied traversal) still block mutations.
-            Err(error)
-                if alias
-                    && error.is::<NonManifestFile>()
-                    && error
-                        .downcast_ref::<std::io::Error>()
-                        .is_none_or(|e| e.kind() == std::io::ErrorKind::NotADirectory) => {},
-            Err(error) => return Err(error),
-            Ok(None) => {},
-        }
-        if alias && let Some(dir) = self.dir.as_deref() {
-            // A Scheme or builtin alias does not redirect a managed mutation.
-            let destination =
-                manifest::managed(dir, name, matches!(mode, SelectionMode::Mutation))?;
-            manifest::require_scheme(&destination, None, operation)?;
-        }
-        Ok(())
-    }
-
-    pub fn guard_sdk_source(&self, name: &str, operation: &str) -> Result<()> {
-        if let Some(tag) = super::builtin_target(name, self.config)?
-            && yinz_builtins::lookup(&tag).is_some()
-        {
-            anyhow::bail!("cannot {operation} yinz:{tag}: SDK builtin has no Scheme source");
-        }
-        Ok(())
-    }
-
     pub fn check(
         &self,
         name: Option<&str>,
@@ -250,6 +167,10 @@ impl Targets<'_> {
         if file.is_none()
             && let Some(name) = name
         {
+            if let Err(error) = yinz_runtime::plugin_location::validate_path(Path::new(name)) {
+                return print_report(&manifest::failure(error.to_string()), json, None, None)
+                    .map(|_| true);
+            }
             match super::builtin_target(name, self.config) {
                 Ok(Some(tag)) => return self.check_builtin(&tag, json, handshake).map(|_| true),
                 Err(error) => {
@@ -274,7 +195,7 @@ impl Targets<'_> {
                 ).map(|_| true);
             }
         }
-        let target = match self.select(name, file, SelectionMode::Check) {
+        let target = match self.select(name, file) {
             Ok(Some(target)) => target,
             Ok(None) => {
                 if handshake {

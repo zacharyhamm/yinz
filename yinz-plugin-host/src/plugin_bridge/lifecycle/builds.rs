@@ -14,7 +14,7 @@ pub(super) enum Purpose {
 pub(super) struct Selection {
     pub config: PluginConfig,
     pub registry: Arc<crate::runner_registry::RunnerRegistry>,
-    pub runner: Result<Option<Arc<dyn Runner>>>,
+    pub runner: Result<Arc<dyn Runner>>,
     pub marker: Option<String>,
     pub reservation: Option<Reservation>,
 }
@@ -334,6 +334,17 @@ impl PluginBridge {
             );
             return Ok(());
         }
+        #[cfg(test)]
+        if config.manifest.is_none() && matches!(config.location, RunPluginLocation::File(_)) {
+            let selection = Selection {
+                registry: attempt.registry.clone(),
+                config,
+                runner: Ok(self.runner.clone()),
+                marker: None,
+                reservation: None,
+            };
+            return self.publish(attempt, selection, false);
+        }
         let result = if matches!(attempt.purpose, Purpose::Reload(_)) {
             config.reselect_manifest(
                 [
@@ -409,7 +420,6 @@ impl PluginBridge {
             .runner
             .as_ref()
             .ok()
-            .and_then(Option::as_ref)
             .and_then(|r| r.build())
             .is_none()
         {
@@ -498,7 +508,6 @@ impl PluginBridge {
         let load_cancel = pending.attempt.token.clone();
         background(self.senders.clone(), ticket, tx, move || {
             selection.runner = selection.runner.and_then(|runner| {
-                let runner = runner.context("missing build runner")?;
                 let search = (selection.registry.1)()
                     .find_map(|(key, value)| (key == "PATH").then_some(value));
                 manifest_build::run(
@@ -517,7 +526,7 @@ impl PluginBridge {
                 runner
                     .spec(&prepared, &selection.registry)
                     .context("validate build output")?;
-                Ok(Some(runner))
+                Ok(runner)
             });
             selection
         });

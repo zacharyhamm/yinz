@@ -1547,11 +1547,15 @@ fn named_explicit_config_keeps_relative_repository_base_on_client_and_server() {
     let project = root.path().join("project");
     std::fs::create_dir(&project).unwrap();
     let main = project.join("config.kdl");
-    std::fs::write(&main, r#"plugins { base repo="./tools"; }"#).unwrap();
+    std::fs::write(
+        &main,
+        r#"plugins { base repo="./tools" entrypoint="plugin.kdl"; }"#,
+    )
+    .unwrap();
     let opts = CliArgs {
         config: Some(main),
         layout_string: Some(
-            r#"plugins { panel repo="./panel-tools"; }
+            r#"plugins { panel repo="./panel-tools" entrypoint="plugin.kdl"; }
 layout { pane; }"#
                 .into(),
         ),

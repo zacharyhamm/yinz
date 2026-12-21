@@ -62,9 +62,7 @@ impl Inputs {
                     || k.starts_with("YINZ_STEEL_")
                     || matches!(
                         k.as_str(),
-                        "YINZ_COMPILATION_WORKER"
-                            | "YINZ_TEST_WORKER_GENERATION"
-                            | "YINZ_TEST_CACHE_ROOT"
+                        "YINZ_STEEL_REFERENCE" | "YINZ_STEEL_GENERATION" | "YINZ_TEST_CACHE_ROOT"
                     ))
                 .then(|| (k, v.to_string_lossy().into_owned()))
             })
@@ -82,7 +80,7 @@ impl Inputs {
         self.vars.get(key).map(String::as_str).unwrap_or("")
     }
     fn generation(&self) -> PathBuf {
-        Path::new(self.get("YINZ_TEST_CACHE_ROOT")).join("worker/yinz")
+        Path::new(self.get("YINZ_TEST_CACHE_ROOT")).join("worker/steel_reference")
     }
 }
 
@@ -149,9 +147,7 @@ pub(super) fn enter(
         || input.args == ["--exact", name]
         || input.args == [name, "--exact", "--nocapture"];
     let bare = !input.vars.keys().any(|k| {
-        k.starts_with("NEXTEST")
-            || k.starts_with("YINZ_STEEL_")
-            || k == "YINZ_TEST_WORKER_GENERATION"
+        k.starts_with("NEXTEST") || k.starts_with("YINZ_STEEL_") || k == "YINZ_STEEL_GENERATION"
     });
     if case == Rescue && !exact {
         return Err(Refusal::Isolation);
@@ -214,7 +210,7 @@ pub(super) fn enter(
         }
         let worker = input.generation();
         if !fs::symlink_metadata(&worker).is_ok_and(|m| m.is_file())
-            || ["YINZ_COMPILATION_WORKER", "YINZ_TEST_WORKER_GENERATION"]
+            || ["YINZ_STEEL_REFERENCE", "YINZ_STEEL_GENERATION"]
                 .iter()
                 .any(|k| Path::new(get(k)) != worker)
         {

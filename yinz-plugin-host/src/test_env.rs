@@ -33,7 +33,6 @@ pub(crate) fn test_env() -> PluginEnv {
         builtin_sdk: false,
         detached_callback_owner: None,
         registry: Default::default(),
-        current_registry: Default::default(),
         worker_image: None,
         manifest_attempt: Default::default(),
         runner: None,

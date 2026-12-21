@@ -31,9 +31,9 @@ fn session_generation_keeps_missing_builtins_missing_after_publication() {
     let data = tempfile::tempdir().unwrap();
     fs::create_dir(data.path().join("plugins")).unwrap();
     let generation = pin_session_generation(data.path()).unwrap();
-    let entry = data.path().join("plugins/builtins/sample.scm");
+    let entry = data.path().join("plugins/builtins/web/static/sample.js");
     assert!(!source_path(&entry).unwrap().exists());
-    fs::create_dir(entry.parent().unwrap()).unwrap();
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
     fs::write(&entry, "new release").unwrap();
     let retained = source_path(&entry).unwrap();
     assert_ne!(retained, entry);
@@ -50,10 +50,10 @@ fn session_generation_keeps_missing_builtins_missing_after_publication() {
 fn session_generation_preserves_live_edits_then_pins_old_sources_after_exchange() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
-    fs::create_dir_all(&root).unwrap();
-    let entry = root.join("sample.scm");
+    fs::create_dir_all(root.join("web/static")).unwrap();
+    let entry = root.join("web/static/sample.js");
     fs::write(&entry, "old").unwrap();
-    fs::write(root.join("dependency.scm"), "dependency old").unwrap();
+    fs::write(root.join("web/static/dependency.js"), "dependency old").unwrap();
     let generation = pin_session_generation(data.path()).unwrap();
     assert_eq!(source_path(&entry).unwrap(), entry);
     fs::write(&entry, "edited old").unwrap();
@@ -64,18 +64,21 @@ fn session_generation_preserves_live_edits_then_pins_old_sources_after_exchange(
     );
     let backup = data.path().join("retired");
     fs::rename(&root, &backup).unwrap();
-    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(root.join("web/static")).unwrap();
     fs::write(&entry, "new").unwrap();
-    fs::write(root.join("dependency.scm"), "dependency new").unwrap();
+    fs::write(root.join("web/static/dependency.js"), "dependency new").unwrap();
     fs::remove_dir_all(backup).unwrap();
     let retained = source_path(&entry).unwrap();
     assert_ne!(retained, entry);
     assert_eq!(fs::read_to_string(&retained).unwrap(), "edited old");
     assert_eq!(
-        fs::read_to_string(retained.parent().unwrap().join("dependency.scm")).unwrap(),
+        fs::read_to_string(retained.parent().unwrap().join("dependency.js")).unwrap(),
         "dependency old"
     );
-    assert_eq!(source_path(&root.join("sample.scm")).unwrap(), retained);
+    assert_eq!(
+        source_path(&root.join("web/static/sample.js")).unwrap(),
+        retained
+    );
     drop(generation);
     assert!(!retained.exists());
     assert_eq!(source_path(&entry).unwrap(), entry);
@@ -90,13 +93,13 @@ fn session_generation_preserves_live_edits_then_pins_old_sources_after_exchange(
 fn session_generation_remembers_removed_builtin_entrypoints_and_rejects_escapes() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
-    fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("sample.scm"), "old").unwrap();
+    fs::create_dir_all(root.join("web/static")).unwrap();
+    fs::write(root.join("web/static/sample.js"), "old").unwrap();
     let _generation = pin_session_generation(data.path()).unwrap();
     fs::rename(&root, data.path().join("retired")).unwrap();
     fs::create_dir(&root).unwrap();
     assert_eq!(
-        fs::read_to_string(source_path(&root.join("sample.scm")).unwrap()).unwrap(),
+        fs::read_to_string(source_path(&root.join("web/static/sample.js")).unwrap()).unwrap(),
         "old"
     );
     assert!(source_path(&root.join("../secret.scm")).is_err());
@@ -108,8 +111,8 @@ fn session_generation_reads_read_only_installation_without_sidecar() {
     let data = tempfile::tempdir().unwrap();
     let plugins = data.path().join("plugins");
     let root = plugins.join("builtins");
-    fs::create_dir_all(&root).unwrap();
-    let entry = root.join("sample.scm");
+    fs::create_dir_all(root.join("web/static")).unwrap();
+    let entry = root.join("web/static/sample.js");
     fs::write(&entry, "read-only builtin").unwrap();
     fs::set_permissions(&entry, fs::Permissions::from_mode(0o444)).unwrap();
     for directory in [&root, &plugins, data.path()] {
@@ -117,7 +120,7 @@ fn session_generation_reads_read_only_installation_without_sidecar() {
     }
     // Restore directory permissions even if pinning failed, so cleanup can run.
     let result = pin_session_generation(data.path()).and_then(|generation| {
-        let contents = fs::read_to_string(source_path(&root.join("sample.scm"))?)?;
+        let contents = fs::read_to_string(source_path(&root.join("web/static/sample.js"))?)?;
         Ok((generation, contents))
     });
     for directory in [data.path(), &plugins, &root] {
@@ -241,8 +244,8 @@ fn nested_static_assets_survive_exchange_without_unserved_records() {
 fn deferred_access_keeps_the_removed_inode_and_releases_the_generation() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("plugins/builtins");
-    let entry = root.join("sample.scm");
-    fs::create_dir_all(&root).unwrap();
+    let entry = root.join("web/static/sample.js");
+    fs::create_dir_all(root.join("web/static")).unwrap();
     fs::write(&entry, "A").unwrap();
     let pin = pin_session_generation(data.path()).unwrap();
     let other_pin = pin_session_generation(data.path()).unwrap();
@@ -252,7 +255,7 @@ fn deferred_access_keeps_the_removed_inode_and_releases_the_generation() {
     for bytes in ["B", "C"] {
         let backup = data.path().join("backup");
         fs::rename(&root, &backup).unwrap();
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(root.join("web/static")).unwrap();
         fs::write(&entry, bytes).unwrap();
         fs::remove_dir_all(backup).unwrap();
     }
@@ -285,16 +288,16 @@ fn replaced_directory_path_cannot_redirect_snapshot_descent() {
     let root = temp.path().join("builtins");
     let retired = temp.path().join("retired");
     let outside = temp.path().join("outside");
-    fs::create_dir_all(root.join("frontend")).unwrap();
+    fs::create_dir_all(root.join("static")).unwrap();
     fs::create_dir(&outside).unwrap();
-    fs::write(root.join("frontend/source.scm"), "confined").unwrap();
+    fs::write(root.join("static/source.js"), "confined").unwrap();
     fs::write(outside.join("app.js"), "outside").unwrap();
     fs::write(outside.join("escape.scm"), "outside").unwrap();
 
     let mut retained = Vec::new();
     let directory = crate::fs_beneath::open_root(&root).unwrap();
     walk_sources(&directory, Path::new(""), 0, &mut 0, &mut |path, entry| {
-        if path == Path::new("frontend") {
+        if path == Path::new("static") {
             fs::rename(root.join(path), &retired).unwrap();
             std::os::unix::fs::symlink(&outside, root.join(path)).unwrap();
         }
@@ -308,11 +311,13 @@ fn replaced_directory_path_cannot_redirect_snapshot_descent() {
     .unwrap();
     assert_eq!(
         retained,
-        vec![(PathBuf::from("frontend/source.scm"), "confined".into())]
+        vec![(PathBuf::from("static/source.js"), "confined".into())]
     );
-    assert!(fingerprint(&directory).unwrap().is_empty());
+    assert!(
+        matches!(fingerprint(&directory).unwrap().as_slice(), [(path, Err(WebAssetIssue::SpecialFile))] if path == Path::new("static"))
+    );
     let retained = snapshot(Some(&directory), &root).unwrap();
-    assert!(!retained.root.join("frontend").exists());
+    assert!(!retained.root.join("static").exists());
 }
 
 #[test]
@@ -326,8 +331,8 @@ fn session_generation_distinguishes_invalid_roots_and_retains_servable_bytes() {
     std::os::unix::fs::symlink(data.path(), &root).unwrap();
     assert!(pin_session_generation(data.path()).is_err());
     fs::remove_file(&root).unwrap();
-    fs::create_dir(&root).unwrap();
-    let entry = root.join("sample.scm");
+    fs::create_dir_all(root.join("web/static")).unwrap();
+    let entry = root.join("web/static/sample.js");
     fs::write(&entry, "old").unwrap();
     let pin = pin_session_generation(data.path()).unwrap();
     let records = root.join("private-records");
@@ -351,9 +356,15 @@ fn session_generation_distinguishes_invalid_roots_and_retains_servable_bytes() {
         .unwrap()
         .set_len(9 * 1024 * 1024)
         .unwrap();
-    let error = format!("{:#}", source_path(&entry).unwrap_err());
-    assert!(error.contains("builtin source generation exceeds source limits"));
-    assert!(error.contains(scheme.to_str().unwrap()));
+    let directory = crate::fs_beneath::open_root(&root).unwrap();
+    let before = fingerprint(&directory).unwrap();
+    assert_eq!(source_path(&entry).unwrap(), entry);
+    fs::write(&scheme, "edited").unwrap();
+    assert!(before == fingerprint(&directory).unwrap());
+    File::create(&scheme)
+        .unwrap()
+        .set_len(9 * 1024 * 1024)
+        .unwrap();
     let backup = data.path().join("backup");
     fs::rename(&root, &backup).unwrap();
     fs::create_dir(&root).unwrap();
@@ -362,10 +373,10 @@ fn session_generation_distinguishes_invalid_roots_and_retains_servable_bytes() {
         fs::metadata(source_path(&custom).unwrap()).unwrap().len(),
         WEB_ASSET_FILE_LIMIT + 1
     );
+    assert!(!source_path(&scheme).unwrap().exists());
     drop(pin);
     fs::remove_dir(&root).unwrap();
     fs::rename(&backup, &root).unwrap();
-    assert!(pin_session_generation(data.path()).is_err());
-    fs::remove_file(scheme).unwrap();
+    assert_eq!(fs::metadata(&scheme).unwrap().len(), 9 * 1024 * 1024);
     pin_session_generation(data.path()).unwrap();
 }

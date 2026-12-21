@@ -1689,9 +1689,9 @@ fn set_hook_is_a_hooks_fragment() {
         )
     };
     assert_eq!(
-        set_hook("agent_exit", "file:my-hook.scm").unwrap(),
+        set_hook("agent_exit", "file:my-hook/plugin.kdl").unwrap(),
         vec![Action::Reconfigure {
-            config: "hooks {\n    agent_exit \"file:my-hook.scm\"\n}\n".to_owned(),
+            config: "hooks {\n    agent_exit \"file:my-hook/plugin.kdl\"\n}\n".to_owned(),
             write_to_disk: false,
         }]
     );
@@ -1702,29 +1702,31 @@ fn set_hook_is_a_hooks_fragment() {
             write_to_disk: false,
         }]
     );
-    assert!(set_hook("agent_exit", "file:quote\"d.scm").unwrap()[0]
-        .to_string()
-        .contains("Reconfigure"));
+    assert!(
+        set_hook("agent_exit", "file:quote\"d/plugin.kdl").unwrap()[0]
+            .to_string()
+            .contains("Reconfigure")
+    );
     assert_eq!(
         set_hook("agent_exit", "file:old.lua").unwrap_err(),
         "the config fragment does not parse: Failed to parse hook plugin: \
          Failed to parse plugin location file:old.lua: \
-         Lua plugins are no longer supported (file:old.lua); migrate to Steel Scheme"
+         Lua plugins are no longer supported (file:old.lua). Migrate to plugin.kdl"
     );
-    let refused = set_hook("on_coffee", "file:x.scm").unwrap_err();
+    let refused = set_hook("on_coffee", "file:x/plugin.kdl").unwrap_err();
     assert!(refused.contains("agent_exit"), "{refused}");
     // Every point the config knows, the CLI accepts - and the near miss is refused.
     for point in yinz_types::input::hooks::HookPoint::ALL {
-        let actions = set_hook(point.as_str(), "file:x.scm").unwrap();
+        let actions = set_hook(point.as_str(), "file:x/plugin.kdl").unwrap();
         assert_eq!(
             actions,
             vec![Action::Reconfigure {
-                config: format!("hooks {{\n    {point} \"file:x.scm\"\n}}\n"),
+                config: format!("hooks {{\n    {point} \"file:x/plugin.kdl\"\n}}\n"),
                 write_to_disk: false,
             }]
         );
     }
-    let refused = set_hook("agent_started", "file:x.scm").unwrap_err();
+    let refused = set_hook("agent_started", "file:x/plugin.kdl").unwrap_err();
     assert!(refused.contains("agent_start,"), "{refused}");
 }
 
@@ -2940,7 +2942,7 @@ fn remote_plugin_locations_resolve_against_an_explicit_cwd() {
         "--cwd",
         "/srv/project",
         "--plugin",
-        "file:relative/plugin.scm",
+        "file:relative/plugin.kdl",
     ])
     .unwrap();
     let Some(crate::args::Command::Action(action)) = parsed.command else {
@@ -2953,7 +2955,7 @@ fn remote_plugin_locations_resolve_against_an_explicit_cwd() {
     assert_eq!(
         plugin.get_run_plugin().unwrap().location,
         yinz_types::input::layout::RunPluginLocation::File(
-            "/srv/project/relative/plugin.scm".into()
+            "/srv/project/relative/plugin.kdl".into()
         )
     );
 }
@@ -2965,7 +2967,7 @@ fn remote_plugin_locations_do_not_resolve_local_files() {
         "action",
         "launch-plugin",
         "--",
-        "file:relative/plugin.scm",
+        "file:relative/plugin.kdl",
     ])
     .unwrap();
     let Some(crate::args::Command::Action(action)) = parsed.command else {
@@ -2978,7 +2980,7 @@ fn remote_plugin_locations_do_not_resolve_local_files() {
     let run = plugin.get_run_plugin().unwrap();
     assert_eq!(
         run.location,
-        yinz_types::input::layout::RunPluginLocation::File("relative/plugin.scm".into())
+        yinz_types::input::layout::RunPluginLocation::File("relative/plugin.kdl".into())
     );
     assert_eq!(*cwd, None);
 }

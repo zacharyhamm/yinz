@@ -136,6 +136,7 @@ impl WorkerRuntime {
         self.wire.as_ref().map(v::Session::ready)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn initialize(
         &mut self,
         identity: Initialization,
@@ -612,7 +613,7 @@ impl WorkerRuntime {
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
-        let owner = Self::test_owner(binary, "yinz")?;
+        let owner = Self::test_owner(binary, "steel_reference")?;
         let mut worker =
             Self::launch_command(Command::new(binary), true, Default::default(), host, sink)?;
         worker.owner = Some(owner);
@@ -633,7 +634,7 @@ impl WorkerRuntime {
             "wrong retained image"
         );
         let keys: &[&str] = match name {
-            "yinz" => &["YINZ_COMPILATION_WORKER", "YINZ_TEST_WORKER_GENERATION"],
+            "steel_reference" => &["YINZ_STEEL_REFERENCE", "YINZ_STEEL_GENERATION"],
             "steel_history" => &["YINZ_STEEL_HISTORY"],
             _ => bail!("unexpected test worker"),
         };

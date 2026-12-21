@@ -136,7 +136,7 @@ fn named_main_reload_preserves_repository_base_and_discovers_new_drop_ins() {
     let project = root.path().join("project");
     std::fs::create_dir(&project).unwrap();
     let main = project.join("config.kdl");
-    let text = r#"plugins { local repo="./tools"; }"#;
+    let text = r#"plugins { local repo="./tools" entrypoint="plugin.kdl"; }"#;
     std::fs::write(&main, text).unwrap();
     let home = root.path().join("home");
     let search = ConfigSearch::new(
@@ -202,7 +202,7 @@ fn named_first_run_watcher_publishes_site_and_user_layers_together() {
     fs::create_dir(site.join("layouts")).unwrap();
     let layout = |padding| {
         format!(
-            "layout {{ pane; }}\nterminal {{ padding {padding}; }}\nplugins {{ layout_local repo=\"./tools\"; }}"
+            "layout {{ pane; }}\nterminal {{ padding {padding}; }}\nplugins {{ layout_local repo=\"./tools\" entrypoint=\"plugin.kdl\"; }}"
         )
     };
     fs::write(site.join("layouts/siteboard.kdl"), layout(2)).unwrap();
@@ -321,12 +321,12 @@ fn named_first_run_watcher_uses_user_repository_base_for_layout_dir_override() {
     fs::write(
         site.join("config.d/site.kdl"),
         r#"default_layout "siteboard"
-plugins { from_site repo="./site-tools"; }"#,
+plugins { from_site repo="./site-tools" entrypoint="plugin.kdl"; }"#,
     )
     .unwrap();
     let layout = |padding| {
         format!(
-            "layout {{ pane; }}\nterminal {{ padding {padding}; }}\nplugins {{ from_layout repo=\"./tools\"; }}"
+            "layout {{ pane; }}\nterminal {{ padding {padding}; }}\nplugins {{ from_layout repo=\"./tools\" entrypoint=\"plugin.kdl\"; }}"
         )
     };
     fs::write(site.join("layouts/siteboard.kdl"), layout(2)).unwrap();

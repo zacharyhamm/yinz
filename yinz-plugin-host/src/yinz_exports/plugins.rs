@@ -310,6 +310,7 @@ pub(super) fn check_plugin(
     use yinz_plugin_authoring::manifest;
     use yinz_types::authoring::PluginCheckMode;
     let declared = std::path::Path::new(name.trim());
+    yinz_runtime::plugin_location::validate_path(declared)?;
     if mode == PluginCheckMode::Syntax && manifest::explicit(declared) {
         yinz_plugin_authoring::authoring::validated_name(&name).map_err(|e| anyhow!(e))?;
         return Ok(TypedReply::PluginCheck(manifest::syntax(declared, &source)));
@@ -319,42 +320,36 @@ pub(super) fn check_plugin(
         .clone()
         .or_else(|| env.paths.config().default_user_plugin_dir())
         .context("no plugin folder is configured; set user_plugin_dir")?;
-    let path = if mode == PluginCheckMode::Syntax {
-        yinz_plugin_authoring::authoring::resolve_plugin_file(&dir, &name)
-            .map_err(|e| anyhow!(e))?
-    } else {
-        manifest::managed(&dir, &name, true)?
-    };
+    let path = manifest::managed(&dir, &name, true)?;
+    if mode == PluginCheckMode::Syntax {
+        return Ok(TypedReply::PluginCheck(manifest::syntax(&path, &source)));
+    }
     // Semantic checks may read imports. Refuse symlinks in either authoring component.
     if path.is_symlink() || path.parent().is_some_and(std::path::Path::is_symlink) {
         return Err(anyhow!(
             "plugin file or folder is a symlink; refusing to check"
         ));
     }
-    if manifest::explicit(&path) {
-        let report = if mode == PluginCheckMode::Format {
-            manifest::format_refusal(&path, &source)
-        } else {
-            match yinz_config::plugins::ManifestSelection::new(path) {
-                Ok(selection) => {
-                    let path = (env.registry.1)()
-                        .find(|(k, _)| k == "PATH")
-                        .map(|(_, v)| v);
-                    manifest::check(
-                        &selection,
-                        None,
-                        Some(&source),
-                        &env.registry.0,
-                        path.as_deref(),
-                    )
-                    .0
-                },
-                Err(error) => manifest::failure(format!("{error:#}")),
-            }
-        };
-        return Ok(TypedReply::PluginCheck(report));
-    }
-    let report = crate::plugin_authoring::check_source(&path, &source, mode, env.paths.cache_dir());
+    let report = if mode == PluginCheckMode::Format {
+        manifest::format_refusal(&path, &source)
+    } else {
+        match yinz_config::plugins::ManifestSelection::new(path) {
+            Ok(selection) => {
+                let path = (env.registry.1)()
+                    .find(|(k, _)| k == "PATH")
+                    .map(|(_, v)| v);
+                manifest::check(
+                    &selection,
+                    None,
+                    Some(&source),
+                    &env.registry.0,
+                    path.as_deref(),
+                )
+                .0
+            },
+            Err(error) => manifest::failure(format!("{error:#}")),
+        }
+    };
     Ok(TypedReply::PluginCheck(report))
 }
 

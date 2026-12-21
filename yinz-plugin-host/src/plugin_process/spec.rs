@@ -1,5 +1,6 @@
 //! A spec is consumed once, on the owning thread. Command recipes use public v1.
 use super::*;
+#[cfg(test)]
 use crate::steel;
 use std::{ffi::OsString, path::PathBuf};
 use yinz_runtime::{builtins::BUILTIN_SDK_RUNNER_ARG, own_binary::VerifiedImage};
@@ -13,6 +14,7 @@ pub(crate) struct RunnerSpec {
 }
 
 pub(crate) enum Recipe {
+    #[cfg(test)]
     Steel(steel::Spec),
     BuiltinSdk {
         tag: &'static str,
@@ -28,10 +30,12 @@ pub(crate) enum Recipe {
 }
 
 pub(super) enum Module {
+    #[cfg(test)]
     Steel(steel::Module),
     Command(Payload),
 }
 pub(super) enum Launch {
+    #[cfg(test)]
     Steel(steel::Launch),
     Command {
         server_environment: fn() -> std::env::VarsOs,
@@ -46,7 +50,7 @@ pub(super) enum Launch {
 impl Recipe {
     pub(super) fn prepare(
         self,
-        path: &Path,
+        _path: &Path,
         env: &PluginEnv,
         worker: Option<&str>,
     ) -> Result<(Module, Launch, v::Role)> {
@@ -54,8 +58,9 @@ impl Recipe {
             v::Role::Worker(v::Worker { name: name.into() })
         });
         let (module, launch) = match self {
+            #[cfg(test)]
             Self::Steel(spec) => {
-                let module = spec.prepare(path, env)?;
+                let module = spec.prepare(_path, env)?;
                 (
                     Module::Steel(module),
                     Launch::Steel(steel::Launch::resolve(env)?),
@@ -98,7 +103,9 @@ impl Recipe {
     }
     fn prepare_command(self, image: Option<Arc<VerifiedImage>>) -> Result<(Module, Launch)> {
         match self {
-            Self::Steel(_) | Self::BuiltinSdk { .. } => bail!("expected ordinary runner"),
+            #[cfg(test)]
+            Self::Steel(_) => bail!("expected ordinary runner"),
+            Self::BuiltinSdk { .. } => bail!("expected ordinary runner"),
             Self::Command {
                 server_environment,
                 env: overlay,
@@ -137,6 +144,7 @@ impl Launch {
         report: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Client> {
         match self {
+            #[cfg(test)]
             Self::Steel(launch) => launch.start(cancel, host, report),
             Self::Command {
                 server_environment,
@@ -176,6 +184,7 @@ impl Module {
         identity: Initialization,
     ) -> Result<Outcome<(), EvalError>> {
         match self {
+            #[cfg(test)]
             Self::Steel(module) => module.initialize(worker, identity),
             Self::Command(payload) => worker.initialize(identity, payload),
         }
@@ -212,8 +221,13 @@ pub fn probe_manifest(
     };
     let spec =
         RunnerRegistry(runners.clone(), std::env::vars_os).resolve(name, &path, input, &[])?;
-    let (Module::Command(payload), command) = spec.recipe.prepare_command(None)? else {
-        bail!("expected command payload")
+    let (module, command) = spec.recipe.prepare_command(None)?;
+    #[cfg(not(test))]
+    let Module::Command(payload) = module;
+    #[cfg(test)]
+    let payload = match module {
+        Module::Command(payload) => payload,
+        Module::Steel(_) => bail!("expected command payload"),
     };
     let identity = Initialization {
         plugin: v::Plugin {

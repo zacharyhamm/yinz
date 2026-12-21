@@ -16,24 +16,9 @@ use yinz_config::plugins::PluginConfig;
 use yinz_runtime::errors::prelude::*;
 pub(crate) use yinz_steel::modules::SourceRoot;
 use yinz_types::input::layout::RunPluginLocation;
-use yinz_types::pane_declaration::PaneDeclaration;
 
 pub(crate) fn read_entry(root: &SourceRoot) -> Result<String> {
     root.read_entry()
-}
-
-/// The installed test harness asks for the complete-prefix scan after evaluation.
-pub(crate) fn pane_declaration(source: &str) -> Result<PaneDeclaration> {
-    yinz_steel::manifest::pane_declaration(source)
-}
-
-pub(crate) fn resolve_from_root(root: &SourceRoot, relative: &Path) -> Result<()> {
-    root.resolve_from_root(relative)?;
-    Ok(())
-}
-
-pub(crate) fn copy_to(root: &mut SourceRoot, home: &Path, destination: &Path) -> Result<PathBuf> {
-    root.copy_to(home, destination)
 }
 
 #[derive(Debug)]
@@ -178,7 +163,11 @@ fn resolve_script_source<'a>(
     let directories: Vec<_> = directories.into_iter().collect();
     #[cfg(test)]
     crate::plugin_process::preparation_observation::resolved(&plugin_config.path);
-    let (path, source) = plugin_config.resolve_source_in(directories.iter().copied())?;
+    let path = std::iter::once(plugin_config.path.clone())
+        .chain(plugin_config.fallback_paths(directories.iter().copied()))
+        .find(|path| path.exists())
+        .context("missing test fixture")?;
+    let source = read_entry(&source_root(&path, None)?)?;
     let canonical = path
         .canonicalize()
         .context("resolve selected plugin entrypoint")?;
@@ -243,15 +232,48 @@ fn resolve_script_source<'a>(
     }
     #[cfg(test)]
     crate::plugin_process::preparation_observation::resolved(&plugin_config.path);
-    let (checked, source) = plugin_config.resolve_source_in(directories)?;
-    anyhow::ensure!(
-        checked == path,
-        "installed plugin selection changed during lookup"
-    );
+    let source = read_entry(&source_root(&path, None)?)?;
     recheck()?;
     Ok(ScriptSource {
         path: canonical,
         source: source.into(),
         guard,
     })
+}
+
+// Only unit tests can inject a reference guest. No selector, file contents or
+// environment variable can opt a real plugin into this runner.
+static FIXTURES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn fixture(path: &Path) -> RunPluginLocation {
+    let key = path.with_extension("reference");
+    FIXTURES
+        .lock()
+        .unwrap()
+        .insert(key.clone(), path.to_owned());
+    RunPluginLocation::File(key)
+}
+
+pub(crate) fn lookup_fixture(run: &yinz_types::input::layout::RunPlugin) -> Option<PluginConfig> {
+    let RunPluginLocation::File(key) = &run.location else {
+        return None;
+    };
+    let mut config = reference_config(FIXTURES.lock().unwrap().get(key)?.clone());
+    config.initial_userspace_configuration = run.configuration.clone();
+    Some(config)
+}
+
+pub(crate) fn reference_config(path: PathBuf) -> PluginConfig {
+    PluginConfig {
+        location: RunPluginLocation::File(path.clone()),
+        path,
+        initial_userspace_configuration: Default::default(),
+        _allow_exec_host_cmd: false,
+        initial_cwd: None,
+        relative_path: None,
+        repository_root: None,
+        installed_commit: None,
+        manifest: None,
+    }
 }

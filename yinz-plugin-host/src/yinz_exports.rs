@@ -202,11 +202,6 @@ fn supports_providers(env: &PluginEnv) -> bool {
             .manifest
             .as_ref()
             .is_some_and(|manifest| manifest.runner.is_some())
-        || yinz_plugin_authoring::authoring::is_script_plugin(
-            env.resolved_source_path
-                .as_deref()
-                .unwrap_or(&env.plugin_config.path),
-        )
 }
 
 /// Run one host command on behalf of a plugin, after checking that the plugin is permitted to.
@@ -616,12 +611,12 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::TestPlugin {
                 name,
-                options,
+                options: _,
                 request_id,
             } => {
-                crate::testing::start(env, name, options, request_id)?;
+                crate::testing::refuse_test(env, &request_id, Some(&name))?;
             },
-            PluginCommand::CancelPluginTest(id) => crate::testing::cancel(env, &id),
+            PluginCommand::CancelPluginTest(id) => crate::testing::refuse_test(env, &id, None)?,
             PluginCommand::CheckPlugin { name, source, mode } => {
                 return finish(check_plugin(env, name, source, mode)).map_err(guest_error)
             },

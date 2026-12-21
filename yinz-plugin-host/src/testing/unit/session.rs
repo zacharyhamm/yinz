@@ -45,13 +45,14 @@ fn bounded_post_shutdown_diagnostics_keep_the_owned_pid() {
         format!("{}\npost-shutdown evidence\n", "x".repeat(OUTPUT_LIMIT)),
     )
     .unwrap();
-    let mut case = failed(
-        "early exit".into(),
-        PluginTestKind::Integration,
-        anyhow!("assertion"),
-    );
-    case.error = Some("assertion".repeat(OUTPUT_LIMIT));
-    case.output = "case output".repeat(OUTPUT_LIMIT);
+    let mut case = PluginTestResult {
+        name: "early exit".into(),
+        kind: PluginTestKind::Integration,
+        status: "failed".into(),
+        duration_ms: 0,
+        error: Some("assertion".repeat(OUTPUT_LIMIT)),
+        output: "case output".repeat(OUTPUT_LIMIT),
+    };
     session.finish(&mut case, None, &AtomicBool::new(false));
     let error = case.error.unwrap();
     assert!(error.len() <= OUTPUT_LIMIT && error.starts_with("assertion"));
@@ -178,192 +179,6 @@ fn cancellation_never_extends_the_normal_limit() {
 }
 
 #[test]
-fn locations_preserve_paths_and_confine_targets() {
-    let root = tempfile::tempdir().unwrap();
-    let entry = root.path().join("case.test.scm");
-    fs::write(&entry, "").unwrap();
-    let loader = super::super::steel::Sources {
-        entry: entry.clone(),
-        root: root.path().canonicalize().unwrap(),
-    };
-    let entry_url = url::Url::from_file_path(entry.canonicalize().unwrap()).unwrap();
-    let controller = Controller::new(root.path().to_owned(), vec![]);
-    for builtin in yinz_runtime::builtins::registrations() {
-        let target = format!("yinz:{}", builtin.tag);
-        assert_eq!(controller.location(&target, &loader).unwrap(), target);
-    }
-    for name in [
-        "space here",
-        "日本語",
-        "hash#",
-        "query?",
-        "%23",
-        "%2523",
-        "reader 日本 #?%23%2523",
-    ] {
-        let path = root.path().join(format!("{name}.scm"));
-        fs::write(&path, "").unwrap();
-        let path = path.canonicalize().unwrap();
-        let url = url::Url::from_file_path(&path).unwrap();
-        for target in [
-            url.to_string(),
-            format!("./{}", url.path().rsplit('/').next().unwrap()),
-        ] {
-            let resolved = controller.location(&target, &loader).unwrap();
-            assert_eq!(resolved, url.as_str());
-            assert_eq!(
-                yinz_runtime::plugin_location::parse_plugin_location(&resolved, None).unwrap(),
-                yinz_types::input::layout::RunPluginLocation::File(path.clone())
-            );
-        }
-    }
-    for name in ["other.wasm", "other.txt"] {
-        fs::write(root.path().join(name), "").unwrap();
-    }
-    let outside = tempfile::tempdir().unwrap();
-    let external = outside.path().join("external.scm");
-    fs::write(&external, "").unwrap();
-    std::os::unix::fs::symlink(&external, root.path().join("escape.scm")).unwrap();
-    let external = url::Url::from_file_path(external).unwrap();
-    for target in [
-        "yinz:missing",
-        "yinz:file-finder?x",
-        "yinz:file-finder#x",
-        "file-finder",
-        "../outside.scm",
-        "./escape.scm",
-        "https://example.com/plugin.scm",
-        "./other.wasm",
-        "./other.txt",
-        "./case.test.scm?x",
-        "./case.test.scm#x",
-        "yinz:plugin",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .chain([
-        format!("{}?x", entry_url),
-        format!("{}#x", entry_url),
-        entry_url.make_relative(&external).unwrap(),
-        external.to_string(),
-    ]) {
-        assert!(controller.location(&target, &loader).is_err(), "{target}");
-    }
-}
-
-#[test]
-fn copied_plugins_cannot_follow_a_replaced_disposable_home() {
-    let root = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("main.scm"), "(void)").unwrap();
-    let mut source =
-        yinz_steel::modules::SourceRoot::file(&root.path().join("main.scm"), None).unwrap();
-    std::os::unix::fs::symlink(outside.path(), root.path().join("home")).unwrap();
-    let controller = Controller::new(root.path().to_owned(), vec![]);
-    assert!(controller.copy_plugin(&mut source, "copy").is_err());
-    assert!(!outside.path().join("copy").exists());
-}
-
-#[test]
-fn copied_plugins_keep_their_root_and_reject_unconfined_descriptors() {
-    use std::os::unix::{ffi::OsStrExt, fs::symlink};
-    use yinz_types::input::git_plugin::{GitPlugin, GitRevision};
-
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path().canonicalize().unwrap();
-    let home = root.join("home");
-    fs::create_dir(&home).unwrap();
-    fs::create_dir(root.join("src")).unwrap();
-    fs::write(root.join("src/main.scm"), "(require \"../shared.scm\")").unwrap();
-    fs::write(root.join("shared.scm"), "(provide value) (define value 42)").unwrap();
-    let loader = super::super::steel::Sources {
-        entry: root.join("src/main.scm"),
-        root: root.clone(),
-    };
-    let mut source = yinz_steel::modules::SourceRoot::file(&loader.entry, Some(&root)).unwrap();
-    let controller = Controller::new(root.clone(), vec![]);
-    let copied = controller
-        .copy_plugin(&mut source, "日本 copy #?%23")
-        .unwrap();
-    let plugin = yinz_runtime::plugin_location::git_plugin_from_descriptor(&copied).unwrap();
-    let repository = home.join("日本 copy #?%23");
-    assert_eq!(plugin.repo, repository.to_str().unwrap());
-    assert_eq!(plugin.entrypoint, Path::new("src/main.scm"));
-    assert_eq!(plugin.revision, None);
-    assert_eq!(controller.location(&copied, &loader).unwrap(), copied);
-    assert_eq!(
-        fs::read_to_string(repository.join("shared.scm")).unwrap(),
-        fs::read_to_string(root.join("shared.scm")).unwrap()
-    );
-
-    fs::create_dir(home.join("src")).unwrap();
-    fs::write(home.join("src/main.scm"), "").unwrap();
-    fs::create_dir_all(root.join("home-sibling/src")).unwrap();
-    fs::write(root.join("home-sibling/src/main.scm"), "").unwrap();
-    fs::create_dir(repository.join("directory.scm")).unwrap();
-    fs::write(repository.join("other.txt"), "").unwrap();
-    symlink(&repository, home.join("internal-link")).unwrap();
-    symlink(&root, home.join("external-link")).unwrap();
-    symlink(
-        repository.join("src/main.scm"),
-        repository.join("internal.scm"),
-    )
-    .unwrap();
-    symlink(root.join("src/main.scm"), repository.join("external.scm")).unwrap();
-    let fifo = repository.join("pipe.scm");
-    let fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    for repo in [
-        home.clone(),
-        root.clone(),
-        root.join("home-sibling"),
-        home.join("internal-link"),
-        home.join("external-link"),
-        home.join("../home-sibling"),
-        home.join("missing/../日本 copy #?%23"),
-        PathBuf::from("./relative"),
-        PathBuf::from("https://example.com/plugins.git"),
-    ] {
-        let descriptor = GitPlugin {
-            repo: repo.to_str().unwrap().to_owned(),
-            entrypoint: "src/main.scm".into(),
-            revision: None,
-        }
-        .descriptor();
-        assert!(
-            controller.location(&descriptor, &loader).is_err(),
-            "{descriptor}"
-        );
-    }
-    for entrypoint in [
-        "../shared.scm",
-        "/main.scm",
-        "directory.scm",
-        "pipe.scm",
-        "internal.scm",
-        "external.scm",
-        "other.txt",
-        "missing.scm",
-    ] {
-        let descriptor = GitPlugin {
-            entrypoint: entrypoint.into(),
-            ..plugin.clone()
-        }
-        .descriptor();
-        assert!(
-            controller.location(&descriptor, &loader).is_err(),
-            "{descriptor}"
-        );
-    }
-    let pinned = GitPlugin {
-        revision: Some(GitRevision::Branch("main".into())),
-        ..plugin
-    }
-    .descriptor();
-    assert!(controller.location(&pinned, &loader).is_err());
-}
-
-#[test]
 fn raw_actions_cannot_launch_or_reconfigure() {
     let root = tempfile::tempdir().unwrap();
     let mut controller = Controller::new(root.path().to_owned(), vec![]);
@@ -385,12 +200,7 @@ fn raw_actions_cannot_launch_or_reconfigure() {
 #[test]
 fn disposable_sessions_do_not_schedule_durable_metadata_checkpoints() {
     let mut session = OwnedSession::new(crate::testing::fixture_data().path(), None).unwrap();
-    let entry = session.root().join("case.test.scm");
-    fs::write(&entry, "").unwrap();
-    let loader = super::super::steel::Sources {
-        entry: entry.clone(),
-        root: session.root().canonicalize().unwrap(),
-    };
+    let loader = NativePaths(session.root().to_owned());
     let mut controller = Controller::new(session.root().to_owned(), vec![]);
     controller.call("start", json!({}), &loader).unwrap();
     session.shutdown(&AtomicBool::new(false)).unwrap();
@@ -409,12 +219,7 @@ fn disposable_sessions_do_not_schedule_durable_metadata_checkpoints() {
 fn test_agent_requests_reject_remote_spawn_and_launch_before_forwarding() {
     use yinz_types::agent::{control::AgentRequest, launch::LaunchRequest};
     let mut session = OwnedSession::new(crate::testing::fixture_data().path(), None).unwrap();
-    let entry = session.root().join("case.test.scm");
-    fs::write(&entry, "").unwrap();
-    let loader = super::super::steel::Sources {
-        entry,
-        root: session.root().canonicalize().unwrap(),
-    };
+    let loader = NativePaths(session.root().to_owned());
     let mut controller =
         Controller::new(session.root().to_owned(), vec![PermissionType::RunCommands]);
     controller.call("start", json!({}), &loader).unwrap();
@@ -482,12 +287,7 @@ fn test_agent_requests_reject_remote_spawn_and_launch_before_forwarding() {
 #[test]
 fn connected_cli_fixture_reaches_the_owned_session() {
     let mut session = OwnedSession::new(crate::testing::fixture_data().path(), None).unwrap();
-    let entry = session.root().join("case.test.scm");
-    fs::write(&entry, "").unwrap();
-    let loader = super::super::steel::Sources {
-        entry: entry.clone(),
-        root: session.root().canonicalize().unwrap(),
-    };
+    let loader = NativePaths(session.root().to_owned());
     let mut controller =
         Controller::new(session.root().to_owned(), vec![PermissionType::RunCommands]);
     let binary = binary().unwrap().to_string_lossy().replace('\'', "'\\''");
@@ -516,12 +316,7 @@ fn manifest_location_and_server_reread_preserve_the_ceiling() {
     let root = session.root().canonicalize().unwrap();
     let suite = root.join("$TERM #?%23");
     fs::create_dir(&suite).unwrap();
-    let entry = suite.join("case.integration.test.scm");
-    fs::write(&entry, "").unwrap();
-    let loader = super::super::steel::Sources {
-        entry,
-        root: root.clone(),
-    };
+    let loader = NativePaths(suite.to_owned());
     let path = suite.join("plugin.kdl");
     fs::copy(
         std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),

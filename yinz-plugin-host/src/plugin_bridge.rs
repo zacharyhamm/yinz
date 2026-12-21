@@ -192,8 +192,8 @@ mod permission_requests;
 pub(crate) mod picker;
 
 pub struct PluginBridge {
+    #[cfg(test)]
     runner: Arc<dyn crate::runner::Runner>,
-    pub(crate) current_registry: crate::runner_registry::CurrentRegistry,
     pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
@@ -206,7 +206,6 @@ pub struct PluginBridge {
     pub(crate) panes: PluginPanes,
     independent_plugin_ids: HashSet<PluginId>,
     configured_plugins: Vec<background_plugins::ConfiguredPlugin>,
-    resolved_plugin_locations: HashMap<RunPluginLocation, RunPluginLocation>,
     builds: lifecycle::Builds,
     latest_plugin_errors: HashMap<PluginId, String>,
     plugin_callers: HashMap<PluginId, yinz_types::internal_ids::TerminalId>,
@@ -320,7 +319,6 @@ pub(crate) fn executor_threads() -> usize {
 impl PluginBridge {
     pub(crate) fn replace_registry(&mut self, registry: crate::runner_registry::RunnerRegistry) {
         self.registry = Arc::new(registry);
-        *self.current_registry.lock().unwrap() = self.registry.clone();
     }
 
     // Session-wide, including queued loaders and workers skipped by client reconfiguration.
@@ -427,8 +425,8 @@ impl PluginBridge {
             &connected_clients,
         ));
         Ok(PluginBridge {
+            #[cfg(test)]
             runner: Arc::new(crate::steel::preparation::Steel),
-            current_registry: Default::default(),
             registry: Default::default(),
             worker_image: None,
             web: Default::default(),
@@ -438,7 +436,6 @@ impl PluginBridge {
             picks: HashMap::new(),
             independent_plugin_ids: HashSet::new(),
             configured_plugins: vec![],
-            resolved_plugin_locations: HashMap::new(),
             builds: Default::default(),
             latest_plugin_errors: HashMap::new(),
             plugin_callers: HashMap::new(),
@@ -2257,8 +2254,6 @@ impl PluginBridge {
                     let result = plugin.plugin_palette(&delivery.message);
                     plugin.env_mut().palette_request = None;
                     plugin.env_mut().client_id = previous;
-                    #[cfg(test)]
-                    crate::reply_verifier::restored(previous, plugin.env());
                     let clients = if plugin.env().plugin_config.is_shared() {
                         connected_clients.lock().unwrap().clone()
                     } else {

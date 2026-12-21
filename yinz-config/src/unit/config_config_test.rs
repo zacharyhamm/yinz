@@ -859,13 +859,17 @@ fn the_default_hooks_bind_the_shipped_context_menu() {
 
 #[test]
 fn hooks_bind_a_point_to_a_plugin() {
-    let config = Config::from_kdl("hooks {\n agent_exit \"file:/tmp/mine.scm\"\n}", None).unwrap();
+    let config = Config::from_kdl(
+        "hooks {\n agent_exit \"file:/tmp/mine/plugin.kdl\"\n}",
+        None,
+    )
+    .unwrap();
     assert_eq!(
         config
             .hooks
             .get(HookPoint::AgentExit)
             .map(|p| p.location_string()),
-        Some("file:/tmp/mine.scm".to_owned())
+        Some("file:/tmp/mine/plugin.kdl".to_owned())
     );
 }
 
@@ -892,7 +896,11 @@ fn an_empty_hook_url_unbinds_the_point() {
 
 #[test]
 fn an_unknown_hook_point_is_a_config_error() {
-    assert!(Config::from_kdl("hooks {\n agent_started \"file:/tmp/x.scm\"\n}", None).is_err());
+    assert!(Config::from_kdl(
+        "hooks {\n agent_started \"file:/tmp/x/plugin.kdl\"\n}",
+        None
+    )
+    .is_err());
 }
 
 #[test]
@@ -900,11 +908,11 @@ fn every_hook_point_binds_from_kdl_and_survives_serialization() {
     // The KDL surface is generic over `HookPoint::ALL`, and this is what keeps it so: a
     // point that can be named can be bound, and comes back bound.
     for point in HookPoint::ALL {
-        let kdl = format!("hooks {{\n {point} \"file:/tmp/{point}.scm\"\n}}");
+        let kdl = format!("hooks {{\n {point} \"file:/tmp/{point}/plugin.kdl\"\n}}");
         let config = Config::from_kdl(&kdl, None).unwrap_or_else(|e| panic!("{point}: {e:?}"));
         assert_eq!(
             config.hooks.get(*point).map(|p| p.location_string()),
-            Some(format!("file:/tmp/{point}.scm")),
+            Some(format!("file:/tmp/{point}/plugin.kdl")),
             "{point}"
         );
         let round_tripped = Config::from_kdl(&config.to_string(false).unwrap(), None).unwrap();
@@ -916,7 +924,11 @@ fn every_hook_point_binds_from_kdl_and_survives_serialization() {
 fn hooks_survive_serialization() {
     // Both directions matter: a bound point must come back bound, and an unbound one must
     // stay unbound rather than falling back to the default.
-    let bound = Config::from_kdl("hooks {\n agent_exit \"file:/tmp/mine.scm\"\n}", None).unwrap();
+    let bound = Config::from_kdl(
+        "hooks {\n agent_exit \"file:/tmp/mine/plugin.kdl\"\n}",
+        None,
+    )
+    .unwrap();
     let round_tripped = Config::from_kdl(&bound.to_string(false).unwrap(), None).unwrap();
     assert_eq!(round_tripped.hooks, bound.hooks);
 
@@ -929,7 +941,7 @@ fn hooks_survive_serialization() {
     let configured = Config::from_kdl(
         r#"
             hooks {
-                agent_exit "file:/tmp/mine.scm" {
+                agent_exit "file:/tmp/mine/plugin.kdl" {
                     cwd "/tmp/hook-cwd"
                     greeting "hello"
                     loud true

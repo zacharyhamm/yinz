@@ -306,11 +306,14 @@ fn verifies_all_opener_entries_but_only_decodes_the_selected_id() {
 fn reader_uses_raw_payload_parent_and_local_url_encoding() {
     for (value, expected) in [
         (
-            "/tmp/a '雪,#?%2C.scm",
-            "file:///tmp/a%20'%E9%9B%AA,%23%3F%252C.scm",
+            "/tmp/a '雪,#?%2C/plugin.kdl",
+            "file:///tmp/a%20'%E9%9B%AA,%23%3F%252C/plugin.kdl",
         ),
-        ("file:/tmp/a%2C.scm", "file:/tmp/a%2C.scm"),
-        ("file://localhost/tmp/a.scm", "file://localhost/tmp/a.scm"),
+        ("file:/tmp/a%2C/plugin.kdl", "file:/tmp/a%2C/plugin.kdl"),
+        (
+            "file://localhost/tmp/a/plugin.kdl",
+            "file://localhost/tmp/a/plugin.kdl",
+        ),
         ("reader", "reader"),
         ("yinz:reader", "yinz:reader"),
     ] {
@@ -330,13 +333,13 @@ fn reader_uses_raw_payload_parent_and_local_url_encoding() {
         );
     }
     for invalid in [
-        "./a.scm",
-        "a/main.scm",
-        "file:a.scm",
-        "https://example.com/a.scm",
-        "file://remote/tmp/a.scm",
-        "file:/a.scm?x",
-        "file:/a.scm#x",
+        "./a/plugin.kdl",
+        "a/main/plugin.kdl",
+        "file:a/plugin.kdl",
+        "https://example.com/a/plugin.kdl",
+        "file://remote/tmp/a/plugin.kdl",
+        "file:/a/plugin.kdl?x",
+        "file:/a/plugin.kdl#x",
         "yinz:",
         "a\0",
     ] {

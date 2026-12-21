@@ -640,14 +640,18 @@ fn reload_by_url_of(url: &str) -> PluginInstruction {
 #[test]
 pub fn adjacent_reloads_of_one_plugin_collapse_to_one() {
     let bus = bus_with(vec![
-        reload_of("file:/plugins/keys.scm"),
-        reload_of("file:/plugins/keys.scm"),
+        reload_of("file:/plugins/keys/plugin.kdl"),
+        reload_of("file:/plugins/keys/plugin.kdl"),
         update_of(&[scroll_up(1)]),
-        reload_of("file:/plugins/keys.scm"),
+        reload_of("file:/plugins/keys/plugin.kdl"),
     ]);
     let mut queued = None;
 
-    let (taken, _) = drain_reloads(&bus, reload_of("file:/plugins/keys.scm"), &mut queued);
+    let (taken, _) = drain_reloads(
+        &bus,
+        reload_of("file:/plugins/keys/plugin.kdl"),
+        &mut queued,
+    );
 
     assert!(matches!(taken, PluginInstruction::Reload(..)));
     assert!(
@@ -665,14 +669,18 @@ pub fn adjacent_reloads_of_one_plugin_collapse_to_one() {
 #[test]
 pub fn a_reload_of_another_plugin_or_kind_stops_the_drain() {
     let bus = bus_with(vec![
-        reload_of("file:/plugins/other.scm"),
-        reload_of("file:/plugins/keys.scm"),
+        reload_of("file:/plugins/other/plugin.kdl"),
+        reload_of("file:/plugins/keys/plugin.kdl"),
     ]);
     let mut queued = None;
-    drain_reloads(&bus, reload_of("file:/plugins/keys.scm"), &mut queued);
+    drain_reloads(
+        &bus,
+        reload_of("file:/plugins/keys/plugin.kdl"),
+        &mut queued,
+    );
     assert!(
         matches!(&queued, Some((PluginInstruction::Reload(_, _, run, _, _, _), _))
-            if run.location_string().ends_with("other.scm")),
+            if run.location_string().ends_with("other/plugin.kdl")),
         "got {queued:?}"
     );
     assert!(
@@ -680,9 +688,13 @@ pub fn a_reload_of_another_plugin_or_kind_stops_the_drain() {
         "nothing past the stop was touched"
     );
 
-    let bus = bus_with(vec![reload_by_url_of("file:/plugins/keys.scm")]);
+    let bus = bus_with(vec![reload_by_url_of("file:/plugins/keys/plugin.kdl")]);
     let mut queued = None;
-    drain_reloads(&bus, reload_of("file:/plugins/keys.scm"), &mut queued);
+    drain_reloads(
+        &bus,
+        reload_of("file:/plugins/keys/plugin.kdl"),
+        &mut queued,
+    );
     assert!(
         matches!(queued, Some((PluginInstruction::ReloadPluginByUrl(_), _))),
         "a by-url reload is not the same instruction as a pane reload"
@@ -698,7 +710,7 @@ pub fn a_reload_of_the_same_plugin_with_other_pane_arguments_stops_the_drain() {
             Some(true), // floating rather than tiled
             None,
             yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-                "file:/plugins/keys.scm",
+                "file:/plugins/keys/plugin.kdl",
                 &None,
                 None,
                 None,
@@ -712,7 +724,7 @@ pub fn a_reload_of_the_same_plugin_with_other_pane_arguments_stops_the_drain() {
             Some(false),
             Some("titled".to_owned()),
             yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-                "file:/plugins/keys.scm",
+                "file:/plugins/keys/plugin.kdl",
                 &None,
                 None,
                 None,
@@ -726,7 +738,7 @@ pub fn a_reload_of_the_same_plugin_with_other_pane_arguments_stops_the_drain() {
             Some(false),
             None,
             yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-                "file:/plugins/keys.scm",
+                "file:/plugins/keys/plugin.kdl",
                 &None,
                 None,
                 None,
@@ -740,7 +752,11 @@ pub fn a_reload_of_the_same_plugin_with_other_pane_arguments_stops_the_drain() {
     for other in differing {
         let bus = bus_with(vec![other]);
         let mut queued = None;
-        drain_reloads(&bus, reload_of("file:/plugins/keys.scm"), &mut queued);
+        drain_reloads(
+            &bus,
+            reload_of("file:/plugins/keys/plugin.kdl"),
+            &mut queued,
+        );
         assert!(
             matches!(queued, Some((PluginInstruction::Reload(..), _))),
             "a reload with other pane arguments is left for its own turn, got {queued:?}"
@@ -755,7 +771,7 @@ pub fn a_reload_of_the_same_plugin_with_other_pane_arguments_stops_the_drain() {
 pub fn collapsed_reloads_hand_their_completion_handles_to_the_caller() {
     let run = || {
         yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-            "file:/plugins/keys.scm",
+            "file:/plugins/keys/plugin.kdl",
             &None,
             None,
             None,
@@ -774,8 +790,11 @@ pub fn collapsed_reloads_hand_their_completion_handles_to_the_caller() {
     let bus = bus_with(vec![waiting]);
     let mut queued = None;
 
-    let (_first, completions) =
-        drain_reloads(&bus, reload_of("file:/plugins/keys.scm"), &mut queued);
+    let (_first, completions) = drain_reloads(
+        &bus,
+        reload_of("file:/plugins/keys/plugin.kdl"),
+        &mut queued,
+    );
 
     assert_eq!(
         completions.len(),
@@ -1022,56 +1041,6 @@ pub fn coalescing_hovers_keeps_positions_before_wheel_events() {
         ],
         "each client's last hover survives before each wheel, keyed by plugin too"
     );
-}
-
-#[test]
-#[serial(plugin_tests)]
-fn asynchronous_pipe_hold_releases_after_guest_render_output_without_screen_acknowledgements() {
-    let harness = Harness::new();
-    let path = harness.dir.path().join("async.scm");
-    std::fs::write(
-        &path,
-        r#"
-(yinz-declare-pane)
-(define stream #f)
-(define ready #f)
-(define (load config)
-  (yinz-then (yinz-wait-for-permissions '("ReadCliPipes"))
-    (lambda (_) (set! ready #t) (yinz-request-render))))
-(define (pipe message)
-  (set! stream (hash-ref (hash-ref message "source") "Cli"))
-  (yinz-command (hash "BlockCliPipeInput" stream))
-  (yinz-command (hash "CliPipeOutput" (list stream "callback"))) #t)
-(define (render rows cols)
-  (if stream
-    (let ((current stream))
-      (set! stream #f)
-      (yinz-then (yinz-sleep 0) (lambda (_)
-        (yinz-command (hash "CliPipeOutput" (list current "async render")))
-        (yinz-command (hash "UnblockCliPipeInput" current))
-        (if ready "ready granted" "starting"))))
-    (if ready "ready granted" "starting")))
-"#,
-    )
-    .unwrap();
-    harness.load(&path, &[]);
-    harness.wait_for("granted");
-    harness.cli_pipe("async");
-    harness.server.wait_until("asynchronous hold completes", rv::remaining(WAIT), |log| {
-        log.iter().any(|instruction| matches!(instruction, ServerInstruction::UnblockCliPipeInput(pipe) if pipe == PIPE)).then_some(())
-    });
-    let outcome: Vec<_> = harness
-        .server
-        .lock()
-        .iter()
-        .filter_map(|instruction| match instruction {
-            ServerInstruction::CliPipeOutput(pipe, output) if pipe == PIPE => Some(output.clone()),
-            ServerInstruction::UnblockCliPipeInput(pipe) if pipe == PIPE => Some("success".into()),
-            ServerInstruction::CliPipeError(pipe, error) if pipe == PIPE => panic!("{error}"),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(outcome, ["callback", "async render", "success"]);
 }
 
 pub(super) fn submission_failure(unwind: bool) {

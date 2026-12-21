@@ -466,7 +466,11 @@ pub(crate) fn route_thread_main(
         };
         match received {
             received @ (IpcRecv::Malformed
-            | IpcRecv::Msg(ClientToServerMsg::RetiredArrangePanesByProject, _)) => {
+            | IpcRecv::Msg(
+                ClientToServerMsg::RetiredPlugin(_)
+                | ClientToServerMsg::RetiredArrangePanesByProject,
+                _,
+            )) => {
                 consecutive_malformed_messages_received += 1;
                 if consecutive_malformed_messages_received == 1 {
                     log::error!("Received an unreadable message from client {client_id}.");
@@ -497,7 +501,10 @@ pub(crate) fn route_thread_main(
                     .is_watcher(&client_id);
                 if !is_watcher {
                     os_input.send_to_client(client_id, ServerToClientMsg::LogError {
-                        lines: vec!["Arrange panes by project was removed. Use a yinz client that matches the server version.".into()],
+                        lines: vec![match received {
+                            IpcRecv::Msg(ClientToServerMsg::RetiredPlugin(reason), _) => reason,
+                            _ => "Arrange panes by project was removed. Use a yinz client that matches the server version.".into(),
+                        }],
                     }).with_context(err_context).non_fatal();
                 }
             },
@@ -1216,7 +1223,7 @@ pub(crate) fn route_thread_main(
                         ClientToServerMsg::SignalQuit => {
                             to_server.send(ServerInstruction::SignalQuit(client_id)).with_context(err_context)?;
                         },
-                        ClientToServerMsg::RetiredArrangePanesByProject => {
+                        ClientToServerMsg::RetiredPlugin(_) | ClientToServerMsg::RetiredArrangePanesByProject => {
                             unreachable!("retired requests bypass action dispatch");
                         },
                         ClientToServerMsg::ClientExited => return Ok(true),

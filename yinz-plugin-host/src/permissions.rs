@@ -70,6 +70,7 @@ pub(crate) struct Permissions {
 }
 
 impl Permissions {
+    #[cfg(test)]
     pub fn requested(&self) -> Option<Vec<PermissionType>> {
         self.active
             .as_ref()

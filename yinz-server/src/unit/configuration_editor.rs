@@ -179,7 +179,7 @@ fn configuration_reply_snapshots_match_public_contract() {
         );
         assert_eq!(
             wire["templates"]["plugins"][0]["properties"],
-            json!({"location": "file:/path/to/plugin.scm"})
+            json!({"location": "file:/path/to/plugin.kdl"})
         );
         assert!(wire["sections"].as_array().unwrap().contains(&json!("env")));
         assert_eq!(

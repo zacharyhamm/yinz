@@ -2,65 +2,25 @@ use super::*;
 use std::os::unix::fs::symlink;
 
 #[test]
-fn manifest_check_selection_and_mutations() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    let folder = dir.join("demo");
-    fs::create_dir(&folder).unwrap();
-    let target = folder.join("plugin.kdl");
-    let scheme = dir.join("demo.scm");
-    fs::write(&scheme, "original").unwrap();
-    assert_eq!(managed(dir, "demo", true).unwrap(), scheme);
-    fs::write(&target, "invalid").unwrap();
-    let error = require_scheme(&target, None, "write").unwrap_err();
-    let file_error = error.downcast_ref::<ManifestFileError>().unwrap();
-    assert_eq!(file_error.selected, target);
-    assert_eq!(file_diagnostic(&error), Some(file_error.to_string()));
-    for name in ["demo", "demo/plugin.kdl"] {
-        assert_eq!(managed(dir, name, true).unwrap(), target);
-        assert!(crate::write(dir, name, "new", true, false, dir).is_err());
-        assert!(crate::edit(dir, name, &[], dir).is_err());
-    }
-    assert_eq!(fs::read_to_string(&scheme).unwrap(), "original");
-    assert!(!dir.join("demo.bak.scm").exists());
+fn legacy_scheme_managed_selection_preserves_files_and_guards_links() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
     for name in ["demo.scm", "demo.ss", "demo.sld"] {
-        assert_eq!(managed(dir, name, true).unwrap(), dir.join(name));
+        let path = dir.join(name);
+        fs::write(&path, "sentinel").unwrap();
+        assert!(managed(dir, name, true)
+            .unwrap_err()
+            .to_string()
+            .contains("plugin.kdl"));
+        assert!(file(&path).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "sentinel");
     }
-    for name in ["../demo", "demo.lua", "a/b/c"] {
-        assert!(managed(dir, name, true).is_err());
-    }
-    symlink("demo", dir.join("link")).unwrap();
-    assert!(managed(dir, "link", true).is_err());
     assert_eq!(
-        managed(dir, "link", false).unwrap(),
-        dir.join("link/plugin.kdl")
+        managed(dir, "demo", false).unwrap(),
+        dir.join("demo/plugin.kdl")
     );
-    fs::remove_file(&target).unwrap();
-    symlink("broken", &target).unwrap();
-    assert!(crate::write(dir, "demo", "new", true, false, dir).is_err());
-}
-
-#[test]
-fn manifest_check_linked_root_only_guards_selected_manifests() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().join("linked");
-    symlink("real", &dir).unwrap();
-    fs::create_dir_all(temp.path().join("real/folder/foo")).unwrap();
-    for name in ["folder/foo", "folder/foo.scm"] {
-        assert_eq!(
-            managed(&dir, name, true).unwrap(),
-            dir.join("folder/foo.scm")
-        );
-    }
-    fs::write(dir.join("folder/foo/plugin.kdl"), "invalid").unwrap();
-    assert!(managed(&dir, "folder/foo", true)
-        .unwrap_err()
-        .to_string()
-        .contains("symlink"));
-    assert_eq!(
-        managed(&dir, "folder/foo.scm", true).unwrap(),
-        dir.join("folder/foo.scm")
-    );
+    symlink(dir, dir.join("linked")).unwrap();
+    assert!(managed(dir, "linked/demo", true).is_err());
 }
 
 #[test]

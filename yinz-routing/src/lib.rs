@@ -109,15 +109,18 @@ pub fn route_action_with_key_origin(
     is_client_input: bool,
     key_origin: Option<ClientId>,
 ) -> Result<(bool, Option<ActionCompletionResult>)> {
-    if senders
+    let refusal = if senders
         .session_update_quiesced
         .load(std::sync::atomic::Ordering::Acquire)
     {
-        send_error_to_client(
-            cli_client_id,
-            os_input.as_deref(),
-            "This session is updating Yinz; retry the action after reconnecting.",
-        );
+        Some("This session is updating Yinz; retry the action after reconnecting.".to_owned())
+    } else {
+        yinz_bus::route::validate_action_layout(&action)
+            .err()
+            .map(|error| error.to_string())
+    };
+    if let Some(reason) = refusal {
+        send_error_to_client(cli_client_id, os_input.as_deref(), &reason);
         return Ok((
             false,
             Some(ActionCompletionResult {
@@ -128,9 +131,7 @@ pub fn route_action_with_key_origin(
                 affected_pane_id: None,
                 affected_tab_id: None,
                 created_tab_id: None,
-                error_message: Some(
-                    "This session is updating Yinz; retry the action after reconnecting.".into(),
-                ),
+                error_message: Some(reason),
                 stdout_message: None,
             }),
         ));

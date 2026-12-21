@@ -657,7 +657,7 @@ impl<const PANE: bool> Plugin for TabReporter<PANE> {
         ..Capabilities::NONE
     };
     fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
-        let events = if PANE {
+        let events = if PANE && self.0 != "hook" {
             json!(["PaneRenderReport", "CustomMessage"])
         } else {
             json!(["Hook"])
@@ -677,6 +677,13 @@ impl<const PANE: bool> Plugin for TabReporter<PANE> {
                 point,
                 payload: HookPayload::PaneExit { pane_id, .. },
             } => format!("{point}:{}", pane_id.get()),
+            Event::Hook {
+                point,
+                payload: HookPayload::SessionStart { session_name, .. },
+            } => format!(
+                "{point}:{session_name}@{}",
+                h.context().server.session.as_deref().unwrap()
+            ),
             Event::PaneRenderReport(panes) => {
                 let line = |id| {
                     panes

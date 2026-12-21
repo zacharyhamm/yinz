@@ -1,4 +1,4 @@
-//! Offline provider discovery from manifest JSON, or Scheme.
+//! Offline provider discovery from manifest JSON.
 use std::path::Path;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::provider::AgentProvider;
@@ -21,38 +21,22 @@ fn manifest_provider(path: &Path) -> Result<AgentProvider> {
     )
 }
 
-/// Inspect manifest JSON, or Scheme in a supervised worker.
+/// Inspect manifest JSON.
 pub fn inspect_agent_provider(location: &str, _data_dir: &Path) -> Result<AgentProvider> {
+    yinz_runtime::plugin_location::validate_path(Path::new(location))?;
     if let Some(tag) = location.strip_prefix("yinz:") {
         yinz_runtime::builtins::lookup(tag)
             .with_context(|| format!("unknown builtin plugin '{tag}'"))?;
-        bail!("builtin plugin '{tag}' has no Scheme source");
+        bail!("builtin plugin '{tag}' has no agent-provider manifest");
     }
     let _source_generation =
         yinz_runtime::builtin_generation::source_read_guard(Path::new(location))?;
-    let (path, source) = {
-        use yinz_types::input::plugins::{plugin_entry, PluginEntry, MANIFEST_NAME};
-        let path = Path::new(location);
-        // Preserve the literal manifest leaf for the no-follow open, even
-        // when it links to a directory or a Scheme source.
-        let meta = path.symlink_metadata().context("resolve agent plugin")?;
-        if plugin_entry(path) == PluginEntry::Manifest && !meta.is_dir() {
-            return manifest_provider(path);
-        }
-        if meta.is_dir() || (meta.is_symlink() && path.is_dir()) {
-            return manifest_provider(&path.join(MANIFEST_NAME));
-        }
-        let path = path.canonicalize().context("resolve agent plugin")?;
-        if !matches!(
-            path.extension().and_then(|extension| extension.to_str()),
-            Some("scm" | "ss" | "sld")
-        ) {
-            bail!("expected a Steel Scheme plugin (.scm, .ss or .sld), plugin.kdl or a plugin directory");
-        }
-        let source = yinz_plugin_authoring::limits::read_source(&path)?;
-        (path, source)
-    };
-    yinz_plugin_authoring::worker::agent_provider(&path, &source)
+    let path = yinz_plugin_authoring::manifest::file(Path::new(location))?;
+    anyhow::ensure!(
+        yinz_plugin_authoring::manifest::explicit(&path),
+        "expected plugin.kdl or a plugin directory"
+    );
+    manifest_provider(&path)
 }
 
 #[cfg(test)]

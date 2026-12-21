@@ -603,60 +603,6 @@ fn steel_project_configuration_requires_write_permission_and_revision() {
 }
 
 #[test]
-fn steel_plugin_check_syntax_is_available_without_semantic_permissions() {
-    let roots = Roots::new();
-    let check = |source: &str, mode| json!({"CheckPlugin":{"name":"check.scm","source":source,"mode":mode}});
-    let no_grants = HashSet::new();
-    assert!(run(&roots, no_grants.clone(), &[read("/host/input")])
-        .unwrap_err()
-        .contains("ReadFiles"));
-    let error = run(
-        &roots,
-        no_grants.clone(),
-        &[check("(define (render rows cols) \"ok\")", "Semantic")],
-    )
-    .unwrap_err();
-    assert!(error.contains("ReadFiles"), "{error}");
-    let valid = run(
-        &roots,
-        no_grants.clone(),
-        &[check("(define (render rows cols) \"ok\")", "Syntax")],
-    )
-    .unwrap();
-    assert_eq!(valid["diagnostics"], json!([]));
-    let private_marker = "syntax-check-private-marker";
-    let dependency = roots.plugins.path().join("private.scm");
-    std::fs::write(
-        &dependency,
-        format!(
-            "(provide private-value)\n(define private-value (not-a-yinz-function \"{private_marker}\"))"
-        ),
-    )
-    .unwrap();
-    let source = "(require \"./private.scm\") (define (render rows cols) private-value)";
-    let syntax = run(&roots, no_grants.clone(), &[check(source, "Syntax")]).unwrap();
-    assert_eq!(syntax["diagnostics"], json!([]));
-    assert!(!syntax.to_string().contains(private_marker), "{syntax}");
-    let semantic = run(
-        &roots,
-        [PermissionType::ReadFiles].into_iter().collect(),
-        &[check(source, "Semantic")],
-    )
-    .unwrap();
-    assert!(
-        semantic["diagnostics"].to_string().contains(private_marker),
-        "{semantic}"
-    );
-    std::fs::remove_file(dependency).unwrap();
-    assert_eq!(
-        run(&roots, no_grants.clone(), &[check(source, "Syntax")]).unwrap(),
-        syntax
-    );
-    let invalid = run(&roots, no_grants, &[check("(define (render", "Syntax")]).unwrap();
-    assert!(!invalid["diagnostics"].as_array().unwrap().is_empty());
-}
-
-#[test]
 fn steel_filesystem_binary_directory_operations_and_escape_endpoints_are_confined() {
     let roots = Roots::new();
     let outside = tempdir().unwrap();
@@ -989,18 +935,15 @@ fn manifest_check_dispatch_and_inline_parity() {
 }
 
 #[test]
-fn manifest_check_linked_root_scheme_module() {
+fn manifest_check_linked_root_rejects_scheme_module() {
     let roots = Roots::new();
     let source = roots.data.path().join("sources");
     std::fs::create_dir_all(source.join("folder")).unwrap();
     std::fs::remove_dir(roots.plugins.path()).unwrap();
     std::os::unix::fs::symlink(&source, roots.plugins.path()).unwrap();
-    for name in ["folder/foo", "folder/foo.scm"] {
-        let request =
-            json!({"CheckPlugin":{"name":name,"source":"(define value 1)","mode":"Semantic"}});
-        assert_eq!(
-            run(&roots, permissions(), &[request]).unwrap()["diagnostics"],
-            json!([])
-        );
+    for mode in ["Syntax", "Semantic", "Prepare", "Format"] {
+        let request = json!({"CheckPlugin":{"name":"folder/foo.scm","source":"(define value 1)","mode":mode}});
+        let error = run(&roots, permissions(), &[request]).unwrap_err();
+        assert!(error.contains("plugin.kdl"), "{error}");
     }
 }

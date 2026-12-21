@@ -1567,3 +1567,96 @@ fn compact_tooltip_addressed_actions_never_inherit_configured_key_authority() {
         router.join().unwrap().unwrap();
     }
 }
+
+#[test]
+fn legacy_scheme_git_alias_and_legacy_scheme_layout_alias_only_reply_to_sender() {
+    use yinz_ipc::ipc::IpcSenderWithContext;
+    let (client, os, threads, origin, target, router) =
+        retired_action_router(false, ROUTER_TEST_TIMEOUT);
+    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(client);
+    for (i, git) in [true, false].into_iter().enumerate() {
+        use yinz_types::input::{
+            actions::Action,
+            git_plugin::{GitPlugin, GitRevision},
+            layout::{
+                PluginAlias, Run, RunPlugin, RunPluginLocation, RunPluginOrAlias, TiledPaneLayout,
+            },
+        };
+        let location = if git {
+            RunPluginLocation::Git(GitPlugin {
+                repo: "https://example.invalid/retired.git".into(),
+                entrypoint: "main.scm".into(),
+                revision: Some(GitRevision::Branch("main".into())),
+            })
+        } else {
+            RunPluginLocation::File("old.scm".into())
+        };
+        let plugin = RunPluginOrAlias::Alias(PluginAlias {
+            name: "hello".into(),
+            configuration: None,
+            initial_cwd: None,
+            run_plugin: Some(RunPlugin {
+                location,
+                ..Default::default()
+            }),
+        });
+        let action = if git {
+            Action::LaunchOrFocusPlugin {
+                plugin,
+                should_float: false,
+                move_to_focused_tab: false,
+                should_open_in_place: false,
+                close_replaced_pane: false,
+                skip_cache: false,
+                tab_id: None,
+            }
+        } else {
+            Action::NewTab {
+                layout_source: None,
+                tiled_layout: Some(TiledPaneLayout {
+                    run: Some(Run::Plugin(plugin)),
+                    ..Default::default()
+                }),
+                floating_layouts: vec![],
+                swap_tiled_layouts: None,
+                swap_floating_layouts: None,
+                tab_name: None,
+                should_change_focus_to_new_tab: true,
+                cwd: None,
+                initial_panes: None,
+                first_pane_unblock_condition: None,
+            }
+        };
+        sender
+            .send_client_msg(ClientToServerMsg::Action {
+                action,
+                terminal_id: None,
+                client_id: Some(target),
+                is_cli_client: true,
+            })
+            .unwrap();
+        os.server_to_client_messages.wait_until(
+            "retired plugin refusal",
+            ROUTER_TEST_TIMEOUT,
+            |messages| {
+                let output = messages.get(&origin)?;
+                let [ServerToClientMsg::LogError { lines }, ServerToClientMsg::UnblockInputThread] =
+                    output.get(2 * i..2 * i + 2)?
+                else {
+                    return None;
+                };
+                assert!(lines.join(" ").contains("plugin.kdl"));
+                assert!(!messages.contains_key(&target));
+                Some(())
+            },
+        );
+        assert!(
+            threads.screen_receiver.is_empty()
+                && threads.plugin_receiver.is_empty()
+                && threads.server_receiver.is_empty()
+        );
+    }
+    drop(sender);
+    wait_for_router_remove(&threads, origin);
+    router.join().unwrap().unwrap();
+}

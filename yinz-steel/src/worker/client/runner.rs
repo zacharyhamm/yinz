@@ -130,11 +130,13 @@ impl CommandLaunch<'_> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub struct SteelLaunch {
     command: Command,
     image: Option<Arc<VerifiedImage>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl SteelLaunch {
     pub fn prepare(launch: Launch<'_>) -> Result<Self> {
         let (mut command, image) = match launch {
@@ -204,6 +206,7 @@ impl Client {
         bail!("runner supervision unavailable")
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn steel(runtime: WorkerRuntime) -> Self {
         Self(runtime)
     }
@@ -282,6 +285,7 @@ impl WorkerRuntime {
 /// One capture and actor delivery scope, closed on every return by the inner guard.
 pub struct Group<'a>(super::Group<'a>);
 impl<'a> Group<'a> {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn steel(&mut self) -> Result<&mut super::Group<'a>> {
         ensure!(!self.0.ordinary, "Steel extension unavailable");
         Ok(&mut self.0)

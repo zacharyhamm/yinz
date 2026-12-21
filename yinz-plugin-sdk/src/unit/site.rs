@@ -8,6 +8,17 @@ pub struct Site {
     pub pending: std::collections::BTreeMap<String, u64>,
 }
 
+fn permission_pages(h: &mut Host<'_>) {
+    h.raw_json(json!({"HttpAssets":{"prefix":"/static/","directory":"static"}}))
+        .unwrap();
+    publish(
+        h,
+        "/",
+        r#"<main>selected permission app</main><script type="module" src="/static/app.js"></script>"#,
+    );
+    publish(h, "/login", "<main>selected permission login</main>");
+}
+
 fn pages(h: &mut Host<'_>, sections: bool) {
     let mut config = json!({"title":"yinz","poll":{"list_ms":3000,"tail_ms":2000,"usage_ms":60000,"screen_ms":250},"quick_keys":["1","2","3","enter","esc","up","down"],"timeouts":{"get_ms":10000,"post_ms":45000}});
     h.raw_json(json!({"HttpAssets":{"prefix":"/static/","directory":"static"}}))
@@ -107,6 +118,35 @@ impl Plugin for Site {
         h.command(C::Subscribe([EventType::CustomMessage].into()))
             .unwrap();
         match self.mode.as_str() {
+            "permission-peer" | "permission-selected" => {
+                if self.mode == "permission-selected"
+                    || h.raw_json(json!({"GetClientTimezone":{}})).unwrap() == "Asia/Kolkata"
+                {
+                    let selected = self.mode == "permission-selected";
+                    h.wait_for_permissions(
+                        vec![yinz_plugin_sdk::types::data::PermissionType::ReadFiles],
+                        move |h, result| {
+                            match result.unwrap() {
+                                yinz_plugin_sdk::PermissionStatus::Denied if selected => {
+                                    std::fs::write(
+                                        std::env::current_exe().unwrap().with_file_name("denied"),
+                                        "ReadFiles",
+                                    )
+                                    .unwrap();
+                                },
+                                yinz_plugin_sdk::PermissionStatus::Denied => {
+                                    h.raw_json(json!({"RenameTab":[0,"permission-denied"]}))?;
+                                },
+                                yinz_plugin_sdk::PermissionStatus::Granted => permission_pages(h),
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                } else {
+                    permission_pages(h);
+                }
+            },
             "unpublished" => {},
             "unpublishable" => publish(
                 h,
@@ -123,6 +163,9 @@ impl Plugin for Site {
     fn web(&mut self, r: Json, h: &mut Host<'_>) {
         let id = r["id"].as_u64().unwrap();
         let mut op = match (r["method"].as_str().unwrap(), r["path"].as_str().unwrap()) {
+            ("GET", "/api/probe") if self.mode == "permission-peer" => {
+                return answer(h, id, "selected authenticated app".into())
+            },
             ("GET", "/api/fixture-section/status") if self.mode == "sections" => {
                 return answer(h, id, json!({"label":r["auth"]["label"]}).to_string())
             },

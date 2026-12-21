@@ -31,9 +31,6 @@ pub(crate) fn manifest_reason(error: &str) -> Option<String> {
 #[derive(Debug)]
 pub(crate) struct RunnerRegistry(pub PluginRunners, pub fn() -> std::env::VarsOs);
 
-// Queued loads keep their original Arc. A TestPlugin request takes a fresh snapshot.
-pub(crate) type CurrentRegistry = Arc<std::sync::Mutex<Arc<RunnerRegistry>>>;
-
 impl Default for RunnerRegistry {
     fn default() -> Self {
         Self(Default::default(), std::env::vars_os)
@@ -41,6 +38,7 @@ impl Default for RunnerRegistry {
 }
 
 pub(crate) enum Input {
+    #[cfg(test)]
     Steel(Arc<str>),
     Exec {
         program: PathBuf,
@@ -56,20 +54,20 @@ pub(crate) enum Input {
 }
 
 impl RunnerRegistry {
-    /// Select a builtin before discovering manifests or reading Scheme source.
+    /// Select a builtin before discovering manifests.
     pub(crate) fn select(
         &self,
         config: &mut yinz_config::plugins::PluginConfig,
         attempt: Option<&std::sync::OnceLock<String>>,
-    ) -> Result<Option<Arc<dyn crate::runner::Runner>>> {
+    ) -> Result<Arc<dyn crate::runner::Runner>> {
         use yinz_runtime::builtins::lookup;
         use yinz_types::input::layout::RunPluginLocation;
         if let RunPluginLocation::Yinz(tag) = &config.location {
             let builtin = lookup(tag.as_str()).with_context(|| format!("unknown builtin {tag}"))?;
-            return Ok(Some(Arc::new(crate::builtin_sdk::Sdk {
+            return Ok(Arc::new(crate::builtin_sdk::Sdk {
                 tag: builtin.tag,
                 pane: crate::builtin_sdk::pane_declaration(builtin.pane),
-            })));
+            }));
         }
         self.manifest(config, attempt)
     }
@@ -78,7 +76,7 @@ impl RunnerRegistry {
         &self,
         config: &mut yinz_config::plugins::PluginConfig,
         attempt: Option<&std::sync::OnceLock<String>>,
-    ) -> Result<Option<Arc<dyn crate::runner::Runner>>> {
+    ) -> Result<Arc<dyn crate::runner::Runner>> {
         use yinz_types::input::layout::RunPluginLocation;
         use yinz_types::input::plugins::{plugin_entry, PluginEntry};
         if config.manifest.is_none() && plugin_entry(&config.path) == PluginEntry::Manifest {
@@ -92,7 +90,10 @@ impl RunnerRegistry {
             )?);
         }
         let Some(selection) = &mut config.manifest else {
-            return Ok(None);
+            bail!(
+                "{} requires a plugin.kdl manifest. Scheme plugins are no longer supported",
+                config.path.display()
+            );
         };
         let path = selection.identity();
         let marker = yinz_plugin_authoring::LogIdentity::manifest(&config.location, &path).marker();
@@ -139,16 +140,17 @@ impl RunnerRegistry {
                 if matches!(config.location, RunPluginLocation::File(_)) {
                     config.location = RunPluginLocation::File(path);
                 }
-                return Ok(Some(Arc::new(crate::manifest::Manifest {
+                return Ok(Arc::new(crate::manifest::Manifest {
                     file,
                     name: name.to_owned(),
-                })));
+                }));
             };
             // Keep the source prefix for log attribution and the short reason on its own line.
             bail!("{marker} {}{MANIFEST_REASON}{reason}", path.display());
         }
     }
 
+    #[cfg(test)]
     pub fn steel(&self, source: Arc<str>, path: &Path) -> Result<RunnerSpec> {
         self.resolve("steel", path, Input::Steel(source), &[])
     }
@@ -160,8 +162,9 @@ impl RunnerRegistry {
         required: &'static [&'static str],
     ) -> Result<RunnerSpec> {
         let (program, args, env, payload) = match (name, input) {
+            #[cfg(test)]
             ("steel", Input::Steel(source)) => return Ok(crate::steel::spec(source, path)),
-            ("steel", _) => bail!("runner steel requires Scheme source"),
+            ("steel", _) => bail!("runner steel is retired. Select a v1 runner in plugin.kdl"),
             (
                 "exec",
                 Input::Exec {

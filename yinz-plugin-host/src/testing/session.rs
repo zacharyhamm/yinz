@@ -171,6 +171,7 @@ impl OwnedSession {
         );
         text
     }
+    #[cfg(test)]
     pub fn finish(
         &mut self,
         test: &mut PluginTestResult,
@@ -453,7 +454,7 @@ impl Controller {
         }
         Ok(())
     }
-    fn location(&self, path: &str, loader: &impl TestPaths) -> Result<String> {
+    fn location(&self, path: &str, loader: &NativePaths) -> Result<String> {
         if let Some(prepared) = &self.manifest {
             let selected = loader.entry_path()?.with_file_name("plugin.kdl");
             let url = url::Url::from_file_path(&selected)
@@ -481,114 +482,9 @@ impl Controller {
             }
             bail!("integration test requires a registered builtin: {path}");
         }
-        if loader.native() {
-            bail!("expected registered builtin or prepared manifest: {path}");
-        }
-        if path.starts_with("git:") {
-            let mut plugin = yinz_runtime::plugin_location::git_plugin_from_descriptor(path)
-                .map_err(anyhow::Error::msg)?;
-            let home = self
-                .root
-                .canonicalize()
-                .context("resolve disposable session root")?
-                .join("home");
-            let repository = Path::new(&plugin.repo);
-            anyhow::ensure!(
-                plugin.is_local() && repository.is_absolute() && plugin.revision.is_none(),
-                "test repository must be an absolute local directory without a revision"
-            );
-            let relative = repository
-                .strip_prefix(&home)
-                .context("test repository escapes the disposable home")?;
-            anyhow::ensure!(
-                !relative.as_os_str().is_empty()
-                    && relative
-                        .components()
-                        .all(|part| matches!(part, std::path::Component::Normal(_))),
-                "test repository must be a confined directory beneath the disposable home"
-            );
-            let target = repository.join(&plugin.entrypoint);
-            let url = url::Url::from_file_path(&target)
-                .map_err(|_| anyhow!("invalid test repository entrypoint"))?;
-            let sources = super::steel::Sources {
-                entry: target,
-                root: home,
-            };
-            // Validate the original path before canonicalization can hide a symlink.
-            sources.resolve_test_path(url.as_str())?;
-            let canonical_repository = repository
-                .canonicalize()
-                .context("resolve test repository")?;
-            anyhow::ensure!(
-                canonical_repository != sources.root
-                    && canonical_repository.starts_with(&sources.root),
-                "test repository escapes the disposable home"
-            );
-            plugin.repo = canonical_repository
-                .to_str()
-                .context("test repository is not UTF-8")?
-                .to_owned();
-            return Ok(plugin.descriptor());
-        }
-        let location = path.split(['?', '#']).next().unwrap_or_default();
-        if Path::new(location)
-            .file_name()
-            .is_some_and(|name| name == "plugin.kdl")
-        {
-            bail!("put the integration suite beside plugin.kdl and load ./plugin.kdl or its exact canonical file URL");
-        }
-        if let Ok(url) = url::Url::parse(path)
-            && let Ok(target) = url.to_file_path()
-        {
-            let home = self
-                .root
-                .canonicalize()
-                .context("resolve disposable session root")?
-                .join("home");
-            if target.starts_with(&home) {
-                let sources = super::steel::Sources {
-                    entry: target,
-                    root: home,
-                };
-                return sources.resolve_test_path(path);
-            }
-        }
-        loader.resolve_test_path(path)
+        bail!("expected registered builtin or prepared manifest: {path}. Place the fixture beside plugin.kdl and load ./plugin.kdl or its exact canonical file URL")
     }
 
-    pub(super) fn copy_plugin(
-        &self,
-        sources: &mut crate::steel::preparation::SourceRoot,
-        destination: &str,
-    ) -> Result<String> {
-        let destination = Path::new(destination);
-        anyhow::ensure!(
-            !destination.as_os_str().is_empty()
-                && destination
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_))),
-            "plugin copy destination must stay inside the test home"
-        );
-        let home = self
-            .root
-            .canonicalize()
-            .context("resolve disposable session root")?
-            .join("home");
-        let entry = crate::steel::preparation::copy_to(sources, &home, destination)?;
-        let root = home.join(destination);
-        Ok(yinz_types::input::git_plugin::GitPlugin {
-            repo: root
-                .to_str()
-                .context("copied plugin root is not UTF-8")?
-                .to_owned(),
-            entrypoint: entry
-                .strip_prefix(&root)
-                .context("copied entrypoint escapes its root")?
-                .to_owned(),
-            revision: None,
-        }
-        .descriptor())
-    }
     fn grant(&self, location: &str) -> Result<()> {
         if !self.auto_grant_permissions
             || matches!(&self.manifest, Some(Ok(manifest)) if manifest.parser_url() == location)
@@ -651,12 +547,7 @@ impl Controller {
         }
         Ok(())
     }
-    pub fn diagnostics(&self, output: &str, pending: &str) {
-        let mut text = format!("{output}\npending: {pending}\nrecent screen:\n");
-        append_bounded(&mut text, &self.grid.dump_screen(false));
-        let _ = fs::write(self.root.join("diagnostics"), text);
-    }
-    pub fn call(&mut self, op: &str, arg: Value, loader: &impl TestPaths) -> Result<Value> {
+    fn call(&mut self, op: &str, arg: Value, loader: &NativePaths) -> Result<Value> {
         match op {
             "fixture" => {
                 if self.sender.is_some() {
@@ -1111,46 +1002,6 @@ impl Controller {
                 return Ok(json!(output));
             },
             "poll" => self.collect(true)?,
-            "rpc" => {
-                for permission in [
-                    PermissionType::ReadCliPipes,
-                    PermissionType::MessageAndLaunchOtherPlugins,
-                ] {
-                    if !self.grants.contains(&permission) {
-                        bail!("session.rpc requires the declared {permission:?} grant");
-                    }
-                }
-                let target =
-                    self.location(arg["plugin"].as_str().context("RPC plugin")?, loader)?;
-                let timeout_ms = arg["timeoutMs"]
-                    .as_u64()
-                    .context("RPC timeout must be an integer")?;
-                if !(1..=3_600_000).contains(&timeout_ms) {
-                    bail!("RPC timeout must be between 1 and 3600000 milliseconds");
-                }
-                let path = self.root.join("rpc.scm");
-                if !path.exists() {
-                    fs::write(&path, include_str!("rpc.scm")).context("install RPC test client")?;
-                }
-                let location = format!(
-                    "file:{}",
-                    path.canonicalize()
-                        .context("resolve RPC test client")?
-                        .display()
-                );
-                self.grant(&location)?;
-                let payload = json!({"pluginUrl":target,"name":arg["name"],"payload":arg["payload"],"timeoutMs":timeout_ms}).to_string();
-                let reply = self.pipe(
-                    &json!({"name":"test-rpc","payload":payload}),
-                    Some(location),
-                    Duration::from_millis(timeout_ms + 1000),
-                )?;
-                return serde_json::from_str::<std::result::Result<Value, String>>(
-                    reply.as_str().context("RPC reply must be text")?,
-                )
-                .context("decode test RPC reply")?
-                .map_err(|error| anyhow!(error));
-            },
             "pipe" => {
                 let plugin = arg
                     .get("plugin")
@@ -1284,31 +1135,7 @@ fn dimensions(value: &Value, default: Size) -> Result<Size> {
     })
 }
 
-pub(super) fn render_text(text: &str, rows: usize, cols: usize) -> Result<String> {
-    if rows > 500 || cols > 500 || rows == 0 || cols == 0 {
-        bail!("test render dimensions must be between 1 and 500");
-    }
-    let mut grid = Grid::new(
-        rows,
-        cols,
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        false,
-        false,
-        true,
-        true,
-        false,
-    );
-    vte::Parser::new().advance(&mut grid, text.as_bytes());
-    Ok(grid.dump_screen(false))
-}
-
-/// Rust integration tests control the same disposable server as guest suites.
+/// Rust integration tests control a disposable server.
 pub struct BuiltinSession {
     controller: Controller,
     server: OwnedSession,
@@ -1316,15 +1143,9 @@ pub struct BuiltinSession {
 
 struct NativePaths(PathBuf);
 
-impl TestPaths for NativePaths {
-    fn native(&self) -> bool {
-        true
-    }
+impl NativePaths {
     fn entry_path(&self) -> Result<PathBuf> {
         Ok(self.0.join("plugin.kdl"))
-    }
-    fn resolve_test_path(&self, _: &str) -> Result<String> {
-        bail!("expected builtin or prepared manifest")
     }
 }
 

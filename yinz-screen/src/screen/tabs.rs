@@ -102,6 +102,11 @@ impl Screen {
         } else {
             floating
         };
+        yinz_runtime::plugin_location::validate_layout_plugins(
+            Some(tiled),
+            floating,
+            &self.core.plugin_aliases,
+        )?;
         yinz_types::input::layout::layout_metadata_bytes(tiled, floating).map_err(|e| anyhow!(e))
     }
 
@@ -183,6 +188,29 @@ impl Screen {
         client_id: ClientId,
         mut completion_tx: Option<NotificationEnd>,
     ) -> Result<()> {
+        let aliases = &self.core.plugin_aliases;
+        let default = &self.core.default_layout;
+        let validation = yinz_runtime::plugin_location::validate_swaps(
+            swap_tiled_layouts
+                .as_deref()
+                .unwrap_or(&default.swap_tiled_layouts),
+            swap_floating_layouts
+                .as_deref()
+                .unwrap_or(&default.swap_floating_layouts),
+            aliases,
+        )
+        .and_then(|()| {
+            for pane in initial_panes.iter().flatten() {
+                if let CommandOrPlugin::Plugin(plugin) = pane {
+                    yinz_runtime::plugin_location::validate_binding(plugin, aliases)?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = validation {
+            self.report_layout_error(error.to_string(), client_id, &mut completion_tx);
+            return Ok(());
+        }
         let bytes = match self
             .new_tab_metadata_bytes(layout.as_ref(), &floating_panes_layout)
             .and_then(|bytes| {
@@ -252,6 +280,14 @@ impl Screen {
         client_id: ClientId,
         mut completion_tx: Option<NotificationEnd>,
     ) -> Result<()> {
+        for tab in &tab_layouts {
+            if let Err(error) =
+                yinz_runtime::plugin_location::validate_override(tab, &self.core.plugin_aliases)
+            {
+                self.report_layout_error(error.to_string(), client_id, &mut completion_tx);
+                return Ok(());
+            }
+        }
         let focused_tab_id = if apply_only_to_focused_tab {
             if tab_layouts.is_empty() {
                 self.report_layout_error(

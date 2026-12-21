@@ -698,7 +698,11 @@ fn plugin_runners_managed_validation() {
         assert_eq!((error.kind, error.phase), (OutputIo, "replace"));
         assert_eq!(fs::read_to_string(&file).unwrap(), before);
         let alias = overlay.join("z-last.kdl");
-        fs::write(&alias, "plugins { custom location=\"file:/custom.scm\"; }").unwrap();
+        fs::write(
+            &alias,
+            "plugins { custom location=\"file:custom/plugin.kdl\"; }",
+        )
+        .unwrap();
         let candidate = format!("{change}\noverlay_tab_plugins {{ custom; }}");
         assert_eq!(
             Config::write_managed_fragment_typed(&overlay, &candidate)

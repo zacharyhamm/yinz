@@ -1185,7 +1185,7 @@ fn loading_failure_notifications_wait_for_the_current_load_identity() {
 fn eof_lookup_finds_loading_plugins_without_starting_a_replacement() {
     let mut test = TestBridge::new();
     let run = RunPlugin {
-        location: RunPluginLocation::File(PathBuf::from("/pipe-recipient.scm")),
+        location: RunPluginLocation::File(PathBuf::from("/pipe-recipient/plugin.kdl")),
         ..Default::default()
     };
     let id = PluginId::new(7);
@@ -2399,9 +2399,14 @@ fn tagged_output_batch(steel: bool) {
     } else {
         yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "actor-batch", "pane")
     };
-    let mut run =
-        yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", path.display()))
-            .unwrap();
+    let mut run = RunPlugin {
+        location: if steel {
+            crate::steel::preparation::fixture(&path)
+        } else {
+            RunPluginLocation::File(path)
+        },
+        ..Default::default()
+    };
     run.configuration.insert("shared", "true");
     let (id, _) = test
         .bridge
@@ -2582,9 +2587,14 @@ fn cli_pipe_after_queued_rekey(steel: bool, outcome: &str, cached: bool) {
     } else {
         yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "actor-pipe", "pane")
     };
-    let mut run =
-        yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", path.display()))
-            .unwrap();
+    let mut run = RunPlugin {
+        location: if steel {
+            crate::steel::preparation::fixture(&path)
+        } else {
+            RunPluginLocation::File(path)
+        },
+        ..Default::default()
+    };
     run.configuration.insert("shared", "true");
     let (id, _) = test
         .bridge
@@ -2739,7 +2749,7 @@ fn cli_pipe_after_queued_rekey(steel: bool, outcome: &str, cached: bool) {
 }
 
 fn run_plugin() -> RunPlugin {
-    yinz_runtime::plugin_location::run_plugin_from_url("file:/plugins/job.scm")
+    yinz_runtime::plugin_location::run_plugin_from_url("file:/plugins/job/plugin.kdl")
         .expect("a valid plugin url")
 }
 
@@ -2992,11 +3002,7 @@ impl TestBridge {
     fn attachment_context(&mut self, id: u32, client_id: ClientId, source: &str) -> LoadingContext {
         let path = self._dirs[0].path().join(format!("{id}.scm"));
         std::fs::write(&path, source).unwrap();
-        let config = PluginConfig::from_run_plugin(&RunPlugin {
-            location: RunPluginLocation::File(path),
-            ..Default::default()
-        })
-        .unwrap();
+        let config = crate::steel::preparation::reference_config(path);
         // The declaration the prepare step would have recorded; these loads skip that step.
         let declared = yinz_steel::manifest::pane_declaration(source)
             .is_ok_and(|declaration| declaration.applies(&BTreeMap::new()));
@@ -3509,15 +3515,16 @@ fn assert_reload_recovers(absolute: bool, by_url: bool) {
             .is_err());
         std::fs::write(&source, good).unwrap();
         if by_url {
-            test.bridge
+            let error = test
+                .bridge
                 .reload_plugin(&RunPlugin {
                     location,
                     ..Default::default()
                 })
-                .unwrap();
-        } else {
-            test.bridge.reload_plugin_with_id(id).unwrap();
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("plugin.kdl"));
         }
+        test.bridge.reload_plugin_with_id(id).unwrap();
         test.finish_reload(id);
         let map = test.bridge.plugin_map.lock().unwrap();
         assert_eq!(map.all_plugin_ids(), vec![(id, owner)]);
@@ -3674,7 +3681,7 @@ fn steel_reload_recovers_by_id_after_load_failure() {
 }
 
 #[test]
-fn steel_reload_recovers_by_url_after_load_failure() {
+fn steel_reload_rejects_url_after_load_failure() {
     assert_reload_recovers(false, true);
 }
 
@@ -3684,7 +3691,7 @@ fn steel_absolute_reload_recovers_by_id_after_load_failure() {
 }
 
 #[test]
-fn steel_absolute_reload_recovers_by_url_after_load_failure() {
+fn steel_absolute_reload_rejects_url_after_load_failure() {
     assert_reload_recovers(true, true);
 }
 
@@ -4103,7 +4110,7 @@ fn failed_reload_preparation_cleans_up_instances_and_workers_before_recovery() {
             context.plugin_config.location =
                 RunPluginLocation::Git(yinz_types::input::git_plugin::GitPlugin {
                     repo: test._dirs[0].path().display().to_string(),
-                    entrypoint: "1.scm".into(),
+                    entrypoint: "declared/plugin.kdl".into(),
                     revision: None,
                 });
             context.plugin_config.repository_root = Some(test._dirs[0].path().to_owned());
@@ -4168,11 +4175,15 @@ fn failed_reload_preparation_cleans_up_instances_and_workers_before_recovery() {
             !scratch.exists()
         });
 
-        std::fs::write(
-            &path,
-            "(yinz-declare-pane) (define (render rows cols) \"recovered\")",
-        )
-        .unwrap();
+        if failure == "repository" {
+            yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "declared", "pane");
+        } else {
+            std::fs::write(
+                &path,
+                "(yinz-declare-pane) (define (render rows cols) \"recovered\")",
+            )
+            .unwrap();
+        }
         let failed_load = test.bridge.load_ids[&plugin];
         test.bridge.reload_plugin_with_id(plugin).unwrap();
         // Repository preparation runs outside the executor, so wait for its completion message.
@@ -5508,6 +5519,11 @@ fn plugin_url_query_uses_metadata_while_guest_is_locked() {
     assert!(test
         .bridge
         .get_plugin_ids_for_url("file:/missing-plugin.scm")
+        .unwrap_err()
+        .contains("plugin.kdl"));
+    assert!(test
+        .bridge
+        .get_plugin_ids_for_url("file:/missing-plugin/plugin.kdl")
         .unwrap()
         .is_empty());
     assert!(test
@@ -5968,420 +5984,6 @@ fn background_identity_does_not_read_source_pipes() {
         assert_eq!(
             test.bridge.normalize_plugin(run).location,
             RunPluginLocation::File(expected)
-        );
-    }
-}
-
-#[test]
-fn background_identity_resolves_script_paths_without_validating_source() {
-    let mut test = TestBridge::new();
-    let cwd = test._dirs[0].path().join("cwd");
-    let plugins = test._dirs[0].path().join("plugins");
-    let site = test._dirs[0].path().join("site");
-    std::fs::create_dir_all(&cwd).unwrap();
-    std::fs::create_dir_all(&plugins).unwrap();
-    std::fs::create_dir_all(&site).unwrap();
-    test.bridge.user_plugin_dir = Some(plugins.clone());
-    test.bridge.site_plugin_dir = Some(site.clone());
-    let path = cwd.join("source.scm");
-    let fallback = plugins.join("source.scm");
-    let site_source = site.join("source.scm");
-    std::fs::write(&site_source, [0xff]).unwrap();
-    let run = RunPlugin {
-        location: RunPluginLocation::File(path.clone()),
-        relative_path: Some("source.scm".into()),
-        ..Default::default()
-    };
-    assert_eq!(
-        test.bridge.normalize_plugin(run.clone()).location,
-        RunPluginLocation::File(site_source.canonicalize().unwrap())
-    );
-    std::fs::write(&fallback, [0xff]).unwrap();
-    assert_eq!(
-        test.bridge.normalize_plugin(run.clone()).location,
-        RunPluginLocation::File(fallback.canonicalize().unwrap())
-    );
-    // A present declaration wins even when its contents cannot be loaded.
-    std::fs::write(&path, [0xff]).unwrap();
-    assert_eq!(
-        test.bridge.normalize_plugin(run.clone()).location,
-        RunPluginLocation::File(path.canonicalize().unwrap())
-    );
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    assert_eq!(
-        test.bridge.normalize_plugin(run.clone()).location,
-        RunPluginLocation::File(path.canonicalize().unwrap())
-    );
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::remove_file(&fallback).unwrap();
-    std::fs::create_dir(&fallback).unwrap();
-    assert_eq!(
-        test.bridge.normalize_plugin(run).location,
-        RunPluginLocation::File(cwd.canonicalize().unwrap().join("source.scm"))
-    );
-}
-
-#[test]
-fn steel_location_cache_survives_url_spelling_and_deleted_symlinks() {
-    use yinz_types::cli::PluginOperation as Op;
-    let mut test = TestBridge::new();
-    let source = test._dirs[0].path().join("space #%.scm");
-    std::fs::write(&source, "(void)").unwrap();
-    let link = test._dirs[0].path().join("linked.scm");
-    std::os::unix::fs::symlink(&source, &link).unwrap();
-    let run = RunPlugin {
-        location: RunPluginLocation::File(link.clone()),
-        ..Default::default()
-    };
-    let declarations = std::collections::BTreeSet::from([RunPluginOrAlias::RunPlugin(run.clone())]);
-    let client = ClientId::new(1);
-    test.bridge
-        .reconcile_background_plugins(declarations, client)
-        .unwrap();
-    let url = url::Url::from_file_path(&source).unwrap();
-    let encoded = yinz_runtime::plugin_location::run_plugin_from_url(url.as_str()).unwrap();
-    let first = test
-        .bridge
-        .plugin_request(lifecycle_request(Op::Start, &encoded), client)
-        .unwrap()
-        .plugins[0]
-        .id;
-    assert_eq!(test.bridge.next_plugin_id, 1);
-    test.bridge.reload_plugin(&encoded).unwrap();
-    test.finish_reload(first);
-    test.finish_reload(first);
-    assert!(test.bridge.pending_plugin_reloads.is_empty());
-    assert_eq!(
-        test.bridge.run_plugin_of_plugin_id(first).unwrap().location,
-        RunPluginLocation::File(source.canonicalize().unwrap())
-    );
-    assert_eq!(
-        test.bridge
-            .run_plugin_of_plugin_id(first)
-            .unwrap()
-            .declared_path,
-        Some(link.clone())
-    );
-    std::fs::remove_file(&link).unwrap();
-    std::fs::remove_file(&source).unwrap();
-    for (target, url) in [
-        (&run, url::Url::from_file_path(&link).unwrap()),
-        (&encoded, url),
-    ] {
-        assert_eq!(
-            test.bridge.get_plugin_ids_for_url(url.as_str()).unwrap(),
-            vec![first]
-        );
-        assert_eq!(
-            test.bridge.instances_for_run(target),
-            vec![(first, Some(client))]
-        );
-    }
-    assert_eq!(
-        test.bridge
-            .plugin_request(lifecycle_request(Op::Inspect, &run), client)
-            .unwrap()
-            .plugins[0]
-            .id,
-        first
-    );
-    test.bridge
-        .plugin_request(lifecycle_request(Op::Stop, &run), client)
-        .unwrap();
-    assert!(test
-        .bridge
-        .plugin_request(lifecycle_request(Op::Inspect, &encoded), client)
-        .unwrap()
-        .plugins
-        .is_empty());
-}
-
-#[test]
-fn steel_location_cache_resolves_repointed_symlink_after_last_stop() {
-    use yinz_types::cli::{PluginOperation as Op, PluginState};
-    let mut test = TestBridge::new();
-    let first = test._dirs[0].path().join("a.scm");
-    let second = test._dirs[0].path().join("b.scm");
-    for source in [&first, &second] {
-        std::fs::write(source, "(void)").unwrap();
-    }
-    let link = test._dirs[0].path().join("link.scm");
-    std::os::unix::fs::symlink(&first, &link).unwrap();
-    let run = RunPlugin {
-        location: RunPluginLocation::File(link.clone()),
-        ..Default::default()
-    };
-    let client = ClientId::new(1);
-    // A stopped configured declaration must not retain the old source identity.
-    test.bridge
-        .reconcile_background_plugins(
-            std::collections::BTreeSet::from([RunPluginOrAlias::RunPlugin(run.clone())]),
-            client,
-        )
-        .unwrap();
-    test.finish_reload(PluginId::new(0));
-    test.bridge
-        .plugin_request(lifecycle_request(Op::Stop, &run), client)
-        .unwrap();
-    std::fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink(&second, &link).unwrap();
-    let status = test
-        .bridge
-        .plugin_request(lifecycle_request(Op::Start, &run), client)
-        .unwrap()
-        .plugins
-        .remove(0);
-    let canonical = second.canonicalize().unwrap();
-    let url = url::Url::from_file_path(&canonical).unwrap().to_string();
-    assert_eq!(status.location, url);
-    assert_eq!(status.state, PluginState::Loading);
-    test.finish_reload(status.id);
-    let status = test
-        .bridge
-        .plugin_request(lifecycle_request(Op::Inspect, &run), client)
-        .unwrap()
-        .plugins
-        .remove(0);
-    assert_eq!(status.location, url);
-    assert_eq!(status.state, PluginState::Running);
-
-    let instance = test.instance_id(status.id, client);
-    let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
-    test.bridge
-        .request_permissions(
-            status.id,
-            instance,
-            client,
-            vec![PermissionType::RunCommands],
-            shutdown,
-        )
-        .unwrap();
-    assert!(test
-        .receiver::<ScreenInstruction>()
-        .try_iter()
-        .any(|(instruction, _)| {
-            matches!(instruction, ScreenInstruction::RequestPluginPermissions(id, permission)
-            if id == status.id && permission.name == canonical.to_string_lossy())
-        }));
-    let resolved = RunPlugin {
-        location: RunPluginLocation::File(canonical),
-        ..Default::default()
-    };
-    let reloaded = test
-        .bridge
-        .plugin_request(lifecycle_request(Op::Reload, &resolved), client)
-        .unwrap();
-    assert_eq!(reloaded.plugins[0].id, status.id);
-    assert_eq!(reloaded.plugins[0].location, url);
-    test.finish_reload(status.id);
-    let stopped = test
-        .bridge
-        .plugin_request(lifecycle_request(Op::Stop, &resolved), client)
-        .unwrap();
-    assert_eq!(stopped.plugins[0].id, status.id);
-    assert_eq!(stopped.plugins[0].location, url);
-    assert_eq!(stopped.plugins[0].state, PluginState::Stopped);
-}
-
-#[test]
-fn steel_location_cache_refreshes_retargeted_symlink_after_successful_reload() {
-    use yinz_types::cli::PluginOperation as Op;
-    for (parsed, fail_first) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut test = TestBridge::new();
-        let first = test._dirs[0].path().join("a.scm");
-        let second = test._dirs[0].path().join("b.scm");
-        for source in [&first, &second] {
-            std::fs::write(source, "(void)").unwrap();
-        }
-        let link = test._dirs[0].path().join("link.scm");
-        std::os::unix::fs::symlink(&first, &link).unwrap();
-        let mut run = RunPlugin {
-            location: RunPluginLocation::File(link.clone()),
-            ..Default::default()
-        };
-        let declaration = run.clone();
-        let url = Url::from_file_path(&link).unwrap();
-        if parsed {
-            run = yinz_runtime::plugin_location::run_plugin_from_url(url.as_str()).unwrap();
-        }
-        let client = ClientId::new(1);
-        let id = test
-            .bridge
-            .plugin_request(lifecycle_request(Op::Start, &run), client)
-            .unwrap()
-            .plugins[0]
-            .id;
-        test.finish_reload(id);
-        let original = RunPluginLocation::File(first.canonicalize().unwrap());
-        let replacement = RunPluginLocation::File(second.canonicalize().unwrap());
-        let mut sibling = RunPlugin {
-            location: original.clone(),
-            ..Default::default()
-        };
-        sibling.configuration.insert("setting", "sibling");
-        let mut start = lifecycle_request(Op::Start, &sibling);
-        start.configuration = Some(sibling.configuration.clone().into_inner());
-        let sibling_id = test.bridge.plugin_request(start, client).unwrap().plugins[0].id;
-        test.finish_reload(sibling_id);
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&second, &link).unwrap();
-        if parsed {
-            run = yinz_runtime::plugin_location::run_plugin_from_url(url.as_str()).unwrap();
-            assert_eq!(run.location, replacement);
-            let next_id = test.bridge.next_plugin_id;
-            for operation in [Op::Inspect, Op::Start] {
-                let response = test
-                    .bridge
-                    .plugin_request(lifecycle_request(operation, &run), client)
-                    .unwrap();
-                assert_eq!(response.plugins.len(), 1);
-                assert_eq!(response.plugins[0].id, id);
-            }
-            assert_eq!(test.bridge.next_plugin_id, next_id);
-        }
-
-        if fail_first {
-            std::fs::write(&second, "(define (load config) (error \"retry\"))").unwrap();
-            if parsed {
-                test.bridge
-                    .plugin_request(lifecycle_request(Op::Reload, &run), client)
-                    .unwrap();
-            } else {
-                test.bridge.reload_plugin_with_id(id).unwrap();
-            }
-            test.finish_reload(id);
-            assert!(test
-                .bridge
-                .plugin_map
-                .lock()
-                .unwrap()
-                .get_running_plugin(id, None)
-                .is_none());
-            assert_eq!(
-                test.bridge.normalize_plugin(declaration.clone()).location,
-                original
-            );
-            std::fs::write(&second, "(void)").unwrap();
-        }
-
-        if parsed {
-            test.bridge
-                .plugin_request(lifecycle_request(Op::Reload, &run), client)
-                .unwrap();
-        } else {
-            test.bridge.reload_plugin_with_id(id).unwrap();
-        }
-        test.finish_reload(id);
-        for _ in 0..2 {
-            assert_eq!(
-                test.bridge.normalize_plugin(run.clone()).location,
-                replacement
-            );
-            assert_eq!(
-                test.bridge.normalize_plugin(sibling.clone()).location,
-                original
-            );
-            assert_eq!(
-                test.bridge
-                    .loaded_plugin_identity(sibling_id, sibling.clone())
-                    .location,
-                original
-            );
-            let loaded = test.bridge.run_plugin_of_plugin_id(id).unwrap();
-            assert_eq!(loaded.location, replacement);
-            assert_eq!(loaded.declared_path, Some(link.clone()));
-            let next_id = test.bridge.next_plugin_id;
-            for operation in [Op::Inspect, Op::Start, Op::Reload] {
-                let response = test
-                    .bridge
-                    .plugin_request(lifecycle_request(operation, &run), client)
-                    .unwrap();
-                assert_eq!(response.plugins.len(), 1);
-                assert_eq!(response.plugins[0].id, id);
-            }
-            assert_eq!(test.bridge.next_plugin_id, next_id);
-            test.finish_reload(id);
-        }
-        let stopped = test
-            .bridge
-            .plugin_request(lifecycle_request(Op::Stop, &run), client)
-            .unwrap();
-        assert_eq!(stopped.plugins[0].id, id);
-        assert!(test.bridge.run_plugin_of_plugin_id(id).is_none());
-        assert_eq!(
-            test.bridge
-                .loaded_plugin_identity(sibling_id, sibling)
-                .location,
-            original
-        );
-        test.bridge.unload_plugin(sibling_id).unwrap();
-    }
-}
-
-#[test]
-fn steel_location_cache_mapping_survives_other_retained_identities() {
-    use yinz_types::cli::PluginOperation as Op;
-    for state in ["running", "loading", "retry"] {
-        let mut test = TestBridge::new();
-        let source = test._dirs[0].path().join("source.scm");
-        std::fs::write(&source, "(void)").unwrap();
-        let link = test._dirs[0].path().join("link.scm");
-        std::os::unix::fs::symlink(&source, &link).unwrap();
-        let run = RunPlugin {
-            location: RunPluginLocation::File(link.clone()),
-            ..Default::default()
-        };
-        let client = ClientId::new(1);
-        let first = test
-            .bridge
-            .plugin_request(lifecycle_request(Op::Start, &run), client)
-            .unwrap()
-            .plugins[0]
-            .id;
-        test.finish_reload(first);
-        let mut sibling = RunPlugin {
-            location: RunPluginLocation::File(source.canonicalize().unwrap()),
-            ..Default::default()
-        };
-        sibling.configuration.insert("setting", "sibling");
-        let second = PluginId::new(test.bridge.next_plugin_id);
-        if state == "loading" {
-            // Keep only the loading entry, before any runtime or retry metadata exists.
-            test.bridge
-                .loading_plugins
-                .insert((second, sibling.clone()));
-        } else {
-            let mut start = lifecycle_request(Op::Start, &sibling);
-            start.configuration = Some(sibling.configuration.clone().into_inner());
-            assert_eq!(
-                test.bridge.plugin_request(start, client).unwrap().plugins[0].id,
-                second
-            );
-            test.finish_reload(second);
-            if state == "retry" {
-                std::fs::write(&source, "(define (load config) (error \"retry\"))").unwrap();
-                test.bridge.reload_plugin_with_id(second).unwrap();
-                test.finish_reload(second);
-                let map = test.bridge.plugin_map.lock().unwrap();
-                assert!(map.get_running_plugin(second, None).is_none());
-                assert!(map.run_plugin_of_plugin_id(second).is_some());
-            }
-        }
-        std::fs::remove_file(&link).unwrap();
-        test.bridge.unload_plugin(first).unwrap();
-        assert_eq!(
-            test.bridge.normalize_plugin(run.clone()).location,
-            sibling.location,
-            "{state}"
-        );
-        test.bridge.unload_plugin(second).unwrap();
-        assert!(
-            !test
-                .bridge
-                .resolved_plugin_locations
-                .contains_key(&run.location),
-            "{state}"
         );
     }
 }
@@ -7426,9 +7028,12 @@ fn background_permission_callback_and_render_failures_retire_exact_instances() {
             .unwrap()
             .is_unavailable());
         let run = test.bridge.run_plugin_of_plugin_id(id).unwrap();
+        let mut request = lifecycle_request(PluginOperation::Inspect, &run);
+        request.target = Some(format!("plugin_{id}"));
+        request.fallback = None;
         let status = test
             .bridge
-            .plugin_request(lifecycle_request(PluginOperation::Inspect, &run), client)
+            .plugin_request(request, client)
             .unwrap()
             .plugins
             .remove(0);
@@ -7540,178 +7145,6 @@ fn background_reload_tracks_repointed_source_per_plugin() {
                 .unwrap(),
             vec![sibling_id]
         );
-        let resolved = RunPlugin {
-            location: RunPluginLocation::File(b),
-            ..Default::default()
-        };
-        assert_eq!(
-            test.bridge
-                .plugin_request(lifecycle_request(Op::Inspect, &resolved), client)
-                .unwrap()
-                .plugins[0]
-                .id,
-            id
-        );
-        test.bridge
-            .plugin_request(lifecycle_request(Op::Stop, &resolved), client)
-            .unwrap();
-        test.bridge.unload_plugin(sibling_id).unwrap();
-    }
-}
-
-#[test]
-fn steel_prompt_cache_tracks_repointed_source_per_plugin() {
-    use yinz_types::cli::PluginOperation as Op;
-    for by_id in [false, true] {
-        let mut test = TestBridge::new();
-        let a = test._dirs[0].path().join("a.scm");
-        let b = test._dirs[0].path().join("b.scm");
-        for (path, name) in [(&a, "a"), (&b, "b")] {
-            std::fs::write(
-                path,
-                format!(r#"(yinz-declare-pane) (define (render rows cols) "size {name};")"#),
-            )
-            .unwrap();
-        }
-        let link = test._dirs[0].path().join("link.scm");
-        std::os::unix::fs::symlink(&a, &link).unwrap();
-        let run = RunPlugin {
-            location: RunPluginLocation::File(link.clone()),
-            ..Default::default()
-        };
-        let client = ClientId::new(1);
-        let id = test
-            .bridge
-            .plugin_request(lifecycle_request(Op::Start, &run), client)
-            .unwrap()
-            .plugins[0]
-            .id;
-        test.finish_reload(id);
-        let mut sibling = run.clone();
-        sibling.configuration.insert("setting", "sibling");
-        let mut start = lifecycle_request(Op::Start, &sibling);
-        start.configuration = Some(sibling.configuration.clone().into_inner());
-        let sibling_id = test.bridge.plugin_request(start, client).unwrap().plugins[0].id;
-        test.finish_reload(sibling_id);
-        let (shutdown, _) = tokio::sync::mpsc::channel(1);
-        test.bridge
-            .request_permissions(
-                id,
-                test.instance_id(id, client),
-                client,
-                vec![PermissionType::RunCommands],
-                shutdown.clone(),
-            )
-            .unwrap();
-        let token = *test.bridge.permission_requests.keys().next().unwrap();
-        let cache_path = test._dirs[0].path().join("permissions.kdl");
-        test.bridge
-            .answer_permissions(
-                token,
-                PermissionStatus::Granted,
-                Some(cache_path.clone()),
-                shutdown.clone(),
-            )
-            .unwrap();
-        test.settle(id);
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&b, &link).unwrap();
-        let mut reload = lifecycle_request(Op::Reload, &run);
-        reload.configuration = Some(BTreeMap::new());
-        if by_id {
-            reload.target = Some(format!("plugin_{id}"));
-        }
-        assert_eq!(
-            test.bridge.plugin_request(reload, client).unwrap().plugins[0].id,
-            id
-        );
-        test.finish_reload(id);
-        for (plugin, expected) in [(id, "size b"), (sibling_id, "size a")] {
-            test.bridge
-                .resize_plugin(plugin, 40, 5, shutdown.clone())
-                .unwrap();
-            test.settle(plugin);
-            assert!(frames(&mut test, plugin)
-                .iter()
-                .any(|frame| frame == expected));
-        }
-        let statuses = test
-            .bridge
-            .plugin_request(lifecycle_request(Op::List, &run), client)
-            .unwrap()
-            .plugins;
-        for (plugin, source) in [(id, &b), (sibling_id, &a)] {
-            assert_eq!(
-                statuses
-                    .iter()
-                    .find(|status| status.id == plugin)
-                    .unwrap()
-                    .location,
-                Url::from_file_path(source.canonicalize().unwrap())
-                    .unwrap()
-                    .to_string()
-            );
-            test.bridge
-                .request_permissions(
-                    plugin,
-                    test.instance_id(plugin, client),
-                    client,
-                    vec![PermissionType::RunCommands],
-                    shutdown.clone(),
-                )
-                .unwrap();
-        }
-        let prompts: Vec<_> = test
-            .receiver::<ScreenInstruction>()
-            .try_iter()
-            .filter_map(|(instruction, _)| match instruction {
-                ScreenInstruction::RequestPluginPermissions(plugin, permission) => {
-                    Some((plugin, permission.name))
-                },
-                _ => None,
-            })
-            .collect();
-        let b_key = b.canonicalize().unwrap().to_string_lossy().into_owned();
-        assert!(prompts.contains(&(id, b_key.clone())));
-        assert!(prompts.contains(&(
-            sibling_id,
-            a.canonicalize().unwrap().to_string_lossy().into_owned()
-        )));
-        let cache = PermissionCache::from_path(cache_path);
-        assert!(cache.check_permissions(
-            a.canonicalize().unwrap().to_string_lossy().into_owned(),
-            &vec![PermissionType::RunCommands]
-        ));
-        assert!(!cache.check_permissions(b_key, &vec![PermissionType::RunCommands]));
-        assert_eq!(
-            test.bridge
-                .get_plugin_ids_for_url(Url::from_file_path(&a).unwrap().as_str())
-                .unwrap(),
-            vec![sibling_id]
-        );
-        test.bridge
-            .grant_permissions_to_location(
-                Url::from_file_path(&a).unwrap().as_str(),
-                vec![PermissionType::RunCommands],
-                shutdown.clone(),
-            )
-            .unwrap();
-        let runtime = test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(id, Some(client))
-            .unwrap();
-        assert!(!runtime
-            .lock()
-            .unwrap()
-            .env()
-            .permissions
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|permissions| permissions.contains(&PermissionType::RunCommands)));
         let resolved = RunPlugin {
             location: RunPluginLocation::File(b),
             ..Default::default()
@@ -8768,7 +8201,7 @@ fn a_headless_cli_load_survives_the_cli_disconnecting() {
 fn a_plugin_opened_in_place_of_a_pane_refuses_an_existing_instance() {
     let mut test = TestBridge::new();
     let run = RunPlugin {
-        location: RunPluginLocation::File(PathBuf::from("/hook.scm")),
+        location: RunPluginLocation::File(PathBuf::from("/hook/plugin.kdl")),
         ..Default::default()
     };
     let id = PluginId::new(7);
@@ -8777,7 +8210,7 @@ fn a_plugin_opened_in_place_of_a_pane_refuses_an_existing_instance() {
     let refused = crate::load_plugin_in_place_of(
         &mut test.bridge,
         &PluginAliases::default(),
-        "file:/hook.scm",
+        "file:/hook/plugin.kdl",
         BTreeMap::new(),
         PathBuf::from("/"),
         yinz_types::internal_ids::TabId::new(0),
@@ -8847,12 +8280,8 @@ fn a_load_that_cannot_be_prepared_still_uses_up_its_plugin_id() {
     let mut test = TestBridge::new();
     let client = ClientId::new(1);
     test.connect(&[client]);
-    let path = test._dirs[0].path().join("plain.scm");
-    std::fs::write(
-        &path,
-        "(yinz-declare-pane)\n(define (render rows cols) \"\")",
-    )
-    .unwrap();
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "placed", "pane")
+        .join("plugin.kdl");
     let run = Some(RunPlugin {
         location: RunPluginLocation::File(path),
         ..Default::default()
@@ -9183,7 +8612,7 @@ fn pane_preparation_publishes_before_a_newer_reload_or_retirement() {
             context.runner = context
                 .registry
                 .select(&mut context.plugin_config, None)
-                .unwrap()
+                .map(Some)
                 .unwrap();
         }
         older.pane_ticket = Some(PaneTicket {
@@ -10198,7 +9627,7 @@ fn custom_web_plugin(test: &TestBridge, source: &str) -> RunPluginOrAlias {
     );
     cache.write_to_file().unwrap();
     RunPluginOrAlias::RunPlugin(RunPlugin {
-        location: RunPluginLocation::File(path),
+        location: crate::steel::preparation::fixture(&path),
         ..Default::default()
     })
 }
@@ -10619,7 +10048,7 @@ fn permission_web_fixture_with_prerequisites(
     let site = yinz_types::web::SiteHandle::default();
     test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
     let declaration = RunPluginOrAlias::RunPlugin(RunPlugin {
-        location: RunPluginLocation::File(source),
+        location: crate::steel::preparation::fixture(&source),
         ..Default::default()
     });
     let mut requests = crate::web_requests::WebRequests::new(

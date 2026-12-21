@@ -304,6 +304,7 @@ impl<'a> Callback<'a> {
         tag: &str,
     ) -> Result<()> {
         let action = match module {
+            #[cfg(test)]
             spec::Module::Steel(_) => "evaluating Steel plugin",
             spec::Module::Command(_) => "initializing plugin",
         };
@@ -1177,7 +1178,6 @@ impl PluginProcess {
                 p.joined();
             }
         }
-        crate::testing::cancel_instance(self.env());
         self.disposed = true;
         self.replies.take();
         if let Some(workers) = &self.env().workers {
