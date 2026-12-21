@@ -478,6 +478,7 @@ pub struct Tab {
     /// the `selecting_with_mouse_in_pane` accessor, which only test-support builds compile.
     selecting_with_mouse_in_pane: HashMap<ClientId, PaneId>,
     pane_being_resized_with_mouse: Option<PaneResizeState>,
+    terminal_mouse_presses: HashMap<ClientId, (PaneId, MouseEvent)>,
     move_or_seam_owner: Option<ClientId>,
     /// The tab's OSC 8 hyperlinks. Created here and handed to every pane's `Grid`, which writes
     /// a link as it parses one (`grid/osc.rs`, `grid.rs`, `grid/migration.rs`); read by
@@ -749,6 +750,7 @@ impl Tab {
             connected_clients,
             selecting_with_mouse_in_pane: HashMap::new(),
             pane_being_resized_with_mouse: None,
+            terminal_mouse_presses: HashMap::new(),
             move_or_seam_owner: None,
             link_handler: Rc::new(RefCell::new(LinkHandler::new())),
             clipboard_provider,

@@ -1700,6 +1700,59 @@ fn pane_grid_toast_passes_selection_and_activation_does_not_capture_next_input()
 }
 
 #[test]
+fn pane_grid_zoom_releases_only_the_reporting_terminal_once() {
+    for change_focus in [false, true] {
+        let mut screen = create_non_mirrored_screen(SIZE);
+        let rx = screen_wired_to_server(&mut screen);
+        let (tx, writes) = channels::unbounded();
+        screen.core.bus.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+        new_tab(&mut screen, 1, TabId::new(0));
+        print(&mut screen, 1, "\x1b[?1002h\x1b[?1006h");
+        enable_grid(&mut screen, NATIVE);
+        let dimensions = |width| PixelDimensions {
+            character_cell_size: Some(SizeInPixels { width, height: 16 }),
+            ..Default::default()
+        };
+        screen.update_pixel_dimensions(NATIVE, dimensions(8));
+        let frame = grid_frame(&mut screen, &rx, NATIVE);
+        writes.try_iter().for_each(drop);
+        screen.pane_mouse(
+            NATIVE,
+            frame(MouseEvent::new_left_press_event(Position::new(5, 5))),
+        );
+        if change_focus {
+            tab(&mut screen)
+                .new_floating_pane(terminal(2), None, None, false, true, None, None)
+                .unwrap();
+            print(&mut screen, 2, "\x1b[?1002h\x1b[?1006h");
+            assert_eq!(
+                tab(&mut screen).get_active_pane_id(NATIVE),
+                Some(terminal(2))
+            );
+        }
+        screen.update_pixel_dimensions(NATIVE, dimensions(9));
+        screen.update_pixel_dimensions(NATIVE, dimensions(10));
+        let reports: Vec<_> = writes
+            .try_iter()
+            .filter_map(|(msg, _)| {
+                if let PtyWriteInstruction::Write(bytes, id, _) = msg {
+                    assert_eq!(id, crate::TerminalId::new(1));
+                    Some(bytes)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(reports.len(), 2);
+        assert!(reports[0].starts_with(b"\x1b[<0;"));
+        let mut expected = reports[0].clone();
+        assert_eq!(expected.pop(), Some(b'M'));
+        expected.push(b'm');
+        assert_eq!(reports[1], expected);
+    }
+}
+
+#[test]
 fn pane_grid_zoom_cancels_selection_before_echo() {
     let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
     enable_grid(&mut screen, NATIVE);

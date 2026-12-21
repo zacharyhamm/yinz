@@ -65,6 +65,18 @@ fn fullscreen_overlay_divider_drags_with_complete_borders_under_title_only_frame
             }
 
             let event = |event| MouseEvent { ctrl, ..event };
+            let peer = ClientId::new(2);
+            tab.selecting_with_mouse_in_pane.insert(peer, left);
+            tab.handle_mouse_event(
+                &event(MouseEvent::new_left_press_event(Position::new(
+                    5,
+                    grab_column,
+                ))),
+                client_id,
+            )
+            .unwrap();
+            assert!(!tab.overlay_panes.seam_is_being_dragged());
+            tab.interrupt_mouse_gesture(peer);
             tab.handle_mouse_event(
                 &event(MouseEvent::new_left_press_event(Position::new(
                     5,
@@ -74,7 +86,6 @@ fn fullscreen_overlay_divider_drags_with_complete_borders_under_title_only_frame
             )
             .unwrap();
             assert!(tab.overlay_panes.seam_is_being_dragged());
-            let peer = ClientId::new(2);
             assert!(tab.layout_drag_owned_by_other(peer));
             tab.handle_mouse_event(
                 &MouseEvent::new_left_release_event(Position::new(5, 10)),
@@ -4881,4 +4892,38 @@ fn pane_grid_terminal_distinguishes_two_hits_within_an_outer_cell() {
     }
     bus.exit();
     assert_eq!(bus.clone_output(), ["\x1b[<72;1;1M", "\x1b[<72;2;1M"]);
+}
+
+#[test]
+fn peer_frame_press_defers_to_existing_floating_selection() {
+    let client = ClientId::new(1);
+    let peer = ClientId::new(2);
+    let id = PaneId::Terminal(TerminalId::new(2));
+    let mut tab = create_new_tab(
+        Size {
+            cols: 120,
+            rows: 40,
+        },
+        ModeInfo::default(),
+    );
+    tab.add_client(peer, None).unwrap();
+    tab.new_floating_pane(id, None, None, false, true, None, None)
+        .unwrap();
+    tab.floating_panes.toggle_show_panes(true);
+    let geom = tab.get_pane_with_id(id).unwrap().current_geom();
+    let frame = Position::new(geom.y as i32, geom.x as u16 + 3);
+    let inside = Position::new(geom.y as i32 + 2, geom.x as u16 + 3);
+    let press = MouseEvent::new_left_press_event(inside);
+    tab.handle_mouse_event(&press, client).unwrap();
+    assert_eq!(tab.selecting_with_mouse_in_pane.get(&client), Some(&id));
+    tab.handle_mouse_event(&MouseEvent::new_left_press_event(frame), peer)
+        .unwrap();
+    assert!(!tab.layout_drag_owned_by_other(client));
+    tab.handle_mouse_event(&MouseEvent::new_left_release_event(inside), client)
+        .unwrap();
+    assert!(tab.selecting_with_mouse_in_pane.is_empty());
+    tab.handle_mouse_event(&MouseEvent::new_left_release_event(frame), peer)
+        .unwrap();
+    tab.handle_mouse_event(&press, client).unwrap();
+    assert_eq!(tab.selecting_with_mouse_in_pane.get(&client), Some(&id));
 }

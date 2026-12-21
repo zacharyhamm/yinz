@@ -67,6 +67,9 @@ impl Screen {
         if previous_client_cell_size != cell_size && self.connected_clients_contains(&client_id) {
             // A release measured with the new cell may not fit the last echoed grid.
             if self.core.grid_press_epochs.contains_key(&client_id) {
+                if let Ok(tab) = self.get_active_tab_mut(client_id) {
+                    tab.release_terminal_mouse_on_zoom(client_id).non_fatal();
+                }
                 self.interrupt_grid_gesture(client_id);
             }
             self.report_cell_pixel_size(None, client_id);

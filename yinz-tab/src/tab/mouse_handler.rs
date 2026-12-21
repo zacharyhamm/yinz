@@ -431,9 +431,7 @@ struct MouseEventContext {
     pane_being_resized: bool,
     /// This client holds its own drag capture (`Tab::selecting_with_mouse_in_pane`).
     selecting_with_mouse: bool,
-    /// Another client holds a drag capture. The mouse resize is one tab-wide drag, classified
-    /// before any client's own capture, so starting one now would take over that client's
-    /// motion and release and strand its capture. Such a press starts no resize.
+    /// A tab-wide layout drag would block the other client's selection release.
     capture_held_by_other_client: bool,
     pane_being_moved: Option<MouseDragTarget>,
     /// A seam drag is in flight (`OverlayPanes::seam_is_being_dragged`). Exclusive with
@@ -617,6 +615,17 @@ impl MouseHandler {
         }
         let context = Self::gather_mouse_event_context(tab, event, client_id, passthrough_pane_id)?;
         let action = Self::determine_mouse_action(event, &context)?;
+        if context.capture_held_by_other_client
+            && matches!(
+                action,
+                MouseAction::StartResize { .. }
+                    | MouseAction::StartMovingFloatingPane { .. }
+                    | MouseAction::StartMovingOverlay { .. }
+                    | MouseAction::StartOverlaySeamDrag { .. }
+            )
+        {
+            return Ok(MouseEffect::default());
+        }
         Self::execute_mouse_action(tab, action, event, client_id, local)
     }
 
@@ -1534,10 +1543,14 @@ impl MouseHandler {
                 .and_then(|term| term.mouse_event(&event_for_pane, client_id))
                 && !pane.position_is_on_frame(&click_event.position)
             {
-                tab.clear_search(client_id);
-                tab.mouse_help_text_visible.clear();
-                Self::write_to_pane(tab, mouse_event.into_bytes(), active_pane_id, client_id)
-                    .with_context(err_context)?;
+                Self::write_terminal_mouse(
+                    tab,
+                    active_pane_id,
+                    client_id,
+                    event_for_pane,
+                    mouse_event,
+                )
+                .with_context(err_context)?;
             }
         } else {
             if let Some(pane) = tab.get_pane_with_id_mut(active_pane_id) {
@@ -1859,6 +1872,23 @@ impl MouseHandler {
         Ok(mouse_effect)
     }
 
+    fn write_terminal_mouse(
+        tab: &mut Tab,
+        id: PaneId,
+        client: ClientId,
+        event: MouseEvent,
+        report: String,
+    ) -> Result<()> {
+        tab.clear_search(client);
+        tab.mouse_help_text_visible.clear();
+        Self::write_to_pane(tab, report.into_bytes(), id, client)
+            .context("write terminal mouse")?;
+        if event.left && event.event_type == MouseEventType::Press {
+            tab.terminal_mouse_presses.insert(client, (id, event));
+        }
+        Ok(())
+    }
+
     fn execute_send_to_terminal(
         tab: &mut Tab,
         pane_id: PaneId,
@@ -1913,9 +1943,7 @@ impl MouseHandler {
                 .and_then(|term| term.mouse_event(&event_for_pane, client_id))
                 && !on_frame
             {
-                tab.clear_search(client_id);
-                tab.mouse_help_text_visible.clear();
-                Self::write_to_pane(tab, mouse_event.into_bytes(), pane_id, client_id)
+                Self::write_terminal_mouse(tab, pane_id, client_id, event_for_pane, mouse_event)
                     .with_context(err_context)?;
             }
             if clear_hover_for_client_except(tab, client_id, Some(pane_id)) {
@@ -2147,8 +2175,7 @@ impl MouseHandler {
                 // screen, so a ctrl-drag on one is nothing at all rather than falling through to
                 // `start_pane_resize_with_mouse` - which would find it in neither the floating nor
                 // the tiled collection and error the whole mouse event
-                let may_resize = (!details.is_overlay || details.overlay_is_resizable)
-                    && !ctx.capture_held_by_other_client;
+                let may_resize = !details.is_overlay || details.overlay_is_resizable;
                 if may_resize && let Some(edge) = details.edge {
                     return Ok(MouseAction::StartResize {
                         pane_id: details.pane_id,
@@ -2230,9 +2257,6 @@ impl MouseHandler {
                 }
 
                 if let Some(edge) = details.edge {
-                    if ctx.capture_held_by_other_client {
-                        return Ok(MouseAction::NoAction);
-                    }
                     return Ok(MouseAction::StartResize {
                         pane_id: details.pane_id,
                         edge,

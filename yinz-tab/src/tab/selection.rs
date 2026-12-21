@@ -17,7 +17,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::data::Event;
 use yinz_types::geometry::Direction;
 use yinz_types::internal_ids::TerminalId;
-use yinz_types::mouse::MouseEvent;
+use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::position::Position;
 
 impl Tab {
@@ -296,6 +296,14 @@ impl Tab {
         passthrough_pane_id: Option<PaneId>,
         local: Option<(PaneId, (u16, u16))>,
     ) -> Result<MouseEffect> {
+        if event.left
+            && matches!(
+                event.event_type,
+                MouseEventType::Press | MouseEventType::Release
+            )
+        {
+            self.terminal_mouse_presses.remove(&client_id);
+        }
         // A drag belongs to the pane it started in, across a pane-tab bar as across a toast.
         // The bar would otherwise take its motion and release, and the release with it would
         // leave the drag open.
@@ -313,6 +321,22 @@ impl Tab {
         result
     }
 
+    /// Zoom can make button-up unrepresentable. Release at the verified press location.
+    pub fn release_terminal_mouse_on_zoom(&mut self, client_id: ClientId) -> Result<()> {
+        if let Some((id, mut event)) = self.terminal_mouse_presses.remove(&client_id) {
+            event.event_type = MouseEventType::Release;
+            if let Some(report) = self
+                .get_pane_with_id(id)
+                .and_then(|pane| pane.terminal())
+                .and_then(|term| term.mouse_event(&event, client_id))
+            {
+                self.write_mouse_to_pane_id(report.into_bytes(), id, Some(client_id))
+                    .context("release terminal mouse on zoom")?;
+            }
+        }
+        Ok(())
+    }
+
     /// End the drag `client_id` started in this tab, whose release will never arrive here:
     /// the client left the tab or disconnected, or a Screen surface took the release.
     ///
@@ -321,6 +345,7 @@ impl Tab {
     /// does not keep growing over new lines. Nothing is copied and the pane's program hears
     /// nothing: the release went elsewhere, and this tab never saw it.
     pub fn interrupt_mouse_gesture(&mut self, client_id: ClientId) {
+        self.terminal_mouse_presses.remove(&client_id);
         if self.layout_drag_owner() == Some(client_id) {
             self.pane_being_resized_with_mouse = None;
             self.move_or_seam_owner = None;

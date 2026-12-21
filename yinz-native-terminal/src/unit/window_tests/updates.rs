@@ -2635,4 +2635,24 @@ fn pane_grid_metrics_resend_on_stale_epoch_and_stop_on_echo() {
     };
     assert_eq!(clamped.compact, clamped.normal);
     assert!(sent_mouse(&mut app, &mut peer).is_empty());
+    apply(
+        &mut app,
+        4,
+        PaneMetrics {
+            epoch: 4,
+            ..clamped
+        },
+    );
+    left_button(&mut app, ElementState::Pressed);
+    assert!(matches!(peer.receive(), ClientToServerMsg::PaneMouse(_)));
+    app.settings.font_size = None;
+    app.update_fonts(1.0, 1.0);
+    app.sync_pane_metrics().unwrap();
+    let ClientToServerMsg::PaneMetrics(reset) = peer.receive() else {
+        panic!("missing reset metrics")
+    };
+    apply(&mut app, 5, PaneMetrics { epoch: 5, ..reset });
+    // Screen already released the reporting terminal when the cell changed.
+    left_button(&mut app, ElementState::Released);
+    assert!(sent_mouse(&mut app, &mut peer).is_empty());
 }
