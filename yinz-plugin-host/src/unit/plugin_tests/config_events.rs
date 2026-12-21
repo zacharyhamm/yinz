@@ -1009,18 +1009,7 @@ mod registry {
     #[serial(plugin_tests)]
     fn plugin_runners_policy_survives_runner_only_change() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("policy.scm");
-        std::fs::write(
-            &path,
-            r#"
-(define (load config) (yinz-command (hash "Subscribe" '("NotificationRequested"))))
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "NotificationRequested"))
-    (define n (hash-ref event "NotificationRequested"))
-    (yinz-command (hash "ResolveNotification" (hash "id" (hash-ref n "id") "decision" "Pass"))))
-  #f)"#,
-        )
-        .unwrap();
+        let path = yinz_test_support::stage_sdk_peer(dir.path(), "policy", "").join("plugin.kdl");
         let mut second = Config::from_kdl(
             &format!("hooks {{ notification \"file:{}\"; }}", path.display()),
             None,

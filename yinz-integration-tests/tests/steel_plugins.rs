@@ -91,43 +91,35 @@ fn background_source(version: &str) -> String {
     )
 }
 
+fn action_pane(
+    root: &std::path::Path,
+    name: &str,
+    label: &str,
+    grants: &str,
+) -> std::path::PathBuf {
+    let dir = yinz_test_support::stage_sdk_peer(root, name, "");
+    fs::write(
+        dir.join("plugin.kdl"),
+        format!("runner \"exec\"\ncommand \"./peer\" \"key-action\" {label:?}\npane\n{grants}\n"),
+    )
+    .unwrap();
+    dir
+}
+
 #[test]
 fn launch_or_focus_retains_the_pane_after_symlink_reload_by_id_and_url() {
     for (by_id, floating, alias) in [(true, false, false), (false, true, true)] {
         let directory = tempfile::tempdir().unwrap();
-        let first = directory.path().join("v1.scm");
-        let second = directory.path().join("v2.scm");
-        let current = directory.path().join("current.scm");
-        fs::write(
-            &first,
-            r#"
-(yinz-declare-pane)
-(define ready #f)
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("ChangeApplicationState")) (lambda (_)
-    (yinz-command (hash "Subscribe" '("Key"))) (set! ready #t) (yinz-request-render))))
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "Key"))
-    (yinz-command (hash "ReloadPlugin" (hash-ref (yinz-command "GetPluginIds") "plugin_id")))) #f)
-(define (render rows columns) (if ready "symlink version one ready" "waiting"))
-"#,
-        )
-        .unwrap();
-        fs::write(
-            &second,
-            r#"
-(yinz-declare-pane)
-(define state "symlink version two ready")
-(define (load configuration) (yinz-command (hash "Subscribe" '("Key"))))
-(define (update event)
-  (if (and (hash? event) (hash-contains? event "Key"))
-      (begin (set! state "stored binding focused replacement") #t) #f))
-(define (render rows columns) state)
-"#,
-        )
-        .unwrap();
+        let first = action_pane(
+            directory.path(),
+            "v1",
+            "symlink version one ready",
+            r#"permissions "ChangeApplicationState""#,
+        );
+        let second = action_pane(directory.path(), "v2", "symlink version two ready", "");
+        let current = directory.path().join("current");
         std::os::unix::fs::symlink(&first, &current).unwrap();
-        let url = format!("file:{}", current.display());
+        let url = format!("file:{}/plugin.kdl", current.display());
         let binding_url = if alias { "current" } else { &url };
         let mut yinz = TestRunner::new(TERMINAL_SIZE)
             .with_config_dir(directory.path().to_owned())
@@ -162,10 +154,6 @@ keybinds {{ normal {{ bind "Ctrl o" {{
             original_pane.trim().starts_with("plugin_"),
             "{original_pane}"
         );
-        yinz.wait_until("reload permission prompt", |grid| {
-            grid.contains("Plugin permissions")
-        });
-        yinz.send_stdin(b"\t\r");
         yinz.wait_until("original plugin ready", |grid| {
             grid.contains("symlink version one ready")
         });
@@ -175,7 +163,7 @@ keybinds {{ normal {{ bind "Ctrl o" {{
             yinz.send_stdin(b"r");
         } else {
             let (code, output) = yinz.run_cli_action_reporting(CliAction::StartOrReloadPlugin {
-                url: url.clone(),
+                url: format!("file:{}/plugin.kdl", first.display()),
                 configuration: None,
                 configuration_json: None,
             });
@@ -188,15 +176,15 @@ keybinds {{ normal {{ bind "Ctrl o" {{
             pane_id: format!("terminal_{}", terminal.terminal_id()),
         });
         assert_eq!(code, 0, "{output}");
-        // This action was parsed while current.scm still pointed at version one.
+        // This action was parsed while current still pointed at version one.
         yinz.send_stdin(b"\x0fv");
         yinz.wait_until("stored binding focuses the replacement", |grid| {
             grid.contains("stored binding focused replacement")
         });
         let (code, focused_pane) = yinz.run_cli_action_reporting(launch(url.clone()));
         assert_eq!(code, 0, "{focused_pane}");
-        assert_eq!(focused_pane.trim(), original_pane.trim());
-        let second_url = format!("file:{}", second.display());
+        assert_eq!(focused_pane.trim(), original_pane.trim(), "by id={by_id}");
+        let second_url = format!("file:{}/plugin.kdl", second.display());
         let (code, focused_pane) = yinz.run_cli_action_reporting(launch(second_url.clone()));
         assert_eq!(code, 0, "{focused_pane}");
         assert_eq!(focused_pane.trim(), original_pane.trim());
@@ -238,12 +226,7 @@ keybinds {{ normal {{ bind "Ctrl o" {{
 #[test]
 fn launch_or_focus_retains_plugin_directory_fallback_after_reload() {
     let directory = tempfile::tempdir().unwrap();
-    let plugin = directory.path().join("probe.scm");
-    fs::write(
-        &plugin,
-        r#"(yinz-declare-pane) (define (render rows columns) "fallback version one")"#,
-    )
-    .unwrap();
+    let plugin = action_pane(directory.path(), "probe", "fallback version one", "");
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config_dir(directory.path().to_owned())
         .with_config(&format!(
@@ -252,7 +235,10 @@ fn launch_or_focus_retains_plugin_directory_fallback_after_reload() {
         ))
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
         .start();
-    assert!(!std::env::current_dir().unwrap().join("probe.scm").exists());
+    assert!(!std::env::current_dir()
+        .unwrap()
+        .join("probe/plugin.kdl")
+        .exists());
     let terminal = yinz.expect_pty_spawn();
     terminal.output(b"TERMINAL READY\r\n");
     yinz.wait_until("terminal ready", |grid| grid.contains("TERMINAL READY"));
@@ -261,7 +247,7 @@ fn launch_or_focus_retains_plugin_directory_fallback_after_reload() {
         in_place: false,
         close_replaced_pane: false,
         move_to_focused_tab: false,
-        url: "file:probe.scm".into(),
+        url: "file:probe/plugin.kdl".into(),
         configuration: None,
         configuration_json: None,
         skip_plugin_cache: false,
@@ -276,13 +262,16 @@ fn launch_or_focus_retains_plugin_directory_fallback_after_reload() {
     yinz.wait_until("fallback plugin loaded", |grid| {
         grid.contains("fallback version one")
     });
+    let path = plugin.join("plugin.kdl");
     fs::write(
-        &plugin,
-        r#"(yinz-declare-pane) (define (render rows columns) "fallback version two")"#,
+        &path,
+        fs::read_to_string(&path)
+            .unwrap()
+            .replace("version one", "version two"),
     )
     .unwrap();
     let (code, output) = yinz.run_cli_action_reporting(CliAction::StartOrReloadPlugin {
-        url: "file:probe.scm".into(),
+        url: "file:probe/plugin.kdl".into(),
         configuration: None,
         configuration_json: None,
     });
@@ -320,12 +309,51 @@ fn launch_or_focus_retains_plugin_directory_fallback_after_reload() {
 
 #[test]
 fn background_palette_permission_lifecycle() {
+    palette_lifecycle(false);
+}
+
+#[test]
+fn steel_palette_prompt_lifecycle() {
+    palette_lifecycle(true);
+}
+
+fn palette_lifecycle(prompt: bool) {
     use yinz_types::cli::{PluginOperation as Op, PluginState};
     const TOGGLE: &[u8] = b"\x1b[112;7u";
     for shared in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let plugin = directory.path().join("background.scm");
-        fs::write(&plugin, background_source("first")).unwrap();
+        let plugin = if prompt {
+            directory.path().join("background.scm")
+        } else {
+            yinz_test_support::stage_sdk_peer(directory.path(), "palette-version", "")
+                .join("plugin.kdl")
+        };
+        let install = |version: &str| {
+            let source = if prompt {
+                if version == "broken" {
+                    "(define invalid".to_owned()
+                } else {
+                    background_source(version)
+                }
+            } else if version == "broken" {
+                "runner \"exec\"\ncommand \"./peer\" \"marker\" \"fail:palette replacement\"\n"
+                    .into()
+            } else {
+                let grant = if version == "denied" {
+                    ""
+                } else {
+                    r#" "ReadApplicationState""#
+                };
+                format!(
+                    r#"runner "exec"
+command "./peer" "palette-version" "{version}"
+permissions "ReadCliPipes"{grant}
+"#
+                )
+            };
+            fs::write(&plugin, source).unwrap();
+        };
+        install(if prompt { "first" } else { "denied" });
         let configuration =
             std::collections::BTreeMap::from([("shared".into(), shared.to_string())]);
         let mut yinz = TestRunner::new(TERMINAL_SIZE)
@@ -343,20 +371,22 @@ fn background_palette_permission_lifecycle() {
         let started = lifecycle(&yinz, Op::Start, &plugin, Some(configuration.clone()));
         let id = started.plugins[0].id;
         assert_eq!(lifecycle(&yinz, Op::Start, &plugin, None).plugins[0].id, id);
-        yinz.wait_until("on-demand permission modal", |grid| {
-            grid.contains("Plugin permissions")
-        });
-        assert!(!other.snapshot().contains("Plugin permissions"));
-        assert_eq!(
-            wait_for_plugin_state(&yinz, &plugin, PluginState::AwaitingPermission).id,
-            id
-        );
-        // Paste cannot activate the selected control. Enter defaults to Deny.
-        yinz.send_stdin(b"\x1b[200~\t\r\x1b[201~");
-        yinz.send_stdin(b"\r");
-        yinz.wait_until("denial restores terminal", |grid| {
-            grid.contains("TERMINAL AVAILABLE") && !grid.contains("Plugin permissions")
-        });
+        if prompt {
+            yinz.wait_until("on-demand permission modal", |grid| {
+                grid.contains("Plugin permissions")
+            });
+            assert!(!other.snapshot().contains("Plugin permissions"));
+            assert_eq!(
+                wait_for_plugin_state(&yinz, &plugin, PluginState::AwaitingPermission).id,
+                id
+            );
+            // Paste cannot activate the selected control. Enter defaults to Deny.
+            yinz.send_stdin(b"\x1b[200~\t\r\x1b[201~");
+            yinz.send_stdin(b"\r");
+            yinz.wait_until("denial restores terminal", |grid| {
+                grid.contains("TERMINAL AVAILABLE") && !grid.contains("Plugin permissions")
+            });
+        }
         wait_for_plugin_state(&yinz, &plugin, PluginState::Running);
         yinz.send_stdin(TOGGLE);
         yinz.send_stdin(b"zzbgpermissionaction");
@@ -364,24 +394,31 @@ fn background_palette_permission_lifecycle() {
             grid.contains("No matches")
         });
         yinz.send_stdin(TOGGLE);
+        if !prompt {
+            assert!(other.snapshot().contains("TERMINAL AVAILABLE"));
+            assert!(!other.snapshot().contains("Plugin permissions"));
+            install("first");
+        }
         assert_eq!(
             lifecycle(&yinz, Op::Reload, &plugin, None).plugins[0].id,
             id
         );
-        yinz.wait_until("reload allows retry", |grid| {
-            grid.contains("Plugin permissions")
-        });
-        yinz.send_stdin(b"\t\r");
-        yinz.wait_until("grant restores terminal", |grid| {
-            grid.contains("TERMINAL AVAILABLE") && !grid.contains("Plugin permissions")
-        });
+        if prompt {
+            yinz.wait_until("reload allows retry", |grid| {
+                grid.contains("Plugin permissions")
+            });
+            yinz.send_stdin(b"\t\r");
+            yinz.wait_until("grant restores terminal", |grid| {
+                grid.contains("TERMINAL AVAILABLE") && !grid.contains("Plugin permissions")
+            });
+        }
         let status = wait_for_plugin_state(&yinz, &plugin, PluginState::Running);
         assert_eq!(status.shared, shared);
         assert_eq!(status.clients.len(), if shared { 1 } else { 2 });
 
         for version in ["first", "second"] {
             if version == "second" {
-                fs::write(&plugin, background_source(version)).unwrap();
+                install(version);
                 assert_eq!(
                     lifecycle(&yinz, Op::Reload, &plugin, None).plugins[0].id,
                     id
@@ -411,12 +448,12 @@ fn background_palette_permission_lifecycle() {
             assert!(output.contains(version), "{output}");
         }
         // A broken replacement stays inspectable and can recover with the same ID.
-        fs::write(&plugin, "(define invalid").unwrap();
+        install("broken");
         lifecycle(&yinz, Op::Reload, &plugin, None);
         assert!(wait_for_plugin_state(&yinz, &plugin, PluginState::Failed)
             .latest_error
             .is_some());
-        fs::write(&plugin, background_source("recovered")).unwrap();
+        install("recovered");
         assert_eq!(
             lifecycle(&yinz, Op::Reload, &plugin, None).plugins[0].id,
             id
@@ -446,16 +483,25 @@ fn background_palette_permission_lifecycle() {
                 && (pane["id"] == id.get()
                     || pane["plugin_url"]
                         .as_str()
-                        .is_some_and(|url| url.ends_with("background.scm")))),
+                        .is_some_and(|url| url.ends_with(if prompt {
+                            "background.scm"
+                        } else {
+                            "palette-version/plugin.kdl"
+                        })))),
             "{output}"
         );
         // Source removal must not make the loaded identity unaddressable.
         fs::remove_file(&plugin).unwrap();
+        let target = if prompt {
+            plugin
+        } else {
+            format!("plugin_{}", id.get()).into()
+        };
         assert_eq!(
-            lifecycle(&yinz, Op::Stop, &plugin, None).plugins[0].state,
+            lifecycle(&yinz, Op::Stop, &target, None).plugins[0].state,
             PluginState::Stopped
         );
-        assert!(lifecycle(&yinz, Op::Inspect, &plugin, None)
+        assert!(lifecycle(&yinz, Op::Inspect, &target, None)
             .plugins
             .is_empty());
         yinz.send_stdin(TOGGLE);
@@ -477,8 +523,7 @@ fn background_palette_permission_lifecycle() {
 fn background_live_configuration_reconciles_and_preserves_explicit_launches() {
     use yinz_types::cli::PluginOperation as Op;
     let directory = tempfile::tempdir().unwrap();
-    let plugin = directory.path().join("configured.scm");
-    fs::write(&plugin, "(void)").unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(directory.path(), "idle", "").join("plugin.kdl");
     let data = directory.path().join("data");
     let stale = data.join("plugins/builtins/agent-opencode.scm");
     fs::create_dir_all(stale.parent().unwrap()).unwrap();
@@ -553,33 +598,20 @@ fn background_live_configuration_reconciles_and_preserves_explicit_launches() {
 #[test]
 fn optional_providers_do_not_block_startup_and_can_register_later() {
     let directory = tempfile::tempdir().unwrap();
-    let missing = directory.path().join("missing.scm");
-    let failed = directory.path().join("failed.scm");
-    let unregistered = directory.path().join("unregistered.scm");
-    let late = directory.path().join("late.scm");
-    fs::write(&failed, r#"(error "optional provider failed")"#).unwrap();
-    fs::write(&unregistered, "(void)").unwrap();
-    fs::write(&late, r#"
-(yinz-declare-pane)
-(define state "waiting for permission")
-(define (has-provider? providers)
-  (not (null? (filter (lambda (provider) (equal? (hash-ref provider "kind") "late-fixture")) providers))))
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("RunCommands")) (lambda (_)
-    (yinz-command (hash "Subscribe" '("Key" "AgentProvidersChanged")))
-    (when (has-provider? (yinz-agent-providers)) (error "unexpected provider at startup"))
-    (set! state "session ready before optional provider") (yinz-request-render))))
-(define (update event)
-  (cond [(and (hash? event) (hash-contains? event "Key"))
-         (when (equal? (%async-get (hash-ref (hash-ref event "Key") "bare_key") "Char" #f) "r")
-           (yinz-agent-register-provider (hash "kind" "late-fixture" "executable" "late-fixture"))) #f]
-        [(and (hash? event) (hash-contains? event "AgentProvidersChanged")
-              (has-provider? (hash-ref event "AgentProvidersChanged")))
-         (unless (has-provider? (yinz-agent-providers)) (error "missing snapshot"))
-         (set! state "late provider available") #t]
-        [else #f]))
-(define (render rows columns) state)
-"#).unwrap();
+    let missing = directory.path().join("missing/plugin.kdl");
+    let failed =
+        yinz_test_support::stage_sdk_peer(directory.path(), "failed", "").join("plugin.kdl");
+    fs::write(
+        &failed,
+        "runner \"exec\"\ncommand \"./peer\" \"marker\" \"fail:optional provider failed\"\n",
+    )
+    .unwrap();
+    let unregistered = yinz_test_support::stage_sdk_peer(directory.path(), "idle", "");
+    let late = yinz_test_support::stage_sdk_peer(
+        directory.path(),
+        "late",
+        "pane\npermissions \"RunCommands\"",
+    );
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config_dir(directory.path().to_owned())
         .with_config(&format!(
@@ -593,10 +625,6 @@ fn optional_providers_do_not_block_startup_and_can_register_later() {
             late.display()
         )))
         .start();
-    yinz.wait_until("late provider permission prompt", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("session starts without provider registration", |grid| {
         grid.contains("session ready before optional provider")
     });
@@ -850,7 +878,7 @@ fn steel_and_builtins_share_a_session_through_permissions_events_reload_and_clos
     let dependency = plugins.join("dependency.scm");
     fs::write(&dependency, r#"(provide label) (define label "first")"#).unwrap();
     fs::write(
-        plugins.join("companion.scm"),
+        plugins.join("companion/plugin.kdl"),
         r#"
 (yinz-declare-pane)
 (define (render rows columns) "Scheme companion is alive")
@@ -867,7 +895,7 @@ fn steel_and_builtins_share_a_session_through_permissions_events_reload_and_clos
 layout {
   tab name="builtin companion" {
     pane size=1 borderless=true { plugin location="yinz:tab-bar"; }
-    pane size=4 { plugin location="file:companion.scm"; }
+    pane size=4 { plugin location="file:companion/plugin.kdl"; }
     pane focus=true { plugin location="file:acceptance.scm"; }
   }
 }
@@ -1157,7 +1185,7 @@ fn steel_layout_query_reports_a_held_pty_and_recovers_during_plugin_loading() {
             );
             release.send(()).unwrap();
         } else {
-            let companion = directory.path().join("subscription-companion.scm");
+            let companion = directory.path().join("subscription-companion/plugin.kdl");
             fs::write(
                 &companion,
                 r#"(define (load configuration)
@@ -1220,7 +1248,7 @@ fn steel_layout_query_reports_a_held_pty_and_recovers_during_plugin_loading() {
 fn steel_reload_before_close_can_query_layout_with_another_plugin() {
     let directory = tempfile::tempdir().unwrap();
     let plugin = directory.path().join("cleanup-query.scm");
-    let companion = directory.path().join("companion.scm");
+    let companion = directory.path().join("companion/plugin.kdl");
     fs::write(
         &companion,
         r#"(yinz-declare-pane) (define (render rows columns) "companion ready")"#,
@@ -1365,7 +1393,7 @@ fn steel_forms_and_markdown_render_beside_builtins() {
     )
     .unwrap();
     fs::write(
-        directory.path().join("companion.scm"),
+        directory.path().join("companion/plugin.kdl"),
         r#"(yinz-declare-pane) (define (render rows columns) "Scheme companion")"#,
     )
     .unwrap();
@@ -1385,7 +1413,7 @@ fn steel_forms_and_markdown_render_beside_builtins() {
                 r#"layout {
               tab name="Builtin companion" {
                 pane size=1 borderless=true {plugin location="yinz:tab-bar";}
-                pane size=3 {plugin location="file:companion.scm";}
+                pane size=3 {plugin location="file:companion/plugin.kdl";}
                 pane focus=true {plugin location="file:forms.scm";}
               }
             }"#
@@ -1412,43 +1440,14 @@ fn steel_forms_and_markdown_render_beside_builtins() {
 #[test]
 fn configured_overlay_tabs_launch_from_plugins_and_keep_permission_failures_in_their_slot() {
     let directory = tempfile::tempdir().unwrap();
-    let launcher = directory.path().join("launcher.scm");
-    let content = directory.path().join("content.scm");
-    let denied = directory.path().join("denied.scm");
-    fs::write(
-        &launcher,
-        r#"
-(yinz-declare-pane)
-(define ready #f)
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState" "OpenTerminalsOrPlugins"))
-    (lambda (_) (yinz-command (hash "Subscribe" '("Key"))) (set! ready #t) (yinz-request-render))))
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "Key"))
-    (yinz-command (hash "OpenPluginPaneFloating" (hash "plugin_url" "content" "configuration" (hash)
-      "floating_pane_coordinates" 'json-null "context" (hash))))) #f)
-(define (render rows columns) (if ready "OVERLAY LAUNCHER READY" "waiting"))
-"#,
-    )
-    .unwrap();
-    fs::write(
-        &content,
-        r#"(yinz-declare-pane) (define (render rows columns) "OVERLAY CONTENT READY")"#,
-    )
-    .unwrap();
-    fs::write(
-        &denied,
-        r#"
-(yinz-declare-pane)
-(define state "waiting")
-(define (load configuration)
-  (yinz-catch (yinz-then (yinz-wait-for-permissions '("ReadApplicationState"))
-      (lambda (_) (set! state "GRANTED") (yinz-request-render)))
-    (lambda (_) (set! state "OVERLAY DENIED") (yinz-request-render))))
-(define (render rows columns) state)
-"#,
-    )
-    .unwrap();
+    let launcher = action_pane(
+        directory.path(),
+        "launcher",
+        "OVERLAY LAUNCHER READY",
+        r#"permissions "OpenTerminalsOrPlugins""#,
+    );
+    let content = action_pane(directory.path(), "content", "OVERLAY CONTENT READY", "");
+    let denied = action_pane(directory.path(), "denied", "denied", "");
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config_dir(directory.path().to_owned())
         .with_config(&format!(
@@ -1495,10 +1494,6 @@ overlay_tab_plugins {{ launcher label="Launch"; content label="Content"; denied 
         lazy.trim(),
         "lazy launch returns its own plugin ID"
     );
-    yinz.wait_until("each tab requests its own permissions", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("launcher is ready", |grid| {
         grid.contains("OVERLAY LAUNCHER READY")
     });
@@ -1512,11 +1507,10 @@ overlay_tab_plugins {{ launcher label="Launch"; content label="Content"; denied 
     let (code, focused) = yinz.run_cli_action_reporting(launch("content"));
     assert_eq!(code, 0, "{focused}");
     assert_eq!(original.trim(), focused.trim());
-    yinz.run_cli_action(launch("denied"));
-    yinz.wait_until("third tab requests permissions", |grid| {
-        grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\r");
+    let (code, refused) = yinz.run_cli_action_reporting(launch("denied"));
+    assert_eq!(code, 0, "{refused}");
+    assert_ne!(refused.trim(), original.trim());
+    assert_ne!(refused.trim(), lazy.trim());
     yinz.wait_until("permission denial stays inside the group", |grid| {
         grid.contains("OVERLAY DENIED") && grid.contains("Content")
     });
@@ -1849,16 +1843,12 @@ fn manifest_runner_session() {
     .unwrap();
     write_manifest_pane(&root, "ORIGINAL");
     let url = format!("file:{}", root.display());
-    fs::write(
-        root.join("companion.scm"),
-        r#"(yinz-declare-pane) (define (render r c) "Companion ready")"#,
-    )
-    .unwrap();
+    action_pane(&root, "companion", "Companion ready", "");
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true {}")
         .with_layout(LayoutInfo::Stringified(format!(
             r#"layout {{
-        pane {{plugin location="file:{}/companion.scm";}}
+        pane {{plugin location="file:{}/companion/plugin.kdl";}}
         pane focus=true {{plugin location="{url}";}}
     }}"#,
             root.display()

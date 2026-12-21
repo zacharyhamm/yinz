@@ -26,15 +26,12 @@ fn builtin_catalog_without_managed_directory() {
 fn relative_file_url_preserves_plugin_directory_fallback() {
     let directory = tempfile::tempdir().unwrap();
     let name = format!(
-        "lifecycle-{}.scm",
+        "lifecycle-{}",
         directory.path().file_name().unwrap().to_string_lossy()
     );
     let declared = std::env::current_dir().unwrap().join(&name);
     assert!(!declared.exists());
-    let source = "(void)";
-    let path = directory.path().join(&name);
-    fs::write(&path, source).unwrap();
-
+    let path = yinz_test_support::stage_sdk_peer(directory.path(), &name, "").join("plugin.kdl");
     let request = plugin_lifecycle_request(
         PluginOperation::Start,
         Some(&format!("file:{name}")),
@@ -49,11 +46,12 @@ fn relative_file_url_preserves_plugin_directory_fallback() {
     assert_eq!(plugin.declared_path, Some(declared.clone()));
     assert_eq!(plugin.location, RunPluginLocation::File(declared));
     assert_eq!(
-        PluginConfig::from_run_plugin(&plugin)
+        PluginConfig::select_in(&plugin, [directory.path()])
             .unwrap()
-            .resolve_source(Some(directory.path()))
-            .unwrap(),
-        (path, source.to_owned())
+            .local_manifest()
+            .unwrap()
+            .identity(),
+        path
     );
 }
 
@@ -64,12 +62,9 @@ fn symlink_file_url_preserves_declaration_for_identity_refresh() {
 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    let first = root.join("first.scm");
-    let second = root.join("second.scm");
-    let link = root.join("current.scm");
-    for path in [&first, &second] {
-        fs::write(path, "(void)").unwrap();
-    }
+    let first = yinz_test_support::stage_sdk_peer(&root, "first", "").join("plugin.kdl");
+    let second = yinz_test_support::stage_sdk_peer(&root, "second", "").join("plugin.kdl");
+    let link = root.join("current");
     std::os::unix::fs::symlink(&first, &link).unwrap();
     let target = url::Url::from_file_path(&link).unwrap().to_string();
     let request = plugin_lifecycle_request(

@@ -8006,8 +8006,8 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
     new_tab(&mut screen, 1, TabId::new(0));
     let config = Config::from_kdl(
         r#"
-        plugins { custom location="file:overlay-custom.scm" { option "value"; cwd "sub"; }; }
-        overlay_tab_plugins { custom label="First"; "file:overlay-second.scm" label="Second"; }
+        plugins { custom location="file:overlay-custom/plugin.kdl" { option "value"; cwd "sub"; }; }
+        overlay_tab_plugins { custom label="First"; "file:overlay-second/plugin.kdl" label="Second"; }
     "#,
         None,
     )
@@ -8019,12 +8019,12 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
             CLIENT_1,
         )
         .unwrap();
-    let absolute_custom = configured_overlay_run("file:overlay-custom.scm")
+    let absolute_custom = configured_overlay_run("file:overlay-custom/plugin.kdl")
         .get_run_plugin()
         .unwrap()
         .location
         .display();
-    let absolute_second = configured_overlay_run("file:overlay-second.scm")
+    let absolute_second = configured_overlay_run("file:overlay-second/plugin.kdl")
         .get_run_plugin()
         .unwrap()
         .location
@@ -8043,7 +8043,7 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
         Some("value")
     );
     launch_configured_overlay(&mut screen, &absolute_second, CLIENT_1);
-    launch_configured_overlay(&mut screen, "file:overlay-second.scm", CLIENT_1);
+    launch_configured_overlay(&mut screen, "file:overlay-second/plugin.kdl", CLIENT_1);
     assert!(!events
         .try_iter()
         .any(|(event, _)| matches!(event, PluginInstruction::LoadPaneTab { .. })));
@@ -8054,7 +8054,7 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
             generation,
             Ok((
                 PluginId::new(100),
-                configured_overlay_run("file:overlay-custom.scm"),
+                configured_overlay_run("file:overlay-custom/plugin.kdl"),
             )),
         )
         .unwrap();
@@ -8080,7 +8080,7 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
             generation,
             Ok((
                 PluginId::new(101),
-                configured_overlay_run("file:overlay-second.scm"),
+                configured_overlay_run("file:overlay-second/plugin.kdl"),
             )),
         )
         .unwrap();
@@ -8101,7 +8101,7 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
             generation,
             Ok((
                 PluginId::new(102),
-                configured_overlay_run("file:overlay-custom.scm"),
+                configured_overlay_run("file:overlay-custom/plugin.kdl"),
             )),
         )
         .unwrap();
@@ -8127,7 +8127,7 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
             CLIENT_1,
         )
         .unwrap();
-    launch_configured_overlay(&mut screen, "file:overlay-custom.scm", CLIENT_1);
+    launch_configured_overlay(&mut screen, "file:overlay-custom/plugin.kdl", CLIENT_1);
     let tab = &screen.core.tabs[&TabId::new(0)];
     let info = tab.pane_tabs_info(id).unwrap();
     assert_eq!(info.active, 0);
@@ -8144,7 +8144,7 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
         .unwrap()
         .close_pane_tabs(id)
         .unwrap();
-    launch_configured_overlay(&mut screen, "file:overlay-custom.scm", CLIENT_1);
+    launch_configured_overlay(&mut screen, "file:overlay-custom/plugin.kdl", CLIENT_1);
     assert!(screen.core.pending_overlay_tabs.is_none());
 }
 
@@ -8231,11 +8231,11 @@ fn configured_overlay_follows_tabs_without_agents_and_preserves_geometry() {
                 .unwrap();
         }
         screen.core.overlay_tab_plugins =
-            Config::from_kdl("overlay_tab_plugins { \"file:/custom.scm\"; }", None)
+            Config::from_kdl("overlay_tab_plugins { \"file:custom/plugin.kdl\"; }", None)
                 .unwrap()
                 .resolved_overlay_tab_plugins()
                 .unwrap();
-        launch_configured_overlay(&mut screen, "file:/custom.scm", CLIENT_1);
+        launch_configured_overlay(&mut screen, "file:custom/plugin.kdl", CLIENT_1);
         let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
         screen
             .pane_tab_loaded(
@@ -8244,7 +8244,7 @@ fn configured_overlay_follows_tabs_without_agents_and_preserves_geometry() {
                 generation,
                 Ok((
                     PluginId::new(100),
-                    configured_overlay_run("file:/custom.scm"),
+                    configured_overlay_run("file:custom/plugin.kdl"),
                 )),
             )
             .unwrap();
@@ -8274,7 +8274,7 @@ fn configured_overlay_follows_tabs_without_agents_and_preserves_geometry() {
         if mirrored {
             assert_eq!(screen.get_active_pane_id(&other), destination_focus);
         }
-        launch_configured_overlay(&mut screen, "file:/custom.scm", CLIENT_1);
+        launch_configured_overlay(&mut screen, "file:custom/plugin.kdl", CLIENT_1);
         assert_eq!(screen.get_active_pane_id(&CLIENT_1), Some(pane));
     }
 }
@@ -8744,11 +8744,11 @@ fn configured_overlay_launch_completion_reports_failure_and_closure() {
 
 #[test]
 fn configured_overlay_initial_configuration_and_caller_metadata_survive_loading() {
-    for location in ["custom", "file:overlay-custom.scm"] {
+    for location in ["custom", "file:overlay-custom/plugin.kdl"] {
         let (mut screen, events, ptys) = configured_overlay_screen();
         new_tab(&mut screen, 1, TabId::new(0));
         let config = Config::from_kdl(r#"
-            plugins { custom location="file:overlay-custom.scm" { width "50%"; unchanged "yes"; cwd "/plugin"; }; }
+            plugins { custom location="file:overlay-custom/plugin.kdl" { width "50%"; unchanged "yes"; cwd "/plugin"; }; }
             overlay_tab_plugins { custom; "yinz:strider"; }
         "#, None).unwrap();
         screen
@@ -8813,7 +8813,7 @@ fn configured_overlay_initial_configuration_and_caller_metadata_survive_loading(
 
 #[test]
 fn configured_overlay_explicit_cwd_overrides_alias_default() {
-    for location in ["custom", "file:overlay-custom.scm"] {
+    for location in ["custom", "file:overlay-custom/plugin.kdl"] {
         for (cwd, expected) in [
             (None, "/plugin"),
             (Some("/override"), "/override"),
@@ -8823,7 +8823,7 @@ fn configured_overlay_explicit_cwd_overrides_alias_default() {
             new_tab(&mut screen, 1, TabId::new(0));
             let config = Config::from_kdl(
                 r#"
-                plugins { custom location="file:overlay-custom.scm" { cwd "/plugin"; }; }
+                plugins { custom location="file:overlay-custom/plugin.kdl" { cwd "/plugin"; }; }
                 overlay_tab_plugins { custom; "yinz:strider"; }
                 "#,
                 None,

@@ -151,7 +151,17 @@ impl Plugin for Reader {
         self.fit = config.remove("fit").unwrap_or_default();
         h.raw_json(json!({"Subscribe":["Key"]})).unwrap();
     }
-    fn pipe(&mut self, msg: PipeMessage, _: &mut Host<'_>) -> bool {
+    fn pipe(&mut self, msg: PipeMessage, h: &mut Host<'_>) -> bool {
+        if let Err(error) = h.raw_json(
+            json!({"SetPaneMetadata":[{"Plugin":h.context().plugin.id},"test.reader",true]}),
+        ) {
+            assert!(
+                error.to_string().contains("ChangeApplicationState"),
+                "{error}"
+            );
+            self.message = "DENIED".into();
+            return true;
+        }
         self.count += 1;
         self.message = format!("{}\nSOURCE {}", msg.payload.unwrap(), json!(msg.source));
         true
@@ -193,5 +203,109 @@ impl Plugin for Query {
     }
     fn render(&mut self, _: usize, _: usize, _: &mut Host<'_>) -> String {
         format!("IDS={}!", self.0)
+    }
+}
+
+#[derive(Default)]
+pub struct ExitPicker {
+    root: String,
+    held: Json,
+}
+impl Plugin for ExitPicker {
+    fn load(&mut self, c: BTreeMap<String, String>, h: &mut Host<'_>) {
+        self.root = c["root"].clone();
+        h.raw_json(json!({"Subscribe":["CommandPaneExited"]}))
+            .unwrap();
+        self.held = h
+            .raw_json(json!({"OpenCommandPaneFloating":[{"path":"/usr/bin/true"},null,{}]}))
+            .unwrap()["Terminal"]
+            .clone();
+    }
+    fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+        if let Event::CommandPaneExited(id, ..) = event
+            && json!(id) == self.held
+        {
+            let root = self.root.clone();
+            let held = self.held.clone();
+            assert_eq!(focused(h), held);
+            for relative in [None, Some(".".to_owned())] {
+                let error = h
+                    .pick(options(PickKind::File, relative), |_, _| {
+                        panic!("relative root accepted")
+                    })
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("CWD") || error.contains("not running"),
+                    "{error}"
+                );
+            }
+            h.pick(
+                options(PickKind::File, Some(root.clone())),
+                move |h, result| {
+                    assert_eq!(result.unwrap().unwrap(), format!("{root}/book.pdf"));
+                    assert_eq!(focused(h), held);
+                    rename(h, &held, "HELD PICK COMPLETE");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        false
+    }
+}
+
+pub struct FailedPicker;
+impl Plugin for FailedPicker {
+    fn load(&mut self, c: BTreeMap<String, String>, h: &mut Host<'_>) {
+        let root = c["root"].clone();
+        let id = focused(h);
+        h.pick(
+            options(PickKind::File, Some(root.clone())),
+            move |h, result| {
+                let error = result.unwrap_err();
+                assert!(error.contains("invalid UTF-8"), "{error}");
+                h.pick(options(PickKind::File, Some(root)), move |h, result| {
+                    let error = result.unwrap_err();
+                    assert!(error.contains("invalid UTF-8"), "{error}");
+                    rename(h, &id, "BOTH PICKS REJECTED");
+                    Ok(())
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+}
+
+pub struct Version(pub String);
+impl Plugin for Version {
+    const CAPABILITIES: Capabilities = Capabilities {
+        pipe: true,
+        palette: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: BTreeMap<String, String>, h: &mut Host<'_>) {
+        let label = format!("zzbgpermissionaction {}", self.0);
+        let choice = Choice::new("unique", &label, |_, _| Ok(Outcome::Close));
+        let registration =
+            palette::register(h, "background", "Background", Root::Static(vec![choice]));
+        if self.0 == "denied" {
+            let Err(error) = registration else {
+                panic!("unexpected palette grant")
+            };
+            assert!(
+                error.to_string().contains("ReadApplicationState"),
+                "{error}"
+            );
+        } else {
+            registration.unwrap();
+        }
+    }
+    fn pipe(&mut self, msg: PipeMessage, h: &mut Host<'_>) -> bool {
+        if let yinz_plugin_sdk::types::data::PipeSource::Cli(id) = msg.source {
+            h.raw_json(json!({"CliPipeOutput":[id,self.0]})).unwrap();
+        }
+        false
     }
 }

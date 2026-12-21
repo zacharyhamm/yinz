@@ -266,14 +266,19 @@ fn server_pid(_session: &Session) -> Option<i32> {
     None
 }
 
-fn recreation(delete: bool, kill_first: bool) {
-    let session = Session::new();
-    let plugin = session.0.path().join(format!("{MARKER}.scm"));
+fn floating_plugin(session: &Session) -> PathBuf {
+    let path = yinz_test_support::stage_sdk_peer(session.0.path(), MARKER, "").join("plugin.kdl");
     fs::write(
-        &plugin,
-        "(yinz-declare-pane) (define (render rows columns) \"floating-plugin-marker\")\n",
+        &path,
+        format!("runner \"exec\"\ncommand \"./peer\" \"declared\" \"{MARKER}\"\npane\n"),
     )
     .unwrap();
+    path
+}
+
+fn recreation(delete: bool, kill_first: bool) {
+    let session = Session::new();
+    let plugin = floating_plugin(&session);
     let layout = session.0.path().join("layout.kdl");
     fs::write(&layout, format!("layout {{\n pane\n floating_panes {{\n pane name=\"{MARKER}\" {{ plugin location=\"file:{}\"; }}\n }}\n}}\n", plugin.display())).unwrap();
     session.success(&[
@@ -350,12 +355,7 @@ fn kill_without_delete_resurrects_floating_plugin() {
 fn resurrecting_an_undeclared_floating_plugin_removes_its_pane() {
     const TERMINAL_NAME: &str = "resurrected-terminal";
     let session = Session::new();
-    let plugin = session.0.path().join(format!("{MARKER}.scm"));
-    fs::write(
-        &plugin,
-        "(yinz-declare-pane) (define (render rows columns) \"floating-plugin-marker\")\n",
-    )
-    .unwrap();
+    let plugin = floating_plugin(&session);
     let layout = session.0.path().join("layout.kdl");
     fs::write(&layout, format!("layout {{\n pane name=\"{TERMINAL_NAME}\"\n floating_panes {{\n pane name=\"{MARKER}\" {{ plugin location=\"file:{}\"; }}\n }}\n}}\n", plugin.display())).unwrap();
     session.success(&[
@@ -375,7 +375,7 @@ fn resurrecting_an_undeclared_floating_plugin_removes_its_pane() {
     // The plugin no longer declares a pane; the session comes back from its checkpoint.
     fs::write(
         &plugin,
-        "(define (load configuration) #t)\n(define (pipe message) #f)\n",
+        "runner \"exec\"\ncommand \"./peer\" \"recipient\" \"headless\"\n",
     )
     .unwrap();
     fs::write(&layout, "layout { pane; }\n").unwrap();

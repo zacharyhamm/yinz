@@ -10,28 +10,6 @@ const SDK_TAG: &str = "test-fixture";
 const SDK_URL: &str = "yinz:test-fixture";
 const READY: &str = "BUILTIN_GENERATION_TERMINAL_READY";
 
-fn install_scheme(data: &Path, release: &str) {
-    let tree = data.join("plugins/builtins");
-    fs::create_dir_all(&tree).unwrap();
-    fs::write(
-        tree.join("generation-value.scm"),
-        format!(r#"(provide generation-value) (define generation-value "import-{release}")"#),
-    )
-    .unwrap();
-    fs::write(
-        tree.join("generation-probe.scm"),
-        format!(
-            r#"
-(require "./generation-value.scm")
-(define (load config)
-  (yinz-log (string-append "entry-{release}/generation-probe/" generation-value "/"
-                           (number->string (yinz-wall-clock-ms)))))
-(define (render rows columns) "")"#
-        ),
-    )
-    .unwrap();
-}
-
 fn retained_artifact(variable: &str) -> PathBuf {
     let path = PathBuf::from(std::env::var_os(variable).unwrap_or_else(|| {
         panic!(
@@ -309,59 +287,6 @@ fn cli(fixture: &Fixture, session: &str, args: &[&str]) {
     );
 }
 
-fn wait_for_guest(
-    fixture: &Fixture,
-    session: &str,
-    target: &str,
-    marker: &str,
-    since: Option<u128>,
-) {
-    wait_for(marker, || {
-        let (status, stdout, _) = supervise(
-            fixture
-                .command()
-                .args(["--session", session, "plugins", "log", target, "--json"]),
-            &[],
-            Duration::from_secs(10),
-        )
-        .unwrap();
-        if !status.success() {
-            return None;
-        }
-        let record: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        let output = record["output"].as_str().unwrap_or_default();
-        let (_, suffix) = output.rsplit_once(marker)?;
-        // Reload can leave the previous worker's log visible.
-        if let Some(start) = since {
-            let stamp = suffix.split(|c: char| !c.is_ascii_digit()).next()?;
-            if stamp.parse::<u128>().ok()? < start {
-                return None;
-            }
-        }
-        (record["plugins"][0]["state"] == "running").then_some(())
-    });
-}
-
-fn load_scheme(fixture: &Fixture, session: &str, tag: &str, release: &str) {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    let url = format!("file:{}/plugins/builtins/{tag}.scm", fixture.data.display());
-    cli(
-        fixture,
-        session,
-        &["action", "start-or-reload-plugin", &url],
-    );
-    wait_for_guest(
-        fixture,
-        session,
-        &url,
-        &format!("entry-{release}/{tag}/import-{release}/"),
-        Some(since),
-    );
-}
-
 fn sdk(fixture: &Fixture, session: &str, reload: bool, token: &str) {
     fs::write(control_path(fixture), token).unwrap();
     if reload {
@@ -377,16 +302,54 @@ fn sdk(fixture: &Fixture, session: &str, reload: bool, token: &str) {
             &["action", "launch-or-focus-plugin", SDK_ALIAS],
         );
     }
-    wait_for_guest(
-        fixture,
-        session,
-        SDK_ALIAS,
-        &format!("sdk-load {token} {SDK_URL}"),
-        None,
-    );
+    let marker = format!("sdk-load {token} {SDK_URL}");
+    wait_for(&marker, || {
+        let (status, stdout, _) = supervise(
+            fixture
+                .command()
+                .args(["--session", session, "plugins", "log", SDK_ALIAS, "--json"]),
+            &[],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        if !status.success() {
+            return None;
+        }
+        let record: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        (record["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&marker)
+            && record["plugins"][0]["state"] == "running")
+            .then_some(())
+    });
 }
 
-fn steel_children(parent: u32) -> BTreeMap<Pid, PathBuf> {
+fn reload_web(
+    fixture: &Fixture,
+    session: &str,
+    server: u32,
+    release: &str,
+    generation: &mut u64,
+) -> (Pid, PathBuf) {
+    let before: BTreeSet<_> = web_children(server).into_keys().collect();
+    assert_eq!(before.len(), 1);
+    cli(
+        fixture,
+        session,
+        &["plugins", "reload", "yinz:web", "--json"],
+    );
+    *generation = assert_web(fixture, session, release, Some(*generation));
+    wait_for("fresh web runner and retirement of its predecessor", || {
+        let children = web_children(server);
+        if children.len() != 1 || children.keys().any(|pid| before.contains(pid)) {
+            return None;
+        }
+        children.into_iter().next()
+    })
+}
+
+fn web_children(parent: u32) -> BTreeMap<Pid, PathBuf> {
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -403,7 +366,8 @@ fn steel_children(parent: u32) -> BTreeMap<Pid, PathBuf> {
                 && process
                     .cmd()
                     .get(1)
-                    .is_some_and(|arg| arg == yinz_steel::worker::ARG)
+                    .is_some_and(|arg| arg == yinz_builtins::BUILTIN_SDK_RUNNER_ARG)
+                && process.cmd().get(2).is_some_and(|arg| arg == "web")
         })
         .map(|(&pid, process)| (pid, process.exe().unwrap_or(Path::new("")).to_owned()))
         .collect()
@@ -472,8 +436,6 @@ fn exchange(rollback: bool) {
     fs::copy(&b_artifact, release.join("yinz")).unwrap();
     preflight(&a, &release.join("yinz"));
     configure_sdk(&a);
-    install_scheme(&a.data, "A");
-    install_scheme(&release, "B");
     install_web(&a.data, "A");
     let stale = a.data.join("plugins/builtins/web.scm");
     assert!(!stale.exists());
@@ -498,24 +460,24 @@ fn exchange(rollback: bool) {
 
     let a_inventory = start(&a, "generation-a", &operation);
     let attached = attach(&a, "generation-a");
-    let a_web = assert_web(&a, "generation-a", "A", None);
+    let mut a_web = assert_web(&a, "generation-a", "A", None);
     let open = || Transaction::open(&a.binary, &a.data, &operation).unwrap();
     if rollback {
         open().publish_prefix_for_test(1).unwrap();
         assert_refused(&peer_fixture(&a));
-        load_scheme(&a, "generation-a", "generation-probe", "A");
+        reload_web(&a, "generation-a", a_inventory.server_pid, "A", &mut a_web);
         sdk(&a, "generation-a", false, "split");
         open().publish_prefix_for_test(2).unwrap();
     } else {
         open().publish().unwrap();
-        load_scheme(&a, "generation-a", "generation-probe", "A");
+        reload_web(&a, "generation-a", a_inventory.server_pid, "A", &mut a_web);
     }
 
     let b_inventory = start(&b, "generation-b", &operation);
     assert_ne!(a_inventory.server_pid, b_inventory.server_pid);
     let attached_b = attach(&b, "generation-b");
-    load_scheme(&b, "generation-b", "generation-probe", "B");
-    let b_web = assert_web(&b, "generation-b", "B", None);
+    let mut b_web = assert_web(&b, "generation-b", "B", None);
+    reload_web(&b, "generation-b", b_inventory.server_pid, "B", &mut b_web);
     #[cfg(target_os = "linux")]
     let published_b = fs::metadata(&b.binary).unwrap();
     let mut transaction = open();
@@ -532,18 +494,8 @@ fn exchange(rollback: bool) {
 
     sdk(&a, "generation-a", true, "cleaned");
     attached.wait_for("cleaned:");
-    let reload = |fixture: &Fixture, session: &str, server, release: &str| {
-        let before: BTreeSet<_> = steel_children(server).into_keys().collect();
-        load_scheme(fixture, session, "generation-probe", release);
-        wait_for("fresh replacement Steel worker", || {
-            let mut fresh = steel_children(server);
-            fresh.retain(|pid, _| !before.contains(pid));
-            assert!(fresh.len() <= 1, "{fresh:?}");
-            fresh.into_iter().next()
-        })
-    };
-    reload(&a, "generation-a", a_inventory.server_pid, "A");
-    let (pid, path) = reload(&b, "generation-b", b_inventory.server_pid, "B");
+    reload_web(&a, "generation-a", a_inventory.server_pid, "A", &mut a_web);
+    let (pid, path) = reload_web(&b, "generation-b", b_inventory.server_pid, "B", &mut b_web);
     if rollback {
         assert!(
             !path.as_os_str().is_empty(),
@@ -575,9 +527,17 @@ fn exchange(rollback: bool) {
             );
         }
         let restored = peer_fixture(&a);
+        configure_web(&restored);
         let inventory = start(&restored, "restored-a", &operation);
         let attached_restored = attach(&restored, "restored-a");
-        load_scheme(&restored, "restored-a", "generation-probe", "A");
+        let mut generation = assert_web(&restored, "restored-a", "A", None);
+        reload_web(
+            &restored,
+            "restored-a",
+            inventory.server_pid,
+            "A",
+            &mut generation,
+        );
         drop(attached_restored);
         stop(&restored, "restored-a", &inventory);
     }

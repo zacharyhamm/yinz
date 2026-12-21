@@ -1898,12 +1898,9 @@ fn plugin_cli_targets_resolve_managed_names_and_explicit_paths() {
 #[test]
 fn plugin_reload_explicit_targets_preserve_instance() {
     let session = Session::with_setup(|dir| {
-        let path = dir.join("space #?%23 name.scm");
-        std::fs::write(
-            &path,
-            r#"(yinz-declare-pane) (define (render rows columns) "VERSION_0")"#,
-        )
-        .unwrap();
+        let path =
+            yinz_test_support::stage_sdk_peer(dir, "space #?%23 name", "").join("plugin.kdl");
+        std::fs::write(&path, companion_manifest("VERSION_0")).unwrap();
         std::fs::write(dir.join("config.kdl"), format!("load_plugins clear-defaults=true {{}}\ndetachable_panes false\nplugins {{ selected location=\"{}\" {{ greeting \"CONFIGURED\"; }}; }}\n", url::Url::from_file_path(&path).unwrap())).unwrap();
         std::fs::write(
             dir.join("layout.kdl"),
@@ -1911,24 +1908,24 @@ fn plugin_reload_explicit_targets_preserve_instance() {
         )
         .unwrap();
     });
-    let path = session.0.path().join("space #?%23 name.scm");
+    let path = session.0.path().join("space #?%23 name/plugin.kdl");
     let pane = session.plugin_pane("selected");
     session.rendered(&pane, "VERSION_0");
     let targets = [
         "selected".into(),
         path.display().to_string(),
-        "./space #?%23 name.scm".into(),
+        "./space #?%23 name/plugin.kdl".into(),
         format!(
-            "../{}/space #?%23 name.scm",
+            "../{}/space #?%23 name/plugin.kdl",
             session.0.path().file_name().unwrap().to_str().unwrap()
         ),
         format!("file:{}", url::Url::from_file_path(&path).unwrap().path()),
         url::Url::from_file_path(&path).unwrap().to_string(),
-        "file:./space #?%23 name.scm".into(),
+        "file:./space #?%23 name/plugin.kdl".into(),
     ];
     for (index, target) in targets.iter().enumerate() {
         let content = format!("VERSION_{}", index + 1);
-        std::fs::write(&path, format!(r#"(yinz-declare-pane) (define greeting "") (define (load config) (set! greeting (hash-ref config "greeting"))) (define (render rows columns) (string-append "{content} " greeting))"#)).unwrap();
+        std::fs::write(&path, companion_manifest(&content)).unwrap();
         session.plugin_cli(&["plugins", "reload", target]);
         session.rendered(&pane, &format!("{content} CONFIGURED"));
         assert_eq!(session.plugin_pane("selected"), pane);
@@ -1936,15 +1933,45 @@ fn plugin_reload_explicit_targets_preserve_instance() {
 }
 
 #[test]
-fn plugin_cli_reports_and_stops_a_failed_description() {
+fn steel_failed_description() {
+    failed_status(true);
+}
+
+#[test]
+fn plugin_cli_reports_and_stops_a_failed_load() {
+    failed_status(false);
+}
+
+fn failed_status(steel: bool) {
     let session = Session::with_setup(|dir| {
+        if !steel {
+            let dir = yinz_test_support::stage_sdk_peer(dir, "description", "");
+            std::fs::write(
+                dir.join("plugin.kdl"),
+                "runner \"exec\"\ncommand \"./peer\" \"marker\" \"fail:ADMITTED_LOAD_FAILED\"\n",
+            )
+            .unwrap();
+            return;
+        }
         std::fs::write(
             dir.join("description.scm"),
             r#"(set! yinz-worker-names (lambda () (make-string 10000 #\x)))"#,
         )
         .unwrap();
     });
-    let started = success(session.run(&["plugins", "start", "./description.scm", "--json"], None));
+    let started = success(session.run(
+        &[
+            "plugins",
+            "start",
+            if steel {
+                "./description.scm"
+            } else {
+                "./description/plugin.kdl"
+            },
+            "--json",
+        ],
+        None,
+    ));
     let id = started["plugins"][0]["id"].as_u64().unwrap();
     let target = format!("plugin_{id}");
     let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
@@ -1961,11 +1988,15 @@ fn plugin_cli_reports_and_stops_a_failed_description() {
         }
         assert!(std::time::Instant::now() < deadline, "{status}");
     };
-    assert!(error.contains("description.scm"));
-    assert!(error.contains("reading Steel worker names"));
-    assert!(error.contains("invalid type: string"));
-    assert!(error.contains("[elided]"));
-    assert!(error.ends_with("expected a sequence"));
+    if steel {
+        assert!(error.contains("description.scm"));
+        assert!(error.contains("reading Steel worker names"));
+        assert!(error.contains("invalid type: string"));
+        assert!(error.contains("[elided]"));
+        assert!(error.ends_with("expected a sequence"));
+    } else {
+        assert!(error.contains("ADMITTED_LOAD_FAILED"), "{error}");
+    }
     let log = success(session.run(&["plugins", "log", &target, "--json"], None));
     assert!(log["runtime"]
         .as_str()
@@ -2003,9 +2034,10 @@ fn plugin_logs_from_native_cwd_keep_history_with_selected_session() {
     let log = root.join(format!("yinz-{}/yinz-log", nix::unistd::Uid::current()));
     fs::create_dir_all(&log).unwrap();
     let marker = |dir: &Path| {
-        let path = dir.join("keys.scm");
-        fs::write(&path, "(void)").unwrap();
-        LogIdentity::new(&RunPluginLocation::File(path.clone()), &path, dir).marker()
+        let path = dir.join("keys/plugin.kdl");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(&path, companion_manifest("local")).unwrap();
+        LogIdentity::manifest(&RunPluginLocation::File(path.clone()), &path).marker()
     };
     let local = marker(&cwd);
     fs::write(
@@ -2015,7 +2047,7 @@ fn plugin_logs_from_native_cwd_keep_history_with_selected_session() {
     .unwrap();
     let query = |extra: &[&str]| {
         session
-            .cmd(&["plugins", "log", "./keys.scm", "--json"])
+            .cmd(&["plugins", "log", "./keys/plugin.kdl", "--json"])
             .current_dir(&cwd)
             .env("TMPDIR", &root)
             .args(extra)
@@ -2041,9 +2073,10 @@ fn plugin_logs_use_resolved_managed_source_after_deletion() {
     let session = Session::with_setup(|dir| {
         let managed = dir.join("managed #%");
         std::fs::create_dir(&managed).unwrap();
+        let keys = yinz_test_support::stage_sdk_peer(&managed, "keys", "");
         std::fs::write(
-            managed.join("keys.scm"),
-            r#"(define (load config) (yinz-log "MANAGED_KEYS_LOADED"))"#,
+            keys.join("plugin.kdl"),
+            "runner \"exec\"\ncommand \"./peer\" \"marker\" \"MANAGED_KEYS_LOADED\"\n",
         )
         .unwrap();
         let config = std::fs::read_to_string(dir.join("config.kdl")).unwrap();
@@ -2055,7 +2088,7 @@ fn plugin_logs_use_resolved_managed_source_after_deletion() {
                 config
                     .replace(
                         "plugins {",
-                        "plugins { selected location=\"file:keys.scm\";"
+                        "plugins { selected location=\"file:keys/plugin.kdl\";"
                     )
                     .replace(
                         "load_plugins clear-defaults=true {",
@@ -2065,7 +2098,7 @@ fn plugin_logs_use_resolved_managed_source_after_deletion() {
         )
         .unwrap();
     });
-    let source = session.0.path().join("managed #%/keys.scm");
+    let source = session.0.path().join("managed #%/keys/plugin.kdl");
     let location = url::Url::from_file_path(source.canonicalize().unwrap())
         .unwrap()
         .to_string();
@@ -2074,7 +2107,12 @@ fn plugin_logs_use_resolved_managed_source_after_deletion() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|plugin| plugin["location"].as_str().unwrap().ends_with("keys.scm"))
+        .find(|plugin| {
+            plugin["location"]
+                .as_str()
+                .unwrap()
+                .ends_with("keys/plugin.kdl")
+        })
         .unwrap();
     assert_eq!(plugin["location"], location);
     let id = format!("plugin_{}", plugin["id"].as_u64().unwrap());
@@ -2095,11 +2133,14 @@ fn plugin_logs_use_resolved_managed_source_after_deletion() {
     }
     for deleted in [false, true] {
         if deleted {
-            std::fs::remove_file(&source).unwrap();
+            std::fs::remove_file(source.with_file_name("peer")).unwrap();
         }
-        for target in ["keys", "selected", id.as_str()] {
+        for target in [location.as_str(), "selected", id.as_str()] {
             let log = success(session.run(&["plugins", "log", target, "--json"], None));
-            assert!(log["runtime"].as_str().unwrap().starts_with(&id), "{log}");
+            assert!(
+                log["runtime"].as_str().unwrap().starts_with(&id),
+                "{target} deleted={deleted}: {log}"
+            );
             assert!(
                 log["output"]
                     .as_str()
@@ -2117,12 +2158,31 @@ fn plugin_logs_use_resolved_managed_source_after_deletion() {
             .unwrap();
         assert_eq!(current["location"], location);
     }
+    std::fs::remove_file(&source).unwrap();
+    let retained = success(session.run(&["plugins", "log", &id, "--json"], None));
+    assert!(retained["runtime"].as_str().unwrap().starts_with(&id));
+    assert!(retained["output"]
+        .as_str()
+        .unwrap()
+        .contains("MANAGED_KEYS_LOADED"));
 }
 
 #[test]
 fn plugin_reload_headless_reserved_paths_preserve_instance() {
     fn write_source(path: &Path, version: usize) {
-        std::fs::write(path, format!(r#"(define (load config) (yinz-log (string-append "RELOAD_STATE " (yinz-json-string (hash "version" {version} "id" (hash-ref (yinz-command "GetPluginIds") "plugin_id") "greeting" (if (hash-contains? config "greeting") (hash-ref config "greeting") ""))))))"#)).unwrap();
+        let dir = path.parent().unwrap();
+        if !dir.exists() {
+            yinz_test_support::stage_sdk_peer(
+                dir.parent().unwrap(),
+                dir.file_name().unwrap().to_str().unwrap(),
+                "",
+            );
+        }
+        std::fs::write(
+            path,
+            format!("runner \"exec\"\ncommand \"./peer\" \"marker\" \"reload\" \"{version}\"\n"),
+        )
+        .unwrap();
     }
     fn loaded(session: &Session, target: &str, version: usize) -> Value {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -2145,7 +2205,7 @@ fn plugin_reload_headless_reserved_paths_preserve_instance() {
     let session = Session::with_setup(|dir| {
         std::fs::create_dir(dir.join("plugins")).unwrap();
         std::os::unix::fs::symlink(dir.join("plugins"), dir.join("linked")).unwrap();
-        let path = dir.join("linked/space #?%23 name.scm");
+        let path = dir.join("linked/space #?%23 name/plugin.kdl");
         write_source(&path, 0);
         let config = std::fs::read_to_string(dir.join("config.kdl")).unwrap();
         std::fs::write(
@@ -2165,7 +2225,7 @@ fn plugin_reload_headless_reserved_paths_preserve_instance() {
         )
         .unwrap();
     });
-    let path = session.0.path().join("linked/space #?%23 name.scm");
+    let path = session.0.path().join("linked/space #?%23 name/plugin.kdl");
     let canonical = path.canonicalize().unwrap();
     let initial = loaded(&session, "selected", 0);
     let initial_panes = success(session.run(&["action", "list-panes", "--json"], None));
@@ -2173,7 +2233,7 @@ fn plugin_reload_headless_reserved_paths_preserve_instance() {
     let targets = [
         path.display().to_string(),
         canonical.display().to_string(),
-        "./linked/space #?%23 name.scm".into(),
+        "./linked/space #?%23 name/plugin.kdl".into(),
         format!("file:{}", url::Url::from_file_path(&path).unwrap().path()),
         url::Url::from_file_path(&canonical).unwrap().to_string(),
         "selected".into(),
@@ -2188,7 +2248,7 @@ fn plugin_reload_headless_reserved_paths_preserve_instance() {
         assert_eq!(state["greeting"], "CONFIGURED");
     }
     // Missing reloads fail. Explicit start supplies the new background identity.
-    let missing = session.0.path().join("new.scm");
+    let missing = session.0.path().join("new/plugin.kdl");
     write_source(&missing, 100);
     let target = missing.to_str().unwrap();
     let missing_reply = session.run(&["plugins", "reload", target, "--headless", "--json"], None);
@@ -4921,7 +4981,11 @@ fn shared_test_client(dir: &Path) -> (AttachedClient, std::fs::File) {
     })
 }
 
-fn shared_test_session(stale: bool, with_steel: bool) -> Session {
+fn companion_manifest(version: &str) -> String {
+    format!("runner \"exec\"\ncommand \"./peer\" \"declared\" \"{version}\"\npane\n")
+}
+
+fn shared_test_session(stale: bool, with_companion: bool) -> Session {
     let session = Session::start_with_command(
         |dir, _| {
             let old = dir.join("yinz/plugins/builtins/shared-test.scm");
@@ -4929,15 +4993,13 @@ fn shared_test_session(stale: bool, with_steel: bool) -> Session {
             if stale {
                 std::fs::write(old, "(error \"obsolete entrypoint\")").unwrap();
             }
-            let steel = if with_steel {
-                std::fs::write(
-                    dir.join("steel.scm"),
-                    r#"(yinz-declare-pane) (define (render rows columns) "STEEL_ONE")"#,
-                )
-                .unwrap();
+            let companion = if with_companion {
+                let path =
+                    yinz_test_support::stage_sdk_peer(dir, "companion", "").join("plugin.kdl");
+                std::fs::write(&path, companion_manifest("ONE")).unwrap();
                 format!(
-                    "steel location=\"{}\"",
-                    url::Url::from_file_path(dir.join("steel.scm")).unwrap()
+                    "companion location=\"{}\"",
+                    url::Url::from_file_path(path).unwrap()
                 )
             } else {
                 String::new()
@@ -4950,7 +5012,7 @@ load_plugins clear-defaults=true {{}}
 detachable_panes false
 plugins {{
     together location="yinz:shared-test" {{ shared true; }}
-    {steel}
+    {companion}
 }}
 keybinds {{ locked {{ bind "z" {{ SwitchToMode "Normal"; }}; }}; }}
 "#,
@@ -5081,60 +5143,94 @@ fn shared_test_attachments_and_departures() {
 }
 
 #[test]
-fn shared_test_private_reload_with_steel_and_stale_install() {
+fn shared_test_private_reload_with_manifest_and_stale_install() {
     for stale in [false, true] {
-        let session = shared_test_session(stale, true);
-        let (owner, mut first) = shared_test_client(session.0.path());
-        let a = shared_test_clients(&session, 1)[0];
-        session.load_plugin("steel");
-        let steel = session.plugin_pane("steel");
-        session.rendered(&steel, "STEEL_ONE");
-        let url = "yinz:shared-test";
-        session.load_plugin(url);
-        let pane = session.plugin_pane(url);
-        shared_test_frame(&owner, &["STEEL_ONE", "your presses: 0 total: 0"]);
-        first.write_all(b"x").unwrap();
-        shared_test_frame(
-            &owner,
-            &[&format!("your presses: 1 total: 1 last presser: {a}")],
-        );
-        let panes = success(session.run(&["action", "list-panes", "--json"], None));
-        assert!(
-            panes
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["plugin_url"] == url && p["title"] == "shared-test"),
-            "{panes}"
-        );
-        let (peer, mut second) = shared_test_client(session.0.path());
-        let b = shared_test_clients(&session, 2)[1];
-        shared_test_frame(
-            &peer,
-            &[&format!("you are client {b}"), "your presses: 0 total: 0"],
-        );
-        second.write_all(b"xx").unwrap();
-        shared_test_frame(
-            &peer,
-            &[&format!("your presses: 2 total: 2 last presser: {b}")],
-        );
-        drop(peer);
-        assert_eq!(shared_test_clients(&session, 1), [a]);
-        first.write_all(b"x").unwrap();
-        shared_test_frame(
-            &owner,
-            &[&format!("your presses: 2 total: 2 last presser: {a}")],
-        );
-        session.reload_plugin(url, &pane, "your presses: 0");
-        shared_test_frame(&owner, &["your presses: 0 total: 0 last presser: -"]);
-        first.write_all(b"x").unwrap();
-        shared_test_frame(&owner, &["your presses: 1 total: 1"]);
-        std::fs::write(
-            session.0.path().join("steel.scm"),
-            r#"(yinz-declare-pane) (define (render rows columns) "STEEL_TWO")"#,
-        )
-        .unwrap();
-        session.reload_plugin("steel", &steel, "STEEL_TWO");
-        shared_test_frame(&owner, &["STEEL_TWO", "your presses: 1 total: 1"]);
+        for remove_owner in [false, true] {
+            let session = shared_test_session(stale, true);
+            let (owner, mut first) = shared_test_client(session.0.path());
+            let a = shared_test_clients(&session, 1)[0];
+            session.load_plugin("companion");
+            let companion = session.plugin_pane("companion");
+            session.rendered(&companion, "RECIPIENT PANE ONE");
+            let url = "yinz:shared-test";
+            session.load_plugin(url);
+            let pane = session.plugin_pane(url);
+            shared_test_frame(&owner, &["RECIPIENT PANE ONE", "your presses: 0 total: 0"]);
+            assert_ne!(pane, companion);
+            first.write_all(b"x").unwrap();
+            shared_test_frame(
+                &owner,
+                &[&format!("your presses: 1 total: 1 last presser: {a}")],
+            );
+            let panes = success(session.run(&["action", "list-panes", "--json"], None));
+            assert!(
+                panes
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["plugin_url"] == url && p["title"] == "shared-test"),
+                "{panes}"
+            );
+            let (peer, mut second) = shared_test_client(session.0.path());
+            let b = shared_test_clients(&session, 2)[1];
+            assert_ne!(a, b);
+            shared_test_frame(
+                &peer,
+                &[&format!("you are client {b}"), "your presses: 0 total: 0"],
+            );
+            second.write_all(b"xx").unwrap();
+            shared_test_frame(
+                &peer,
+                &[&format!("your presses: 2 total: 2 last presser: {b}")],
+            );
+            let (survivor, mut input, id, presses) = if remove_owner {
+                drop(owner);
+                (peer, second, b, 3)
+            } else {
+                drop(peer);
+                (owner, first, a, 2)
+            };
+            assert_eq!(shared_test_clients(&session, 1), [id]);
+            input.write_all(b"x").unwrap();
+            shared_test_frame(
+                &survivor,
+                &[
+                    "RECIPIENT PANE ONE",
+                    &format!("your presses: {presses} total: {presses} last presser: {id}"),
+                ],
+            );
+            std::fs::write(
+                session.0.path().join("companion/plugin.kdl"),
+                companion_manifest("TWO"),
+            )
+            .unwrap();
+            session.reload_plugin(url, &pane, "your presses: 0");
+            assert_eq!(session.plugin_pane("companion"), companion);
+            shared_test_frame(
+                &survivor,
+                &[
+                    "RECIPIENT PANE ONE",
+                    "your presses: 0 total: 0 last presser: -",
+                ],
+            );
+            input.write_all(b"x").unwrap();
+            let count = format!("your presses: 1 total: 1 last presser: {id}");
+            shared_test_frame(&survivor, &["RECIPIENT PANE ONE", &count]);
+            session.reload_plugin("companion", &companion, "RECIPIENT PANE TWO");
+            assert_eq!(session.plugin_pane(url), pane);
+            shared_test_frame(&survivor, &["RECIPIENT PANE TWO", &count]);
+            let old = session
+                .0
+                .path()
+                .join("yinz/plugins/builtins/shared-test.scm");
+            if stale {
+                assert_eq!(
+                    std::fs::read_to_string(old).unwrap(),
+                    "(error \"obsolete entrypoint\")"
+                );
+            } else {
+                assert!(!old.exists());
+            }
+        }
     }
 }

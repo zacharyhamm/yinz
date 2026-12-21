@@ -434,6 +434,12 @@ fn owned_services(
         yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", *PLUGIN_FIXTURE))
             .unwrap(),
     );
+    if user_plugin_dir.join("commands/plugin.kdl").is_file() {
+        plugin_aliases.aliases.insert(
+            "commands_peer".into(),
+            yinz_runtime::plugin_location::run_plugin_from_url("file:commands/plugin.kdl").unwrap(),
+        );
+    }
     let mut modal_fixture =
         yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", *PLUGIN_FIXTURE))
             .unwrap();

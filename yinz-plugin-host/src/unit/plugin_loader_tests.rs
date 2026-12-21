@@ -87,21 +87,26 @@ fn loading_context_uses_canonical_file_identity_for_storage_and_cache() {
     let test = TestBridge::new();
     let cwd = std::env::current_dir().unwrap();
     let directory = tempfile::tempdir_in(&cwd).unwrap();
-    let relative = directory
-        .path()
-        .strip_prefix(&cwd)
-        .unwrap()
-        .join("plugin.scm");
-    std::fs::write(&relative, "(void)").unwrap();
-    let absolute = relative.canonicalize().unwrap();
-    let link = relative.with_file_name("linked.scm");
-    std::os::unix::fs::symlink(&absolute, &link).unwrap();
+    let absolute =
+        yinz_test_support::stage_sdk_peer(directory.path(), "idle", "").join("plugin.kdl");
+    let relative = absolute.strip_prefix(&cwd).unwrap().to_owned();
+    let alias = directory.path().join("linked");
+    std::os::unix::fs::symlink(absolute.parent().unwrap(), &alias).unwrap();
+    let link = alias.join("plugin.kdl");
     let location = RunPluginLocation::File(absolute.clone());
-    let owner = yinz_runtime::plugin_location::location_url(&location);
+    let key = yinz_types::input::plugins::native_key("yinz-manifest", &absolute);
+    let owner = Url::parse(&key).unwrap();
+    use sha2::{Digest, Sha256};
     let cache = crate::test_env::test_paths()
         .cache_dir()
         .to_path_buf()
-        .join(owner.to_string())
+        .join(format!(
+            "manifest-{}",
+            Sha256::digest(key.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ))
         .join("plugin_cache");
 
     assert!(relative.is_relative());
@@ -114,7 +119,7 @@ fn loading_context_uses_canonical_file_identity_for_storage_and_cache() {
         let context = LoadingContext::new(
             &test.bridge,
             None,
-            PluginConfig::from_run_plugin(&run).unwrap(),
+            test.bridge.select_plugin(&run).unwrap(),
             PluginId::new(id),
             ClientId::new(1),
             None,
@@ -141,19 +146,19 @@ fn loading_context_uses_canonical_file_identity_for_storage_and_cache() {
 #[test]
 fn initialization_does_not_block_another_plugins_event_render_or_load() {
     let mut test = TestBridge::new();
-    let first = test.context(1, 1, SOURCE);
+    let first = test.peer_context(1, 1, "ready");
     test.load(first).unwrap();
     initial_ticks(&test);
     test.settle(PluginId::new(1));
     assert_eq!(frames(&mut test, PluginId::new(1)), ["size ready"]);
 
-    let pending = test.context(2, 1, SOURCE);
+    let pending = test.peer_context(2, 1, "ready");
     let held = HeldLoad::start(&test, pending);
     assert!(
         test.bridge.plugin_map.try_lock().is_ok(),
         "initialization holds the session map"
     );
-    let third = test.context(3, 1, SOURCE);
+    let third = test.peer_context(3, 1, "ready");
     test.load(third).unwrap();
     initial_ticks(&test);
     test.settle(PluginId::new(3));
@@ -191,7 +196,7 @@ fn initialization_does_not_block_another_plugins_event_render_or_load() {
 fn unload_during_initialization_cannot_publish_or_resurrect_metadata() {
     for reload_first in [false, true] {
         let mut test = TestBridge::new();
-        let context = test.context(1, 1, SOURCE);
+        let context = test.peer_context(1, 1, "ready");
         let id = context.plugin_id;
         let url = yinz_runtime::plugin_location::location_url(&context.plugin_config.location)
             .to_string();
@@ -239,7 +244,7 @@ fn unload_during_initialization_cannot_publish_or_resurrect_metadata() {
 fn reload_during_initialization_rejects_the_superseded_loader() {
     let mut test = TestBridge::new();
     test.bridge.add_client(ClientId::new(1)).unwrap();
-    let context = test.context(1, 1, SOURCE);
+    let context = test.peer_context(1, 1, "ready");
     let id = context.plugin_id;
     test.bridge.loading_plugins.insert((id, run_plugin()));
     let held = HeldLoad::start(&test, context);
@@ -261,7 +266,7 @@ fn stale_reload_cannot_dispose_a_newer_runtime() {
     let id = PluginId::new(1);
     let client = ClientId::new(1);
     test.bridge.add_client(client).unwrap();
-    let original = test.context(1, 1, SOURCE);
+    let original = test.peer_context(1, 1, "ready");
     drop(original);
     let (entered, started) = mpsc::sync_channel(1);
     let (replace, replacement) = mpsc::sync_channel(1);
@@ -299,18 +304,7 @@ fn stale_reload_cannot_dispose_a_newer_runtime() {
         .unwrap()
         .set_load_token(id, cancel);
     test.bridge.begin_plugin_load(id);
-    let context = test.context(
-        1,
-        1,
-        r#"
-(yinz-declare-pane)
-(define state "ready")
-(define (load config) (yinz-command (hash "Subscribe" '("BeforeClose"))))
-(define (update event) (set! state "closed") #t)
-(define (unload) (set! state "unloaded"))
-(define (render rows columns) (string-append "size " state ";"))
-"#,
-    );
+    let context = test.peer_context(1, 1, "ready");
     replace.send(context).unwrap();
     let current = current.recv_timeout(rv::default_timeout()).unwrap();
     test.settle(id);
@@ -350,9 +344,9 @@ fn configured_keybinds(mode: InputMode) -> Keybinds {
 fn reconfigure_snapshot_and_publication_exclude_instance_registration() {
     let mut test = TestBridge::new();
     let client = ClientId::new(1);
-    let running = test.context(1, 1, SOURCE);
+    let running = test.peer_context(1, 1, "ready");
     test.load(running).unwrap();
-    let pending = test.context(2, 1, SOURCE);
+    let pending = test.peer_context(2, 1, "ready");
     let held = HeldLoad::start(&test, pending);
     let map = test.bridge.plugin_map.clone();
     let release = held.release.clone();
@@ -412,13 +406,7 @@ fn reconfigure_during_initialization_reaches_each_client() {
         let first = ClientId::new(1);
         let second = ClientId::new(2);
         test.connect(&[first, second]);
-        let context = test.context(
-            1,
-            1,
-            &format!(
-                "{SOURCE}\n(yinz-register-workers (hash \"worker\" (lambda (name payload) #f)))"
-            ),
-        );
+        let context = test.peer_context(1, 1, "commands");
         let held = HeldLoad::start(&test, context);
         for (client, mode) in [(first, InputMode::Locked), (second, InputMode::Pane)] {
             test.bridge
@@ -438,7 +426,7 @@ fn reconfigure_during_initialization_reaches_each_client() {
                 .unwrap();
         }
         // A later context must not overwrite the first loader's pending per-client updates.
-        let later_context = test.context(2, 1, SOURCE);
+        let later_context = test.peer_context(2, 1, "ready");
         held.finish().0.unwrap();
         for (client, mode) in [(first, InputMode::Locked), (second, InputMode::Pane)] {
             let plugin = test
@@ -488,7 +476,7 @@ fn reconfigure_during_initialization_reaches_each_client() {
     assert_eq!(
         r.events
             .iter()
-            .filter(|e| matches!(e,rv::Event::Spawn(_,role,_) if role=="worker:worker"))
+            .filter(|e| matches!(e,rv::Event::Spawn(_,role,_) if role=="worker:test"))
             .count(),
         2
     );
@@ -499,7 +487,7 @@ fn reconfigure_merges_partial_updates_and_clears_optional_settings() {
     let mut test = TestBridge::new();
     let id = PluginId::new(1);
     let client = ClientId::new(1);
-    let context = test.context(1, 1, SOURCE);
+    let context = test.peer_context(1, 1, "ready");
     let held = HeldLoad::start(&test, context);
     test.bridge
         .reconfigure(
@@ -553,7 +541,7 @@ fn reconfigure_while_reload_is_queued_reaches_the_replacement() {
     let id = PluginId::new(1);
     let client = ClientId::new(1);
     test.bridge.add_client(client).unwrap();
-    let context = test.context(1, 1, SOURCE);
+    let context = test.peer_context(1, 1, "ready");
     test.load(context).unwrap();
     let release = test.hold_executor(id);
     test.bridge.reload_plugin_with_id(id).unwrap();
@@ -592,14 +580,14 @@ fn initial_load_after_owner_attachment_initializes_missing_peers_once() {
     let owner = ClientId::new(1);
     let peer = ClientId::new(2);
     test.connect(&[owner, peer]);
-    let initial = test.context(1, 1, SOURCE);
-    let attachment = test.context(1, 1, SOURCE);
+    let initial = test.peer_context(1, 1, "ready");
+    let attachment = test.peer_context(1, 1, "ready");
     test.load(attachment).unwrap();
     let owner_instance = test.instance_id(id, owner);
     assert_eq!(test.bridge.all_plugin_ids(), [(id, owner)]);
 
     let mut peer_instances = Vec::new();
-    for context in [initial, test.context(1, 1, SOURCE)] {
+    for context in [initial, test.peer_context(1, 1, "ready")] {
         let done = yinz_test_support::Watched::new(None);
         let observed = done.clone();
         test.bridge.plugin_executor.execute_for_plugin_tagged(
@@ -631,7 +619,7 @@ fn initial_load_after_owner_attachment_initializes_missing_peers_once() {
 fn attachment_during_initialization_loads_each_client_once_and_keeps_first_renders() {
     let mut test = TestBridge::new();
     test.bridge.add_client(ClientId::new(1)).unwrap();
-    let context = test.context(1, 1, SOURCE);
+    let context = test.peer_context(1, 1, "ready");
     let held = HeldLoad::start(&test, context);
     test.bridge.add_client(ClientId::new(2)).unwrap();
     let (loaded, runtimes) = held.finish();
@@ -672,7 +660,7 @@ fn attachment_during_initialization_loads_each_client_once_and_keeps_first_rende
 fn disconnect_during_initialization_keeps_only_the_connected_clients_instance() {
     let mut test = TestBridge::new();
     test.bridge.add_client(ClientId::new(1)).unwrap();
-    let context = test.context(1, 1, SOURCE);
+    let context = test.peer_context(1, 1, "ready");
     let held = HeldLoad::start(&test, context);
     test.bridge.add_client(ClientId::new(2)).unwrap();
     test.bridge.remove_client(ClientId::new(1));
@@ -721,7 +709,7 @@ fn peer_cloning_skips_clients_disconnected_after_its_snapshot() {
     let departed = ClientId::new(2);
     let remaining = ClientId::new(3);
     test.connect(&[owner, departed, remaining]);
-    let context = test.context(1, 1, SUBSCRIBES_TO_INITIAL_KEYBINDS);
+    let context = test.peer_context(1, 1, "keys");
     let held = HeldLoad::start_with_hook(&test, context, |loader, hook| {
         loader.after_peer_snapshot = Some(hook);
     });
@@ -754,7 +742,7 @@ fn peer_cloning_skips_clients_disconnected_after_its_snapshot() {
 #[test]
 fn metadata_lookup_does_not_wait_for_a_running_guest() {
     let mut test = TestBridge::new();
-    let context = test.context(1, 1, SOURCE);
+    let context = test.peer_context(1, 1, "ready");
     test.load(context).unwrap();
     let directory = tempdir().unwrap();
     let moved = directory.path().canonicalize().unwrap();
@@ -785,16 +773,7 @@ fn reload_of_busy_plugin_keeps_the_changed_host_folder() {
     let moved = tempdir().unwrap();
     std::fs::write(original.path().join("marker"), "original").unwrap();
     std::fs::write(moved.path().join("marker"), "moved").unwrap();
-    let source = r#"
-(yinz-declare-pane)
-(define state "ready")
-(define (load config) (yinz-command (hash "Subscribe" '("ConfigWasWrittenToDisk"))))
-(define (update event)
-  (set! state (yinz-decode-utf8 (yinz-command
-    (hash "FsRead" (hash "path" "/host/marker" "max_bytes" json-null "offset" json-null))))) #t)
-(define (render rows columns) (string-append "size " state ";"))
-"#;
-    let mut context = test.context(1, 1, source);
+    let mut context = test.peer_context(1, 1, "cwd");
     context.plugin_cwd = original.path().canonicalize().unwrap();
     test.load(context).unwrap();
     let moved_path = moved.path().canonicalize().unwrap();
@@ -814,7 +793,7 @@ fn reload_of_busy_plugin_keeps_the_changed_host_folder() {
     drop(running);
     test.finish_reload(id);
     frames(&mut test, id);
-    test.grant_files(1, 1);
+
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
     test.bridge
         .update_plugins(
@@ -1068,7 +1047,7 @@ fn configuration_cache_retires_departed_and_headless_owners() {
             if attached {
                 test.bridge.add_client(client).unwrap();
             }
-            let context = test.context(id, id, "(void)");
+            let context = test.peer_context(id, id, "idle");
             test.load(context).unwrap();
             test.bridge.remove_client(client);
             test.settle(plugin);
@@ -1119,9 +1098,9 @@ fn configuration_cache_retires_departed_and_headless_owners() {
 #[test]
 fn unused_loading_context_clones_release_their_configuration() {
     let mut test = TestBridge::new();
-    let context = test.context(1, 1, "(void)");
+    let context = test.peer_context(1, 1, "idle");
     let cloned = context.clone();
-    let overlapping = test.context(2, 1, "(void)");
+    let overlapping = test.peer_context(2, 1, "idle");
     drop(context);
     drop(overlapping);
     assert!(test
@@ -1151,7 +1130,7 @@ fn disconnected_shared_initializer_keeps_configuration_until_unloaded() {
     let client = ClientId::new(1);
     let id = PluginId::new(1);
     test.bridge.add_client(client).unwrap();
-    let mut context = test.context(1, 1, SOURCE);
+    let mut context = test.peer_context(1, 1, "ready");
     context
         .plugin_config
         .initial_userspace_configuration
@@ -1199,7 +1178,7 @@ fn disposed_instances_keep_retry_metadata_without_retaining_configuration() {
     let mut test = TestBridge::new();
     let client = ClientId::new(5);
     for id in [1, 2] {
-        let context = test.context(id, client.get(), "(void)");
+        let context = test.peer_context(id, client.get(), "idle");
         test.load(context).unwrap();
     }
     for id in [1, 2] {
@@ -1379,6 +1358,47 @@ fn write_generation(tree: &std::path::Path, name: &str, marker: &str) {
 }
 
 #[test]
+fn manifest_bridge_symlinked_plugins_directory_loads_and_attaches() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let tree = root.join("local");
+    std::fs::create_dir(&tree).unwrap();
+    let entry = yinz_test_support::stage_sdk_peer(&tree, "ready", "pane").join("plugin.kdl");
+    std::os::unix::fs::symlink(&tree, root.join("plugins")).unwrap();
+    let mut test = TestBridge::new();
+    test.bridge.user_plugin_dir = Some(root.join("plugins"));
+    let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
+        "file:ready/plugin.kdl",
+        Some(root),
+    )
+    .unwrap();
+    let id = PluginId::new(1);
+    for client in [1, 2] {
+        let config = test.bridge.select_plugin(&run).unwrap();
+        assert_eq!(config.local_manifest().unwrap().identity(), entry);
+        let context = test.selected_context(1, ClientId::new(client), config, true);
+        test.load(context).unwrap();
+        let map = test.bridge.plugin_map.lock().unwrap();
+        assert!(map.contains(id, ClientId::new(client)));
+        let source = map
+            .reload_metadata(id)
+            .unwrap()
+            .resolved_source_path
+            .unwrap();
+        assert_eq!(
+            source,
+            dir.path()
+                .canonicalize()
+                .unwrap()
+                .join("plugins/ready/plugin.kdl")
+        );
+        assert_eq!(source.canonicalize().unwrap(), entry);
+    }
+    test.bridge.unload_plugin(id).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
 fn ordinary_fallback_through_symlinked_plugins_directory_loads_and_attaches() {
     use std::fs;
 
@@ -4647,14 +4667,33 @@ fn manifest_location_runner_retry_and_git() {
 
 #[test]
 fn background_reconciliation_splits_steel_sources_across_roots() {
+    reconcile_roots(false);
+}
+#[test]
+fn background_reconciliation_splits_manifests_across_roots() {
+    reconcile_roots(true);
+}
+fn reconcile_roots(manifest: bool) {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
-    let first = a.path().join("panel.scm");
-    let second = b.path().join("panel.scm");
-    std::fs::write(&first, "(void)").unwrap();
-    std::fs::write(&second, "(void)").unwrap();
+    let source = |root: &std::path::Path| {
+        if manifest {
+            yinz_test_support::stage_sdk_peer(root, "idle", "").join("plugin.kdl")
+        } else {
+            let path = root.join("panel.scm");
+            std::fs::write(&path, "(void)").unwrap();
+            path
+        }
+    };
+    let first = source(a.path());
+    let second = source(b.path());
     let relative = RunPluginOrAlias::RunPlugin(
-        yinz_runtime::plugin_location::run_plugin_from_url("file:panel.scm").unwrap(),
+        yinz_runtime::plugin_location::run_plugin_from_url(if manifest {
+            "file:idle/plugin.kdl"
+        } else {
+            "file:panel.scm"
+        })
+        .unwrap(),
     );
     let absolute = RunPluginOrAlias::RunPlugin(RunPlugin {
         location: RunPluginLocation::File(first.clone()),
@@ -4704,15 +4743,41 @@ fn background_reconciliation_splits_steel_sources_across_roots() {
 
 #[test]
 fn background_reconciliation_clears_converged_steel_ids() {
+    reconcile_convergence(false);
+}
+#[test]
+fn background_reconciliation_clears_converged_manifest_ids() {
+    reconcile_convergence(true);
+}
+fn reconcile_convergence(manifest: bool) {
     use std::os::unix::fs::symlink;
 
     let tmp = tempdir().unwrap();
-    let a = tmp.path().join("a.scm");
-    let b = tmp.path().join("b.scm");
-    let link = tmp.path().join("link.scm");
-    std::fs::write(&a, "(void)").unwrap();
-    std::fs::write(&b, "(void)").unwrap();
-    symlink(&a, &link).unwrap();
+    let (a, b, link) = if manifest {
+        for name in ["a", "b"] {
+            std::fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        let stage = |name| {
+            yinz_test_support::stage_sdk_peer(&tmp.path().join(name), "idle", "").join("plugin.kdl")
+        };
+        (stage("a"), stage("b"), tmp.path().join("link/plugin.kdl"))
+    } else {
+        let a = tmp.path().join("a.scm");
+        let b = tmp.path().join("b.scm");
+        let link = tmp.path().join("link.scm");
+        std::fs::write(&a, "(void)").unwrap();
+        std::fs::write(&b, "(void)").unwrap();
+        (a, b, link)
+    };
+    let symlink_target = |path: &std::path::Path| {
+        if manifest {
+            path.parent().unwrap().to_owned()
+        } else {
+            path.to_owned()
+        }
+    };
+    let alias = symlink_target(&link);
+    symlink(symlink_target(&a), &alias).unwrap();
     let declaration = |path| {
         RunPluginOrAlias::RunPlugin(RunPlugin {
             location: RunPluginLocation::File(path),
@@ -4735,8 +4800,8 @@ fn background_reconciliation_clears_converged_steel_ids() {
         .unwrap();
     test.finish_reload(second);
 
-    std::fs::remove_file(&link).unwrap();
-    symlink(&b, &link).unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    symlink(symlink_target(&b), &alias).unwrap();
     test.bridge.reload_plugin_with_id(first).unwrap();
     test.finish_reload(first);
     let resolved = b.canonicalize().unwrap();
@@ -4747,8 +4812,11 @@ fn background_reconciliation_clears_converged_steel_ids() {
             map.cached_metadata(id)
                 .unwrap()
                 .resolved_source_path
-                .as_ref(),
-            Some(&resolved)
+                .as_ref()
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            resolved
         );
     }
     test.bridge
@@ -5072,7 +5140,7 @@ fn manifest_log_retained_caller_tracks_site_changes_and_clear() {
     let mut test = TestBridge::new();
     let client = ClientId::new(1);
     test.connect(&[client]);
-    let context = test.context(1, 1, SOURCE);
+    let context = test.peer_context(1, 1, "ready");
     test.load(context).unwrap();
     let caller = test
         .bridge
@@ -5223,7 +5291,7 @@ fn manifest_location_inspect_native_scheme_retarget_avoids_plain_link_cache() {
     let root = test._dirs[0].path().canonicalize().unwrap();
     let link = root.join("link.scm");
     let first = root.join("1.scm");
-    let context = test.context(1, 1, SOURCE);
+    let context = test.peer_context(1, 1, "ready");
     test.load(context).unwrap();
     symlink(&first, &link).unwrap();
     let mut run = RunPlugin {
@@ -5292,7 +5360,7 @@ fn manifest_runner_test_callers_follow_only_their_own_session_registry() {
     let mut test = TestBridge::new();
     let other = TestBridge::new();
     test.bridge.replace_registry(Default::default());
-    let context = test.context(1, 1, SOURCE);
+    let context = test.peer_context(1, 1, "ready");
     let queued = context.registry.clone();
     let id = context.plugin_id;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -5347,7 +5415,7 @@ fn reconfigure_during_initialization_reaches_each_client_at_same_version() {
             None,
         )
         .unwrap();
-    let context = test.context(1, 1, SOURCE);
+    let context = test.peer_context(1, 1, "ready");
     let held = HeldLoad::start(&test, context);
     held.finish().0.unwrap();
     let running = test

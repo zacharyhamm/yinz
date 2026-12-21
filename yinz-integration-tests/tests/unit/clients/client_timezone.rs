@@ -13,16 +13,11 @@ fn client_timezone_prepared_session_switch_reports_an_unset_timezone() {
 /// One report per test, because a test process can own only one plugin server.
 fn prepared_session_switch(report: Option<&str>) {
     let directory = tempfile::tempdir().unwrap();
-    let plugin = directory.path().join("destination.scm");
-    std::fs::write(&plugin, r#"
-(yinz-declare-pane)
-(define zones (hash))
-(define (load config)
-  (yinz-on-event "ClientTimezoneChanged" (lambda (change)
-    (set! zones (hash-insert zones (hash-ref change "client_id") (hash-ref change "timezone"))) #t)))
-(define (render rows cols)
-  (string-append "DEST TIMEZONES " (yinz-json-string (map (lambda (id) (hash-ref zones id)) (hash-keys->list zones)))))
-"#).unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(
+        directory.path(),
+        "zone",
+        "pane\npermissions \"ReadApplicationState\"",
+    );
     let mut source = TestRunner::new(TERMINAL_SIZE)
         .with_timezone(report)
         .with_config("load_plugins clear-defaults=true { \"yinz:session-palette\" { shared true; }; }\ndisable_session_metadata false")
@@ -41,7 +36,7 @@ fn prepared_session_switch(report: Option<&str>) {
         )))
         .start();
     destination.wait_until("destination initial timezone snapshot", |grid| {
-        grid.contains("DEST TIMEZONES") && grid.contains("Asia/Kolkata")
+        grid.contains("zones ") && grid.contains("Asia/Kolkata")
     });
     source.send_stdin(b"\x1b[112;7u");
     source.wait_until("session palette open", |grid| {
@@ -66,9 +61,9 @@ fn prepared_session_switch(report: Option<&str>) {
     source.wait_until(
         "prepared attachment reports switching client timezone",
         |grid| {
-            grid.contains("DEST TIMEZONES")
-                && grid.contains("Asia/Kolkata")
-                && grid.contains(expected)
+            grid.text.lines().any(|line| {
+                line.contains("zones ") && line.contains("Asia/Kolkata") && line.contains(expected)
+            })
         },
     );
     // An ordinary fake send override cannot intercept this prepared AttachClient.

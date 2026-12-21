@@ -3,144 +3,88 @@ use super::*;
 /// The picker is an SDK builtin, so these tests need the real plugin server and its PTYs.
 const SHELL: &str = "printf '$ '; exec cat";
 
+fn picker_session(root: &Path, mode: &str, shell: &str, ready: &str) -> TestSession {
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("book.pdf"), "").unwrap();
+    let extra = if mode == "held-picker" {
+        r#" "RunCommands""#
+    } else {
+        ""
+    };
+    let path = yinz_test_support::stage_sdk_peer(
+        root,
+        mode,
+        &format!(
+            r#"permissions "ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState"{extra}"#
+        ),
+    );
+    let yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(NO_BACKGROUND_PLUGINS)
+        .with_layout(LayoutInfo::Stringified(format!(
+            r#"layout {{ pane cwd="{}"; }}"#,
+            root.display()
+        )))
+        .start_with_plugin_server(shell);
+    yinz.wait_until("shell ready", |grid| grid.contains(ready));
+    yinz_client::store_client::plugin_request(
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &yinz.session_name().into(),
+        ),
+        yinz_types::cli::PluginRequest {
+            operation: yinz_types::cli::PluginOperation::Start,
+            target: Some(path.display().to_string()),
+            configuration: Some(std::collections::BTreeMap::from([(
+                "root".into(),
+                project.display().to_string(),
+            )])),
+            fallback: Some(yinz_types::input::layout::RunPlugin {
+                location: yinz_types::input::layout::RunPluginLocation::File(path),
+                ..Default::default()
+            }),
+            candidates: vec![],
+            caller: None,
+        },
+    )
+    .unwrap();
+    yinz
+}
+
 #[test]
 fn absolute_roots_work_from_an_exited_pane_but_relative_roots_require_a_cwd() {
     let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("held-picker.scm"),
-        r#"
-(define root "")
-(define held #f)
-(define (load config)
-  (yinz-then (yinz-wait-for-permissions '("RunCommands" "ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState"))
-    (lambda (ignored)
-      (set! root (hash-ref config "root"))
-      (yinz-command (hash "Subscribe" '("CommandPaneExited")))
-      (set! held (yinz-command (hash "OpenCommandPaneFloating"
-        (list (hash "path" "/usr/bin/true") json-null (hash))))))))
-(define (reject-relative options)
-  (define pending (with-handler (lambda (failure) (yinz-reject! (yinz-deferred) failure))
-    (yinz-pick (hash-insert options "kind" "file"))))
-  (yinz-then
-    (yinz-catch (yinz-then pending (lambda (ignored) #f))
-      (lambda (failure)
-        (unless (or (string-contains? failure "CWD") (string-contains? failure "not running")) (error failure)) #t))
-    (lambda (rejected) (unless rejected (error "relative roots accepted without cwd")))))
-(define (reject-relatives options)
-  (if (null? options) (yinz-pick (hash "kind" "file" "roots" (list root)))
-    (yinz-then (reject-relative (car options)) (lambda (ignored) (reject-relatives (cdr options))))))
-(define (update event)
-  (if (and held (hash? event) (hash-contains? event "CommandPaneExited")
-           (= (car (hash-ref event "CommandPaneExited")) (hash-ref held "Terminal")))
-    (yinz-catch
-      (yinz-then #t (lambda (ignored)
-        (unless (equal? (hash-ref (yinz-command "GetFocusedPaneInfo") "pane_id") held)
-          (error "exited pane is not focused"))
-        (yinz-then (reject-relatives (list (hash) (hash "roots" '("."))))
-          (lambda (file)
-            (unless (equal? file (string-append root "/book.pdf")) (error "wrong selection"))
-            (unless (equal? (hash-ref (yinz-command "GetFocusedPaneInfo") "pane_id") held)
-              (error "focus was not restored"))
-            (yinz-command (hash "RenameTerminalPane" (list (hash-ref held "Terminal") "HELD PICK COMPLETE"))) #f))))
-      (lambda (failure) (yinz-log (string-append "HELD PICK ERROR " failure)) #f))
-    #f))
-"#,
-    )
-    .unwrap();
-    let path = root.path().join("held-picker.integration.test.scm");
-    std::fs::write(&path, r#"
-(test "absolute roots from an exited process"
-  (hash "grants" '("RunCommands" "ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState"))
-  (lambda ()
-    (define home (test-session "fixture" (hash "files" (hash "project/book.pdf" "") "commands" (hash "fzf" "exit 99"))))
-    (test-session "start")
-    (test-wait-for-text "yinz-test>")
-    (test-session "load" (hash "path" "./held-picker.scm" "headless" #t "configuration" (hash "root" (string-append home "/project"))))
-    (test-wait-for-text "book.pdf")
-    (test-session "key" "b")
-    (test-session "key" "Enter")
-    (test-wait-for "held pane pick completes" (lambda ()
-      (define logs (test-session "logs"))
-      (assert (not (string-contains? logs "HELD PICK ERROR")) logs)
-      (not (null? (filter (lambda (pane)
-        (and (equal? (hash-ref pane "title") "HELD PICK COMPLETE") (hash-ref pane "is_held"))) (test-session "panes"))))))))
-"#).unwrap();
-    let report = yinz_server::plugin_testing::run(
-        &yinz_integration_tests::test_env::init().join("data"),
-        &path,
-        &Default::default(),
-        None,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-    .unwrap();
-    assert!(report.passed(), "{report:#?}");
+    let mut yinz = picker_session(root.path(), "held-picker", SHELL, "$ ");
+    yinz.wait_until("absolute root opens", |grid| grid.contains("book.pdf"));
+    yinz.send_stdin(b"b\r");
+    wait_for("held pane pick completes", || {
+        terminals(&yinz)
+            .into_iter()
+            .find(|p| p.pane_info.title == "HELD PICK COMPLETE" && p.pane_info.process.is_held)
+    });
+    assert_no_plugin_panes(&yinz, "after held pick");
+    yinz.quit();
 }
 
-/// The shell's folder cannot be named in a reply, so the picker cannot read its request.
-// macOS does not allow such a name.
 #[cfg(target_os = "linux")]
 #[test]
 fn failed_setup_answers_the_caller_and_allows_another_pick() {
     let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("failing-picker.scm"),
-        r#"
-(define (pick label root)
-  (yinz-then
-    (yinz-catch
-      (yinz-then (yinz-pick (hash "kind" "file" "roots" (list root)))
-        (lambda (file) "picked without an error"))
-      (lambda (failure) failure))
-    (lambda (result) (yinz-log (string-append label "<" result ">")) #f)))
-(define (load config)
-  (define root (hash-ref config "root"))
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState"))
-    (lambda (ignored)
-      (yinz-then (pick "FIRST PICK" root) (lambda (ignored) (pick "SECOND PICK" root))))))
-"#,
-    )
-    .unwrap();
-    let path = root.path().join("failing-picker.integration.test.scm");
-    std::fs::write(
-        &path,
-        r#"
-(test "a pick whose setup fails"
-  (hash "grants" '("RunCommands" "ReadApplicationState" "MessageAndLaunchOtherPlugins" "ChangeApplicationState"))
-  (lambda ()
-    (define home (test-session "fixture" (hash "files" (hash "project/book.pdf" "") "commands" (hash))))
-    (test-session "start")
-    (test-wait-for-text "yinz-test>")
-    (test-session "text" "bad=$(printf 'bad\\377') && mkdir \"$bad\" && cd \"$bad\" && echo MOVED_$((40 + 2))")
-    (test-session "key" "Enter")
-    (test-wait-for-text "MOVED_42")
-    (test-session "load" (hash "path" "./failing-picker.scm" "headless" #t "configuration" (hash "root" (string-append home "/project"))))
-    (define (result label)
-      (define parts (split-many (test-session "logs") (string-append label "<")))
-      (and (pair? (cdr parts)) (string-contains? (cadr parts) ">")
-           (car (split-many (cadr parts) ">"))))
-    ;; Each sequential setup gets its own wait. Keep the complete reply from that log snapshot.
-    (for-each (lambda (label)
-        (define reply #f)
-        (test-wait-for label (lambda () (set! reply (result label)) reply))
-        (assert (string-contains? reply "invalid UTF-8") reply))
-      '("FIRST PICK" "SECOND PICK"))
-    (test-wait-for "no picker remains" (lambda ()
-      (null? (filter (lambda (pane) (hash-ref pane "is_plugin")) (test-session "panes")))))
-    (test-session "text" "echo RESUMED_$((40 + 2))")
-    (test-session "key" "Enter")
-    (test-wait-for-text "RESUMED_42")))
-"#,
-    )
-    .unwrap();
-    let report = yinz_server::plugin_testing::run(
-        &yinz_integration_tests::test_env::init().join("data"),
-        &path,
-        &Default::default(),
-        None,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-    .unwrap();
-    assert!(report.passed(), "{report:#?}");
+    let mut yinz = picker_session(
+        root.path(),
+        "failed-picker",
+        r#"bad=$(printf 'bad\377') && mkdir "$bad" && cd "$bad" && echo MOVED_42; exec cat"#,
+        "MOVED_42",
+    );
+    wait_for("two invalid UTF-8 replies", || {
+        terminals(&yinz)
+            .into_iter()
+            .find(|p| p.pane_info.title == "BOTH PICKS REJECTED")
+    });
+    assert_no_plugin_panes(&yinz, "after failed setup");
+    yinz.send_stdin(b"RESUMED_42\r");
+    yinz.wait_until("terminal resumed", |g| g.contains("RESUMED_42"));
+    yinz.quit();
 }
 
 #[test]

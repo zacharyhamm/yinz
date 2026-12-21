@@ -1048,15 +1048,11 @@ fn retired_provider_modal_external_executable() {
     let agents = Agents::install();
     agents.stub("samplebot");
     agents.stub("actual-worker");
-    let file = agents.topic.join("provider.scm");
-    std::fs::write(&file,r#"
-(yinz-declare-pane)
-(define status "loading")
-(define (load configuration)
- (yinz-then (yinz-wait-for-permissions '("RunCommands")) (lambda (_)
- (yinz-agent-register-provider (hash "kind" "samplebot" "executable" "actual-worker" "launch" (hash "args" '("--sample"))))
- (set! status "provider ready") (yinz-request-render))))
-(define (render rows cols) status)"#).unwrap();
+    let file = yinz_test_support::stage_sdk_peer(
+        &agents.topic,
+        "samplebot",
+        "pane\npermissions \"RunCommands\"",
+    );
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(NEW_AGENT_CONFIG)
         .with_layout(LayoutInfo::Stringified(format!(
@@ -1064,13 +1060,7 @@ fn retired_provider_modal_external_executable() {
             file.display()
         )))
         .start_with_plugin_server(SHELL);
-    let first = yinz.wait_until("provider permission or ready", |grid| {
-        grid.contains("Plugin permissions") || grid.contains("provider ready")
-    });
-    if first.contains("Plugin permissions") {
-        yinz.send_stdin(b"\t\r");
-        yinz.wait_until("registration", |grid| grid.contains("provider ready"));
-    }
+    yinz.wait_until("registration", |grid| grid.contains("provider ready"));
     yinz.send_stdin(&keys::ctrl('b'));
     yinz.wait_until("modal", |s| s.contains("Create and switch branch"));
     yinz.send_stdin(b"\t\r");

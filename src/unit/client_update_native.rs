@@ -1198,13 +1198,7 @@ fn native_coordinator_production_window_failed_exec_then_retry() {
 fn native_coordinator_production_window_hold_expiry_after_failed_finish() {
     let plugin = std::cell::RefCell::new(PathBuf::new());
     let mut production = Production::start_with(0, |fixture| {
-        let path = fixture.root.path().join("repair-fixture.scm");
-        fs::write(
-            &path,
-            "(define (load config) (yinz-log \"SOURCE_PLUGIN_READY\"))",
-        )
-        .unwrap();
-        let location = url::Url::from_file_path(&path).unwrap().to_string();
+        let (path, location) = super::plugin_recovery::install_repair(fixture);
         fs::write(
             fixture.root.path().join("config.kdl"),
             format!(
@@ -1221,7 +1215,11 @@ fn native_coordinator_production_window_hold_expiry_after_failed_finish() {
         "SOURCE_PLUGIN_READY",
     );
     // Only the replacement reads the changed file, so Finish fails after the handoff commits.
-    fs::write(plugin.borrow().as_path(), super::plugin_recovery::BROKEN).unwrap();
+    fs::write(
+        plugin.borrow().as_path(),
+        super::plugin_recovery::repair_manifest("fail:UPDATE_PLUGIN_REPAIR_REQUIRED"),
+    )
+    .unwrap();
     production.scenario.recovery_error = Some("UPDATE_PLUGIN_REPAIR_REQUIRED".into());
     let scenario = &production.scenario;
     scenario.coordinate(None, true);

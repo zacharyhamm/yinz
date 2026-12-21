@@ -2928,6 +2928,45 @@ fn finder_request(cwd: &Path, check: impl FnOnce(yinz_types::pick::PickRequest))
 
 #[test]
 fn picker_request_preserves_literal_options_cwd_and_nulls() {
+    let mut env = env();
+    env.set_permissions([PermissionType::ReadApplicationState].into());
+    assert_eq!(
+        callback(&mut env, json!({"Pick":"Request"})).unwrap(),
+        Value::Null
+    );
+    finder_request(Path::new("/work"), |request| {
+        env.pick_request = Some(request);
+        let expected = json!({"options":{"kind":"file","roots":null,"extensions":["pdf"],"timeoutMs":30000,"hidden":true},"cwd":"/work"});
+        assert_eq!(
+            callback(&mut env, json!({"Pick":"Request"})).unwrap(),
+            expected
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn picker_request_non_utf8_cwd_keeps_guest_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+    // Only the PTY reply needs the native bytes. APFS rejects this directory name.
+    let wire = json!({"Pick":"Request"});
+    let mut env = env();
+    env.set_permissions([PermissionType::ReadApplicationState].into());
+    finder_request(&cwd, |request| {
+        assert_eq!(request.cwd, cwd);
+        env.pick_request = Some(request);
+        let expected =
+            "yinz's answer could not be serialized: path contains invalid UTF-8 characters";
+        guest_failure(callback(&mut env, wire), expected);
+    });
+}
+
+#[test]
+fn steel_picker_request_preserves_literal_options_cwd_and_nulls() {
     let mut plugin = guest(
         &json!({"Pick":"Request"}),
         PermissionType::ReadApplicationState,
@@ -2946,7 +2985,7 @@ fn picker_request_preserves_literal_options_cwd_and_nulls() {
 
 #[cfg(unix)]
 #[test]
-fn picker_request_non_utf8_cwd_keeps_guest_error() {
+fn steel_picker_request_non_utf8_cwd_keeps_guest_error() {
     use std::os::unix::ffi::OsStrExt;
     let root = tempfile::tempdir().unwrap();
     let cwd = root

@@ -307,3 +307,154 @@ impl Plugin for Redraw {
         }
     }
 }
+
+#[derive(Default)]
+pub struct TabChild {
+    keys: usize,
+    hidden: bool,
+    hides: usize,
+    updates: usize,
+}
+impl Plugin for TabChild {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: BTreeMap<String, String>, h: &mut Host<'_>) {
+        h.command(C::Subscribe(
+            [EventType::Key, EventType::Visible, EventType::PaneUpdate].into(),
+        ))
+        .unwrap();
+    }
+    fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+        match event {
+            Event::Key(k) if k.bare_key == yinz_plugin_sdk::types::data::BareKey::Char('c') => {
+                h.command(C::CloseSelf).unwrap();
+            },
+            Event::Key(_) => self.keys += 1,
+            Event::Visible(visible) => {
+                self.hidden = !visible;
+                self.hides += usize::from(self.hidden);
+            },
+            Event::PaneUpdate(_) if self.hidden => self.updates += 1,
+            _ => return false,
+        }
+        true
+    }
+    fn render(&mut self, _: usize, _: usize, _: &mut Host<'_>) -> String {
+        format!(
+            "SDK keys={} hides={} hidden_updates={}",
+            self.keys, self.hides, self.updates
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct KeyAction {
+    action: Option<Json>,
+    label: String,
+}
+impl Plugin for KeyAction {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: BTreeMap<String, String>, h: &mut Host<'_>) {
+        let mut args = std::env::args().skip(2);
+        self.label = args.next().unwrap();
+        self.action = args.next().map(|s| s.parse().unwrap());
+        h.command(C::Subscribe([EventType::Key].into())).unwrap();
+        if self.label == "open-on-load" {
+            let reply = h.raw_json(self.action.take().unwrap()).unwrap();
+            self.label = if reply == json!({"Plugin":1}) {
+                "opened 1"
+            } else {
+                "returned"
+            }
+            .into();
+        }
+        if self.label == "denied" {
+            let error = h.command(C::ListClients).unwrap_err().to_string();
+            assert!(error.contains("ReadApplicationState"), "{error}");
+            self.label = "OVERLAY DENIED".into();
+        }
+    }
+    fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+        if !matches!(event, Event::Key(_)) {
+            return false;
+        }
+        match self.label.as_str() {
+            "symlink version one ready" => {
+                h.raw_json(json!({"ReloadPlugin":h.context().plugin.id}))
+                    .unwrap();
+            },
+            "symlink version two ready" => self.label = "stored binding focused replacement".into(),
+            "OVERLAY LAUNCHER READY" => {
+                h.raw_json(json!({"OpenPluginPaneFloating":{"plugin_url":"content","configuration":{},"floating_pane_coordinates":null,"context":{}}})).unwrap();
+            },
+            "opener" => {
+                if let Some(command) = self.action.take() {
+                    let reply = h
+                        .raw_json(command)
+                        .unwrap_or_else(|err| json!(err.to_string()));
+                    h.raw_json(json!({"SetPaneMetadata":[{"Plugin":h.context().plugin.id},"test.launch",reply]})).unwrap();
+                }
+            },
+            _ => return false,
+        }
+        true
+    }
+    fn render(&mut self, _: usize, _: usize, _: &mut Host<'_>) -> String {
+        self.label.clone()
+    }
+}
+
+#[derive(Default)]
+pub struct ProviderPane(String);
+impl Plugin for ProviderPane {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: BTreeMap<String, String>, h: &mut Host<'_>) {
+        if std::env::args().nth(1).as_deref() == Some("samplebot") {
+            h.raw_json(json!({"RegisterAgentProvider":{"kind":"samplebot","executable":"actual-worker","launch":{"args":["--sample"]}}})).unwrap();
+            self.0 = "provider ready".into();
+        } else {
+            h.command(C::Subscribe(
+                [EventType::Key, EventType::AgentProvidersChanged].into(),
+            ))
+            .unwrap();
+            assert!(!has_late_provider(h));
+            self.0 = "session ready before optional provider".into();
+        }
+    }
+    fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+        match event {
+            Event::Key(key) if key.bare_key == yinz_plugin_sdk::types::data::BareKey::Char('r') => {
+                h.raw_json(json!({"RegisterAgentProvider":{"kind":"late-fixture","executable":"late-fixture"}})).unwrap();
+                false
+            },
+            Event::AgentProvidersChanged(providers)
+                if providers.iter().any(|p| p.kind == "late-fixture") =>
+            {
+                assert!(has_late_provider(h));
+                self.0 = "late provider available".into();
+                true
+            },
+            _ => false,
+        }
+    }
+    fn render(&mut self, _: usize, _: usize, _: &mut Host<'_>) -> String {
+        self.0.clone()
+    }
+}
+
+fn has_late_provider(h: &mut Host<'_>) -> bool {
+    let yinz_plugin_sdk::TypedReply::AgentProviders(providers) =
+        h.command(C::GetAgentProviders).unwrap()
+    else {
+        panic!()
+    };
+    providers.iter().any(|p| p.kind == "late-fixture")
+}

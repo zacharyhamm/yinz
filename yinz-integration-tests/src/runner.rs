@@ -623,6 +623,17 @@ impl TestSession {
         &self.session_name
     }
 
+    /// Check after the caller has received the command result.
+    pub fn assert_no_pty_spawn(&self) {
+        self.fake_server_os_api.shared_ptys.read(|registry| {
+            assert!(
+                registry.spawn_queue.is_empty(),
+                "{:?}",
+                registry.spawn_queue
+            )
+        });
+    }
+
     /// Claim the next command in worker registration order, which can differ from layout order.
     /// Use `expect_pty_spawn_for` when the test depends on a particular layout pane.
     pub fn expect_pty_spawn(&self) -> FakePtyHandle {

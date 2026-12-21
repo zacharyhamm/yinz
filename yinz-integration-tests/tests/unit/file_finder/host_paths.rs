@@ -55,59 +55,70 @@ fn finder_and_editor_keep_host_paths() {
 
 #[test]
 fn real_finder_and_editor_use_the_tmp_project() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("finder.integration.test.scm");
-    std::fs::write(&path, r#"
-(for-each (lambda (launch)
-  (test (string-append "finder host paths through real PTYs: " launch) (hash "grants" '("RunCommands"))
-    (lambda ()
-      (define home (test-session "fixture" (hash
-        "files" (hash "project/sub/book, #?%23%2523.pdf" "finder-host-path-sentinel")
-        "commands" (hash
-          "fzf" "set -eu
-expected=$(cd \"$HOME/project\" && pwd -P)
-[ \"$(pwd -P)\" = \"$expected\" ] || exit 1
-input=$(cat)
-[ \"$input\" = 'sub/book, #?%23%2523.pdf' ] || exit 2
-printf '%s\\n' \"$HOME/project/sub/book, #?%23%2523.pdf\"
-"
-          "vi" "set -eu
-[ \"$#\" -eq 1 ] || exit 3
-[ \"$1\" = \"$HOME/project/sub/book, #?%23%2523.pdf\" ] || exit 4
-[ \"$(pwd -P)\" = \"$(cd \"$HOME/project/sub\" && pwd -P)\" ] || exit 5
-printf 'EDITOR_CWD=%s\\nEDITOR_ARG=%s\\n' \"$(pwd -P)\" \"$1\"
-cat \"$1\"
-printf '\\nEDITOR_READY\\n'
-read release
-"))))
-      (test-session "start" (hash "columns" 240))
-      (test-wait-for-text "yinz-test>")
-      (test-session "text" "cd \"$HOME/project\" && printf 'PROJECT_%s\\n' READY")
-      (test-session "key" "Enter")
-      (test-wait-for-text "PROJECT_READY")
-      (if (equal? launch "keyboard") (test-session "key" "Alt e")
-        (test-session "load" (hash "path" "yinz:file-finder" "configuration"
-          (hash "file_command" "printf '%s\\n' 'sub/book, #?%23%2523.pdf'" "open_pdf" "vi {}"))))
-      (test-wait-for-text "EDITOR_READY")
-      (define screen (test-session "screen"))
-      (assert (string-contains? screen (string-append "EDITOR_CWD=" home "/project/sub")))
-      ;; The editor fixture checks the literal argument against $HOME; home here is canonical.
-      (assert (string-contains? screen "finder-host-path-sentinel"))
-      (test-session "key" "Enter")
-      (test-wait-for "finder and editor cleaned up" (lambda ()
-        (define panes (test-session "panes"))
-        (and (= (length (filter (lambda (pane) (not (hash-ref pane "is_plugin"))) panes)) 1)
-          (null? (filter (lambda (pane) (equal? (hash-ref pane "plugin_url") "yinz:file-finder")) panes))
-          (not (string-contains? (test-session "screen") "EDITOR_READY"))))))))
-  '("keyboard" "typed"))
-"#).unwrap();
-    let report = yinz_server::plugin_testing::run(
-        &yinz_integration_tests::test_env::init().join("data"),
-        &path,
-        &Default::default(),
-        None,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-    .unwrap();
-    assert!(report.passed(), "{report:#?}");
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let project = root.path().canonicalize().unwrap().join("project");
+    let relative = "sub/book, #?%23%2523.pdf";
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    std::fs::write(project.join(relative), "finder-host-path-sentinel").unwrap();
+    let cwd = project.display();
+    let bin = yinz_integration_tests::test_env::init().join("provider-bin");
+    yinz_test_support::write_warm_script(
+        &bin.join("fzf"),
+        &format!(
+            r#"set -eu
+[ "$(pwd -P)" = '{cwd}' ]
+[ "$(cat)" = '{relative}' ]
+printf '%s\n' '{cwd}/{relative}'"#
+        ),
+    );
+    let editor = Viewer::at(bin.join("vi"));
+    let command = format!("echo '{relative}'");
+    for keyboard in [true, false] {
+        let mut yinz = TestRunner::new(TERMINAL_SIZE)
+            .with_config(&format!(
+                r#"{NO_BACKGROUND_PLUGINS}plugins {{
+ file-finder location="yinz:file-finder" {{
+ file_command "{command}"
+ open_pdf "vi {{}}"
+ }}
+}}"#
+            ))
+            .with_layout(LayoutInfo::Stringified(format!(
+                r#"layout {{ pane cwd="{cwd}"; }}"#
+            )))
+            .start_with_plugin_server(SHELL);
+        yinz.wait_until("project shell", |g| g.contains("$ "));
+        if keyboard {
+            yinz.send_stdin(&keys::alt('e'));
+        } else {
+            let (code, out) = yinz.run_cli_action_reporting(CliAction::StartOrReloadPlugin {
+                url: "yinz:file-finder".into(),
+                configuration: Some(yinz_types::input::layout::PluginUserConfiguration::new(
+                    std::collections::BTreeMap::from([
+                        ("file_command".into(), command.clone()),
+                        ("open_pdf".into(), "vi {}".into()),
+                    ]),
+                )),
+                configuration_json: None,
+            });
+            assert_eq!(code, 0, "{out}");
+        }
+        yinz.wait_until("editor started", |g| g.contains(VIEWER_READY));
+        let record = editor.path.with_extension("started");
+        let argv = std::fs::read_to_string(&record).unwrap();
+        assert_eq!(argv, format!("{cwd}/sub\0{cwd}/{relative}\0"));
+        assert_eq!(
+            std::fs::read_to_string(argv.split('\0').nth(1).unwrap()).unwrap(),
+            "finder-host-path-sentinel"
+        );
+        std::fs::remove_file(record).unwrap();
+        yinz.send_stdin(b"\r");
+        wait_for("only the shell remains", || {
+            (panes(&yinz).len() == 1 && terminals(&yinz).len() == 1).then_some(())
+        });
+        yinz.wait_until("editor closed", |g| {
+            g.contains("$ ") && !g.contains(VIEWER_READY)
+        });
+        yinz.quit();
+    }
 }

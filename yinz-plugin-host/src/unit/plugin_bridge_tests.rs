@@ -504,7 +504,7 @@ fn pane_hook_lookup_tracks_loading_live_and_retiring_instances() {
         None
     );
 
-    let context = test.context(1, 1, RECOVERABLE_SCHEME);
+    let context = test.peer_context(1, 1, "declared");
     test.load(context).unwrap();
     test.bridge.loading_plugins.clear();
     assert_eq!(test.bridge.pane_hook_instance(point, pane), Some(plugin));
@@ -560,7 +560,7 @@ fn unloading_a_plugin_does_not_block_pipe_completion_on_an_unrelated_data_operat
         )
         .unwrap();
     test.bridge.add_client(client).unwrap();
-    let context = test.context(1, 1, "(define (pipe message) #f)");
+    let context = test.peer_context(1, 1, "recipient");
     test.load(context).unwrap();
     let generation = test
         .bridge
@@ -642,7 +642,7 @@ fn unload_watchdog_does_not_keep_disposed_instances_alive() {
     let plugin = PluginId::new(1);
     let client = ClientId::new(1);
     test.bridge.add_client(client).unwrap();
-    let context = test.context(1, 1, RECOVERABLE_SCHEME);
+    let context = test.peer_context(1, 1, "declared");
     test.load(context).unwrap();
     let instance = test
         .bridge
@@ -748,14 +748,14 @@ fn pane_render_history_survives_deferred_clients() {
 }
 
 #[test]
-fn cancelled_steel_load_never_leaves_a_cached_pipe_recipient() {
+fn manifest_bridge_cancelled_load_never_leaves_a_cached_pipe_recipient() {
     for pipe_before_disconnect in [false, true] {
         let mut test = TestBridge::new();
         let plugin = PluginId::new(1);
         let first = ClientId::new(1);
         let second = ClientId::new(2);
         test.bridge.add_client(first).unwrap();
-        let context = test.context(1, 1, "(define (pipe message) #f)");
+        let context = test.peer_context(1, 1, "recipient");
         test.load(context).unwrap();
         let release = test.hold_executor(plugin);
         test.bridge.add_client(second).unwrap();
@@ -784,14 +784,14 @@ fn cancelled_steel_load_never_leaves_a_cached_pipe_recipient() {
 
 #[test]
 fn old_cleanup_and_render_acknowledgements_cannot_release_a_reconnected_instance() {
-    for source in [RECOVERABLE_SCHEME, "(define (pipe message) #f)"] {
+    for source in ["declared", "recipient"] {
         let mut test = TestBridge::new();
         let plugin = PluginId::new(1);
         let client = ClientId::new(1);
         test.bridge.add_client(client).unwrap();
         test.bridge.add_client(ClientId::new(2)).unwrap();
         for client in [1, 2] {
-            let context = test.context(1, client, source);
+            let context = test.peer_context(1, client, source);
             test.load(context).unwrap();
         }
         let old_instance = test.instance_id(plugin, client);
@@ -1018,29 +1018,8 @@ fn reload_and_runtime_failure_release_explicit_holds_after_output() {
         let plugin = PluginId::new(1);
         let client = ClientId::new(1);
         test.bridge.add_client(client).unwrap();
-        let context = test.context(
-            1,
-            1,
-            r#"
-(define (load config) (yinz-command (hash "Subscribe" (list "CustomMessage"))))
-(define (pipe message)
-  (define stream (hash-ref (hash-ref message "source") "Cli"))
-  (yinz-command (hash "BlockCliPipeInput" stream))
-  (yinz-command (hash "CliPipeOutput" (list stream "reply before retirement"))) #f)
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "CustomMessage")) (error "retire this runtime")) #f)
-"#,
-        );
+        let context = test.peer_context(1, 1, "hold");
         test.load(context).unwrap();
-        let instance = test
-            .bridge
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(plugin, Some(client))
-            .unwrap();
-        *instance.lock().unwrap().env().permissions.lock().unwrap() =
-            Some(HashSet::from([PermissionType::ReadCliPipes]));
         test.pipe(plugin, "held");
         test.settle(plugin);
         assert!(test.receiver::<ServerInstruction>().try_iter().any(|(instruction, _)| {
@@ -1133,7 +1112,7 @@ fn stale_loader_results_cannot_drop_or_replay_a_replacements_cached_pipe() {
         test.bridge.cached_events_for_pending_plugins[&plugin].len(),
         1
     );
-    let context = test.context(1, 1, RECOVERABLE_SCHEME);
+    let context = test.peer_context(1, 1, "declared");
     test.load(context).unwrap();
     test.bridge
         .apply_cached_events_for_load(new_load, vec![plugin], false, shutdown.clone())
@@ -1265,12 +1244,11 @@ fn detached_cached_cli_pipe(loading: bool, unload: bool) {
         let owner = ClientId::new(7);
         test.bridge.add_client(owner).unwrap();
         let id = PluginId::new(test.bridge.next_plugin_id);
-        let path = test._dirs[0].path().join("pipe.scm");
-        std::fs::write(
-            &path,
-            r#"(define (pipe message) #f) (define (render rows cols) "")"#,
-        )
-        .unwrap();
+        let path = yinz_test_support::stage_sdk_peer(
+            test._dirs[0].path(),
+            "recipient",
+            r#"permissions "ReadCliPipes""#,
+        );
         let mut run = RunPlugin {
             location: RunPluginLocation::File(path),
             ..Default::default()
@@ -1432,12 +1410,11 @@ fn cached_cli_pipe_after_instance_removal_completes_without_unloading() {
     let second = ClientId::new(8);
     test.bridge.add_client(first).unwrap();
     test.bridge.add_client(second).unwrap();
-    let path = test._dirs[0].path().join("pipe.scm");
-    std::fs::write(
-        &path,
-        r#"(define (pipe message) #f) (define (render rows cols) "")"#,
-    )
-    .unwrap();
+    let path = yinz_test_support::stage_sdk_peer(
+        test._dirs[0].path(),
+        "recipient",
+        r#"permissions "ReadCliPipes""#,
+    );
     let (id, _) = test
         .bridge
         .load_plugin(
@@ -1519,11 +1496,7 @@ fn cached_cli_pipe_after_instance_removal_completes_without_unloading() {
 #[test]
 fn background_subscription_updates_preserve_other_events_and_remove_unsubscribed_events() {
     let mut test = TestBridge::new();
-    let context = test.context(
-        1,
-        1,
-        "(define (load config) (yinz-command (hash \"Subscribe\" (list \"PaneUpdate\"))) (yinz-command (hash \"Subscribe\" (list \"TabUpdate\"))) (yinz-command (hash \"Unsubscribe\" (list \"PaneUpdate\"))) (yinz-command (hash \"Unsubscribe\" (list \"TabUpdate\"))))",
-    );
+    let context = test.peer_context(1, 1, "subscriptions");
     test.load(context).unwrap();
     let registrations = test
         .receiver::<PluginInstruction>()
@@ -1560,11 +1533,7 @@ fn shared_background_subscriptions_follow_the_client_after_detach() {
         let owner = ClientId::new(1);
         let next_owner = ClientId::new(2);
         test.bridge.add_client(owner).unwrap();
-        let mut context = test.context(
-            1,
-            1,
-            "(define (load config) (yinz-command (hash \"Subscribe\" (list \"PaneUpdate\" \"TabUpdate\"))))",
-        );
+        let mut context = test.peer_context(1, 1, "both");
         context
             .plugin_config
             .initial_userspace_configuration
@@ -1612,12 +1581,11 @@ fn cached_shared_cli_pipe_after_rekey_uses_only_the_current_owner() {
     let owner = ClientId::new(7);
     let new_owner = ClientId::new(8);
     test.bridge.add_client(owner).unwrap();
-    let path = test._dirs[0].path().join("pipe.scm");
-    std::fs::write(
-        &path,
-        r#"(define (pipe message) #f) (define (render rows cols) "")"#,
-    )
-    .unwrap();
+    let path = yinz_test_support::stage_sdk_peer(
+        test._dirs[0].path(),
+        "recipient",
+        r#"permissions "ReadCliPipes""#,
+    );
     let mut run = RunPlugin {
         location: RunPluginLocation::File(path),
         ..Default::default()
@@ -1704,7 +1672,7 @@ fn detaching_the_last_shared_client_keeps_processing_and_explicit_pipe_holds() {
     let plugin = PluginId::new(1);
     let client = ClientId::new(1);
     test.bridge.add_client(client).unwrap();
-    let mut context = test.context(1, 1, RECOVERABLE_SCHEME);
+    let mut context = test.peer_context(1, 1, "declared");
     context
         .plugin_config
         .initial_userspace_configuration
@@ -1748,7 +1716,7 @@ fn cached_cli_pipe_registration_preserves_client_targets() {
         let id = PluginId::new(1);
         let first = ClientId::new(7);
         let second = ClientId::new(8);
-        let mut context = test.context(1, 7, RECOVERABLE_SCHEME);
+        let mut context = test.peer_context(1, 7, "declared");
         if shared {
             context
                 .plugin_config
@@ -1758,7 +1726,7 @@ fn cached_cli_pipe_registration_preserves_client_targets() {
         }
         test.load(context).unwrap();
         if !shared {
-            let context = test.context(1, 8, RECOVERABLE_SCHEME);
+            let context = test.peer_context(1, 8, "declared");
             test.load(context).unwrap();
         }
         test.bridge.cache_plugin_events(id);
@@ -1854,14 +1822,14 @@ fn headless_instance_can_hold_its_pipe_until_async_output_finishes() {
 
 #[test]
 fn removing_an_instance_fails_only_its_pipe_holds_and_ignores_late_completions() {
-    for source in [RECOVERABLE_SCHEME, "(void)"] {
+    for source in ["declared", "idle"] {
         let mut test = TestBridge::new();
         let plugin = PluginId::new(1);
         let first = ClientId::new(1);
         let second = ClientId::new(2);
         test.connect(&[first, second]);
         for client in [1, 2] {
-            let context = test.context(1, client, source);
+            let context = test.peer_context(1, client, source);
             test.load(context).unwrap();
         }
         let old = test.instance_id(plugin, first);
@@ -2108,8 +2076,7 @@ fn attaching_during_startup_keeps_the_queued_plugin_instance() {
     let id = PluginId::new(test.bridge.next_plugin_id);
     test.bridge.plugin_executor.register_plugin(id);
     let release = test.hold_executor(id);
-    let path = test._dirs[0].path().join("startup.scm");
-    std::fs::write(&path, "(void)").unwrap();
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "idle", "");
     let run = RunPlugin {
         location: RunPluginLocation::File(path),
         ..Default::default()
@@ -2152,21 +2119,14 @@ fn attaching_during_startup_keeps_the_queued_plugin_instance() {
 }
 
 #[test]
-fn steel_startup_instance_is_cancelled_and_recreated_on_reattach() {
+fn manifest_bridge_startup_instance_is_cancelled_and_recreated_on_reattach() {
     let mut test = TestBridge::new();
     let client = ClientId::new(1);
-    let path = test._dirs[0].path().join("startup.scm");
-    std::fs::write(
-        &path,
-        r#"
-(yinz-declare-pane)
-(define keys 0)
-(define (load config) (yinz-command (hash "Subscribe" (list "Key"))))
-(define (update event) (when (and (hash? event) (hash-contains? event "Key")) (set! keys (+ keys 1))) #t)
-(define (render rows cols) (string-append "keys=" (number->string keys)))
-"#,
-    )
-    .unwrap();
+    let path = yinz_test_support::stage_sdk_peer(
+        test._dirs[0].path(),
+        "tab-child",
+        "pane\npermissions \"ReadApplicationState\"",
+    );
     let run =
         yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", path.display()))
             .unwrap();
@@ -2262,15 +2222,14 @@ fn steel_startup_instance_is_cancelled_and_recreated_on_reattach() {
 }
 
 #[test]
-fn steel_pane_events_reach_cli_subscribers_once_even_after_reload() {
+fn manifest_bridge_pane_events_reach_cli_subscribers_once_even_after_reload() {
     let mut test = TestBridge::new();
     let client = ClientId::new(1);
     let all_events = ClientId::new(7);
     let exits_only = ClientId::new(8);
     let unrelated = ClientId::new(9);
     test.bridge.add_client(client).unwrap();
-    let path = test._dirs[0].path().join("cli-events.scm");
-    std::fs::write(&path, "(void)").unwrap();
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "idle", "");
     let run = RunPlugin {
         location: RunPluginLocation::File(path),
         ..Default::default()
@@ -2402,15 +2361,23 @@ fn steel_pane_events_reach_cli_subscribers_once_even_after_reload() {
 
 #[test]
 fn steel_tagged_output_batch_renders_once_per_client_and_replays_cached_identities() {
+    tagged_output_batch(true);
+}
+#[test]
+fn manifest_bridge_tagged_output_batch() {
+    tagged_output_batch(false);
+}
+fn tagged_output_batch(steel: bool) {
     let mut test = TestBridge::new();
     let first = ClientId::new(1);
     let second = ClientId::new(2);
     test.bridge.add_client(first).unwrap();
     test.bridge.add_client(second).unwrap();
-    let path = test._dirs[0].path().join("batch.scm");
-    std::fs::write(
-        &path,
-        r#"
+    let path = if steel {
+        let path = test._dirs[0].path().join("batch.scm");
+        std::fs::write(
+            &path,
+            r#"
 (yinz-declare-pane)
 (define chunks '())
 (define (load config) (yinz-command (hash "Subscribe" (list "RunCommandOutput"))))
@@ -2423,8 +2390,12 @@ fn steel_tagged_output_batch_renders_once_per_client_and_replays_cached_identiti
         (number->string (bytes-ref (hash-ref payload "data") 0)))))) #t) #f))
 (define (render rows cols) (string-join chunks ","))
 "#,
-    )
-    .unwrap();
+        )
+        .unwrap();
+        path
+    } else {
+        yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "actor-batch", "pane")
+    };
     let mut run =
         yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", path.display()))
             .unwrap();
@@ -2545,35 +2516,43 @@ fn steel_tagged_output_batch_renders_once_per_client_and_replays_cached_identiti
 
 #[test]
 fn steel_cli_pipe_render_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey("render", false);
+    cli_pipe_after_queued_rekey(true, "render", false);
 }
 
 #[test]
 fn steel_cli_pipe_without_render_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey("no_render", false);
+    cli_pipe_after_queued_rekey(true, "no_render", false);
 }
 
 #[test]
 fn steel_cli_pipe_error_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey("error", false);
+    cli_pipe_after_queued_rekey(true, "error", false);
 }
 
 #[test]
 fn cached_steel_cli_pipe_render_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey("render", true);
+    cli_pipe_after_queued_rekey(true, "render", true);
 }
 
 #[test]
 fn cached_steel_cli_pipe_without_render_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey("no_render", true);
+    cli_pipe_after_queued_rekey(true, "no_render", true);
 }
 
 #[test]
 fn cached_steel_cli_pipe_error_releases_its_registration_owner_after_a_queued_rekey() {
-    cli_pipe_after_queued_rekey("error", true);
+    cli_pipe_after_queued_rekey(true, "error", true);
 }
 
-fn cli_pipe_after_queued_rekey(outcome: &str, cached: bool) {
+#[test]
+fn manifest_bridge_cli_pipe_after_queued_rekey() {
+    for cached in [false, true] {
+        for outcome in ["render", "no_render", "error"] {
+            cli_pipe_after_queued_rekey(false, outcome, cached);
+        }
+    }
+}
+fn cli_pipe_after_queued_rekey(steel: bool, outcome: &str, cached: bool) {
     let mut test = TestBridge::new();
     let owner = ClientId::new(1);
     let new_owner = ClientId::new(2);
@@ -2581,8 +2560,9 @@ fn cli_pipe_after_queued_rekey(outcome: &str, cached: bool) {
     for client in [owner, new_owner, acting_client] {
         test.bridge.add_client(client).unwrap();
     }
-    let path = test._dirs[0].path().join("pipe.scm");
-    std::fs::write(
+    let path = if steel {
+        let path = test._dirs[0].path().join("pipe.scm");
+        std::fs::write(
         &path,
         r#"
 (yinz-declare-pane)
@@ -2595,6 +2575,10 @@ fn cli_pipe_after_queued_rekey(outcome: &str, cached: bool) {
 "#,
     )
     .unwrap();
+        path
+    } else {
+        yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "actor-pipe", "pane")
+    };
     let mut run =
         yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", path.display()))
             .unwrap();
@@ -2849,14 +2833,14 @@ fn a_stale_steel_failure_does_not_paint_an_error() {
 }
 
 #[test]
-fn a_disconnected_steel_failure_does_not_paint_an_error() {
+fn manifest_bridge_disconnected_failure_does_not_paint_an_error() {
     let mut test = TestBridge::new();
     let plugin = PluginId::new(1);
     let departing = ClientId::new(1);
     let remaining = ClientId::new(2);
     test.connect(&[departing, remaining]);
     for client in [1, 2] {
-        let context = test.context(1, client, "(void)");
+        let context = test.peer_context(1, client, "idle");
         test.load(context).unwrap();
     }
     let generation = test
@@ -2990,16 +2974,6 @@ impl FileEvents {
     }
 }
 
-const SCRATCH_PLUGIN: &str = r#"
-(define (load config) (yinz-command (hash "Subscribe" (list "BeforeClose"))))
-(define (read-file path) (yinz-command (hash "FsRead" (hash "path" path "max_bytes" json-null "offset" json-null))))
-(define (write-file path bytes) (yinz-command (hash "FsWrite" (hash "path" path "contents" bytes "append" #f "create_dirs" #f))))
-(define (update event)
-  (when (equal? event "BeforeClose")
-    (write-file "/data/closed" (read-file "/data/value"))
-    (write-file "/cache/saved" (read-file "/data/closed"))) #f)
-"#;
-
 impl TestBridge {
     /// Record `plugin` as owning a pane, as the prepare step does for a declared plugin.
     fn owns_pane(&self, plugin: PluginId) {
@@ -3013,9 +2987,6 @@ impl TestBridge {
     }
 
     fn attachment_context(&mut self, id: u32, client_id: ClientId, source: &str) -> LoadingContext {
-        let plugin_id = PluginId::new(id);
-        self.bridge.cancel_token(plugin_id);
-        self.bridge.plugin_executor.register_plugin(plugin_id);
         let path = self._dirs[0].path().join(format!("{id}.scm"));
         std::fs::write(&path, source).unwrap();
         let config = PluginConfig::from_run_plugin(&RunPlugin {
@@ -3026,6 +2997,70 @@ impl TestBridge {
         // The declaration the prepare step would have recorded; these loads skip that step.
         let declared = yinz_steel::manifest::pane_declaration(source)
             .is_ok_and(|declaration| declaration.applies(&BTreeMap::new()));
+        self.selected_context(id, client_id, config, declared)
+    }
+
+    fn peer_context(&mut self, id: u32, client: u32, mode: &str) -> LoadingContext {
+        self.attachment_peer(id, ClientId::new(client), mode)
+    }
+
+    fn attachment_peer(&mut self, id: u32, client_id: ClientId, mode: &str) -> LoadingContext {
+        let root = self._dirs[0].path().join(format!("peer-{id}"));
+        let declared = matches!(
+            mode,
+            "mode"
+                | "theme"
+                | "cwd"
+                | "commands"
+                | "ready"
+                | "declared"
+                | "size"
+                | "ordered"
+                | "blocked-close"
+                | "events"
+                | "bindings"
+        );
+        let directory = root.join(mode);
+        if !directory.exists() {
+            std::fs::create_dir_all(&root).unwrap();
+            let declarations = match mode {
+                "ready" | "size" | "events" | "bindings" => "pane",
+                "theme" => "pane\npermissions \"ReadApplicationState\"",
+                "commands" => "pane\nworkers \"test\"",
+                "mode" => "pane\npermissions \"ReadApplicationState\" \"RunActionsAsUser\"",
+                "cwd" => "pane\npermissions \"ReadFiles\"",
+                "declared" | "ordered" => "pane\npermissions \"ReadCliPipes\"",
+                "subscriptions" | "both" => "permissions \"ReadApplicationState\"",
+                "scratch" | "poison" => "permissions \"ReadFiles\" \"WriteFiles\"",
+                "blocked-close" => {
+                    "pane\npermissions \"ReadFiles\" \"WriteFiles\" \"ChangeApplicationState\""
+                },
+                "layout-import" => r#"permissions "ChangeApplicationState" "ReadApplicationState""#,
+                "owned" | "hold" | "recipient" => "permissions \"ReadCliPipes\"",
+                "reports" => "permissions \"ReadPaneContents\"",
+                "pane-events" => "permissions \"ReadApplicationState\"",
+                _ => "",
+            };
+            yinz_test_support::stage_sdk_peer(&root, mode, declarations);
+        }
+        let run = RunPlugin {
+            location: RunPluginLocation::File(directory),
+            ..Default::default()
+        };
+        let config = self.bridge.select_plugin(&run).unwrap();
+        self.selected_context(id, client_id, config, declared)
+    }
+
+    fn selected_context(
+        &mut self,
+        id: u32,
+        client_id: ClientId,
+        config: PluginConfig,
+        declared: bool,
+    ) -> LoadingContext {
+        let plugin_id = PluginId::new(id);
+        self.bridge.cancel_token(plugin_id);
+        self.bridge.plugin_executor.register_plugin(plugin_id);
         {
             let mut panes = self.bridge.panes.lock().unwrap();
             panes.request(plugin_id, 0, shown());
@@ -3129,17 +3164,6 @@ impl TestBridge {
             .cached_events_for_pending_plugins
             .contains_key(&plugin));
     }
-
-    fn grant_files(&self, id: u32, client: u32) {
-        let map = self.bridge.plugin_map.lock().unwrap();
-        let (plugin, _) = map
-            .get_running_plugin_and_subscriptions(PluginId::new(id), ClientId::new(client))
-            .unwrap();
-        *plugin.lock().unwrap().env().permissions.lock().unwrap() = Some(HashSet::from([
-            PermissionType::ReadFiles,
-            PermissionType::WriteFiles,
-        ]));
-    }
 }
 
 #[test]
@@ -3150,13 +3174,12 @@ fn temporary_data_lasts_through_before_close_and_cache_survives_shutdown() {
         witness = test.witness();
         let root = test.bridge.temporary_root.path().to_path_buf();
         let events = FileEvents::new(root.parent().unwrap());
-        let one = test.context(1, 1, SCRATCH_PLUGIN);
+        let one = test.peer_context(1, 1, "scratch");
         let one_path = one.plugin_own_data_dir.clone();
         let cache = one.plugin_own_cache_dir.clone();
         std::fs::write(one_path.join("value"), "saved by BeforeClose").unwrap();
         test.load(one).unwrap();
-        test.grant_files(1, 1);
-        let two = test.context(2, 1, "(void)");
+        let two = test.peer_context(2, 1, "idle");
         let two_path = two.plugin_own_data_dir.clone();
         test.load(two).unwrap();
         test.bridge.unload_plugin(PluginId::new(1)).unwrap();
@@ -3184,18 +3207,16 @@ fn temporary_data_lasts_through_before_close_and_cache_survives_shutdown() {
 fn reload_retains_temporary_data_and_old_users_cannot_remove_it() {
     let mut test = TestBridge::new();
     test.connect(&[ClientId::new(1)]);
-    let context = test.context(1, 1, SCRATCH_PLUGIN);
+    let context = test.peer_context(1, 1, "scratch");
     let path = context.plugin_own_data_dir.clone();
     let events = FileEvents::new(path.parent().unwrap());
     std::fs::write(path.join("value"), "reload state").unwrap();
     test.load(context).unwrap();
-    test.grant_files(1, 1);
     test.connect(&[ClientId::new(1), ClientId::new(2)]);
-    let secondary = test.context(1, 2, SCRATCH_PLUGIN);
+    let secondary = test.peer_context(1, 2, "scratch");
     let secondary_path = secondary.plugin_own_data_dir.clone();
     std::fs::write(secondary_path.join("value"), "other client").unwrap();
     test.load(secondary).unwrap();
-    test.grant_files(1, 2);
     test.bridge.reload_plugin_with_id(PluginId::new(1)).unwrap();
     test.finish_reload(PluginId::new(1));
     events.wait("secondary reload data cleanup", || !secondary_path.exists());
@@ -3222,37 +3243,15 @@ fn overlapping_reloads_retain_data_until_success_failure_or_unload() {
         let client = ClientId::new(1);
         test.bridge.add_client(client).unwrap();
         // Declared, so the failed replacement paints into the plugin's pane.
-        let declared = format!("(yinz-declare-pane){SCRATCH_PLUGIN}");
-        let source = declared.replace(
-            "(write-file \"/data/closed\"",
-            "(yinz-command (hash \"PaneTabs\" (hash \"Close\" (hash \"id\" 1))))\n    (write-file \"/data/closed\"",
-        );
-        let context = test.context(1, 1, &source);
+        let context = test.peer_context(1, 1, "blocked-close");
         let path = context.plugin_own_data_dir.clone();
-        let script = context.plugin_config.path.clone();
+        let script = context.plugin_config.path.join("plugin.kdl");
+        let declared = std::fs::read_to_string(&script)
+            .unwrap()
+            .replace("blocked-close", "scratch-pane");
         let events = FileEvents::new(path.parent().unwrap());
         std::fs::write(path.join("value"), "retained across overlapping reloads").unwrap();
         test.load(context).unwrap();
-        test.grant_files(1, 1);
-        {
-            let plugin = test
-                .bridge
-                .plugin_map
-                .lock()
-                .unwrap()
-                .get_running_plugin(id, Some(client))
-                .unwrap();
-            plugin
-                .lock()
-                .unwrap()
-                .env()
-                .permissions
-                .lock()
-                .unwrap()
-                .as_mut()
-                .unwrap()
-                .insert(PermissionType::ChangeApplicationState);
-        }
         // Only the original instance blocks in BeforeClose; replacements use the normal hook.
         std::fs::write(&script, &declared).unwrap();
         test.bridge.reload_plugin_with_id(id).unwrap();
@@ -3269,11 +3268,7 @@ fn overlapping_reloads_retain_data_until_success_failure_or_unload() {
         // The prepare step reads the source the replacement evaluates, so a failing one is
         // written before the second reload.
         if outcome == "failure" {
-            std::fs::write(
-                &script,
-                "(yinz-declare-pane) (define (load config) (error \"replacement failed\"))",
-            )
-            .unwrap();
+            fail_load(&script, true);
         }
         test.bridge.reload_plugin_with_id(id).unwrap();
         if outcome == "unload" {
@@ -3371,7 +3366,7 @@ fn resizing_after_the_screen_exits_keeps_the_executor_and_plugin_usable() {
     let mut test = TestBridge::new();
     let plugin_id = PluginId::new(1);
     let client_id = ClientId::new(1);
-    let context = test.context(1, 1, RECOVERABLE_SCHEME);
+    let context = test.peer_context(1, 1, "declared");
     let scratch = context.plugin_own_data_dir.clone();
     let events = FileEvents::new(scratch.parent().unwrap());
     test.load(context).unwrap();
@@ -3567,15 +3562,15 @@ fn assert_reload_recovers(absolute: bool, by_url: bool) {
 
 #[test]
 fn deferred_url_reload_recovers_after_load_failure() {
-    for good in [RECOVERABLE_SCHEME, "(void)"] {
+    for mode in ["declared", "recipient"] {
         let mut test = TestBridge::new();
         let id = PluginId::new(1);
-        let context = test.context(1, 1, good);
-        let source = context.plugin_config.path.clone();
+        let context = test.peer_context(1, 1, mode);
+        let source = context.plugin_config.path.join("plugin.kdl");
+        let good = std::fs::read(&source).unwrap();
         test.load(context).unwrap();
         let run = test.bridge.run_plugin_of_plugin_id(id).unwrap();
-        let bad = "(yinz-declare-pane) (define (load config) (error \"load failed\"))".to_owned();
-        std::fs::write(&source, bad).unwrap();
+        fail_load(&source, mode == "declared");
         test.bridge.reload_plugin_with_id(id).unwrap();
         test.wait_for_executor(id);
         let old_load = test.bridge.load_ids[&id];
@@ -3693,20 +3688,17 @@ fn steel_absolute_reload_recovers_by_url_after_load_failure() {
 #[test]
 fn removing_an_instance_retains_latest_values_and_url_lookup_deduplicates_ids() {
     let mut test = TestBridge::new();
-    let one = test.context(1, 1, "(void)");
+    let one = test.peer_context(1, 1, "idle");
+    let root = one.plugin_config.local_manifest().unwrap().root.clone();
     let location = one.plugin_config.location.clone();
     test.load(one).unwrap();
-    let two = test.context(1, 2, "(void)");
+    let two = test.peer_context(1, 2, "idle");
     test.load(two).unwrap();
     let id = PluginId::new(1);
     let mut map = test.bridge.plugin_map.lock().unwrap();
     assert_eq!(
-        map.all_plugin_ids_for_plugin_location(
-            &location,
-            &PluginUserConfiguration::default(),
-            Clone::clone
-        )
-        .unwrap(),
+        map.manifest_ids(&root, &PluginUserConfiguration::default())
+            .unwrap(),
         vec![id]
     );
     let destinations = &map.clone_plugin_assets()[&location][&PluginUserConfiguration::default()];
@@ -3745,7 +3737,11 @@ fn failed_loads_and_cancelled_loading_contexts_release_temporary_data() {
         assert!(test.load(context).is_err());
         assert!(!path.exists());
     }
-    let context = test.context(2, 1, "(void)");
+    let context = test.peer_context(3, 1, "load-error");
+    let path = context.plugin_own_data_dir.clone();
+    assert!(test.load(context).is_err());
+    assert!(!path.exists());
+    let context = test.peer_context(2, 1, "idle");
     let path = context.plugin_own_data_dir.clone();
     drop(context); // A queued load cancelled before instantiation.
     assert!(!path.exists());
@@ -3794,7 +3790,7 @@ fn reload_whose_data_cannot_be_prepared_fails_the_load_and_can_be_retried() {
     let plugin = PluginId::new(1);
     let client = ClientId::new(1);
     test.connect(&[client]);
-    let context = test.context(1, 1, "(void)");
+    let context = test.peer_context(1, 1, "idle");
     test.load(context).unwrap();
     let original = test.instance_id(plugin, client);
 
@@ -3820,12 +3816,7 @@ fn first_load_whose_data_cannot_be_prepared_is_not_left_loading() {
     let mut test = TestBridge::new();
     let client = ClientId::new(1);
     test.connect(&[client]);
-    let path = test._dirs[0].path().join("unprepared.scm");
-    std::fs::write(
-        &path,
-        "(yinz-declare-pane)\n(define (render rows cols) \"\")",
-    )
-    .unwrap();
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "ready", "pane");
     let run = RunPlugin {
         location: RunPluginLocation::File(path),
         ..Default::default()
@@ -3865,8 +3856,8 @@ fn attachment_reports_headless_recovery_only_with_an_available_instance() {
         let first = ClientId::new(1);
         let joining = ClientId::new(2);
         test.bridge.add_client(first).unwrap();
-        let context = test.context(1, 1, "(define (pipe message) (error \"crashed\"))");
-        let source = context.plugin_config.path.clone();
+        let context = test.peer_context(1, 1, "crash");
+        let source = context.plugin_config.path.join("fail");
         test.load(context).unwrap();
         assert!(!test.bridge.plugin_is_shared(&plugin));
         assert_eq!(
@@ -3893,15 +3884,9 @@ fn attachment_reports_headless_recovery_only_with_an_available_instance() {
             .has_available_instance(plugin));
         screen.try_iter().for_each(drop);
 
-        std::fs::write(
-            source,
-            if outcome == "failed" {
-                "(define (load config) (error \"attachment failed\"))"
-            } else {
-                "(define (pipe message) #f)"
-            },
-        )
-        .unwrap();
+        if outcome == "failed" {
+            std::fs::write(source, "").unwrap();
+        }
         let release = test.hold_executor(plugin);
         test.bridge.add_client(joining).unwrap();
         if outcome == "cancelled" {
@@ -3954,7 +3939,7 @@ fn attach_whose_plugin_data_cannot_be_prepared_still_attaches() {
     let mut test = TestBridge::new();
     test.connect(&[ClientId::new(1)]);
     for id in [1, 2] {
-        let context = test.context(id, 1, "(void)");
+        let context = test.peer_context(id, 1, "idle");
         test.load(context).unwrap();
     }
     let originals = [1, 2].map(|id| test.instance_id(PluginId::new(id), ClientId::new(1)));
@@ -4013,7 +3998,7 @@ fn attach_rejected_by_the_executor_fails_only_the_new_clients_load() {
     let loaded = PluginId::new(2);
     test.connect(&[ClientId::new(1)]);
     for id in [1, 2] {
-        let context = test.context(id, 1, "(void)");
+        let context = test.peer_context(id, 1, "idle");
         test.load(context).unwrap();
     }
     let original = test.instance_id(rejected, ClientId::new(1));
@@ -4072,7 +4057,7 @@ fn deferred_reload_whose_data_cannot_be_prepared_does_not_fail_the_replay() {
     let mut test = TestBridge::new();
     let plugin = PluginId::new(1);
     test.connect(&[ClientId::new(1)]);
-    let context = test.context(1, 1, "(void)");
+    let context = test.peer_context(1, 1, "idle");
     test.load(context).unwrap();
     test.bridge.pending_plugin_id_reloads.insert(plugin);
     let _hidden = HiddenTemporaryRoot::new(&test);
@@ -4216,11 +4201,11 @@ fn failed_reload_preparation_cleans_up_instances_and_workers_before_recovery() {
 fn departing_client_releases_its_data_while_another_client_stays() {
     let mut test = TestBridge::new();
     test.connect(&[ClientId::new(1), ClientId::new(2)]);
-    let one = test.context(1, 1, "(void)");
+    let one = test.peer_context(1, 1, "idle");
     let one_path = one.plugin_own_data_dir.clone();
     let events = FileEvents::new(one_path.parent().unwrap());
     test.load(one).unwrap();
-    let two = test.context(1, 2, "(void)");
+    let two = test.peer_context(1, 2, "idle");
     let two_path = two.plugin_own_data_dir.clone();
     test.load(two).unwrap();
     test.bridge.remove_client(ClientId::new(1));
@@ -4239,7 +4224,7 @@ fn outstanding_work_keeps_data_alive_after_host_drop() {
         witness = test.witness();
         let root = test.bridge.temporary_root.path().to_path_buf();
         let events = FileEvents::new(root.parent().unwrap());
-        let context = test.context(1, 1, "(void)");
+        let context = test.peer_context(1, 1, "idle");
         let path = context.plugin_own_data_dir.clone();
         let in_flight = context.clone();
         test.load(context).unwrap();
@@ -4315,20 +4300,31 @@ fn steel_workers_release_their_shared_temporary_data_after_unload() {
     events.wait("Scheme instance and worker cleanup", || !path.exists());
 }
 
+fn fail_load(manifest: &std::path::Path, pane: bool) {
+    let command = if pane {
+        r#"command "./peer" "ready" "replacement failed"
+pane"#
+    } else {
+        r#"command "./peer" "marker" "fail:replacement failed""#
+    };
+    std::fs::write(manifest, format!("runner \"exec\"\n{command}\n")).unwrap();
+}
+
 fn assert_unload_cancels_queued_reload(failed: bool) {
     let mut test = TestBridge::new();
     test.connect(&[ClientId::new(1)]);
-    let context = test.context(1, 1, "(void)");
+    let context = test.peer_context(1, 1, "idle");
     let path = context.plugin_own_data_dir.clone();
     let events = FileEvents::new(path.parent().unwrap());
-    let source = context.plugin_config.path.clone();
+    let source = context.plugin_config.path.join("plugin.kdl");
     test.load(context).unwrap();
     if failed {
-        std::fs::write(&source, "(define (load config) (error \"failed\"))").unwrap();
+        let original = std::fs::read(&source).unwrap();
+        fail_load(&source, false);
         test.bridge.reload_plugin_with_id(PluginId::new(1)).unwrap();
-        test.finish_reload(PluginId::new(1));
+        test.finish_failed_reload(PluginId::new(1));
         assert!(!path.exists());
-        std::fs::write(&source, "(void)").unwrap();
+        std::fs::write(&source, original).unwrap();
     }
     let started = yinz_test_support::Watched::new(false);
     let release = yinz_test_support::Watched::new(false);
@@ -4402,10 +4398,10 @@ fn unload_cancels_a_queued_recovery_after_load_failure() {
 fn reconnecting_before_client_cleanup_replaces_only_the_cancelled_instance() {
     let mut test = TestBridge::new();
     test.connect(&[ClientId::new(1), ClientId::new(2)]);
-    let one = test.context(1, 1, RECOVERABLE_SCHEME);
+    let one = test.peer_context(1, 1, "declared");
     let path = one.plugin_own_data_dir.clone();
     test.load(one).unwrap();
-    let two = test.context(1, 2, RECOVERABLE_SCHEME);
+    let two = test.peer_context(1, 2, "declared");
     let other_path = two.plugin_own_data_dir.clone();
     test.load(two).unwrap();
     let generation = |client| {
@@ -4485,22 +4481,17 @@ fn reconnecting_before_client_cleanup_replaces_only_the_cancelled_instance() {
 }
 
 #[test]
-fn failed_steel_reject_repeated_id_url_and_alias_pipes_until_explicit_reload() {
+fn manifest_bridge_reject_repeated_id_url_and_alias_pipes_until_explicit_reload() {
     {
-        let bad = "(define (pipe message) (error \"failed pipe\"))";
-        let good = "(define (pipe message) #f)";
         for failed_load in [false, true] {
-            let bad = if failed_load {
-                "(define (load config) (error \"failed load\"))".to_owned()
-            } else {
-                bad.to_owned()
-            };
             let mut test = TestBridge::new();
             let plugin = PluginId::new(1);
             let client = ClientId::new(1);
             test.bridge.add_client(client).unwrap();
-            let context = test.context(1, 1, &bad);
-            let path = context.plugin_config.path.clone();
+            let context = test.peer_context(1, 1, if failed_load { "load-error" } else { "crash" });
+            let path = context.plugin_config.path.join("plugin.kdl");
+            let good =
+                "runner \"exec\"\ncommand \"./peer\" \"recipient\"\npermissions \"ReadCliPipes\"\n";
             let loaded = test.load(context);
             if failed_load {
                 assert!(loaded.is_err());
@@ -4649,7 +4640,7 @@ fn executor_rejection_fails_delivery_and_retirement_once() {
     for (cached, reload) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut test = TestBridge::new();
         let plugin = PluginId::new(1);
-        let context = test.context(1, 1, RECOVERABLE_SCHEME);
+        let context = test.peer_context(1, 1, "declared");
         test.load(context).unwrap();
         if cached {
             test.bridge.cache_plugin_events(plugin);
@@ -4700,19 +4691,7 @@ fn executor_rejection_fails_delivery_and_retirement_once() {
 fn callback_and_render_output_precede_success_without_processing_screen_messages() {
     let mut test = TestBridge::new();
     let plugin = PluginId::new(1);
-    let context = test.context(
-        1,
-        1,
-        r#"
-(yinz-declare-pane)
-(define stream #f)
-(define (pipe message)
-  (set! stream (hash-ref (hash-ref message "source") "Cli"))
-  (yinz-command (hash "CliPipeOutput" (list stream "callback"))) #t)
-(define (render rows cols)
-  (when stream (yinz-command (hash "CliPipeOutput" (list stream "render")))) "frame")
-"#,
-    );
+    let context = test.peer_context(1, 1, "ordered");
     test.load(context).unwrap();
     let instance = test
         .bridge
@@ -4760,11 +4739,11 @@ fn callback_and_render_output_precede_success_without_processing_screen_messages
 
 #[test]
 fn failed_replacement_retires_old_instance_holds() {
-    for source in [RECOVERABLE_SCHEME, "(void)"] {
+    for source in ["declared", "idle"] {
         let mut test = TestBridge::new();
         let plugin = PluginId::new(1);
         let client = ClientId::new(1);
-        let context = test.context(1, 1, source);
+        let context = test.peer_context(1, 1, source);
         let path = context.plugin_config.path.clone();
         test.load(context).unwrap();
         let instance = test.instance_id(plugin, client);
@@ -4780,7 +4759,7 @@ fn failed_replacement_retires_old_instance_holds() {
                 PipeStateChange::Block
             )])
             .is_empty());
-        std::fs::write(path, "invalid source").unwrap();
+        fail_load(&path.join("plugin.kdl"), source == "declared");
         test.bridge.reload_plugin_with_id(plugin).unwrap();
         test.settle(plugin);
         assert_eq!(test.pipe_failures(), ["held"]);
@@ -4792,22 +4771,16 @@ fn failed_replacement_retires_old_instance_holds() {
 #[test]
 fn runtime_failure_keeps_the_healthy_peer_and_stale_failures_cannot_retire_a_reload() {
     {
-        let bad = "(define (pipe message) (error \"failed pipe\"))";
-        let good = "(define (pipe message) #f)";
         let mut test = TestBridge::new();
         let plugin = PluginId::new(1);
         let first = ClientId::new(1);
         let peer = ClientId::new(2);
         test.bridge.add_client(first).unwrap();
         test.bridge.add_client(peer).unwrap();
-        let context = test.context(1, 1, bad);
+        let context = test.peer_context(1, 1, "crash");
         test.load(context).unwrap();
         let old = test.instance_id(plugin, first);
-        let mut context = test.context(1, 2, good);
-        let peer_path = context.plugin_config.path.with_file_name("peer.scm");
-        std::fs::write(&peer_path, good).unwrap();
-        context.plugin_config.path = peer_path.clone();
-        context.plugin_config.location = RunPluginLocation::File(peer_path);
+        let context = test.peer_context(1, 2, "recipient");
         test.load(context).unwrap();
         let healthy = test.instance_id(plugin, peer);
         test.pipe(plugin, "fanout");
@@ -4869,11 +4842,7 @@ fn frames_by_client(test: &mut TestBridge, plugin: PluginId) -> Vec<(ClientId, S
 
 fn a_plugin_that_draws_its_size(test: &mut TestBridge) -> PluginId {
     let plugin = PluginId::new(1);
-    let context = test.context(
-        1,
-        1,
-        "(yinz-declare-pane) (define (pipe message) #t) (define (render rows columns) (string-append \"size \" (number->string rows) \"x\" (number->string columns) \";\"))",
-    );
+    let context = test.peer_context(1, 1, "size");
     test.load(context).unwrap();
     test.settle(plugin);
     let _ = frames(test, plugin);
@@ -4974,12 +4943,7 @@ fn a_shared_plugin_that_draws_its_size(
     for client in clients {
         test.bridge.add_client(*client).unwrap();
     }
-    let path = test._dirs[0].path().join("shared.scm");
-    std::fs::write(
-        &path,
-        "(yinz-declare-pane) (define (render rows columns) (string-append \"size \" (number->string rows) \"x\" (number->string columns) \";\"))",
-    )
-    .unwrap();
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "size", "pane");
     let mut run =
         yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", path.display()))
             .unwrap();
@@ -5249,14 +5213,10 @@ fn a_resize_skips_an_instance_whose_lock_is_poisoned() {
 fn poisoned_plugin_teardown_releases_resources_without_calling_guest_cleanup() {
     for poison_subscriptions in [false, true] {
         let mut test = TestBridge::new();
-        let source = format!(
-            "{SCRATCH_PLUGIN}\n(define (unload) (write-file \"/cache/unloaded\" \"must not run\"))"
-        );
-        let context = test.context(1, 1, &source);
+        let context = test.peer_context(1, 1, "poison");
         let cache = context.plugin_own_cache_dir.clone();
         std::fs::write(context.plugin_own_data_dir.join("value"), "must not run").unwrap();
         test.load(context).unwrap();
-        test.grant_files(1, 1);
         let plugin = PluginId::new(1);
         let (instance, subscriptions) = test
             .bridge
@@ -5428,13 +5388,11 @@ fn pipe_launch_focus_preserves_ui_ownership() {
         let ui = ClientId::new(1);
         let cli = ClientId::new(2);
         test.bridge.add_client(ui).unwrap();
-        let path = test._dirs[0].path().join("pipe-focus.scm");
-        let declaration = if declared { "(yinz-declare-pane)" } else { "" };
-        std::fs::write(
-            &path,
-            format!("{declaration}\n(define (render rows cols) \"ready\")"),
-        )
-        .unwrap();
+        let path = if declared {
+            yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "declared", "pane")
+        } else {
+            yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "recipient", "")
+        };
         let run = RunPluginOrAlias::RunPlugin(RunPlugin {
             location: RunPluginLocation::File(path),
             ..Default::default()
@@ -5520,7 +5478,7 @@ fn pipe_launch_focus_preserves_ui_ownership() {
 #[test]
 fn plugin_url_query_uses_metadata_while_guest_is_locked() {
     let mut test = TestBridge::new();
-    let context = test.context(1, 1, "(void)");
+    let context = test.peer_context(1, 1, "idle");
     let location = context.plugin_config.location.clone();
     test.load(context).unwrap();
     let id = PluginId::new(1);
@@ -5574,9 +5532,9 @@ fn deferred_lifecycle_reload_keeps_empty_configuration_exact() {
     for outcome in ["loaded", "failed", "stopped"] {
         let mut test = TestBridge::new();
         let client = ClientId::new(1);
-        let source = test._dirs[0].path().join("deferred.scm");
-        let good = "(void)";
-        std::fs::write(&source, good).unwrap();
+        let source =
+            yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "idle", "").join("plugin.kdl");
+        let good = std::fs::read(&source).unwrap();
         let run = RunPlugin {
             location: RunPluginLocation::File(source.clone()),
             ..Default::default()
@@ -5588,7 +5546,7 @@ fn deferred_lifecycle_reload_keeps_empty_configuration_exact() {
         let sibling_instance = test.instance_id(sibling, client);
         let sibling_load = test.bridge.load_ids[&sibling];
         if outcome == "failed" {
-            std::fs::write(&source, "(define (load config) (error \"load failed\"))").unwrap();
+            fail_load(&source, false);
         }
         let mut start = lifecycle_request(Op::Start, &run);
         start.configuration = Some(BTreeMap::new());
@@ -5699,7 +5657,7 @@ fn plugin_status_bounds_only_the_outgoing_error() {
     let id = PluginId::new(1);
     let other = PluginId::new(2);
     for plugin in [id, other] {
-        let context = test.context(plugin.get(), 1, "(set! yinz-worker-names (lambda () 42))");
+        let context = test.peer_context(plugin.get(), 1, "load-error");
         test.load(context).unwrap_err();
     }
     let run = test.bridge.run_plugin_of_plugin_id(id).unwrap();
@@ -5769,7 +5727,7 @@ fn plugin_status_bounds_only_the_outgoing_error() {
 fn stopping_a_plugin_leaves_pane_cleanup_to_the_unload_notification() {
     use yinz_types::cli::{PluginOperation, PluginState};
     let mut test = TestBridge::new();
-    let context = test.context(1, 1, "(yinz-declare-pane)");
+    let context = test.peer_context(1, 1, "declared");
     let run = RunPlugin {
         location: context.plugin_config.location.clone(),
         ..Default::default()
@@ -5811,8 +5769,8 @@ fn stopping_a_plugin_leaves_pane_cleanup_to_the_unload_notification() {
 fn background_lifecycle_deduplicates_pending_and_selects_configuration_exactly() {
     use yinz_types::cli::{PluginOperation as Op, PluginState};
     let mut test = TestBridge::new();
-    let source = test._dirs[0].path().join("palette.scm");
-    std::fs::write(&source, "(void)").unwrap();
+    let source =
+        yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "idle", "").join("plugin.kdl");
     let run = RunPlugin {
         location: RunPluginLocation::File(source.clone()),
         ..Default::default()
@@ -5880,8 +5838,8 @@ fn background_lifecycle_deduplicates_pending_and_selects_configuration_exactly()
 #[test]
 fn background_configuration_removal_respects_explicit_launches_and_stops() {
     let mut test = TestBridge::new();
-    let source = test._dirs[0].path().join("configured.scm");
-    std::fs::write(&source, "(void)").unwrap();
+    let source =
+        yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "idle", "").join("plugin.kdl");
     let run = RunPlugin {
         location: RunPluginLocation::File(source),
         ..Default::default()
@@ -6056,7 +6014,7 @@ fn background_identity_resolves_script_paths_without_validating_source() {
 }
 
 #[test]
-fn background_identity_survives_url_spelling_and_deleted_symlinks() {
+fn steel_location_cache_survives_url_spelling_and_deleted_symlinks() {
     use yinz_types::cli::PluginOperation as Op;
     let mut test = TestBridge::new();
     let source = test._dirs[0].path().join("space #%.scm");
@@ -6131,7 +6089,7 @@ fn background_identity_survives_url_spelling_and_deleted_symlinks() {
 }
 
 #[test]
-fn background_identity_resolves_repointed_symlink_after_last_stop() {
+fn steel_location_cache_resolves_repointed_symlink_after_last_stop() {
     use yinz_types::cli::{PluginOperation as Op, PluginState};
     let mut test = TestBridge::new();
     let first = test._dirs[0].path().join("a.scm");
@@ -6218,7 +6176,7 @@ fn background_identity_resolves_repointed_symlink_after_last_stop() {
 }
 
 #[test]
-fn background_identity_refreshes_retargeted_symlink_after_successful_reload() {
+fn steel_location_cache_refreshes_retargeted_symlink_after_successful_reload() {
     use yinz_types::cli::PluginOperation as Op;
     for (parsed, fail_first) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut test = TestBridge::new();
@@ -6353,7 +6311,7 @@ fn background_identity_refreshes_retargeted_symlink_after_successful_reload() {
 }
 
 #[test]
-fn background_identity_mapping_survives_other_retained_identities() {
+fn steel_location_cache_mapping_survives_other_retained_identities() {
     use yinz_types::cli::PluginOperation as Op;
     for state in ["running", "loading", "retry"] {
         let mut test = TestBridge::new();
@@ -6416,6 +6374,407 @@ fn background_identity_mapping_survives_other_retained_identities() {
                 .contains_key(&run.location),
             "{state}"
         );
+    }
+}
+
+fn background_peer(test: &TestBridge, name: &str) -> PathBuf {
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), name, "").join("plugin.kdl");
+    std::fs::write(&path, "runner \"exec\"\ncommand \"./peer\" \"idle\"\n").unwrap();
+    path
+}
+
+#[test]
+fn background_identity_survives_url_spelling_and_deleted_symlinks() {
+    use yinz_types::cli::PluginOperation as Op;
+    let mut test = TestBridge::new();
+    let source = background_peer(&test, "space #%");
+    let link = test._dirs[0].path().join("linked/plugin.kdl");
+    std::os::unix::fs::symlink(source.parent().unwrap(), link.parent().unwrap()).unwrap();
+    let run = RunPlugin {
+        location: RunPluginLocation::File(link.clone()),
+        ..Default::default()
+    };
+    let declarations = std::collections::BTreeSet::from([RunPluginOrAlias::RunPlugin(run.clone())]);
+    let client = ClientId::new(1);
+    test.bridge
+        .reconcile_background_plugins(declarations, client)
+        .unwrap();
+    let url = url::Url::from_file_path(&source).unwrap();
+    let encoded = yinz_runtime::plugin_location::run_plugin_from_url(url.as_str()).unwrap();
+    let first = test
+        .bridge
+        .plugin_request(lifecycle_request(Op::Start, &encoded), client)
+        .unwrap()
+        .plugins[0]
+        .id;
+    assert_eq!(test.bridge.next_plugin_id, 1);
+    test.bridge.reload_plugin(&encoded).unwrap();
+    test.finish_reload(first);
+    test.finish_reload(first);
+    assert!(test.bridge.pending_plugin_reloads.is_empty());
+    assert_eq!(
+        test.bridge.run_plugin_of_plugin_id(first).unwrap().location,
+        RunPluginLocation::File(source.canonicalize().unwrap())
+    );
+    assert_eq!(
+        test.bridge
+            .run_plugin_of_plugin_id(first)
+            .unwrap()
+            .declared_path,
+        Some(link.clone())
+    );
+    for (target, url) in [
+        (&run, url::Url::from_file_path(&link).unwrap()),
+        (&encoded, url),
+    ] {
+        assert_eq!(
+            test.bridge.get_plugin_ids_for_url(url.as_str()).unwrap(),
+            vec![first]
+        );
+        assert_eq!(
+            test.bridge.instances_for_run(target),
+            vec![(first, Some(client))]
+        );
+    }
+    std::fs::remove_file(link.parent().unwrap()).unwrap();
+    std::fs::remove_file(&source).unwrap();
+    let by_id = |op| {
+        let mut request = lifecycle_request(op, &run);
+        request.target = Some(format!("plugin_{first}"));
+        request
+    };
+    assert_eq!(
+        test.bridge
+            .loaded_plugin_identity(first, run.clone())
+            .location,
+        encoded.location
+    );
+    assert_eq!(
+        test.bridge
+            .plugin_request(by_id(Op::Inspect), client)
+            .unwrap()
+            .plugins[0]
+            .id,
+        first
+    );
+    test.bridge.plugin_request(by_id(Op::Stop), client).unwrap();
+    assert!(test
+        .bridge
+        .plugin_request(lifecycle_request(Op::Inspect, &encoded), client)
+        .unwrap()
+        .plugins
+        .is_empty());
+}
+
+#[test]
+fn background_identity_resolves_repointed_symlink_after_last_stop() {
+    use yinz_types::cli::{PluginOperation as Op, PluginState};
+    let mut test = TestBridge::new();
+    let first = background_peer(&test, "a");
+    let second = background_peer(&test, "b");
+    std::fs::write(
+        &second,
+        "runner \"exec\"\ncommand \"./peer\" \"idle\"\npermissions \"ReadApplicationState\"\n",
+    )
+    .unwrap();
+    let link = test._dirs[0].path().join("link/plugin.kdl");
+    std::os::unix::fs::symlink(first.parent().unwrap(), link.parent().unwrap()).unwrap();
+    let run = RunPlugin {
+        location: RunPluginLocation::File(link.clone()),
+        ..Default::default()
+    };
+    let client = ClientId::new(1);
+    // A stopped configured declaration must not retain the old source identity.
+    test.bridge
+        .reconcile_background_plugins(
+            std::collections::BTreeSet::from([RunPluginOrAlias::RunPlugin(run.clone())]),
+            client,
+        )
+        .unwrap();
+    test.finish_reload(PluginId::new(0));
+    test.bridge
+        .plugin_request(lifecycle_request(Op::Stop, &run), client)
+        .unwrap();
+    std::fs::remove_file(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(second.parent().unwrap(), link.parent().unwrap()).unwrap();
+    let status = test
+        .bridge
+        .plugin_request(lifecycle_request(Op::Start, &run), client)
+        .unwrap()
+        .plugins
+        .remove(0);
+    let canonical = second.canonicalize().unwrap();
+    let url = url::Url::from_file_path(&canonical).unwrap().to_string();
+    assert_eq!(status.location, url);
+    assert_eq!(status.state, PluginState::Loading);
+    test.finish_reload(status.id);
+    let status = test
+        .bridge
+        .plugin_request(lifecycle_request(Op::Inspect, &run), client)
+        .unwrap()
+        .plugins
+        .remove(0);
+    assert_eq!(status.location, url);
+    assert_eq!(status.state, PluginState::Running);
+
+    let map = test.bridge.plugin_map.lock().unwrap();
+    let plugin = map.get_running_plugin(status.id, Some(client)).unwrap();
+    assert_eq!(
+        plugin.lock().unwrap().env().plugin_config.location,
+        RunPluginLocation::File(canonical.clone())
+    );
+    assert_eq!(
+        plugin
+            .lock()
+            .unwrap()
+            .env()
+            .permissions
+            .lock()
+            .unwrap()
+            .as_ref(),
+        Some(&HashSet::from([PermissionType::ReadApplicationState]))
+    );
+    drop(map);
+    let resolved = RunPlugin {
+        location: RunPluginLocation::File(canonical),
+        ..Default::default()
+    };
+    let reloaded = test
+        .bridge
+        .plugin_request(lifecycle_request(Op::Reload, &resolved), client)
+        .unwrap();
+    assert_eq!(reloaded.plugins[0].id, status.id);
+    assert_eq!(reloaded.plugins[0].location, url);
+    test.finish_reload(status.id);
+    let stopped = test
+        .bridge
+        .plugin_request(lifecycle_request(Op::Stop, &resolved), client)
+        .unwrap();
+    assert_eq!(stopped.plugins[0].id, status.id);
+    assert_eq!(stopped.plugins[0].location, url);
+    assert_eq!(stopped.plugins[0].state, PluginState::Stopped);
+}
+
+#[test]
+fn background_identity_refreshes_retargeted_symlink_after_successful_reload() {
+    use yinz_types::cli::PluginOperation as Op;
+    for (parsed, fail_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut test = TestBridge::new();
+        let first = background_peer(&test, "a");
+        let second = background_peer(&test, "b");
+        let link = test._dirs[0].path().join("link/plugin.kdl");
+        std::os::unix::fs::symlink(first.parent().unwrap(), link.parent().unwrap()).unwrap();
+        let mut run = RunPlugin {
+            location: RunPluginLocation::File(link.clone()),
+            ..Default::default()
+        };
+        let initial_owner = yinz_types::input::plugins::native_key("yinz-manifest", &first);
+        let url = Url::from_file_path(&link).unwrap();
+        if parsed {
+            run = yinz_runtime::plugin_location::run_plugin_from_url(url.as_str()).unwrap();
+        }
+        let client = ClientId::new(1);
+        let id = test
+            .bridge
+            .plugin_request(lifecycle_request(Op::Start, &run), client)
+            .unwrap()
+            .plugins[0]
+            .id;
+        test.finish_reload(id);
+        let original = RunPluginLocation::File(first.canonicalize().unwrap());
+        let replacement = RunPluginLocation::File(second.canonicalize().unwrap());
+        let mut sibling = RunPlugin {
+            location: original.clone(),
+            ..Default::default()
+        };
+        sibling.configuration.insert("setting", "sibling");
+        let mut start = lifecycle_request(Op::Start, &sibling);
+        start.configuration = Some(sibling.configuration.clone().into_inner());
+        let sibling_id = test.bridge.plugin_request(start, client).unwrap().plugins[0].id;
+        test.finish_reload(sibling_id);
+        {
+            let next_id = test.bridge.next_plugin_id;
+            for operation in [Op::Inspect, Op::Start] {
+                let mut request = lifecycle_request(operation, &run);
+                request.configuration = Some(BTreeMap::new());
+                let response = test.bridge.plugin_request(request, client).unwrap();
+                assert_eq!(response.plugins.len(), 1);
+                assert_eq!(response.plugins[0].id, id);
+            }
+            assert_eq!(test.bridge.next_plugin_id, next_id);
+        }
+
+        std::fs::remove_file(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(second.parent().unwrap(), link.parent().unwrap()).unwrap();
+        let reload = |target: &RunPlugin| {
+            let mut req = lifecycle_request(Op::Reload, target);
+            req.configuration = Some(BTreeMap::new());
+            req
+        };
+        let current = RunPlugin {
+            location: original.clone(),
+            ..Default::default()
+        };
+        if parsed {
+            run = yinz_runtime::plugin_location::run_plugin_from_url(url.as_str()).unwrap();
+            assert_eq!(run.location, replacement);
+        }
+        if fail_first {
+            let good = std::fs::read(&second).unwrap();
+            fail_load(&second, false);
+            if parsed {
+                test.bridge
+                    .plugin_request(reload(&current), client)
+                    .unwrap();
+            } else {
+                test.bridge.reload_plugin_with_id(id).unwrap();
+            }
+            test.finish_failed_reload(id);
+            assert!(test
+                .bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .get_running_plugin(id, None)
+                .is_none());
+            assert_eq!(
+                test.bridge
+                    .run_plugin_of_plugin_id(id)
+                    .unwrap()
+                    .declared_path,
+                Some(link.clone())
+            );
+            assert_eq!(
+                test.bridge
+                    .plugin_map
+                    .lock()
+                    .unwrap()
+                    .reload_metadata(id)
+                    .unwrap()
+                    .data_owner
+                    .as_str(),
+                initial_owner
+            );
+            std::fs::write(&second, good).unwrap();
+        }
+
+        if parsed {
+            test.bridge
+                .plugin_request(reload(if fail_first { &run } else { &current }), client)
+                .unwrap();
+        } else {
+            test.bridge.reload_plugin_with_id(id).unwrap();
+        }
+        test.finish_reload(id);
+        for _ in 0..2 {
+            assert_eq!(
+                test.bridge.normalize_plugin(run.clone()).location,
+                replacement
+            );
+            assert_eq!(
+                test.bridge.normalize_plugin(sibling.clone()).location,
+                original
+            );
+            assert_eq!(
+                test.bridge
+                    .loaded_plugin_identity(sibling_id, sibling.clone())
+                    .location,
+                original
+            );
+            let loaded = test.bridge.run_plugin_of_plugin_id(id).unwrap();
+            assert_eq!(loaded.location, replacement);
+            assert_eq!(loaded.declared_path, Some(link.clone()));
+            let next_id = test.bridge.next_plugin_id;
+            for operation in [Op::Inspect, Op::Start, Op::Reload] {
+                let response = test
+                    .bridge
+                    .plugin_request(lifecycle_request(operation, &run), client)
+                    .unwrap();
+                assert_eq!(response.plugins.len(), 1);
+                assert_eq!(response.plugins[0].id, id);
+            }
+            assert_eq!(test.bridge.next_plugin_id, next_id);
+            test.finish_reload(id);
+        }
+        let stopped = test
+            .bridge
+            .plugin_request(lifecycle_request(Op::Stop, &run), client)
+            .unwrap();
+        assert_eq!(stopped.plugins[0].id, id);
+        assert!(test.bridge.run_plugin_of_plugin_id(id).is_none());
+        assert_eq!(
+            test.bridge
+                .loaded_plugin_identity(sibling_id, sibling)
+                .location,
+            original
+        );
+        test.bridge.unload_plugin(sibling_id).unwrap();
+    }
+}
+
+#[test]
+fn background_identity_mapping_survives_other_retained_identities() {
+    use yinz_types::cli::PluginOperation as Op;
+    for state in ["running", "loading", "retry"] {
+        let mut test = TestBridge::new();
+        let source = background_peer(&test, "source");
+        let link = test._dirs[0].path().join("link/plugin.kdl");
+        std::os::unix::fs::symlink(source.parent().unwrap(), link.parent().unwrap()).unwrap();
+        let run = RunPlugin {
+            location: RunPluginLocation::File(link.clone()),
+            ..Default::default()
+        };
+        let client = ClientId::new(1);
+        let first = test
+            .bridge
+            .plugin_request(lifecycle_request(Op::Start, &run), client)
+            .unwrap()
+            .plugins[0]
+            .id;
+        test.finish_reload(first);
+        let mut sibling = RunPlugin {
+            location: RunPluginLocation::File(source.canonicalize().unwrap()),
+            ..Default::default()
+        };
+        sibling.configuration.insert("setting", "sibling");
+        let second = PluginId::new(test.bridge.next_plugin_id);
+        if state == "loading" {
+            // Keep only the loading entry, before any runtime or retry metadata exists.
+            test.bridge
+                .loading_plugins
+                .insert((second, sibling.clone()));
+        } else {
+            let mut start = lifecycle_request(Op::Start, &sibling);
+            start.configuration = Some(sibling.configuration.clone().into_inner());
+            assert_eq!(
+                test.bridge.plugin_request(start, client).unwrap().plugins[0].id,
+                second
+            );
+            test.finish_reload(second);
+            if state == "retry" {
+                fail_load(&source, false);
+                test.bridge.reload_plugin_with_id(second).unwrap();
+                test.finish_failed_reload(second);
+                let map = test.bridge.plugin_map.lock().unwrap();
+                assert!(map.get_running_plugin(second, None).is_none());
+                assert!(map.run_plugin_of_plugin_id(second).is_some());
+            }
+        }
+        std::fs::remove_file(link.parent().unwrap()).unwrap();
+        test.bridge.unload_plugin(first).unwrap();
+        let retained = test
+            .bridge
+            .run_plugin_of_loading_plugin_id(second)
+            .cloned()
+            .or_else(|| test.bridge.run_plugin_of_plugin_id(second))
+            .unwrap();
+        assert_eq!(retained.location, sibling.location, "{state}");
+        test.bridge.unload_plugin(second).unwrap();
+        assert!(test
+            .bridge
+            .run_plugin_of_loading_plugin_id(second)
+            .is_none());
+        assert!(test.bridge.run_plugin_of_plugin_id(second).is_none());
     }
 }
 
@@ -6540,25 +6899,15 @@ fn background_storage_preserves_initial_owner_on_reload() {
         let mut test = TestBridge::new();
         let cwd = std::env::current_dir().unwrap();
         let dir = tempfile::tempdir_in(&cwd).unwrap();
-        let source = dir.path().join("storage.scm");
-        std::fs::write(&source, r#"
-(yinz-declare-pane)
-(define value "waiting")
-(define (update event)
-  (if (and (hash? event) (hash-contains? event "PermissionRequestResult"))
-    (begin
-      (yinz-data-define json-null (hash "name" "item" "version" 1 "attrs"
-        (list (hash "name" "text" "kind" "Text" "indexed" #f "full_text" #f "unique" #f "required" #f "default" json-null))))
-      (unless (= (length (yinz-command (hash "DataCatalog" (hash "namespace" json-null)))) 1) (error "private catalog lost its entity"))
-      (define rows (yinz-data-fetch json-null (hash "entity" "item" "filter" json-null "search" json-null "sort" '() "select" '() "limit" 100 "offset" 0 "after_id" json-null)))
-      (set! value (string-append
-        (let loop ((columns (hash-ref rows "columns")) (row (car (hash-ref rows "rows"))))
-          (if (equal? (car columns) "text") (hash-ref (car row) "Text") (loop (cdr columns) (cdr row)))) "!"))
-      (yinz-data-apply json-null (list (hash "Put" (hash "entity" "item" "uid" "row" "values" (list (list "text" (hash "Text" value))) "expect_rev" json-null)))) #t) #f))
-(define (render rows cols) (string-append "size " value ";"))
-"#).unwrap();
-        let link = dir.path().join("legacy.scm");
-        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let source = yinz_test_support::stage_sdk_peer(
+            dir.path(),
+            "storage",
+            "pane\npermissions \"PluginData\"",
+        )
+        .join("plugin.kdl");
+        let alias = dir.path().join("current");
+        let link = alias.join("plugin.kdl");
+        std::os::unix::fs::symlink(source.parent().unwrap(), &alias).unwrap();
         let mut run = RunPlugin {
             location: RunPluginLocation::File(if case == "relative" {
                 link.strip_prefix(&cwd).unwrap().to_path_buf()
@@ -6575,10 +6924,7 @@ fn background_storage_preserves_initial_owner_on_reload() {
             .unwrap();
         }
         let mut reloaded_source = source.clone();
-        let owner = yinz_runtime::plugin_location::location_url(&RunPluginLocation::File(
-            source.canonicalize().unwrap(),
-        ))
-        .to_string();
+        let owner = yinz_types::input::plugins::native_key("yinz-manifest", &source);
         let namespace = yinz_storage::plugin_data_store::private_namespace(&owner);
         let store = test.bridge.data_access.plugin_data();
         store
@@ -6608,7 +6954,6 @@ fn background_storage_preserves_initial_owner_on_reload() {
                 shown(),
             )
             .unwrap();
-        let (shutdown, _) = tokio::sync::mpsc::channel(1);
         for expected in ["size seed!", "size seed!!"] {
             test.finish_reload(id);
             let loaded = test.bridge.run_plugin_of_plugin_id(id).unwrap();
@@ -6628,41 +6973,35 @@ fn background_storage_preserves_initial_owner_on_reload() {
                     .unwrap(),
                 vec![id]
             );
-            let instance = test.instance_id(id, client);
-            test.bridge
-                .request_permissions(
-                    id,
-                    instance,
-                    client,
-                    vec![PermissionType::PluginData],
-                    shutdown.clone(),
-                )
-                .unwrap();
-            let token = *test.bridge.permission_requests.keys().next().unwrap();
-            test.bridge
-                .answer_permissions(
-                    token,
-                    PermissionStatus::Granted,
-                    Some(test._dirs[0].path().join("permissions.kdl")),
-                    shutdown.clone(),
-                )
-                .unwrap();
+            assert_eq!(
+                test.bridge
+                    .plugin_map
+                    .lock()
+                    .unwrap()
+                    .reload_metadata(id)
+                    .unwrap()
+                    .data_owner
+                    .as_str(),
+                owner
+            );
             test.settle(id);
             assert!(frames(&mut test, id).iter().any(|frame| frame == expected));
             if expected == "size seed!" {
                 if parsed {
-                    reloaded_source = dir.path().join("replacement.scm");
-                    std::fs::copy(&source, &reloaded_source).unwrap();
-                    std::fs::remove_file(&link).unwrap();
-                    std::os::unix::fs::symlink(&reloaded_source, &link).unwrap();
+                    let other = dir.path().join("other");
+                    std::fs::create_dir(&other).unwrap();
+                    reloaded_source = yinz_test_support::stage_sdk_peer(
+                        &other,
+                        "storage",
+                        "pane\npermissions \"PluginData\"",
+                    )
+                    .join("plugin.kdl");
+                    std::fs::remove_file(&alias).unwrap();
+                    std::os::unix::fs::symlink(reloaded_source.parent().unwrap(), &alias).unwrap();
                     if case == "url-retry" {
-                        std::fs::write(
-                            &reloaded_source,
-                            "(yinz-declare-pane) (define (load config) (error \"retry\"))",
-                        )
-                        .unwrap();
+                        fail_load(&reloaded_source, true);
                         test.bridge.reload_plugin_with_id(id).unwrap();
-                        test.finish_reload(id);
+                        test.finish_failed_reload(id);
                         assert!(test
                             .bridge
                             .plugin_map
@@ -6670,6 +7009,15 @@ fn background_storage_preserves_initial_owner_on_reload() {
                             .unwrap()
                             .get_running_plugin(id, None)
                             .is_none());
+                        let rows = test
+                            .bridge
+                            .data_access
+                            .plugin_data()
+                            .fetch(&namespace, &FetchRequest::entity("item"))
+                            .unwrap();
+                        assert_eq!(rows.rows.len(), 1);
+                        assert!(rows.rows[0]
+                            .contains(&yinz_types::plugin_data::DataValue::Text("seed!".into())));
                         std::fs::copy(&source, &reloaded_source).unwrap();
                     }
                 }
@@ -7086,6 +7434,127 @@ fn background_reload_tracks_repointed_source_per_plugin() {
     use yinz_types::cli::PluginOperation as Op;
     for by_id in [false, true] {
         let mut test = TestBridge::new();
+        let a = background_peer(&test, "a");
+        let b = background_peer(&test, "b");
+        for (path, name, grants) in [(&a, "a", r#"permissions "RunCommands""#), (&b, "b", "")] {
+            std::fs::write(path,format!("runner \"exec\"\ncommand \"./peer\" \"declared\" \"size {name};\"\npane\n{grants}\n")).unwrap();
+        }
+        let alias = test._dirs[0].path().join("link");
+        let link = alias.join("plugin.kdl");
+        std::os::unix::fs::symlink(a.parent().unwrap(), &alias).unwrap();
+        let run = RunPlugin {
+            location: RunPluginLocation::File(link.clone()),
+            ..Default::default()
+        };
+        let client = ClientId::new(1);
+        let id = test
+            .bridge
+            .plugin_request(lifecycle_request(Op::Start, &run), client)
+            .unwrap()
+            .plugins[0]
+            .id;
+        test.finish_reload(id);
+        let mut sibling = run.clone();
+        sibling.configuration.insert("setting", "sibling");
+        let mut start = lifecycle_request(Op::Start, &sibling);
+        start.configuration = Some(sibling.configuration.clone().into_inner());
+        let sibling_id = test.bridge.plugin_request(start, client).unwrap().plugins[0].id;
+        test.finish_reload(sibling_id);
+        let (shutdown, _) = tokio::sync::mpsc::channel(1);
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(b.parent().unwrap(), &alias).unwrap();
+        let mut reload = lifecycle_request(
+            Op::Reload,
+            &RunPlugin {
+                location: RunPluginLocation::File(a.clone()),
+                ..Default::default()
+            },
+        );
+        reload.configuration = Some(BTreeMap::new());
+        if by_id {
+            reload.target = Some(format!("plugin_{id}"));
+        }
+        assert_eq!(
+            test.bridge.plugin_request(reload, client).unwrap().plugins[0].id,
+            id
+        );
+        test.finish_reload(id);
+        for (plugin, expected) in [(id, "size b"), (sibling_id, "size a")] {
+            test.bridge
+                .resize_plugin(plugin, 40, 5, shutdown.clone())
+                .unwrap();
+            test.settle(plugin);
+            assert!(frames(&mut test, plugin)
+                .iter()
+                .any(|frame| frame == expected));
+        }
+        let statuses = test
+            .bridge
+            .plugin_request(lifecycle_request(Op::List, &run), client)
+            .unwrap()
+            .plugins;
+        for (plugin, source) in [(id, &b), (sibling_id, &a)] {
+            assert_eq!(
+                statuses
+                    .iter()
+                    .find(|status| status.id == plugin)
+                    .unwrap()
+                    .location,
+                Url::from_file_path(source.canonicalize().unwrap())
+                    .unwrap()
+                    .to_string()
+            );
+            let runtime = test
+                .bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .get_running_plugin(plugin, Some(client))
+                .unwrap();
+            assert_eq!(
+                runtime
+                    .lock()
+                    .unwrap()
+                    .env()
+                    .permissions
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(&PermissionType::RunCommands),
+                plugin == sibling_id
+            );
+        }
+        assert_eq!(
+            test.bridge
+                .get_plugin_ids_for_url(Url::from_file_path(&a).unwrap().as_str())
+                .unwrap(),
+            vec![sibling_id]
+        );
+        let resolved = RunPlugin {
+            location: RunPluginLocation::File(b),
+            ..Default::default()
+        };
+        assert_eq!(
+            test.bridge
+                .plugin_request(lifecycle_request(Op::Inspect, &resolved), client)
+                .unwrap()
+                .plugins[0]
+                .id,
+            id
+        );
+        test.bridge
+            .plugin_request(lifecycle_request(Op::Stop, &resolved), client)
+            .unwrap();
+        test.bridge.unload_plugin(sibling_id).unwrap();
+    }
+}
+
+#[test]
+fn steel_prompt_cache_tracks_repointed_source_per_plugin() {
+    use yinz_types::cli::PluginOperation as Op;
+    for by_id in [false, true] {
+        let mut test = TestBridge::new();
         let a = test._dirs[0].path().join("a.scm");
         let b = test._dirs[0].path().join("b.scm");
         for (path, name) in [(&a, "a"), (&b, "b")] {
@@ -7258,8 +7727,8 @@ fn background_reconciliation_isolates_rejections_and_retries_corrected_alias() {
     use yinz_types::cli::PluginOperation as Op;
     use yinz_types::input::layout::PluginAlias;
     let mut test = TestBridge::new();
-    let source = test._dirs[0].path().join("valid.scm");
-    std::fs::write(&source, "(void)").unwrap();
+    let source =
+        yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "idle", "").join("plugin.kdl");
     let valid = RunPlugin {
         location: RunPluginLocation::File(source),
         ..Default::default()
@@ -7334,7 +7803,7 @@ fn picker_cwd_tracks_each_instance_without_locking_the_guest() {
     let other = tempdir().unwrap();
     let moved = tempdir().unwrap();
     for (client, cwd) in [(1, original.path()), (2, other.path())] {
-        let mut context = test.context(99, client, "(void)");
+        let mut context = test.peer_context(99, client, "idle");
         context.plugin_cwd = cwd.to_owned();
         test.load(context).unwrap();
     }
@@ -7452,7 +7921,7 @@ fn picker_ownership_busy_clients_and_startup_cancellation() {
     let second = ClientId::new(2);
     test.connect(&[first, second]);
     let caller = PluginId::new(99);
-    let context = test.context(99, 1, "(void)");
+    let context = test.peer_context(99, 1, "idle");
     test.load(context).unwrap();
     let caller_instance = test.instance_id(caller, first);
     let finder_instance = PluginInstanceId::default();
@@ -7689,7 +8158,7 @@ fn picker_lifecycle_retires_owned_panes_before_replying_to_surviving_callers() {
         let client = ClientId::new(1);
         test.connect(&[client]);
         let caller = PluginId::new(99);
-        let mut context = test.context(99, 1, "(void)");
+        let mut context = test.peer_context(99, 1, "idle");
         let shared = cause.starts_with("shared");
         if shared {
             context
@@ -7939,20 +8408,7 @@ fn shared_cell_pixel_size_events_keep_the_reporting_client_and_need_no_permissio
     let id = PluginId::new(1);
     let owner = ClientId::new(1);
     let actor = ClientId::new(2);
-    let mut context = test.context(
-        1,
-        1,
-        r#"
-(yinz-declare-pane)
-(define received "none")
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "CellPixelSizeChanged"))
-    (set! received (string-append
-      (number->string (hash-ref (yinz-command "GetPluginIds") "client_id")) ":"
-      (number->string (hash-ref (hash-ref event "CellPixelSizeChanged") "width"))))) #t)
-(define (render rows cols) (string-append "size " received ";"))
-"#,
-    );
+    let mut context = test.peer_context(1, 1, "events");
     context
         .plugin_config
         .initial_userspace_configuration
@@ -8044,11 +8500,6 @@ fn sent_initial_keybinds(
     })
 }
 
-const SUBSCRIBES_TO_INITIAL_KEYBINDS: &str = r#"
-(define (load config) (yinz-command (hash "Subscribe" (list "InitialKeybinds"))))
-(define (update event) #f)
-"#;
-
 /// A session-wide reconfigure leaves no entry for `ClientId::NONE`. It moves the keybinds and base
 /// mode that a plugin whose owner has left loads and subscribes with.
 #[test]
@@ -8072,7 +8523,7 @@ fn a_reconfigure_without_a_client_moves_the_session_wide_keybinds() {
 
     assert!(!test.bridge.keybinds.contains_key(&ClientId::NONE));
     assert!(!test.bridge.base_modes.contains_key(&ClientId::NONE));
-    let context = test.context(1, departed.get(), "(void)");
+    let context = test.peer_context(1, departed.get(), "idle");
     assert_eq!(context.keybinds, keybinds);
     assert_eq!(context.default_mode, InputMode::Locked);
     let instructions = test.receiver::<PluginInstruction>();
@@ -8113,7 +8564,7 @@ fn orphaned_instances_follow_reconfigures_under_their_owner_id() {
     let plugin = PluginId::new(1);
     let cli = ClientId::new(7);
     let client = ClientId::new(2);
-    let context = test.context(1, cli.get(), SUBSCRIBES_TO_INITIAL_KEYBINDS);
+    let context = test.peer_context(1, cli.get(), "keys");
     test.load(context).unwrap();
     test.connect(&[client]);
     let instructions = test.receiver::<PluginInstruction>();
@@ -8175,10 +8626,10 @@ fn the_first_client_keeps_its_keybinds_when_another_reconfigures() {
         )
         .unwrap();
 
-    let context = test.context(1, first.get(), "(void)");
+    let context = test.peer_context(1, first.get(), "idle");
     assert_eq!(context.keybinds, Keybinds::default());
     assert_eq!(context.default_mode, InputMode::Normal);
-    let departed = test.context(2, 9, "(void)");
+    let departed = test.peer_context(2, 9, "idle");
     assert_eq!(departed.keybinds, keybinds);
     assert_eq!(departed.default_mode, InputMode::Locked);
 }
@@ -8213,7 +8664,7 @@ fn a_rekeyed_shared_plugin_takes_its_new_owners_keybinds() {
             None,
         )
         .unwrap();
-    let mut context = test.context(1, departing.get(), SUBSCRIBES_TO_INITIAL_KEYBINDS);
+    let mut context = test.peer_context(1, departing.get(), "keys");
     context
         .plugin_config
         .initial_userspace_configuration
@@ -8266,7 +8717,7 @@ fn a_late_load_for_a_departed_client_registers_no_token() {
     test.bridge.add_client(departed).unwrap();
     test.bridge.remove_client(departed);
 
-    let context = test.context(1, departed.get(), "(void)");
+    let context = test.peer_context(1, departed.get(), "idle");
     assert!(!context.client_cancel.load(Ordering::Acquire));
     test.load(context).unwrap();
 
@@ -8292,7 +8743,7 @@ fn a_headless_cli_load_survives_the_cli_disconnecting() {
     let mut test = TestBridge::new();
     let plugin = PluginId::new(1);
     let cli = ClientId::new(5);
-    let context = test.context(1, cli.get(), "(void)");
+    let context = test.peer_context(1, cli.get(), "idle");
     let token = context.client_cancel.clone();
     test.load(context).unwrap();
 
@@ -8429,17 +8880,14 @@ fn a_client_attaching_before_the_declaration_is_read_gets_the_declared_surface()
     let plugin_id = PluginId::new(1);
     test.bridge.cancel_token(plugin_id);
     test.bridge.plugin_executor.register_plugin(plugin_id);
-    let path = test._dirs[0].path().join("pending.scm");
-    std::fs::write(
-        &path,
-        "(yinz-declare-pane)\n(define (render rows cols) \"pane\")",
-    )
-    .unwrap();
-    let config = PluginConfig::from_run_plugin(&RunPlugin {
-        location: RunPluginLocation::File(path),
-        ..Default::default()
-    })
-    .unwrap();
+    let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "ready", "pane");
+    let config = test
+        .bridge
+        .select_plugin(&RunPlugin {
+            location: RunPluginLocation::File(path),
+            ..Default::default()
+        })
+        .unwrap();
     // The first load has not read the declaration yet, as a git plugin's has not while its
     // repository resolves; the plugin is known, so a client attaching now finds it.
     test.bridge
@@ -8507,7 +8955,7 @@ fn the_picker_driver_shows_strider_as_a_plugin_overlay() {
     let client = ClientId::new(1);
     test.connect(&[client]);
     let caller = PluginId::new(99);
-    let context = test.context(99, 1, "(void)");
+    let context = test.peer_context(99, 1, "idle");
     test.load(context).unwrap();
     let caller_instance = test.instance_id(caller, client);
     let screen = test.receiver::<ScreenInstruction>();
@@ -8579,11 +9027,7 @@ fn a_retired_instances_late_background_subscription_is_not_forwarded() {
     let plugin = PluginId::new(1);
     let client = ClientId::new(1);
     test.connect(&[client]);
-    let context = test.context(
-        1,
-        1,
-        "(define (load config) (yinz-command (hash \"Subscribe\" (list \"PaneUpdate\"))))",
-    );
+    let context = test.peer_context(1, 1, "pane-events");
     test.load(context).unwrap();
     // The registration exactly as the headless instance sent it.
     let (subscriptions, instance) = test
@@ -8644,19 +9088,10 @@ fn a_client_attaching_during_a_reload_leaves_the_reloads_failure_current() {
     let mut test = TestBridge::new();
     let id = PluginId::new(1);
     test.bridge.add_client(ClientId::new(1)).unwrap();
-    let context = test.context(
-        1,
-        1,
-        "(yinz-declare-pane) (define (load config) #t) (define (render rows cols) \"up\")",
-    );
-    let script = context.plugin_config.path.clone();
+    let context = test.peer_context(1, 1, "ready");
+    let manifest = context.plugin_config.path.join("plugin.kdl");
     test.load(context).unwrap();
-    // The prepare step reads the source the replacement evaluates.
-    std::fs::write(
-        &script,
-        "(yinz-declare-pane) (define (load config) (error \"replacement failed\"))",
-    )
-    .unwrap();
+    fail_load(&manifest, true);
     // The executor is held, so the reload is still in flight when the client attaches.
     let release = test.hold_executor(id);
     test.bridge.reload_plugin_with_id(id).unwrap();
@@ -8671,6 +9106,9 @@ fn a_client_attaching_during_a_reload_leaves_the_reloads_failure_current() {
             .recv_timeout(remaining)
             .map(|(instruction, _)| instruction)
         {
+            Ok(PluginInstruction::ManifestPrepared(ticket)) => {
+                test.bridge.manifest_prepared(ticket).unwrap()
+            },
             Ok(PluginInstruction::PluginFailed {
                 plugin_id,
                 load_id,
@@ -8709,10 +9147,36 @@ fn pane_preparation_publishes_before_a_newer_reload_or_retirement() {
     for retire in [false, true] {
         let mut test = TestBridge::new();
         let plugin = PluginId::new(7);
-        let mut older = test.context(7, 1, "(define headless #t)");
-        let mut newer = older.clone();
-        older.plugin_config.path = test._dirs[0].path().join("declared.scm");
-        std::fs::write(&older.plugin_config.path, "(yinz-declare-pane)").unwrap();
+        let mut newer = test.peer_context(7, 1, "idle");
+        let location = RunPluginLocation::File(yinz_test_support::stage_sdk_peer(
+            test._dirs[0].path(),
+            "ready",
+            "pane",
+        ));
+        let config = test
+            .bridge
+            .select_plugin(&RunPlugin {
+                location,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut older = LoadingContext::new(
+            &test.bridge,
+            None,
+            config,
+            plugin,
+            ClientId::new(1),
+            None,
+            Size { rows: 5, cols: 20 },
+        )
+        .unwrap();
+        for context in [&mut older, &mut newer] {
+            context.runner = context
+                .registry
+                .select(&mut context.plugin_config, None)
+                .unwrap()
+                .unwrap();
+        }
         older.pane_ticket = Some(PaneTicket {
             load_id: 1,
             reload: true,
@@ -8834,13 +9298,21 @@ impl HeldGuest {
 /// the config change reported once.
 #[test]
 fn plugin_thread_handlers_never_wait_for_a_busy_guest() {
+    busy_handlers(false);
+}
+#[test]
+fn steel_busy_permission_handlers() {
+    busy_handlers(true);
+}
+fn busy_handlers(prompt: bool) {
     let mut test = TestBridge::new();
     let plugin = PluginId::new(1);
     let client = ClientId::new(1);
-    let context = test.context(
-        1,
-        1,
-        r#"
+    let context = if prompt {
+        test.context(
+            1,
+            1,
+            r#"
 (yinz-declare-pane)
 (define theme "none")
 (define changes 0)
@@ -8852,11 +9324,19 @@ fn plugin_thread_handlers_never_wait_for_a_busy_guest() {
   #t)
 (define (render rows cols) (string-append "size " theme "/" (number->string changes) ";"))
 "#,
-    );
+        )
+    } else {
+        test.peer_context(1, 1, "theme")
+    };
+    let source = context
+        .plugin_config
+        .local_manifest()
+        .map(|m| m.identity())
+        .unwrap_or_else(|| context.plugin_config.path.clone());
     test.load(context).unwrap();
     test.settle(plugin);
     let _ = frames(&mut test, plugin);
-    let source = test._dirs[0].path().join("1.scm");
+
     let instance = test
         .bridge
         .plugin_map
@@ -8868,13 +9348,15 @@ fn plugin_thread_handlers_never_wait_for_a_busy_guest() {
     let (shutdown, _shutdown_receiver) = tokio::sync::mpsc::channel(1);
 
     let busy = HeldGuest::hold(instance.clone());
-    test.bridge
-        .grant_permissions_to_location(
-            Url::from_file_path(&source).unwrap().as_str(),
-            vec![PermissionType::ReadApplicationState],
-            shutdown.clone(),
-        )
-        .unwrap();
+    if prompt {
+        test.bridge
+            .grant_permissions_to_location(
+                Url::from_file_path(&source).unwrap().as_str(),
+                vec![PermissionType::ReadApplicationState],
+                shutdown.clone(),
+            )
+            .unwrap();
+    }
     let mut aliases = PluginAliases::default();
     aliases.aliases.insert(
         "busy".into(),
@@ -8893,24 +9375,26 @@ fn plugin_thread_handlers_never_wait_for_a_busy_guest() {
             .detect_and_notify_plugin_config_changes(&aliases, shutdown.clone())
             .unwrap();
     }
-    test.bridge
-        .request_permissions(
-            plugin,
-            instance_id,
-            client,
-            vec![PermissionType::RunCommands],
-            shutdown.clone(),
-        )
-        .unwrap();
-    let token = *test.bridge.permission_requests.keys().next().unwrap();
-    test.bridge
-        .answer_permissions(
-            token,
-            PermissionStatus::Granted,
-            Some(test._dirs[0].path().join("permissions.kdl")),
-            shutdown.clone(),
-        )
-        .unwrap();
+    if prompt {
+        test.bridge
+            .request_permissions(
+                plugin,
+                instance_id,
+                client,
+                vec![PermissionType::RunCommands],
+                shutdown.clone(),
+            )
+            .unwrap();
+        let token = *test.bridge.permission_requests.keys().next().unwrap();
+        test.bridge
+            .answer_permissions(
+                token,
+                PermissionStatus::Granted,
+                Some(test._dirs[0].path().join("permissions.kdl")),
+                shutdown.clone(),
+            )
+            .unwrap();
+    }
     test.bridge
         .post_messages_to_plugin_worker(
             plugin,
@@ -8925,22 +9409,24 @@ fn plugin_thread_handlers_never_wait_for_a_busy_guest() {
     );
 
     test.settle(plugin);
-    let permissions = instance
-        .lock()
-        .unwrap()
-        .env()
-        .permissions
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_default();
-    assert_eq!(
-        permissions,
-        HashSet::from([
-            PermissionType::ReadApplicationState,
-            PermissionType::RunCommands
-        ])
-    );
+    if prompt {
+        let permissions = instance
+            .lock()
+            .unwrap()
+            .env()
+            .permissions
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        assert_eq!(
+            permissions,
+            HashSet::from([
+                PermissionType::ReadApplicationState,
+                PermissionType::RunCommands
+            ])
+        );
+    }
     let drawn = frames(&mut test, plugin);
     assert_eq!(drawn.last().map(String::as_str), Some("size light/1"));
     assert!(
@@ -8957,17 +9443,7 @@ fn client_timezone_broadcast_and_subscription_replay_preserve_recipient_context(
         let id = PluginId::new(1);
         let owner = ClientId::new(1);
         let subject = ClientId::new(2);
-        let mut context = test.context(1, 1, r#"
-(yinz-declare-pane)
-(define received "none")
-(define (update event)
-  (when (hash-contains? event "ClientTimezoneChanged")
-    (define change (hash-ref event "ClientTimezoneChanged"))
-    (set! received (string-append
-      (number->string (hash-ref (yinz-command "GetPluginIds") "client_id")) ":"
-      (number->string (hash-ref change "client_id")) ":" (yinz-json-string (hash-ref change "timezone"))))) #t)
-(define (render rows cols) (string-append "size " received ";"))
-"#);
+        let mut context = test.peer_context(1, 1, "events");
         if shared {
             context
                 .plugin_config
@@ -9956,16 +10432,8 @@ fn web_startup_peer_generic_failure_cleanup_and_survivor_requirement() {
         let mut test = TestBridge::new();
         let id = PluginId::new(1);
         test.connect(&[ClientId::new(1), ClientId::new(2), ClientId::new(3)]);
-        let context = test.context(
-            1,
-            1,
-            r#"
-(define (load config)
-  (when (= (hash-ref (yinz-command "GetPluginIds") "client_id") 2)
-    (error "peer two failed")))
-"#,
-        );
-        let path = context.plugin_config.path.clone();
+        let context = test.peer_context(1, 1, "peer-failure");
+        let path = context.plugin_config.path.join("peer");
         let done = yinz_test_support::Watched::new(None);
         let result = done.clone();
         test.bridge
@@ -10619,10 +11087,10 @@ fn attachment_generation_delayed_registration_and_cleanup_preserve_live_plugin()
     owners.register_attachment(a);
     owners.register_attachment(c);
     test.connect(&[a, c]);
-    let first = test.attachment_context(1, a, RECOVERABLE_SCHEME);
+    let first = test.attachment_peer(1, a, "declared");
     let initial_dir = first.plugin_own_data_dir.clone();
     test.load(first).unwrap();
-    let sibling = test.attachment_context(1, c, RECOVERABLE_SCHEME);
+    let sibling = test.attachment_peer(1, c, "declared");
     let sibling_dir = sibling.plugin_own_data_dir.clone();
     test.load(sibling).unwrap();
     let sibling_instance = test.instance_id(plugin, c);
@@ -10785,11 +11253,6 @@ fn attachment_generation_shared_render_starts_empty_and_keeps_deferred_prints_an
     );
 }
 
-const SUBSCRIBES_TO_PANE_RENDER_REPORT: &str = r#"
-(define (load config) (yinz-command (hash "Subscribe" (list "PaneRenderReport"))))
-(define (update event) #f)
-"#;
-
 fn pane_render_gate_messages(test: &TestBridge) -> Vec<bool> {
     test.receiver::<ScreenInstruction>()
         .try_iter()
@@ -10817,7 +11280,7 @@ fn pane_render_report_gate_follows_subscribers_and_forgets_history_on_close() {
         "the screen starts with the gate closed, so nothing is said"
     );
 
-    let context = test.context(1, client.get(), SUBSCRIBES_TO_PANE_RENDER_REPORT);
+    let context = test.peer_context(1, client.get(), "reports");
     test.load(context).unwrap();
     assert!(test.bridge.sync_pane_render_report_gate());
     assert!(test.bridge.sync_pane_render_report_gate());
@@ -10881,7 +11344,7 @@ pub(crate) fn with_open_picker(
     let client = ClientId::new(1);
     test.connect(&[client]);
     let caller = PluginId::new(99);
-    let context = test.context(99, 1, "(void)");
+    let context = test.peer_context(99, 1, "idle");
     test.load(context).unwrap();
     let instance = test.instance_id(caller, client);
     let finder = test.bridge.next_plugin_id();
@@ -11058,29 +11521,8 @@ fn owned_cli_pipe_records_command_output_and_unblock() {
     let client = probe_client();
     test.connect(&[client]);
     let plugin = PluginId::new(41);
-    let context = test.attachment_context(
-        41,
-        client,
-        r#"(define (pipe message)
-          (define stream (hash-ref (hash-ref message "source") "Cli"))
-          (define ids (yinz-command "GetPluginIds"))
-          (yinz-command (hash "CliPipeOutput" (list stream
-            (if (and (= (hash-ref ids "plugin_id") 41) (= (hash-ref ids "client_id") 2))
-              (hash-ref message "payload") "wrong identity"))))
-          (yinz-command (hash "UnblockCliPipeInput" stream))
-          #f)"#,
-    );
+    let context = test.attachment_peer(41, client, "owned");
     test.load(context).unwrap();
-    let running = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(plugin, Some(client))
-        .unwrap();
-    *running.lock().unwrap().env().permissions.lock().unwrap() =
-        Some(HashSet::from([PermissionType::ReadCliPipes]));
-    drop(running);
     let instance = test.instance_id(plugin, client);
     let w = test.witness();
     w.watch(&[
@@ -11781,20 +12223,7 @@ fn detached_layout_import_delivers_input_to_shared_subscriber() {
         test.connect(&[owner]);
         let session = test.bridge.senders.session.clone();
         session.register_attachment(owner);
-        let mut context = test.attachment_context(
-            id.get(),
-            owner,
-            r#"
-        (define (load _) (yinz-command (hash "Subscribe" '("CustomMessage" "InputReceived"))))
-        (define (update event)
-          (if (equal? event "InputReceived")
-            (yinz-command "GetPluginIds")
-            (let ((tabs (yinz-command (hash "NewTabsWithLayout"
-                         "layout { tab name=\"first\" { pane; }; tab name=\"second\" { pane; }; }"))))
-              (unless (equal? tabs '(27 12)) (error "layout import did not return both tabs"))))
-          #f)
-            "#,
-        );
+        let mut context = test.attachment_peer(id.get(), owner, "layout-import");
         context
             .plugin_config
             .initial_userspace_configuration
@@ -11808,13 +12237,6 @@ fn detached_layout_import_delivers_input_to_shared_subscriber() {
             .unwrap()
             .get_running_plugin(id, Some(owner))
             .unwrap();
-        running.lock().unwrap().env_mut().set_permissions(
-            [
-                PermissionType::ChangeApplicationState,
-                PermissionType::ReadApplicationState,
-            ]
-            .into(),
-        );
 
         let (shutdown, _shutdown_rx) = tokio::sync::mpsc::channel(1);
         let terminal_input = vec![(None, Some(owner), Event::InputReceived)];
@@ -11902,11 +12324,7 @@ fn live_cached_claim_order() {
         test.witness().watch(&[Cmd::GetPluginIds]);
         let id = PluginId::new(1);
         let client = ClientId::new(1);
-        let context=test.context(1,1,r#"
-        (define (load config) (yinz-command (hash "Subscribe" (list "InputReceived" "CustomMessage"))))
-        (define (update event)
-          (unless (hash-contains? event "CustomMessage") (error "filtered event reached guest"))
-          (yinz-command "GetPluginIds") #f)"#);
+        let context = test.peer_context(1, 1, "claims");
         test.load(context).unwrap();
         let plugin = test
             .bridge
@@ -12216,7 +12634,7 @@ fn manifest_reset_updates_subscribed_plugins_and_future_loads() {
             None,
         )
         .unwrap();
-    let context = test.context(1, client.get(), SUBSCRIBES_TO_INITIAL_KEYBINDS);
+    let context = test.peer_context(1, client.get(), "keys");
     assert_eq!(context.keybinds, keybinds_binding('g'));
     test.load(context).unwrap();
     let instructions = test.receiver::<PluginInstruction>();
@@ -12241,7 +12659,7 @@ fn manifest_reset_updates_subscribed_plugins_and_future_loads() {
         client,
         instance.lock().unwrap().generation().unwrap()
     ));
-    let next = test.context(2, client.get(), "(void)");
+    let next = test.peer_context(2, client.get(), "idle");
     assert_eq!(next.keybinds, keys);
     assert_eq!(next.default_mode, InputMode::Locked);
     test.bridge.unload_plugin(plugin).unwrap();
@@ -12268,24 +12686,7 @@ fn shared_builtin_clients_keep_actor_settings() {
             )
             .unwrap();
     }
-    let mut context = test.context(
-        1,
-        owner.get(),
-        r#"
-        (yinz-declare-pane)
-        (define payload "")
-        (define (load _) (yinz-command (hash "Subscribe" '("ModeUpdate"))))
-        (define (update event)
-          (let ((mode (hash-ref event "ModeUpdate")))
-            (unless (equal? (hash-ref mode "base_mode") "Tab") (error "explicit base mode lost"))
-            (unless (pair? (hash-ref mode "keybinds")) (error "missing keybindings"))
-            (set! payload "peer-mode")
-            (yinz-command (hash "RunAction"
-              (list (hash "SwitchModeForAllClients" (hash "input_mode" "Normal")) (hash))))
-            #t))
-        (define (render rows cols) payload)
-    "#,
-    );
+    let mut context = test.peer_context(1, owner.get(), "mode");
     context
         .plugin_config
         .initial_userspace_configuration
@@ -12427,35 +12828,7 @@ fn shared_initial_keybinds_replay_respects_lifetimes() {
             None,
         )
         .unwrap();
-    let mut context = test.context(
-        1,
-        owner.get(),
-        r#"
-        (yinz-declare-pane)
-        (define (load _) (yinz-command (hash "Subscribe" '("InitialKeybinds" "CustomMessage" "ModeUpdate"))))
-        (define (update event)
-          (cond
-            ((hash-contains? event "CustomMessage")
-              (yinz-command (hash "Unsubscribe" '("InitialKeybinds")))
-              (yinz-command (hash "ShowCursor" '(2 2))))
-            ((hash-contains? event "ModeUpdate")
-              (define maps (hash-ref (hash-ref event "ModeUpdate") "keybinds"))
-              (unless (and (pair? maps) (equal? (caar maps) "Normal")
-                           (equal? (hash-ref (hash-ref (caar (cadr (car maps))) "bare_key") "Char") "r"))
-                (error "cached ModeUpdate lost the actor's bindings"))
-              (yinz-command (hash "ShowCursor" '(3 3))))
-            (else
-              (define maps (hash-ref event "InitialKeybinds"))
-              (define key (hash-ref (hash-ref (caar (cadr (car maps))) "bare_key") "Char"))
-              (yinz-command (hash "ShowCursor"
-                (cond ((equal? key "a") '(1 1))
-                      ((equal? key "r") '(4 4))
-                      ((equal? key "s") '(5 5))
-                      (else (error "unexpected initial keybindings")))))))
-          #f)
-        (define (render _ __) "")
-    "#,
-    );
+    let mut context = test.peer_context(1, owner.get(), "bindings");
     context
         .plugin_config
         .initial_userspace_configuration
@@ -12649,15 +13022,7 @@ fn shared_reload_reselects_detached_owner_before_load() {
     session.register_attachment(owner);
     session.register_attachment(peer);
     test.connect(&[peer, owner]);
-    let mut context = test.context(
-        1,
-        owner.get(),
-        r#"
-        (define (load config)
-          (unless (equal? (hash-ref config "label") "startup") (error "lost startup config"))
-          (yinz-command (hash "Subscribe" '("InitialKeybinds"))))
-    "#,
-    );
+    let mut context = test.peer_context(1, owner.get(), "startup-keys");
     context
         .plugin_config
         .initial_userspace_configuration
@@ -12757,7 +13122,7 @@ fn shared_reload_reselects_detached_owner_before_load() {
         }
         test.bridge
             .reserve_client_with_settings(peer, keybinds_binding('b'), InputMode::Pane);
-        let mut context = test.context(number, owner.get(), SUBSCRIBES_TO_INITIAL_KEYBINDS);
+        let mut context = test.peer_context(number, owner.get(), "keys");
         context
             .plugin_config
             .initial_userspace_configuration

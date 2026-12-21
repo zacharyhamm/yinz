@@ -4,7 +4,17 @@ use crate::live_update::{
     transport::Connection,
 };
 
-pub(super) const BROKEN: &str = "(define (load config) (error \"UPDATE_PLUGIN_REPAIR_REQUIRED\"))";
+pub(super) fn repair_manifest(marker: &str) -> String {
+    format!("runner \"exec\"\ncommand \"./peer\" \"marker\" \"{marker}\"\n")
+}
+
+pub(super) fn install_repair(fixture: &Fixture) -> (PathBuf, String) {
+    let path = yinz_test_support::stage_sdk_peer(fixture.root.path(), "repair-fixture", "")
+        .join("plugin.kdl");
+    fs::write(&path, repair_manifest("SOURCE_PLUGIN_READY")).unwrap();
+    let location = url::Url::from_file_path(&path).unwrap().to_string();
+    (path, location)
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PluginRecoveryFixture {
@@ -156,6 +166,15 @@ fn run_worker(fixture: &Fixture, operation: &str, release: &crate::update::Relea
 }
 
 pub(super) fn wait_for_plugin_log(fixture: &Fixture, marker: &str) {
+    let expected = url::Url::from_file_path(
+        fixture
+            .root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("repair-fixture/plugin.kdl"),
+    )
+    .unwrap();
     let observed = Watched::new(String::new());
     std::thread::scope(|scope| {
         let observed = &observed;
@@ -174,7 +193,7 @@ pub(super) fn wait_for_plugin_log(fixture: &Fixture, marker: &str) {
                 let plugin = list["plugins"].as_array().unwrap().iter().find(|plugin| {
                     plugin["location"]
                         .as_str()
-                        .is_some_and(|location| location.ends_with("repair-fixture.scm"))
+                        .is_some_and(|location| location == expected.as_str())
                 });
                 if let Some(plugin) = plugin {
                     let id = format!("plugin_{}", plugin["id"].as_u64().unwrap());
@@ -208,13 +227,7 @@ pub(super) fn wait_for_plugin_log(fixture: &Fixture, marker: &str) {
 #[test]
 fn plugin_readiness_failure_reconnects_clients_for_interactive_repair_and_retry() {
     let fixture = Fixture::new();
-    let plugin = fixture.root.path().join("repair-fixture.scm");
-    fs::write(
-        &plugin,
-        "(define (load config) (yinz-log \"SOURCE_PLUGIN_READY\"))",
-    )
-    .unwrap();
-    let location = url::Url::from_file_path(&plugin).unwrap().to_string();
+    let (plugin, location) = install_repair(&fixture);
     fs::write(fixture.root.path().join("config.kdl"), format!("detachable_panes true\nmirror_session false\ndefault_mode \"locked\"\nplugins {{ repair-fixture location={location:?}; }}\nload_plugins clear-defaults=true {{ repair-fixture; }}\n")).unwrap();
     fixture.start();
     let mut first = Attached::start(&fixture);
@@ -270,7 +283,11 @@ fn plugin_readiness_failure_reconnects_clients_for_interactive_repair_and_retry(
     super::retry::receipt(&fixture.data, &fixture.binary, &operation, &release);
     // The source already has valid running code. Only replacement startup reads
     // the changed file, so the failure occurs after terminal ownership commits.
-    fs::write(&plugin, BROKEN).unwrap();
+    fs::write(
+        &plugin,
+        repair_manifest("fail:UPDATE_PLUGIN_REPAIR_REQUIRED"),
+    )
+    .unwrap();
     run_worker(&fixture, &operation, &release, true);
     let mut destination = Peer::connect(&fixture.socket());
     let failed = destination.inventory(&operation);
@@ -301,11 +318,7 @@ fn plugin_readiness_failure_reconnects_clients_for_interactive_repair_and_retry(
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(*pid), None).unwrap();
     }
     // Use the public live reload command while the update remains incomplete.
-    fs::write(
-        &plugin,
-        "(define (load config) (yinz-log \"PLUGIN_REPAIRED\"))",
-    )
-    .unwrap();
+    fs::write(&plugin, repair_manifest("PLUGIN_REPAIRED")).unwrap();
     fixture.success(&[
         "--session",
         SESSION,

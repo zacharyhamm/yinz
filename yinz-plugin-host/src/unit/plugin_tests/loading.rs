@@ -7,6 +7,8 @@ use yinz_types::internal_ids::TabId;
 fn new_tab_distinguishes_default_empty_and_explicit_floating_layouts() {
     use yinz_types::input::{command::RunCommand, layout::Run};
 
+    let directory = tempdir().unwrap();
+    let fixture = external_fixture(directory.path(), &[]);
     let layout = yinz_config::kdl::layout::from_kdl(
         &format!(
             r#"layout {{ new_tab_template {{
@@ -16,7 +18,8 @@ fn new_tab_distinguishes_default_empty_and_explicit_floating_layouts() {
                     pane {{ plugin location="file:{}"; }}
                 }}
             }}; }}"#,
-            *PLUGIN_FIXTURE, *PLUGIN_FIXTURE
+            fixture.display(),
+            fixture.display()
         ),
         None,
         None,
@@ -266,19 +269,15 @@ pub fn shared_plugin_has_one_instance_serving_all_clients() {
 #[test]
 #[serial(plugin_tests)]
 pub fn load_new_plugin_with_plugin_alias() {
-    // here we load our fixture plugin into the plugin thread, and then send it an update message
-    // expecting tha thte plugin will log the received event and render it later after the update
-    // message (this is what the fixture plugin does)
-    // we then listen on our mock screen receiver to make sure we got a PluginBytes instruction
-    // that contains said render, and assert against it
-    let temp_folder = tempdir().unwrap();
-    let plugin_host_folder = PathBuf::from(temp_folder.path());
-    let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
+    let directory = tempdir().unwrap();
+    let fixture = external_fixture(directory.path(), &[PermissionType::ReadApplicationState]);
+    let (plugin_thread_sender, screen_receiver, teardown) =
+        owned_with_user_plugin_dir(None, None, Some(directory.path().to_owned()));
+    assert!(fixture.join("plugin.kdl").exists());
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::Alias(PluginAlias {
-        name: "fixture_plugin_for_tests".to_owned(),
+        name: "commands_peer".to_owned(),
         configuration: Default::default(),
         run_plugin: None,
         ..Default::default()
@@ -289,11 +288,7 @@ pub fn load_new_plugin_with_plugin_alias() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
-
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
         should_float: plugin_should_float,
@@ -313,12 +308,16 @@ pub fn load_new_plugin_with_plugin_alias() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    observed!(teardown, received_screen_instructions.permissions());
+
+    observed!(
+        teardown,
+        received_screen_instructions.render("Received events")
+    );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::InputReceived,
-    )])); // will be cached and sent to the plugin once it's loaded
+    )]));
     observed!(
         teardown,
         received_screen_instructions.render("InputReceived")

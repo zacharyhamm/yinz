@@ -219,8 +219,8 @@ fn manifest_runner_rejects_before_load() {
     ] {
         let (_dir, root) = fixture(mode, pane);
         let mut test = TestBridge::new();
-        let mut context = test.context(1, 1, if pane.is_empty() { "" } else { SOURCE });
-        context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let context = test.selected_context(1, ClientId::new(1), config, !pane.is_empty());
         let generation = Arc::new(OnceLock::new());
         let observed = generation.clone();
         let _guard = source::observe(&root.join("plugin.kdl"), move |g, phase| {
@@ -866,8 +866,8 @@ fn manifest_runner_cleanup_attempts_and_replacement() {
 fn manifest_runner_failed_load_releases_intercept() {
     let (_dir, root) = fixture("register-load-crash", REGISTRATION_GRANTS);
     let mut test = TestBridge::new();
-    let mut context = test.context(1, 1, "");
-    context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+    let config = test.bridge.select_plugin(&run(&root)).unwrap();
+    let context = test.selected_context(1, ClientId::new(1), config, false);
     assert!(test.load(context).is_err());
     let screen = test.receiver::<ScreenInstruction>();
     let actions: Vec<_> = screen
@@ -1480,8 +1480,8 @@ fn manifest_worker_invalid_rosters_prevent_spawn() {
         let (_dir, root) = fixture(mode, declaration);
         fs::write(root.join("names.json"), names.to_string()).unwrap();
         let mut test = TestBridge::new();
-        let mut context = test.context(1, 1, "");
-        context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let context = test.selected_context(1, ClientId::new(1), config, false);
         let trace = prep::Trace::default();
         let _guard = prep::observe(&root.join("plugin.kdl"), trace.clone());
         let err = format!("{:#}", test.load(context).unwrap_err());
@@ -1513,8 +1513,8 @@ fn manifest_worker_child_ready_admission() {
         let (_dir, root) = fixture("workers-ready", TWO);
         let socket = control(&root);
         let mut test = TestBridge::new();
-        let mut context = test.context(1, 1, "");
-        context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let context = test.selected_context(1, ClientId::new(1), config, false);
         let cancel = context.cancel.clone();
         let trace = prep::Trace::default();
         let _guard = prep::observe(&root.join("plugin.kdl"), trace.clone());
@@ -2375,8 +2375,8 @@ fn manifest_worker_partial_spawn_and_load_failure_join_started_threads() {
     for partial in [true, false] {
         let (_dir, root) = fixture("workers-load-crash", TWO);
         let mut test = TestBridge::new();
-        let mut context = test.context(1, 1, "");
-        context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let context = test.selected_context(1, ClientId::new(1), config, false);
         let _obs = partial.then(|| {
             let obs = crate::background_worker::tests::Observations::new(&root.join("plugin.kdl"));
             obs.fail_spawn("second");

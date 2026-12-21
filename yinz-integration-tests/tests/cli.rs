@@ -66,7 +66,8 @@ permissions "ReadCliPipes" "ChangeApplicationState""#,
             "layout { pane; }".into(),
         ))
         .start();
-    yinz.expect_pty_spawn().output(b"PIPE SESSION READY\r\n");
+    let terminal = yinz.expect_pty_spawn();
+    terminal.output(b"PIPE SESSION READY\r\n");
     yinz.wait_until("pipe session ready", |grid| {
         grid.contains("PIPE SESSION READY")
     });
@@ -177,7 +178,8 @@ fn lazy_plugin_load_failures_reach_cli_with_an_attached_ui() {
             "layout { pane; }".into(),
         ))
         .start();
-    yinz.expect_pty_spawn().output(b"PIPE SESSION READY\r\n");
+    let terminal = yinz.expect_pty_spawn();
+    terminal.output(b"PIPE SESSION READY\r\n");
     yinz.wait_until("UI attached before lazy plugin load", |grid| {
         grid.contains("PIPE SESSION READY")
     });
@@ -200,6 +202,25 @@ fn lazy_plugin_load_failures_reach_cli_with_an_attached_ui() {
             );
         }
     }
+    let peer = yinz_test_support::stage_sdk_peer(&root, "cold", "");
+    let entered = peer.join("entered");
+    std::fs::write(
+        peer.join("plugin.kdl"),
+        format!(
+            "runner \"exec\"\ncommand \"./peer\" \"marker\" \"fail:COLD_PIPE_LOAD\" {entered:?}\n"
+        ),
+    )
+    .unwrap();
+    let url = format!("file:{}", peer.display());
+    let (status, diagnostic) = yinz.run_cli_action_reporting(cli_pipe(Some(&url), Some("request")));
+    assert_eq!(status, 2, "{diagnostic}");
+    assert!(diagnostic.contains("COLD_PIPE_LOAD"), "{diagnostic}");
+    assert_eq!(std::fs::read_to_string(entered).unwrap(), "COLD_PIPE_LOAD");
+    yinz.send_stdin(b"x");
+    terminal.output(b"UI STILL LIVE\r\n");
+    yinz.wait_until("UI responsive after Load failure", |grid| {
+        grid.contains("UI STILL LIVE")
+    });
     yinz.quit();
 }
 

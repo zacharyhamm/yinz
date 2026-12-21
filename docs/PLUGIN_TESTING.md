@@ -972,8 +972,8 @@ bearer and push subscription after recovery.
 The file finder now uses Rust peers for consecutive picks, cancellation,
 background handoff, reader selection and URL queries. Shared palette and
 redraw cases check actor isolation. Network discovery cancels obsolete
-requests and checks nested forms and completion after close. Modal readers, Scheme picker setup
-errors and Scheme-specific palette registration helpers retain their original drivers.
+requests and checks nested forms and completion after close. The held-pane and invalid-directory cases use SDK callbacks and real PTYs.
+The Steel palette helpers keep their own registration tests.
 The disposable session also exercises named worker retirement across reload,
 a crashing initializer, grant denial and an unresponsive unload. The keyboard test waits for
 the shell and manifest pane to render, sends a key and checks server and
@@ -997,3 +997,153 @@ Steel fixture controls and formatting check. Run individual cases with
     cargo x integration-test -j 16 -E 'test(/external_fixture_|web_sections_|web_agents_|web_sdk_|web_custom_|web_startup_/)'
 
 The ignored browser and remote SSH suites are separate.
+
+### Host fixture inventory
+
+The table covers the bridge, loader and manifest runner under
+`yinz-plugin-host/src/unit/`. Each test name is also a nextest selector.
+For example, run
+`cargo x test -p yinz-plugin-host -E 'test(/manifest_bridge_|detached_cached_cli_pipe/)' --no-tests fail`.
+Use the same selector form for the other rows. The test names describe the
+behavior to preserve. For helper rows, run the named callers below.
+
+`TestBridge::peer_context` forwards to `attachment_peer`, preserving the full
+attachment identity. It stages one executable per identity, selects the
+directory and passes the resulting config to `selected_context` before
+constructing the loading context. `load` submits it to the pinned executor.
+`HeldLoad` gates registration or the connected-client snapshot. The old
+`context` and `attachment_context` still write script source for engine,
+permission and source-selection tests. A strict protocol override can use
+a file as a lookup key without evaluating it.
+
+| File | Fixture or helper | Test selectors |
+|---|---|---|
+| plugin_bridge_tests.rs | ready | `a_client_attaching_before_the_declaration_is_read_gets_the_declared_surface`, `first_load_whose_data_cannot_be_prepared_is_not_left_loading` |
+| plugin_bridge_tests.rs | SDK ready | `a_client_attaching_during_a_reload_leaves_the_reloads_failure_current` |
+| plugin_bridge_tests.rs | a_shared_plugin_that_draws_its_size with SDK size | `a_coalesced_resize_draws_for_the_clients_connected_when_it_draws`, `a_rekeyed_shared_plugin_still_draws_a_drag_that_ends_where_it_began` |
+| plugin_bridge_tests.rs | SDK idle | `a_headless_cli_load_survives_the_cli_disconnecting`, `a_late_load_for_a_departed_client_registers_no_token`, `a_reconfigure_without_a_client_moves_the_session_wide_keybinds` |
+| plugin_bridge_tests.rs | SDK idle | `attach_rejected_by_the_executor_fails_only_the_new_clients_load`, `attach_whose_plugin_data_cannot_be_prepared_still_attaches`, `deferred_reload_whose_data_cannot_be_prepared_does_not_fail_the_replay` |
+| plugin_bridge_tests.rs | SDK idle | `departing_client_releases_its_data_while_another_client_stays`, `manifest_bridge_disconnected_failure_does_not_paint_an_error`, `outstanding_work_keeps_data_alive_after_host_drop` |
+| plugin_bridge_tests.rs | SDK idle | `plugin_url_query_uses_metadata_while_guest_is_locked`, `reload_whose_data_cannot_be_prepared_fails_the_load_and_can_be_retried`, `removing_an_instance_retains_latest_values_and_url_lookup_deduplicates_ids` |
+| plugin_bridge_tests.rs | SDK idle | `the_first_client_keeps_its_keybinds_when_another_reconfigures` |
+| plugin_bridge_tests.rs | Preparation or source lookup only | `a_load_that_cannot_be_prepared_still_uses_up_its_plugin_id`, `background_identity_does_not_read_source_pipes`, `background_identity_resolves_script_paths_without_validating_source` |
+| plugin_bridge_tests.rs | a_plugin_that_draws_its_size with SDK size | `a_refused_resize_job_does_not_block_later_resizes`, `a_render_between_queued_resizes_draws_at_the_newest_size`, `a_resize_after_unload_leaves_no_resize_slot_behind` |
+| plugin_bridge_tests.rs | a_plugin_that_draws_its_size with SDK size | `a_resize_skips_an_instance_whose_lock_is_poisoned`, `a_resize_that_queues_nothing_does_not_cancel_a_queued_one`, `resizes_queued_behind_a_busy_plugin_draw_only_the_newest_size` |
+| plugin_bridge_tests.rs | SDK keys | `a_rekeyed_shared_plugin_takes_its_new_owners_keybinds`, `orphaned_instances_follow_reconfigures_under_their_owner_id` |
+| plugin_bridge_tests.rs | Host state only | `a_resize_slot_owes_a_frame_for_each_change_of_size`, `a_resize_slot_queues_again_after_a_refused_job`, `headless_instance_can_hold_its_pipe_until_async_output_finishes` |
+| plugin_bridge_tests.rs | SDK pane-events | `a_retired_instances_late_background_subscription_is_not_forwarded` |
+| plugin_bridge_tests.rs | idle | `attaching_during_startup_keeps_the_queued_plugin_instance`, `background_configuration_removal_respects_explicit_launches_and_stops`, `background_lifecycle_deduplicates_pending_and_selects_configuration_exactly` |
+| plugin_bridge_tests.rs | idle | `background_reconciliation_isolates_rejections_and_retries_corrected_alias`, `deferred_lifecycle_reload_keeps_empty_configuration_exact`, `manifest_bridge_pane_events_reach_cli_subscribers_once_even_after_reload` |
+| plugin_bridge_tests.rs | SDK declared | `attachment_generation_delayed_registration_and_cleanup_preserve_live_plugin`, `cached_cli_pipe_registration_preserves_client_targets`, `detaching_the_last_shared_client_keeps_processing_and_explicit_pipe_holds` |
+| plugin_bridge_tests.rs | SDK declared | `executor_rejection_fails_delivery_and_retirement_once`, `pane_hook_lookup_tracks_loading_live_and_retiring_instances`, `reconnecting_before_client_cleanup_replaces_only_the_cancelled_instance` |
+| plugin_bridge_tests.rs | SDK declared | `resizing_after_the_screen_exits_keeps_the_executor_and_plugin_usable`, `stale_loader_results_cannot_drop_or_replay_a_replacements_cached_pipe`, `stopping_a_plugin_leaves_pane_cleanup_to_the_unload_notification` |
+| plugin_bridge_tests.rs | SDK declared | `unload_watchdog_does_not_keep_disposed_instances_alive` |
+| plugin_bridge_tests.rs | Steel deferred display and cursor continuations | `attachment_generation_shared_render_starts_empty_and_keeps_deferred_prints_and_cursor` |
+| plugin_bridge_tests.rs | SDK crash | `attachment_reports_headless_recovery_only_with_an_available_instance` |
+| plugin_bridge_tests.rs | background_peer with fixed manifest grants | `background_identity_mapping_survives_other_retained_identities`, `background_identity_refreshes_retargeted_symlink_after_successful_reload`, `background_identity_resolves_repointed_symlink_after_last_stop` |
+| plugin_bridge_tests.rs | background_peer with fixed manifest grants | `background_identity_survives_url_spelling_and_deleted_symlinks`, `background_reload_tracks_repointed_source_per_plugin` |
+| plugin_bridge_tests.rs | SDK storage with implicit owner | `background_storage_preserves_initial_owner_on_reload` |
+| plugin_bridge_tests.rs | SDK subscriptions | `background_subscription_updates_preserve_other_events_and_remove_unsubscribed_events` |
+| plugin_bridge_tests.rs | recipient | `cached_cli_pipe_after_instance_removal_completes_without_unloading`, `cached_shared_cli_pipe_after_rekey_uses_only_the_current_owner` |
+| plugin_bridge_tests.rs | SDK ordered | `callback_and_render_output_precede_success_without_processing_screen_messages` |
+| plugin_bridge_tests.rs | SDK events | `client_timezone_broadcast_and_subscription_replay_preserve_recipient_context`, `shared_cell_pixel_size_events_keep_the_reporting_client_and_need_no_permission` |
+| plugin_bridge_tests.rs | SDK declared and recipient | `deferred_url_reload_recovers_after_load_failure`, `old_cleanup_and_render_acknowledgements_cannot_release_a_reconnected_instance` |
+| plugin_bridge_tests.rs | detached_cached_cli_pipe with SDK recipient | `detached_cached_cli_pipe_during_loading_is_acknowledged_once`, `detached_cached_cli_pipe_during_permission_caching_is_acknowledged_once`, `detached_cached_cli_pipe_unloaded_during_loading_fails_once` |
+| plugin_bridge_tests.rs | detached_cached_cli_pipe with SDK recipient | `detached_cached_cli_pipe_unloaded_during_permission_caching_fails_once` |
+| plugin_bridge_tests.rs | SDK layout-import | `detached_layout_import_delivers_input_to_shared_subscriber` |
+| plugin_bridge_tests.rs | Steel worker cleanup, declaration and Git entry errors | `failed_reload_preparation_cleans_up_instances_and_workers_before_recovery` |
+| plugin_bridge_tests.rs | SDK declared and idle | `failed_replacement_retires_old_instance_holds`, `removing_an_instance_fails_only_its_pipe_holds_and_ignores_late_completions` |
+| plugin_bridge_tests.rs | SDK claims | `live_cached_claim_order` |
+| plugin_bridge_tests.rs | SDK recipient | `manifest_bridge_cancelled_load_never_leaves_a_cached_pipe_recipient`, `unloading_a_plugin_does_not_block_pipe_completion_on_an_unrelated_data_operation` |
+| plugin_bridge_tests.rs | cli_pipe_after_queued_rekey with SDK actor-pipe | `manifest_bridge_cli_pipe_after_queued_rekey` |
+| plugin_bridge_tests.rs | SDK load-error | `manifest_bridge_reject_repeated_id_url_and_alias_pipes_until_explicit_reload` |
+| plugin_bridge_tests.rs | tab-child | `manifest_bridge_startup_instance_is_cancelled_and_recreated_on_reattach` |
+| plugin_bridge_tests.rs | tagged_output_batch with SDK actor-batch | `manifest_bridge_tagged_output_batch` |
+| plugin_bridge_tests.rs | SDK keys, idle | `manifest_reset_updates_subscribed_plugins_and_future_loads` |
+| plugin_bridge_tests.rs | SDK blocked-close | `overlapping_reloads_retain_data_until_success_failure_or_unload` |
+| plugin_bridge_tests.rs | SDK owned | `owned_cli_pipe_records_command_output_and_unblock` |
+| plugin_bridge_tests.rs | SDK idle, ready | `pane_preparation_publishes_before_a_newer_reload_or_retirement` |
+| plugin_bridge_tests.rs | SDK reports | `pane_render_report_gate_follows_subscribers_and_forgets_history_on_close` |
+| plugin_bridge_tests.rs | SDK idle caller 99 and builtin Strider | `picker_cwd_tracks_each_instance_without_locking_the_guest`, `picker_lifecycle_retires_owned_panes_before_replying_to_surviving_callers`, `picker_ownership_busy_clients_and_startup_cancellation` |
+| plugin_bridge_tests.rs | SDK idle caller 99 and builtin Strider | `the_picker_driver_shows_strider_as_a_plugin_overlay` |
+| plugin_bridge_tests.rs | declared, recipient | `pipe_launch_focus_preserves_ui_ownership` |
+| plugin_bridge_tests.rs | busy_handlers with SDK theme | `plugin_thread_handlers_never_wait_for_a_busy_guest` |
+| plugin_bridge_tests.rs | SDK poison | `poisoned_plugin_teardown_releases_resources_without_calling_guest_cleanup` |
+| plugin_bridge_tests.rs | SDK hold | `reload_and_runtime_failure_release_explicit_holds_after_output` |
+| plugin_bridge_tests.rs | SDK scratch | `reload_retains_temporary_data_and_old_users_cannot_remove_it` |
+| plugin_bridge_tests.rs | SDK crash, recipient | `runtime_failure_keeps_the_healthy_peer_and_stale_failures_cannot_retire_a_reload` |
+| plugin_bridge_tests.rs | SDK both | `shared_background_subscriptions_follow_the_client_after_detach` |
+| plugin_bridge_tests.rs | SDK mode | `shared_builtin_clients_keep_actor_settings` |
+| plugin_bridge_tests.rs | SDK bindings | `shared_initial_keybinds_replay_respects_lifetimes` |
+| plugin_bridge_tests.rs | SDK startup-keys, keys | `shared_reload_reselects_detached_owner_before_load` |
+| plugin_bridge_tests.rs | SDK scratch, idle | `temporary_data_lasts_through_before_close_and_cache_survives_shutdown` |
+| plugin_bridge_tests.rs | assert_unload_cancels_queued_reload with SDK idle | `unload_cancels_a_queued_recovery_after_load_failure`, `unload_cancels_a_queued_reload_and_client_load` |
+| plugin_bridge_tests.rs | web_publisher with SDK publisher | `web_startup_listener_pins_alias_and_keeps_independent_background_ownership`, `web_startup_peer_failure_keeps_primary_on_load_reload_and_attach` |
+| plugin_bridge_tests.rs | SDK peer-failure | `web_startup_peer_generic_failure_cleanup_and_survivor_requirement` |
+| plugin_bridge_tests.rs | custom_web_plugin with Steel deferred Load rejection | `web_startup_peer_pending_primary_keeps_deadline_and_later_failure_retries` |
+| plugin_loader_tests.rs | SOURCE declaration scan and syntax diagnostics | `an_attaching_instance_names_an_entry_declaration_changed_since_the_load` |
+| plugin_loader_tests.rs | SDK ready via HeldLoad | `attachment_during_initialization_loads_each_client_once_and_keeps_first_renders`, `disconnect_during_initialization_keeps_only_the_connected_clients_instance`, `disconnected_shared_initializer_keeps_configuration_until_unloaded` |
+| plugin_loader_tests.rs | SDK ready via HeldLoad | `initialization_does_not_block_another_plugins_event_render_or_load`, `reconfigure_during_initialization_reaches_each_client_at_same_version`, `reconfigure_merges_partial_updates_and_clears_optional_settings` |
+| plugin_loader_tests.rs | SDK ready via HeldLoad | `reconfigure_snapshot_and_publication_exclude_instance_registration`, `reload_during_initialization_rejects_the_superseded_loader`, `unload_during_initialization_cannot_publish_or_resurrect_metadata` |
+| plugin_loader_tests.rs | SDK idle via reconcile_roots or reconcile_convergence | `background_reconciliation_clears_converged_manifest_ids`, `background_reconciliation_splits_manifests_across_roots` |
+| plugin_loader_tests.rs | Steel source identity across roots | `background_reconciliation_clears_converged_steel_ids`, `background_reconciliation_splits_steel_sources_across_roots` |
+| plugin_loader_tests.rs | SDK idle | `configuration_cache_retires_departed_and_headless_owners`, `disposed_instances_keep_retry_metadata_without_retaining_configuration`, `unused_loading_context_clones_release_their_configuration` |
+| plugin_loader_tests.rs | SDK ready | `initial_load_after_owner_attachment_initializes_missing_peers_once`, `manifest_log_retained_caller_tracks_site_changes_and_clear`, `manifest_runner_test_callers_follow_only_their_own_session_registry` |
+| plugin_loader_tests.rs | SDK ready | `metadata_lookup_does_not_wait_for_a_running_guest`, `reconfigure_while_reload_is_queued_reaches_the_replacement`, `stale_reload_cannot_dispose_a_newer_runtime` |
+| plugin_loader_tests.rs | idle | `loading_context_uses_canonical_file_identity_for_storage_and_cache` |
+| plugin_loader_tests.rs | selected_context with SDK ready | `manifest_bridge_symlinked_plugins_directory_loads_and_attaches` |
+| plugin_loader_tests.rs | Manifest native path and log markers | `manifest_location_native_identity` |
+| plugin_loader_tests.rs | Steel relative require and source guard | `ordinary_fallback_through_symlinked_plugins_directory_loads_and_attaches` |
+| plugin_loader_tests.rs | SDK keys via HeldLoad | `peer_cloning_skips_clients_disconnected_after_its_snapshot` |
+| plugin_loader_tests.rs | SDK commands, ready via HeldLoad | `reconfigure_during_initialization_reaches_each_client` |
+| plugin_loader_tests.rs | SDK cwd | `reload_of_busy_plugin_keeps_the_changed_host_folder` |
+| manifest_runner.rs | selected_context with independent v1 runner | `manifest_runner_failed_load_releases_intercept`, `manifest_runner_rejects_before_load`, `manifest_worker_child_ready_admission` |
+| manifest_runner.rs | selected_context with independent v1 runner | `manifest_worker_invalid_rosters_prevent_spawn`, `manifest_worker_partial_spawn_and_load_failure_join_started_threads` |
+
+The size drawers exercise repaint coalescing and rekeying. The scratch
+peers replace `SCRATCH_PLUGIN` and check temporary storage through close and
+reload. The ready peer replaces `SOURCE` for ordinary loader races. The keys
+peer replaces `SUBSCRIBES_TO_INITIAL_KEYBINDS` and reports the actual
+subscription. `with_open_picker` uses the same headless caller as the four
+live picker tests. In `src/plugin_process/unit/host.rs`, `finder_request`
+drives `picker_request_preserves_literal_options_cwd_and_nulls` and
+`picker_request_non_utf8_cwd_keeps_guest_error` directly. The
+`steel_picker_request_*` cases check the Scheme command outcome.
+
+#### Remaining source fixtures
+
+The following entries distinguish code that executes under Steel from
+fixtures used for admission, diagnostics and retained history. The paths
+in the first group are relative to `yinz-plugin-host/src/unit/`.
+
+| Path and test or helper | Reason for keeping the input |
+|---|---|
+| `plugin_bridge_tests.rs` • `assert_reload_recovers` and the four `steel_*reload_recovers*` cases | `RECOVERABLE_SCHEME` checks script fallback, evaluator errors and recovery. Manifest retry uses `deferred_url_reload_recovers_after_load_failure` and the storage test. |
+| `plugin_bridge_tests.rs` • `background_permission*`, `permission_callbacks_wait_for_cache_persistence`, `runtime_failure_while_waiting_for_permissions*`, `attachment_generation_public_permission_result*`, `steel_busy_permission_handlers` | Interactive requests, callback failures, coalescing, requester identity, cancellation and cache writes require the prompt path. |
+| `plugin_bridge_tests.rs` • `steel_location_cache_*`, `steel_prompt_cache_tracks_repointed_source_per_plugin` | The host remembers deleted script declarations and their grants. A manifest is resolved by its current canonical root. After deletion use the retained ID for inspection and stop. |
+| `plugin_bridge_tests.rs` • `background_identity_does_not_read_source_pipes`, `background_identity_resolves_script_paths_without_validating_source`, `run_plugin`, `plugin_status_bounds_only_the_outgoing_error` | The .scm, .ss and .sld paths, pipe names and diagnostic text are lookup or serialization data. |
+| `plugin_bridge_tests.rs` • `steel_host_folder_changes*`, `steel_workers_release*`, `typed_worker_ops_name_limits`, `failed_reload_preparation*`, `failed_loads_and_cancelled_loading_contexts*` | Steel worker state, named worker teardown, declaration scan, malformed source and interpreter failure. The latter also checks an SDK Load failure. |
+| `plugin_bridge_tests.rs` • `steel_tagged_output_batch*`, `*steel_cli_pipe*queued_rekey`, `queued_steel_reply*`, `steel_timer_fixture`, `attachment_generation_shared_render*` | Bytevectors, async actor variables, evaluator queues, deferred stdout and cursor continuation ownership. The actor and batch tests have independent SDK cases. |
+| `plugin_bridge_tests.rs` • `permission_web_fixture*`, `custom_web_plugin` | Permission FIFO and unresolved Steel deferred initialization, including rejection by pipe after partial publication. The normal web survivor and listener tests use publisher peers. |
+| `plugin_bridge_tests.rs` • `check_configuration`, `reply_verification_bridge_both_faults`, `implicit_bridge_drop_collects_held_named_worker_after_mismatch`, `active_unload_watchdog_retires_call` | Override evaluator functions or observe worker, Describe and cancellation boundaries. |
+| `plugin_bridge_tests.rs` • `strict_peer`, `v1_*` | Protocol fault injection and capability framing use runner overrides. Script-shaped paths identify the override. |
+| `plugin_loader_tests.rs` • `request_while_initializing`, `permission_answer_keeps_events_cached*`, `retained_alias_keeps_cached_permissions*`, `manifest_location_pending_grant*` | Cached and interactive grant lifetimes with held initialization. |
+| `plugin_loader_tests.rs` • `SOURCE`, `check_guard`, `ordinary_fallback_through_symlinked_plugins_directory_loads_and_attaches`, `loader_reports_root_setup_and_import_failures_separately`, `an_attaching_instance_names_an_entry_declaration_changed_since_the_load` | Entry scanning, relative require, import guard, source changes and syntax errors. The manifest fallback has a separate two-client test. |
+| `plugin_loader_tests.rs` • `failed_load_disposes_workers*`, `runner_preparation_*`, `shipping_scan`, `v1_*`, `verified_pin_reaches_both_role_specs` | Worker admission, source readability, Lua refusal, runner override, Git pin and parent/worker provenance. |
+| `plugin_loader_tests.rs` • `manifest_location_*steel*`, `manifest_location_*scheme*`, `manifest_location_plain_inspect*`, `manifest_location_runner_retry_and_git`, `background_reconciliation_*steel*` | Script vs manifest selection, unredirected grants, native path fallback, Git entrypoint and symlink cache semantics. |
+| `plugin_tests/{mod,loading,script_plugins,headless}.rs` • `PLUGIN_FIXTURE`, `HEADLESS_HOOK_SCM`, `Session::write` | Shared script fixture aliases serve prompt, evaluator and hook adapter tests. Malformed layouts, undeclared syntax and refused Lua launches deliberately fail. The commands alias exists only in sessions staging its manifest. |
+
+| Other paths and selectors | Reason for keeping the input |
+|---|---|
+| `src/unit/{portable_cli,plugin_lifecycle}.rs` • `inspect_scheme_retarget*`, `offline_log_*`, Git and authoring tests | Native byte spellings, deleted script history, static script inspection, catalog collisions and repository source contracts. |
+| `src/unit/portable_cli.rs` • `shared_test_session` and `src/unit/client_update_builtin_generation.rs` • generation exchange | The throwing shared-test.scm and stale web.scm are unused sentinels. Preserve their bytes and unrelated custom.scm across reloads and installs. |
+| `yinz-integration-tests/tests/unit/file_finder/structured_openers.rs` • `reader_permission_denial_and_missing_source_leave_no_finder` | missing.scm deliberately has no entrypoint. The denied reader is a separately admitted manifest peer. |
+| `yinz-integration-tests/tests/{cli,steel_scenarios}.rs` • `lazy_plugin_load_failures*`, `background_startup_rejections*` | Missing and malformed destinations and obsolete repl.scm probe failure isolation. An admitted SDK peer separately records entry into Load. |
+| `yinz-integration-tests/tests/{steel_plugins,steel_scenarios}.rs` • `steel_palette_prompt_lifecycle`, `steel_new_tab_refusals_explain_how_to_request_permissions`, `steel_*`, `embedded_steel_*` | Paste, default denial, grant retry, language-specific palette, HTTP, worker, sequence, layout and hook helpers. Fixed-grant versions use real SDK command results. |
+| `yinz-integration-tests/tests/plugin_testing.rs` and installed suites | Generated Scheme sessions and embedded sources exercise the test-session adapter, import and authoring contracts. The finder cases in `tests/unit/file_finder/` start real PTYs directly. |
+| `yinz-steel` • `worker_transport` and `manifest_runner_describe*` | Independent protocol peer for Describe before Load, framing, invalid replies, deadline and retirement. Keep compiler and evaluator input separate from this transport check. |
+
+For future additions, trace file extensions, embedded `(define` forms,
+`include_str!`, plugin aliases and generated test sessions through the
+caller. Stage positive peers in fresh private directories. Keep stale
+entrypoints only in cases that explicitly check their bytes.

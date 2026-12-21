@@ -21,19 +21,6 @@ const DECLARED: &str = r#"
 "#;
 
 /// Declares nothing. A `CustomMessage` names what to do next.
-const UNDECLARED: &str = r#"
-(define (load config)
-  (yinz-command (hash "Subscribe" (list "CustomMessage")))
-  (yinz-command (hash "RequestPluginPermissions" (list "ReadApplicationState"))))
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "CustomMessage"))
-    (define name (car (hash-ref event "CustomMessage")))
-    (cond
-      ((equal? name "hide") (yinz-command "HideSelf"))
-      ((equal? name "close") (yinz-command "CloseSelf"))))
-  #t)
-(define (render rows cols) "HEADLESS PLUGIN MUST NEVER RENDER")
-"#;
 
 /// A plugin thread with a fake screen that grants permissions, places plugin panes opened
 /// through actions the way the real screen asks for them, and answers the completion of each
@@ -86,6 +73,28 @@ impl Session {
             directory,
             teardown: Some(teardown),
         }
+    }
+
+    fn placement(&self, name: &str, declared: bool) -> PathBuf {
+        let root = self.directory.path();
+        if !root.join(name).exists() {
+            yinz_test_support::stage_sdk_peer(root, name, "");
+        }
+        let path = root.join(name).join("plugin.kdl");
+        let (mode, pane) = if declared {
+            ("placed", "pane")
+        } else {
+            ("paneless", "")
+        };
+        std::fs::write(&path,format!("runner \"exec\"\ncommand \"./peer\" \"{mode}\"\npermissions \"ChangeApplicationState\" \"ReadCliPipes\"\n{pane}\n")).unwrap();
+        path
+    }
+
+    fn peer(&self, name: &str, declared: bool) -> RunPluginOrAlias {
+        RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::File(self.placement(name, declared)),
+            ..Default::default()
+        })
     }
 
     fn write(&self, name: &str, source: &str) -> RunPluginOrAlias {
@@ -263,12 +272,12 @@ fn a_launch_gives_a_pane_only_to_a_plugin_that_declares_one() {
     w.watch(&[Cmd::SetSelectable, Cmd::Subscribe]);
     let declared = PluginId::new(0);
     let headless = PluginId::new(1);
-    let declared_answer = answer(session.launch(session.write("declared.scm", DECLARED)));
+    let declared_answer = answer(session.launch(session.peer("declared", true)));
     assert_eq!(
         declared_answer.affected_pane_id,
         Some(PaneId::Plugin(declared))
     );
-    let headless_answer = answer(session.launch(session.write("headless.scm", UNDECLARED)));
+    let headless_answer = answer(session.launch(session.peer("headless", false)));
     assert_eq!(
         headless_answer.affected_pane_id,
         Some(PaneId::Plugin(headless))
@@ -281,11 +290,7 @@ fn a_launch_gives_a_pane_only_to_a_plugin_that_declares_one() {
     assert_eq!(headless_answer.error_message, None);
 
     wait_for_render_containing(&session.log, "declared pane");
-    // The headless plugin runs: it asks for a permission, through the screen's own prompt.
-    session.wait_for(
-        "the headless plugin's permission prompt",
-        |i| matches!(i, ScreenInstruction::RequestPluginPermissions(id, _) if *id == headless),
-    );
+    session.wait_for("headless Load marker", |i| signalled(i, headless, "loaded"));
     // Its own pane is refused, as an error its launcher hears about once.
     session.message(headless, "hide");
     session.wait_for("the own-pane refusal", |i| {
@@ -323,21 +328,19 @@ fn a_launch_gives_a_pane_only_to_a_plugin_that_declares_one() {
 #[serial(plugin_tests)]
 fn a_background_start_parks_only_a_plugin_that_declares_a_pane() {
     let session = Session::new();
-    let undeclared = path_source(false);
-    for (name, source) in [("declared.scm", DECLARED), ("headless.scm", &undeclared)] {
+    for (name, declared) in [("declared", true), ("headless", false)] {
         session
             .sender
             .send(PluginInstruction::LoadBackgroundPlugin(
-                session.write(name, source),
+                session.peer(name, declared),
                 CLIENT,
             ))
             .unwrap();
     }
     let (declared, headless) = (PluginId::new(0), PluginId::new(1));
-    session.wait_for(
-        "the headless background plugin runs",
-        |i| matches!(i, ScreenInstruction::RequestPluginPermissions(id, _) if *id == headless),
-    );
+    session.wait_for("the headless background plugin runs", |i| {
+        signalled(i, headless, "loaded")
+    });
     session.wait_for("the declared plugin's parked record", |i| {
         matches!(i, ScreenInstruction::AddPlugin(request) if request.plugin_id == declared && request.start_suppressed)
     });
@@ -353,11 +356,11 @@ fn a_background_start_parks_only_a_plugin_that_declares_a_pane() {
 fn a_slot_held_for_an_undeclared_plugin_is_removed_and_the_plugin_unloaded() {
     let session = Session::new();
     let slot = PaneId::Terminal(TerminalId::new(5));
-    for (name, source) in [("declared.scm", DECLARED), ("headless.scm", UNDECLARED)] {
+    for (name, declared) in [("declared", true), ("headless", false)] {
         session
             .sender
             .send(PluginInstruction::LoadIntoSlot {
-                run: session.write(name, source),
+                run: session.peer(name, declared),
                 slot,
                 client_id: CLIENT,
                 cwd: session.directory.path().to_owned(),
@@ -382,17 +385,14 @@ fn a_slot_held_for_an_undeclared_plugin_is_removed_and_the_plugin_unloaded() {
         .iter()
         .any(|i| toast(i, headless, "declares no pane; its pane was removed")));
     // It never ran.
-    assert!(!log.iter().any(
-        |i| matches!(i, ScreenInstruction::RequestPluginPermissions(id, _) if *id == headless)
-    ));
+    assert!(!log.iter().any(|i| signalled(i, headless, "loaded")));
 }
 
 #[test]
 #[serial(plugin_tests)]
 fn a_pane_tab_of_an_undeclared_plugin_is_given_up_before_it_is_placed() {
     let session = Session::new();
-    let path = session.directory.path().join("headless.scm");
-    std::fs::write(&path, UNDECLARED).unwrap();
+    let path = session.placement("headless", false);
     for index in 0..2 {
         session
             .sender
@@ -515,21 +515,20 @@ fn malformed_layout_and_pane_tab_plugins_report_syntax_errors_and_recover() {
 #[serial(plugin_tests)]
 fn a_reload_moves_a_plugin_between_its_pane_and_headless() {
     let session = Session::new();
-    let run = session.write("flip.scm", DECLARED);
+    let run = session.peer("flip", true);
     let plugin = PluginId::new(0);
     answer(session.launch(run.clone()));
     wait_for_render_containing(&session.log, "declared pane");
-    session.write("flip.scm", UNDECLARED);
+    session.peer("flip", false);
     session
         .sender
         .send(PluginInstruction::ReloadPluginWithId(plugin))
         .unwrap();
     session.wait_for("the pane is dropped", |i| paneless(i, plugin));
-    session.wait_for(
-        "the headless reload runs",
-        |i| matches!(i, ScreenInstruction::RequestPluginPermissions(id, _) if *id == plugin),
-    );
-    session.write("flip.scm", DECLARED);
+    session.wait_for("the headless reload runs", |i| {
+        signalled(i, plugin, "loaded")
+    });
+    session.peer("flip", true);
     session
         .sender
         .send(PluginInstruction::ReloadPluginWithId(plugin))
@@ -560,11 +559,8 @@ fn a_reload_moves_a_plugin_between_its_pane_and_headless() {
 fn a_client_attaching_to_a_headless_plugin_shows_no_loading_for_it() {
     let session = Session::new();
     let plugin = PluginId::new(0);
-    answer(session.launch(session.write("headless.scm", UNDECLARED)));
-    session.wait_for(
-        "the plugin runs",
-        |i| matches!(i, ScreenInstruction::RequestPluginPermissions(id, _) if *id == plugin),
-    );
+    answer(session.launch(session.peer("headless", false)));
+    session.wait_for("the plugin runs", |i| signalled(i, plugin, "loaded"));
     let attached_at = session.log.lock().len();
     session
         .sender
@@ -602,7 +598,7 @@ fn a_client_attaching_to_a_plugin_pane_shows_loading_for_that_client_alone() {
     let session = Session::new();
     let plugin = PluginId::new(0);
     let attaching = ClientId::new(2);
-    answer(session.launch(session.write("declared.scm", DECLARED)));
+    answer(session.launch(session.peer("declared", true)));
     wait_for_render_containing(&session.log, "declared pane");
     let attached_at = session.log.lock().len();
     session
@@ -664,11 +660,8 @@ fn a_declaration_the_scan_cannot_see_fails_the_load() {
 fn closing_a_headless_plugin_unloads_it_without_a_pane() {
     let session = Session::new();
     let plugin = PluginId::new(0);
-    answer(session.launch(session.write("headless.scm", UNDECLARED)));
-    session.wait_for(
-        "the plugin runs",
-        |i| matches!(i, ScreenInstruction::RequestPluginPermissions(id, _) if *id == plugin),
-    );
+    answer(session.launch(session.peer("headless", false)));
+    session.wait_for("the plugin runs", |i| signalled(i, plugin, "loaded"));
     session.message(plugin, "close");
     session.wait_for("the plugin unloads", |i| unloaded(i, plugin));
     assert!(!session
@@ -773,42 +766,26 @@ fn a_guest_opening_a_plugin_pane_returns_with_one_executor_thread() {
     // A target refused before its declaration is read (a Lua entry) fails the open, also
     // without the executor.
     for (name, target, opened, malformed) in [
-        ("target.scm", DECLARED, "opened 1", false),
-        ("target.scm", UNDECLARED, "opened 1", false),
+        ("pane", "", "opened 1", false),
+        ("headless", "", "opened 1", false),
         ("target.lua", "print('lua')", "returned", false),
         ("target.scm", "(yinz-declare-pane)\n(", "opened 1", true),
         ("target.scm", "(", "opened 1", true),
     ] {
         let session = Session::new();
-        let target = session.write(name, target);
-        let RunPluginOrAlias::RunPlugin(RunPlugin {
-            location: RunPluginLocation::File(target),
-            ..
-        }) = target
-        else {
-            unreachable!()
+        let target = if target.is_empty() {
+            session.placement(name, name == "pane")
+        } else {
+            session.write(name, target);
+            session.directory.path().join(name)
         };
-        let opener = format!(
-            r#"
-(yinz-declare-pane)
-(define state "waiting")
-(define (load config)
-  (yinz-command (hash "Subscribe" (list "PermissionRequestResult")))
-  (yinz-command (hash "RequestPluginPermissions" (list "OpenTerminalsOrPlugins"))))
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "PermissionRequestResult"))
-    (define pane (yinz-command (hash "OpenPluginPaneFloating"
-      (hash "plugin_url" "file:{}" "configuration" (hash)
-            "floating_pane_coordinates" json-null "context" (hash)))))
-    (set! state "returned")
-    (when (and (hash? pane) (equal? pane (hash "Plugin" 1)))
-      (set! state (string-append "opened " (number->string (hash-ref pane "Plugin"))))))
-  #t)
-(define (render rows cols) state)
-"#,
-            target.display()
-        );
-        answer(session.launch(session.write("opener.scm", &opener)));
+        let action=serde_json::json!({"OpenPluginPaneFloating":{"plugin_url":format!("file:{}",target.display()),"configuration":{},"floating_pane_coordinates":null,"context":{}}}).to_string();
+        let opener = yinz_test_support::stage_sdk_peer(session.directory.path(), "opener", "");
+        std::fs::write(opener.join("plugin.kdl"),format!("runner \"exec\"\ncommand \"./peer\" \"key-action\" \"open-on-load\" {action:?}\npane\npermissions \"OpenTerminalsOrPlugins\"\n")).unwrap();
+        answer(session.launch(RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::File(opener),
+            ..Default::default()
+        })));
         wait_for_render_containing(&session.log, opened);
         if malformed {
             let plugin = PluginId::new(1);
@@ -994,13 +971,18 @@ fn a_headless_plugin_in_a_tab_hears_events_through_the_registry_and_acts_from_no
 #[serial(plugin_tests)]
 fn a_headless_hook_that_declares_no_pane_hears_every_firing_with_no_pane_record() {
     let session = Session::new();
-    // The same hook the declared hook tests use, minus its declaration.
-    let source = super::script_plugins::HEADLESS_HOOK_SCM.replace("(yinz-declare-pane)\n", "");
-    assert!(!source.contains("yinz-declare-pane"));
+    let path = yinz_test_support::stage_sdk_peer(
+        session.directory.path(),
+        "exit-hook",
+        r#"permissions "ChangeApplicationState""#,
+    );
     super::script_plugins::bind_hook(
         &session.sender,
         yinz_types::input::hooks::HookPoint::PaneExit,
-        session.write("hook.scm", &source),
+        RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::File(path),
+            ..Default::default()
+        }),
     );
     for pane in [7, 8] {
         session
@@ -1032,30 +1014,6 @@ fn a_headless_hook_that_declares_no_pane_hears_every_firing_with_no_pane_record(
         session.logged()
     );
     assert!(!rendered_by(&log, hook));
-}
-
-/// The plugin every launch path below starts, declared or not: it asks for permissions as it
-/// loads (the sign that it runs), asks for another when a pipe message reaches it (the sign the
-/// message was delivered), and renders only if it has a pane. A `CustomMessage` asks it to
-/// render, and asks for a permission named after the message (the sign it was handled).
-fn path_source(declared: bool) -> String {
-    format!(
-        r#"
-{}
-(define (load config)
-  (yinz-command (hash "Subscribe" (list "CustomMessage")))
-  (yinz-command (hash "RequestPluginPermissions" (list "ReadApplicationState" "ReadCliPipes"))))
-(define (pipe message)
-  (yinz-command (hash "RequestPluginPermissions" (list "ChangeApplicationState")))
-  #f)
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "CustomMessage"))
-    (yinz-command (hash "RequestPluginPermissions" (list (car (hash-ref event "CustomMessage"))))))
-  #t)
-(define (render rows cols) "path pane")
-"#,
-        if declared { "(yinz-declare-pane)" } else { "" }
-    )
 }
 
 /// What a launch path asks for, which decides what a declared plugin gets.
@@ -1294,28 +1252,23 @@ impl Path {
     }
 }
 
-/// Waits until a render `plugin` (a [`path_source`] plugin) would send has had its chance to
+/// Waits until a render `plugin` (a placement peer) would send has had its chance to
 /// reach the screen. The first message asks the plugin to render, and the second is sent only
 /// once the first is being handled, so it runs after that render would have been sent. Without
 /// it, "never renders" would be checked before the plugin had any reason to.
 fn render_barrier(session: &Session, plugin: PluginId, case: &str) {
     session.message(plugin, "OpenFiles");
     session.wait_for(&format!("{case}: the render request is handled"), |i| {
-        asked_for(i, plugin, PermissionType::OpenFiles)
+        signalled(i, plugin, "OpenFiles")
     });
     session.message(plugin, "WriteToStdin");
     session.wait_for(&format!("{case}: the next message is handled"), |i| {
-        asked_for(i, plugin, PermissionType::WriteToStdin)
+        signalled(i, plugin, "WriteToStdin")
     });
 }
 
-fn asked_for(
-    instruction: &ScreenInstruction,
-    plugin: PluginId,
-    permission: PermissionType,
-) -> bool {
-    matches!(instruction, ScreenInstruction::RequestPluginPermissions(id, request)
-        if *id == plugin && request.permissions.contains(&permission))
+fn signalled(instruction: &ScreenInstruction, plugin: PluginId, marker: &str) -> bool {
+    matches!(instruction,ScreenInstruction::RenameTab{name,..} if name==format!("{} {marker}",plugin.get()).as_bytes())
 }
 
 /// §12.1: every launch path, with a plugin that declares a pane and one that does not. Only the
@@ -1330,8 +1283,7 @@ fn every_launch_path_gives_a_pane_only_to_a_plugin_that_declares_one() {
         for declared in [true, false] {
             let case = format!("{path:?}, declared={declared}");
             let session = Session::new();
-            let file = session.directory.path().join("path.scm");
-            std::fs::write(&file, path_source(declared)).unwrap();
+            let file = session.placement("path", declared);
             let answer = path.start(&session, &file);
             let gives_up_its_slot = !declared && path.asked() == Asked::Placed;
             if gives_up_its_slot {
@@ -1340,19 +1292,19 @@ fn every_launch_path_gives_a_pane_only_to_a_plugin_that_declares_one() {
                 });
             } else {
                 session.wait_for(&format!("{case}: the plugin runs"), |i| {
-                    asked_for(i, plugin, PermissionType::ReadApplicationState)
+                    signalled(i, plugin, "loaded")
                 });
             }
             if path.pipes() {
                 session.wait_for(&format!("{case}: the message is delivered"), |i| {
-                    asked_for(i, plugin, PermissionType::ChangeApplicationState)
+                    signalled(i, plugin, "pipe")
                 });
             }
             if !declared && !gives_up_its_slot {
                 render_barrier(&session, plugin, &case);
             }
             if declared && path.asked() != Asked::Parked {
-                wait_for_render_containing(&session.log, "path pane");
+                wait_for_render_containing(&session.log, "declared pane");
             }
             let answered = answer.map(self::answer);
             let log = session.log.lock().clone();
@@ -1401,11 +1353,7 @@ fn every_launch_path_gives_a_pane_only_to_a_plugin_that_declares_one() {
                     );
                     if asked == Asked::Placed {
                         assert!(
-                            !log.iter().any(|i| asked_for(
-                                i,
-                                plugin,
-                                PermissionType::ReadApplicationState
-                            )),
+                            !log.iter().any(|i| signalled(i, plugin, "loaded")),
                             "{case}: a plugin without its slot never runs"
                         );
                     }
@@ -1498,16 +1446,22 @@ fn a_headless_plugin_opens_panes_against_its_client() {
 fn a_headless_load_failure_is_toasted_once() {
     let session = Session::new();
     let failing = PluginId::new(0);
-    let launched = answer(session.launch(session.write(
-        "failing.scm",
-        "(define (load config) (error \"load exploded\"))",
-    )));
+    let path = session.placement("failed", false);
+    std::fs::write(
+        &path,
+        "runner \"exec\"\ncommand \"./peer\" \"marker\" \"fail:load exploded\"\n",
+    )
+    .unwrap();
+    let launched = answer(session.launch(RunPluginOrAlias::RunPlugin(RunPlugin {
+        location: RunPluginLocation::File(path),
+        ..Default::default()
+    })));
     assert_eq!(launched.error_message, None);
     session.wait_for("the failure is toasted", |i| {
         toast(i, failing, "failed to load") && toast(i, failing, "load exploded")
     });
     // Anything more the failure sends is on the channel before a later launch's pane.
-    answer(session.launch(session.write("declared.scm", DECLARED)));
+    answer(session.launch(session.peer("declared", true)));
     wait_for_render_containing(&session.log, "declared pane");
     let log = session.log.lock().clone();
     let toasts = log
@@ -1522,24 +1476,6 @@ fn a_headless_load_failure_is_toasted_once() {
 /// pane the event leaves out), and unsubscribes on any `CustomMessage`. It subscribes only once
 /// its permissions are granted, so no report can reach it before it may read one. `NAME` tells
 /// two copies apart. It declares a pane: unsubscribing then does not tell the plugin thread.
-const PANE_RENDER_SUBSCRIBER: &str = r#"
-(yinz-declare-pane)
-(define (line panes key)
-  (if (hash-contains? panes key) (car (hash-ref (hash-ref panes key) "viewport")) "-"))
-(define (say text) (yinz-command (hash "RenameTabWithId" (list 1 (string-append "NAME " text)))))
-(define (load config)
-  (yinz-then (yinz-wait-for-permissions (list "ReadPaneContents" "ChangeApplicationState"))
-    (lambda (ignored) (yinz-command (hash "Subscribe" (list "PaneRenderReport" "CustomMessage"))))))
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "PaneRenderReport"))
-    (let ((panes (hash-ref event "PaneRenderReport")))
-      (say (string-append "t1=" (line panes "terminal_1") " t2=" (line panes "terminal_2")))))
-  (when (and (hash? event) (hash-contains? event "CustomMessage"))
-    (yinz-command (hash "Unsubscribe" (list "PaneRenderReport")))
-    (say "unsubscribed"))
-  #f)
-(define (render rows cols) "")
-"#;
 
 fn pane_render_report(t1: &str, t2: &str) -> PluginInstruction {
     let mut report = yinz_types::data::PaneRenderReport::default();
@@ -1591,10 +1527,25 @@ fn pane_render_reports_follow_the_plugin_subscription_gate() {
         move |i: &ScreenInstruction| tab_names(std::slice::from_ref(i)) == [wanted.clone()]
     };
 
-    answer(session.launch(session.write(
-        "first.scm",
-        &PANE_RENDER_SUBSCRIBER.replace("NAME", "first"),
-    )));
+    let launch = |name: &str| {
+        let path = yinz_test_support::stage_sdk_peer(session.directory.path(), name, "");
+        std::fs::write(
+            path.join("plugin.kdl"),
+            format!(
+                r#"runner "exec"
+command "./peer" "report-tab" "{name}"
+permissions "ReadPaneContents" "ChangeApplicationState"
+pane
+"#
+            ),
+        )
+        .unwrap();
+        answer(session.launch(RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::File(path),
+            ..Default::default()
+        })));
+    };
+    launch("first");
     session.wait_for("the gate opening for the first subscriber", |i| {
         pane_render_gate(std::slice::from_ref(i)) == [true]
     });
@@ -1610,10 +1561,7 @@ fn pane_render_reports_follow_the_plugin_subscription_gate() {
         .unwrap();
     session.wait_for("only the changed pane", named("first", "t1=uno t2=-"));
 
-    answer(session.launch(session.write(
-        "second.scm",
-        &PANE_RENDER_SUBSCRIBER.replace("NAME", "second"),
-    )));
+    launch("second");
     session.wait_for(
         "the later subscriber's complete first event",
         named("second", "t1=uno t2=two"),

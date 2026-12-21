@@ -17536,7 +17536,7 @@ fn web_agents_close_protects_plugin_panes_that_teardown_would_close() {
     let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
     screen.close_pane_explicitly(PaneId::Terminal(TerminalId::new(1)), None);
     let plugins = super::agent_placement::plugin_capture(&mut screen);
-    let plugin = add_web_close_test_plugin(&mut screen, "file:/work/other.scm", true);
+    let plugin = add_web_close_test_plugin(&mut screen, "file:/work/other/plugin.kdl", true);
     let (tx, pty) = channels::unbounded();
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(tx));
     for tab in screen.core.tabs.values_mut() {

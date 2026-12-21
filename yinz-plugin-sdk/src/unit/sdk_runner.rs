@@ -349,6 +349,11 @@ mod native {
                     ..Default::default()
                 })?)
             },
+            Some("held-picker") => return Ok(run(super::finder::ExitPicker::default())?),
+            Some("failed-picker") => return Ok(run(super::finder::FailedPicker)?),
+            Some("palette-version") => {
+                return Ok(run(super::finder::Version(env::args().nth(2).unwrap()))?)
+            },
             Some("picker") => return Ok(run(super::finder::Picker::<false>::default())?),
             Some("focused") => return Ok(run(super::finder::Picker::<true>::default())?),
             Some("reader") => return Ok(run(super::finder::Reader::default())?),
@@ -366,14 +371,54 @@ mod native {
             Some("failed") => return Err("notification policy failed to start".into()),
             Some("unresponsive") => return Ok(run(super::notifications::Policy(0, true))?),
             Some("owner") => return Ok(run(super::peers::Owner::default())?),
+            Some("key-action") => return Ok(run(super::clients::KeyAction::default())?),
+            Some("samplebot" | "late") => return Ok(run(super::clients::ProviderPane::default())?),
+            Some("tab-child") => return Ok(run(super::clients::TabChild::default())?),
+            Some("subscriptions" | "both" | "startup-keys") => {
+                return Ok(run(super::peers::Subscriber(env::args().nth(1).unwrap()))?)
+            },
+            Some("scratch" | "poison") => return Ok(run(super::peers::Scratch::<false>)?),
+            Some("blocked-close" | "scratch-pane") => {
+                return Ok(run(super::peers::Scratch::<true>)?)
+            },
+            Some("size" | "ordered") => return Ok(run(super::peers::Size::default())?),
+            Some("events" | "bindings" | "mode" | "theme") => {
+                return Ok(run(super::peers::Events::default())?)
+            },
+            Some("storage") => return Ok(run(super::peers::Storage::default())?),
+            Some("pane-events") => return Ok(run(super::peers::Subscriber("PaneUpdate".into()))?),
+            Some("ready" | "cwd") => return Ok(run(super::peers::Ready::default())?),
+            Some("keys") => return Ok(run(super::peers::Subscriber("InitialKeybinds".into()))?),
+            Some("reports") => {
+                return Ok(run(super::peers::Subscriber("PaneRenderReport".into()))?)
+            },
+            Some("placed") => return Ok(run(super::peers::Placement::<true>)?),
+            Some("paneless") => return Ok(run(super::peers::Placement::<false>)?),
+            Some("load-error") => return Ok(run(super::peers::Marker("fail:failed load".into()))?),
+            Some("idle") => return Ok(run(super::peers::Marker("idle".into()))?),
+            Some("marker") => return Ok(run(super::peers::Marker(env::args().nth(2).unwrap()))?),
+            Some(
+                mode @ ("peer-failure" | "hold" | "owned" | "crash" | "claims" | "layout-import"),
+            ) => return Ok(run(super::peers::BridgeProbe(mode.into()))?),
+            Some("exit-hook") => {
+                return Ok(run(super::peers::TabReporter::<false>(String::new()))?)
+            },
+            Some("report-tab") => {
+                return Ok(run(super::peers::TabReporter::<true>(
+                    env::args().nth(2).unwrap(),
+                ))?)
+            },
+            Some("actor-batch" | "actor-pipe") => {
+                return Ok(run(super::peers::ActorProbe::default())?)
+            },
             Some("recipient") => {
                 return Ok(run(super::peers::Recipient::<false>(
-                    env::args().nth(2).unwrap(),
+                    env::args().nth(2).unwrap_or_default(),
                 ))?)
             },
             Some("declared") => {
                 return Ok(run(super::peers::Recipient::<true>(
-                    env::args().nth(2).unwrap(),
+                    env::args().nth(2).unwrap_or_default(),
                 ))?)
             },
             Some("layout-writer") => return Ok(run(super::commands::LayoutWriter::default())?),

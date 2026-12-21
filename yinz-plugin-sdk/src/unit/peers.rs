@@ -126,6 +126,15 @@ impl<const PANE: bool> Plugin for Recipient<PANE> {
         render: PANE,
         ..Capabilities::NONE
     };
+    fn load(&mut self, config: std::collections::BTreeMap<String, String>, _: &mut Host<'_>) {
+        if let Some(path) = std::env::args().nth(3) {
+            std::fs::write(path, &self.0).unwrap();
+        }
+        if let Some(greeting) = config.get("greeting") {
+            self.0.push(' ');
+            self.0.push_str(greeting);
+        }
+    }
     fn pipe(&mut self, msg: PipeMessage, h: &mut Host<'_>) -> bool {
         if let PipeSource::Cli(pipe) = msg.source
             && let Some(payload) = msg.payload
@@ -306,5 +315,416 @@ impl Plugin for Probe {
             self.presses,
             json!(self.tabs)
         )
+    }
+}
+
+pub struct Marker(pub String);
+impl Plugin for Marker {
+    fn load(&mut self, config: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        if self.0 == "reload" {
+            let version = std::env::args().nth(3).unwrap().parse::<usize>().unwrap();
+            h.log(&format!("RELOAD_STATE {}",json!({"version":version,"id":h.context().plugin.id,"greeting":config.get("greeting").cloned().unwrap_or_default()})));
+            return;
+        }
+        h.log(&self.0);
+        if let Some(error) = self.0.strip_prefix("fail:") {
+            if let Some(path) = std::env::args().nth(3) {
+                std::fs::write(path, error).unwrap();
+            }
+            panic!("{error}");
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Ready(bool);
+impl Plugin for Ready {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        if let Some(reason) = std::env::args().nth(2) {
+            panic!("{reason}");
+        }
+        h.raw_json(json!({"Subscribe":["ConfigWasWrittenToDisk"]}))
+            .unwrap();
+    }
+    fn update(&mut self, _: yinz_plugin_sdk::Event, _: &mut Host<'_>) -> bool {
+        self.0 = true;
+        true
+    }
+    fn render(&mut self, _: usize, _: usize, h: &mut Host<'_>) -> String {
+        if self.0 && std::env::args().nth(1).as_deref() == Some("cwd") {
+            let bytes = h.fs_read("/host/marker", None, None).unwrap();
+            return format!("size {};", String::from_utf8(bytes).unwrap());
+        }
+        if self.0 {
+            "size updated;"
+        } else {
+            "size ready;"
+        }
+        .into()
+    }
+}
+
+pub struct Subscriber(pub String);
+impl Plugin for Subscriber {
+    fn load(&mut self, config: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        match self.0.as_str() {
+            "subscriptions" => {
+                for op in ["Subscribe", "Unsubscribe"] {
+                    for event in ["PaneUpdate", "TabUpdate"] {
+                        h.raw_json(json!({(op):[event]})).unwrap();
+                    }
+                }
+            },
+            "both" => {
+                h.raw_json(json!({"Subscribe":["PaneUpdate","TabUpdate"]}))
+                    .unwrap();
+            },
+            "startup-keys" => {
+                assert_eq!(config["label"], "startup");
+                h.raw_json(json!({"Subscribe":["InitialKeybinds"]}))
+                    .unwrap();
+            },
+            event => {
+                h.raw_json(json!({"Subscribe":[event]})).unwrap();
+            },
+        }
+    }
+}
+
+pub struct Placement<const PANE: bool>;
+fn signal(h: &mut Host<'_>, name: &str) {
+    let label = format!("{} {name}", h.context().plugin.id);
+    h.raw_json(json!({"RenameTabWithId":[1,label]})).unwrap();
+}
+impl<const PANE: bool> Plugin for Placement<PANE> {
+    const CAPABILITIES: Capabilities = Recipient::<PANE>::CAPABILITIES;
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        if PANE {
+            h.command(C::SetSelectable(false)).unwrap();
+        } else {
+            h.raw_json(json!({"Subscribe":["CustomMessage"]})).unwrap();
+        }
+        signal(h, "loaded");
+    }
+    fn pipe(&mut self, _: PipeMessage, h: &mut Host<'_>) -> bool {
+        signal(h, "pipe");
+        false
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        if let yinz_plugin_sdk::Event::CustomMessage(name, _) = event {
+            match name.as_str() {
+                "close" => {
+                    h.command(C::CloseSelf).unwrap();
+                },
+                "hide" => {
+                    h.command(C::HideSelf).unwrap();
+                },
+                _ => signal(h, &name),
+            }
+        }
+        true
+    }
+    fn render(&mut self, _: usize, _: usize, _: &mut Host<'_>) -> String {
+        "declared pane".into()
+    }
+}
+
+#[derive(Default)]
+pub struct Storage(String);
+impl Plugin for Storage {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        let attr = json!({"name":"text","kind":"Text","indexed":false,"full_text":false,"required":false,"unique":false,"default":null});
+        h.raw_json(json!({"DataDefineEntity":{"namespace":null,"allow_destructive":false,"def":{"name":"item","version":1,"attrs":[attr]}}})).unwrap();
+        let catalog = h
+            .raw_json(json!({"DataCatalog":{"namespace":null}}))
+            .unwrap();
+        assert_eq!(catalog.as_array().unwrap().len(), 1);
+        let result=h.raw_json(json!({"DataFetch":{"request":{"namespace":null,"entity":"item","filter":null,"search":null,"sort":[],"select":["text","rev"],"limit":100,"offset":0,"after_id":null}}})).unwrap();
+        let rows = result["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        self.0 = format!("{}!", rows[0][0]["Text"].as_str().unwrap());
+        let rev = rows[0][1]["Int"].as_u64().unwrap();
+        h.raw_json(json!({"DataApply":{"namespace":null,"mutations":[{"Put":{"entity":"item","uid":"row","expect_rev":rev,"values":[["text",{"Text":self.0}]]}}]}})).unwrap();
+    }
+    fn render(&mut self, _: usize, _: usize, _: &mut Host<'_>) -> String {
+        format!("size {};", self.0)
+    }
+}
+
+pub struct Scratch<const PANE: bool>;
+impl<const PANE: bool> Plugin for Scratch<PANE> {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: PANE,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        h.raw_json(json!({"Subscribe":["BeforeClose"]})).unwrap();
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        if matches!(event, yinz_plugin_sdk::Event::BeforeClose) {
+            if std::env::args().nth(1).as_deref() == Some("blocked-close") {
+                h.raw_json(json!({"PaneTabs":{"Close":{"id":1}}})).unwrap();
+            }
+            for (src, dst) in [
+                ("/data/value", "/data/closed"),
+                ("/data/closed", "/cache/saved"),
+            ] {
+                let bytes = h
+                    .raw_json(json!({"FsRead":{"path":src,"max_bytes":null,"offset":null}}))
+                    .unwrap();
+                h.raw_json(json!({"FsWrite":{"path":dst,"contents":bytes,"append":false,"create_dirs":false}})).unwrap();
+            }
+        }
+        false
+    }
+    fn unload(&mut self, h: &mut Host<'_>) {
+        if std::env::args().nth(1).as_deref() == Some("poison") {
+            h.raw_json(json!({"FsWrite":{"path":"/cache/unloaded","contents":[1],"append":false,"create_dirs":false}})).unwrap();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Size(Option<String>);
+impl Plugin for Size {
+    const CAPABILITIES: Capabilities = Recipient::<true>::CAPABILITIES;
+    fn pipe(&mut self, msg: PipeMessage, h: &mut Host<'_>) -> bool {
+        if std::env::args().nth(1).as_deref() == Some("ordered")
+            && let PipeSource::Cli(pipe) = msg.source
+        {
+            h.command(C::CliPipeOutput(pipe.clone(), "callback".into()))
+                .unwrap();
+            self.0 = Some(pipe);
+        }
+        true
+    }
+    fn render(&mut self, rows: usize, cols: usize, h: &mut Host<'_>) -> String {
+        if let Some(pipe) = self.0.take() {
+            h.command(C::CliPipeOutput(pipe, "render".into())).unwrap();
+        }
+        format!("size {rows}x{cols};")
+    }
+}
+
+#[derive(Default)]
+pub struct Events(String, usize);
+impl Plugin for Events {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        if std::env::args().nth(1).as_deref() == Some("mode") {
+            h.raw_json(json!({"Subscribe":["ModeUpdate"]})).unwrap();
+        } else if std::env::args().nth(1).as_deref() == Some("theme") {
+            h.raw_json(json!({"Subscribe":["PluginConfigurationChanged"]}))
+                .unwrap();
+        } else if std::env::args().nth(1).as_deref() == Some("bindings") {
+            h.raw_json(json!({"Subscribe":["InitialKeybinds","CustomMessage","ModeUpdate"]}))
+                .unwrap();
+        }
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        let data = json!(event);
+        if std::env::args().nth(1).as_deref() == Some("mode") {
+            let mode = &data["ModeUpdate"];
+            assert_eq!(mode["base_mode"], "Tab");
+            assert!(!mode["keybinds"].as_array().unwrap().is_empty());
+            self.0 = "peer-mode".into();
+            h.raw_json(
+                json!({"RunAction":[{"SwitchModeForAllClients":{"input_mode":"Normal"}},{}]}),
+            )
+            .unwrap();
+        } else if let Some(change) = data.get("PluginConfigurationChanged") {
+            self.1 += 1;
+            self.0 = format!("{}/{}", change["theme"].as_str().unwrap(), self.1);
+        } else if let Some(change) = data.get("CellPixelSizeChanged") {
+            self.0 = format!("{}:{}", h.actor().id, change["width"]);
+        } else if let Some(change) = data.get("ClientTimezoneChanged") {
+            self.0 = format!(
+                "{}:{}:{}",
+                h.actor().id,
+                change["client_id"],
+                change["timezone"]
+            );
+        } else {
+            let pos = if data.get("CustomMessage").is_some() {
+                h.raw_json(json!({"Unsubscribe":["InitialKeybinds"]}))
+                    .unwrap();
+                2
+            } else if let Some(mode) = data.get("ModeUpdate") {
+                let maps = &mode["keybinds"];
+                assert_eq!(maps[0][0], "Normal");
+                assert_eq!(maps[0][1][0][0]["bare_key"]["Char"], "r");
+                3
+            } else {
+                match data["InitialKeybinds"][0][1][0][0]["bare_key"]["Char"].as_str() {
+                    Some("a") => 1,
+                    Some("r") => 4,
+                    Some("s") => 5,
+                    _ => panic!("{data}"),
+                }
+            };
+            h.raw_json(json!({"ShowCursor":[pos,pos]})).unwrap();
+            return false;
+        }
+        true
+    }
+    fn render(&mut self, _: usize, _: usize, _: &mut Host<'_>) -> String {
+        if std::env::args().nth(1).as_deref() == Some("mode") {
+            self.0.clone()
+        } else {
+            format!("size {};", self.0)
+        }
+    }
+}
+
+pub struct BridgeProbe(pub String);
+impl Plugin for BridgeProbe {
+    const CAPABILITIES: Capabilities = Capabilities {
+        pipe: true,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        match self.0.as_str() {
+            "peer-failure" => assert_ne!(
+                h.raw_json(json!("GetPluginIds")).unwrap()["client_id"],
+                2,
+                "peer two failed"
+            ),
+            "crash" => assert!(
+                !std::env::current_exe()
+                    .unwrap()
+                    .with_file_name("fail")
+                    .exists(),
+                "attachment failed"
+            ),
+            "hold" => {
+                h.raw_json(json!({"Subscribe":["CustomMessage"]})).unwrap();
+            },
+            "layout-import" | "claims" => {
+                h.raw_json(json!({"Subscribe":["CustomMessage","InputReceived"]}))
+                    .unwrap();
+            },
+            _ => {},
+        }
+    }
+    fn pipe(&mut self, msg: PipeMessage, h: &mut Host<'_>) -> bool {
+        let PipeSource::Cli(id) = msg.source else {
+            panic!("expected CLI pipe")
+        };
+        match self.0.as_str() {
+            "crash" => panic!("failed pipe"),
+            "hold" => {
+                h.command(C::BlockCliPipeInput(id.clone())).unwrap();
+                h.command(C::CliPipeOutput(id, "reply before retirement".into()))
+                    .unwrap();
+            },
+            "owned" => {
+                let ids = h.raw_json(json!("GetPluginIds")).unwrap();
+                assert_eq!(ids["plugin_id"], 41);
+                assert_eq!(ids["client_id"], 2);
+                output(h, id, msg.payload.unwrap());
+            },
+            _ => panic!("unexpected pipe"),
+        }
+        false
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        use yinz_plugin_sdk::Event;
+        match (self.0.as_str(),event){
+            ("hold",Event::CustomMessage(..))=>panic!("retire this runtime"),
+            ("claims",Event::CustomMessage(..))|("layout-import",Event::InputReceived)=>{h.raw_json(json!("GetPluginIds")).unwrap();}
+            ("layout-import",Event::CustomMessage(..))=>assert_eq!(h.raw_json(json!({"NewTabsWithLayout":r#"layout { tab name="first" { pane; }; tab name="second" { pane; }; }"#})).unwrap(),json!([27,12])),
+            _=>panic!("filtered event reached guest"),
+        }
+        false
+    }
+}
+
+pub struct TabReporter<const PANE: bool>(pub String);
+impl<const PANE: bool> Plugin for TabReporter<PANE> {
+    const CAPABILITIES: Capabilities = Capabilities {
+        render: PANE,
+        ..Capabilities::NONE
+    };
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        let events = if PANE {
+            json!(["PaneRenderReport", "CustomMessage"])
+        } else {
+            json!(["Hook"])
+        };
+        h.raw_json(json!({"Subscribe":events})).unwrap();
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        use yinz_plugin_sdk::{
+            types::{
+                data::{HookPayload, PaneId},
+                internal_ids::TerminalId,
+            },
+            Event,
+        };
+        let name = match event {
+            Event::Hook {
+                point,
+                payload: HookPayload::PaneExit { pane_id, .. },
+            } => format!("{point}:{}", pane_id.get()),
+            Event::PaneRenderReport(panes) => {
+                let line = |id| {
+                    panes
+                        .get(&PaneId::Terminal(TerminalId::new(id)))
+                        .map_or("-", |p| p.viewport[0].as_str())
+                };
+                format!("{} t1={} t2={}", self.0, line(1), line(2))
+            },
+            Event::CustomMessage(..) => {
+                h.raw_json(json!({"Unsubscribe":["PaneRenderReport"]}))
+                    .unwrap();
+                format!("{} unsubscribed", self.0)
+            },
+            _ => return false,
+        };
+        h.raw_json(json!({"RenameTabWithId":[1,name]})).unwrap();
+        false
+    }
+}
+
+#[derive(Default)]
+pub struct ActorProbe(Vec<String>);
+impl Plugin for ActorProbe {
+    const CAPABILITIES: Capabilities = Recipient::<true>::CAPABILITIES;
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        if std::env::args().nth(1).as_deref() == Some("actor-batch") {
+            h.raw_json(json!({"Subscribe":["RunCommandOutput"]}))
+                .unwrap();
+        }
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        if let yinz_plugin_sdk::Event::RunCommandOutput { data, .. } = event {
+            self.0.push(format!("{}:{}", h.actor().id, data[0]));
+            return true;
+        }
+        false
+    }
+    fn pipe(&mut self, msg: PipeMessage, h: &mut Host<'_>) -> bool {
+        assert_eq!(h.actor().id, 3);
+        assert_eq!(h.raw_json(json!("GetPluginIds")).unwrap()["client_id"], 3);
+        assert_ne!(msg.name, "error", "pipe callback failed");
+        msg.name == "render"
+    }
+    fn render(&mut self, _: usize, _: usize, h: &mut Host<'_>) -> String {
+        if self.0.is_empty() {
+            format!("rendered for {}", h.actor().id)
+        } else {
+            self.0.join(",")
+        }
     }
 }

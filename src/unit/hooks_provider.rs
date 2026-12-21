@@ -1,4 +1,4 @@
-//! Provider hooks use the same CLI path for Scheme files and manifests.
+//! Provider hooks use the same CLI path for static manifest descriptors.
 use std::{
     path::Path,
     process::{Command, Output},
@@ -40,16 +40,24 @@ fn success(output: Output) -> String {
 
 fn provider(path: &Path, hook_path: &str, content: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!(
-        "(define agent-provider (hash \"kind\" \"fixture-hooks\" \"executable\" \"/usr/bin/true\" \"hooks\" (list (hash \"path\" {hook_path:?} \"content\" {content:?} \"marker\" \"fixture-hook\"))))"
-    )).unwrap();
+    yinz_test_support::write_warm_script(&path.with_file_name("runner"), "exit 1");
+    std::fs::write(
+        path,
+        "runner \"exec\"\ncommand \"./runner\"\nagent-provider \"./provider.json\"\n",
+    )
+    .unwrap();
+    let descriptor = serde_json::json!({
+        "kind": "fixture-hooks", "executable": "/usr/bin/true",
+        "hooks": [{"path": hook_path, "content": content, "marker": "fixture-hook"}]
+    });
+    std::fs::write(path.with_file_name("provider.json"), descriptor.to_string()).unwrap();
 }
 
 #[test]
 fn hooks_provider_custom_source_installs_checks_and_removes_owned_hooks() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let source = root.join("custom.scm");
+    let source = root.join("custom/plugin.kdl");
     provider(
         &source,
         "fixture/hook.sh",
@@ -96,7 +104,7 @@ fn hooks_provider_custom_source_installs_checks_and_removes_owned_hooks() {
 fn hooks_provider_project_rejection_and_all_failure_isolation_are_preserved() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let source = root.join("custom.scm");
+    let source = root.join("custom/plugin.kdl");
     provider(&source, "fixture/hook", "fixture-hook\n");
     for agent in [source.to_str().unwrap(), "opencode", "OpenCode"] {
         for flag in ["--project", "--project-dir"] {
@@ -217,6 +225,7 @@ fn retired_provider_hooks_are_untouched() {
     for (path, text) in files {
         let path = old.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        yinz_test_support::write_warm_script(&path.with_file_name("runner"), "exit 1");
         std::fs::write(path, text).unwrap();
     }
     let stale = root.join("data/plugins/builtins/agent-opencode.scm");

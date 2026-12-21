@@ -823,15 +823,17 @@ fn named_first_run_loads_a_site_plugin_by_relative_file_url() {
     let site = &inputs.system_config_dir;
     fs::create_dir_all(site.join("plugins")).unwrap();
     fs::create_dir_all(site.join("config.d")).unwrap();
+    let manifest =
+        yinz_test_support::stage_sdk_peer(&site.join("plugins"), "site", "").join("plugin.kdl");
     fs::write(
-        site.join("plugins/site.scm"),
-        r#"(define (load config) (yinz-log "SITE_WORKER_READY"))"#,
+        manifest,
+        "runner \"exec\"\ncommand \"./peer\" \"marker\" \"SITE_WORKER_READY\"\n",
     )
     .unwrap();
     fs::write(
         site.join("config.d/site.kdl"),
         r#"detachable_panes false
-load_plugins clear-defaults=true { "file:site.scm"; }"#,
+load_plugins clear-defaults=true { "file:site/plugin.kdl"; }"#,
     )
     .unwrap();
     let paths = RuntimePaths::resolve(&inputs).unwrap();
@@ -914,16 +916,19 @@ load_plugins clear-defaults=true { "file:site.scm"; }"#,
     let main = selection.config.main.unwrap();
     assert!(main.is_file());
     // A managed reconfigure sends the directory to the plugin host again.
+    let manifest =
+        yinz_test_support::stage_sdk_peer(&site.join("plugins"), "second", "").join("plugin.kdl");
     fs::write(
-        site.join("plugins/second.scm"),
-        r#"(define (load config) (yinz-log "SECOND_SITE_WORKER_READY"))"#,
+        manifest,
+        "runner \"exec\"\ncommand \"./peer\" \"marker\" \"SECOND_SITE_WORKER_READY\"\n",
     )
     .unwrap();
     let user_plugins = main.parent().unwrap().join("plugins");
     fs::create_dir(&user_plugins).unwrap();
+    let manifest = yinz_test_support::stage_sdk_peer(&user_plugins, "mine", "").join("plugin.kdl");
     fs::write(
-        user_plugins.join("mine.scm"),
-        r#"(define (load config) (yinz-log "USER_WORKER_READY"))"#,
+        manifest,
+        "runner \"exec\"\ncommand \"./peer\" \"marker\" \"USER_WORKER_READY\"\n",
     )
     .unwrap();
     f.action(
@@ -933,7 +938,7 @@ load_plugins clear-defaults=true { "file:site.scm"; }"#,
             "--write",
             "--kdl",
             r#"default_mode "locked"
-load_plugins { "file:second.scm"; "file:mine.scm"; }"#,
+load_plugins { "file:second/plugin.kdl"; "file:mine/plugin.kdl"; }"#,
         ],
     );
     wait_for_plugin("SECOND_SITE_WORKER_READY");

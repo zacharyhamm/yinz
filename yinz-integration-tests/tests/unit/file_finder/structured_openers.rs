@@ -16,42 +16,21 @@ fn is_reader(pane: &PaneListEntry, url: &str) -> bool {
         || pane.pane_info.process.plugin_url.as_deref() == Some(display.as_str())
 }
 
-fn receiver(root: &Path) -> String {
-    let path = root.join("reader '雪,%2C.scm");
+fn receiver(root: &Path, granted: bool) -> String {
+    let dir = yinz_test_support::stage_sdk_peer(root, "reader", "");
+    let path = root.join("reader '雪,%2C");
+    std::fs::rename(dir, &path).unwrap();
+    let grants = if granted {
+        r#"permissions "ChangeApplicationState""#
+    } else {
+        ""
+    };
     std::fs::write(
-        &path,
-        r#"
-(yinz-declare-pane)
-(define ready (yinz-deferred))
-(define payload "")
-(define source "")
-(define count 0)
-(define settings "")
-(define (load config)
-  (set! settings (if (hash-contains? config "fit") (hash-ref config "fit") ""))
-  (yinz-command (hash "Subscribe" '("Key")))
-  (yinz-catch
-    (yinz-then (yinz-wait-for-permissions '("ChangeApplicationState"))
-      (lambda (ignored) (yinz-resolve! ready #t)))
-    (lambda (failure) (yinz-resolve! ready #f))))
-(define (pipe message)
-  (yinz-then ready (lambda (granted)
-    (if granted
-      (begin
-        (set! payload (hash-ref message "payload"))
-        (set! source (yinz-json-string (hash-ref message "source")))
-        (set! count (+ count 1)))
-      (set! payload "DENIED"))
-    #t)))
-(define (update event)
-  (when (and (hash? event) (hash-contains? event "Key")
-             (equal? (hash-ref (hash-ref event "Key") "bare_key") (hash "Char" "h")))
-    (yinz-command "HideSelf")) #t)
-(define (render rows columns)
-  (string-append "RECEIVED " (number->string count) " " settings "\n" payload "\nSOURCE " source))
-"#,
+        path.join("plugin.kdl"),
+        format!("runner \"exec\"\ncommand \"./peer\" \"reader\"\npane\n{grants}\n"),
     )
     .unwrap();
+    let path = path.join("plugin.kdl");
     url::Url::from_file_path(&path).unwrap().to_string()
 }
 
@@ -67,7 +46,7 @@ fn session(json: &str, aliases: &str) -> TestSession {
 #[test]
 fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
     let root = tempfile::tempdir().unwrap();
-    let url = receiver(root.path());
+    let url = receiver(root.path(), true);
     let mut yinz = session(
         r#"{"pdf":{"plugin":"reader"}}"#,
         &format!("reader location={url:?} {{ fit \"width\"; }}"),
@@ -84,8 +63,8 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
         .unwrap()
         .to_owned();
     choose(&yinz, &finder, chosen);
-    yinz.wait_until("reader asks for its own permissions", |g| {
-        g.contains("Plugin permissions")
+    yinz.wait_until("reader receives the selection", |g| {
+        g.contains("RECEIVED 1 width")
     });
     assert_retired(&yinz, &finder);
     let pending: Vec<_> = panes(&yinz)
@@ -95,7 +74,6 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
     assert_eq!(pending.len(), 1);
     assert!(pending[0].pane_info.focus.is_floating);
     assert!(matches!(pending[0].pane_info.id, PaneId::Plugin(_)));
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until(
         "reader receives exact raw path after permission grant",
         |g| g.contains(chosen) && g.contains("RECEIVED 1 width"),
@@ -237,16 +215,12 @@ fn structured_argv_reaches_the_terminal_without_shell_parsing() {
 #[test]
 fn reader_permission_denial_and_missing_source_leave_no_finder() {
     let root = tempfile::tempdir().unwrap();
-    let url = receiver(root.path());
+    let url = receiver(root.path(), false);
     let json = serde_json::json!({"pdf": {"plugin": url}}).to_string();
     let mut yinz = session(&json, "");
     let finder = open_finder(&yinz);
     choose(&yinz, &finder, "/tmp/denied.pdf");
-    yinz.wait_until("reader permission prompt", |g| {
-        g.contains("Plugin permissions")
-    });
     assert_retired(&yinz, &finder);
-    yinz.send_stdin(b"\x1b");
     yinz.wait_until("receiver handles denial", |g| g.contains("DENIED"));
     yinz.quit();
 
@@ -399,7 +373,7 @@ load_plugins clear-defaults=true {{ "reader"; }}
 #[test]
 fn message_only_missing_reader_fails_without_a_cold_launch() {
     let root = tempfile::tempdir().unwrap();
-    let url = receiver(root.path());
+    let url = receiver(root.path(), true);
     let mut yinz = session(
         r#"{"pdf":{"plugin":"reader","delivery":"message"}}"#,
         &format!("reader location={url:?}"),

@@ -606,35 +606,15 @@ fn steel_multipane_reserves_launch_slots_keeps_exit_in_place_and_removes_a_faile
 }
 
 #[test]
-fn native_pane_tabs_mix_fixture_and_scheme_and_retain_hidden_state() {
+fn native_pane_tabs_retain_hidden_state() {
     let directory = tempfile::tempdir().unwrap();
-    let plugin = directory.path().join("tab-child.scm");
-    let failing = directory.path().join("later.scm");
-    fs::write(
-        &plugin,
-        r#"
-(yinz-declare-pane)
-(define count 0) (define hides 0) (define hidden #f) (define updates 0) (define ready #f)
-(define (load configuration)
-  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState"))
-    (lambda (_) (yinz-command (hash "Subscribe" '("Key" "Visible" "PaneUpdate")))
-      (set! ready #t) (yinz-request-render))))
-(define (update event)
-  (when (hash? event)
-    (when (hash-contains? event "Key")
-      (define bare (hash-ref (hash-ref event "Key") "bare_key"))
-      (if (and (hash? bare) (equal? (and (hash-contains? bare "Char") (hash-ref bare "Char")) "c")) (yinz-command "CloseSelf")
-          (set! count (+ count 1))))
-    (when (hash-contains? event "Visible")
-      (set! hidden (not (hash-ref event "Visible"))) (when hidden (set! hides (+ hides 1))))
-    (when (and (hash-contains? event "PaneUpdate") hidden) (set! updates (+ updates 1)))) #t)
-(define (render rows columns)
-  (if ready
-    (string-append "SCHEME keys=" (number->string count) " hides=" (number->string hides) " hidden_updates=" (number->string updates))
-    "Waiting for permissions"))
-"#,
-    )
-    .unwrap();
+    let fixture = yinz_test_support::stage_sdk_peer(directory.path(), "watch", "pane");
+    let plugin = yinz_test_support::stage_sdk_peer(
+        directory.path(),
+        "tab-child",
+        "pane\npermissions \"ReadApplicationState\"",
+    );
+    let failing = directory.path().join("retry/plugin.kdl");
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config_dir(directory.path().to_owned())
         .with_config("load_plugins clear-defaults=true {}")
@@ -643,66 +623,59 @@ fn native_pane_tabs_mix_fixture_and_scheme_and_retain_hidden_state() {
 layout {{
     pane tabbed=true {{
         pane name="Fixture" {{ plugin location="file:{}"; }}
-        pane name="Scheme" {{ plugin location="file:{}"; }}
+        pane name="SDK" {{ plugin location="file:{}"; }}
         pane name="Retry" {{ plugin location="file:{}"; }}
     }}
 }}
 "#,
-            yinz_integration_tests::test_env::fixture_plugin_path().display(),
+            fixture.display(),
             plugin.display(),
             failing.display()
         )))
         .start();
-    yinz.wait_until("Fixture requests its own permissions", |grid| {
-        grid.contains(" Fixture │") && grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
     yinz.wait_until("native bar over Fixture content", |grid| {
-        grid.contains(" Fixture │") && grid.contains("Received events")
+        grid.contains(" Fixture │") && grid.contains("before departure")
     });
     yinz.run_cli_action(CliAction::NextPaneTab);
-    yinz.wait_until("selected child requests its own permissions", |grid| {
-        grid.contains(" Scheme │") && grid.contains("Plugin permissions")
-    });
-    yinz.send_stdin(b"\t\r");
-    yinz.wait_until("Scheme loaded in the selected slot", |grid| {
-        grid.contains("SCHEME keys=0")
+    yinz.wait_until("SDK loaded in the selected slot", |grid| {
+        grid.contains("SDK keys=0")
     });
     yinz.send_stdin(b"x");
-    yinz.wait_until("content input reaches Scheme", |grid| {
-        grid.contains("SCHEME keys=1")
+    yinz.wait_until("content input reaches SDK", |grid| {
+        grid.contains("SDK keys=1")
     });
     yinz.run_cli_action(CliAction::PreviousPaneTab);
     yinz.wait_until("Fixture retained", |grid| {
-        grid.contains(" Fixture │") && grid.contains("Received events")
+        grid.contains(" Fixture │") && grid.contains("before departure")
     });
     yinz.run_cli_action(CliAction::NextPaneTab);
     yinz.wait_until(
         "hidden child retained its state and received visibility",
-        |grid| grid.contains("SCHEME keys=1 hides=1") && !grid.contains("hidden_updates=0"),
+        |grid| grid.contains("SDK keys=1 hides=1") && !grid.contains("hidden_updates=0"),
     );
     yinz.run_cli_action(CliAction::FocusPaneTabs);
     yinz.send_stdin(b"\x1b[Dj?\x1b[C\rx");
     yinz.wait_until("only the key after Enter reaches content", |grid| {
-        grid.contains("SCHEME keys=2 hides=1")
+        grid.contains("SDK keys=2 hides=1")
     });
     yinz.send_stdin(b"c");
     yinz.wait_until(
         "a child can close without removing its fixed slot",
-        |grid| grid.contains(" Scheme │") && grid.contains("Closed (r: reopen)"),
+        |grid| grid.contains(" SDK │") && grid.contains("Closed (r: reopen)"),
     );
     yinz.send_stdin(b"r");
     yinz.wait_until("closed child reopens as a fresh instance", |grid| {
-        grid.contains("SCHEME keys=0")
+        grid.contains("SDK keys=0")
     });
     yinz.run_cli_action(CliAction::NextPaneTab);
     yinz.wait_until(
         "a failed child exposes retry without losing the bar",
         |grid| grid.contains(" Retry │") && grid.contains("r: retry"),
     );
+    yinz_test_support::stage_sdk_peer(directory.path(), "retry", "");
     fs::write(
         &failing,
-        "(yinz-declare-pane) (define (render rows columns) \"RETRY SUCCEEDED\")",
+        "runner \"exec\"\ncommand \"./peer\" \"declared\" \"RETRY SUCCEEDED\"\npane\n",
     )
     .unwrap();
     yinz.send_stdin(b"r");
@@ -712,11 +685,11 @@ layout {{
     yinz.run_cli_action(CliAction::PreviousPaneTab);
     let peer = yinz.attach_client(TERMINAL_SIZE);
     peer.wait_until("new client sees the shared selection", |grid| {
-        grid.contains(" Scheme │") && grid.contains("SCHEME keys=0")
+        grid.contains(" SDK │") && grid.contains("SDK keys=0")
     });
     yinz.run_cli_action(CliAction::PreviousPaneTab);
     peer.wait_until("selection changes for both clients", |grid| {
-        grid.contains(" Fixture │") && grid.contains("Received events")
+        grid.contains(" Fixture │") && grid.contains("before departure")
     });
     peer.quit();
     yinz.quit();
@@ -1171,8 +1144,7 @@ fn steel_palette_loading_row_gives_way_to_the_first_result() {
 fn background_startup_rejections_leave_lifecycle_commands_usable() {
     use yinz_types::cli::{PluginOperation as Op, PluginState};
     let directory = tempfile::tempdir().unwrap();
-    let plugin = directory.path().join("valid.scm");
-    fs::write(&plugin, "(void)").unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(directory.path(), "idle", "").join("plugin.kdl");
     // A retired builtin's source can outlive the upgrade. It must never be evaluated.
     let data = tempfile::tempdir().unwrap();
     yinz_runtime::builtin_generation::install(data.path()).unwrap();
@@ -1271,119 +1243,137 @@ fn steel_palette_completion_notifies_above_its_result_view() {
 fn live_new_tab(kind: &str, permission: &str) {
     use serde_json::json;
     use yinz_types::data::{PaneId, PaneListEntry};
-    let root = tempfile::tempdir().unwrap();
-    let target = root.path().join("target.scm");
-    fs::write(
-        &target,
-        r#"(yinz-declare-pane) (define (render rows columns) "NEW TARGET READY")"#,
-    )
-    .unwrap();
-    let command = match kind {
-        "OpenCommandPaneInNewTab" => json!({(kind):[{"path":"/usr/bin/true"},{}]}),
-        "OpenEditorPaneInNewTab" => json!({(kind):[{"path":"/host/notes.txt"},{}]}),
-        "OpenPluginPaneInNewTab" => {
-            json!({(kind):{"plugin_url":format!("file:{}",target.display()),"configuration":{},"context":{}}})
-        },
-        _ => unreachable!(),
-    };
-    let source = root.path().join("opener.scm");
-    fs::write(&source,format!(r#"
-(yinz-declare-pane)
-(define command (yinz-json-parse {}))
-(define (load configuration)
-  (define refusal (with-handler (lambda (failure) (error-object-message failure)) (yinz-command command)))
-  (yinz-then (yinz-wait-for-permissions '("{permission}" "ChangeApplicationState"))
-    (lambda (_)
-      (define own (hash "Plugin" (hash-ref (yinz-command "GetPluginIds") "plugin_id")))
-      (define reply (yinz-command command))
-      (yinz-set-pane-metadata! own "test.launch" (list refusal reply)))))
-(define (render rows columns) "opener")
-"#,json!(command.to_string()))).unwrap();
-    let mut session = TestRunner::new(TERMINAL_SIZE)
-        .with_config_dir(root.path().to_owned())
-        .with_config("load_plugins clear-defaults=true {}")
-        .with_layout(LayoutInfo::Stringified(format!(
-            "layout {{ tab {{ pane {{ plugin location=\"file:{}\"; }}; }}; }}",
-            source.display()
-        )))
-        .start();
-    let inventory = || {
-        let (status, raw) = session.run_cli_action_reporting(CliAction::ListPanes {
-            tab: true,
-            command: false,
-            state: true,
-            geometry: false,
-            all: true,
-            json: true,
-        });
-        assert_eq!(status, 0, "{raw}");
-        serde_json::from_str::<Vec<PaneListEntry>>(&raw).unwrap()
-    };
-    session.wait_until("launch permissions", |s| s.contains("Plugin permissions"));
-    let initial = inventory();
-    assert_eq!(initial.len(), 1);
-    session.send_stdin(b"\t\r");
-    let pty = if kind == "OpenPluginPaneInNewTab" {
-        session.wait_until("loaded plugin in new tab", |s| {
-            s.contains("NEW TARGET READY")
-        });
-        None
-    } else {
-        let pane = session.expect_pty_spawn();
-        if kind == "OpenCommandPaneInNewTab" {
-            pane.wait_for_command("/usr/bin/true");
+    for granted in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let target = yinz_test_support::stage_sdk_peer(root.path(), "target", "");
+        let loaded = root.path().join("target-loaded");
+        fs::write(
+            target.join("plugin.kdl"),
+            format!(
+                r#"runner "exec"
+command "./peer" "declared" "NEW TARGET READY" {loaded:?}
+pane
+"#
+            ),
+        )
+        .unwrap();
+        let command = match kind {
+            "OpenCommandPaneInNewTab" => json!({(kind):[{"path":"/usr/bin/true"},{}]}),
+            "OpenEditorPaneInNewTab" => json!({(kind):[{"path":"/host/notes.txt"},{}]}),
+            "OpenPluginPaneInNewTab" => {
+                json!({(kind):{"plugin_url":format!("file:{}",target.display()),"configuration":{},"context":{}}})
+            },
+            _ => unreachable!(),
+        };
+        let source = yinz_test_support::stage_sdk_peer(root.path(), "opener", "");
+        let extra = if granted {
+            format!(" {permission:?}")
         } else {
-            assert!(
-                matches!(pane.terminal_action(),Some(yinz_types::input::command::TerminalAction::OpenFile(file)) if file.path.ends_with("notes.txt"))
-            );
-        }
-        Some(pane)
-    };
-    // The new tab owns focus. Observe the original caller via correlated CLI
-    // snapshots so this doesn't depend on it receiving another render.
-    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
-    loop {
-        let panes = inventory();
-        let caller = panes
-            .iter()
-            .find(|p| p.pane_info.id == initial[0].pane_info.id)
-            .unwrap();
-        if let Some(outcome) = caller.pane_info.metadata.get("test.launch") {
-            assert_eq!(panes.len(), 2);
-            let created = panes.iter().find(|p| p.tab_id != caller.tab_id).unwrap();
-            let pane_id = if let Some(handle) = &pty {
-                assert_eq!(created.pane_info.id, PaneId::Terminal(handle.terminal_id()));
-                json!({"Terminal":handle.terminal_id()})
+            String::new()
+        };
+        fs::write(source.join("plugin.kdl"),format!("runner \"exec\"\ncommand \"./peer\" \"key-action\" \"opener\" {}\npane\npermissions \"ChangeApplicationState\"{extra}\n",json!(command.to_string()))).unwrap();
+        let mut session = TestRunner::new(TERMINAL_SIZE)
+            .with_config_dir(root.path().to_owned())
+            .with_config("load_plugins clear-defaults=true {}")
+            .with_layout(LayoutInfo::Stringified(format!(
+                "layout {{ tab {{ pane {{ plugin location=\"file:{}\"; }}; }}; }}",
+                source.display()
+            )))
+            .start();
+        let inventory = || {
+            let (status, raw) = session.run_cli_action_reporting(CliAction::ListPanes {
+                tab: true,
+                command: false,
+                state: true,
+                geometry: false,
+                all: true,
+                json: true,
+            });
+            assert_eq!(status, 0, "{raw}");
+            serde_json::from_str::<Vec<PaneListEntry>>(&raw).unwrap()
+        };
+        session.wait_until("opener ready", |s| s.contains("opener"));
+        let initial = inventory();
+        assert_eq!(initial.len(), 1);
+        session.send_stdin(b"x");
+        let pty = if !granted {
+            None
+        } else if kind == "OpenPluginPaneInNewTab" {
+            session.wait_until("loaded plugin in new tab", |s| {
+                s.contains("NEW TARGET READY")
+            });
+            None
+        } else {
+            let pane = session.expect_pty_spawn();
+            if kind == "OpenCommandPaneInNewTab" {
+                pane.wait_for_command("/usr/bin/true");
             } else {
-                let PaneId::Plugin(id) = created.pane_info.id else {
-                    panic!()
+                assert!(
+                    matches!(pane.terminal_action(),Some(yinz_types::input::command::TerminalAction::OpenFile(file)) if file.path.ends_with("notes.txt"))
+                );
+            }
+            Some(pane)
+        };
+        // The new tab owns focus. Observe the original caller via correlated CLI
+        // snapshots so this doesn't depend on it receiving another render.
+        let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+        loop {
+            let panes = inventory();
+            let caller = panes
+                .iter()
+                .find(|p| p.pane_info.id == initial[0].pane_info.id)
+                .unwrap();
+            if let Some(outcome) = caller.pane_info.metadata.get("test.launch") {
+                if !granted {
+                    let error = outcome.as_str().unwrap();
+                    assert!(
+                        error.contains(kind) && error.contains(permission),
+                        "{error}"
+                    );
+                    assert_eq!(panes.len(), 1);
+                    assert_eq!(caller.tab_id, initial[0].tab_id);
+                    assert!(
+                        !error.contains("pane_id") && !error.contains("tab_id"),
+                        "{error}"
+                    );
+                    session.assert_no_pty_spawn();
+                    assert!(!loaded.exists());
+                    break;
+                }
+                assert_eq!(panes.len(), 2);
+                let created = panes.iter().find(|p| p.tab_id != caller.tab_id).unwrap();
+                let pane_id = if let Some(handle) = &pty {
+                    assert_eq!(created.pane_info.id, PaneId::Terminal(handle.terminal_id()));
+                    json!({"Terminal":handle.terminal_id()})
+                } else {
+                    assert_eq!(fs::read_to_string(&loaded).unwrap(), "NEW TARGET READY");
+                    let PaneId::Plugin(id) = created.pane_info.id else {
+                        panic!()
+                    };
+                    json!({"Plugin":id})
                 };
-                json!({"Plugin":id})
-            };
-            assert_eq!(
-                *outcome,
-                json!([format!("'{kind}' requires '{permission}'; request it with RequestPluginPermissions"),{"pane_id":pane_id,"tab_id":created.tab_id}])
+                assert_eq!(*outcome, json!({"pane_id":pane_id,"tab_id":created.tab_id}));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing launch outcome: {panes:?}"
             );
-            break;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "missing launch outcome: {panes:?}"
-        );
+        session.quit();
     }
-    session.quit();
 }
 
 #[test]
-fn steel_command_new_tab_returns_created_terminal_and_tab() {
+fn manifest_command_new_tab_returns_created_terminal_and_tab() {
     live_new_tab("OpenCommandPaneInNewTab", "RunCommands");
 }
 #[test]
-fn steel_plugin_new_tab_returns_created_plugin_and_tab() {
+fn manifest_plugin_new_tab_returns_created_plugin_and_tab() {
     live_new_tab("OpenPluginPaneInNewTab", "OpenTerminalsOrPlugins");
 }
 #[test]
-fn steel_editor_new_tab_returns_created_terminal_and_tab() {
+fn manifest_editor_new_tab_returns_created_terminal_and_tab() {
     live_new_tab("OpenEditorPaneInNewTab", "OpenFiles");
 }
 
@@ -1414,5 +1404,65 @@ fn actor_call_stationary_shared_redraw() {
             && !grid.contains("GRID-READY!")
     });
     other.quit();
+    yinz.quit();
+}
+
+#[test]
+fn steel_new_tab_refusals_explain_how_to_request_permissions() {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("refusals.scm");
+    let mut source = String::from(
+        r#"
+(yinz-declare-pane)
+(define state "waiting")
+(define (check command expected)
+  (define refusal (with-handler (lambda (failure) (error-object-message failure))
+    (yinz-command (yinz-json-parse command))))
+  (unless (equal? refusal expected) (error refusal)))
+(define (load config)
+"#,
+    );
+    for (name, grant, args) in [
+        (
+            "OpenCommandPaneInNewTab",
+            "RunCommands",
+            serde_json::json!([{"path":"/usr/bin/true"},{}]),
+        ),
+        (
+            "OpenEditorPaneInNewTab",
+            "OpenFiles",
+            serde_json::json!([{"path":"/host/notes.txt"},{}]),
+        ),
+        (
+            "OpenPluginPaneInNewTab",
+            "OpenTerminalsOrPlugins",
+            serde_json::json!({"plugin_url":"yinz:strider","configuration":{},"context":{}}),
+        ),
+    ] {
+        let command = serde_json::json!({(name):args}).to_string();
+        source.push_str(&format!("(check {command:?} \"'{name}' requires '{grant}'; request it with RequestPluginPermissions\")\n"));
+    }
+    source.push_str(
+        r#"
+  (yinz-then (yinz-wait-for-permissions '("OpenFiles"))
+    (lambda (_) (set! state "REFUSALS CHECKED") #t)))
+(define (render rows columns) state)
+"#,
+    );
+    fs::write(&script, source).unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config_dir(root.path().to_owned())
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified(format!(
+            r#"layout {{ pane {{ plugin location="file:{}"; }}; }}"#,
+            script.display()
+        )))
+        .start();
+    yinz.wait_until("permission prompt", |grid| {
+        grid.contains("Plugin permissions") && grid.contains("Deny")
+    });
+    yinz.send_stdin(b"\t\r");
+    yinz.wait_until("permission reply", |grid| grid.contains("REFUSALS CHECKED"));
+    yinz.assert_no_pty_spawn();
     yinz.quit();
 }

@@ -202,12 +202,6 @@ fn isolate_process_environment(test_root: &Path) {
     std::env::set_current_dir(test_root.join("cwd")).unwrap();
 }
 
-/// The checked-in Scheme fixture stays outside the production builtin source tree.
-pub fn fixture_plugin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../yinz-steel/fixtures/fixture-plugin-for-tests.scm")
-}
-
 pub fn unique_session_name() -> String {
     let session_index = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("test-{}", session_index)
