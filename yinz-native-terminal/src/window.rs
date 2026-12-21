@@ -3246,6 +3246,20 @@ impl App {
         Ok(())
     }
 
+    fn cancel_forwarded_buttons(&mut self) {
+        for (held, button) in [
+            (&mut self.buttons.0, MouseButton::Left),
+            (&mut self.buttons.1, MouseButton::Right),
+            (&mut self.buttons.2, MouseButton::Middle),
+        ] {
+            if *held && !(button == MouseButton::Left && self.local_left_press) {
+                *held = false;
+                self.buttons_pressed_before_repaint.insert(button);
+                self.last_mouse = None;
+            }
+        }
+    }
+
     fn sync_pane_metrics(&mut self) -> Result<()> {
         let Some(grids) = &self.state.pane_grids else {
             if self
@@ -3253,17 +3267,8 @@ impl App {
                 .negotiated(yinz_types::render_negotiation::PANE_GRIDS)
             {
                 self.last_mouse = None;
-                for (held, button) in [
-                    (self.buttons.0, MouseButton::Left),
-                    (self.buttons.1, MouseButton::Right),
-                    (self.buttons.2, MouseButton::Middle),
-                ] {
-                    if held {
-                        self.buttons_pressed_before_repaint.insert(button);
-                    }
-                }
-                self.buttons = Default::default();
                 self.local_left_press = false;
+                self.cancel_forwarded_buttons();
                 self.selection.cancel_drag();
             }
             return Ok(());
@@ -3284,13 +3289,9 @@ impl App {
             normal: size(normal),
             compact: size(compact),
         };
-        // Screen cancels the capture on the cell-size report. Do not release on a new target.
-        if last.revision != 0 && last.normal != m.normal && self.buttons.0 && !self.local_left_press
-        {
-            self.buttons.0 = false;
-            self.buttons_pressed_before_repaint
-                .insert(MouseButton::Left);
-            self.last_mouse = None;
+        // Screen releases every captured button on a normal cell-size change.
+        if last.revision != 0 && last.normal != m.normal {
+            self.cancel_forwarded_buttons();
         }
         if m == echo || m == last {
             return Ok(());

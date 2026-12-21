@@ -1099,11 +1099,15 @@ fn native_capture_recordings_keep_previous_frame_vocabulary() {
 }
 
 fn left_button(app: &mut App, state: ElementState) {
+    mouse_button(app, MouseButton::Left, state);
+}
+
+fn mouse_button(app: &mut App, button: MouseButton, state: ElementState) {
     app.event(
         WindowEvent::MouseInput {
             device_id: winit::event::DeviceId::dummy(),
             state,
-            button: MouseButton::Left,
+            button,
         },
         || panic!("unexpected exit during drag"),
     )
@@ -2654,8 +2658,12 @@ fn pane_grid_metrics_resend_on_stale_epoch_and_stop_on_echo() {
             ..clamped
         },
     );
-    left_button(&mut app, ElementState::Pressed);
-    assert!(matches!(peer.receive(), ClientToServerMsg::PaneMouse(_)));
+    app.settings.middle_click_paste = Some(false);
+    let buttons = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
+    for button in buttons {
+        mouse_button(&mut app, button, ElementState::Pressed);
+        assert!(matches!(peer.receive(), ClientToServerMsg::PaneMouse(_)));
+    }
     app.settings.font_size = None;
     app.update_fonts(1.0, 1.0);
     app.sync_pane_metrics().unwrap();
@@ -2664,6 +2672,14 @@ fn pane_grid_metrics_resend_on_stale_epoch_and_stop_on_echo() {
     };
     apply(&mut app, 5, PaneMetrics { epoch: 5, ..reset });
     // Screen already released the reporting terminal when the cell changed.
-    left_button(&mut app, ElementState::Released);
+    point_at(&mut app, 0, 1);
+    let ClientToServerMsg::PaneMouse(motion) = peer.receive() else {
+        panic!("expected hover after zoom")
+    };
+    assert_eq!(motion.event.event_type, MouseEventType::Motion);
+    assert!(!motion.event.left && !motion.event.right && !motion.event.middle);
+    for button in buttons {
+        mouse_button(&mut app, button, ElementState::Released);
+    }
     assert!(sent_mouse(&mut app, &mut peer).is_empty());
 }
