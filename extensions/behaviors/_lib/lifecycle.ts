@@ -246,6 +246,21 @@ const ImplementationSchema = z.object({
   branch: Text,
   head: Commit.optional(),
 });
+/** The lifecycle stages an adoption skips; reviews and verification never are. */
+export const ADOPTION_SKIPS = ["plan", "review_plan", "implement"] as const;
+/**
+ * Work that was finished before its lifecycle began. Its plan version describes
+ * the delivered change after the fact and was never reviewed; the user's request
+ * authorized the skips and running the plan's checks.
+ */
+const AdoptionSchema = z.object({
+  request: UserRequestSchema,
+  worktree: Text,
+  branch: Text,
+  commit: Commit,
+  planVersion: z.number().int().positive(),
+  skipped: z.array(z.enum(ADOPTION_SKIPS)).min(1),
+}).strict();
 const CodeReviewSchema = z.object({
   planVersion: z.number().int().positive(),
   commit: Commit,
@@ -730,6 +745,7 @@ export const StateSchema = z.object({
   planReview: PlanReviewSchema.optional(),
   approval: ApprovalSchema.optional(),
   implementation: ImplementationSchema.optional(),
+  adoption: AdoptionSchema.optional(),
   codeReview: CodeReviewSchema.optional(),
   uxReview: UxReviewSchema.optional(),
   reviewDecisions: z.array(ReviewFixSchema).optional(),
@@ -1415,7 +1431,8 @@ export function rollbackState(
   delete state.automaticRepairRounds;
   const required = [
     state.plan,
-    state.planReview,
+    // Adopted work skipped plan review. Only steps past approval accept that.
+    state.planReview ?? (index >= 4 ? adoptedPlan(state) : undefined),
     state.approval,
     state.implementation,
     state.codeReview,
@@ -1507,6 +1524,14 @@ export const ActionSchemas = {
   review_plan: PlanReviewSchema,
   adjudicate_plan: AdjudicationSchema,
   approve: ApprovalInputSchema,
+  adopt: z.object({
+    request: UserRequestSchema,
+    worktree: Text,
+    branch: Text,
+    commit: Commit,
+    plan: PlanContentSchema,
+    focusedChecks: z.literal(true).optional(),
+  }).strict(),
   implement: ImplementationSchema.omit({ head: true }).strict(),
   review_code: CodeReviewSchema,
   review_ux: UxReviewSchema,
@@ -1571,6 +1596,17 @@ export function blockingPlanFindings(
       (finding.severity === "medium" && finding.mechanism &&
         finding.evidence?.length))
   );
+}
+
+/**
+ * The adoption that recorded the current plan, until that plan gets a real
+ * review (an explicit rollback to review_plan restores the skipped stage).
+ */
+export function adoptedPlan(state: LifecycleState) {
+  return state.plan && !state.planReview &&
+      state.adoption?.planVersion === state.plan.version
+    ? state.adoption
+    : undefined;
 }
 
 /** The current plan's deferred findings, when its approval recorded any. */
@@ -2316,6 +2352,49 @@ export function transition(
       };
       state.phase = "approved";
       break;
+    }
+    case "adopt": {
+      requirePhase(state, ["planning"]);
+      const { plan, request, worktree, branch, commit, focusedChecks } =
+        ActionSchemas.adopt.parse(args);
+      if (state.plan) {
+        throw new Error(
+          "Adoption requires an issue without a current plan; run drive to continue this lifecycle",
+        );
+      }
+      if (state.closeout?.authorizedRequest) {
+        throw new Error("Closeout already started for this issue's worktree");
+      }
+      if (state.workerWorktree !== worktree) {
+        throw new Error("Adoption must use the recorded worker worktree");
+      }
+      if (
+        state.implementation &&
+        (state.implementation.worktree !== worktree ||
+          state.implementation.branch !== branch)
+      ) {
+        throw new Error(
+          "Adoption must remain in its existing worktree and branch",
+        );
+      }
+      const next = transition(state, "plan", plan);
+      next.approval = {
+        planVersion: next.planVersion,
+        request,
+        ...(focusedChecks ? { focusedChecks } : {}),
+      };
+      // The recorded head sends drive to review instead of an implementer.
+      next.implementation = { worktree, branch, head: commit };
+      next.adoption = {
+        request,
+        worktree,
+        branch,
+        commit,
+        planVersion: next.planVersion,
+        skipped: [...ADOPTION_SKIPS],
+      };
+      next.phase = "implementing";
+      return StateSchema.parse(next);
     }
     case "implement": {
       requirePhase(state, ["approved", "implementing"]);

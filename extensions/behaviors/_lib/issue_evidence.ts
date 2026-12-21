@@ -302,6 +302,8 @@ export function reviewPacket(state: z.infer<typeof StateSchema>) {
       : undefined,
     planReview: state.planReview,
     planApproval: state.approval,
+    // Conditional, so packets saved without an adoption keep their digests.
+    ...(state.adoption ? { adoption: state.adoption } : {}),
     planningContext: state.planningContext,
     workerProposedAcceptedDecisions: state.planningContext?.acceptedDecisions ??
       [],

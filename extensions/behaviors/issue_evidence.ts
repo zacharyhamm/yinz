@@ -395,7 +395,7 @@ async function parentTaskWithIdentity(
 
 export const behavior = {
   type: "@yinz/issue-evidence",
-  version: "2026.11.20.2",
+  version: "2026.12.21.1",
   globalArguments: z.object({}).strict(),
   resources: {
     submission: {

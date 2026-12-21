@@ -16,12 +16,13 @@ FINDING_ROLES = {"decide-review": ("review_code", "review_ux"), "approve": ("rev
 REQUEST_FIELDS = {
     "approve": "request", "decide-review": "request", "approve-review-fixes": "request",
     "ready": "mergeRequest", "closeout": "request", "rollback": "request",
+    "adopt": "request",
     "restart-agent": "request", "continue-agent": "request", "discard-agent": "request",
 }
 HANDOFF_COMMANDS = {"approve", "adjudicate-plan", "decide-review", "approve-review-fixes", "ready", "closeout", "drive"}
 # Commands that continue with drive afterwards unless --no-drive.
 CHAINED = {"approve", "adjudicate-plan", "decide-review", "approve-review-fixes", "ready",
-           "implement", "repair", "refresh", "resume-rollback", "merge"}
+           "adopt", "implement", "repair", "refresh", "resume-rollback", "merge"}
 # The only commands after which a merge can run; a CI waiver is accepted only
 # for these. Other chained commands (for example decide-review on a legacy ready
 # state, or resume-rollback to `merge`) can also reach an authorized integrate

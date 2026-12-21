@@ -620,6 +620,54 @@ else:
   }
 });
 
+Deno.test("a repeated adopt is a no-op only for the identical record", async () => {
+  const repo = await Deno.realPath(await tempRepo());
+  const previousPath = Deno.env.get("PATH");
+  try {
+    Deno.env.set("PATH", `${await stubAgenda(repo)}:${previousPath ?? ""}`);
+    const plan = {
+      summary: "Repaired behavior",
+      steps: [{ id: "fix", description: "Repair", files: [] }],
+      testingStrategy: "Focused tests",
+      checks: [{ id: "focused", command: ["true"], covers: ["fix"] }],
+    };
+    const args = {
+      request: "Adopt this work",
+      worktree: repo,
+      branch: "issue-85",
+      commit: "a".repeat(40),
+      plan,
+      focusedChecks: false,
+    };
+    const { focusedChecks: _focused, ...input } = args;
+    const state = transition(
+      createState({ ...issue, digest: await digestIssue(issue) }, repo),
+      "adopt",
+      input,
+    );
+    const fixture = fakeContext(repo, state);
+    const { adopt } = behavior.methods;
+    equal(await adopt.execute(args, fixture.context), { dataHandles: [] });
+    for (
+      const changed of [
+        { ...args, focusedChecks: true },
+        { ...args, plan: { ...plan, summary: "Corrected summary" } },
+        { ...args, commit: "b".repeat(40) },
+      ]
+    ) {
+      await rejects(
+        () => adopt.execute(changed, fixture.context),
+        "already adopted with a different record",
+      );
+    }
+    equal(await loadState(fixture.context), state);
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
 Deno.test("existing lifecycle start resumes without replacing lifecycle state", async () => {
   const repo = await tempRepo();
   const previousPath = Deno.env.get("PATH");

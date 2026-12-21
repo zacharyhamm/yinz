@@ -32,6 +32,7 @@ import {
   activeFollowUps,
   activeMergeFailure,
   activeReviewFix,
+  adoptedPlan,
   AUTO_REPAIR_ROUNDS,
   automaticRepairCount,
   blockingPlanFindings,
@@ -395,6 +396,16 @@ function present(
         `- review_plan/${f.id} (${f.severity}): ${f.description}`
       ),
       `Deferral request: ${state.approval!.request}`,
+    );
+  }
+  const adopted = adoptedPlan(state);
+  if (adopted) {
+    lines.push(
+      `Adopted existing work: commit ${adopted.commit} on ${adopted.branch} in ${adopted.worktree}`,
+      `Skipped at adoption: ${
+        adopted.skipped.join(", ")
+      }. The plan below describes the delivered change and was never reviewed.`,
+      `Adoption request: ${adopted.request}`,
     );
   }
   if (handoff.decision === "address_review_findings") {
@@ -1762,6 +1773,7 @@ async function drive(
             ? assignment
             : driver.implementation;
           const repaired = state.reviewDecisions?.at(-1)?.result;
+          const adopted = adoptedPlan(state);
           if (
             repaired && repo.clean && repo.head === repaired.commit &&
             state.implementation.head === repaired.commit
@@ -1770,8 +1782,22 @@ async function drive(
           } else if (
             recovery?.status === "completed" &&
             recovery.id === state.rollbackId &&
-            recovery.step === "review_code"
+            recovery.step === "review_code" &&
+            // The rollback cleared lastFailure; a later repair sets it and
+            // needs an implementer, not another review of the same commit.
+            !state.lastFailure
           ) {
+            role = "review_code";
+          } else if (
+            adopted && state.implementation.head === adopted.commit
+          ) {
+            // Repair, refresh and rollback clear the head, so this holds only
+            // until the adopted commit is reviewed or superseded.
+            if (!repo.clean || repo.head !== adopted.commit) {
+              throw new Error(
+                `Adopted work changed since commit ${adopted.commit} was recorded: commit the intended changes in ${state.implementation.worktree}, then rollback to review_code and drive to review the new commit`,
+              );
+            }
             role = "review_code";
           } else if (
             implementation?.status === "completed" &&

@@ -1,6 +1,8 @@
 import {
   activeFollowUps,
   activeReviewFix,
+  adoptedPlan,
+  ADOPTION_SKIPS,
   carriedIgnores,
   codeReviewFingerprint,
   completeAgenda,
@@ -32,6 +34,7 @@ import {
   verificationPlan,
   VerificationSchema,
 } from "../_lib/lifecycle.ts";
+import { automaticOutcome } from "../_lib/issue_completion.ts";
 import { memoryDiffStore } from "../_lib/review_diffs.ts";
 import { compactState } from "../_lib/state_compaction.ts";
 
@@ -268,6 +271,151 @@ Deno.test("every lifecycle step can be restarted while retaining only prerequisi
       }),
     "current plan",
   );
+});
+
+const adoption = {
+  request: "Adopt this work and review it",
+  worktree: "/tmp/issue-85",
+  branch: "issue-85",
+  commit: head,
+  plan,
+};
+function adopted(): LifecycleState {
+  return transition(createState(issue, "/tmp/issue-85"), "adopt", adoption);
+}
+
+Deno.test("adopt records existing work and its skipped stages without inventing a plan review", () => {
+  const state = adopted();
+  equal(state.phase, "implementing");
+  equal(state.plan, { ...plan, version: 1 });
+  equal(state.planReview, undefined);
+  equal(state.approval, { planVersion: 1, request: adoption.request });
+  equal(state.implementation, {
+    worktree: "/tmp/issue-85",
+    branch: "issue-85",
+    head,
+  });
+  equal(state.adoption, {
+    request: adoption.request,
+    worktree: "/tmp/issue-85",
+    branch: "issue-85",
+    commit: head,
+    planVersion: 1,
+    skipped: [...ADOPTION_SKIPS],
+  });
+  assert(!state.codeReview && !state.uxReview && !state.verification);
+  assert(!("adoption" in implementing()), "other lifecycles keep their digest");
+  const focused = transition(
+    createState(issue, "/tmp/issue-85"),
+    "adopt",
+    { ...adoption, focusedChecks: true },
+  );
+  equal(focused.approval?.focusedChecks, true);
+});
+
+Deno.test("adopt refuses other worktrees, planned issues and merge without real reviews", () => {
+  const fresh = createState(issue, "/tmp/issue-85");
+  rejects(
+    () => transition(fresh, "adopt", { ...adoption, worktree: "/tmp/other" }),
+    "recorded worker worktree",
+  );
+  rejects(
+    () =>
+      transition(
+        { ...planned(), workerWorktree: "/tmp/issue-85" },
+        "adopt",
+        adoption,
+      ),
+    "without a current plan",
+  );
+  rejects(() => transition(adopted(), "adopt", adoption), "requires planning");
+  rejects(
+    () => transition(fresh, "adopt", { ...adoption, request: " " }),
+    "must not be blank",
+  );
+  rejects(
+    () =>
+      transition(adopted(), "ready", { commit: head, mergeRequest: "Merge" }),
+    "Merge authorization must match the reviewed commit",
+  );
+  const technical = transition(adopted(), "review_code", review);
+  rejects(
+    () => transition(technical, "ready", { commit: head, mergeRequest: "Go" }),
+    "Current UX review",
+  );
+});
+
+Deno.test("adopted work rolls back to any review stage and to the planning stages it skipped", () => {
+  const id = "a6da10b0-c980-4b82-b920-640238095f1b";
+  let state = withUx(transition(adopted(), "review_code", review));
+  state = transition(state, "verify", verification(state));
+  state = transition(state, "ready", { commit: head, mergeRequest: "Merge" });
+  for (
+    const step of [
+      "implement",
+      "review_code",
+      "review_ux",
+      "ready",
+      "merge",
+    ] as const
+  ) {
+    const back = rollbackState(state, step, id);
+    assert(adoptedPlan(back), step);
+    // Only steps that keep the technical review keep the reviewed head.
+    equal(
+      Boolean(back.implementation?.head),
+      step !== "implement" && step !== "review_code",
+    );
+  }
+  rejects(
+    () => rollbackState(state, "approve", id),
+    "missing review_plan evidence",
+  );
+  // An explicit rollback restores the real stage; the plan is then reviewed.
+  const unreviewed = rollbackState(state, "review_plan", id);
+  equal(unreviewed.phase, "planning");
+  equal(unreviewed.approval, undefined);
+  const planReviewed = transition(unreviewed, "review_plan", {
+    planVersion: 1,
+    findings: [],
+  });
+  equal(adoptedPlan(planReviewed), undefined);
+  const unplanned = rollbackState(state, "plan", id);
+  equal(unplanned.plan, undefined);
+  // The same worktree can then be adopted again with a corrected record.
+  equal(
+    adoptedPlan(transition(unplanned, "adopt", adoption))?.planVersion,
+    2,
+  );
+});
+
+Deno.test("changed requirements void an adoption, which can then be recorded again", () => {
+  const state = refreshIssue(adopted(), {
+    ...issue,
+    note: "Changed criteria",
+    digest: "e".repeat(64),
+  });
+  equal(state.phase, "planning");
+  equal(adoptedPlan(state), undefined);
+  const again = transition(state, "adopt", {
+    ...adoption,
+    commit: changedHead,
+  });
+  equal(again.adoption?.planVersion, 2);
+  equal(again.implementation?.head, changedHead);
+});
+
+Deno.test("automatic outcome names the stages an adoption skipped", () => {
+  const { receipt } = done();
+  const summary =
+    automaticOutcome({ ...adopted(), phase: "merged", receipt }).summary;
+  assert(
+    summary.includes(
+      `Adopted existing work at ${head}; skipped stages: plan, review_plan, implement.`,
+    ),
+    summary,
+  );
+  assert(!automaticOutcome({ ...done() }).summary.includes("Adopted"));
 });
 
 Deno.test("rollback cannot skip missing prerequisites and permits retrying the initial step", () => {

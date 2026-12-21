@@ -308,8 +308,8 @@ auto-repair stops (round limit, reopened finding, or a changed plan or rollback)
 present the findings and prior attempts. Reopened findings and every round
 after two automatic repairs need explicit selection. Renewal cannot reset the count. A failed, unaccepted or stale
 UX assignment never counts as approval; resume its original saved submission. Existing
-ad-hoc code still needs a real plan, review and verification; never fabricate
-evidence. Stale review cannot cover a new plan or repaired implementation.
+code skips planning only through the user-requested `adopt` and still needs real
+reviews and verification; never fabricate evidence. Stale review cannot cover a new plan or repaired implementation.
 
 Rollback to `review_ux` retains matching technical review and implementation head,
 but clears UX, verification, merge authorization and attempt eligibility. Rollback
@@ -337,6 +337,27 @@ branch. A passing diagnostic rerun alone does not resolve failure. When `/tmp`
 space is insufficient, managed tests support `YINZ_TEST_TMPDIR` in a short private
 directory on a larger filesystem; set `TMPDIR` there for other fixtures. Keep it
 outside Git worktrees so fixtures do not inherit repository identity.
+
+## Adoption failures
+
+`adopt` checks the worktree, branch, commits and claims before creating the
+Agenda issue. After that, correct the reported cause and rerun the same command:
+it finds its unfinished issue by the branch marker in the note and leaves the
+title and note unchanged. If they need correction, edit them in Agenda, then run
+`refresh --no-drive` before rerunning `adopt`; plain `refresh` starts planning.
+
+| Report | Recovery |
+| --- | --- |
+| Check policy or plan evidence refused | Correct the record's `plan` and rerun `adopt`. |
+| Worktree not clean, or no longer at the recorded commit, during `adopt` | Commit the intended changes and rerun `adopt`. |
+| `drive` blocks because adopted work changed before its first review | Commit the intended changes, `rollback --request '<request>'` to `review_code`, then `drive` to review the new commit. |
+| Requirements changed after adoption | `refresh --no-drive` voids the record; then run `adopt --item <id>` with a record of the work against the new requirements. Plain `refresh` starts planning instead. |
+| Already adopted with a different record | Run `drive` to keep the recorded plan and merge gate. To replace them, `rollback --request '<request>'` to `plan`, then run `adopt` again without driving in between. |
+| Issue already has a plan | It is already adopted or planned: run `drive`. |
+
+To restore a skipped stage, roll back to `review_plan` (a worker reviews the
+recorded plan) or `plan` (a worker plans again). Both continue through approval
+and an implementation worker in the same worktree.
 
 ## Integration failures
 

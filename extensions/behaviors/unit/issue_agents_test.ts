@@ -5241,6 +5241,124 @@ Deno.test("driver adopts the recorded worker worktree after approval and continu
   equal((await loadState(h.context)).mergeAuthorization, undefined);
 });
 
+function adoptedWork(): LifecycleState {
+  return transition(createState(issue, "/repo/issue"), "adopt", {
+    request: "Adopt this work and review it",
+    worktree: "/repo/issue",
+    branch: "issue-85",
+    commit: head,
+    plan: driverPlan,
+  });
+}
+
+Deno.test("driver starts adopted work at code review and never plans or implements it", async () => {
+  const h = harness(adoptedWork());
+  h.controls.evidenceForRole = driverEvidence;
+  const prompts: string[] = [];
+  h.controls.afterRun = () => {
+    prompts.push(taskView(h.resources).prompt);
+  };
+  await h.drive.execute({ agent: options }, h.context);
+  equal(dispatchedRoles(h), ["review_code", "review_ux"]);
+  equal(result(h).decision, "authorize_merge");
+  for (const prompt of prompts) {
+    assert(prompt.includes("This change existed before its lifecycle"));
+    assert(prompt.includes("nobody reviewed that plan"));
+  }
+  const { presentation } = result(h);
+  assert(presentation.includes(`Adopted existing work: commit ${head}`));
+  assert(
+    presentation.includes("Skipped at adoption: plan, review_plan, implement"),
+  );
+  assert(!presentation.includes("Plan review findings:"), presentation);
+});
+
+Deno.test("driver blocks when adopted work changed, then reviews the new commit after rollback", async () => {
+  for (const change of [{ clean: false }, { head: "9".repeat(40) }]) {
+    const h = harness(adoptedWork());
+    h.controls.repo = { ...h.controls.repo, ...change };
+    await h.drive.execute({ agent: options }, h.context);
+    equal(result(h).decision, "blocked");
+    assert(result(h).reason.includes("rollback to review_code"));
+    equal(dispatchedRoles(h), []);
+  }
+  const h = harness(adoptedWork());
+  h.controls.evidenceForRole = driverEvidence;
+  await h.methods.rollback.execute({
+    step: "review_code",
+    request: "Review the amended commit",
+  }, h.context);
+  await h.drive.execute({ agent: options }, h.context);
+  equal(dispatchedRoles(h), ["review_code", "review_ux"]);
+});
+
+Deno.test("driver sends failed verification of adopted work to an implementer after repair", async () => {
+  const h = harness(adoptedWork());
+  h.controls.evidenceForRole = driverEvidence;
+  const outcome = h.controls.checkOutcome;
+  h.controls.checkOutcome = () => ({
+    exitCode: 1,
+    durationMs: 5,
+    worktreeUnchanged: true,
+  });
+  await h.drive.execute({ agent: options }, h.context);
+  equal(result(h).decision, "blocked");
+  h.controls.checkOutcome = outcome;
+  h.resources.set(
+    "state",
+    transition(await loadState(h.context), "repair", {}),
+  );
+  const roles = dispatchedRoles(h).length;
+  await h.drive.execute({}, h.context);
+  equal(dispatchedRoles(h).slice(roles), [
+    "implement",
+    "review_code",
+    "review_ux",
+  ]);
+  equal(result(h).decision, "authorize_merge");
+});
+
+Deno.test("driver uses the agent an adopt retry supplies instead of the issue's saved choice", async () => {
+  const h = harness({ ...adoptedWork(), workerAgent: { kind: "claude" } });
+  h.controls.evidenceForRole = driverEvidence;
+  await h.drive.execute({
+    agent: { kind: "codex" },
+    control: { session: "controller", paneId: "terminal_1" },
+  }, h.context);
+  equal(dispatchedRoles(h), ["review_code", "review_ux"]);
+  equal(taskView(h.resources).config.kind, "codex");
+  equal(taskView(h.resources).config.session, "controller");
+});
+
+Deno.test("driver repairs adopted work after an explicit rollback to code review", async () => {
+  const h = harness(adoptedWork());
+  h.controls.evidenceForRole = driverEvidence;
+  await h.methods.rollback.execute({
+    step: "review_code",
+    request: "Review the amended commit",
+  }, h.context);
+  const outcome = h.controls.checkOutcome;
+  h.controls.checkOutcome = () => ({
+    exitCode: 1,
+    durationMs: 5,
+    worktreeUnchanged: true,
+  });
+  await h.drive.execute({ agent: options }, h.context);
+  equal(result(h).decision, "blocked");
+  h.controls.checkOutcome = outcome;
+  h.resources.set(
+    "state",
+    transition(await loadState(h.context), "repair", {}),
+  );
+  const roles = dispatchedRoles(h).length;
+  await h.drive.execute({}, h.context);
+  equal(dispatchedRoles(h).slice(roles), [
+    "implement",
+    "review_code",
+    "review_ux",
+  ]);
+});
+
 Deno.test("driver re-adopts the kept implementation after a rollback is re-approved", async () => {
   const h = harness(driverImplementing());
   h.controls.evidenceForRole = driverEvidence;

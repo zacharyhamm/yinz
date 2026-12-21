@@ -11,7 +11,7 @@ import shlex
 import subprocess
 import sys
 
-from issue_lifecycle import attention
+from issue_lifecycle import adoption, attention
 from issue_lifecycle.workspace import agenda_workspace, local_environment
 from issue_lifecycle.agent import resolve_agent
 from issue_lifecycle.decisions import (
@@ -22,7 +22,7 @@ from issue_lifecycle.legacy_merge_bootstrap import PIN, bootstrap_status, swamp_
 
 
 METHODS = (
-    "start", "status", "triage", "plan", "review-plan", "adjudicate-plan", "approve", "implement",
+    "start", "adopt", "status", "triage", "plan", "review-plan", "adjudicate-plan", "approve", "implement",
     "decide-review", "plan-review-fixes", "approve-review-fixes", "review-code", "review-ux", "ready", "merge", "repair", "refresh", "summarize", "agent", "resume-agent", "discard-agent",
     "accept-submission", "closeout", "resume-closeout", "rollback", "resume-rollback", "restart-agent", "continue-agent", "drive", "verify",
     "compact",
@@ -30,7 +30,7 @@ METHODS = (
 
 EPILOG = """\
 Decision commands (approve, adjudicate-plan, decide-review, approve-review-fixes,
-ready) and implement, repair, refresh, resume-rollback and merge continue with
+ready) and adopt, implement, repair, refresh, resume-rollback and merge continue with
 drive unless --no-drive. Only after ready or drive, when drive yields an
 authorized integrate handoff with no existing merge attempt, the launcher runs
 merge (rebase, selected gate, fast-forward) once, then drives again. Every other
@@ -39,7 +39,12 @@ example decide-review on a legacy ready state, or resume-rollback to merge). A
 merge can hold the shared CI gate for hours: run ready, drive and merge in the
 background or with a long timeout, or pass --no-merge to ready or drive.
 Chained commands print progress on stderr and exactly one handoff JSON on
-stdout. approve --handoff ID --request TEXT --ignore review_plan/ID (or
+stdout. adopt --request TEXT --input-file RECORD attaches the committed work in
+--worktree (default: the current worktree) to a new Agenda issue, or to --item,
+and records that planning, plan review and implementation were skipped; drive
+then starts at code review. RECORD holds title and note (new issue only), plan
+(summary, steps, testingStrategy, checks), and optionally agent and
+focusedChecks. approve --handoff ID --request TEXT --ignore review_plan/ID (or
 --ignore-remaining) records the user's decision that the plan is sufficient
 despite unresolved findings, at an approve_plan or authorize_plan_revision
 handoff; the findings stay unresolved for implementation review. Pending
@@ -158,7 +163,7 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--control", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--workspace", help="Assert the workspace matches vault default/AGENDA_WORKSPACE")
-    parser.add_argument("--item", required=True, type=int, help="Agenda task ID")
+    parser.add_argument("--item", type=int, help="Agenda task ID (optional only for adopt, which creates an issue without it)")
     parser.add_argument("command", choices=METHODS)
     parser.add_argument("--input-file", type=Path, help="JSON method arguments; use - for stdin")
     parser.add_argument("--handoff", metavar="UUID",
@@ -190,10 +195,16 @@ def main():
     parser.add_argument("--new-worktree", action="store_true",
                         help="start only: create or adopt <primary checkout>/.worktrees/issue-<item> on branch "
                              "issue-<item> from local main (implied when start runs on main)")
+    parser.add_argument("--worktree", type=Path, metavar="PATH",
+                        help="adopt only: the existing worktree with committed work (default: the current one)")
     args = parser.parse_args()
+    if args.item is None and args.command != "adopt":
+        parser.error("the following arguments are required: --item")
+    if args.worktree and args.command != "adopt":
+        parser.error("--worktree applies only to adopt")
     if args.new_worktree and args.command != "start":
         parser.error("--new-worktree applies only to start")
-    if (args.workspace is not None and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", args.workspace)) or not 0 < args.item <= 2**53 - 1:
+    if (args.workspace is not None and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", args.workspace)) or not (args.item is None or 0 < args.item <= 2**53 - 1):
         parser.error("invalid Agenda workspace or item ID")
     if str(args.input_file) == "-" and str(args.request_file) == "-":
         parser.error("only one of --input-file and --request-file can read stdin")
@@ -234,6 +245,12 @@ def main():
                               auto_repair=args.auto_repair, no_auto_repair=args.no_auto_repair)
     except InputError as error:
         parser.error(str(error))
+    record = work = None
+    if args.command == "adopt":
+        record = adoption.parse_record(inputs, item=args.item)
+        agent = resolve_agent(control, {"agent": record["agent"]} if "agent" in record else {})
+        work = adoption.inspect_work(control, args.worktree or Path.cwd())
+        inputs = {"agent": agent} if agent else {}
     if args.command == "start":
         agent = resolve_agent(control, inputs)
         inputs = {"agent": agent} if agent else {}
@@ -270,6 +287,8 @@ def main():
     workspace = agenda_workspace(control, pin["workspace"] if pin else args.workspace)
     if args.workspace and workspace != args.workspace:
         parser.error("Configured workspace differs from --workspace")
+    if work:
+        args.item = adoption.select_item(workspace, work, record, args.item)
     name = issue_name(workspace, args.item)
     # A shell configured for a remote Swamp server must not redirect local Git.
     env = local_environment()
@@ -431,6 +450,21 @@ def main():
         print(f"Issue {name}: workers use {worktree or 'the legacy selection'}", file=sys.stderr)
         print(json.dumps({"issueName": name, "workerWorktree": worktree, "phase": state.get("phase")}))
         return 0
+    if args.command == "adopt":
+        code = run_workflow("adopt", {"workspace": workspace, "itemId": args.item, "issueName": name,
+                                      "workerWorktree": work["worktree"], **inputs,
+                                      "adoption": adoption.payload(work, record)}, stdout=sys.stderr)
+        if code:
+            return code
+        print(f"Issue {name}: adopted {work['commit']} on {work['branch']} in {work['worktree']}; planning, "
+              "plan review and implementation are recorded as skipped", file=sys.stderr)
+        if args.no_drive:
+            print(json.dumps({"issueName": name, "itemId": args.item, "workerWorktree": work["worktree"],
+                              "commit": work["commit"]}))
+            return 0
+        # start saves a selection only for a new issue, so an explicit one reaches drive itself.
+        first = {**later, "agent": inputs["agent"]} if "agent" in record else later
+        return finish(*continue_to_gate(drive_once, auto_merge, first, later, allow_merge=False))
     if args.command == "verify":
         code = run_workflow("verify", {"issueName": name}, stdout=sys.stderr)
         if code:

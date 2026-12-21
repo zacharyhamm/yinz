@@ -203,7 +203,7 @@ if operation == "spawn":
     marker = json.loads(marker)
     assert key == "yinz.lifecycle.worker", key
     assert marker["controller"] == {"session":"smoke","paneId":"terminal_0"}, marker
-    assert marker["issue"]["itemId"] == 1 and marker["taskId"] and marker["behavior"].startswith("issue-agent-"), marker
+    assert marker["issue"]["itemId"] == int(os.environ.get("YINZ_SMOKE_ITEM", "1")) and marker["taskId"] and marker["behavior"].startswith("issue-agent-"), marker
     state = {"cwd":args[args.index("--cwd")+1]}
     state_file.write_text(json.dumps(state))
     response["spawned"] = {"pane_id":"terminal_17","tab_id":3,"branch":None,"cwd":state["cwd"]}
@@ -1436,6 +1436,53 @@ os.execv({agenda!r}, [{agenda!r}, *args])
         self.assertEqual(state["mergeAuthorization"]["request"], "Merge the disposable smoke fixture locally.")
         self.assertEqual(len(self.cargo_log.read_text().splitlines()), 1)
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), state["receipt"]["mergedCommit"])
+
+    def test_installed_adopt_reviews_and_merges_existing_work(self):
+        worktree = self.root / "finished-worktree"
+        self.git(self.repo, "worktree", "add", "-b", "finished", str(worktree))
+        (worktree / "marker.txt").write_text("smoke marker\n")
+        self.git(worktree, "add", "marker.txt")
+        self.git(worktree, "commit", "-m", "add smoke marker")
+        commit = self.git(worktree, "rev-parse", "HEAD")
+        plan = {"summary": "Added the disposable fixture marker.",
+                "steps": [{"id": "marker", "description": "Create marker.txt", "files": ["marker.txt"]}],
+                "testingStrategy": "Inspect the marker contents.",
+                "checks": [{"id": "marker", "command": ["bash", "-c", "true"], "covers": ["marker"]}]}
+        record = {"title": "Adopt the finished marker", "note": "Acceptance: marker.txt exists on local main.",
+                  "plan": plan, "agent": {"kind": "claude"}}
+        launcher = [sys.executable, str(self.repo / "scripts/issue-lifecycle"), "--control", str(self.repo)]
+        adopt = [*launcher, "adopt", "--worktree", str(worktree), "--request", "Adopt the finished marker and review it.",
+                 "--input-file", "-"]
+        # The check policy refuses the first record after its issue exists; the retry reuses that issue.
+        refused = self.run_command(adopt, stdin=json.dumps(record))
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.item_id += 1
+        self.env["YINZ_SMOKE_ITEM"] = str(self.item_id)
+        self.assertIn(f"created Agenda issue {self.item_id}", refused.stderr)
+        self.assertEqual(self.state()["phase"], "planning")
+        plan["checks"][0]["command"] = ["grep", "-q", "smoke marker", "marker.txt"]
+        authorize = json.loads(self.command(adopt, stdin=json.dumps(record), timeout=300))
+        self.assertEqual((authorize["decision"], authorize["commit"]), ("authorize_merge", commit), authorize)
+        self.assertIn("Skipped at adoption: plan, review_plan, implement", authorize["presentation"])
+        state = self.handoff_state(authorize)
+        self.assertEqual(state["issue"]["itemId"], self.item_id)
+        self.assertEqual(state["adoption"]["request"], "Adopt the finished marker and review it.")
+        self.assertNotIn("planReview", state)
+        self.assertNotIn("focusedChecks", state["approval"])
+        self.assertEqual(state["verification"]["status"], "passed")
+        prompts = [json.loads(line) for line in self.yinz_log.read_text().splitlines()]
+        roles = [json.loads(call["stdin"].split("Swamp submission target:\n", 1)[1].split("\n\n", 1)[0])["role"]
+                 for call in prompts if call["args"][3] == "prompt"]
+        self.assertEqual(roles, ["review_code", "review_ux"])
+        complete = json.loads(self.lifecycle("ready", flags=("--handoff", authorize["id"], "--request",
+                                                             "Merge the adopted marker locally."), chain=True))
+        self.assertEqual(complete["decision"], "complete", complete)
+        state = self.state()
+        self.assertEqual(state["phase"], "done")
+        self.assertEqual(state["receipt"]["ciStatus"], "passed")
+        self.assertIn("skipped stages: plan, review_plan, implement", state["outcome"]["summary"])
+        self.assertEqual(self.agenda_status(), "done")
+        self.assertEqual((self.repo / "marker.txt").read_text(), "smoke marker\n")
 
     def test_installed_focused_checks_run_on_reviewed_and_rebased_commits(self):
         self.env.update(SWAMP_EXTENSIONS_DIR=str(self.repo / "extensions"),

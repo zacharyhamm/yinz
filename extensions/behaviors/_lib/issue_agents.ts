@@ -17,6 +17,7 @@ import {
 import { AgentKindSchema } from "./worker_selection.ts";
 import {
   activeReviewFix,
+  adoptedPlan,
   automaticRepairCount,
   codeReviewFingerprint,
   deferredPlanFindings,
@@ -648,6 +649,11 @@ export function taskPrompt(
       role,
       continuity?.scope?.kind === "delta",
     ),
+    ...adoptionInstructions(
+      state,
+      role,
+      continuity?.scope?.kind === "delta",
+    ),
     ...(["review_plan", "review_code", "review_ux"].includes(role)
       ? [
         `Read ${join(references, "review.md")} and ${
@@ -682,6 +688,23 @@ export function taskPrompt(
       : JSON.stringify(state),
     ...(commit ? [`The commit being reviewed is ${commit}.`] : []),
   ].join("\n\n");
+}
+
+/** Reviewers of adopted work must not treat its after-the-fact plan as reviewed. */
+function adoptionInstructions(
+  state: LifecycleState,
+  role: string,
+  delta: boolean,
+) {
+  const adopted = adoptedPlan(state);
+  if (!adopted || delta || !["review_code", "review_ux"].includes(role)) {
+    return [];
+  }
+  return [
+    `This change existed before its lifecycle: the user adopted commit ${adopted.commit} and skipped ${
+      adopted.skipped.join(", ")
+    }. The controller wrote the plan afterwards to describe the delivered work, and nobody reviewed that plan. Conformance to it is not evidence of correctness: judge the change against the issue requirements and the source, and report behavior in the diff that the steps or requirements omit when it has a concrete consequence.`,
+  ];
 }
 
 /**

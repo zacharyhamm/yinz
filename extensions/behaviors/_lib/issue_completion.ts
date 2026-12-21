@@ -3,6 +3,7 @@ import { z } from "npm:zod@4.6.7";
 import {
   ActionSchemas,
   activeFollowUps,
+  adoptedPlan,
   type AgendaCommand,
   checkCompletionIssue,
   completeAgenda,
@@ -139,8 +140,8 @@ export async function completeIssue(
 
 /**
  * The outcome drive records once a merge lands. By then the approved plan was
- * reviewed against these requirements (drive refuses to dispatch when Agenda
- * changed), code and UX reviews were settled, verification passed and the
+ * reviewed against these requirements, or its review was skipped by an adoption
+ * the summary names (drive refuses to dispatch when Agenda changed), code and UX reviews were settled, verification passed and the
  * merge gate ran. The summary cites that evidence.
  */
 export function automaticOutcome(state: LifecycleState): Outcome {
@@ -154,6 +155,14 @@ export function automaticOutcome(state: LifecycleState): Outcome {
       ? " after the full CI gate passed."
       : ` with the CI gate waived: ${receipt.skipCiRequest ?? "waived"}.`),
   ];
+  const adopted = adoptedPlan(state);
+  if (adopted) {
+    parts.push(
+      `Adopted existing work at ${adopted.commit}; skipped stages: ${
+        adopted.skipped.join(", ")
+      }.`,
+    );
+  }
   if (state.plan) {
     const summary = state.plan.summary.trim();
     parts.push(

@@ -4,7 +4,8 @@ description: >
     Track Yinz development from an Agenda issue through a reviewed plan,
     local worktree implementation, verification, local merge, and completion
     using Swamp. Use to start or resume an issue, review or revise its plan,
-    adopt existing work, or merge an issue through this lifecycle.
+    adopt an existing worktree straight into review, or merge an issue through
+    this lifecycle.
 ---
 
 # Yinz issue lifecycle
@@ -21,7 +22,7 @@ handoff. Activating the notification focuses the control pane.
 
 Use one canonical control checkout and its `scripts/issue-lifecycle` launcher for
 every operation (`--control` when using another copy); never split stores across
-worktrees. Commands below take `--item <returned-id>`. Human decisions use the
+worktrees. Commands below take `--item <returned-id>`, optional only for `adopt`. Human decisions use the
 launcher flags `--handoff`, `--request` (or `--request-file -` for text with
 quotes) and the selection flags described below; other inputs are JSON via
 `--input-file`. Use installed `swamp`/`agenda`, help for unfamiliar flags, JSON
@@ -51,6 +52,47 @@ If `status` fails with `Invalid string length` or `drive` runs out of heap, the
 issue predates [compact records](../../../docs/ISSUE_LIFECYCLE.md#persisted-record-size):
 with no pending rollback or unresolved task, run `compact` once, then `drive`.
 
+## Adopt an existing worktree
+
+When the user asks to put finished work from an existing worktree through review
+and merge, run `adopt` instead of `start`. The user's request authorizes creating
+the issue, skipping planning, plan review and implementation, and running the
+recorded checks; do not ask again. It never authorizes merge. If the work still
+needs design or implementation, use `start`.
+
+1. In that worktree, read `git status`, `git log main..HEAD` and
+   `git diff main...HEAD`. `adopt` refuses uncommitted changes: commit leftovers
+   that belong to the work, and ask when it is unclear whether they do.
+2. Write an issue-scoped JSON record from the source, not from memory:
+
+   ```json
+   {"title": "...", "note": "problem, requirements and acceptance criteria",
+    "plan": {"summary": "delivered behavior",
+             "steps": [{"id": "...", "description": "...", "files": ["..."]}],
+             "testingStrategy": "...",
+             "checks": [{"id": "...", "command": ["..."], "covers": ["<step id>"]}],
+             "assumptions": ["..."]}}
+   ```
+
+   Reviewers judge the change against `note`, so state what the work must achieve
+   and cover the whole diff in `steps`. Never claim that planning, review or
+   testing happened when it did not. Checks follow the
+   [check policy](references/planning.md#check-policy). Keep dates out of `title`:
+   Agenda schedules items from them. Add `"focusedChecks": true` only when the user
+   explicitly chose focused checks over full merge CI, and `agent` as for `start`.
+3. From the controlling pane, in the background:
+
+   ```sh
+   scripts/issue-lifecycle adopt --worktree <path> --request '<the user words>' --input-file <record>
+   ```
+
+It creates the Agenda issue, claims the worktree, records the skipped stages and
+drives into technical and UX review. The ordinary findings, repair, verification
+and `authorize_merge` handoffs follow. `--item <id>` attaches the work to an
+existing pending issue instead; omit `title` and `note`. If a step fails, correct
+the cause and rerun the same command: it reuses the issue it created. See
+[adoption failures](references/recovery.md#adoption-failures).
+
 ## Drive and resume
 
 Optional worker defaults (`agent`) and verification settings (`verification`)
@@ -77,7 +119,7 @@ match. Outside the pane environment use saved identity or
 `agent`/`restart-agent`); no automatic-tab fallback is allowed.
 
 Decision commands (`approve`, `adjudicate-plan`, `decide-review`,
-`ready`, and legacy `approve-review-fixes`) and `implement`, `repair`, `refresh`,
+`ready`, and legacy `approve-review-fixes`) and `adopt`, `implement`, `repair`, `refresh`,
 `resume-rollback` and `merge` continue with `drive` unless `--no-drive`. Only
 after `ready` or `drive`, when drive yields an authorized `integrate` handoff
 with no existing merge attempt, does the launcher run merge once and drive again;
@@ -119,7 +161,7 @@ and present the decision and evidence when user direction is needed.
 | `triaging`, `classified` | Resume a saved triage worker if present, then proceed to planning. |
 | `planning` | The planner investigates the source, reproduces bugs when practical, and records acceptance criteria, uncertainties, steps, risks and focused checks. Review each version. Blocking findings allow one automatic targeted revision per generation, then require `authorize_plan_revision`. Present the checks at `approve_plan` because approval authorizes running them. |
 | `approved` | `drive` adopts the recorded worker worktree and its branch (or the implementation a rollback kept), rejecting conflicting paths before Git preparation. `prepare_worktree` appears only after accepted close-out cleanup or for a legacy issue. |
-| `implementing` | `drive` implements and commits, then runs technical and UX reviews in sequence on that commit. Both feed one `address_review_findings` decision. One worker handles the selected repairs, then both roles review the delta. Low findings become follow-ups. Verification failure blocks and a pass yields `authorize_merge`. |
+| `implementing` | `drive` implements and commits (adopted work skips this), then runs technical and UX reviews in sequence on that commit. Both feed one `address_review_findings` decision. One worker handles the selected repairs, then both roles review the delta. Low findings become follow-ups. Verification failure blocks and a pass yields `authorize_merge`. |
 | `ready` | `integrate`, which the launcher merges unless `--no-merge`. An active merge failure blocks: read its log and `repair`. |
 | `merged` | `drive` completes the issue without stopping: it records the outcome from the landed receipt, plan and review evidence, files follow-ups and closes the Agenda item, then returns completion. Only after an explicit rollback to `summarize` does it return `summarize` for a corrected outcome. |
 | `done` | `complete`. When the user requested cleanup, run `scripts/issue-lifecycle --item <id> closeout` from the requesting pane. |
@@ -191,8 +233,9 @@ Planners/reviewers read [planning](references/planning.md) and
 [Yinz review dimensions](references/dimensions.md). Preserve unaffected steps,
 accepted tradeoffs and finding IDs. Reopening disposed concerns needs new evidence
 explaining why the disposition no longer holds. History never replaces current
-review; repairs need fresh review. Ad-hoc code still needs real planning/review/
-verification. Never fabricate evidence. Keep human descriptions in Agenda;
+review; repairs need fresh review. Existing code skips planning only through the
+user-requested `adopt`; it always needs real reviews and verification. Never
+fabricate evidence. Keep human descriptions in Agenda;
 launcher transitions retain evidence and history in Swamp.
 
 Technical review assesses requirements independently of plan compliance.
@@ -292,6 +335,7 @@ Then read the matching section of `references/recovery.md`:
 | Partial import, pane cleanup | [Interrupted imports and cleanup](references/recovery.md#interrupted-imports-and-cleanup) |
 | Interrupted rollback/restart | [Rollback and restart](references/recovery.md#rollback-and-restart) |
 | Review blocker, stale evidence, failed verification | [Review and verification failures](references/recovery.md#review-and-verification-failures) |
+| Failed `adopt`, or adopted work changed before review | [Adoption failures](references/recovery.md#adoption-failures) |
 | Conflict, failed CI, interrupted integration | [Integration failures](references/recovery.md#integration-failures) |
 | Failed close-out after landing, unmet outcome | [Close-out failures](references/recovery.md#close-out-failures) |
 | Other free-text reason, requirements/configuration change | [Inspect the blocker](references/recovery.md#inspect-the-blocker) |

@@ -1,0 +1,94 @@
+id: 6d0c1c5e-2f0b-4b0e-9a55-3c8f7e1d9b42
+name: yinz-issue-adopt
+description: Attach committed work in an existing worktree to an Agenda issue's lifecycle, recording the skipped planning, plan review and implementation, so drive starts at code review.
+tags: {}
+inputs:
+  type: object
+  required: [workspace, itemId, issueName, workerWorktree, adoption]
+  additionalProperties: false
+  properties:
+    workspace:
+      type: string
+    itemId:
+      type: integer
+    issueName:
+      type: string
+    workerWorktree:
+      type: string
+      minLength: 1
+    agent:
+      type: object
+      default: {}
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum: [claude, codex, muse, pi, agy]
+        model:
+          type: string
+          minLength: 1
+        effort:
+          type: string
+          minLength: 1
+    adoption:
+      type: object
+      required: [request, worktree, branch, commit, plan, focusedChecks]
+      additionalProperties: false
+      properties:
+        request:
+          type: string
+          minLength: 1
+        worktree:
+          type: string
+        branch:
+          type: string
+        commit:
+          type: string
+        plan:
+          type: object
+        focusedChecks:
+          type: boolean
+jobs:
+  - name: adoption
+    steps:
+      - name: start
+        task:
+          type: behavior
+          behaviorType: "@yinz/issue-lifecycle"
+          behaviorName: ${{ inputs.issueName }}
+          methodName: start
+          globalArgs:
+            workspace: ${{ inputs.workspace }}
+            itemId: ${{ inputs.itemId }}
+          inputs:
+            workerWorktree: ${{ inputs.workerWorktree }}
+            newWorktree: false
+            agent: ${{ inputs.agent }}
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+      - name: record
+        task:
+          type: behavior
+          behaviorType: "@yinz/issue-lifecycle"
+          behaviorName: ${{ inputs.issueName }}
+          methodName: adopt
+          globalArgs:
+            workspace: ${{ inputs.workspace }}
+            itemId: ${{ inputs.itemId }}
+          inputs:
+            request: ${{ inputs.adoption.request }}
+            worktree: ${{ inputs.adoption.worktree }}
+            branch: ${{ inputs.adoption.branch }}
+            commit: ${{ inputs.adoption.commit }}
+            plan: ${{ inputs.adoption.plan }}
+            focusedChecks: ${{ inputs.adoption.focusedChecks }}
+        dependsOn:
+          - step: start
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+    dependsOn: []
+    weight: 0
+version: 1

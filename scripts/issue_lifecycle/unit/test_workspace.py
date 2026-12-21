@@ -224,6 +224,171 @@ else:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.start_input()["newWorktree"])
 
+    RECORD = {"title": "Adopt feature work", "note": "Acceptance: the feature exists",
+              "plan": {"summary": "Added the feature", "testingStrategy": "Inspect it",
+                       "steps": [{"id": "feature", "description": "Add it", "files": ["feature.txt"]}],
+                       "checks": [{"id": "feature", "command": ["test", "-s", "feature.txt"], "covers": ["feature"]}]}}
+
+    def commit_feature(self):
+        (self.origin / "feature.txt").write_text("feature\n")
+        for arguments in (["add", "feature.txt"], ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                                   "-c", "commit.gpgsign=false", "commit", "-m", "Feature"]):
+            subprocess.run(["git", "-C", str(self.origin), *arguments], check=True, capture_output=True)
+        return subprocess.run(["git", "-C", str(self.origin), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def stub_agenda(self, items=()):
+        """A fake Agenda whose items live in a file; returns a reader for them."""
+        store = self.root / "agenda.json"
+        store.write_text(json.dumps(list(items)))
+        stub = self.bin / "agenda"
+        stub.write_text(f"""#!{sys.executable}
+import json, pathlib, sys
+store = pathlib.Path({str(store)!r})
+items = json.loads(store.read_text())
+args = sys.argv[1:]
+assert args[:4] == ["--workspace", "work", "--json", "item"], args
+if args[4] == "list":
+    marker = args[args.index("--search") + 1]
+    print(json.dumps({{"items": [item for item in items if marker in item["note"]]}}))
+else:
+    assert args[4] == "add", args
+    # Like clap, accept a leading hyphen only in --note=VALUE and after --.
+    [note, separator, text] = args[5:]
+    assert note.startswith("--note=") and separator == "--", args
+    item = {{"id": 41 + len(items), "text": text, "note": note.removeprefix("--note="),
+            "status": "pending", "completed": False, "discarded_at": None}}
+    store.write_text(json.dumps([*items, item]))
+    print(json.dumps({{"item": item}}))
+""")
+        stub.chmod(0o755)
+        return lambda: json.loads(store.read_text())
+
+    def adopt(self, record, *flags, item=None, cwd=None, request="Adopt this and review it"):
+        command = [sys.executable, str(LAUNCHER), "--control", str(self.control), "adopt", "--input-file", "-", *flags]
+        if item:
+            command += ["--item", str(item)]
+        if request:
+            command += ["--request", request]
+        return subprocess.run(command, cwd=cwd or self.root, env=self.env, input=json.dumps(record),
+                              capture_output=True, text=True, timeout=20)
+
+    def test_adopt_creates_an_issue_records_the_work_and_drives_without_merging(self):
+        commit = self.commit_feature()
+        items = self.stub_agenda()
+        result = self.adopt({**self.RECORD, "agent": {"kind": "codex"}}, "--worktree", str(self.subdir))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [item] = items()
+        self.assertEqual(item["text"], "Adopt feature work")
+        self.assertRegex(item["note"], r"^Acceptance: the feature exists\n\nAdopted branch: feature\n"
+                                       r"Marker: yinz-adoption-[0-9a-f]{24}$")
+        self.assertIn("created Agenda issue 41", result.stderr)
+        adopted, driven = self.runs()
+        self.assertEqual(adopted, ("workflow", "yinz-issue-adopt", {
+            "workspace": "work", "itemId": 41, "issueName": "issue-work-41", "workerWorktree": str(self.origin),
+            "agent": {"kind": "codex"}, "adoption": {
+                "request": "Adopt this and review it", "worktree": str(self.origin), "branch": "feature",
+                "commit": commit, "plan": self.RECORD["plan"], "focusedChecks": False}}))
+        self.assertEqual(driven[:2], ("workflow", "yinz-issue-drive"))
+        # A retry's start keeps the saved selection, so drive receives the record's.
+        self.assertEqual(driven[2]["drive"]["agent"], {"kind": "codex"})
+        self.assertEqual(json.loads(result.stdout)["presentation"], "Fixture handoff")
+
+    def test_adopt_accepts_a_title_and_note_that_start_with_a_hyphen(self):
+        self.commit_feature()
+        items = self.stub_agenda()
+        result = self.adopt({**self.RECORD, "title": "--worktree support", "note": "- the feature exists"},
+                            "--no-drive", cwd=self.origin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [item] = items()
+        self.assertEqual(item["text"], "--worktree support")
+        self.assertTrue(item["note"].startswith("- the feature exists\n\n"), item["note"])
+
+    def test_adopt_never_merges_an_authorized_integrate(self):
+        self.commit_feature()
+        self.stub_agenda()
+        self.env["TEST_DATA_JSON"] = json.dumps({"results": [{
+            "status": "current", "decision": "integrate", "presentation": "Merge",
+            "lifecycle": {"phase": "ready", "mergeAuthorization": {"commit": "a" * 40}}}]})
+        result = self.adopt(self.RECORD, "--worktree", str(self.origin))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([run[1] for run in self.runs()], ["yinz-issue-adopt", "yinz-issue-drive"])
+
+    def test_adopt_retry_reuses_its_unfinished_issue(self):
+        self.commit_feature()
+        items = self.stub_agenda()
+        self.env["TEST_EXIT"] = json.dumps({"workflow:yinz-issue-adopt": 3})
+        result = self.adopt(self.RECORD, cwd=self.subdir)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual([run[1] for run in self.runs()], ["yinz-issue-adopt"], "a failed adoption never drives")
+        # The interrupted run's confirmed claim belongs to the same issue.
+        owners = self.control / ".git/yinz-lifecycle/worktree-owners.json"
+        owners.parent.mkdir(exist_ok=True)
+        owners.write_text(json.dumps({"owners": [{"issueKey": "work/41", "worktree": str(self.origin)}]}))
+        del self.env["TEST_EXIT"]
+        result = self.adopt({**self.RECORD, "title": "Changed"}, "--no-drive", cwd=self.subdir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([item["text"] for item in items()], ["Adopt feature work"])
+        self.assertIn("its saved title and note are unchanged", result.stderr)
+        self.assertEqual(json.loads(result.stdout)["itemId"], 41)
+        # A finished issue is not reused for later work on the same branch.
+        self.stub_agenda([{**items()[0], "completed": True, "status": "done"}])
+        owners.unlink()
+        result = self.adopt(self.RECORD, "--no-drive", cwd=self.subdir)
+        self.assertEqual(json.loads(result.stdout)["itemId"], 42, result.stderr)
+
+    def test_adopt_attaches_to_an_existing_item(self):
+        self.commit_feature()
+        items = self.stub_agenda()
+        record = {"plan": self.RECORD["plan"], "focusedChecks": True}
+        result = self.adopt(record, "--no-drive", item=7, cwd=self.origin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(items(), [])
+        [(_, _, inputs)] = self.runs()
+        self.assertEqual((inputs["itemId"], inputs["issueName"]), (7, "issue-work-7"))
+        self.assertTrue(inputs["adoption"]["focusedChecks"])
+        result = self.adopt(self.RECORD, item=7, cwd=self.origin)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("omit title", result.stderr)
+
+    def test_adopt_refuses_unreviewable_work_before_creating_anything(self):
+        items = self.stub_agenda()
+
+        def refuses(message, record=self.RECORD, cwd=self.origin, **options):
+            result = self.adopt(record, cwd=cwd, **options)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(message, result.stderr)
+            self.assertEqual((items(), self.runs()), ([], []))
+
+        refuses("no commits ahead of local main")
+        self.commit_feature()
+        refuses("needs --request", request=None)
+        refuses("nonempty title", {key: value for key, value in self.RECORD.items() if key != "title"})
+        refuses("nonempty steps and checks", {**self.RECORD, "plan": {"summary": "Work"}})
+        refuses("unknown fields: checks", {**self.RECORD, "checks": []})
+        refuses("safe local branch other than main", cwd=self.control)
+        (self.origin / "leftover.txt").write_text("uncommitted\n")
+        refuses("Worktree is not clean")
+        (self.origin / "leftover.txt").unlink()
+        owners = self.control / ".git/yinz-lifecycle/worktree-owners.json"
+        owners.parent.mkdir(exist_ok=True)
+        owners.write_text(json.dumps({"owners": [
+            {"issueKey": "work/5", "worktree": str(self.root / "elsewhere"), "branch": "feature"}]}))
+        refuses("already belongs to issue work/5")
+        owners.unlink()
+        subprocess.run(["git", "-C", str(self.origin), "checkout", "--detach"], check=True, capture_output=True)
+        refuses("detached HEAD")
+
+    def test_only_adopt_omits_the_item_or_takes_a_worktree(self):
+        result = subprocess.run([sys.executable, str(LAUNCHER), "--control", str(self.control), "drive"],
+                                cwd=self.origin, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("required: --item", result.stderr)
+        result = self.launch("start", "--worktree", str(self.origin))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--worktree applies only to adopt", result.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_start_from_detached_head_keeps_explicit_origin(self):
         detached = self.root / "detached"
         subprocess.run(["git", "-C", str(self.control), "worktree", "add", "--detach", str(detached)],
@@ -679,7 +844,7 @@ else:
         validations = [call["args"][2] for call in self.calls() if call["args"][:2] == ["workflow", "validate"]]
         self.assertEqual(validations, ["yinz-issue-drive", "yinz-issue-merge"])
         self.assertEqual(json.loads(result.stdout), summarize)
-        self.assertIn("running merge (rebase, full CI gate, fast-forward)", result.stderr)
+        self.assertIn("running merge (rebase, selected gate, fast-forward)", result.stderr)
         self.assertNotIn("CI waiver was not used", result.stderr)
 
     def test_followup_drive_resolves_controller_after_merge(self):

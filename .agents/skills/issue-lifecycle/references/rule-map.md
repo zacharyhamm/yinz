@@ -337,6 +337,17 @@ R018 is superseded by L001; R008, R016, R017 and R036 are narrowed by L002–L00
 | L005 | (new) | drive --auto-repair allows two automatic rounds per plan and rollback | [Design: auto-repair](../../../../docs/ISSUE_LIFECYCLE.md#auto-repair), [Code: decisions.py build_inputs](../../../../scripts/issue_lifecycle/decisions.py) |
 | L006 | (new) | Repair results may add focused checks under the check policy | [Planning: check policy](planning.md#check-policy), [Planning: repair continuity](planning.md#review-repair-continuity) |
 
+## Adoption revision
+
+This revision adds `adopt` for committed work that predates its lifecycle.
+S113 is superseded by A001: the user's explicit request skips planning, plan
+review and implementation, never implementation reviews or verification.
+
+| ID | Source | Rule label | Authoritative destination |
+| --- | --- | --- | --- |
+| A001 | adoption request | Explicit request skips and records plan, plan review and implementation; reviews, verification and merge authorization remain; no fabricated plan review (supersedes S113) | [Skill: adopt](../SKILL.md#adopt-an-existing-worktree), [Design: adopting existing work](../../../../docs/ISSUE_LIFECYCLE.md#adopting-existing-work), [Code: lifecycle.ts adopt](../../../../extensions/behaviors/_lib/lifecycle.ts) |
+| A002 | adoption preflight | Refuse unreviewable or claimed work before creating an Agenda issue; a retry reuses its unfinished issue | [Recovery: adoption failures](recovery.md#adoption-failures), [Code: adoption.py](../../../../scripts/issue_lifecycle/adoption.py) |
+
 ## Audit and limits
 
 The source-span correction audit checked all 114 skill entries and all 92

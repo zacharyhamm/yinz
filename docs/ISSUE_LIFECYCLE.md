@@ -18,6 +18,7 @@ flowchart LR
     A[Agenda issue] --> P[Investigate and plan]
     P --> PR[Review plan]
     PR -->|Explicit approval| I[Implement]
+    W[Existing committed worktree] -->|adopt| R
     I --> R[Technical code review]
     R --> U[UX review on the same commit]
     U --> D[Consolidate findings]
@@ -298,7 +299,8 @@ configuration. No model or effort is hardcoded.
 ## Stages and evidence
 
 `@yinz/issue-lifecycle` implements the lifecycle. Entry workflows are
-`yinz-issue-start`, `yinz-issue-drive`, `yinz-issue-verify` and `yinz-issue-merge`.
+`yinz-issue-start`, `yinz-issue-adopt`, `yinz-issue-drive`, `yinz-issue-verify` and
+`yinz-issue-merge`.
 New issues start in `planning`, followed by `approved`, `implementing`,
 `ready`, `merged` and `done`. Historical `triaging` and `classified` states
 resume pending work before planning. The `triage` rollback target restarts
@@ -341,7 +343,7 @@ Each human decision is one launcher command bound to the presented handoff id
 for review findings, `--ignore`/`--ignore-remaining` on `approve` for plan
 findings and `--auto-repair`/`--no-auto-repair` on `drive`. The behavior derives plan
 versions, fingerprints, repair IDs and commits from that exact current handoff
-and rejects a stale one. Decision commands and `implement`, `repair`, `refresh`,
+and rejects a stale one. Decision commands and `adopt`, `implement`, `repair`, `refresh`,
 `resume-rollback` and `merge` then continue with `drive` unless `--no-drive`.
 Only after `ready` or `drive`, when drive yields an authorized `integrate`
 handoff with no existing merge attempt, does the launcher (not drive, which holds
@@ -364,6 +366,30 @@ returns the clean worktree's full committed HEAD. Reviews contain actual evidenc
 require current-plan approval and preparation. New `plan_review_fixes`
 assignments are refused; a saved one still imports.
 A completed provider turn alone does not establish code correctness.
+
+### Adopting existing work
+
+`adopt` attaches a worktree whose work is already committed. The launcher first
+checks that the worktree is clean, on a feature branch with commits ahead of
+local `main`, and not claimed by another issue. It then creates the Agenda issue
+(or uses `--item`), because the issue behavior is named after its item. The note
+carries a marker derived from the repository and branch, so a retry finds an
+unfinished issue instead of creating another. `yinz-issue-adopt` then runs
+`start` for that worktree and the `adopt` method, which verifies the commit again.
+
+The controller's record becomes the plan, because technical review reports on
+plan steps and verification runs plan checks. `state.adoption` holds the user's
+request, worktree, branch, commit, plan version and skipped stages (`plan`,
+`review_plan`, `implement`). The request is also the plan's approval. No plan
+review is recorded, and handoffs, both reviewers' prompts and the final outcome
+say that these stages were skipped and that nobody reviewed the plan.
+
+`drive` dispatches `review_code` while the recorded commit is the clean worktree
+HEAD and blocks if it is not. Reviews, repairs, verification, merge authorization
+and the merge gate are unchanged; a failed verification or merge gate goes to an
+ordinary `implement` worker. Rollback to `implement` or later works without a
+plan review. Rollback to `review_plan` or `plan` restores the real stage; once a
+plan review is recorded, the plan no longer counts as adopted.
 
 ### Planning generations and adjudication
 
@@ -581,6 +607,7 @@ branch names or abbreviations.
 | Plan result | `summary`; nonempty `steps` with unique `id`, `description` (including risks) and `files`; `testingStrategy`; nonempty `checks`; optional `assumptions`. Revisions add `revision`: `summary`, `responses` (`findingId`, `status`, `rationale`, nonempty `evidence`) and `acceptedDecisions`. Response status is `addressed`, `disputed` or `unresolved`. |
 | Plan review result | `planVersion`; `findings` with unique `id`, `severity`, `description`, optional `resolution`. Blockers require `requirement`, `mechanism`, nonempty source `evidence`; reopening requires `reopening: {rationale, evidence}` with new evidence. |
 | `start` | Optional `agent` override; launcher flag `--new-worktree` creates or adopts the canonical issue worktree. |
+| `adopt` | `request` (from `--request`); `plan` as in a plan result; `title` and `note` for the new Agenda issue, or launcher flag `--item` for an existing one; optional `agent` as for `start` and `focusedChecks: true`. The `agent` also replaces an existing issue's selection when `adopt` continues with drive, but not with `--no-drive`. Launcher flag `--worktree` selects the worktree (default: the current one). |
 | `adjudicate-plan` | `handoffId` of the current `authorize_plan_revision` or `approve_plan` handoff (plan version and review fingerprint are derived from it); nonempty `dispositions`: `findingId`, `disposition` (`resolved`, `rejected`, `downgraded`), `rationale`, nonempty `evidence`; lower corrected `severity` required only for downgrade. |
 | `approve` | `handoffId` of the current `approve_plan` handoff (plan version derived); `request`: actual user authorization and scope. To approve despite findings, `ignore` (plan finding IDs, from `--ignore review_plan/<id>`) and/or `ignoreRemaining` (every unresolved blocking finding) at the current `approve_plan` or `authorize_plan_revision` handoff; see [User-directed plan approval](#user-directed-plan-approval). |
 | `drive` | Optional `agent` and `control`; `revisionApproval: {handoffId, request}` from `--handoff` with `--request` authorizes one targeted revision; `autoRepair: {request}` from `--auto-repair --request` records a standing instruction to repair blocking review findings, and `autoRepair: {withdraw: true}` from `--no-auto-repair` withdraws it. |
@@ -608,7 +635,8 @@ or higher severity require user direction; users may accept any of them for
 merge. Low implementation findings are follow-ups (`FOLLOW_UP_SEVERITIES`): they
 start no repair round. Empty findings mean a real review found none, never skipped
 review. New plan versions require fresh review, as do repaired implementations.
-Adopting ad-hoc work does not bypass planning, review or verification.
+The user-requested `adopt` skips planning, plan review and implementation for
+existing work, never implementation reviews, verification or merge authorization.
 Requirement changes invalidate affected planning evidence through refresh;
 approach changes require plan revision.
 
@@ -1295,7 +1323,7 @@ development. Root Python test modules are selected separately with
 | Module | Boundary |
 | --- | --- |
 | `test_git_ops.py` | Local Git locking, ordering and recovery, claim-new, the rebase probe and recurring failures, with fake Cargo gates. |
-| `test_workspace.py` | Workspace configuration and identity, launcher start origin and verification settings. |
+| `test_workspace.py` | Workspace configuration and identity, launcher start origin, adoption preflight and issue reuse, and verification settings. |
 | `test_decisions.py` | Launcher decision flags and the drive/merge chaining rules, without Swamp. |
 | `test_submit_evidence.py` | The worker submission helper's refusals, outcomes and exit codes. |
 | `test_observations.py` | Status diagnostics and `taskRecovery`, including the shared discard fixture and the canonical state digest shared with the controller. |

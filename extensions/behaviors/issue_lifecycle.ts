@@ -24,6 +24,7 @@ import {
   isDecisionAction,
   resolveDecisionArgs,
 } from "./_lib/decisions.ts";
+import { canonical } from "./_lib/canonical.ts";
 import { assertCheckPolicy } from "./_lib/check_policy.ts";
 import {
   ActionSchemas,
@@ -92,6 +93,10 @@ const ClaimSchema = z.object({
   branch: z.string().optional(),
   created: z.boolean().optional(),
 });
+// The workflow always supplies focusedChecks; false selects the full CI gate.
+const AdoptArgs = ActionSchemas.adopt.extend({
+  focusedChecks: z.boolean().default(false),
+}).strip();
 const IntegrateArgs = z.object({ skipCiRequest: z.string().trim().default("") })
   .strip();
 
@@ -226,7 +231,7 @@ function recordedTransition<K extends keyof typeof ActionSchemas>(
 /** Local behavior; the issue's state and every decision are versioned Swamp data. */
 export const behavior = {
   type: "@yinz/issue-lifecycle",
-  version: "2026.11.20.2",
+  version: "2026.12.21.1",
   globalArguments: GlobalArgsSchema,
   resources: {
     rounds: {
@@ -440,6 +445,72 @@ export const behavior = {
       "approve",
       "Record explicit authorization of the reviewed plan",
     ),
+    adopt: {
+      kind: "update",
+      description:
+        "Record committed work that predates this lifecycle, with the user's request to skip planning, plan review and implementation; drive then starts at code review",
+      arguments: AdoptArgs,
+      execute: (
+        args: z.input<typeof AdoptArgs>,
+        context: Context,
+      ) =>
+        withIssue(context, async () => {
+          const state = await mutableState(context);
+          await currentIssue(state);
+          const { focusedChecks, ...input } = AdoptArgs.parse(args);
+          const worktree = await Deno.realPath(input.worktree);
+          const recorded = state.adoption;
+          if (
+            state.plan && recorded?.planVersion === state.plan.version
+          ) {
+            const { version: _version, ...plan } = state.plan;
+            // A retry must never silently drop a corrected plan or merge gate.
+            if (
+              recorded.request !== input.request ||
+              recorded.commit !== input.commit ||
+              recorded.worktree !== worktree ||
+              recorded.branch !== input.branch ||
+              canonical(plan) !== canonical(input.plan) ||
+              Boolean(state.approval?.focusedChecks) !== focusedChecks
+            ) {
+              throw new Error(
+                `Commit ${recorded.commit} is already adopted with a different record; run drive to continue with it, or roll back to plan and run adopt again to replace it`,
+              );
+            }
+            context.logger.info(
+              "Commit {commit} is already adopted; continuing from phase {phase}",
+              { commit: recorded.commit, phase: state.phase },
+            );
+            return { dataHandles: [] };
+          }
+          assertCheckPolicy(input.plan.checks);
+          // Validate the phase and evidence before claiming Git ownership.
+          const next = transition(state, "adopt", {
+            ...input,
+            worktree,
+            ...(focusedChecks ? { focusedChecks } : {}),
+          });
+          const repo = await inspect(context, worktree);
+          if (
+            !repo.clean || repo.branch !== input.branch ||
+            repo.branch === "main" || repo.head !== input.commit
+          ) {
+            throw new Error(
+              "Adoption requires a clean feature worktree at the recorded commit; commit the intended changes and run adopt again",
+            );
+          }
+          if (repo.head === repo.main) {
+            throw new Error("The worktree has no commits to adopt");
+          }
+          await gitOperation(context, {
+            action: "prepare",
+            worktree,
+            branch: input.branch,
+            issueKey: `${state.issue.workspace}/${state.issue.itemId}`,
+          });
+          return saveState(context, "adopt", next);
+        }),
+    },
     implement: {
       kind: "update",
       description:
