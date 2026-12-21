@@ -5291,7 +5291,7 @@ fn manifest_location_inspect_native_scheme_retarget_avoids_plain_link_cache() {
     let root = test._dirs[0].path().canonicalize().unwrap();
     let link = root.join("link.scm");
     let first = root.join("1.scm");
-    let context = test.peer_context(1, 1, "ready");
+    let context = test.context(1, 1, SOURCE);
     test.load(context).unwrap();
     symlink(&first, &link).unwrap();
     let mut run = RunPlugin {

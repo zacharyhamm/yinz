@@ -887,7 +887,7 @@ fn steel_and_builtins_share_a_session_through_permissions_events_reload_and_clos
     let dependency = plugins.join("dependency.scm");
     fs::write(&dependency, r#"(provide label) (define label "first")"#).unwrap();
     fs::write(
-        plugins.join("companion/plugin.kdl"),
+        plugins.join("companion.scm"),
         r#"
 (yinz-declare-pane)
 (define (render rows columns) "Scheme companion is alive")
@@ -904,7 +904,7 @@ fn steel_and_builtins_share_a_session_through_permissions_events_reload_and_clos
 layout {
   tab name="builtin companion" {
     pane size=1 borderless=true { plugin location="yinz:tab-bar"; }
-    pane size=4 { plugin location="file:companion/plugin.kdl"; }
+    pane size=4 { plugin location="file:companion.scm"; }
     pane focus=true { plugin location="file:acceptance.scm"; }
   }
 }
@@ -1194,7 +1194,7 @@ fn steel_layout_query_reports_a_held_pty_and_recovers_during_plugin_loading() {
             );
             release.send(()).unwrap();
         } else {
-            let companion = directory.path().join("subscription-companion/plugin.kdl");
+            let companion = directory.path().join("subscription-companion.scm");
             fs::write(
                 &companion,
                 r#"(define (load configuration)
@@ -1257,7 +1257,7 @@ fn steel_layout_query_reports_a_held_pty_and_recovers_during_plugin_loading() {
 fn steel_reload_before_close_can_query_layout_with_another_plugin() {
     let directory = tempfile::tempdir().unwrap();
     let plugin = directory.path().join("cleanup-query.scm");
-    let companion = directory.path().join("companion/plugin.kdl");
+    let companion = directory.path().join("companion.scm");
     fs::write(
         &companion,
         r#"(yinz-declare-pane) (define (render rows columns) "companion ready")"#,
@@ -1402,7 +1402,7 @@ fn steel_forms_and_markdown_render_beside_builtins() {
     )
     .unwrap();
     fs::write(
-        directory.path().join("companion/plugin.kdl"),
+        directory.path().join("companion.scm"),
         r#"(yinz-declare-pane) (define (render rows columns) "Scheme companion")"#,
     )
     .unwrap();
@@ -1422,7 +1422,7 @@ fn steel_forms_and_markdown_render_beside_builtins() {
                 r#"layout {
               tab name="Builtin companion" {
                 pane size=1 borderless=true {plugin location="yinz:tab-bar";}
-                pane size=3 {plugin location="file:companion/plugin.kdl";}
+                pane size=3 {plugin location="file:companion.scm";}
                 pane focus=true {plugin location="file:forms.scm";}
               }
             }"#
