@@ -115,9 +115,9 @@ fn nonregular_does_not_block_and_failed_publish_keeps_old_verifier() {
 fn concurrent_updates_share_one_persistent_lock() {
     let temp = tempfile::tempdir().unwrap();
     ready(temp.path());
-    let inode = std::fs::metadata(temp.path().join("web/password"))
-        .unwrap()
-        .ino();
+    // Held open until the end: the filesystem can give a freed inode number to a
+    // later replacement, which would then look like the original file.
+    let original = std::fs::File::open(temp.path().join("web/password")).unwrap();
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
@@ -132,7 +132,7 @@ fn concurrent_updates_share_one_persistent_lock() {
         std::fs::metadata(temp.path().join("web/password"))
             .unwrap()
             .ino(),
-        inode
+        original.metadata().unwrap().ino()
     );
 }
 
