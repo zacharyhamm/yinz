@@ -2121,6 +2121,15 @@ impl crate::screen::CommandPaletteController {
             .get(&client_id)
             .is_some_and(|s| !s.suspended)
     }
+    pub(super) fn cancel_mouse_capture(&mut self, client: ClientId) {
+        self.command_palette_mouse_captures.remove(&client);
+        if let Some(state) = self.command_palettes.get_mut(&client)
+            && state.selection.captures_mouse()
+        {
+            // clear() retains capture until release, which the grid has already discarded.
+            state.selection = PaletteSelection::default();
+        }
+    }
     pub(in crate::screen) fn palette_captures_mouse(&self, client_id: ClientId) -> bool {
         self.command_palette_mouse_captures.contains(&client_id)
             || self

@@ -61,7 +61,9 @@ impl Screen {
         }
     }
     pub(super) fn interrupt_grid_gesture(&mut self, client: ClientId) {
-        self.core.grid_press_epochs.remove(&client);
+        if self.core.grid_press_epochs.remove(&client).is_some() {
+            self.palette.cancel_mouse_capture(client);
+        }
         self.notices.notification_mouse_captures.remove(&client);
         if let Ok(tab) = self.get_active_tab_mut(client) {
             tab.interrupt_mouse_gesture(client);

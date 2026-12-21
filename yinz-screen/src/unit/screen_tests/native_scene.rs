@@ -1547,6 +1547,43 @@ fn pane_grid_peer_resize_allows_pane_tab_click() {
 }
 
 #[test]
+fn pane_grid_palette_releases_capture_during_peer_resize() {
+    let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+    screen.add_client(SECOND_NATIVE).unwrap();
+    tab(&mut screen).set_pane_frames(yinz_types::input::options::PaneFrameStyle::Full);
+    enable_grid(&mut screen, NATIVE);
+    enable_grid(&mut screen, SECOND_NATIVE);
+    let owner = grid_frame(&mut screen, &rx, SECOND_NATIVE);
+    screen.pane_mouse(
+        SECOND_NATIVE,
+        owner(MouseEvent::new_left_press_with_ctrl_event(Position::new(
+            6, 39,
+        ))),
+    );
+    assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+
+    for close_first in [false, true] {
+        screen.toggle_command_palette(NATIVE);
+        let frame = grid_frame(&mut screen, &rx, NATIVE);
+        let point = Position::new(3, 30);
+        let press = frame(MouseEvent::new_left_press_event(point));
+        assert_eq!(press.token, 0);
+        screen.pane_mouse(NATIVE, press);
+        assert!(screen.palette.palette_captures_mouse(NATIVE));
+        if close_first {
+            screen.toggle_command_palette(NATIVE);
+        }
+        screen.pane_mouse(NATIVE, frame(MouseEvent::new_left_release_event(point)));
+        assert!(!screen.palette.palette_captures_mouse(NATIVE));
+        if !close_first {
+            screen.toggle_command_palette(NATIVE);
+        }
+        assert!(!screen.palette.palette_captures_mouse(NATIVE));
+        assert!(tab(&mut screen).resize_owned_by_other(NATIVE));
+    }
+}
+
+#[test]
 fn pane_grid_toast_activates_during_peer_resize() {
     let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
     screen.add_client(SECOND_NATIVE).unwrap();
