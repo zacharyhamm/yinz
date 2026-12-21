@@ -20,8 +20,6 @@ const DECLARED: &str = r#"
 (define (render rows cols) "declared pane")
 "#;
 
-/// Declares nothing. A `CustomMessage` names what to do next.
-
 /// A plugin thread with a fake screen that grants permissions, places plugin panes opened
 /// through actions the way the real screen asks for them, and answers the completion of each
 /// pane it is handed.
@@ -1471,11 +1469,6 @@ fn a_headless_load_failure_is_toasted_once() {
     assert_eq!(toasts, 1, "{:?}", session.logged());
     assert!(added(&log, failing).is_empty());
 }
-
-/// Says, as a tab name, what each `PaneRenderReport` it hears holds for two terminals ("-" for a
-/// pane the event leaves out), and unsubscribes on any `CustomMessage`. It subscribes only once
-/// its permissions are granted, so no report can reach it before it may read one. `NAME` tells
-/// two copies apart. It declares a pane: unsubscribing then does not tell the plugin thread.
 
 fn pane_render_report(t1: &str, t2: &str) -> PluginInstruction {
     let mut report = yinz_types::data::PaneRenderReport::default();

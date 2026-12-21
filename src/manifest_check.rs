@@ -341,15 +341,17 @@ impl Targets<'_> {
                 None,
             );
         };
-        let mut report = PluginCheckReport::default();
-        report.pane = Some(
-            match builtin.pane {
-                PanePolicy::None => super::plugin_pane_column(Some(false)),
-                PanePolicy::Always => super::plugin_pane_column(Some(true)),
-                PanePolicy::Unless { .. } => "conditional",
-            }
-            .to_owned(),
-        );
+        let mut report = PluginCheckReport {
+            pane: Some(
+                match builtin.pane {
+                    PanePolicy::None => super::plugin_pane_column(Some(false)),
+                    PanePolicy::Always => super::plugin_pane_column(Some(true)),
+                    PanePolicy::Unless { .. } => "conditional",
+                }
+                .to_owned(),
+            ),
+            ..Default::default()
+        };
         if handshake {
             report.diagnostics.push("--handshake requires a plugin.kdl manifest; SDK builtins support registration checks".into());
         } else if crate::builtin_sdk_runner::factory(tag.as_ref()).is_none() {
