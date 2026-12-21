@@ -1419,17 +1419,18 @@ fn grid_frame(
 ) -> impl Fn(MouseEvent) -> yinz_types::structured_render::PaneMouse + use<> {
     screen.force_client_repaint(client);
     screen.render_to_clients().unwrap();
-    let (geometry, grids) = rx
+    let (seq, geometry, grids) = rx
         .try_iter()
         .filter_map(|(msg, _)| {
             let ServerInstruction::RenderFrames(frames) = msg else {
                 return None;
             };
             let v = decode(frames.get(&client)?).unwrap();
-            Some((v.geometry()?, v.pane_grids?))
+            Some((v.header().seq, v.geometry()?, v.pane_grids?))
         })
         .last()
         .unwrap();
+    screen.acknowledge_native_frame(client, seq).unwrap();
     move |event| yinz_types::structured_render::PaneMouse {
         epoch: grids.metrics.epoch,
         revision: grids.metrics.revision,
