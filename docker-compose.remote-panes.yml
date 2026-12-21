@@ -1,4 +1,4 @@
-# The two machines the remote-pane tests need.
+# The far machine the remote-pane tests need, and the network in front of it.
 #
 # Separate from `docker-compose.yml` (the e2e suite's container) on purpose:
 # the two suites are unrelated, take different images, and should be able to
@@ -42,6 +42,19 @@ services:
         source: ./target/remote-test/keys
         target: /keys
         read_only: true
+    # Slow-link profiles shape this container's own eth0 (`link-profile`). The
+    # capability covers this container's network namespace only.
+    cap_add:
+      - NET_ADMIN
+    # Shaped ingress re-enters through a veth with no address, which reverse-path
+    # filtering would drop.
+    sysctls:
+      net.ipv4.conf.all.rp_filter: "0"
+      net.ipv4.conf.default.rp_filter: "0"
+    # Publish no ports here. Under rootless Podman a port published on this
+    # container arrives on its loopback, past the shaped eth0, so every profile
+    # would silently do nothing. Host traffic enters through `toxiproxy` or
+    # `link-relay`.
     restart: unless-stopped
 
   # The network between the two machines, as something a test can cut.
@@ -61,8 +74,25 @@ services:
     ports:
       # sshd, as the tests see it.
       - "127.0.0.1:2223:2223/tcp"
+      # The far end of the slow-link measurements.
+      - "127.0.0.1:2225:2225/tcp"
       # The control API, which is how a test cuts and restores the link.
       - "127.0.0.1:8474:8474/tcp"
+    depends_on:
+      - remote
+    restart: unless-stopped
+
+  # UDP into the far machine, which Toxiproxy cannot carry. UDP has no end of
+  # file, so -T ends each client's relay process after a minute without traffic;
+  # that must stay longer than any cut a test holds.
+  link-relay:
+    build:
+      context: ./docker
+      dockerfile: remote-pane-sshd.Dockerfile
+    container_name: yinz-remote-pane-relay
+    entrypoint: ["socat", "-T", "60", "UDP4-LISTEN:2225,fork,reuseaddr", "UDP4:remote:2225"]
+    ports:
+      - "127.0.0.1:2225:2225/udp"
     depends_on:
       - remote
     restart: unless-stopped

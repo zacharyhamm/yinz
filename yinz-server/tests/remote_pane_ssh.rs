@@ -29,6 +29,10 @@
 //! **These tests share one far machine and set process-wide environment**, so
 //! they must run single-threaded. `cargo x remote-test --test` passes
 //! `--test-threads 1`; running them by hand without it will produce nonsense.
+//!
+//! Through nextest (`cargo x test ... --run-ignored only -j 1`) each test takes
+//! the fixture's host-wide lease itself, and then requires a fixture built from
+//! this checkout's current clean commit.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -48,6 +52,7 @@ use yinz_server::pty_host::remote::protocol::{
 };
 use yinz_server::pty_host::remote::ssh::{self, RemoteHosts};
 use yinz_server::pty_host::remote::{RemoteConn, RemoteReader};
+use yinz_test_support::remote_fixture::{Identity, Lease};
 use yinz_types::command::PaneTarget;
 use yinz_types::input::command::RunCommand;
 
@@ -144,6 +149,10 @@ fn test_env() -> &'static TestEnv {
         // FIXME: Audit that the environment access only happens in single-threaded code.
         unsafe { std::env::remove_var("YINZ_SESSION_NAME") };
 
+        // Kept until the process exits: a static is never dropped.
+        static LEASE: OnceLock<Option<Lease>> = OnceLock::new();
+        LEASE.get_or_init(own_fixture);
+
         let env = TestEnv { sockets };
         sweep_leftover_panes();
         env
@@ -152,6 +161,25 @@ fn test_env() -> &'static TestEnv {
 
 struct TestEnv {
     sockets: PathBuf,
+}
+
+/// Take the fixture's lease and check that the running containers are this
+/// checkout's, unless `cargo x remote-test --test` holds the lease.
+///
+/// Nothing is checked in that case: `--build` records no identity for a dirty
+/// tree, and testing one while developing has to keep working.
+fn own_fixture() -> Option<Lease> {
+    let lease = Lease::acquire_unless_inherited()
+        .unwrap_or_else(|e| panic!("another run is using the SSH fixture: {e:#}"))?;
+    // The check goes through the proxy, which a killed test may have left off.
+    proxy_set_enabled(true);
+    if let Err(e) = Identity::read(&repo_root(), &lease) {
+        panic!(
+            "the running SSH fixture was not built from this clean commit; \
+             run 'cargo x remote-test --build' on it: {e:#}"
+        );
+    }
+    Some(lease)
 }
 
 fn repo_root() -> PathBuf {
@@ -2798,6 +2826,9 @@ read -r finish
         .any(|d| d.token == "success" && d.color == SourceColor::Rgb(18, 52, 86)));
     pane.close();
 }
+
+#[path = "../src/unit/link_profiles_ssh.rs"]
+mod link_profiles_ssh;
 
 #[path = "../src/unit/remote_client_ssh.rs"]
 mod remote_client_ssh;

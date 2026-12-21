@@ -335,6 +335,9 @@ mod default_timeout_tests;
 #[cfg(any(feature = "remote-fixture", test))]
 pub mod remote_fixture;
 
+#[cfg(all(unix, any(feature = "remote-fixture", test)))]
+pub mod remote_link;
+
 /// Stage a private exec plugin from this test run's retained public SDK peer.
 pub fn stage_sdk_peer(root: &Path, mode: &str, declarations: &str) -> std::path::PathBuf {
     let dir = root.join(mode);

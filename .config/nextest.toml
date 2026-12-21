@@ -219,6 +219,12 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'binary(yinz) & test(/^tests::native_terminal_remote_ssh::inventory_ssh::/)'
 slow-timeout = { period = "60s", terminate-after = 6 }
 
+# Slow-link measurements send enough traffic at 128 kbit/s and 5% loss to tell the
+# profile from its neighbors, which takes most of a minute before any retransmission.
+[[profile.unit.overrides]]
+filter = 'binary(remote_pane_ssh) & test(/^link_profiles_ssh::/)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # Ordering for wall-clock time only, as in the default profile: start the known long unit
 # tests right after the run-alone ones. Add a test here when it newly crosses 15 seconds.
 [[profile.unit.overrides]]

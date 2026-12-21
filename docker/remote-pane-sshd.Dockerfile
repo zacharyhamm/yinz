@@ -13,6 +13,8 @@ RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     openssh-server \
     git \
+    iproute2 \
+    socat \
     procps \
     python3 \
     coreutils \
@@ -62,7 +64,10 @@ RUN printf 'export YINZ_REMOTE_LOGIN_MARKER=profile-was-sourced\nexport PATH="/o
 
 COPY remote-pane-sshd_config /etc/ssh/sshd_config
 COPY remote-pane-entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+# Link shaping and its measurements; see the headers of the two files.
+COPY remote-pane-link-profile.sh /usr/local/bin/link-profile
+COPY remote-pane-link-probe.py /usr/local/bin/link-probe
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/link-profile /usr/local/bin/link-probe
 
-EXPOSE 2222
+EXPOSE 2222 2225/tcp 2225/udp
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

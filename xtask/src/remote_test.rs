@@ -22,7 +22,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use xshell::{cmd, Shell};
-use yinz_test_support::remote_fixture::SSH_PORT;
+use yinz_test_support::remote_fixture::{Lease, LEASE_HELD_ENV, SSH_PORT};
 
 /// Kept in step with `remote_pane_ssh.rs`, which reads the same paths. The test
 /// binary cannot be handed arguments, so the two sides agree on a location
@@ -97,7 +97,7 @@ pub fn main(sh: &Shell, flags: flags::RemoteTest) -> anyhow::Result<()> {
         );
     }
 
-    use yinz_test_support::remote_fixture::{clean_head, Identity, Lease};
+    use yinz_test_support::remote_fixture::{clean_head, Identity};
     let lease = Lease::acquire()?;
     match (flags.build, flags.test, flags.clean) {
         (false, false, false) => Err(anyhow::anyhow!(
@@ -120,7 +120,7 @@ pub fn main(sh: &Shell, flags: flags::RemoteTest) -> anyhow::Result<()> {
             }
             Identity::publish(&root, head, &lease)
         },
-        (_, true, _) => test(sh, flags.args),
+        (_, true, _) => test(sh, &lease, flags.args),
     }
     .context(err_context)
 }
@@ -365,14 +365,16 @@ fn build(sh: &Shell, native: bool) -> anyhow::Result<()> {
         .run()
         .context("failed to start the containers. Is docker running?")?;
 
-    // The entrypoint installs the authorized key and writes the `yinz`
-    // wrapper, so an already-running container is holding whatever the *last*
-    // build generated. `up -d` will not recreate it — nothing about the compose
-    // file changed — so say it explicitly rather than debug a "Permission
-    // denied (publickey)" later.
-    compose(sh, &["restart", "remote"])
+    // `up -d` leaves a running container alone when only the content behind a
+    // bind mount changed. The entrypoint installs the authorized key and writes
+    // the `yinz` wrapper, so `remote` would keep whatever the *last* build
+    // generated, and Toxiproxy would keep its old list of proxies. Restart them
+    // explicitly rather than debug a "Permission denied (publickey)" later, or
+    // publish an identity for a fixture that is not running this checkout's
+    // configuration.
+    compose(sh, &["restart", "remote", "toxiproxy", "link-relay"])
         .run()
-        .context("failed to restart the far machine")?;
+        .context("failed to restart the containers")?;
 
     wait_for_sshd().context("the containers came up but sshd never started answering")?;
     compose(sh, &["exec", "-T", "remote", "/usr/local/bin/yinz", "--version"])
@@ -383,7 +385,7 @@ fn build(sh: &Shell, native: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn test(sh: &Shell, args: Vec<OsString>) -> anyhow::Result<()> {
+fn test(sh: &Shell, _lease: &Lease, args: Vec<OsString>) -> anyhow::Result<()> {
     let run = crate::test_run::TestRun::new()?;
     let _cache_root = sh.push_env(crate::owned_dir::TEST_CACHE_ROOT_ENV, run.path());
     let dir = remote_test_dir();
@@ -408,14 +410,27 @@ fn test(sh: &Shell, args: Vec<OsString>) -> anyhow::Result<()> {
 
     crate::test_run::private_creation_mask();
 
-    // `--ignored` (not `--include-ignored`) runs *only* these tests, exactly as
-    // the e2e phase does.
-    //
-    // Single-threaded on purpose, twice over: the harness sets process-wide
-    // environment (`PATH`, so `ssh` resolves to the shim), and the tests share
-    // one far machine whose broker and forwards are process-global state.
-    // Full coordinator fixtures need the root binary's private update helpers.
-    // Keep the same exact-test interface and SSH container as the server suite.
+    suite_command(sh, &cargo, args)
+        .run()
+        .map_err(anyhow::Error::new)
+        .context("the remote-pane tests failed")
+}
+
+/// `--ignored` (not `--include-ignored`) runs *only* these tests, exactly as
+/// the e2e phase does.
+///
+/// Single-threaded on purpose, twice over: the harness sets process-wide
+/// environment (`PATH`, so `ssh` resolves to the shim), and the tests share
+/// one far machine whose broker and forwards are process-global state.
+/// Full coordinator fixtures need the root binary's private update helpers.
+/// Keep the same exact-test interface and SSH container as the server suite.
+///
+/// The marker tells the suite that [`test`]'s lease is held on its behalf.
+pub(super) fn suite_command<'a>(
+    sh: &'a Shell,
+    cargo: &Path,
+    args: Vec<OsString>,
+) -> xshell::Cmd<'a> {
     let sequential = args
         .iter()
         .any(|arg| arg.to_string_lossy().contains("::sequential_ssh::"));
@@ -428,9 +443,7 @@ fn test(sh: &Shell, args: Vec<OsString>) -> anyhow::Result<()> {
         .args(selection)
         .args(["--", "--ignored", "--nocapture", "--test-threads", "1"])
         .args(args)
-        .run()
-        .map_err(anyhow::Error::new)
-        .context("the remote-pane tests failed")
+        .env(LEASE_HELD_ENV, "1")
 }
 
 fn clean(sh: &Shell) -> anyhow::Result<()> {

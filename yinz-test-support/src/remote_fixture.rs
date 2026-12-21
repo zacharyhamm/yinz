@@ -19,6 +19,10 @@ const GUEST_BINARY: &str = "/usr/src/yinz/remote-test/yinz";
 /// the lease. The kernel releases the binding on exit regardless of the UID.
 pub const SSH_PORT: u16 = 2223;
 
+/// Set by `cargo x remote-test --test` for the suite it runs while holding the
+/// lease, so the tests do not try to take it from their own parent.
+pub const LEASE_HELD_ENV: &str = "YINZ_REMOTE_FIXTURE_LEASE_HELD";
+
 pub struct Lease {
     _socket: UdpSocket,
 }
@@ -26,6 +30,31 @@ pub struct Lease {
 impl Lease {
     pub fn acquire() -> Result<Self> {
         Self::at(SocketAddrV4::new(Ipv4Addr::LOCALHOST, SSH_PORT))
+    }
+
+    /// Take the lease, or return `None` when the parent process holds it for us.
+    pub fn acquire_unless_inherited() -> Result<Option<Self>> {
+        Self::at_unless_inherited(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, SSH_PORT),
+            std::env::var_os(LEASE_HELD_ENV).is_some(),
+        )
+    }
+
+    /// The binding decides, not the marker: one left behind in a shell must not
+    /// let a test run without the lease.
+    fn at_unless_inherited(address: SocketAddrV4, inherited: bool) -> Result<Option<Self>> {
+        match Self::at(address) {
+            Ok(lease) => Ok(Some(lease)),
+            Err(error)
+                if inherited
+                    && error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::AddrInUse) =>
+            {
+                Ok(None)
+            },
+            Err(error) => Err(error),
+        }
     }
 
     fn at(address: SocketAddrV4) -> Result<Self> {

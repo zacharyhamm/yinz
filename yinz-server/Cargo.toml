@@ -49,7 +49,7 @@ yinz-client = { path = "../yinz-client", features = ["attachment-test-support"] 
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 criterion = { workspace = true }
 prost = { workspace = true }
-yinz-test-support = { path = "../yinz-test-support" }
+yinz-test-support = { path = "../yinz-test-support", features = ["remote-fixture"] }
 tempfile = "3.2.0"
 
 # `test = false` keeps `cargo test` (and therefore `cargo x test`) from building and running the

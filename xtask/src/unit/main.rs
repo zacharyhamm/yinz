@@ -122,6 +122,40 @@ fn remote_test_inventory_filter_preserves_option_operands() {
 }
 
 #[test]
+fn remote_test_marks_its_lease_as_held_for_both_suites() {
+    use yinz_test_support::remote_fixture::LEASE_HELD_ENV;
+    let shell = xshell::Shell::new().unwrap();
+    for (name, selection) in [
+        (
+            "a_resize_reaches_the_remote_pty",
+            ["-p", "yinz-server", "--test", "remote_pane_ssh"],
+        ),
+        (
+            "tests::native_media_ssh::sequential_ssh::forwarded_viewer_assembles_a_chunked_100_mib_image",
+            ["-p", "yinz", "--bin", "yinz"],
+        ),
+    ] {
+        let command: std::process::Command = super::remote_test::suite_command(
+            &shell,
+            std::path::Path::new("cargo"),
+            vec!["--exact".into(), name.into()],
+        )
+        .into();
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == LEASE_HELD_ENV && value.is_some()),
+            "{command:?}"
+        );
+        let mut expected = vec!["test"];
+        expected.extend(selection);
+        expected.extend(["--", "--ignored", "--nocapture", "--test-threads", "1"]);
+        expected.extend(["--exact", name]);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
 fn plugin_schema_dispatches_only_the_opt_in_generator() {
     let shell = xshell::Shell::new().unwrap();
     for check in [false, true] {
