@@ -52,17 +52,17 @@ struct Selected {
 
 impl Targets<'_> {
     fn select(&self, name: Option<&str>, file: Option<&Path>) -> Result<Option<Selected>> {
-        let mut alias = None;
+        let url;
+        let mut run = None;
         let mut pin = None;
         let mut selected = None;
         let path = if let Some(path) = file {
             self.direct_file(path)?
         } else if let Some(name) = name {
-            alias = self
+            let alias = self
                 .config
                 .and_then(|config| config.plugins.aliases.get(name));
-            let url;
-            let run = if alias.is_none()
+            run = if alias.is_none()
                 && (name.starts_with("file:")
                     || yinz_runtime::plugin_location::is_git_descriptor(name))
             {
@@ -148,11 +148,11 @@ impl Targets<'_> {
             None => ManifestSelection::new(path)?,
         };
         Ok(Some(Selected {
-            location: match alias.map(|a| &a.location) {
+            location: match run.map(|a| &a.location) {
                 Some(location @ RunPluginLocation::Git(_)) => location.clone(),
                 _ => RunPluginLocation::File(selection.identity()),
             },
-            configuration: alias
+            configuration: run
                 .map(|a| a.configuration.inner().clone())
                 .unwrap_or_default(),
             selection,

@@ -25,8 +25,8 @@ pub fn validate_path(path: &Path) -> Result<(), PluginsConfigError> {
 }
 
 pub fn is_git_descriptor(name: &str) -> bool {
-    name.get(..4)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("git:"))
+    name.get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("git://"))
 }
 
 /// Check the original selector before an alias can hide a retired entrypoint.

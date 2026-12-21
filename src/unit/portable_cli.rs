@@ -2440,6 +2440,16 @@ build "./build""#,
             }})
         );
         assert_eq!(record["config"]["hide"], "yes");
+        fs::remove_file(checkout.join("demo/observed.json")).unwrap();
+        let url = "git://plugin?repo=https%3A%2F%2Fexample.invalid%2Fdemo.git&entrypoint=demo%2Fplugin.kdl";
+        success(
+            cli(root, &["check", url, "--handshake", "--json"])
+                .output()
+                .unwrap(),
+        );
+        let direct = observed(&checkout.join("demo"));
+        assert_eq!(direct["location"], record["location"]);
+        assert_eq!(direct["config"], json!({}));
         fs::remove_file(checkout.join("entry")).unwrap();
         let out = run();
         assert!(!out.status.success());
@@ -4698,15 +4708,26 @@ fn legacy_scheme_repository_discovery_and_batch_preflight() {
         .unwrap()
         .contains("Migrating from Steel"));
     std::fs::write(
+        dir.path().join("plugin.kdl"),
+        "runner \"exec\"\ncommand \"true\"",
+    )
+    .unwrap();
+    std::fs::write(
         &config,
         r#"plugins {
+        "git:tools" repo="./" entrypoint="plugin.kdl"
+        "git:old.scm" repo="./" entrypoint="plugin.kdl"
         first repo="./missing" entrypoint="plugin.kdl"
         "old.scm" repo="./other" entrypoint="plugin.kdl"
     }"#,
     )
     .unwrap();
     for verb in ["install", "update", "status"] {
+        assert!(output_text(run(&[verb, "git:tools"])).starts_with("git:tools:"));
         failure(run(&[verb, "first", "old.scm"]), "old.scm");
+        failure(run(&[verb, "git:tools", "git:old.scm"]), "git:old.scm");
+        let retired = "GIT://plugin?repo=.%2Ftools&entrypoint=old%2Escm";
+        failure(run(&[verb, "git:tools", retired]), "old.scm");
     }
     assert!(run(&["list"]).status.success());
     let url = "git://plugin?repo=https%3A%2F%2Fexample.com%2Fp.git&entrypoint=plugin.kdl&branch=release.scm";
