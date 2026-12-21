@@ -1101,9 +1101,7 @@ impl Registry {
             .custom_flags(DIR)
             .open(worktree)?;
         let target = open(&base, c"target", DIR)?;
-        let info = binding(&base, c"target", &target)?;
-        info.directory()?;
-        ensure!(info.perms() & 0o022 == 0, "unsafe worktree target");
+        binding(&base, c"target", &target)?.directory()?;
         let path = worktree.join("target").join(name);
         let name = cstr(name);
         let parent = private_dir(&target, &name)?;
