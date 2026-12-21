@@ -244,6 +244,63 @@ cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequent
 
 The SSH suite uses a Linux container and real local clients. Run it on a macOS host to verify a macOS client against Linux. Linux-only results do not establish macOS compatibility.
 
+### Slow links
+
+The SSH fixture can also imitate a slow link. A profile shapes the far
+container's own network interface, separately in each direction, for TCP and UDP:
+
+| Profile | Round trip | Loss each way | Rate each way |
+|---|---|---|---|
+| `Clean` | unshaped | none | unshaped |
+| `Rtt150` | 150 ms | 1% | 512 kbit/s |
+| `Rtt500` | 500 ms | 5% | 128 kbit/s |
+| `Cut` | none | 100% | none |
+
+Rates include the Ethernet header. `Cut` drops packets silently and leaves
+connections open. Disabling the Toxiproxy entry, as `with_link_down` does, closes
+them instead.
+
+A test applies a profile with `yinz_test_support::remote_link`:
+
+```rust
+let mut link = LinkProfile::apply(&repo_root(), Profile::Rtt150)?;
+link.set(Profile::Cut)?; // in place, without passing through a clean link
+drop(link); // clean again; also after a panic or a killed test process
+```
+
+`with_link_profile(root, profile, |link| ...)` is the closure form. The fixture
+has one link, so these tests must run one at a time.
+
+The `link_profiles_ssh` tests measure the profiles from the host: round-trip time
+over UDP and TCP, and loss, UDP rate and TCP goodput in each direction. They also
+check that SSH on port 2223 is shaped, that a cut passes nothing either way, that
+a panicking or killed test leaves the link clean, and that the shaping stays
+inside the container:
+
+```sh
+cargo x remote-test --build
+cargo x test -- -p yinz-server --test remote_pane_ssh --run-ignored only -j 1 -E 'test(/^link_profiles_ssh::/)' --no-tests fail
+```
+
+Through nextest, every test in `remote_pane_ssh` takes the fixture lease itself
+and fails unless the fixture was built from the current clean commit, so rebuild
+after each commit. While developing on a dirty tree, use
+`cargo x remote-test --test -- link_profiles_ssh::`, which holds the lease for the
+tests and does not check the commit.
+
+Host traffic reaches the far container through Toxiproxy (TCP) or the `link-relay`
+service (UDP). Give a new host-facing port an entry in one of them. A port
+published on `remote` itself bypasses the shaping under rootless Podman.
+
+The container engine's kernel needs the `netem`, `tbf`, `prio` and `ingress`
+queueing disciplines, the `matchall` classifier and the `mirred` action. Without
+them these tests fail with the error from `tc`, and other remote tests are
+unaffected. Only `remote` has `NET_ADMIN`, which covers its own network namespace.
+Linux may load the stock modules on first use. No device, rule or queueing
+discipline is added to the host.
+
+### Sequential updates
+
 The Linux sequential update regressions attach one client to a local session and
 another client to a separate SSH session with the same name. Both clients share
 one disposable executable and builtin directory. Build the pinned newer release
