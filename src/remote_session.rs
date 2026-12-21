@@ -283,7 +283,7 @@ fn create_session(
             .context("load remote configuration and layout")?;
         (config, layout, options)
     };
-    let env = remote_server_env(&config.env, std::env::var_os("TERM"));
+    let env = remote_server_env(paths, &config.env, std::env::var_os("TERM"));
     yinz_client::spawn_server_with_termios(socket, opts.debug, name, &env, client_termios.as_ref())
         .context("start remote session server")?;
     let stream = connect_with_deadline(socket, READY_TIMEOUT, Duration::from_millis(50))
@@ -335,6 +335,7 @@ fn create_session(
 }
 
 fn remote_server_env(
+    paths: &yinz_runtime::RuntimePaths,
     configured: &yinz_types::envs::EnvironmentVariables,
     inherited_term: Option<std::ffi::OsString>,
 ) -> yinz_types::envs::EnvironmentVariables {
@@ -345,7 +346,7 @@ fn remote_server_env(
     if inherited && !blanked {
         configured.clone()
     } else {
-        yinz_runtime::pane_term::with_pane_term(configured)
+        yinz_runtime::pane_term::with_pane_term(paths, configured)
     }
 }
 

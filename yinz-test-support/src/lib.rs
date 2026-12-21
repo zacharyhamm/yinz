@@ -52,6 +52,29 @@ fn timeout_from(raw: Option<String>) -> Duration {
     }
 }
 
+/// Compile a small, loadable description in the system ncurses directory layout.
+pub fn install_terminfo(dir: &Path, term: &str) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let source = dir.join(format!("{term}.src"));
+    std::fs::write(
+        &source,
+        format!("{term}|Yinz test terminal, cols#80, lines#24, clear=\\E[H\\E[2J,\n"),
+    )
+    .unwrap();
+    assert!(Command::new("/usr/bin/tic")
+        .arg("-o")
+        .arg(dir)
+        .arg(&source)
+        .status()
+        .expect("compile test terminfo with tic")
+        .success());
+    ["x", "78"]
+        .into_iter()
+        .map(|prefix| dir.join(prefix).join(term))
+        .find(|file| file.is_file())
+        .expect("compiled xterm entry")
+}
+
 /// Re-run the current libtest in its own process, returning true in the parent.
 /// Call before changing process-global environment or initializing environment-dependent statics.
 pub fn reexec_test() -> bool {

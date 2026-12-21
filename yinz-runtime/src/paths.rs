@@ -12,6 +12,7 @@ use crate::consts::{
     SYSTEM_DEFAULT_DATA_DIR_PREFIX, YINZ_SOCK_MAX_LENGTH,
 };
 use crate::errors::prelude::*;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use yinz_types::internal_ids::{HostId, SessionName};
@@ -40,6 +41,8 @@ pub struct PathInputs {
     pub temp_dir: PathBuf,
     pub uid: u32,
     pub home_dir: Option<PathBuf>,
+    pub terminfo: Option<OsString>,
+    pub terminfo_dirs: Option<OsString>,
     /// `XDG_RUNTIME_DIR` or the platform's equivalent.
     pub runtime_dir: Option<PathBuf>,
     /// The platform's per-user directories for Yinz (`directories::ProjectDirs`).
@@ -68,6 +71,8 @@ impl PathInputs {
             temp_dir: std::env::temp_dir(),
             uid: current_uid(),
             home_dir: base.as_ref().map(|dirs| dirs.home_dir().to_path_buf()),
+            terminfo: std::env::var_os("TERMINFO"),
+            terminfo_dirs: std::env::var_os("TERMINFO_DIRS"),
             runtime_dir: base
                 .as_ref()
                 .and_then(|dirs| dirs.runtime_dir())
@@ -94,6 +99,8 @@ impl PathInputs {
             temp_dir: root.join("tmp"),
             uid: current_uid(),
             home_dir: Some(root.join("home")),
+            terminfo: None,
+            terminfo_dirs: None,
             runtime_dir: None,
             project_cache_dir: root.join("cache"),
             project_config_dir: root.join("config"),
@@ -260,6 +267,9 @@ pub struct RuntimePaths {
     log_file: PathBuf,
     plugin_tmp_dir: PathBuf,
     config: ConfigSearch,
+    home_dir: Option<PathBuf>,
+    terminfo: Option<OsString>,
+    terminfo_dirs: Option<OsString>,
     host_id_env: Option<String>,
 }
 
@@ -316,6 +326,9 @@ impl RuntimePaths {
                 inputs.project_config_dir.clone(),
                 inputs.system_config_dir.clone(),
             ),
+            home_dir: inputs.home_dir.clone(),
+            terminfo: inputs.terminfo.clone(),
+            terminfo_dirs: inputs.terminfo_dirs.clone(),
             host_id_env: inputs.host_id_env.clone(),
         })
     }
@@ -323,6 +336,15 @@ impl RuntimePaths {
     /// [`Self::resolve`] over [`PathInputs::from_process`].
     pub fn from_process() -> Result<Self> {
         Self::resolve(&PathInputs::from_process()?)
+    }
+
+    pub(crate) fn terminfo_env(&self, name: &str) -> Option<OsString> {
+        match name {
+            "HOME" => self.home_dir.clone().map(PathBuf::into_os_string),
+            "TERMINFO" => self.terminfo.clone(),
+            "TERMINFO_DIRS" => self.terminfo_dirs.clone(),
+            _ => None,
+        }
     }
 
     /// The same paths with the session data dir replaced, as `--data-dir` does. The XDG data dir

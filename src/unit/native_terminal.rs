@@ -582,10 +582,7 @@ fn native_headless_session_options_override_layout_shell() {
 fn native_sessions_describe_their_terminal_to_panes() {
     let fixture = NativeFixture::new();
     let root = fixture.fixture.path();
-    // Only the entry's presence matters, and it makes the choice independent of this machine.
-    let terminfo = root.join("home/.terminfo/x");
-    fs::create_dir_all(&terminfo).unwrap();
-    fs::write(terminfo.join("xterm-kitty"), b"").unwrap();
+    yinz_test_support::install_terminfo(&root.join("home/.terminfo"), "xterm-kitty");
     fs::write(
         &fixture.layout,
         r#"layout { pane command="/bin/sh" { args "-c" "printf \"pane-term=%s/%s.\" \"$TERM\" \"$COLORTERM\"; exec cat"; }; }"#,

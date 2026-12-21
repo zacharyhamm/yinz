@@ -203,8 +203,6 @@ fn a_carried_term_is_kept_only_where_its_entry_is_installed() {
         env.into_iter().find(|(name, _)| name == "TERM").unwrap().1
     };
     assert_eq!(term("xterm-custom"), "xterm-custom");
-    let entries = home.path().join(".terminfo/x");
-    std::fs::create_dir_all(&entries).unwrap();
-    std::fs::write(entries.join("xterm-kitty"), b"").unwrap();
+    yinz_test_support::install_terminfo(&home.path().join(".terminfo"), "xterm-kitty");
     assert_eq!(term("xterm-kitty"), "xterm-kitty");
 }

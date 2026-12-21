@@ -18,8 +18,6 @@ pub const RUN_FLAG: &str = yinz_types::agent::BUBBLEWRAP_RUN_FLAG;
 const LOG_LIMIT: u64 = 1024 * 1024;
 const HOME: &str = "/home/yinz";
 const SYSTEM: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64"];
-/// The system terminfo directories beneath [`SYSTEM`]; `/etc/terminfo` is not mounted.
-const TERMINFO: [&str; 3] = ["/lib/terminfo", "/usr/lib/terminfo", "/usr/share/terminfo"];
 const ETC: &[&str] = &[
     "/etc/resolv.conf",
     "/etc/hosts",
@@ -674,18 +672,19 @@ impl Environment {
 
     /// The session picks `TERM` from entries on the host, some of which the sandbox cannot see.
     /// A declaration that supplies its own terminfo location is trusted.
-    fn term_replacement(&self, declaration: &Declaration, term: &str) -> Option<&'static str> {
+    fn term_replacement(
+        &self,
+        declaration: &Declaration,
+        term: &str,
+        system: &[&str],
+    ) -> Option<&'static str> {
         let declared = |name: &str| {
             declaration.env.contains_key(name) || declaration.inherit.iter().any(|key| key == name)
         };
         if declared("TERMINFO") || declared("TERMINFO_DIRS") {
             return None;
         }
-        yinz_runtime::pane_term::replacement_for_missing_entry_in(
-            term,
-            |name| (name == "HOME").then(|| self.home.clone().into_os_string()),
-            &TERMINFO.map(Path::new),
-        )
+        yinz_runtime::pane_term::replacement_for_missing_mounted_entry(term, &self.home, system)
     }
 
     fn command(&self, declaration: &Declaration, cwd: &Path, runtime: bool) -> Result<Command> {
@@ -751,7 +750,7 @@ impl Environment {
             }
             if let Ok(mut value) = std::env::var(name) {
                 if name == "TERM"
-                    && let Some(term) = self.term_replacement(declaration, &value)
+                    && let Some(term) = self.term_replacement(declaration, &value, SYSTEM)
                 {
                     value = term.to_owned();
                 }

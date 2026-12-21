@@ -7519,6 +7519,7 @@ dependencies = [
  "yinz-builtins",
  "yinz-errors",
  "yinz-plugin-location",
+ "yinz-test-support",
  "yinz-types",
 ]
 

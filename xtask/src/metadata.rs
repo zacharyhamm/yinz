@@ -141,6 +141,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-errors",
             "yinz-agent-runtime",
             "yinz-plugin-location",
+            "yinz-test-support",
         ],
     ),
     // Host-side agent services. No yinz-runtime: they receive paths, the binary and the
@@ -454,6 +455,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// Routing's production code needs only the error prelude; its tests build thread channels.
 /// Plugin host tests wrap failure toasts with the screen’s notification renderer.
 const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
+    ("yinz-runtime", &["yinz-test-support"]),
     ("yinz-builtins", &["yinz-test-support"]),
     (
         "yinz-plugin-host",

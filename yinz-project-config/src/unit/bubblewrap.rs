@@ -486,22 +486,34 @@ fn a_term_is_replaced_only_when_the_sandbox_cannot_see_its_entry() {
         env: BTreeMap::from([("TERMINFO".into(), "/opt/terminfo".into())]),
         ..Default::default()
     };
-    // Whether this machine's own /usr carries the entry decides the first case.
-    let visible = TERMINFO.iter().any(|dir| {
-        ["x", "78"]
-            .iter()
-            .any(|letter| Path::new(dir).join(letter).join("xterm-kitty").is_file())
-    });
-    assert_eq!(
-        env.term_replacement(&plain, "xterm-kitty"),
-        (!visible).then_some("xterm-256color")
-    );
-    assert_eq!(env.term_replacement(&declared, "xterm-kitty"), None);
-    assert_eq!(env.term_replacement(&plain, "vt100"), None);
-    let entries = env.home.join(".terminfo/x");
-    fs::create_dir_all(&entries).unwrap();
-    fs::write(entries.join("xterm-kitty"), b"").unwrap();
-    assert_eq!(env.term_replacement(&plain, "xterm-kitty"), None);
+    let replacement = || env.term_replacement(&plain, "xterm-kitty", &[]);
+    assert_eq!(replacement(), Some("xterm-256color"));
+    assert_eq!(env.term_replacement(&declared, "xterm-kitty", &[]), None);
+    assert_eq!(env.term_replacement(&plain, "vt100", &[]), None);
+    let dir = env.home.join(".terminfo");
+    let entry = yinz_test_support::install_terminfo(&dir, "xterm-kitty");
+    assert_eq!(replacement(), None);
+    fs::write(entry, b"").unwrap();
+    assert_eq!(replacement(), Some("xterm-256color"));
+}
+
+#[test]
+fn sandbox_terminfo_rejects_host_links_in_entries_and_directories() {
+    use std::os::unix::fs::symlink;
+
+    let (temp, env) = fixture();
+    let host = temp.path().join("host");
+    let target = yinz_test_support::install_terminfo(&host, "xterm-kitty");
+    let dir = env.home.join(".terminfo");
+    let entry = dir.join(target.strip_prefix(&host).unwrap());
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    symlink(&target, &entry).unwrap();
+    let plain = Declaration::default();
+    let replacement = || env.term_replacement(&plain, "xterm-kitty", &[]);
+    assert_eq!(replacement(), Some("xterm-256color"));
+    fs::rename(&dir, env.home.join("old")).unwrap();
+    symlink(&host, &dir).unwrap();
+    assert_eq!(replacement(), Some("xterm-256color"));
 }
 
 #[test]

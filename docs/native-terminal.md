@@ -1089,8 +1089,9 @@ Host queries do not receive clipboard contents.
 ### Pane `TERM`
 
 A session created by `yinz terminal` sets `TERM` for its panes and ignores the value
-of the terminal or launcher that started the window. It uses the first of these whose
-terminfo entry is installed: `xterm-kitty`, `xterm-ghostty`, `xterm-256color`. It also
+of the terminal or launcher that started the window. It uses `/usr/bin/infocmp` to check
+which terminfo entries load, trying `xterm-kitty` before `xterm-ghostty`.
+If neither entry loads or `infocmp` is missing, it uses `xterm-256color`. It also
 sets `COLORTERM=truecolor`. Sessions created with `--remote HOST --create` make the same
 choice from the entries installed on the host, unless the SSH login supplies a `TERM`
 other than `dumb`.
@@ -1106,7 +1107,8 @@ env {
 
 A remote pane uses `xterm-256color` if its host lacks the chosen `xterm-kitty` or
 `xterm-ghostty` entry. So does a Bubblewrap pane that cannot see the entry, such as one in
-`~/.terminfo`.
+the host's `~/.terminfo`. Bubblewrap skips entries reached through symlinks because
+their targets may be outside the sandbox.
 
 `ssh` passes `TERM` unchanged to the host it connects to. If programs there report an
 unknown terminal, install the entry on that host or use the setting above. Some programs

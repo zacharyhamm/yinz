@@ -4,7 +4,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn remote_server_term_uses_config_before_inheritance_and_falls_back_only_when_empty() {
-    let chosen = yinz_runtime::pane_term::pane_term(|name| std::env::var_os(name));
+    let root = tempfile::tempdir().unwrap();
+    yinz_test_support::install_terminfo(&root.path().join("home/.terminfo"), "xterm-kitty");
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    let chosen = "xterm-kitty";
     for (configured, inherited, expected_override) in [
         (None, None, Some(chosen)),
         (None, Some(""), Some(chosen)),
@@ -22,7 +27,7 @@ fn remote_server_term_uses_config_before_inheritance_and_falls_back_only_when_em
                 .collect(),
         );
         let parent = std::env::var_os("TERM");
-        let env = remote_server_env(&configured, inherited.map(Into::into));
+        let env = remote_server_env(&paths, &configured, inherited.map(Into::into));
         assert_eq!(
             env.inner().get("TERM").map(String::as_str),
             expected_override
@@ -33,6 +38,10 @@ fn remote_server_term_uses_config_before_inheritance_and_falls_back_only_when_em
 
 #[test]
 fn remote_server_colorterm_accompanies_a_configured_term_without_a_login_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
     for (configured, inherited, expected) in [
         (Some("xterm-256color"), None, Some("truecolor")),
         (Some("xterm-256color"), Some("dumb"), Some("truecolor")),
@@ -45,6 +54,7 @@ fn remote_server_colorterm_accompanies_a_configured_term_without_a_login_termina
             .into_iter()
             .collect();
         let env = remote_server_env(
+            &paths,
             &yinz_types::envs::EnvironmentVariables::from_data(vars),
             inherited.map(Into::into),
         );

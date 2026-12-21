@@ -332,10 +332,10 @@ fn remote_creation_and_resurrection_preserve_or_default_term() {
         (Some("vt100"), Some(""), "xterm-kitty"),
     ] {
         let session = Session::new();
-        // Only the entry's presence matters, and it makes the choice independent of this machine.
-        let terminfo = session.0.path().join("home/.terminfo/x");
-        fs::create_dir_all(&terminfo).unwrap();
-        fs::write(terminfo.join("xterm-kitty"), b"").unwrap();
+        yinz_test_support::install_terminfo(
+            &session.0.path().join("home/.terminfo"),
+            "xterm-kitty",
+        );
         session.remote_layout();
         if let Some(term) = configured {
             use std::io::Write;
